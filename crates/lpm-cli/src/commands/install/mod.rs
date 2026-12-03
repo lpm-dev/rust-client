@@ -2502,7 +2502,7 @@ async fn run_with_options_under_store_lock(
         0
     };
 
-    let fetch_phase = run_online_fetch_phase(OnlineFetchPhaseInput {
+    let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
         arc_client: arc_client.clone(),
         route_table: route_table.clone(),
@@ -2547,7 +2547,7 @@ async fn run_with_options_under_store_lock(
         slow_package_timings: &mut slow_package_timings,
         linker_mode,
         compatibility_bin_names,
-    });
+    }));
     let OnlineFetchPhaseResult {
         packages,
         mut packages_for_lockfile,

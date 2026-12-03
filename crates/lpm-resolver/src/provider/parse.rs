@@ -27,6 +27,12 @@ pub(crate) fn parse_metadata_to_cache_info(
     parse_metadata_to_cache_info_inner(metadata, false, true, false)
 }
 
+pub(crate) fn parse_partial_metadata_to_cache_info(
+    metadata: &lpm_registry::PackageMetadata,
+) -> CachedPackageInfo {
+    parse_metadata_to_cache_info_inner(metadata, false, false, false)
+}
+
 pub(crate) fn parse_owned_metadata_to_cache_info(
     metadata: lpm_registry::PackageMetadata,
 ) -> CachedPackageInfo {

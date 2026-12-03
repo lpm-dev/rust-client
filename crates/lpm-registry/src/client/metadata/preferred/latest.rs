@@ -59,7 +59,7 @@ fn select_preference<P: MetadataProjection>(
                     metadata.dist_tags.insert("latest".to_owned(), version);
                     Selection::Ready(Box::new(Selected {
                         metadata: ResolutionMetadata::Document {
-                            metadata: Box::new(metadata),
+                            metadata: std::sync::Arc::new(metadata),
                             projection: None,
                         },
                         versions_complete: false,
@@ -170,7 +170,7 @@ impl RegistryClient {
                     fetched.timings.add_attempt(&timings);
                     Ok(TimedPreferredResolution {
                         metadata: ResolutionMetadata::Document {
-                            metadata: Box::new(fetched.metadata),
+                            metadata: std::sync::Arc::new(fetched.metadata),
                             projection: None,
                         },
                         timings: fetched.timings,

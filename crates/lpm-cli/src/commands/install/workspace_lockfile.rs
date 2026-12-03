@@ -164,6 +164,27 @@ impl WorkspaceLockfileCoordinator {
                 .is_some_and(|existing| existing.as_lockfile().importers.len() > 1)
     }
 
+    pub(super) fn projection_shared(
+        &self,
+        importer: &str,
+    ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
+        if let Some(lockfile) = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(importer)
+        {
+            return Ok(Arc::clone(lockfile));
+        }
+        let existing = self.existing.as_ref().ok_or_else(|| {
+            lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
+        })?;
+        #[cfg(test)]
+        self.projection_materializations
+            .fetch_add(1, Ordering::Relaxed);
+        existing.project_importer(importer).map(Arc::new)
+    }
+
     pub(super) fn projection(
         &self,
         importer: &str,
@@ -461,6 +482,17 @@ impl WorkspaceLockfileCoordinator {
     #[cfg(test)]
     fn projection_materialization_count(&self) -> usize {
         self.projection_materializations.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn release_projection_content(&self, importer: &str) {
+        let mut cache = self
+            .projection_content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(importer) {
+            entry.revision = entry.revision.wrapping_add(1);
+            entry.content = None;
+        }
     }
 
     fn stage(&self, importer: &str, lockfile: lpm_lockfile::Lockfile) {
@@ -1522,12 +1554,7 @@ pub(crate) fn read_full_shared(
     fallback_path: &Path,
 ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
     ACTIVE_TARGET
-        .try_with(|target| {
-            target
-                .coordinator
-                .projection(&target.importer)
-                .map(Arc::new)
-        })
+        .try_with(|target| target.coordinator.projection_shared(&target.importer))
         .unwrap_or_else(|_| lpm_lockfile::Lockfile::read_shared(fallback_path))
 }
 
@@ -2850,5 +2877,54 @@ mod tests {
         );
         let names: Vec<&str> = prefetched.iter().map(|pkg| pkg.name.as_str()).collect();
         assert_eq!(names, vec!["huge-pkg", "engine-pkg", "small-pkg"]);
+    }
+
+    #[test]
+    fn staged_projection_shared_reuses_arc_and_release_evicts_cached_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "demo",
+            "1.0.0",
+            exact_package("demo", "1.0.0", "demo@1"),
+        );
+
+        let legacy_importers = vec![("packages/a".to_string(), member_dir)];
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &legacy_importers).unwrap();
+        coordinator.stage("packages/a", member_lock);
+
+        let first = coordinator.projection_shared("packages/a").unwrap();
+        let second = coordinator.projection_shared("packages/a").unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated staged projection_shared reads must reuse the same Arc without cloning"
+        );
+
+        let toml_before = coordinator.projection_content("packages/a").unwrap();
+        assert!(
+            coordinator
+                .projection_content
+                .lock()
+                .unwrap()
+                .get("packages/a")
+                .and_then(|entry| entry.content.as_ref())
+                .is_some()
+        );
+        coordinator.release_projection_content("packages/a");
+        assert!(
+            coordinator
+                .projection_content
+                .lock()
+                .unwrap()
+                .get("packages/a")
+                .and_then(|entry| entry.content.as_ref())
+                .is_none(),
+            "release_projection_content must drop cached TOML bytes"
+        );
+        let toml_after = coordinator.projection_content("packages/a").unwrap();
+        assert_eq!(toml_before.as_ref(), toml_after.as_ref());
     }
 }

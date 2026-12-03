@@ -36,6 +36,13 @@ struct PartitionedWorkspaceCaches {
 }
 
 impl PartitionedWorkspaceCaches {
+    fn clear_fact_caches(&self) {
+        self.fact_caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn fact_cache_for(
         &self,
         route_key: &lpm_registry::WorkspaceResolutionKey,
@@ -1079,10 +1086,17 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
         }
     }
 
+    let all_projected = results
+        .iter()
+        .all(|result| matches!(result, Some(WorkspaceUnionResult::Projected(_))));
     for request in &requests {
         request.client.clear_metadata_memory_cache();
     }
     drop(requests);
+    if all_projected {
+        coordinator.caches.clear_fact_caches();
+        crate::trim_allocator_after_phase();
+    }
     *union
         .results
         .lock()

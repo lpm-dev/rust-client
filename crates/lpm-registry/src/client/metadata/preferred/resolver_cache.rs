@@ -5,16 +5,25 @@ use std::collections::HashMap;
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-pub(super) struct ResolverMetadata(
-    #[serde(with = "ResolverMetadataWire")] pub(super) PackageMetadata,
+pub(in crate::client::metadata) struct ResolverMetadata(
+    #[serde(with = "ResolverMetadataWire")] pub(in crate::client::metadata) PackageMetadata,
 );
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct ResolverVersion(
+pub(super) struct ResolverVersion(
     #[serde(deserialize_with = "crate::types::deserialize_version_without_dev_dependencies")]
-    VersionMetadata,
+    pub(super) VersionMetadata,
 );
+
+pub(super) fn deserialize_versions_str(
+    raw: &str,
+) -> Result<HashMap<String, VersionMetadata>, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let versions = deserialize_versions(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(versions)
+}
 
 #[derive(Deserialize)]
 #[serde(remote = "PackageMetadata")]

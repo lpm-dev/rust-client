@@ -131,22 +131,49 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Bound glibc's per-thread arena proliferation before worker threads start.
-/// glibc defaults to `8 * nproc` arenas, which inflates peak RSS across
-/// short-lived Tokio and rayon threads; capping at 8 arenas cuts Linux GNU
-/// peak RSS by ~55% while avoiding warm-lock arena contention across parallel
-/// workspace lanes, and still honors an explicit `MALLOC_ARENA_MAX` set by the
-/// caller.
+/// Bound glibc's per-thread arena proliferation and disable dynamic
+/// mmap/trim threshold escalation before worker threads start.
+///
+/// glibc defaults to `8 * nproc` arenas and dynamically raises its mmap
+/// threshold up to 32 MiB after freeing a large packument buffer, trapping
+/// subsequent multi-MiB decodes inside non-shrinking arenas. Fixing the
+/// thresholds at 4 MiB / 8 MiB keeps small-to-medium buffers fast in arenas
+/// while routing multi-MiB packuments straight through `mmap`/`munmap`, and
+/// honors explicit `MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, and
+/// `MALLOC_TRIM_THRESHOLD_` overrides set by the caller.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        // SAFETY: `mallopt` is thread-safe before worker threads spawn and
-        // ignores unsupported options safely.
-        unsafe {
+    const FIXED_MMAP_THRESHOLD_BYTES: libc::c_int = 4 * 1024 * 1024;
+    const FIXED_TRIM_THRESHOLD_BYTES: libc::c_int = 8 * 1024 * 1024;
+
+    // SAFETY: `mallopt` is called before any worker threads spawn and ignores
+    // unsupported options safely.
+    unsafe {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             libc::mallopt(libc::M_ARENA_MAX, 8);
+        }
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, FIXED_MMAP_THRESHOLD_BYTES);
+        }
+        if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+            libc::mallopt(libc::M_TRIM_THRESHOLD, FIXED_TRIM_THRESHOLD_BYTES);
         }
     }
 }
+
+/// Hint the system allocator to return freed arena pages after a large phase
+/// boundary (such as dropping workspace resolution metadata caches).
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
+pub(crate) fn trim_allocator_after_phase() {
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free top
+    // chunks back to the OS without invalidating any live allocations.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap"))))]
+pub(crate) fn trim_allocator_after_phase() {}
 
 /// Immediately return freed mimalloc pages on musl/other Unix targets unless
 /// the caller explicitly overrides `MIMALLOC_PURGE_DELAY`.

@@ -1,5 +1,5 @@
 mod latest;
-mod resolver_cache;
+pub(super) mod resolver_cache;
 
 #[cfg(test)]
 mod latest_tests;
@@ -146,8 +146,7 @@ fn parse_preferred(
     }
     let full = |catalog: Catalog<'_>| -> Result<PreferredMetadata, serde_json::Error> {
         let metadata = if let Some(raw_versions) = catalog.versions {
-            let versions: HashMap<String, VersionMetadata> =
-                serde_json::from_str(raw_versions.get())?;
+            let versions = resolver_cache::deserialize_versions_str(raw_versions.get())?;
             let time: HashMap<String, String> = match catalog.time {
                 Some(raw_time) => serde_json::from_str(raw_time.get())?,
                 None => HashMap::new(),
@@ -177,7 +176,7 @@ fn parse_preferred(
                 ecosystem: parse_opt(catalog.ecosystem)?,
             }
         } else {
-            serde_json::from_slice(bytes)?
+            serde_json::from_slice::<resolver_cache::ResolverMetadata>(bytes)?.0
         };
         if !batch_metadata_entry_matches_name(name, &metadata) {
             return Err(serde_json::Error::custom(
@@ -212,7 +211,8 @@ fn parse_preferred(
             .newest_stable
             .filter(|(version, _)| version != &latest),
     ) {
-        let manifest: VersionMetadata = serde_json::from_str(record.get())?;
+        let manifest: VersionMetadata =
+            serde_json::from_str::<resolver_cache::ResolverVersion>(record.get())?.0;
         if manifest.name != name || manifest.version != version {
             return full(catalog);
         }
@@ -256,7 +256,7 @@ impl<P: MetadataProjection> CachedHistory<P> {
         let projection = source.and_then(|source| source.slot::<P>(facts.clone()));
         Self {
             metadata: ResolutionMetadata::Document {
-                metadata: Box::new(metadata),
+                metadata: std::sync::Arc::new(metadata),
                 projection,
             },
             facts,
@@ -711,7 +711,7 @@ impl RegistryClient {
                 timings,
             });
         }
-        if let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
+        if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
             timings.cache_read_ms = cache_read_start.elapsed().as_millis();
@@ -719,7 +719,7 @@ impl RegistryClient {
             crate::timing::record_metadata_cache_hit();
             return Ok(TimedDirectResolution {
                 metadata: ResolutionMetadata::Document {
-                    metadata: Box::new(cached),
+                    metadata: cached,
                     projection: None,
                 },
                 projection_slot: None,
@@ -745,7 +745,7 @@ impl RegistryClient {
                 timings,
             });
         }
-        if let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
+        if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
             timings.cache_read_ms = timings
@@ -754,7 +754,7 @@ impl RegistryClient {
             timings.cache_hit = true;
             return Ok(TimedDirectResolution {
                 metadata: ResolutionMetadata::Document {
-                    metadata: Box::new(cached),
+                    metadata: cached,
                     projection: None,
                 },
                 projection_slot: None,
@@ -831,7 +831,7 @@ impl RegistryClient {
                         let slot = source.and_then(|s| s.slot::<P>(facts));
                         (
                             ResolutionMetadata::Document {
-                                metadata: Box::new(value),
+                                metadata: std::sync::Arc::new(value),
                                 projection: slot.clone(),
                             },
                             slot,
@@ -866,13 +866,14 @@ impl RegistryClient {
 
         let etag = Self::response_etag(&response);
         let cache_directive = Self::metadata_cache_directive(response.headers());
-        let (metadata, body_timings) = match parse_capped_metadata_with_timing::<PackageMetadata>(
-            response,
-            &format!("get_npm_metadata_direct {name}"),
+        let (metadata, body_timings) = match parse_capped_metadata_with_timing::<
+            resolver_cache::ResolverMetadata,
+        >(
+            response, &format!("get_npm_metadata_direct {name}")
         )
         .await
         {
-            Ok(parsed) => parsed,
+            Ok((parsed, body_timings)) => (parsed.0, body_timings),
             Err(e) => return finish!(Err(e)),
         };
         let metadata =
@@ -898,9 +899,10 @@ impl RegistryClient {
             Err(error) => return finish!(Err(error)),
         };
         timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
-        self.remember_metadata_for_command(
+        let metadata = std::sync::Arc::new(metadata);
+        self.remember_metadata_for_command_arc(
             &memory_cache_key,
-            &metadata,
+            std::sync::Arc::clone(&metadata),
             cache_directive.local_freshness().unwrap_or_default(),
         );
         let facts = ProjectionFacts {
@@ -912,7 +914,7 @@ impl RegistryClient {
             .and_then(|source| source.slot::<P>(facts));
         finish!(Ok(TimedDirectResolution {
             metadata: ResolutionMetadata::Document {
-                metadata: Box::new(metadata),
+                metadata,
                 projection: projection_slot.clone(),
             },
             projection_slot,
@@ -947,7 +949,7 @@ impl RegistryClient {
                     let slot = source.and_then(|s| s.slot::<P>(facts));
                     (
                         ResolutionMetadata::Document {
-                            metadata: Box::new(value.0),
+                            metadata: std::sync::Arc::new(value.0),
                             projection: slot.clone(),
                         },
                         slot,
@@ -997,13 +999,24 @@ mod tests {
                 .unwrap();
             assert!(projected.timings.cache_hit);
             assert_eq!(projected_complete, complete);
-            let mut expected = original.metadata.clone();
-            for version in expected.versions.values_mut() {
-                version.dev_dependencies.clear();
+            for version in original.metadata.versions.values() {
+                assert!(version.dev_dependencies.is_empty());
+                assert_eq!(
+                    version.engines.get("node").map(String::as_str),
+                    Some(">=20")
+                );
+                assert_eq!(
+                    version
+                        .scripts
+                        .as_ref()
+                        .and_then(|scripts| scripts.get("install"))
+                        .map(String::as_str),
+                    Some("node build.js")
+                );
             }
             assert_eq!(
                 serde_json::to_value(projected.metadata).unwrap(),
-                serde_json::to_value(expected).unwrap()
+                serde_json::to_value(&original.metadata).unwrap()
             );
             let (full, full_complete) = client
                 .get_npm_preferred_metadata_direct_with_timings("pkg", move |_| !complete)
@@ -1020,7 +1033,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolver_cache_revalidation_keeps_development_dependencies_in_persisted_records() {
+    async fn resolver_cache_revalidation_omits_development_dependencies_and_preserves_runtime_fields()
+     {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -1028,6 +1042,7 @@ mod tests {
         let client = preferred_test_client(&server, cache.path()).await;
         let mut body = history();
         body["versions"]["2.0.0"]["devDependencies"] = serde_json::json!({"build-tool": "^1.0.0"});
+        body["versions"]["2.0.0"]["engines"] = serde_json::json!({"node": ">=20"});
         let initial = Mock::given(method("GET"))
             .and(path("/pkg"))
             .respond_with(
@@ -1079,14 +1094,25 @@ mod tests {
                 .dev_dependencies
                 .is_empty()
         );
+        assert_eq!(
+            projected.metadata.versions["2.0.0"]
+                .engines
+                .get("node")
+                .map(String::as_str),
+            Some(">=20")
+        );
         let (full, _) = client
             .get_npm_preferred_metadata_direct_with_timings("pkg", |_| true)
             .await
             .unwrap();
         assert!(full.timings.cache_hit);
+        assert!(full.metadata.versions["2.0.0"].dev_dependencies.is_empty());
         assert_eq!(
-            full.metadata.versions["2.0.0"].dev_dependencies["build-tool"],
-            "^1.0.0"
+            full.metadata.versions["2.0.0"]
+                .engines
+                .get("node")
+                .map(String::as_str),
+            Some(">=20")
         );
     }
 

@@ -605,7 +605,7 @@ impl RegistryClient {
             .map(|metadata| metadata.as_ref().clone())
     }
 
-    fn read_metadata_memory_cache_arc(&self, key: &str) -> Option<Arc<PackageMetadata>> {
+    pub(super) fn read_metadata_memory_cache_arc(&self, key: &str) -> Option<Arc<PackageMetadata>> {
         let mut cache = self
             .metadata_memory_cache
             .as_ref()?
@@ -922,10 +922,25 @@ impl RegistryClient {
             self.forget_metadata_for_command(key);
             return;
         }
+        if self.metadata_memory_cache.is_none() {
+            return;
+        }
+        self.remember_metadata_for_command_arc(key, Arc::new(metadata.clone()), fresh_for);
+    }
+
+    pub(super) fn remember_metadata_for_command_arc(
+        &self,
+        key: &str,
+        metadata: Arc<PackageMetadata>,
+        fresh_for: std::time::Duration,
+    ) {
+        if fresh_for.is_zero() {
+            self.forget_metadata_for_command(key);
+            return;
+        }
         let Some(cache) = &self.metadata_memory_cache else {
             return;
         };
-        let metadata = Arc::new(metadata.clone());
         cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -949,6 +964,12 @@ impl RegistryClient {
 
     pub fn clear_metadata_memory_cache(&self) {
         if let Some(cache) = &self.metadata_memory_cache {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        if let Some(cache) = &self.release_time_memory_cache {
             cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3616,6 +3637,49 @@ mod command_metadata_seed_tests {
             }))
             .expect("valid package metadata"),
         )
+    }
+
+    #[test]
+    fn command_memory_cache_shares_arc_without_cloning_and_clears_release_times() {
+        let client = RegistryClient::new().clone_with_metadata_memory_cache();
+        let meta = package_metadata("shared-pkg");
+        client.remember_metadata_for_command_arc(
+            "npm:shared-pkg",
+            Arc::clone(&meta),
+            std::time::Duration::from_secs(60),
+        );
+        let hit = client
+            .read_metadata_memory_cache_arc("npm:shared-pkg")
+            .expect("memory cache hit");
+        assert!(Arc::ptr_eq(&meta, &hit));
+
+        let release_times = Arc::new(ReleaseTimeMetadata {
+            name: Some("shared-pkg".into()),
+            time: HashMap::from([("1.0.0".into(), "2025-01-01T00:00:00Z".into())]),
+            versions: None,
+        });
+        client.remember_release_times_for_command(
+            "rt:shared-pkg",
+            Arc::clone(&release_times),
+            std::time::Duration::from_secs(60),
+        );
+        assert!(
+            client
+                .read_release_time_memory_cache("rt:shared-pkg")
+                .is_some()
+        );
+
+        client.clear_metadata_memory_cache();
+        assert!(
+            client
+                .read_metadata_memory_cache_arc("npm:shared-pkg")
+                .is_none()
+        );
+        assert!(
+            client
+                .read_release_time_memory_cache("rt:shared-pkg")
+                .is_none()
+        );
     }
 
     #[tokio::test]
