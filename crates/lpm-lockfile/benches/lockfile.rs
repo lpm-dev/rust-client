@@ -182,6 +182,15 @@ fn bench_workspace_union(c: &mut Criterion) {
             black_box(lockfile);
         })
     });
+    group.bench_function("parse_uncached_4570_unique_packages", |b| {
+        let mut iter = 0u64;
+        b.iter(|| {
+            iter += 1;
+            let unique = format!("{encoded}# bench-{iter}\n");
+            let lockfile = ValidatedLockfile::from_toml(black_box(&unique)).unwrap();
+            black_box(lockfile);
+        })
+    });
     group.bench_function("borrow_31200_importer_package_rows", |b| {
         b.iter(|| {
             for importer in &importers {
