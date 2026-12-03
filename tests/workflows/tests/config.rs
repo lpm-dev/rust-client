@@ -1417,6 +1417,24 @@ fn config_list_json_reports_every_known_effective_key() {
             "firewall.mode",
             "firewall.npm.policies.trusted_public_malicious_advisories",
             "firewall.npm.policies.lpm_ai_confirmed_malware",
+            "firewall.npm.policies.lpm_ai_malware_remote_code_execution",
+            "firewall.npm.policies.lpm_ai_malware_remote_payload_execution",
+            "firewall.npm.policies.lpm_ai_malware_credential_exfiltration",
+            "firewall.npm.policies.lpm_ai_malware_data_exfiltration",
+            "firewall.npm.policies.lpm_ai_malware_install_hook_abuse",
+            "firewall.npm.policies.lpm_ai_malware_protestware",
+            "firewall.npm.policies.lpm_ai_malware_crypto_miner",
+            "firewall.npm.policies.lpm_ai_malware_typosquat",
+            "firewall.npm.policies.lpm_ai_malware_persistence",
+            "firewall.npm.policies.lpm_ai_malware_destructive_action",
+            "firewall.npm.policies.lpm_ai_malware_dependency_confusion",
+            "firewall.npm.policies.lpm_ai_malware_other",
+            "firewall.npm.policies.lpm_policy_blocks",
+            "firewall.npm.policies.lpm_policy_credential_to_publisher",
+            "firewall.npm.policies.lpm_policy_unreviewed_code",
+            "firewall.npm.policies.lpm_policy_acts_for_publisher",
+            "firewall.npm.policies.lpm_policy_sends_user_data",
+            "firewall.npm.policies.lpm_policy_review_rule",
             "firewall.npm.policies.lpm_ai_dependency_script_policy",
             "firewall.npm.policies.lpm_ai_agent_control_surface",
             "firewall.npm.policies.lpm_ai_telemetry",
@@ -1550,6 +1568,209 @@ fn config_list_resolves_project_user_and_environment_sources() {
     assert_eq!(
         entry("custom-future-key")["source"],
         serde_json::json!("~/.lpm/config.toml")
+    );
+}
+
+fn config_set_json(project: &TempProject, key: &str, value: &str) -> std::process::Output {
+    lpm(project)
+        .args(["--json", "config", "set", key, value])
+        .output()
+        .expect("failed to run lpm config set")
+}
+
+#[test]
+fn config_set_writes_a_firewall_policy_category_that_config_get_reads_back() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    let key = "firewall.npm.policies.lpm_ai_malware_typosquat";
+
+    let output = config_set_json(&project, key, "Warn");
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        envelope,
+        serde_json::json!({ "success": true, "action": "set", "key": key, "value": "warn" })
+    );
+    let written: toml::Table =
+        toml::from_str(&std::fs::read_to_string(config_path(&project)).unwrap()).unwrap();
+    assert_eq!(
+        written["firewall"]["npm"]["policies"]["lpm_ai_malware_typosquat"].as_str(),
+        Some("warn")
+    );
+    let get = lpm(&project)
+        .args(["config", "get", key])
+        .output()
+        .expect("failed to run lpm config get");
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "warn");
+    let entry = config_list_entry(&project, key);
+    assert_eq!(entry["value"], "warn", "{entry}");
+    assert_eq!(entry["source"], "~/.lpm/config.toml", "{entry}");
+}
+
+#[test]
+fn config_set_shows_a_policy_key_named_after_credentials() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    let key = "firewall.npm.policies.lpm_policy_credential_to_publisher";
+
+    let output = config_set_json(&project, key, "block");
+
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["value"], "block", "{envelope}");
+    assert_eq!(config_list_entry(&project, key)["value"], "block");
+}
+
+#[test]
+fn config_set_refuses_a_policy_value_or_key_it_does_not_know() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+
+    let value = config_set_json(
+        &project,
+        "firewall.npm.policies.lpm_policy_review_rule",
+        "inherit",
+    );
+    let key = config_set_json(
+        &project,
+        "firewall.npm.policies.lpm_policy_future_rule",
+        "warn",
+    );
+
+    for output in [&value, &key] {
+        assert!(!output.status.success());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&value.stdout).unwrap();
+    let message = value["error"].as_str().unwrap();
+    assert!(
+        message.contains("must be one of: allow | warn | block")
+            && message.contains("To make it follow `lpm_policy_blocks` again, run `lpm config delete firewall.npm.policies.lpm_policy_review_rule`"),
+        "{message}"
+    );
+    let key: serde_json::Value = serde_json::from_slice(&key.stdout).unwrap();
+    assert!(
+        key["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown `[firewall.npm.policies]` key `lpm_policy_future_rule`"),
+        "{key}"
+    );
+    assert!(!config_path(&project).exists());
+}
+
+#[test]
+fn config_set_asks_for_approval_before_loosening_an_approved_policy_category() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(&project, "enforce", &[]);
+    let config = "[firewall]\nmode = \"enforce\"\n";
+    seed_config(&project, config);
+
+    let output = config_set_json(
+        &project,
+        "firewall.npm.policies.lpm_policy_unreviewed_code",
+        "allow",
+    );
+
+    let envelope = assertions::assert_security_approval_required(&output);
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lpm_policy_unreviewed_code = allow (approved: block)"),
+        "{envelope}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(config_path(&project)).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn config_set_tightens_a_policy_category_without_approval() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(
+        &project,
+        "enforce",
+        &[("lpm_ai_confirmed_malware", "allow")],
+    );
+    seed_config(
+        &project,
+        "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_ai_confirmed_malware = \"allow\"\n",
+    );
+
+    let output = config_set_json(
+        &project,
+        "firewall.npm.policies.lpm_ai_malware_credential_exfiltration",
+        "block",
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let exfiltration = config_list_entry(
+        &project,
+        "firewall.npm.policies.lpm_ai_malware_credential_exfiltration",
+    );
+    assert_eq!(exfiltration["value"], "block", "{exfiltration}");
+    let typosquat = config_list_entry(&project, "firewall.npm.policies.lpm_ai_malware_typosquat");
+    assert_eq!(typosquat["value"], "allow", "{typosquat}");
+}
+
+#[test]
+fn config_list_shows_each_unset_category_following_the_key_that_decides_it() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    seed_config(
+        &project,
+        "[firewall.npm.policies]\nlpm_ai_confirmed_malware = \"warn\"\nlpm_policy_unreviewed_code = \"allow\"\n",
+    );
+
+    for (key, value, source) in [
+        (
+            "lpm_ai_malware_typosquat",
+            "warn",
+            "inherited from lpm_ai_confirmed_malware (~/.lpm/config.toml)",
+        ),
+        (
+            "lpm_policy_blocks",
+            "warn",
+            "inherited from lpm_ai_confirmed_malware (~/.lpm/config.toml)",
+        ),
+        (
+            "lpm_policy_review_rule",
+            "warn",
+            "inherited from lpm_ai_confirmed_malware (~/.lpm/config.toml)",
+        ),
+        ("lpm_policy_unreviewed_code", "allow", "~/.lpm/config.toml"),
+    ] {
+        let entry = config_list_entry(&project, &format!("firewall.npm.policies.{key}"));
+        assert_eq!(entry["value"], value, "{key}: {entry}");
+        assert_eq!(entry["source"], source, "{key}: {entry}");
+    }
+}
+
+#[test]
+fn deleting_a_policy_category_leaves_it_to_its_parent_again() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    seed_config(
+        &project,
+        "[firewall.npm.policies]\nlpm_policy_blocks = \"warn\"\nlpm_policy_review_rule = \"block\"\n",
+    );
+    let key = "firewall.npm.policies.lpm_policy_review_rule";
+
+    lpm(&project)
+        .args(["config", "delete", key])
+        .assert()
+        .success();
+
+    let entry = config_list_entry(&project, key);
+    assert_eq!(entry["value"], "warn", "{entry}");
+    assert_eq!(
+        entry["source"], "inherited from lpm_policy_blocks (~/.lpm/config.toml)",
+        "{entry}"
     );
 }
 

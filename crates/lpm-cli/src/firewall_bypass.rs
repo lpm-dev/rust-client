@@ -273,6 +273,14 @@ fn valid_npm_name(name: &str) -> bool {
     }
 }
 
+/// Whether `group` is a policy-block category, `lpm_policy_blocks`, or an
+/// AI-confirmed malware type: the groups split out of
+/// `lpm_ai_confirmed_malware`.
+fn is_policy_block_or_ai_malware_group(group: &str) -> bool {
+    lpm_registry::client::NpmFirewallPolicyKey::parse(group)
+        .is_some_and(lpm_registry::client::NpmFirewallPolicyKey::is_optional)
+}
+
 /// What a block is about, which decides the rules that may lift it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BlockClass {
@@ -282,8 +290,10 @@ pub(crate) enum BlockClass {
     /// A version the firewall has no verdict for yet, blocked as too new or by
     /// strict policy.
     Unscanned,
-    /// Malware, a public malicious advisory, a malicious verdict, or a policy
-    /// group this LPM doesn't know.
+    /// Malware, a public malicious advisory, a malicious verdict, a policy
+    /// block or AI-confirmed malware category, or a policy group this LPM
+    /// doesn't know. A policy block is not malware, but it is lifted as
+    /// malware is, by an exact-version rule approved for malware.
     Malware,
     /// A hold LPM reviewers placed; it can't be lifted locally.
     ServerReview,
@@ -298,6 +308,7 @@ impl BlockClass {
             return Self::Malware;
         }
         match policy_group {
+            Some(group) if is_policy_block_or_ai_malware_group(group) => Self::Malware,
             Some(
                 "lpm_ai_dependency_script_policy"
                 | "lpm_ai_agent_control_surface"
@@ -1115,6 +1126,23 @@ mod tests {
             assert!(!class.coverable_by(BypassKind::Range, true));
             assert!(!class.coverable_by(BypassKind::Exact, false));
             assert!(class.coverable_by(BypassKind::Exact, true));
+        }
+    }
+
+    #[test]
+    fn policy_blocks_and_ai_malware_categories_are_lifted_as_malware_whatever_the_verdict() {
+        use lpm_registry::client::NpmFirewallPolicyKey;
+        for key in NpmFirewallPolicyKey::ALL
+            .into_iter()
+            .filter(|key| key.is_optional())
+        {
+            for verdict in ["malicious", "suspicious"] {
+                let class = BlockClass::of(verdict, Some(key.as_str()));
+                assert_eq!(class, BlockClass::Malware, "{verdict} {key:?}");
+                assert!(!class.coverable_by(BypassKind::Range, true));
+                assert!(!class.coverable_by(BypassKind::Exact, false));
+                assert!(class.coverable_by(BypassKind::Exact, true));
+            }
         }
     }
 

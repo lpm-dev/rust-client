@@ -1,6 +1,9 @@
 use super::prelude::*;
+use crate::npm_firewall_config::policy_key_title;
 use console::{Key, Term};
-use lpm_registry::client::{NpmFirewallPolicyAction, NpmFirewallPolicyProfile};
+use lpm_registry::client::{
+    NpmFirewallPolicyAction, NpmFirewallPolicyKey, NpmFirewallPolicyProfile,
+};
 use std::io;
 
 pub(in crate::commands::config) const FIREWALL_GUIDED_MENU_LABEL: &str = "Firewall for npm";
@@ -14,7 +17,7 @@ pub(in crate::commands::config) const FIREWALL_ENFORCE_HINT: &str =
     "review recommended policy profile before saving";
 const FIREWALL_POLICY_EDITOR_PROMPT: &str = "Review npm firewall enforcement policy";
 const FIREWALL_POLICY_EDITOR_HELP: &str =
-    "Use ↑/↓ to move, ←/→ to change, Enter to save, Esc to cancel.";
+    "Use ↑/↓ to move, ←/→ to change, Tab to open or close a group, Enter to save, Esc to cancel.";
 const BLOCK_WARN_ALLOW_ACTIONS: [NpmFirewallPolicyAction; 3] = [
     NpmFirewallPolicyAction::Block,
     NpmFirewallPolicyAction::Warn,
@@ -256,6 +259,26 @@ pub(in crate::commands::config) fn persist_firewall_policy_profile_in_config_val
     cfg: &mut GlobalConfig,
     profile: NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
+    let policies_table = firewall_policies_table_mut(cfg)?;
+    policies_table.remove(crate::npm_firewall_config::LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY);
+    for key in crate::npm_firewall_config::POLICY_DISPLAY_ORDER {
+        match profile.action(key) {
+            Some(action) => {
+                policies_table.insert(key.as_str().to_string(), policy_action_value(action));
+            }
+            None => {
+                policies_table.remove(key.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `[firewall.npm.policies]` in `cfg`, created with its parent tables where
+/// missing, refusing to replace any of them that isn't a table.
+fn firewall_policies_table_mut(
+    cfg: &mut GlobalConfig,
+) -> Result<&mut toml::map::Map<String, toml::Value>, LpmError> {
     let top = cfg.table_mut();
     let firewall_table = top
         .entry(FIREWALL_CONFIG_SECTION.to_string())
@@ -271,43 +294,56 @@ pub(in crate::commands::config) fn persist_firewall_policy_profile_in_config_val
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
         .ok_or_else(|| LpmError::Config("`firewall.npm` is not a TOML table".to_string()))?;
-    let policies_table = npm_table
+    npm_table
         .entry(crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_SECTION.to_string())
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
-        .ok_or_else(|| {
-            LpmError::Config("`firewall.npm.policies` is not a TOML table".to_string())
-        })?;
-    policies_table.insert(
-        crate::npm_firewall_config::TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY.to_string(),
-        policy_action_value(profile.trusted_public_malicious_advisories),
-    );
-    policies_table.insert(
-        crate::npm_firewall_config::LPM_AI_CONFIRMED_MALWARE_POLICY_KEY.to_string(),
-        policy_action_value(profile.lpm_ai_confirmed_malware),
-    );
-    policies_table.insert(
-        crate::npm_firewall_config::LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY.to_string(),
-        policy_action_value(profile.lpm_ai_dependency_script_policy),
-    );
-    policies_table.insert(
-        crate::npm_firewall_config::LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY.to_string(),
-        policy_action_value(profile.lpm_ai_agent_control_surface),
-    );
-    policies_table.insert(
-        crate::npm_firewall_config::LPM_AI_TELEMETRY_POLICY_KEY.to_string(),
-        policy_action_value(profile.lpm_ai_telemetry),
-    );
-    policies_table.insert(
-        crate::npm_firewall_config::CRITICAL_VULNERABILITY_POLICY_KEY.to_string(),
-        policy_action_value(profile.critical_vulnerability),
-    );
-    policies_table.remove(crate::npm_firewall_config::LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY);
-    policies_table.insert(
-        crate::npm_firewall_config::LPM_AI_SUSPICIOUS_POLICY_KEY.to_string(),
-        policy_action_value(profile.lpm_ai_suspicious),
-    );
-    Ok(())
+        .ok_or_else(|| LpmError::Config("`firewall.npm.policies` is not a TOML table".to_string()))
+}
+
+/// Sets one `[firewall.npm.policies]` key, as `lpm config set` does. The
+/// profile installs run afterwards must pass a managed security policy and
+/// the forced floor, and what it loosens against the approved posture needs
+/// approval, which signs it; the firewall mode stays as it is.
+pub(in crate::commands::config) async fn apply_firewall_policy_setting(
+    config_path: &std::path::Path,
+    key: NpmFirewallPolicyKey,
+    action: NpmFirewallPolicyAction,
+    json_output: bool,
+    proposed_command: &str,
+) -> Result<(), LpmError> {
+    update_config(config_path, |config| {
+        let mut after = GlobalConfig::from_value(toml::Value::Table(config.table().clone()))?;
+        let policies = firewall_policies_table_mut(&mut after)?;
+        if key == NpmFirewallPolicyKey::LpmAiSuspicious {
+            policies.remove(crate::npm_firewall_config::LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY);
+        }
+        policies.insert(key.as_str().to_string(), policy_action_value(action));
+
+        let effective = crate::security_approval::load_effective_authorized_posture()?;
+        let base = crate::npm_firewall_config::PolicyTableBase::of_posture(&effective);
+        let requested = crate::npm_firewall_config::config_policy_request_over(&after, base)?
+            .unwrap_or(base.tableless);
+        crate::security_floor::reject_firewall_policy_set(config, &requested)?;
+        let local_base = super::super::io::local_policy_table_base()?;
+        let local_requested =
+            crate::npm_firewall_config::config_policy_request_over(&after, local_base)?
+                .unwrap_or(local_base.tableless);
+        let requested_mode = crate::npm_firewall_config::runtime_request_mode(config)?.map_or_else(
+            || effective.posture.firewall_mode(),
+            |request| request.mode(),
+        );
+        crate::security_approval::authorize_persistent_npm_firewall_policy_table(
+            &requested,
+            &local_requested,
+            requested_mode,
+            json_output,
+            proposed_command,
+        )?;
+        *config = after;
+        Ok(((), true))
+    })
+    .await
 }
 
 pub(in crate::commands::config) fn format_current_firewall_mode(
@@ -322,7 +358,7 @@ fn announce_firewall_selection_set(selection: FirewallWizardSelection, json_outp
         let mut firewall = serde_json::json!({ "mode": mode.as_str() });
         if let Some(profile) = selection.policy_profile() {
             firewall["npm"] = serde_json::json!({
-                "policies": policy_profile_json(profile),
+                "policies": crate::npm_firewall_config::policy_profile_entries(&profile),
             });
         }
         println!(
@@ -346,190 +382,131 @@ fn policy_action_value(action: NpmFirewallPolicyAction) -> toml::Value {
     toml::Value::String(action.as_str().to_string())
 }
 
-fn policy_profile_json(profile: NpmFirewallPolicyProfile) -> serde_json::Value {
-    let mut policies = serde_json::Map::new();
-    policies.insert(
-        crate::npm_firewall_config::TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY.to_string(),
-        serde_json::Value::String(
-            profile
-                .trusted_public_malicious_advisories
-                .as_str()
-                .to_string(),
-        ),
-    );
-    policies.insert(
-        crate::npm_firewall_config::LPM_AI_CONFIRMED_MALWARE_POLICY_KEY.to_string(),
-        serde_json::Value::String(profile.lpm_ai_confirmed_malware.as_str().to_string()),
-    );
-    policies.insert(
-        crate::npm_firewall_config::LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY.to_string(),
-        serde_json::Value::String(profile.lpm_ai_dependency_script_policy.as_str().to_string()),
-    );
-    policies.insert(
-        crate::npm_firewall_config::LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY.to_string(),
-        serde_json::Value::String(profile.lpm_ai_agent_control_surface.as_str().to_string()),
-    );
-    policies.insert(
-        crate::npm_firewall_config::LPM_AI_TELEMETRY_POLICY_KEY.to_string(),
-        serde_json::Value::String(profile.lpm_ai_telemetry.as_str().to_string()),
-    );
-    policies.insert(
-        crate::npm_firewall_config::CRITICAL_VULNERABILITY_POLICY_KEY.to_string(),
-        serde_json::Value::String(profile.critical_vulnerability.as_str().to_string()),
-    );
-    policies.insert(
-        crate::npm_firewall_config::LPM_AI_SUSPICIOUS_POLICY_KEY.to_string(),
-        serde_json::Value::String(profile.lpm_ai_suspicious.as_str().to_string()),
-    );
-    serde_json::Value::Object(policies)
-}
-
+/// The keys that fold under one parent row of the policy editor and follow
+/// that parent while unset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FirewallPolicyField {
-    TrustedPublicMaliciousAdvisories,
-    LpmAiConfirmedMalware,
-    LpmAiDependencyScriptPolicy,
-    LpmAiAgentControlSurface,
-    LpmAiTelemetry,
-    CriticalVulnerability,
-    LpmAiSuspicious,
+struct FirewallPolicySection {
+    parent: NpmFirewallPolicyKey,
+    members: &'static [NpmFirewallPolicyKey],
+    noun: &'static str,
 }
 
-impl FirewallPolicyField {
-    fn action(self, profile: NpmFirewallPolicyProfile) -> NpmFirewallPolicyAction {
-        match self {
-            Self::TrustedPublicMaliciousAdvisories => profile.trusted_public_malicious_advisories,
-            Self::LpmAiConfirmedMalware => profile.lpm_ai_confirmed_malware,
-            Self::LpmAiDependencyScriptPolicy => profile.lpm_ai_dependency_script_policy,
-            Self::LpmAiAgentControlSurface => profile.lpm_ai_agent_control_surface,
-            Self::LpmAiTelemetry => profile.lpm_ai_telemetry,
-            Self::CriticalVulnerability => profile.critical_vulnerability,
-            Self::LpmAiSuspicious => profile.lpm_ai_suspicious,
-        }
-    }
-
-    fn set_action(self, profile: &mut NpmFirewallPolicyProfile, action: NpmFirewallPolicyAction) {
-        match self {
-            Self::TrustedPublicMaliciousAdvisories => {
-                profile.trusted_public_malicious_advisories = action;
-            }
-            Self::LpmAiConfirmedMalware => profile.lpm_ai_confirmed_malware = action,
-            Self::LpmAiDependencyScriptPolicy => profile.lpm_ai_dependency_script_policy = action,
-            Self::LpmAiAgentControlSurface => profile.lpm_ai_agent_control_surface = action,
-            Self::LpmAiTelemetry => profile.lpm_ai_telemetry = action,
-            Self::CriticalVulnerability => profile.critical_vulnerability = action,
-            Self::LpmAiSuspicious => profile.lpm_ai_suspicious = action,
-        }
-    }
-
-    fn default_actions(self) -> &'static [NpmFirewallPolicyAction] {
-        match self {
-            Self::TrustedPublicMaliciousAdvisories
-            | Self::LpmAiConfirmedMalware
-            | Self::LpmAiDependencyScriptPolicy
-            | Self::LpmAiAgentControlSurface
-            | Self::LpmAiTelemetry
-            | Self::CriticalVulnerability => &BLOCK_WARN_ALLOW_ACTIONS,
-            Self::LpmAiSuspicious => &WARN_ALLOW_ACTIONS,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FirewallPolicyGroup {
-    field: FirewallPolicyField,
-    title: &'static str,
-    detail: &'static str,
-}
-
-const FIREWALL_POLICY_GROUPS: [FirewallPolicyGroup; 7] = [
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::TrustedPublicMaliciousAdvisories,
-        title: "Trusted public malicious advisories",
-        detail: "OSV / OpenSSF / GHSA",
+const FIREWALL_POLICY_SECTIONS: [FirewallPolicySection; 2] = [
+    FirewallPolicySection {
+        parent: NpmFirewallPolicyKey::LpmAiConfirmedMalware,
+        members: &NpmFirewallPolicyKey::AI_MALWARE_TYPES,
+        noun: "types",
     },
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::LpmAiConfirmedMalware,
-        title: "LPM Firewall AI-confirmed malware",
-        detail: "Credential/data exfiltration, RCE, remote payload execution, persistence, dependency confusion",
-    },
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::LpmAiDependencyScriptPolicy,
-        title: "LPM Firewall dependency script approval policy",
-        detail: "Install-lifecycle code that widens the project's dependency install-script approvals without explicit approval",
-    },
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::LpmAiAgentControlSurface,
-        title: "LPM Firewall AI-agent control-surface policy",
-        detail: "Silent install-lifecycle writes into foreign or broad AI-agent control surfaces",
-    },
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::LpmAiTelemetry,
-        title: "Telemetry",
-        detail: "Packages that send usage or machine details to their publisher or an analytics service by default (default warn; choose Block to stop these installs)",
-    },
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::CriticalVulnerability,
-        title: "Critical vulnerabilities",
-        detail: "Legitimate package risk without malicious author intent",
-    },
-    FirewallPolicyGroup {
-        field: FirewallPolicyField::LpmAiSuspicious,
-        title: "LPM Firewall AI-suspicious findings",
-        detail: "AI-reviewed suspicious findings without confirmed malware intent",
+    FirewallPolicySection {
+        parent: NpmFirewallPolicyKey::LpmPolicyBlocks,
+        members: &NpmFirewallPolicyKey::POLICY_BLOCK_CATEGORIES,
+        noun: "rules",
     },
 ];
 
+fn section_with_member(key: NpmFirewallPolicyKey) -> Option<usize> {
+    FIREWALL_POLICY_SECTIONS
+        .iter()
+        .position(|section| section.members.contains(&key))
+}
+
+fn section_headed_by(key: NpmFirewallPolicyKey) -> Option<usize> {
+    FIREWALL_POLICY_SECTIONS
+        .iter()
+        .position(|section| section.parent == key)
+}
+
+/// The line under a row's title; the rows a section folds have none.
+fn policy_key_detail(key: NpmFirewallPolicyKey) -> &'static str {
+    use NpmFirewallPolicyKey as Key;
+    match key {
+        Key::TrustedPublicMaliciousAdvisories => "OSV / OpenSSF / GHSA",
+        Key::LpmAiConfirmedMalware => {
+            "Malware LPM Firewall's AI review confirmed; each type follows this unless set"
+        }
+        Key::LpmPolicyBlocks => {
+            "Blocks a review rule requires although the AI review found no malware intent"
+        }
+        Key::LpmAiDependencyScriptPolicy => {
+            "Install-lifecycle code that widens the project's dependency install-script approvals without explicit approval"
+        }
+        Key::LpmAiAgentControlSurface => {
+            "Silent install-lifecycle writes into foreign or broad AI-agent control surfaces"
+        }
+        Key::LpmAiTelemetry => {
+            "Packages that send usage or machine details to their publisher or an analytics service by default (default warn; choose Block to stop these installs)"
+        }
+        Key::CriticalVulnerability => "Legitimate package risk without malicious author intent",
+        Key::LpmAiSuspicious => "AI-reviewed suspicious findings without confirmed malware intent",
+        _ => "",
+    }
+}
+
+fn default_policy_actions(key: NpmFirewallPolicyKey) -> &'static [NpmFirewallPolicyAction] {
+    if key == NpmFirewallPolicyKey::LpmAiSuspicious {
+        &WARN_ALLOW_ACTIONS
+    } else {
+        &BLOCK_WARN_ALLOW_ACTIONS
+    }
+}
+
+/// One key of the policy editor and the choices it cycles through. A `None`
+/// choice leaves an optional key to its parent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FirewallPolicyEditorRow {
-    group: FirewallPolicyGroup,
-    action: NpmFirewallPolicyAction,
-    actions: Vec<NpmFirewallPolicyAction>,
+    key: NpmFirewallPolicyKey,
+    choice: Option<NpmFirewallPolicyAction>,
+    choices: Vec<Option<NpmFirewallPolicyAction>>,
 }
 
 impl FirewallPolicyEditorRow {
     fn new(
-        group: FirewallPolicyGroup,
-        action: NpmFirewallPolicyAction,
+        key: NpmFirewallPolicyKey,
+        choice: Option<NpmFirewallPolicyAction>,
         offered: impl IntoIterator<Item = NpmFirewallPolicyAction>,
     ) -> Self {
-        let default_actions = group.field.default_actions();
+        let default_actions = default_policy_actions(key);
         let mut actions = Vec::with_capacity(default_actions.len() + 1);
         actions.extend_from_slice(default_actions);
-        for candidate in std::iter::once(action).chain(offered) {
+        for candidate in choice.into_iter().chain(offered) {
             if !actions.contains(&candidate) {
                 insert_missing_policy_action(&mut actions, candidate);
             }
         }
+        let mut choices = Vec::with_capacity(actions.len() + 1);
+        if key.is_optional() {
+            choices.push(None);
+        }
+        choices.extend(actions.into_iter().map(Some));
         Self {
-            group,
-            action,
-            actions,
+            key,
+            choice,
+            choices,
         }
     }
 
-    fn step_action(&mut self, step: PolicyActionStep) {
+    fn step_choice(&mut self, step: PolicyActionStep) {
         let Some(current_index) = self
-            .actions
+            .choices
             .iter()
-            .position(|candidate| *candidate == self.action)
+            .position(|candidate| *candidate == self.choice)
         else {
             return;
         };
         let next_index = match step {
             PolicyActionStep::Previous => {
                 if current_index == 0 {
-                    self.actions.len() - 1
+                    self.choices.len() - 1
                 } else {
                     current_index - 1
                 }
             }
             PolicyActionStep::Next => {
                 let next = current_index + 1;
-                if next == self.actions.len() { 0 } else { next }
+                if next == self.choices.len() { 0 } else { next }
             }
         };
-        self.action = self.actions[next_index];
+        self.choice = self.choices[next_index];
     }
 }
 
@@ -638,111 +615,342 @@ fn interact_firewall_policy_editor(
     term: &mut Term,
     profiles: FirewallPolicyEditorProfiles,
 ) -> io::Result<NpmFirewallPolicyProfile> {
-    let mut rows = firewall_policy_rows(&profiles);
-    let mut cursor = 0;
+    let mut editor = FirewallPolicyEditor::new(&profiles);
     let mut previous_line_count = 0;
 
     loop {
-        let frame = format_firewall_policy_editor_frame(&rows, cursor);
+        let (height, width) = term.size();
+        let frame = editor.frame(usize::from(height), usize::from(width));
         super::editor::draw_frame(term, &frame, &mut previous_line_count)?;
 
         match term.read_key()? {
-            Key::ArrowUp | Key::Char('k') => {
-                cursor = if cursor == 0 {
-                    rows.len() - 1
-                } else {
-                    cursor - 1
-                };
-            }
-            Key::ArrowDown | Key::Char('j') => {
-                cursor += 1;
-                if cursor == rows.len() {
-                    cursor = 0;
-                }
-            }
-            Key::ArrowLeft | Key::Char('h') => {
-                rows[cursor].step_action(PolicyActionStep::Previous);
-            }
+            Key::ArrowUp | Key::Char('k') => editor.move_cursor(CursorMove::Up),
+            Key::ArrowDown | Key::Char('j') => editor.move_cursor(CursorMove::Down),
+            Key::ArrowLeft | Key::Char('h') => editor.step_choice(PolicyActionStep::Previous),
             Key::ArrowRight | Key::Char('l') | Key::Char(' ') => {
-                rows[cursor].step_action(PolicyActionStep::Next);
+                editor.step_choice(PolicyActionStep::Next);
             }
-            Key::Enter => return Ok(firewall_policy_profile_from_rows(&rows)),
+            Key::Tab => editor.toggle_section(),
+            Key::Enter => return Ok(editor.profile()),
             Key::Escape | Key::CtrlC => return Err(io::ErrorKind::Interrupted.into()),
             _ => {}
         }
     }
 }
 
-fn firewall_policy_rows(profiles: &FirewallPolicyEditorProfiles) -> Vec<FirewallPolicyEditorRow> {
-    let mut rows = Vec::with_capacity(FIREWALL_POLICY_GROUPS.len());
-    for group in FIREWALL_POLICY_GROUPS {
-        rows.push(FirewallPolicyEditorRow::new(
-            group,
-            group.field.action(profiles.current),
-            profiles
-                .offered
-                .iter()
-                .map(|profile| group.field.action(*profile)),
-        ));
-    }
-    rows
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CursorMove {
+    Up,
+    Down,
 }
 
-fn firewall_policy_profile_from_rows(rows: &[FirewallPolicyEditorRow]) -> NpmFirewallPolicyProfile {
-    let mut profile = NpmFirewallPolicyProfile::default();
-    for row in rows {
-        row.group.field.set_action(&mut profile, row.action);
-    }
-    profile
+/// The policy editor: one row per policy key, in the order `lpm config`
+/// shows them, with each section's rows folded under its parent until Tab
+/// opens it.
+#[derive(Clone, Debug)]
+struct FirewallPolicyEditor {
+    rows: Vec<FirewallPolicyEditorRow>,
+    expanded: [bool; FIREWALL_POLICY_SECTIONS.len()],
+    cursor: usize,
+    /// The first body line shown while the frame is taller than the terminal.
+    scroll: usize,
 }
 
-fn format_firewall_policy_editor_frame(rows: &[FirewallPolicyEditorRow], cursor: usize) -> String {
-    let mut frame = String::with_capacity(2_048);
-    frame.push_str(&format!(
-        "◆  {}\n",
-        FIREWALL_POLICY_EDITOR_PROMPT.cyan().bold()
-    ));
-    frame.push_str(&format!("│  {}\n", FIREWALL_POLICY_EDITOR_HELP.dimmed()));
-    frame.push_str("│\n");
-    for (index, row) in rows.iter().enumerate() {
-        let active = index == cursor;
-        let title = if active {
-            row.group.title.bold()
-        } else {
-            row.group.title.to_string()
-        };
-        let marker = if active {
-            "›".cyan().bold()
-        } else {
-            " ".to_string()
-        };
-        frame.push_str(&format!("│  {marker} {title}\n"));
-        frame.push_str(&format!("│    {}\n", row.group.detail.dimmed()));
-        frame.push_str(&format!("│    {}\n", format_policy_action_options(row)));
-        if index + 1 < rows.len() {
-            frame.push_str("│\n");
+impl FirewallPolicyEditor {
+    fn new(profiles: &FirewallPolicyEditorProfiles) -> Self {
+        let rows = crate::npm_firewall_config::POLICY_DISPLAY_ORDER
+            .into_iter()
+            .map(|key| {
+                FirewallPolicyEditorRow::new(
+                    key,
+                    profiles.current.action(key),
+                    profiles
+                        .offered
+                        .iter()
+                        .filter_map(|profile| profile.action(key)),
+                )
+            })
+            .collect();
+        Self {
+            rows,
+            expanded: [false; FIREWALL_POLICY_SECTIONS.len()],
+            cursor: 0,
+            scroll: 0,
         }
     }
-    frame.push_str("└\n");
-    frame
+
+    fn is_visible(&self, index: usize) -> bool {
+        section_with_member(self.rows[index].key).is_none_or(|section| self.expanded[section])
+    }
+
+    fn move_cursor(&mut self, direction: CursorMove) {
+        let count = self.rows.len();
+        let mut index = self.cursor;
+        loop {
+            index = match direction {
+                CursorMove::Up => (index + count - 1) % count,
+                CursorMove::Down => (index + 1) % count,
+            };
+            if self.is_visible(index) {
+                self.cursor = index;
+                return;
+            }
+        }
+    }
+
+    /// Opens or closes the section the cursor's row heads or belongs to.
+    /// Closing it from one of its rows moves the cursor to the parent row.
+    fn toggle_section(&mut self) {
+        let key = self.rows[self.cursor].key;
+        let Some(section) = section_headed_by(key).or_else(|| section_with_member(key)) else {
+            return;
+        };
+        self.expanded[section] = !self.expanded[section];
+        if !self.is_visible(self.cursor) {
+            let parent = FIREWALL_POLICY_SECTIONS[section].parent;
+            if let Some(index) = self.rows.iter().position(|row| row.key == parent) {
+                self.cursor = index;
+            }
+        }
+    }
+
+    fn step_choice(&mut self, step: PolicyActionStep) {
+        self.rows[self.cursor].step_choice(step);
+    }
+
+    fn profile(&self) -> NpmFirewallPolicyProfile {
+        let mut profile = NpmFirewallPolicyProfile::default();
+        for row in &self.rows {
+            match row.choice {
+                Some(action) => profile.set_action(row.key, action),
+                None => profile.clear_action(row.key),
+            }
+        }
+        profile
+    }
+
+    /// The editor as a terminal `height` rows tall and `width` columns wide
+    /// shows it. A frame taller than the terminal shows the part around the
+    /// cursor, since redrawing can't clear lines that scrolled away.
+    fn frame(&mut self, height: usize, width: usize) -> String {
+        let body = self.body_lines();
+        let mut frame = String::with_capacity(2_048 + body.lines.len() * 96);
+        frame.push_str(&format!(
+            "◆  {}\n",
+            FIREWALL_POLICY_EDITOR_PROMPT.cyan().bold()
+        ));
+        frame.push_str(&format!("│  {}\n", FIREWALL_POLICY_EDITOR_HELP.dimmed()));
+        frame.push_str("│\n");
+        // The prompt, help, blank and closing lines, and the row the cursor
+        // rests on after the frame.
+        let available = height.saturating_sub(5);
+        let shown = visible_body_lines(
+            &body.lines,
+            body.cursor.clone(),
+            &mut self.scroll,
+            available,
+            width,
+        );
+        let clipped = shown.start > 0 || shown.end < body.lines.len();
+        if clipped {
+            frame.push_str(if shown.start > 0 {
+                "│  ↑ more\n"
+            } else {
+                "│\n"
+            });
+        }
+        for line in &body.lines[shown.clone()] {
+            frame.push_str(line);
+            frame.push('\n');
+        }
+        if clipped {
+            frame.push_str(if shown.end < body.lines.len() {
+                "│  ↓ more\n"
+            } else {
+                "│\n"
+            });
+        }
+        frame.push_str("└\n");
+        frame
+    }
+
+    fn body_lines(&self) -> EditorBody {
+        let profile = self.profile();
+        let mut lines = Vec::with_capacity(self.rows.len() * 4);
+        let mut cursor = 0..0;
+        let mut first = true;
+        for (index, row) in self.rows.iter().enumerate() {
+            if !self.is_visible(index) {
+                continue;
+            }
+            let active = index == self.cursor;
+            let marker = if active {
+                "›".cyan().bold()
+            } else {
+                " ".to_string()
+            };
+            if let Some(section) = section_with_member(row.key) {
+                let start = lines.len();
+                lines.push(format!(
+                    "│    {marker} {}",
+                    format_member_row(row, active, member_title_width(section), &profile)
+                ));
+                if active {
+                    cursor = start..lines.len();
+                }
+                continue;
+            }
+            if !first {
+                lines.push("│".to_string());
+            }
+            first = false;
+            let start = lines.len();
+            let title = policy_key_title(row.key);
+            let title = if active {
+                title.bold()
+            } else {
+                title.to_string()
+            };
+            let summary = section_headed_by(row.key)
+                .map(|section| format!("  {}", self.section_summary(section).dimmed()))
+                .unwrap_or_default();
+            lines.push(format!("│  {marker} {title}{summary}"));
+            lines.push(format!("│    {}", policy_key_detail(row.key).dimmed()));
+            lines.push(format!("│    {}", format_row_choices(row, &profile)));
+            if active {
+                cursor = start..lines.len();
+            }
+        }
+        EditorBody { lines, cursor }
+    }
+
+    fn section_summary(&self, section: usize) -> String {
+        let members = FIREWALL_POLICY_SECTIONS[section].members;
+        let set = self
+            .rows
+            .iter()
+            .filter(|row| members.contains(&row.key) && row.choice.is_some())
+            .count();
+        let arrow = if self.expanded[section] { "▾" } else { "▸" };
+        let noun = FIREWALL_POLICY_SECTIONS[section].noun;
+        if set == 0 {
+            format!("{arrow} {} {noun}", members.len())
+        } else {
+            format!("{arrow} {} {noun} · {set} set", members.len())
+        }
+    }
 }
 
-fn format_policy_action_options(row: &FirewallPolicyEditorRow) -> String {
-    let mut rendered = String::with_capacity(48);
-    for (index, action) in row.actions.iter().enumerate() {
+struct EditorBody {
+    lines: Vec<String>,
+    /// The lines of the row the cursor is on.
+    cursor: std::ops::Range<usize>,
+}
+
+/// The body lines to show in `available` terminal rows `width` columns wide:
+/// all of them when they fit, otherwise a window that keeps the cursor's
+/// lines in view, moved from `scroll` as little as it can be, with a row
+/// above and below it for the more-lines markers.
+fn visible_body_lines(
+    lines: &[String],
+    cursor: std::ops::Range<usize>,
+    scroll: &mut usize,
+    available: usize,
+    width: usize,
+) -> std::ops::Range<usize> {
+    let heights: Vec<usize> = lines
+        .iter()
+        .map(|line| terminal_rows(line, width))
+        .collect();
+    if heights.iter().sum::<usize>() <= available {
+        *scroll = 0;
+        return 0..lines.len();
+    }
+    let capacity = available.saturating_sub(2).max(1);
+    let mut start = (*scroll).min(cursor.start);
+    let mut through_cursor: usize = heights[start..cursor.end].iter().sum();
+    while start < cursor.start && through_cursor > capacity {
+        through_cursor -= heights[start];
+        start += 1;
+    }
+    let mut end = start;
+    let mut used = 0;
+    while end < lines.len() && used + heights[end] <= capacity {
+        used += heights[end];
+        end += 1;
+    }
+    *scroll = start;
+    start..end.max(cursor.end)
+}
+
+fn terminal_rows(line: &str, width: usize) -> usize {
+    console::measure_text_width(line).saturating_sub(1) / width.max(1) + 1
+}
+
+/// The widest title among a section's rows, so their choices line up.
+fn member_title_width(section: usize) -> usize {
+    FIREWALL_POLICY_SECTIONS[section]
+        .members
+        .iter()
+        .map(|key| console::measure_text_width(policy_key_title(*key)))
+        .max()
+        .unwrap_or(0)
+}
+
+fn format_member_row(
+    row: &FirewallPolicyEditorRow,
+    active: bool,
+    title_width: usize,
+    profile: &NpmFirewallPolicyProfile,
+) -> String {
+    let title = policy_key_title(row.key);
+    let padding = " ".repeat(title_width.saturating_sub(console::measure_text_width(title)) + 2);
+    let title = if active {
+        title.bold()
+    } else {
+        title.to_string()
+    };
+    let choice = choice_label(row, row.choice, profile);
+    let choice = match (active, row.choice) {
+        (true, _) => format!("‹ {} ›", choice.cyan().bold()),
+        (false, Some(_)) => choice.bold(),
+        (false, None) => choice.dimmed(),
+    };
+    format!("{title}{padding}{choice}")
+}
+
+fn format_row_choices(row: &FirewallPolicyEditorRow, profile: &NpmFirewallPolicyProfile) -> String {
+    let mut rendered = String::with_capacity(96);
+    for (index, choice) in row.choices.iter().enumerate() {
         if index > 0 {
             rendered.push_str("  ");
         }
-        let selected = *action == row.action;
-        let symbol = if selected { "●" } else { "○" };
-        let label = policy_action_label(*action);
-        if selected {
-            rendered.push_str(&format!("{} {}", symbol.cyan(), label.bold()));
+        let label = choice_label(row, *choice, profile);
+        if *choice == row.choice {
+            rendered.push_str(&format!("{} {}", "●".cyan(), label.bold()));
         } else {
-            rendered.push_str(&format!("{symbol} {label}"));
+            rendered.push_str(&format!("○ {label}"));
         }
     }
     rendered
+}
+
+/// `choice` as the editor names it: an action, or for an optional key left
+/// unset the parent it follows and what that parent does now.
+fn choice_label(
+    row: &FirewallPolicyEditorRow,
+    choice: Option<NpmFirewallPolicyAction>,
+    profile: &NpmFirewallPolicyProfile,
+) -> String {
+    match (choice, row.key.parent()) {
+        (Some(action), _) => policy_action_label(action).to_string(),
+        (None, Some(parent)) => format!(
+            "Same as {} ({})",
+            policy_key_title(parent),
+            policy_action_label(profile.effective_action(parent))
+        ),
+        (None, None) => unreachable!("only an optional key offers to follow its parent"),
+    }
 }
 
 fn policy_action_label(action: NpmFirewallPolicyAction) -> &'static str {
@@ -756,95 +964,359 @@ fn policy_action_label(action: NpmFirewallPolicyAction) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use NpmFirewallPolicyAction::{Allow, Block, Warn};
+    use NpmFirewallPolicyKey as PolicyKey;
 
-    fn firewall_policy_rows_from_profile(
+    const TALL: usize = 500;
+    const WIDE: usize = 500;
+
+    fn editor_for(
         current: NpmFirewallPolicyProfile,
         enforced: NpmFirewallPolicyProfile,
-    ) -> Vec<FirewallPolicyEditorRow> {
-        firewall_policy_rows(&FirewallPolicyEditorProfiles {
+    ) -> FirewallPolicyEditor {
+        FirewallPolicyEditor::new(&FirewallPolicyEditorProfiles {
             current,
             offered: vec![enforced],
         })
     }
 
-    #[test]
-    fn firewall_policy_editor_frame_shows_every_policy_group_on_one_prompt() {
-        let rows = firewall_policy_rows_from_profile(
+    fn default_editor() -> FirewallPolicyEditor {
+        editor_for(
             NpmFirewallPolicyProfile::default(),
+            NpmFirewallPolicyProfile::default(),
+        )
+    }
+
+    fn plain_frame(editor: &mut FirewallPolicyEditor, height: usize, width: usize) -> String {
+        console::strip_ansi_codes(&editor.frame(height, width)).into_owned()
+    }
+
+    fn row_for(editor: &FirewallPolicyEditor, key: PolicyKey) -> &FirewallPolicyEditorRow {
+        editor
+            .rows
+            .iter()
+            .find(|row| row.key == key)
+            .expect("every policy key must have an editor row")
+    }
+
+    fn move_cursor_to(editor: &mut FirewallPolicyEditor, key: PolicyKey) {
+        for _ in 0..editor.rows.len() {
+            if editor.rows[editor.cursor].key == key {
+                return;
+            }
+            editor.move_cursor(CursorMove::Down);
+        }
+        panic!("{key:?} is not visible");
+    }
+
+    fn choices(row: &FirewallPolicyEditorRow) -> Vec<Option<NpmFirewallPolicyAction>> {
+        row.choices.clone()
+    }
+
+    #[test]
+    fn the_editor_has_a_row_for_every_policy_key() {
+        let editor = default_editor();
+
+        let keys: Vec<PolicyKey> = editor.rows.iter().map(|row| row.key).collect();
+
+        assert_eq!(keys, crate::npm_firewall_config::POLICY_DISPLAY_ORDER);
+    }
+
+    #[test]
+    fn the_editor_opens_with_every_section_folded_under_its_parent() {
+        let frame = plain_frame(&mut default_editor(), TALL, WIDE);
+
+        for title in [
+            "Trusted public malicious advisories",
+            "AI-confirmed malware  ▸ 12 types",
+            "Policy blocks  ▸ 5 rules",
+            "LPM Firewall dependency script approval policy",
+            "LPM Firewall AI-agent control-surface policy",
+            "Telemetry",
+            "Critical vulnerabilities",
+            "LPM Firewall AI-suspicious findings",
+        ] {
+            assert!(frame.contains(title), "{title}\n{frame}");
+        }
+        assert!(!frame.contains("Remote code execution"), "{frame}");
+        assert!(!frame.contains("Policy · Review rule"), "{frame}");
+        assert!(frame.contains("Tab to open or close a group"), "{frame}");
+    }
+
+    #[test]
+    fn tab_opens_a_section_and_its_unset_rows_follow_the_parent() {
+        let mut editor = default_editor();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiConfirmedMalware);
+
+        editor.toggle_section();
+        let frame = plain_frame(&mut editor, TALL, WIDE);
+
+        assert!(
+            frame.contains("AI-confirmed malware  ▾ 12 types"),
+            "{frame}"
+        );
+        for key in PolicyKey::AI_MALWARE_TYPES {
+            let line = frame
+                .lines()
+                .find(|line| line.contains(policy_key_title(key)))
+                .unwrap_or_else(|| panic!("{key:?} row is missing\n{frame}"));
+            assert!(
+                line.ends_with("Same as AI-confirmed malware (Block)"),
+                "{line}"
+            );
+        }
+        assert!(!frame.contains("Policy · Review rule"), "{frame}");
+    }
+
+    #[test]
+    fn the_site_labels_name_every_category_and_malware_type() {
+        let titles: Vec<&str> = PolicyKey::POLICY_BLOCK_CATEGORIES
+            .into_iter()
+            .chain(PolicyKey::AI_MALWARE_TYPES)
+            .map(policy_key_title)
+            .collect();
+
+        assert_eq!(
+            titles,
+            [
+                "Policy · Credential sent to publisher",
+                "Policy · Unreviewed code",
+                "Policy · Acts for publisher",
+                "Policy · Sends user data",
+                "Policy · Review rule",
+                "Remote code execution",
+                "Remote payload execution",
+                "Credential exfiltration",
+                "Data exfiltration",
+                "Install hook abuse",
+                "Protestware",
+                "Crypto miner",
+                "Typosquat",
+                "Persistence",
+                "Destructive action",
+                "Dependency confusion",
+                "Other malware",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unset_policy_category_names_the_action_it_inherits_through_policy_blocks() {
+        let mut editor = editor_for(
+            NpmFirewallPolicyProfile {
+                lpm_ai_confirmed_malware: Warn,
+                ..NpmFirewallPolicyProfile::default()
+            },
+            NpmFirewallPolicyProfile::default(),
+        );
+        move_cursor_to(&mut editor, PolicyKey::LpmPolicyBlocks);
+        editor.toggle_section();
+
+        let frame = plain_frame(&mut editor, TALL, WIDE);
+
+        assert!(
+            frame.contains(
+                "● Same as AI-confirmed malware (Warn only)  ○ Block  ○ Warn only  ○ Allow"
+            ),
+            "{frame}"
+        );
+        assert!(
+            frame
+                .lines()
+                .any(|line| line.contains("Policy · Review rule")
+                    && line.ends_with("Same as Policy blocks (Warn only)")),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn a_follow_label_tracks_the_parent_as_it_changes() {
+        let mut editor = default_editor();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiConfirmedMalware);
+        editor.toggle_section();
+
+        editor.step_choice(PolicyActionStep::Next);
+        let frame = plain_frame(&mut editor, TALL, WIDE);
+
+        assert!(
+            frame.lines().any(|line| line.contains("Typosquat")
+                && line.ends_with("Same as AI-confirmed malware (Warn only)")),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn a_category_cycles_from_following_its_parent_through_every_action() {
+        let mut editor = default_editor();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiConfirmedMalware);
+        editor.toggle_section();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiMalwareTyposquat);
+
+        let mut seen = vec![editor.rows[editor.cursor].choice];
+        for _ in 0..4 {
+            editor.step_choice(PolicyActionStep::Next);
+            seen.push(editor.rows[editor.cursor].choice);
+        }
+
+        assert_eq!(seen, [None, Some(Block), Some(Warn), Some(Allow), None]);
+        editor.step_choice(PolicyActionStep::Previous);
+        assert_eq!(editor.rows[editor.cursor].choice, Some(Allow));
+    }
+
+    #[test]
+    fn the_cursor_skips_folded_rows_and_closing_from_a_row_returns_to_its_parent() {
+        let mut editor = default_editor();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiConfirmedMalware);
+
+        editor.move_cursor(CursorMove::Down);
+        assert_eq!(editor.rows[editor.cursor].key, PolicyKey::LpmPolicyBlocks);
+
+        editor.move_cursor(CursorMove::Up);
+        editor.toggle_section();
+        editor.move_cursor(CursorMove::Down);
+        assert_eq!(
+            editor.rows[editor.cursor].key,
+            PolicyKey::LpmAiMalwareRemoteCodeExecution
+        );
+
+        editor.move_cursor(CursorMove::Down);
+        editor.toggle_section();
+        assert_eq!(
+            editor.rows[editor.cursor].key,
+            PolicyKey::LpmAiConfirmedMalware
+        );
+        assert!(!editor.expanded[0]);
+    }
+
+    #[test]
+    fn a_folded_section_counts_the_rows_set_apart_from_their_parent() {
+        let mut editor = editor_for(
+            NpmFirewallPolicyProfile {
+                lpm_ai_malware_typosquat: Some(Warn),
+                lpm_ai_malware_protestware: Some(Block),
+                ..NpmFirewallPolicyProfile::default()
+            },
             NpmFirewallPolicyProfile::default(),
         );
 
-        let frame = format_firewall_policy_editor_frame(&rows, 0);
-        let plain = console::strip_ansi_codes(&frame);
+        let frame = plain_frame(&mut editor, TALL, WIDE);
 
-        assert!(plain.contains("Trusted public malicious advisories"));
-        assert!(plain.contains("LPM Firewall AI-confirmed malware"));
-        assert!(plain.contains("LPM Firewall dependency script approval policy"));
-        assert!(plain.contains("LPM Firewall AI-agent control-surface policy"));
-        assert!(plain.contains("Telemetry"));
-        assert!(plain.contains("Critical vulnerabilities"));
-        assert!(plain.contains("LPM Firewall AI-suspicious findings"));
+        assert!(
+            frame.contains("AI-confirmed malware  ▸ 12 types · 2 set"),
+            "{frame}"
+        );
     }
 
-    fn row_for(
-        rows: &[FirewallPolicyEditorRow],
-        field: FirewallPolicyField,
-    ) -> &FirewallPolicyEditorRow {
-        rows.iter()
-            .find(|row| row.group.field == field)
-            .expect("every policy field must have an editor row")
+    #[test]
+    fn the_editor_saves_unset_rows_unset_and_set_rows_as_set() {
+        let profile = NpmFirewallPolicyProfile {
+            lpm_ai_confirmed_malware: Warn,
+            lpm_policy_unreviewed_code: Some(Allow),
+            lpm_ai_malware_typosquat: Some(Warn),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let editor = editor_for(profile, profile);
+
+        assert_eq!(editor.profile(), profile);
+        assert_eq!(editor.profile().lpm_policy_blocks, None);
+    }
+
+    #[test]
+    fn firewall_policy_editor_round_trips_every_key_through_rows() {
+        let mut profile = NpmFirewallPolicyProfile::default();
+        for (index, key) in PolicyKey::ALL.into_iter().enumerate() {
+            profile.set_action(key, [Allow, Warn, Block][index % 3]);
+        }
+
+        let editor = editor_for(profile, profile);
+
+        assert_eq!(editor.profile(), profile);
+    }
+
+    #[test]
+    fn a_frame_taller_than_the_terminal_keeps_the_cursor_row_in_view() {
+        let mut editor = default_editor();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiConfirmedMalware);
+        editor.toggle_section();
+        move_cursor_to(&mut editor, PolicyKey::LpmAiSuspicious);
+        let height = 20;
+
+        let frame = plain_frame(&mut editor, height, 200);
+
+        assert!(frame.lines().count() < height, "{frame}");
+        assert!(
+            frame.contains("› LPM Firewall AI-suspicious findings"),
+            "{frame}"
+        );
+        assert!(frame.contains("↑ more"), "{frame}");
+        assert!(frame.ends_with("└\n"), "{frame}");
+
+        editor.move_cursor(CursorMove::Down);
+        let wrapped = plain_frame(&mut editor, height, 200);
+        assert!(
+            wrapped.contains("› Trusted public malicious advisories"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("↓ more"), "{wrapped}");
+    }
+
+    #[test]
+    fn the_window_moves_only_as_far_as_the_cursor_needs() {
+        let lines: Vec<String> = (0..30).map(|index| format!("line {index}")).collect();
+        let mut scroll = 0;
+
+        assert_eq!(visible_body_lines(&lines, 3..4, &mut scroll, 12, 80), 0..10);
+        assert_eq!(
+            visible_body_lines(&lines, 12..13, &mut scroll, 12, 80),
+            3..13
+        );
+        assert_eq!(scroll, 3);
+        assert_eq!(visible_body_lines(&lines, 8..9, &mut scroll, 12, 80), 3..13);
+        assert_eq!(visible_body_lines(&lines, 1..2, &mut scroll, 12, 80), 1..11);
+        assert_eq!(visible_body_lines(&lines, 1..2, &mut scroll, 40, 80), 0..30);
+        assert_eq!(scroll, 0);
+    }
+
+    #[test]
+    fn the_window_counts_a_wrapped_line_as_the_rows_it_takes() {
+        let mut lines: Vec<String> = (0..10).map(|index| format!("line {index}")).collect();
+        lines[1] = "x".repeat(25);
+        let mut scroll = 0;
+
+        assert_eq!(visible_body_lines(&lines, 0..1, &mut scroll, 6, 10), 0..2);
     }
 
     #[test]
     fn firewall_policy_editor_places_telemetry_after_ai_agent_control_surface() {
-        let fields: Vec<FirewallPolicyField> = FIREWALL_POLICY_GROUPS
+        let order = crate::npm_firewall_config::POLICY_DISPLAY_ORDER;
+        let agent = order
             .iter()
-            .map(|group| group.field)
-            .collect();
-        let agent = fields
-            .iter()
-            .position(|field| *field == FirewallPolicyField::LpmAiAgentControlSurface)
+            .position(|key| *key == PolicyKey::LpmAiAgentControlSurface)
             .unwrap();
 
-        assert_eq!(fields[agent + 1], FirewallPolicyField::LpmAiTelemetry);
+        assert_eq!(order[agent + 1], PolicyKey::LpmAiTelemetry);
     }
 
     #[test]
     fn firewall_policy_editor_defaults_telemetry_to_warn_and_offers_block() {
-        let rows = firewall_policy_rows_from_profile(
-            NpmFirewallPolicyProfile::default(),
-            NpmFirewallPolicyProfile::default(),
-        );
-        let telemetry = row_for(&rows, FirewallPolicyField::LpmAiTelemetry);
+        let editor = default_editor();
+        let telemetry = row_for(&editor, PolicyKey::LpmAiTelemetry);
 
-        assert_eq!(
-            telemetry.actions,
-            [
-                NpmFirewallPolicyAction::Block,
-                NpmFirewallPolicyAction::Warn,
-                NpmFirewallPolicyAction::Allow,
-            ]
-        );
-        assert_eq!(telemetry.action, NpmFirewallPolicyAction::Warn);
+        assert_eq!(choices(telemetry), [Some(Block), Some(Warn), Some(Allow)]);
+        assert_eq!(telemetry.choice, Some(Warn));
     }
 
     #[test]
     fn firewall_policy_editor_defaults_dependency_script_policy_to_block() {
-        let rows = firewall_policy_rows_from_profile(
-            NpmFirewallPolicyProfile::default(),
-            NpmFirewallPolicyProfile::default(),
-        );
-        let script_policy = row_for(&rows, FirewallPolicyField::LpmAiDependencyScriptPolicy);
+        let editor = default_editor();
+        let script_policy = row_for(&editor, PolicyKey::LpmAiDependencyScriptPolicy);
 
         assert_eq!(
-            script_policy.actions,
-            [
-                NpmFirewallPolicyAction::Block,
-                NpmFirewallPolicyAction::Warn,
-                NpmFirewallPolicyAction::Allow,
-            ]
+            choices(script_policy),
+            [Some(Block), Some(Warn), Some(Allow)]
         );
-        assert_eq!(script_policy.action, NpmFirewallPolicyAction::Block);
+        assert_eq!(script_policy.choice, Some(Block));
     }
 
     #[test]
@@ -873,11 +1345,11 @@ mod tests {
             crate::npm_firewall_config::config_policy_profile(&GlobalConfig::from_table(top))
                 .unwrap();
 
-        let rows = firewall_policy_rows_from_profile(profile, profile);
+        let editor = editor_for(profile, profile);
 
         assert_eq!(
-            row_for(&rows, FirewallPolicyField::LpmAiTelemetry).action,
-            NpmFirewallPolicyAction::Block
+            row_for(&editor, PolicyKey::LpmAiTelemetry).choice,
+            Some(Block)
         );
     }
 
@@ -894,7 +1366,7 @@ mod tests {
             let config = "force-security-floor = true\n\n[firewall]\nmode = \"enforce\"\n";
             std::fs::write(&config_path, config).unwrap();
             let looser_telemetry = NpmFirewallPolicyProfile {
-                lpm_ai_telemetry: NpmFirewallPolicyAction::Warn,
+                lpm_ai_telemetry: Warn,
                 ..NpmFirewallPolicyProfile::default()
             };
 
@@ -926,11 +1398,12 @@ mod tests {
         });
     }
 
-    fn offered_suspicious_actions(
+    fn offered_choices(
         config: &str,
         local: &[(&str, &str)],
         managed: &str,
-    ) -> Vec<NpmFirewallPolicyAction> {
+        key: PolicyKey,
+    ) -> Vec<Option<NpmFirewallPolicyAction>> {
         let temp = tempfile::tempdir().unwrap();
         crate::security_approval::test_support::with_test_env(temp.path(), || {
             crate::security_approval::persist_authorized_posture(
@@ -948,40 +1421,75 @@ mod tests {
             let config_path = temp.path().join("config.toml");
             std::fs::write(&config_path, config).unwrap();
 
-            let rows = firewall_policy_rows(&read_firewall_policy_profiles(&config_path).unwrap());
+            let editor =
+                FirewallPolicyEditor::new(&read_firewall_policy_profiles(&config_path).unwrap());
 
-            row_for(&rows, FirewallPolicyField::LpmAiSuspicious)
-                .actions
-                .clone()
+            choices(row_for(&editor, key))
         })
     }
 
     #[test]
     fn the_editor_offers_the_local_action_a_save_is_measured_against() {
-        let actions = offered_suspicious_actions(
+        let choices = offered_choices(
             "[firewall]\nmode = \"enforce\"\n",
             &[("lpm_ai_suspicious", "block")],
             "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_ai_telemetry = \"block\"\n",
+            PolicyKey::LpmAiSuspicious,
         );
 
-        assert!(
-            actions.contains(&NpmFirewallPolicyAction::Block),
-            "{actions:?}"
-        );
+        assert!(choices.contains(&Some(Block)), "{choices:?}");
     }
 
     #[test]
     fn the_editor_offers_a_managed_action_that_binds_once_enforce_is_chosen() {
-        let actions = offered_suspicious_actions(
+        let choices = offered_choices(
             "[firewall]\nmode = \"monitor\"\n\n[firewall.npm.policies]\nlpm_ai_suspicious = \"warn\"\n",
             &[],
             "[firewall]\nmode = \"monitor\"\n\n[firewall.npm.policies]\nlpm_ai_suspicious = \"block\"\n",
+            PolicyKey::LpmAiSuspicious,
         );
 
-        assert!(
-            actions.contains(&NpmFirewallPolicyAction::Block),
-            "{actions:?}"
-        );
+        assert!(choices.contains(&Some(Block)), "{choices:?}");
+    }
+
+    #[test]
+    fn the_editor_opens_on_a_category_the_approved_posture_sets() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::security_approval::test_support::with_test_env(temp.path(), || {
+            crate::security_approval::persist_authorized_posture(
+                &crate::security_approval::AuthorizedPosture {
+                    firewall_mode: NpmFirewallMode::Enforce.as_str().to_string(),
+                    firewall_policies: std::collections::BTreeMap::from([
+                        ("lpm_ai_confirmed_malware".to_string(), "allow".to_string()),
+                        ("lpm_ai_malware_typosquat".to_string(), "block".to_string()),
+                    ]),
+                    ..crate::security_approval::AuthorizedPosture::default()
+                },
+            )
+            .unwrap();
+            let config_path = temp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_ai_confirmed_malware = \"allow\"\n",
+            )
+            .unwrap();
+
+            let editor =
+                FirewallPolicyEditor::new(&read_firewall_policy_profiles(&config_path).unwrap());
+
+            assert_eq!(
+                row_for(&editor, PolicyKey::LpmAiConfirmedMalware).choice,
+                Some(Allow)
+            );
+            assert_eq!(
+                row_for(&editor, PolicyKey::LpmAiMalwareTyposquat).choice,
+                Some(Block)
+            );
+            assert_eq!(
+                row_for(&editor, PolicyKey::LpmAiMalwareProtestware).choice,
+                None
+            );
+        });
     }
 
     #[test]
@@ -1003,103 +1511,93 @@ mod tests {
     #[test]
     fn every_editor_row_offers_the_action_installs_enforce() {
         let current = NpmFirewallPolicyProfile {
-            lpm_ai_suspicious: NpmFirewallPolicyAction::Warn,
+            lpm_ai_suspicious: Warn,
             ..NpmFirewallPolicyProfile::default()
         };
         let enforced = NpmFirewallPolicyProfile {
-            lpm_ai_suspicious: NpmFirewallPolicyAction::Block,
+            lpm_ai_suspicious: Block,
             ..NpmFirewallPolicyProfile::default()
         };
 
-        let rows = firewall_policy_rows_from_profile(current, enforced);
+        let editor = editor_for(current, enforced);
 
-        let suspicious = row_for(&rows, FirewallPolicyField::LpmAiSuspicious);
-        assert_eq!(suspicious.action, NpmFirewallPolicyAction::Warn);
+        let suspicious = row_for(&editor, PolicyKey::LpmAiSuspicious);
+        assert_eq!(suspicious.choice, Some(Warn));
         assert!(
-            suspicious.actions.contains(&NpmFirewallPolicyAction::Block),
+            suspicious.choices.contains(&Some(Block)),
             "{:?}",
-            suspicious.actions
+            suspicious.choices
         );
-    }
-
-    #[test]
-    fn firewall_policy_editor_round_trips_every_field_through_rows() {
-        let profile = NpmFirewallPolicyProfile {
-            trusted_public_malicious_advisories: NpmFirewallPolicyAction::Warn,
-            lpm_ai_confirmed_malware: NpmFirewallPolicyAction::Warn,
-            lpm_ai_dependency_script_policy: NpmFirewallPolicyAction::Allow,
-            lpm_ai_agent_control_surface: NpmFirewallPolicyAction::Block,
-            lpm_ai_telemetry: NpmFirewallPolicyAction::Block,
-            lpm_ai_suspicious: NpmFirewallPolicyAction::Allow,
-            critical_vulnerability: NpmFirewallPolicyAction::Block,
-        };
-
-        let rows = firewall_policy_rows_from_profile(profile, profile);
-
-        assert_eq!(firewall_policy_profile_from_rows(&rows), profile);
     }
 
     #[test]
     fn firewall_policy_editor_orders_critical_vulnerability_actions_like_blocking_groups() {
-        let rows = firewall_policy_rows_from_profile(
-            NpmFirewallPolicyProfile::default(),
-            NpmFirewallPolicyProfile::default(),
-        );
-        let critical = rows
-            .iter()
-            .find(|row| row.group.field == FirewallPolicyField::CriticalVulnerability)
-            .expect("critical vulnerability row must exist");
+        let editor = default_editor();
+        let critical = row_for(&editor, PolicyKey::CriticalVulnerability);
 
-        assert_eq!(
-            critical.actions,
-            [
-                NpmFirewallPolicyAction::Block,
-                NpmFirewallPolicyAction::Warn,
-                NpmFirewallPolicyAction::Allow,
-            ]
-        );
-        assert_eq!(critical.action, NpmFirewallPolicyAction::Warn);
+        assert_eq!(choices(critical), [Some(Block), Some(Warn), Some(Allow)]);
+        assert_eq!(critical.choice, Some(Warn));
     }
 
     #[test]
     fn firewall_policy_editor_defaults_ai_agent_control_surface_to_warn() {
-        let rows = firewall_policy_rows_from_profile(
-            NpmFirewallPolicyProfile::default(),
-            NpmFirewallPolicyProfile::default(),
-        );
-        let ai_agent = rows
-            .iter()
-            .find(|row| row.group.field == FirewallPolicyField::LpmAiAgentControlSurface)
-            .expect("AI-agent control-surface row must exist");
+        let editor = default_editor();
+        let ai_agent = row_for(&editor, PolicyKey::LpmAiAgentControlSurface);
 
-        assert_eq!(
-            ai_agent.actions,
-            [
-                NpmFirewallPolicyAction::Block,
-                NpmFirewallPolicyAction::Warn,
-                NpmFirewallPolicyAction::Allow,
-            ]
-        );
-        assert_eq!(ai_agent.action, NpmFirewallPolicyAction::Warn);
+        assert_eq!(choices(ai_agent), [Some(Block), Some(Warn), Some(Allow)]);
+        assert_eq!(ai_agent.choice, Some(Warn));
     }
 
     #[test]
     fn firewall_policy_editor_preserves_manual_ai_suspicious_block_action() {
         let manual_block = NpmFirewallPolicyProfile {
-            lpm_ai_suspicious: NpmFirewallPolicyAction::Block,
+            lpm_ai_suspicious: Block,
             ..NpmFirewallPolicyProfile::default()
         };
-        let rows = firewall_policy_rows_from_profile(manual_block, manual_block);
-        let ai_suspicious = rows
-            .iter()
-            .find(|row| row.group.field == FirewallPolicyField::LpmAiSuspicious)
-            .expect("AI-suspicious row must exist");
 
-        assert_eq!(ai_suspicious.action, NpmFirewallPolicyAction::Block);
-        assert!(
-            ai_suspicious
-                .actions
-                .contains(&NpmFirewallPolicyAction::Block)
+        let editor = editor_for(manual_block, manual_block);
+
+        let ai_suspicious = row_for(&editor, PolicyKey::LpmAiSuspicious);
+        assert_eq!(ai_suspicious.choice, Some(Block));
+        assert!(ai_suspicious.choices.contains(&Some(Block)));
+    }
+
+    #[test]
+    fn saving_a_profile_writes_the_categories_it_sets_and_drops_the_rest() {
+        let mut config = GlobalConfig::from_table(
+            toml::from_str(
+                "[firewall.npm.policies]\nlpm_ai_malware_typosquat = \"allow\"\nlpm_policy_blocks = \"warn\"\nstatic_only_suspicious = \"allow\"\n",
+            )
+            .unwrap(),
+        );
+        let profile = NpmFirewallPolicyProfile {
+            lpm_policy_review_rule: Some(Block),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        persist_firewall_policy_profile_in_config_value(&mut config, profile).unwrap();
+
+        let policies = crate::npm_firewall_config::firewall_policy_table(config.table())
+            .unwrap()
+            .unwrap();
+        let mut keys: Vec<&str> = policies.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "critical_vulnerability",
+                "lpm_ai_agent_control_surface",
+                "lpm_ai_confirmed_malware",
+                "lpm_ai_dependency_script_policy",
+                "lpm_ai_suspicious",
+                "lpm_ai_telemetry",
+                "lpm_policy_review_rule",
+                "trusted_public_malicious_advisories",
+            ]
+        );
+        assert_eq!(
+            crate::npm_firewall_config::parse_policy_table(policies).unwrap(),
+            profile
         );
     }
 
@@ -1149,7 +1647,7 @@ mod tests {
     fn default_enforce_policy_persists_to_replace_an_approved_custom_profile() {
         let cfg = toml::Value::Table(toml::map::Map::new());
         let approved = NpmFirewallPolicyProfile {
-            lpm_ai_confirmed_malware: NpmFirewallPolicyAction::Allow,
+            lpm_ai_confirmed_malware: Allow,
             ..NpmFirewallPolicyProfile::default()
         };
 

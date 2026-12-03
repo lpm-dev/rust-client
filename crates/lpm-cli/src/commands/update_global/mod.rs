@@ -1573,6 +1573,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_update_calls_a_policy_block_a_policy_block_and_not_malware() {
+        let mut error = firewall_block(lpm_common::NpmFirewallBlockSource::Preflight);
+        let LpmError::NpmFirewallBlocked(blocked) = &mut error else {
+            unreachable!("firewall_block builds a firewall block");
+        };
+        let package = &mut blocked.packages[0];
+        package.verdict = "malicious".into();
+        package.policy_group = Some("lpm_policy_acts_for_publisher".into());
+        package.block_class = Some("malware".into());
+        package.bypassable = false;
+
+        let text = plain_detail_lines(&UpdateFailure::from_error(&error)).join("\n");
+
+        assert!(
+            text.contains(
+                "agent-tool@2.0.0 is a policy block (Policy · Acts for publisher), not malware"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("flagged as malware"), "{text}");
+    }
+
+    #[test]
     fn a_registrys_404_reads_as_not_found_with_its_message() {
         let answer = lpm_common::RegistryHttpError {
             status: 404,

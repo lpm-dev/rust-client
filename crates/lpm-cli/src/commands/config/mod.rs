@@ -42,14 +42,14 @@ use wizards::{
     SANDBOX_MODE_VALUES, SCRIPT_POLICY_KEY, SCRIPT_POLICY_VALUES, SIGNATURES_KEY,
     SIGSTORE_AVAILABILITY_VALUES, SIGSTORE_SCOPE_VALUES, SIGSTORE_VERIFY_VALUES, SKILL_SETTINGS,
     TRIAGE_ADVISOR_KEY, TRIAGE_ADVISOR_VALUES, TRUST_POLICY_VALUES, apply_firewall_mode,
-    apply_sandbox_mode, apply_sigstore_assignment, format_bool_enabled,
-    format_current_firewall_mode, format_current_integrity_policy, format_current_release_age,
-    format_current_skill_settings, format_current_typosquat_guard, format_socket_settings,
-    parse_config_bool, parse_firewall_mode_selection, parse_integrity_policy_selection,
-    parse_sigstore_assignment, parse_typosquat_guard_selection, persist_skill_settings,
-    persist_socket_firewall, read_skill_settings, read_socket_settings, read_string_value,
-    run_firewall_wizard, run_integrations_menu, run_integrity_wizard, run_lpm_dev_wizard,
-    run_lpm_insights_wizard, run_lpm_skills_wizard, run_npm_skills_wizard,
+    apply_firewall_policy_setting, apply_sandbox_mode, apply_sigstore_assignment,
+    format_bool_enabled, format_current_firewall_mode, format_current_integrity_policy,
+    format_current_release_age, format_current_skill_settings, format_current_typosquat_guard,
+    format_socket_settings, parse_config_bool, parse_firewall_mode_selection,
+    parse_integrity_policy_selection, parse_sigstore_assignment, parse_typosquat_guard_selection,
+    persist_skill_settings, persist_socket_firewall, read_skill_settings, read_socket_settings,
+    read_string_value, run_firewall_wizard, run_integrations_menu, run_integrity_wizard,
+    run_lpm_dev_wizard, run_lpm_insights_wizard, run_lpm_skills_wizard, run_npm_skills_wizard,
     run_release_age_configuration_wizard, run_release_age_policy_wizard, run_release_age_wizard,
     run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard, run_sigstore_wizard,
     run_skills_wizard, run_socket_wizard, run_source_analysis_wizard, run_triage_wizard,
@@ -74,6 +74,10 @@ enum GenericSetTarget {
     SocketFirewall,
     /// The `[socket]` table itself, which holds the Socket.dev settings.
     SocketSection,
+    /// A `[firewall.npm.policies]` key.
+    FirewallPolicy(lpm_registry::client::NpmFirewallPolicyKey),
+    /// A key under `firewall.npm.policies` this LPM doesn't know.
+    UnknownFirewallPolicy,
     UnsupportedNested,
 }
 
@@ -100,6 +104,27 @@ fn remove_lpm_dev_skills_setting(table: &mut toml::value::Table) -> bool {
     existed
 }
 
+const FIREWALL_POLICY_SETTING_PREFIX: &str = "firewall.npm.policies.";
+
+fn invalid_firewall_policy_value(
+    key: &str,
+    value: &str,
+    policy_key: lpm_registry::client::NpmFirewallPolicyKey,
+) -> LpmError {
+    let follow_hint = policy_key
+        .parent()
+        .map(|parent| {
+            format!(
+                ". To make it follow `{}` again, run `lpm config delete {key}`",
+                parent.as_str()
+            )
+        })
+        .unwrap_or_default();
+    LpmError::Config(format!(
+        "invalid `{key}` value `{value}`; must be one of: allow | warn | block{follow_hint}"
+    ))
+}
+
 fn generic_set_target(key: &str) -> GenericSetTarget {
     match key {
         crate::commands::release_age_exclude::USER_KEY => GenericSetTarget::ReleaseAgeExcludeList,
@@ -113,6 +138,15 @@ fn generic_set_target(key: &str) -> GenericSetTarget {
         crate::socket_config::FIREWALL_SETTING => GenericSetTarget::SocketFirewall,
         crate::socket_config::SOCKET_TABLE => GenericSetTarget::SocketSection,
         "policy" | "tunnel" => GenericSetTarget::UnsupportedNested,
+        _ if let Some(policy_key) = key
+            .strip_prefix(FIREWALL_POLICY_SETTING_PREFIX)
+            .and_then(lpm_registry::client::NpmFirewallPolicyKey::parse) =>
+        {
+            GenericSetTarget::FirewallPolicy(policy_key)
+        }
+        _ if key.starts_with(FIREWALL_POLICY_SETTING_PREFIX) => {
+            GenericSetTarget::UnknownFirewallPolicy
+        }
         _ if key.contains('.') => GenericSetTarget::UnsupportedNested,
         _ => GenericSetTarget::Scalar,
     }
@@ -387,6 +421,32 @@ pub async fn run(
                         json_output,
                     );
                     return Ok(());
+                }
+                GenericSetTarget::FirewallPolicy(policy_key) => {
+                    let action = lpm_registry::client::NpmFirewallPolicyAction::parse(value)
+                        .ok_or_else(|| invalid_firewall_policy_value(key, value, policy_key))?;
+                    apply_firewall_policy_setting(
+                        &config_path,
+                        policy_key,
+                        action,
+                        json_output,
+                        &format!("lpm config set {key} {}", action.as_str()),
+                    )
+                    .await?;
+                    announce_generic_set(
+                        key,
+                        action.as_str(),
+                        serde_json::json!(action.as_str()),
+                        json_output,
+                    );
+                    return Ok(());
+                }
+                GenericSetTarget::UnknownFirewallPolicy => {
+                    return Err(LpmError::Config(format!(
+                        "unknown `{}` key `{}`; `lpm config list` shows every policy key",
+                        crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+                        &key[FIREWALL_POLICY_SETTING_PREFIX.len()..],
+                    )));
                 }
                 GenericSetTarget::SkillsSection => {
                     return Err(LpmError::Config(format!(
