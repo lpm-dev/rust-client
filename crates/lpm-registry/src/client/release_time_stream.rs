@@ -19,7 +19,7 @@ const MAX_PLATFORM_FIELD_CAPTURE_BYTES: usize = 64 * 1024;
 
 pub(super) const SUFFIX_RANGE_MIN_VERSIONS: usize = 20;
 const SUFFIX_RANGE_MIN_BYTES: usize = 64 * 1024;
-const SUFFIX_RANGE_MAX_BYTES: usize = 1024 * 1024;
+pub(super) const SUFFIX_RANGE_MAX_BYTES: usize = 1024 * 1024;
 const SUFFIX_RANGE_BYTES_PER_VERSION: usize = 64;
 const SUFFIX_RANGE_OVERHEAD_BYTES: usize = 96 * 1024;
 
@@ -97,10 +97,25 @@ impl<'de> serde::Deserialize<'de> for SuffixTailDoc {
 ///   match inside a string such as `"readme"`).
 /// - `time["modified"]` must match `expected_modified` from the abbreviated doc.
 /// - Every version key in `known_versions` must be present in `time`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn extract_verified_time_from_packument_suffix(
     raw_suffix: &[u8],
     starts_at_zero: bool,
     expected_modified: &str,
+    known_versions: &[&str],
+) -> Option<HashMap<String, String>> {
+    extract_verified_time_from_packument_suffix_with_optional_modified(
+        raw_suffix,
+        starts_at_zero,
+        Some(expected_modified),
+        known_versions,
+    )
+}
+
+pub(super) fn extract_verified_time_from_packument_suffix_with_optional_modified(
+    raw_suffix: &[u8],
+    starts_at_zero: bool,
+    expected_modified: Option<&str>,
     known_versions: &[&str],
 ) -> Option<HashMap<String, String>> {
     if known_versions.is_empty() || raw_suffix.is_empty() {
@@ -170,10 +185,22 @@ pub(super) fn extract_verified_time_from_packument_suffix(
         let Some(time) = doc.time else {
             continue;
         };
-        if time.get("modified").map(String::as_str) != Some(expected_modified) {
-            continue;
+        match expected_modified {
+            Some(expected) => {
+                if time.get("modified").map(String::as_str) != Some(expected) {
+                    continue;
+                }
+            }
+            None => {
+                if !time.get("modified").is_some_and(|value| !value.is_empty()) {
+                    continue;
+                }
+            }
         }
-        if !known_versions.iter().all(|ver| time.contains_key(*ver)) {
+        if !known_versions
+            .iter()
+            .all(|ver| time.get(*ver).is_some_and(|value| !value.is_empty()))
+        {
             continue;
         }
         return Some(time);
@@ -1512,6 +1539,41 @@ mod tests {
         assert!(
             extract_verified_time_from_packument_suffix(&with_bom, true, modified, &["1.0.0"])
                 .is_some()
+        );
+
+        // Optional modified mode (used when no abbreviated packument was fetched)
+        // still requires a non-empty top-level `modified` and every requested version.
+        let extracted_optional =
+            extract_verified_time_from_packument_suffix_with_optional_modified(
+                tail,
+                false,
+                None,
+                &["5.4.21"],
+            )
+            .expect("optional modified should accept valid top-level time map");
+        assert_eq!(
+            extracted_optional.get("5.4.21").map(String::as_str),
+            Some("2025-10-20T00:00:00.000Z")
+        );
+        assert!(
+            extract_verified_time_from_packument_suffix_with_optional_modified(
+                br#"{"time":{"modified":"","1.0.0":"2025-01-01T00:00:00.000Z"}}"#,
+                true,
+                None,
+                &["1.0.0"],
+            )
+            .is_none(),
+            "empty modified timestamp must be rejected"
+        );
+        assert!(
+            extract_verified_time_from_packument_suffix_with_optional_modified(
+                br#"{"time":{"1.0.0":"2025-01-01T00:00:00.000Z"}}"#,
+                true,
+                None,
+                &["1.0.0"],
+            )
+            .is_none(),
+            "missing modified timestamp must be rejected"
         );
 
         // Content-Range validation.

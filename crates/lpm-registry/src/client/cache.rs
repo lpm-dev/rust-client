@@ -122,7 +122,9 @@ pub(super) fn reserve_pending_metadata_cache_bytes(
     Arc::clone(budget).try_acquire_many_owned(permits).ok()
 }
 
-fn remaining_cache_freshness(modified: std::time::SystemTime) -> Option<std::time::Duration> {
+pub(super) fn remaining_cache_freshness(
+    modified: std::time::SystemTime,
+) -> Option<std::time::Duration> {
     let remaining = modified.duration_since(std::time::SystemTime::now()).ok()?;
     (!remaining.is_zero()).then_some(remaining)
 }
@@ -1364,7 +1366,7 @@ impl RegistryClient {
         Some((entry.value, entry.etag))
     }
 
-    fn read_metadata_cache_path_entry_as<T: serde::de::DeserializeOwned>(
+    pub(super) fn read_metadata_cache_path_entry_as<T: serde::de::DeserializeOwned>(
         path: &std::path::Path,
     ) -> Option<MetadataCacheEntry<T>> {
         let mut entry = open_metadata_cache_entry(path)?;
