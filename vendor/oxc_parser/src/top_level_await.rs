@@ -332,6 +332,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         } = first_parse;
         let (first, end) = (&checkpoints[0], &checkpoints[checkpoints.len() - 1]);
 
+        // Going back to `first` reads nothing again before resuming at `end`
+        self.lexer.set_resume_frontier(Some(end.parser.lexer()));
         self.rewind_to_statement(first, statements, first_statement);
         self.set_await_context(false);
         if lexer_error_copied {
@@ -362,6 +364,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         // Its token is `Eof` or `Undetermined`, which `finalize_tokens` expects to be the last
         // token, unless there is a fatal error, which discards the tokens.
         self.resume_at(end);
+        self.lexer.set_resume_frontier(None);
     }
 
     /// Whether parsing since `checkpoint` had errors other than deferred errors, which depend on
@@ -424,6 +427,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         // The first parse stopped at the start of the statement after the last checkpoint
         checkpoints.push(self.statement_checkpoint());
         let end_index = checkpoints.len() - 1;
+        // Only the statements parsed again are read again; the source between them is skipped.
+        self.lexer.set_resume_frontier(Some(checkpoints[end_index].parser.lexer()));
         let checkpoint = |index: usize| &checkpoints[index];
         let first_statement = statements.len() - end_index;
 
@@ -513,6 +518,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 self.state.cover_initialized_name.entry(start).or_insert(cover);
             }
         }
+        self.lexer.set_resume_frontier(None);
     }
 
     /// Move the output of the first parse after `first` out of the parser.

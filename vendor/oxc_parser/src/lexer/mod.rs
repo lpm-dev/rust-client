@@ -161,6 +161,11 @@ pub struct Lexer<'a, C: Config> {
     /// A rewind left the lexer having read more beyond its position than
     /// `speculation_limit` allows.
     speculation_budget_exhausted: bool,
+
+    /// Where the first parse of top-level statements resumes while some of them are parsed
+    /// again as a module, or `0`. The source between the position and there is skipped over
+    /// afterwards, not read again, so it costs nothing until it is read.
+    resume_frontier: u32,
 }
 
 impl<'a, C: Config> Lexer<'a, C> {
@@ -212,6 +217,7 @@ impl<'a, C: Config> Lexer<'a, C> {
             speculation_limit: u64::MAX,
             stop_below: Cell::new(0),
             speculation_budget_exhausted: false,
+            resume_frontier: 0,
         }
     }
 
@@ -334,11 +340,22 @@ impl<'a, C: Config> Lexer<'a, C> {
         }
     }
 
-    /// Bytes the lexer has read beyond its current position: those it read
-    /// and then rewound over, less those it skipped without reading. In all
-    /// it has read at most its position plus this many bytes.
+    /// Bytes the lexer has read beyond its current position, or beyond `resume_frontier` while
+    /// that is ahead of it: those it read and then rewound over, less those it skipped without
+    /// reading and those it will skip over to the frontier. In all it has read at most the
+    /// larger of its position and the frontier plus this many bytes.
     fn bytes_read_ahead(&self) -> u64 {
-        self.bytes_rewound.saturating_sub(self.bytes_skipped)
+        let skipped_to_frontier = self.resume_frontier.saturating_sub(self.offset());
+        self.bytes_rewound
+            .saturating_sub(self.bytes_skipped)
+            .saturating_sub(u64::from(skipped_to_frontier))
+    }
+
+    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`, or has resumed
+    /// for `None`.
+    pub(crate) fn set_resume_frontier(&mut self, checkpoint: Option<&LexerCheckpoint<'a>>) {
+        self.resume_frontier =
+            checkpoint.map_or(0, |checkpoint| self.source.offset_of(checkpoint.source_position));
     }
 
     pub fn peek_token(&mut self) -> Token {

@@ -108,7 +108,12 @@ Speculation budget:
   source. Resuming the first parse of top-level statements after parsing
   some of them again as a module moves it both ways, and it counts those
   moves the same way. Their difference is what it has read beyond its
-  position, so in all it has read at most its position plus that. The counts change only in
+  position, so in all it has read at most its position plus that. While
+  top-level statements are parsed again, the source between the position
+  and where the first parse resumes (`resume_frontier`) is subtracted too:
+  going back to a statement parsed again, or to put the first parse back,
+  reads none of what lies between again, and charging it stopped valid
+  files of a little over 32 KiB that start with `await(0);`. The counts change only in
   rewinds and skips, and the lexer compares them with the budget at every
   rewind, so a parse pays nothing for them per token. Going past the budget
   stops the parse at the next token it reads, the same way the floor does,

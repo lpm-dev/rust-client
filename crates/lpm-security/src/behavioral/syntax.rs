@@ -1872,6 +1872,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_skipped_over_after_top_level_statements_are_parsed_again_costs_no_speculation_budget()
+    {
+        // Parsing top-level statements again as a module moves back to the
+        // first one with an `await` identifier and on to where the first
+        // parse stopped, over source it doesn't read again.
+        let filler = "var x = 1;\n".repeat(4_000);
+        for (source, filename) in [
+            // Errors and no module syntax: every statement is parsed again as
+            // a module, which fails too, and the first parse is put back.
+            (
+                format!("await(0);\nasync function f() {{}}\n{filler}({{a = 1}});\n"),
+                "index.js",
+            ),
+            // Module syntax at the end: only `await(0);` is parsed again.
+            (
+                format!(
+                    "await(0);\n{}export {{}};\n",
+                    "async<A, B>(1);\n".repeat(2_500)
+                ),
+                "index.ts",
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let parsed = Parser::new(
+                &allocator,
+                &source,
+                SourceType::from_path(filename).unwrap(),
+            )
+            .with_options(ParseOptions {
+                speculation_budget: parse_speculation_budget(&source),
+                ..ParseOptions::default()
+            })
+            .parse();
+            assert!(
+                !parsed.speculation_budget_exhausted,
+                "{filename}: fatal error {}",
+                parsed.fatal_error
+            );
+        }
+    }
+
     /// Visits `source` with the floor `room` bytes below where the visit
     /// starts, on a stack deep enough to parse it, and returns whether the
     /// visitor stopped at the floor and whether it unwound.

