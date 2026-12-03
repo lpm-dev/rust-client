@@ -347,20 +347,18 @@ mod tests {
 
     #[tokio::test]
     async fn replay_keeps_a_non_ascii_header_value_byte_for_byte() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         const NON_ASCII_COOKIE: &str = "name=Jürgen; city=Köln";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0_u8; 4096];
-            let read = stream.read(&mut request).await.unwrap();
+            let request = crate::read_request_head(&mut stream).await;
             stream
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
-            request.truncate(read);
             request
         });
         let captured = CapturedWebhook {
@@ -406,8 +404,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_rejects_a_header_value_with_a_control_character() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = CapturedWebhook {
+            id: "replay-control-character".into(),
+            timestamp: lpm_common::Timestamp::now().to_rfc3339(),
+            method: "POST".into(),
+            path: "/hooks/stripe".into(),
+            request_headers: std::collections::HashMap::from([(
+                "x-note".to_string(),
+                "line\r\nx-injected: 1".to_string(),
+            )]),
+            request_body: br#"{"id":"evt_1"}"#.to_vec(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: vec![],
+            duration_ms: 0,
+            provider: None,
+            summary: String::new(),
+            signature_diagnostic: None,
+            auto_acked: false,
+            response_body_incomplete: false,
+        };
+        let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, port);
+
+        let error = replay_webhook(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &captured,
+            &target,
+        )
+        .await
+        .expect_err("a header value with CR LF must not be replayed");
+
+        assert!(error.to_string().contains("replay failed"), "{error}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "nothing may reach the local server"
+        );
+    }
+
+    #[tokio::test]
     async fn port_only_replay_reaches_a_server_listening_only_on_ipv6_loopback() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let (listener, port, _refused) = loop {
             let listener = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
@@ -424,15 +465,14 @@ mod tests {
         };
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0_u8; 4096];
-            let read = stream.read(&mut request).await.unwrap();
+            let request = crate::read_request_head(&mut stream).await;
             stream
                 .write_all(
                     b"HTTP/1.1 202 Accepted\r\nContent-Length: 4\r\nConnection: close\r\n\r\nv6ok",
                 )
                 .await
                 .unwrap();
-            String::from_utf8_lossy(&request[..read]).into_owned()
+            String::from_utf8_lossy(&request).into_owned()
         });
         let captured = CapturedWebhook {
             id: "replay-ipv6".into(),

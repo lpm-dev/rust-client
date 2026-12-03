@@ -2554,6 +2554,52 @@ async fn http_redirect_rewrites_registered_host_to_https_without_open_redirect()
     redirect.shutdown();
 }
 
+#[tokio::test]
+async fn http_redirect_percent_encodes_a_raw_utf8_request_target() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
+    registry
+        .write()
+        .unwrap()
+        .register_routes(123, vec![route("app.localhost", 3000)])
+        .unwrap();
+    let redirect = start_http_redirect(Arc::clone(&registry), 0, 9443)
+        .await
+        .unwrap();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port()))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            "GET /café?city=Köln%20Süd HTTP/1.1\r\nHost: app.localhost\r\nConnection: close\r\n\r\n"
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let response = String::from_utf8_lossy(&response);
+
+    assert!(response.starts_with("HTTP/1.1 307 "), "{response}");
+    let location = response.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("location").then(|| value.trim())
+    });
+    assert_eq!(
+        location,
+        Some("https://app.localhost:9443/caf%C3%A9?city=K%C3%B6ln%20S%C3%BCd"),
+        "{response}"
+    );
+    redirect.shutdown();
+}
+
 #[cfg(all(unix, debug_assertions))]
 #[tokio::test]
 async fn tls_proxy_routes_registered_host_to_upstream_and_marks_https() {

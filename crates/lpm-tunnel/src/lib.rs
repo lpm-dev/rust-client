@@ -24,6 +24,27 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Read a request from `stream` through the blank line that ends its head,
+/// however the bytes arrive.
+#[cfg(test)]
+pub(crate) async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
+                .await
+                .expect("the request head arrives in time")
+                .unwrap();
+        assert!(read > 0, "the connection closed inside the request head");
+        head.extend_from_slice(&chunk[..read]);
+        assert!(head.len() <= 64 * 1024, "the request head is too long");
+    }
+    head
+}
+
 pub use relay::{resolve_relay_url, resolve_relay_url_from_config_value};
 
 pub(crate) fn validate_forward_target(

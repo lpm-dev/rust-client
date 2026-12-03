@@ -2077,6 +2077,68 @@ async fn upload_publish_tarball_states_storage_s_refusal_without_retrying() {
 }
 
 #[tokio::test]
+async fn upload_publish_tarball_sends_a_non_ascii_header_value_byte_for_byte() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut upload = publish_upload(&server.uri());
+    upload
+        .upload_headers
+        .insert("x-amz-meta-label".into(), "Jürgen".into());
+
+    RegistryClient::new()
+        .with_base_url(server.uri())
+        .upload_publish_tarball(&upload, &Arc::new(vec![1, 2, 3]))
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("x-amz-meta-label")
+            .map(|value| value.as_bytes()),
+        Some("Jürgen".as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn upload_publish_tarball_refuses_a_header_value_with_a_control_character() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let mut upload = publish_upload(&server.uri());
+    upload
+        .upload_headers
+        .insert("x-amz-meta-label".into(), "a\r\nx-injected: 1".into());
+
+    let error = RegistryClient::new()
+        .with_base_url(server.uri())
+        .upload_publish_tarball(&upload, &Arc::new(vec![1, 2, 3]))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("tarball upload header that isn't valid: x-amz-meta-label"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn upload_publish_tarball_refuses_a_header_it_would_not_send() {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};

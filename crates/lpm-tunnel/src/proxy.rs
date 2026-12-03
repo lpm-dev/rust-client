@@ -1479,19 +1479,17 @@ mod tests {
 
     #[tokio::test]
     async fn forwarded_request_keeps_a_non_ascii_header_value_byte_for_byte() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = vec![0_u8; 4096];
-            let read = socket.read(&mut request).await.unwrap();
+            let request = crate::read_request_head(&mut socket).await;
             socket
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
-            request.truncate(read);
             request
         });
         let request = ServerMessage::HttpRequest {

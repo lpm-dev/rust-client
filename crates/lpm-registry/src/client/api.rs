@@ -658,11 +658,14 @@ impl RegistryClient {
                         lpm_common::sanitize_terminal_inline(name)
                     ))
                 })?;
-            let value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
-                LpmError::Registry(format!(
-                    "the Registry gave a tarball upload header that isn't valid: {name}"
-                ))
-            })?;
+            // Signed header values may carry opaque non-ASCII bytes (RFC 9110 section 5.5),
+            // which `http`'s string conversions reject.
+            let value =
+                reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
+                    LpmError::Registry(format!(
+                        "the Registry gave a tarball upload header that isn't valid: {name}"
+                    ))
+                })?;
             headers.insert(header, value);
         }
         let client = self.http.for_transfer_url(url.as_str()).await?;
