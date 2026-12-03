@@ -507,7 +507,9 @@ pub(crate) fn discard_private_directory(directory: Dir) -> std::io::Result<()> {
             "private transaction directory is not empty",
         ));
     }
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     let deleted = unsafe {
         // SAFETY: the retained directory handle has DELETE access and `disposition` is a valid,
         // fixed-size FILE_DISPOSITION_INFO that remains alive for the synchronous call.
@@ -672,7 +674,7 @@ fn publish_windows_handle_noreplace(
     unsafe {
         // SAFETY: storage is aligned and sized for the variable-length rename record. Both
         // directory handles remain open and the relative UTF-16 name is copied in full.
-        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).Anonymous.ReplaceIfExists = u8::from(false);
         (*info).RootDirectory = destination_parent.as_raw_handle();
         (*info).FileNameLength = file_name_bytes;
         std::ptr::copy_nonoverlapping(

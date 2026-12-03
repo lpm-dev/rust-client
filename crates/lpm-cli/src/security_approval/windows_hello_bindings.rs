@@ -1,25 +1,18 @@
-#[inline]
-pub unsafe fn GetConsoleWindow() -> HWND {
-    windows_core::link!("kernel32.dll" "system" fn GetConsoleWindow() -> HWND);
-    unsafe { GetConsoleWindow() }
+windows_core::link!("kernel32.dll" "system" fn GetConsoleWindow() -> HWND);
+windows_core::link!("api-ms-win-core-winrt-l1-1-0.dll" "system" fn RoInitialize(inittype : RO_INIT_TYPE) -> windows_core::HRESULT);
+windows_core::link!("api-ms-win-core-winrt-l1-1-0.dll" "system" fn RoUninitialize());
+pub type HWND = *mut HWND__;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HWND__ {
+    pub unused: i32,
 }
-#[inline]
-pub unsafe fn RoInitialize(inittype: RO_INIT_TYPE) -> windows_core::HRESULT {
-    windows_core::link!("api-ms-win-core-winrt-l1-1-0.dll" "system" fn RoInitialize(inittype : RO_INIT_TYPE) -> windows_core::HRESULT);
-    unsafe { RoInitialize(inittype) }
-}
-#[inline]
-pub unsafe fn RoUninitialize() {
-    windows_core::link!("api-ms-win-core-winrt-l1-1-0.dll" "system" fn RoUninitialize());
-    unsafe { RoUninitialize() }
-}
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct HWND(pub *mut core::ffi::c_void);
+pub type IID = windows_core::GUID;
 windows_core::imp::define_interface!(
     IUserConsentVerifierInterop,
     IUserConsentVerifierInterop_Vtbl,
-    0x39e050c3_4e74_441a_8dc0_b81104df949c
+    0x39e050c3_4e74_441a_8dc0_b81104df949c,
+    inspectable
 );
 windows_core::imp::interface_hierarchy!(
     IUserConsentVerifierInterop,
@@ -44,7 +37,7 @@ impl IUserConsentVerifierInterop {
                 &T::IID,
                 &mut result__,
             )
-            .and_then(|| windows_core::imp::Type::from_abi(result__))
+            .and_then(|| windows_core::imp::from_abi(result__))
         }
     }
 }
@@ -55,70 +48,15 @@ pub struct IUserConsentVerifierInterop_Vtbl {
         *mut core::ffi::c_void,
         HWND,
         *mut core::ffi::c_void,
-        *const windows_core::GUID,
+        *const IID,
         *mut *mut core::ffi::c_void,
     ) -> windows_core::HRESULT,
 }
-pub trait IUserConsentVerifierInterop_Impl: windows_core::IUnknownImpl {
-    fn RequestVerificationForWindowAsync(
-        &self,
-        appwindow: HWND,
-        message: &windows_core::HSTRING,
-        riid: *const windows_core::GUID,
-        asyncoperation: *mut *mut core::ffi::c_void,
-    ) -> windows_core::Result<()>;
-}
-impl IUserConsentVerifierInterop_Vtbl {
-    pub const fn new<Identity: IUserConsentVerifierInterop_Impl, const OFFSET: isize>() -> Self {
-        unsafe extern "system" fn RequestVerificationForWindowAsync<
-            Identity: IUserConsentVerifierInterop_Impl,
-            const OFFSET: isize,
-        >(
-            this: *mut core::ffi::c_void,
-            appwindow: HWND,
-            message: *mut core::ffi::c_void,
-            riid: *const windows_core::GUID,
-            asyncoperation: *mut *mut core::ffi::c_void,
-        ) -> windows_core::HRESULT {
-            unsafe {
-                let this: &Identity =
-                    &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IUserConsentVerifierInterop_Impl::RequestVerificationForWindowAsync(
-                    this,
-                    core::mem::transmute_copy(&appwindow),
-                    core::mem::transmute(&message),
-                    core::mem::transmute_copy(&riid),
-                    core::mem::transmute_copy(&asyncoperation),
-                )
-                .into()
-            }
-        }
-        Self {
-            base__: windows_core::IInspectable_Vtbl::new::<
-                Identity,
-                IUserConsentVerifierInterop,
-                OFFSET,
-            >(),
-            RequestVerificationForWindowAsync: RequestVerificationForWindowAsync::<Identity, OFFSET>,
-        }
-    }
-    pub fn matches(iid: &windows_core::GUID) -> bool {
-        iid == &<IUserConsentVerifierInterop as windows_core::Interface>::IID
-    }
-}
-impl windows_core::RuntimeName for IUserConsentVerifierInterop {}
-windows_core::imp::define_interface!(
+windows_core::imp::define_winrt_interface!(
     IUserConsentVerifierStatics,
     IUserConsentVerifierStatics_Vtbl,
     0xaf4f3f91_564c_4ddc_b8b5_973447627c65
 );
-impl windows_core::RuntimeType for IUserConsentVerifierStatics {
-    const SIGNATURE: windows_core::imp::ConstBuffer =
-        windows_core::imp::ConstBuffer::for_interface::<Self>();
-    const NAME: windows_core::imp::ConstBuffer = windows_core::imp::ConstBuffer::from_slice(
-        b"Windows.Security.Credentials.UI.IUserConsentVerifierStatics",
-    );
-}
 #[repr(C)]
 pub struct IUserConsentVerifierStatics_Vtbl {
     pub base__: windows_core::IInspectable_Vtbl,
@@ -171,20 +109,20 @@ impl UserConsentVerifier {
                 windows_core::Interface::as_raw(this),
                 &mut result__,
             )
-            .and_then(|| windows_core::imp::Type::from_abi(result__))
+            .and_then(|| windows_core::imp::from_abi(result__))
         })
     }
     pub fn RequestVerificationAsync(
-        message: &windows_core::HSTRING,
+        message: &str,
     ) -> windows_core::Result<windows_future::IAsyncOperation<UserConsentVerificationResult>> {
         Self::IUserConsentVerifierStatics(|this| unsafe {
             let mut result__ = core::mem::zeroed();
             (windows_core::Interface::vtable(this).RequestVerificationAsync)(
                 windows_core::Interface::as_raw(this),
-                core::mem::transmute_copy(message),
+                core::mem::transmute_copy(&windows_core::HSTRING::from(message)),
                 &mut result__,
             )
-            .and_then(|| windows_core::imp::Type::from_abi(result__))
+            .and_then(|| windows_core::imp::from_abi(result__))
         })
     }
     fn IUserConsentVerifierStatics<

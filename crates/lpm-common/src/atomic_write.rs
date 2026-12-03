@@ -977,7 +977,7 @@ impl RenameRecord {
                     FileRenameInformationEx
                 }
                 RenameClass::Classic => {
-                    (*info).Anonymous.ReplaceIfExists = replace;
+                    (*info).Anonymous.ReplaceIfExists = u8::from(replace);
                     FileRenameInformation
                 }
             }
@@ -1005,7 +1005,9 @@ fn delete_on_close(file: &cap_std::fs::File) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
-    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let information = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     let size =
         u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).map_err(io::Error::other)?;
     // SAFETY: the handle stays open for the call, and `information` is a

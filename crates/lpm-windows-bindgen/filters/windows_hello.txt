@@ -1,8 +1,6 @@
 // Windows Hello approval in crates/lpm-cli/src/security_approval/native_auth.rs.
 
-// Select UserConsentVerifier by method. Selecting the whole class generates an
-// empty class that refers to IUserConsentVerifierStatics without generating it.
-Windows.Security.Credentials.UI.UserConsentVerifier::{CheckAvailabilityAsync, RequestVerificationAsync}
+Windows.Security.Credentials.UI.UserConsentVerifier
 Windows.Security.Credentials.UI.UserConsentVerifierAvailability
 Windows.Security.Credentials.UI.UserConsentVerificationResult
 

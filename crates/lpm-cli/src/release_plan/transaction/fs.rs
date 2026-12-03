@@ -1055,7 +1055,7 @@ pub(in crate::release_plan) fn replace_relative_file(
     unsafe {
         // SAFETY: storage is aligned and sized for the variable-length rename record. Both
         // handles remain open for each synchronous call, and the UTF-16 filename is copied in full.
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = u8::from(true);
         (*info).RootDirectory = parent.as_raw_handle();
         (*info).FileNameLength = file_name_bytes;
         std::ptr::copy_nonoverlapping(

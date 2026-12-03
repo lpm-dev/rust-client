@@ -634,7 +634,9 @@ fn windows_delete_open_file(file: &std::fs::File) -> bool {
     {
         return true;
     }
-    let classic = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let classic = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     // SAFETY: `handle` is open with `DELETE` access and `classic` is valid storage for `FileDispositionInfo`.
     unsafe {
         SetFileInformationByHandle(

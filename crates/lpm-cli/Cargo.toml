@@ -186,9 +186,9 @@ security-framework = { version = "3", features = ["OSX_10_15"] }
 
 [target.'cfg(windows)'.dependencies]
 # The generated Windows Hello bindings need none of windows-core's proc macros.
-windows-core = { version = "0.100", default-features = false, features = ["std"] }
-windows-future = "0.100"
-windows-sys = { version = "0.61", features = [
+windows-core = { version = "0.101", default-features = false, features = ["std"] }
+windows-future = "0.101"
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
