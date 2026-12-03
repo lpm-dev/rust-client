@@ -1223,24 +1223,23 @@ async fn probe_auth(
         Ok(None) => return AuthProbe::Missing,
         Err(error) => return AuthProbe::Unverified(error.to_string()),
     };
-    match tokio::time::timeout(DIAGNOSTIC_NETWORK_DEADLINE, client.whoami()).await {
-        Ok(Ok(_)) => AuthProbe::Valid(source),
-        Ok(Err(LpmError::EnvTokenRejected)) => AuthProbe::Invalid {
+    match client
+        .profile_username_within(DIAGNOSTIC_NETWORK_DEADLINE)
+        .await
+    {
+        Ok(_) => AuthProbe::Valid(source),
+        Err(LpmError::EnvTokenRejected) => AuthProbe::Invalid {
             source,
             recovery: "replace LPM_TOKEN with a valid token, or unset LPM_TOKEN to use your saved login",
         },
-        Ok(Err(error)) if error.is_forbidden() || matches!(error, LpmError::AuthRequired) => {
+        Err(error) if error.is_forbidden() || matches!(error, LpmError::AuthRequired) => {
             AuthProbe::Invalid {
                 source,
                 recovery: "run: lpm login",
             }
         }
-        Ok(Err(error)) => AuthProbe::Unverified(format!(
+        Err(error) => AuthProbe::Unverified(format!(
             "token from {source} could not be verified: {error}"
-        )),
-        Err(_) => AuthProbe::Unverified(format!(
-            "token from {source} could not be verified within {} seconds",
-            DIAGNOSTIC_NETWORK_DEADLINE.as_secs()
         )),
     }
 }

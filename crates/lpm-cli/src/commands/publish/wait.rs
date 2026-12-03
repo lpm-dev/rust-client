@@ -17,9 +17,9 @@ pub(super) async fn wait_for_lpm_publication(
     on_hold: impl FnMut(&PublicationHold),
 ) -> PublicationWaitResult {
     poll_publication_snapshots(
-        || async {
+        |deadline| async move {
             client
-                .get_publication_status(name, version)
+                .get_publication_status_until(name, version, deadline)
                 .await
                 .map(PublicationSnapshot::from)
         },
@@ -59,7 +59,10 @@ pub(super) async fn wait_for_lpm_publication_with_oidc(
 }
 
 /// Polls until the version is active, reaches a state further polls can't
-/// change, or `deadline` passes, a poll in flight included. Each hold is
+/// change, or `deadline` passes. Each poll gets `deadline` and gives up its
+/// request then, never a session refresh around it, so a refresh in flight
+/// can end the wait a little later; a poll that gave up at `deadline` ends
+/// it as if it ran out. Each hold is
 /// reported once as it appears or changes, again if it returns after
 /// clearing; one only a new version gets past ends the wait. Every result
 /// keeps what the poll it ended on saw; a wait that runs out, or a poll
@@ -71,17 +74,17 @@ pub(super) async fn poll_publication_snapshots<F, Fut>(
     mut on_hold: impl FnMut(&PublicationHold),
 ) -> PublicationWaitResult
 where
-    F: FnMut() -> Fut,
+    F: FnMut(Instant) -> Fut,
     Fut: Future<Output = Result<PublicationSnapshot, LpmError>>,
 {
     let mut last: Option<PublicationSnapshot> = None;
     loop {
-        let snapshot = match tokio::time::timeout_at(deadline, fetch_snapshot()).await {
-            Ok(Ok(snapshot)) => snapshot,
-            Ok(Err(error)) => {
+        let snapshot = match fetch_snapshot(deadline).await {
+            Ok(snapshot) => snapshot,
+            Err(LpmError::Network(_)) if Instant::now() >= deadline => break,
+            Err(error) => {
                 return PublicationWaitResult::request_failed(&error, last);
             }
-            Err(_) => break,
         };
         match snapshot.status {
             LpmPublicationStatus::Active => {
@@ -122,6 +125,9 @@ mod tests {
 
     const POLL: Duration = Duration::from_secs(3);
 
+    /// What a scripted poll answers at once.
+    type Polled = std::future::Ready<Result<PublicationSnapshot, LpmError>>;
+
     fn snapshot(
         status: LpmPublicationStatus,
         hold: Option<PublicationHold>,
@@ -146,14 +152,11 @@ mod tests {
     /// counting the polls.
     fn scripted(
         snapshots: Vec<PublicationSnapshot>,
-    ) -> (
-        impl FnMut() -> std::future::Ready<Result<PublicationSnapshot, LpmError>>,
-        Arc<Mutex<usize>>,
-    ) {
+    ) -> (impl FnMut(Instant) -> Polled, Arc<Mutex<usize>>) {
         let polls = Arc::new(Mutex::new(0));
         let queue = Arc::new(Mutex::new(VecDeque::from(snapshots)));
         let counter = Arc::clone(&polls);
-        let fetch = move || {
+        let fetch = move |_deadline| {
             *counter.lock().unwrap() += 1;
             let mut queue = queue.lock().unwrap();
             let next = if queue.len() > 1 {
@@ -167,7 +170,7 @@ mod tests {
     }
 
     async fn wait_for(
-        fetch: impl FnMut() -> std::future::Ready<Result<PublicationSnapshot, LpmError>>,
+        fetch: impl FnMut(Instant) -> Polled,
         timeout: Duration,
         reported: &mut Vec<PublicationHold>,
     ) -> PublicationWaitResult {
@@ -342,7 +345,7 @@ mod tests {
     async fn a_failed_poll_keeps_what_the_last_one_saw() {
         let archived = hold("package_archived", "The package is archived.", false);
         let mut answered = false;
-        let fetch = || {
+        let fetch = |_: Instant| {
             let first = !std::mem::replace(&mut answered, true);
             let archived = archived.clone();
             std::future::ready(if first {
@@ -373,17 +376,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_poll_still_in_flight_at_the_deadline_keeps_what_the_last_one_saw() {
+    async fn a_poll_that_gives_up_at_the_deadline_keeps_what_the_last_one_saw() {
         let archived = hold("package_archived", "The package is archived.", false);
         let mut answered = false;
-        let fetch = || {
+        let fetch = |deadline: Instant| {
             let first = !std::mem::replace(&mut answered, true);
             let archived = archived.clone();
             async move {
                 if first {
                     Ok(snapshot(LpmPublicationStatus::Processing, Some(archived)))
                 } else {
-                    std::future::pending().await
+                    tokio::time::sleep_until(deadline).await;
+                    Err(LpmError::Network(
+                        "the LPM Registry didn't answer in time".into(),
+                    ))
                 }
             }
         };
@@ -399,6 +405,14 @@ mod tests {
         assert_eq!(result.status, Some(LpmPublicationStatus::Processing));
         assert_eq!(result.hold, Some(archived));
         assert_eq!(result.current_latest_version.as_deref(), Some("1.1.0"));
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("publication timed out")),
+            "{:?}",
+            result.error
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -573,7 +587,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_poll_while_the_swift_job_prepares_leaves_republishing_to_its_outcome() {
         let mut answered = false;
-        let fetch = || {
+        let fetch = |_: Instant| {
             let first = !std::mem::replace(&mut answered, true);
             std::future::ready(if first {
                 Ok(swift_snapshot(

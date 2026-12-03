@@ -2959,3 +2959,51 @@ async fn a_profile_lookup_deadline_lets_a_refresh_after_a_rejected_session_finis
         Some("rotated-refresh")
     );
 }
+
+#[tokio::test]
+async fn a_caller_that_stops_waiting_leaves_its_session_refresh_to_finish_and_save_the_rotated_session()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "profile_username": "owner" })),
+        )
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let gave_up =
+        tokio::time::timeout(std::time::Duration::from_millis(500), client.whoami()).await;
+    assert!(gave_up.is_err(), "the caller stops waiting mid-refresh");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while lpm_auth::get_refresh_token(&server.uri()).as_deref() != Some("rotated-refresh") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the refresh the caller stopped waiting for saves the rotated session");
+}

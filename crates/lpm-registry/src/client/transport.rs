@@ -460,7 +460,7 @@ impl RegistryClient {
             return Ok(false);
         }
         *attempted = true;
-        match session.refresh_now().await {
+        match refresh_to_completion(session).await {
             Ok(_) => Ok(true),
             Err(error) if error.is_credential_storage_failure() => Err(error),
             Err(_) => Ok(false),
@@ -572,7 +572,7 @@ impl RegistryClient {
             let needs_proactive = !session.has_token()?
                 || lpm_auth::session_needs_proactive_refresh(session.registry_url());
             if needs_proactive
-                && let Err(error) = session.refresh_now().await
+                && let Err(error) = refresh_to_completion(session).await
                 && error.is_credential_storage_failure()
             {
                 return Err(error);
@@ -598,7 +598,7 @@ impl RegistryClient {
                     return Err(LpmError::AuthRequired);
                 }
 
-                match session.refresh_now().await {
+                match refresh_to_completion(session).await {
                     Ok(_rotated) => {
                         // Re-run; the closure re-reads `current_bearer`,
                         // which now returns the rotated value via the
@@ -1452,6 +1452,86 @@ pub(super) fn backoff_override() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
+/// Runs a silent refresh of `session` on its own task, so that a caller
+/// that stops waiting, at a deadline or when its own task is cancelled,
+/// doesn't cut it short: the Registry spends the stored refresh token once
+/// it answers, and a refresh dropped then would lose the rotated session
+/// and sign the user out.
+async fn refresh_to_completion(
+    session: &Arc<lpm_auth::SessionManager>,
+) -> Result<secrecy::SecretString, LpmError> {
+    let session = Arc::clone(session);
+    match tokio::spawn(async move { session.refresh_now().await }).await {
+        Ok(refreshed) => refreshed,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(LpmError::Internal(format!(
+            "the session refresh stopped before it finished: {error}"
+        ))),
+    }
+}
+
+/// When a bounded request gives up, with an [`LpmError::Network`] that
+/// names `service`. Only the request is bounded, never the session recovery
+/// around it: the Registry spends the stored refresh token once it answers a
+/// silent refresh, so a refresh dropped then would lose the rotated session
+/// and sign the user out.
+#[derive(Clone, Copy)]
+pub(super) struct ExchangeDeadline {
+    at: tokio::time::Instant,
+    timeout: Option<std::time::Duration>,
+    service: &'static str,
+}
+
+impl ExchangeDeadline {
+    /// `timeout` after now.
+    pub(super) fn starting_now(timeout: std::time::Duration, service: &'static str) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + timeout,
+            timeout: Some(timeout),
+            service,
+        }
+    }
+
+    /// At `at`, a deadline the caller keeps across requests.
+    pub(super) fn until(at: tokio::time::Instant, service: &'static str) -> Self {
+        Self {
+            at,
+            timeout: None,
+            service,
+        }
+    }
+
+    /// `work` until `deadline`, or all of it without one.
+    pub(super) async fn bound<T>(
+        deadline: Option<Self>,
+        work: impl std::future::Future<Output = Result<T, LpmError>>,
+    ) -> Result<T, LpmError> {
+        let Some(deadline) = deadline else {
+            return work.await;
+        };
+        tokio::time::timeout_at(deadline.at, work)
+            .await
+            .unwrap_or_else(|_| Err(LpmError::Network(deadline.message())))
+    }
+
+    fn message(&self) -> String {
+        let service = self.service;
+        match self.timeout {
+            None => format!("{service} didn't answer in time"),
+            Some(timeout) if timeout < std::time::Duration::from_secs(1) => {
+                format!("{service} didn't answer within {} ms", timeout.as_millis())
+            }
+            Some(timeout) => {
+                let seconds = timeout.as_secs();
+                format!(
+                    "{service} didn't answer within {seconds} second{}",
+                    if seconds == 1 { "" } else { "s" }
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,47 +1687,5 @@ mod tests {
             );
             server.verify().await;
         });
-    }
-}
-
-/// When a bounded request gives up: `timeout` after it starts, with an
-/// [`LpmError::Network`] that names `service`. Only the request is bounded,
-/// never the session recovery around it: the Registry spends the stored
-/// refresh token once it answers a silent refresh, so a refresh dropped then
-/// would lose the rotated session and sign the user out.
-#[derive(Clone, Copy)]
-pub(super) struct ExchangeDeadline {
-    at: tokio::time::Instant,
-    timeout: std::time::Duration,
-    service: &'static str,
-}
-
-impl ExchangeDeadline {
-    pub(super) fn starting_now(timeout: std::time::Duration, service: &'static str) -> Self {
-        Self {
-            at: tokio::time::Instant::now() + timeout,
-            timeout,
-            service,
-        }
-    }
-
-    /// `work` until `deadline`, or all of it without one.
-    pub(super) async fn bound<T>(
-        deadline: Option<Self>,
-        work: impl std::future::Future<Output = Result<T, LpmError>>,
-    ) -> Result<T, LpmError> {
-        let Some(deadline) = deadline else {
-            return work.await;
-        };
-        tokio::time::timeout_at(deadline.at, work)
-            .await
-            .unwrap_or_else(|_| {
-                let seconds = deadline.timeout.as_secs();
-                Err(LpmError::Network(format!(
-                    "{} didn't answer within {seconds} second{}",
-                    deadline.service,
-                    if seconds == 1 { "" } else { "s" }
-                )))
-            })
     }
 }
