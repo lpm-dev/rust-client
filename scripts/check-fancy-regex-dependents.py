@@ -20,7 +20,7 @@ REVIEWED = {
         'opening a backup never estimates strength'
     )),
     ('jsonschema', '0.64.1'): ('built', (
-        'lpm-cli builds its lpm.config.json validator with PatternOptions::regex(), and '
+        'lpm-source-config builds its lpm.config.json validator with PatternOptions::regex(), and '
         'every keyword that compiles a pattern (pattern, patternProperties, '
         'additionalProperties and unevaluatedProperties) follows that choice, so schema '
         'patterns run on the linear-time regex crate or on jsonschema-regex\'s anchored '
