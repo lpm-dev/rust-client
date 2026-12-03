@@ -234,8 +234,7 @@ impl Lockfile {
     }
 
     pub(crate) fn parse_uncached(input: &str) -> Result<Self, LockfileError> {
-        let lockfile: Lockfile = toml::from_str(input)
-            .map_err(|error| LockfileError::Deserialize(error.message().to_string()))?;
+        let lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
 
         let lockfile_version = lockfile.metadata.lockfile_version;
         if lockfile_version > LOCKFILE_VERSION {

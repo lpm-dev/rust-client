@@ -11,6 +11,7 @@ mod io;
 mod model;
 mod parse_cache;
 pub mod source;
+mod toml_reader;
 mod toml_writer;
 
 pub use error::LockfileError;
