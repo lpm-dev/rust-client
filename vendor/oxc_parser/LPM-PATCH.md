@@ -1,7 +1,7 @@
-# oxc_parser 0.160.0, patched
+# oxc_parser 0.161.0, patched
 
-This is `oxc_parser` 0.160.0 from crates.io (oxc commit
-`87e38f3270b00341695e02e8aaf681e9e985e4a3`, `crates/oxc_parser`), MIT
+This is `oxc_parser` 0.161.0 from crates.io (oxc commit
+`0601085d91bc88dc2427cac98de5947d074a9ca7`, `crates/oxc_parser`), MIT
 licensed (see `LICENSE`), with three kinds of change: the parser can stop
 at a stack floor instead of overflowing its thread's stack, it can stop at
 a budget for the work it spends on speculative parses, and the inputs that
@@ -40,10 +40,11 @@ release builds:
   each took 3 s, and a 4 MiB module would take about half an hour;
 - each `/*#__PURE__*/` before nested parentheses walked every parenthesis
   inside it to find its call: 40,000 levels took 1.1 s;
-- a source whose module syntax is found late parses each statement that
-  starts with `await` again, and one parse again can take in the
-  candidates after it, which were parsed again anyway: 8,000 lines of
-  `await` took 0.5 s and 1 GB.
+- a source whose module syntax is found late parses its statements with
+  `await` as an identifier again, and then, for each shorthand initializer
+  left to report (`({a = 1})`), searched every stretch of source parsed
+  again: 40,000 of each took 0.4 s, and a 4 MiB file of them would take
+  about 9 s.
 
 ## What changed
 
@@ -80,12 +81,15 @@ Stack floor:
     the parser, so they record the stop in a `Cell` and fail; the parse
     then stops at the next token it reads, and reports the stop even if it
     reads none.
-- Two recursions over a member chain, which the parser reads in a loop
+- Three recursions over a member chain, which the parser reads in a loop
   and so without using stack per member, are loops instead:
-  `set_pure_on_call_or_new_expr`, for `/*#__PURE__*/a.b.c…`, and
+  `set_pure_on_call_or_new_expr`, for `/*#__PURE__*/a.b.c…`;
   `jsx_member_expression_eq`, which compares `<a.b.c…>` with its closing
-  tag. A debug build overflowed its stack on 200,000 members; a release
-  build relied on the optimizer turning the tail calls into loops.
+  tag; and `Expression::is_decorator_member_expression` from `oxc_ast`,
+  which the check of a JavaScript decorator `@a.b.c…` calls, replaced by
+  the parser's own `is_decorator_member_expression`. A debug build
+  overflowed its stack on 200,000 members; a release build relied on the
+  optimizer turning the tail calls into loops.
 - Once the floor is reached, every later token read records the fatal error
   again. A speculative parse rewinds the fatal error away, and the parser
   then reads the other interpretation. If only reads below the floor
@@ -101,8 +105,10 @@ Speculation budget:
   on speculative parses. The lexer counts the bytes it moves back over in
   every rewind, the parser's and its own lookaheads', and the bytes it
   skips without reading when a fatal error moves it to the end of the
-  source. Their difference is what it has read beyond its position, so in
-  all it has read at most its position plus that. The counts change only in
+  source. Resuming the first parse of top-level statements after parsing
+  some of them again as a module moves it both ways, and it counts those
+  moves the same way. Their difference is what it has read beyond its
+  position, so in all it has read at most its position plus that. The counts change only in
   rewinds and skips, and the lexer compares them with the budget at every
   rewind, so a parse pays nothing for them per token. Going past the budget
   stops the parse at the next token it reads, the same way the floor does,
@@ -119,7 +125,9 @@ Linear time:
   chain of parentheses reads the innermost start from there.
 - `ParserState::cover_initialized_name` and `trailing_commas` are ordered
   maps, so parsing the arguments of `async(…)` again drops the entries
-  inside them with `split_off`.
+  inside them with `split_off`. Parsing top-level statements again as a
+  module (`top_level_await.rs`) also takes, drops and checks the entries
+  from a position on with `split_off` and `range`.
 - `ModuleRecordBuilder::resolve_export_entries` looks local exports up in
   an index of the import entries by local name once there are more than 16
   of them and a local export to look up, keeping the first entry for each
@@ -127,20 +135,16 @@ Linear time:
 - `ParserState::pure_walks` keeps where each walk for a `/*#__PURE__*/`
   comment started and what it found. A walk that reaches one of those
   expressions takes its answer, so no node is walked twice.
-- `reparse_potential_top_level_awaits` skips the candidates that a
-  statement parsed again took in. When a statement parsed again ends inside
-  one the first parse read, as `await\nawait /x/` ends inside the script's
-  `await / x / foo()`, it parses on to the end of one, so the rest is parsed
-  again too. It then drops the statements it covered, so none overlap and
-  none is lost. The module record keeps a dynamic import or `import.meta`
-  recorded again only once.
+- `reparse_top_level_awaits` puts back the shorthand initializers of the
+  first parse that lie outside the source it parsed again in one pass:
+  both are in source order, and the stretches parsed again don't overlap.
 - Neither cache can answer for the wrong node. `last_parenthesized` is
   keyed by where a `ParenthesizedExpression` starts, and only a parse of
   the same source can build another one there, which records its own.
   `pure_walks` is keyed by a node's address: the arena never frees or
   reuses a node, rewinds included, and no node on a walked path changes
-  after its walk. The one rewrite of a node after it is built, in
-  `parse_lhs_expression_rest`, comes before any walk that could reach it.
+  after its walk. The parser rewrites no node after building it; it only
+  moves finished nodes under new parents, which leaves them as they were.
 
 `lpm-security`'s `behavioral/syntax.rs` sets the floor from the stack its
 thread has left, retries a source that runs out on a 64 MiB stack, and

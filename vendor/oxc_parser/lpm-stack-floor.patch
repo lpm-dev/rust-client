@@ -16,21 +16,7 @@
      lexer::{Kind, LexerCheckpoint, Token, cold_branch},
  };
  
-@@ -20,6 +22,13 @@
-     has_fatal_error: bool,
- }
- 
-+impl ParserCheckpoint<'_> {
-+    /// Start of the token the parser was at when the checkpoint was taken.
-+    pub(crate) fn token_start(&self) -> u32 {
-+        self.cur_token.start()
-+    }
-+}
-+
- impl<'a, C: Config> ParserImpl<'a, C> {
-     /// Get current token's span start.
-     #[inline]
-@@ -108,13 +117,87 @@
+@@ -137,13 +139,87 @@
          if self.token.escaped() && kind.is_any_keyword() {
              self.report_escaped_keyword(self.token.span());
          }
@@ -118,7 +104,7 @@
          self.prev_token_end = self.token.end();
          self.token = self.lexer.next_jsx_child();
      }
-@@ -170,6 +253,9 @@
+@@ -199,6 +275,9 @@
          if self.token.escaped() && self.token.kind().is_any_keyword() {
              self.report_escaped_keyword(self.token.span());
          }
@@ -128,7 +114,7 @@
          self.prev_token_end = self.token.end();
          self.token = next;
      }
-@@ -263,6 +349,7 @@
+@@ -292,6 +371,7 @@
  
      /// Move to the next token, lexing it as a JSX attribute value.
      pub(crate) fn advance_for_jsx_attribute_value(&mut self) {
@@ -217,8 +203,8 @@
  use std::num::NonZeroU32;
  
  use cow_utils::CowUtils;
--use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator, ReplaceWith};
-+use oxc_allocator::{Address, ArenaBox, ArenaVec, GetAddress, GetAllocator, ReplaceWith};
+-use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
++use oxc_allocator::{Address, ArenaBox, ArenaVec, GetAddress, GetAllocator};
  use oxc_ast::ast::*;
  use oxc_data_structures::buffered_vec::BufferedVec;
  #[cfg(feature = "regular_expression")]
@@ -230,15 +216,16 @@
  
  use super::{
      grammar::CoverGrammar,
-@@ -408,6 +409,7 @@
+@@ -414,6 +415,8 @@
          }
  
          if self.options.preserve_parens {
-+            self.state.last_parenthesized = (start, self.innermost_parenthesized_start(&expression));
++            self.state.last_parenthesized =
++                (start, self.innermost_parenthesized_start(&expression));
              Expression::new_parenthesized_expression(self.end_span(start), expression, self)
          } else {
              expression
-@@ -1922,7 +1924,10 @@
+@@ -1948,7 +1951,10 @@
          comments: (u32, NonZeroU32),
          expr: &mut Expression<'a>,
      ) {
@@ -250,7 +237,7 @@
              self.lexer.trivia_builder.mark_pure_comments_applied(comments);
          }
      }
-@@ -1939,34 +1944,49 @@
+@@ -1965,34 +1971,49 @@
          }
      }
  
@@ -323,6 +310,39 @@
          }
      }
  
+@@ -2260,8 +2281,10 @@
+             }
+         } else {
+             let is_valid = match expr {
+-                Expression::CallExpression(call) => call.callee.is_decorator_member_expression(),
+-                expr => expr.is_decorator_member_expression(),
++                Expression::CallExpression(call) => {
++                    Self::is_decorator_member_expression(&call.callee)
++                }
++                expr => Self::is_decorator_member_expression(expr),
+             };
+             if is_valid {
+                 return;
+@@ -2269,6 +2292,19 @@
+             diagnostics::decorator_expression_not_parenthesized(expr.span())
+         };
+         self.error(error);
++    }
++
++    /// `Expression::is_decorator_member_expression` in a loop: the parser reads a member chain
++    /// without recursing, so recursing once per member here could overflow the stack.
++    fn is_decorator_member_expression(mut expr: &Expression<'a>) -> bool {
++        loop {
++            expr = match expr {
++                Expression::Identifier(_) => return true,
++                Expression::StaticMemberExpression(member) => &member.object,
++                Expression::PrivateFieldExpression(field) => &field.object,
++                _ => return false,
++            };
++        }
+     }
+ 
+     fn is_yield_expression(&mut self) -> bool {
 --- a/src/js/grammar.rs
 +++ b/src/js/grammar.rs
 @@ -14,6 +14,11 @@
@@ -348,7 +368,7 @@
          match expr {
              Expression::Identifier(ident) => {
                  SimpleAssignmentTarget::AssignmentTargetIdentifier(ident)
-@@ -303,6 +312,12 @@
+@@ -308,6 +317,12 @@
  
      /// Check that `expression` covers a `BindingIdentifier` or a `BindingPattern`.
      pub(super) fn check_cover_binding(&self, expression: &Expression<'a>) -> CoverCheck<'a> {
@@ -361,7 +381,7 @@
          match expression {
              Expression::Identifier(ident) if !self.is_cover_parenthesized(ident.span.start) => {
                  Ok(())
-@@ -376,6 +391,9 @@
+@@ -381,6 +396,9 @@
      /// Check that an assignment target, which an expression was already refined to, covers
      /// a `BindingIdentifier` or a `BindingPattern`.
      fn check_cover_binding_target(&self, target: &AssignmentTarget<'a>) -> CoverCheck<'a> {
@@ -371,7 +391,7 @@
          match target {
              AssignmentTarget::AssignmentTargetIdentifier(ident)
                  if !self.is_cover_parenthesized(ident.span.start) =>
-@@ -452,6 +470,9 @@
+@@ -457,6 +475,9 @@
          &mut self,
          expression: Expression<'a>,
      ) -> BindingPattern<'a> {
@@ -381,7 +401,7 @@
          match expression {
              Expression::Identifier(ident) => {
                  BindingPattern::new_binding_identifier(ident.span, ident.name, self)
-@@ -555,6 +576,9 @@
+@@ -562,6 +583,9 @@
          &mut self,
          target: AssignmentTarget<'a>,
      ) -> BindingPattern<'a> {
@@ -393,7 +413,7 @@
                  BindingPattern::new_binding_identifier(ident.span, ident.name, self)
 --- a/src/jsx/mod.rs
 +++ b/src/jsx/mod.rs
-@@ -661,27 +661,31 @@
+@@ -664,27 +664,31 @@
          }
      }
  
@@ -455,7 +475,7 @@
  
  use rustc_hash::FxHashMap;
  
-@@ -130,6 +130,25 @@
+@@ -142,6 +142,25 @@
  
      /// Config
      pub(crate) config: C,
@@ -481,7 +501,7 @@
  }
  
  impl<'a, C: Config> Lexer<'a, C> {
-@@ -176,9 +195,40 @@
+@@ -188,9 +207,40 @@
              escaped_templates: FxHashMap::default(),
              tokens,
              config,
@@ -522,20 +542,43 @@
      /// Create a [`Lexer`], and call `f` with it. Returns what `f` returns.
      ///
      /// The `Lexer` is passed to `f`, not returned, because that's what makes `'brand`
-@@ -239,10 +289,23 @@
+@@ -251,7 +301,7 @@
          self.errors.truncate(checkpoint.errors_len);
  
          self.tokens.truncate(checkpoint.tokens_len);
-+        let from = self.offset();
-         self.source.set_position(checkpoint.source_position);
-+        self.bytes_rewound += u64::from(from.saturating_sub(self.offset()));
-+        if self.bytes_read_ahead() > self.speculation_limit {
-+            self.speculation_budget_exhausted = true;
-+            self.stop_before_every_token();
-+        }
+-        self.source.set_position(checkpoint.source_position);
++        self.move_to(checkpoint.source_position);
          self.trivia_builder.rewind(checkpoint.trivia);
      }
  
+@@ -261,10 +311,36 @@
+     pub(crate) fn resume(&mut self, checkpoint: &LexerCheckpoint<'a>) {
+         debug_assert_eq!(self.pending, PendingToken::NONE);
+ 
+-        self.source.set_position(checkpoint.source_position);
++        self.move_to(checkpoint.source_position);
+         self.trivia_builder.resume(&checkpoint.trivia);
+     }
+ 
++    /// Move the source cursor to `position`, back or forward. Bytes moved back over count as
++    /// rewound and bytes moved forward over as skipped, so that the lexer has read at most its
++    /// position plus `bytes_read_ahead` bytes after any move. Resuming the parse of top-level
++    /// statements moves both ways.
++    fn move_to(&mut self, position: SourcePosition<'a>) {
++        let from = self.offset();
++        self.source.set_position(position);
++        let to = self.offset();
++        if to < from {
++            self.bytes_rewound += u64::from(from - to);
++            if self.bytes_read_ahead() > self.speculation_limit {
++                self.speculation_budget_exhausted = true;
++                self.stop_before_every_token();
++            }
++        } else {
++            self.bytes_skipped += u64::from(to - from);
++        }
++    }
++
 +    /// Bytes the lexer has read beyond its current position: those it read
 +    /// and then rewound over, less those it skipped without reading. In all
 +    /// it has read at most its position plus this many bytes.
@@ -543,10 +586,10 @@
 +        self.bytes_rewound.saturating_sub(self.bytes_skipped)
 +    }
 +
-     /// Make rewinding to `checkpoint` keep the comments and irregular whitespace lexed after it.
-     pub(crate) fn keep_trivia(&self, checkpoint: &mut LexerCheckpoint<'a>) {
-         self.trivia_builder.keep_trivia(&mut checkpoint.trivia);
-@@ -570,7 +633,9 @@
+     pub fn peek_token(&mut self) -> Token {
+         let checkpoint = self.checkpoint();
+         let token = self.next_token();
+@@ -588,7 +664,9 @@
      /// Advance source cursor to end of file.
      #[inline]
      pub fn advance_to_end(&mut self) {
@@ -567,16 +610,7 @@
  
  mod ast_builder;
  pub mod config;
-@@ -96,7 +96,7 @@
- };
- use oxc_data_structures::brands::{BrandOrigin, BrandScope, Unbranded};
- use oxc_diagnostics::Diagnostics;
--use oxc_span::{SourceType, Span};
-+use oxc_span::{GetSpan, SourceType, Span};
- use oxc_syntax::module_record::ModuleRecord;
- 
- pub use crate::lexer::{Kind, Token};
-@@ -221,6 +221,17 @@
+@@ -220,6 +220,17 @@
  
      /// Whether the file is [flow](https://flow.org).
      pub is_flow_language: bool,
@@ -594,7 +628,7 @@
  }
  
  // `ParserReturn` is the output of `ParserImpl::parse`.
-@@ -291,6 +302,33 @@
+@@ -290,6 +301,33 @@
      ///
      /// Default: `true`
      pub enable_ident_hashes: bool,
@@ -628,7 +662,7 @@
  }
  
  impl Default for ParseOptions {
-@@ -302,6 +340,8 @@
+@@ -301,6 +339,8 @@
              preserve_parens: true,
              allow_v8_intrinsics: false,
              enable_ident_hashes: true,
@@ -637,7 +671,7 @@
          }
      }
  }
-@@ -563,6 +603,10 @@
+@@ -562,6 +602,10 @@
  
      /// Precomputed typescript detection
      is_ts: bool,
@@ -648,7 +682,7 @@
  }
  
  impl<'a, C: ParserConfig> ParserImpl<'a, C> {
-@@ -589,7 +633,8 @@
+@@ -588,7 +632,8 @@
                  source_type,
                  config.lexer_config(),
                  brand_origin,
@@ -658,7 +692,7 @@
              source_type,
              source_text,
              errors: vec![],
-@@ -602,6 +647,7 @@
+@@ -601,6 +646,7 @@
              ast: ParserAstBuilder::new(allocator),
              module_record_builder: ModuleRecordBuilder::new(allocator, source_type),
              is_ts: source_type.is_typescript(),
@@ -666,7 +700,7 @@
          }
      }
  
-@@ -719,6 +765,9 @@
+@@ -718,6 +764,9 @@
              tokens,
              fatal_error: has_fatal_error,
              is_flow_language,
@@ -676,88 +710,6 @@
          }
      }
  
-@@ -836,7 +885,16 @@
-             if self.lexer.config.tokens() { checkpoints.len() } else { 0 },
-             self,
-         );
-+        let original_spans: Vec<Span> = statements.iter().map(GetSpan::span).collect();
-+        let mut replaced_statements = Vec::new();
-+        let mut reparsed_until = 0;
-         for (stmt_index, checkpoint) in checkpoints {
-+            // A statement parsed again can take in the candidates after it, as in
-+            // `await\nawait 0`. They are part of it, and parsing each of them again as well
-+            // took time and memory quadratic in their number.
-+            if checkpoint.token_start() < reparsed_until {
-+                continue;
-+            }
-             // Only the statement is parsed again, so trivia after it is not lexed again.
-             self.rewind_keeping_trivia(checkpoint);
-             let replacement_start = replacements.len();
-@@ -852,14 +910,27 @@
-             }
-             let edit_start = original_index;
- 
--            // Parse the statement with await context enabled (TopLevel context is already set)
--            let stmt = self.context_add(Context::Await, |p| {
--                p.parse_statement_list_item(StatementContext::Program)
--            });
-+            // Parse the statement with await context enabled (TopLevel context is already set).
-+            // It can end inside a statement the first parse read, as `await\nawait /x/` does
-+            // inside `await / x / foo()`: parse on to the end of one, so the rest is parsed again.
-+            let mut reparsed = ArenaVec::new_in(self);
-+            loop {
-+                let start = self.prev_token_end;
-+                let stmt = self.context_add(Context::Await, |p| {
-+                    p.parse_statement_list_item(StatementContext::Program)
-+                });
-+                reparsed.push(stmt);
-+                let end = self.prev_token_end;
-+                let following = original_spans.partition_point(|span| span.start < end);
-+                let ends_inside = following > 0 && original_spans[following - 1].end > end;
-+                if !ends_inside || end <= start || self.has_fatal_error() {
-+                    break;
-+                }
-+            }
- 
--            // Replace the statement if the index is valid
-+            reparsed_until = self.prev_token_end;
-             if stmt_index < statements.len() {
--                statements[stmt_index] = stmt;
-+                replaced_statements.push((stmt_index, reparsed));
-             }
- 
-             if self.lexer.config.tokens() {
-@@ -883,6 +954,30 @@
-                 edits.push((edit_start..original_index, replacement_start..replacements.len()));
-             }
-         }
-+
-+        if !replaced_statements.is_empty() {
-+            let added: usize = replaced_statements.iter().map(|(_, new)| new.len() - 1).sum();
-+            let mut replaced_statements = replaced_statements.into_iter().peekable();
-+            let mut rebuilt = ArenaVec::with_capacity_in(statements.len() + added, self);
-+            for (index, statement) in statements.drain(..).enumerate() {
-+                match replaced_statements.next_if(|(replaced, _)| *replaced == index) {
-+                    Some((_, new)) => rebuilt.extend(new),
-+                    None => rebuilt.push(statement),
-+                }
-+            }
-+            *statements = rebuilt;
-+        }
-+
-+        // Drop the statements that statements parsed again took in, so none overlap. One that
-+        // reaches past them, which only a parse again stopped by an error leaves, stays: an
-+        // overlap loses no code.
-+        let mut covered_until = 0;
-+        statements.retain(|statement| {
-+            let span = statement.span();
-+            let covered = span.start < covered_until && span.end <= covered_until;
-+            covered_until = covered_until.max(span.end);
-+            !covered
-+        });
- 
-         if let Some(mut tokens) = original_tokens {
-             let mut read = 0;
 --- a/src/module_record.rs
 +++ b/src/module_record.rs
 @@ -5,6 +5,7 @@
@@ -768,30 +720,7 @@
  
  use crate::diagnostics;
  
-@@ -60,8 +61,20 @@
-             &exported_bindings_duplicated,
-             &skipped_default_exports,
-         );
--        module_record.dynamic_imports = dynamic_imports.into_vec();
--        module_record.import_metas = import_metas.into_vec();
-+        // A statement parsed again as a module records its dynamic imports and `import.meta`
-+        // again, after the ones that follow it.
-+        let mut dynamic_imports = dynamic_imports.into_vec();
-+        if !dynamic_imports.is_sorted_by(|a, b| a.span.start < b.span.start) {
-+            dynamic_imports.sort_unstable_by_key(|import| import.span.start);
-+            dynamic_imports.dedup_by_key(|import| import.span);
-+        }
-+        module_record.dynamic_imports = dynamic_imports;
-+        let mut import_metas = import_metas.into_vec();
-+        if !import_metas.is_sorted_by(|a, b| a.start < b.start) {
-+            import_metas.sort_unstable_by_key(|span| span.start);
-+            import_metas.dedup();
-+        }
-+        module_record.import_metas = import_metas;
-         (module_record, errors)
-     }
- 
-@@ -157,6 +170,25 @@
+@@ -248,6 +249,25 @@
              }
          }
  
@@ -817,7 +746,7 @@
          // Retain local exports in their original buffer, avoiding a second arena allocation.
          // 10. For each ExportEntry Record ee of exportEntries, do
          export_entries.retain_mut(|entry| {
-@@ -167,11 +199,16 @@
+@@ -258,11 +278,16 @@
                      // 1. Append ee to localExportEntries.
                      return true;
                  };
@@ -891,9 +820,9 @@
 -    pub trailing_commas: FxHashMap<u32, Span>,
 +    pub trailing_commas: BTreeMap<u32, Span>,
  
-     /// Statements that may need reparsing when `sourceType` is `unambiguous`.
-     ///
-@@ -81,10 +103,12 @@
+     /// Checkpoints of the top-level statements from the first with an `await` identifier on,
+     /// when `sourceType` is `unambiguous` and no module syntax has been found yet.
+@@ -78,10 +100,12 @@
              mentions_await: false,
              cover_depth: 0,
              cover_parenthesized: ArenaVec::new_in(&allocator),
@@ -905,6 +834,69 @@
 -            trailing_commas: FxHashMap::default(),
 +            cover_initialized_name: BTreeMap::new(),
 +            trailing_commas: BTreeMap::new(),
-             potential_await_reparse: Vec::new(),
+             statement_checkpoints: Vec::new(),
              encountered_await_identifier: false,
+         }
+--- a/src/top_level_await.rs
++++ b/src/top_level_await.rs
+@@ -291,13 +291,9 @@
+             self.deferred_script_errors.split_off(first.deferred_script_errors_len);
+         // Keyed by source position. Left in, the module parse could find them at the same
+         // positions.
+-        let cover_initialized_names = self
+-            .state
+-            .cover_initialized_name
+-            .extract_if(|&position, _| position >= start)
+-            .collect();
+-        let trailing_commas =
+-            self.state.trailing_commas.extract_if(|&position, _| position >= start).collect();
++        let cover_initialized_names =
++            self.state.cover_initialized_name.split_off(&start).into_iter().collect();
++        let trailing_commas = self.state.trailing_commas.split_off(&start).into_iter().collect();
+ 
+         FirstParse {
+             checkpoints,
+@@ -379,7 +375,7 @@
+         self.fatal_error.is_some()
+             || self.errors.len() > checkpoint.parser.errors_len()
+             || self.lexer.errors.len() > checkpoint.parser.lexer().errors_len()
+-            || self.state.cover_initialized_name.keys().any(|&position| position >= start)
++            || self.state.cover_initialized_name.range(start..).next().is_some()
+     }
+ 
+     /// Whether parsing since `checkpoint` had errors which a script reports.
+@@ -412,8 +408,8 @@
+         self.lexer.deferred_module_errors.truncate(checkpoint.deferred_module_errors_len);
+         self.deferred_script_errors.truncate(checkpoint.deferred_script_errors_len);
+         let start = checkpoint.start();
+-        self.state.cover_initialized_name.retain(|&position, _| position < start);
+-        self.state.trailing_commas.retain(|&position, _| position < start);
++        self.state.cover_initialized_name.split_off(&start);
++        self.state.trailing_commas.split_off(&start);
+         self.take_module_record(checkpoint);
+     }
+ 
+@@ -434,7 +430,7 @@
+         let (mut original, declarations) =
+             self.take_original_output(statements, first_statement, &checkpoints[0]);
+         let original_cover_initialized_names = mem::take(&mut self.state.cover_initialized_name);
+-        self.state.trailing_commas.retain(|&position, _| position < checkpoints[0].start());
++        self.state.trailing_commas.split_off(&checkpoints[0].start());
+ 
+         // Source which was parsed again
+         let mut reparsed = vec![];
+@@ -507,8 +503,13 @@
+             self.module_record_builder.append(declarations);
+         }
+ 
++        // Both are in source order, and the spans parsed again don't overlap, so one pass
++        // finds the span each position is in. Searching all spans for each position took time
++        // quadratic in their numbers, as for `await(0); ({a = 1});` repeated before `export {}`.
++        let mut reparsed = reparsed.iter().peekable();
+         for (start, cover) in original_cover_initialized_names {
+-            if !reparsed.iter().any(|span: &Span| span.start <= start && start < span.end) {
++            while reparsed.next_if(|span| span.end <= start).is_some() {}
++            if !reparsed.peek().is_some_and(|span| span.start <= start) {
+                 self.state.cover_initialized_name.entry(start).or_insert(cover);
+             }
          }

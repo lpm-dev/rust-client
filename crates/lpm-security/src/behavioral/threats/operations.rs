@@ -506,7 +506,7 @@ pub(super) fn analyze(flow: &mut Flow<'_, '_>, facts: &mut crate::behavioral::bi
             && let Some(path) = arguments.first().and_then(Argument::as_expression)
             && flow.broad_directory(path, 0)
             && let Some(options) = arguments.get(1).and_then(Argument::as_expression)
-            && matches!(flow.field(options, "recursive".into(), 0).map(Expression::get_inner_expression), Some(Expression::BooleanLiteral(value)) if value.value)
+            && matches!(flow.field(options, "recursive".into(), 0).and_then(super::Field::value).map(Expression::get_inner_expression), Some(Expression::BooleanLiteral(value)) if value.value)
         {
             facts.destructive_filesystem.get_or_insert(start as usize);
         }

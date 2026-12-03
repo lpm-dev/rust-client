@@ -1563,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_comments_and_jsx_names_on_member_chains_of_any_length_parse_without_overflowing() {
+    fn pure_jsx_and_decorator_member_chains_of_any_length_parse_without_overflowing() {
         // The parser reads a member chain without recursing, so what runs
         // over the chain afterwards must not recurse once per member either.
         for (filename, source) in [
@@ -1574,6 +1574,14 @@ mod tests {
             (
                 "index.jsx",
                 format!("x=<a{0}></a{0}>;", ".b".repeat(200_000)),
+            ),
+            (
+                "index.js",
+                format!("@a{} class C {{}}", ".a".repeat(200_000)),
+            ),
+            (
+                "index.js",
+                format!("@a{}() class C {{}}", ".a".repeat(200_000)),
             ),
         ] {
             let parsed = std::thread::Builder::new()
@@ -1838,6 +1846,23 @@ mod tests {
         // statements after it.
         let awaits = 10_000;
         let source = format!("{}0;\nexport {{}};\n", "await\n".repeat(awaits));
+        let flat = "x;".repeat(source.len() / 2);
+        let parsed_again = time_to_parse(source, SourceType::unambiguous());
+        let flat = time_to_parse(flat, SourceType::unambiguous());
+        assert!(
+            parsed_again < flat * 5 + std::time::Duration::from_millis(200),
+            "parsed again {parsed_again:?}, flat {flat:?}"
+        );
+    }
+
+    #[test]
+    fn shorthand_initializers_left_by_top_level_awaits_parsed_again_take_linear_time() {
+        // `({a = 1})` leaves an initializer to report at the end, and each
+        // `await(0)` is parsed again once `export` shows the source is a
+        // module. Telling which initializers are in source parsed again must
+        // not search every span parsed again for each of them.
+        let pairs = 40_000;
+        let source = format!("{}export {{}};\n", "await(0);\n({a = 1});\n".repeat(pairs));
         let flat = "x;".repeat(source.len() / 2);
         let parsed_again = time_to_parse(source, SourceType::unambiguous());
         let flat = time_to_parse(flat, SourceType::unambiguous());

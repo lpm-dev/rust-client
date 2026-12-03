@@ -480,6 +480,19 @@ mod tests {
     }
 
     #[test]
+    fn shell_options_written_as_getters_or_methods_count_as_a_shell() {
+        for code in [
+            "import {spawn} from 'node:child_process'; spawn(command, [], {get shell() { return true; }});",
+            "import {spawn} from 'node:child_process'; spawn(command, [], {shell() {}, stdio: 'pipe'});",
+            "import {spawn} from 'node:child_process'; spawn(command, [], {shell: false, get shell() { return pick(); }});",
+        ] {
+            assert!(analyze(code).shell, "{code}");
+        }
+        let code = "import {spawn} from 'node:child_process'; spawn(command, [], {get stdio() { return 'pipe'; }});";
+        assert!(!analyze(code).shell, "{code}");
+    }
+
+    #[test]
     fn explicit_false_shell_option_overrides_a_spread() {
         let code = "import {spawn} from 'node:child_process'; const options = {shell: true}; spawn(command, [], {...options, shell: false});";
         assert!(!analyze(code).shell);

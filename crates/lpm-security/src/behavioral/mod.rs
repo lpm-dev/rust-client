@@ -6346,6 +6346,23 @@ mod tests {
     }
 
     #[test]
+    fn launch_options_written_as_getters_or_methods_are_not_spelled_out() {
+        const KIT: &str = r#"{"name":"kit","license":"MIT"}"#;
+        for code in [
+            r#"require("child_process").fork("run.js", { get cwd() { return pick(); } })"#,
+            r#"require("child_process").fork("./child.js", [], { get execArgv() { return ["--require", pick()]; } })"#,
+            r#"require("child_process").fork("./child.js", [], { get env() { return { NODE_OPTIONS: "--require " + pick() }; } })"#,
+            r#"require("child_process").fork("./child.js", [], { env: { ...process.env, get NODE_OPTIONS() { return "--require " + pick(); } } })"#,
+            r#"const { Worker } = require("worker_threads"); new Worker("require('./te' + 'sts/run.js')", { get eval() { return true; } })"#,
+        ] {
+            assert!(reaches_tests_run(code, KIT), "{code}");
+        }
+        // A getter for an option the launch doesn't read changes nothing.
+        let code = r#"require("child_process").fork("./child.js", [], { execArgv: ["--enable-source-maps"], get serialization() { return "json"; } })"#;
+        assert!(!reaches_tests_run(code, KIT), "{code}");
+    }
+
+    #[test]
     fn a_preload_flag_names_its_file_with_or_without_an_equals_sign() {
         const KIT: &str = r#"{"name":"kit","license":"MIT"}"#;
         for code in [

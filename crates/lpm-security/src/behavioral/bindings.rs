@@ -543,6 +543,15 @@ fn shell_option(
                             _ => Some(true),
                         }
                     }
+                    // A getter's result isn't known, and a method is a truthy function.
+                    ObjectPropertyKind::MethodProperty(method)
+                        if method
+                            .key
+                            .static_name()
+                            .is_some_and(|name| name.as_js_str() == "shell") =>
+                    {
+                        Some(true)
+                    }
                     ObjectPropertyKind::SpreadProperty(spread) => {
                         shell_option(&spread.argument, semantic, memo, depth + 1)
                     }
@@ -1138,6 +1147,9 @@ fn launch_directory_unknown(arguments: &[Argument<'_>], semantic: &Semantic<'_>)
                     property.key.static_name().is_some_and(|name| name == "cwd")
                         && computed_script_path(&property.value, semantic)
                 }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    method.key.static_name().is_some_and(|name| name == "cwd")
+                }
             })
         }
         _ => true,
@@ -1194,6 +1206,12 @@ fn launch_preloads_unknown_code(
         ObjectPropertyKind::ObjectProperty(property) => match property.key.static_name() {
             Some(name) if name == "execArgv" => !spelled_out_exec_argv(&property.value),
             Some(name) if name == "env" => forks && !spelled_out_environment(&property.value),
+            Some(_) => false,
+            None => true,
+        },
+        ObjectPropertyKind::MethodProperty(method) => match method.key.static_name() {
+            Some(name) if name == "execArgv" => true,
+            Some(name) if name == "env" => forks,
             Some(_) => false,
             None => true,
         },
@@ -1280,6 +1298,10 @@ fn spelled_out_environment(value: &Expression<'_>) -> bool {
                             None => false,
                         }
                     }
+                    ObjectPropertyKind::MethodProperty(method) => method
+                        .key
+                        .static_name()
+                        .is_some_and(|name| name != "NODE_OPTIONS"),
                 })
         }
         value => parent(value),
@@ -1303,6 +1325,9 @@ fn worker_runs_code(arguments: &[Argument<'_>]) -> bool {
                             property.value.get_inner_expression(),
                             Expression::BooleanLiteral(literal) if !literal.value
                         )
+                }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    method.key.static_name().is_some_and(|name| name == "eval")
                 }
             })
         }
@@ -1463,14 +1488,18 @@ fn object_has_eval_method(object: &ObjectExpression<'_>) -> bool {
                     .static_name()
                     .is_some_and(|name| name.as_js_str() == "eval") =>
             {
-                Some(
-                    property.kind == PropertyKind::Init
-                        && matches!(
-                            property.value.get_inner_expression(),
-                            Expression::FunctionExpression(_)
-                                | Expression::ArrowFunctionExpression(_)
-                        ),
-                )
+                Some(matches!(
+                    property.value.get_inner_expression(),
+                    Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+                ))
+            }
+            ObjectPropertyKind::MethodProperty(method)
+                if method
+                    .key
+                    .static_name()
+                    .is_some_and(|name| name.as_js_str() == "eval") =>
+            {
+                Some(method.kind == ObjectMethodKind::Method)
             }
             _ => None,
         })
