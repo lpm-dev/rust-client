@@ -41,8 +41,8 @@ libc = "0.2"
 # Windows backend: an AppContainer that `lpm-sandbox-helper` sets up,
 # plus Job Objects for kill-tree parity with Unix's process group.
 # `windows-sys` is the Microsoft-published low-level FFI crate
-# already used by `lpm-common` for `GetDriveTypeW` — the workspace
-# is on 0.60. Each feature flag below is a separate code-gen unit, so
+# already used by `lpm-common` for `GetDriveTypeW`. Each feature flag
+# below is a separate code-gen unit, so
 # we only enable the namespaces this backend actually touches:
 #   - Win32_Foundation                 HANDLE, BOOL, error codes
 #   - Win32_Security                   PSID / ACL / ACE and security
@@ -92,7 +92,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Wdk_System_Threading",

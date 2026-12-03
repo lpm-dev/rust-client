@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 toml = { workspace = true }
-windows-bindgen = "0.100"
+windows-bindgen = "0.101"
 
 [lints]
 workspace = true

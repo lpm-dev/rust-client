@@ -40,7 +40,6 @@ fn main() {
     windows_bindgen::Bindgen::new()
         .filter_file(WINDOWS_HELLO_FILTERS)
         .output(WINDOWS_HELLO_BINDINGS)
-        .flat()
         .write();
 }
 

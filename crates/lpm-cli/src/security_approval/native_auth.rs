@@ -136,14 +136,13 @@ fn request_windows_hello_approval(
         }
     }
 
-    let message = HSTRING::from(prompt);
     let hwnd = unsafe {
         // SAFETY: `GetConsoleWindow` only returns the HWND associated with this process's
         // console, or a null HWND when there is no console window.
         GetConsoleWindow()
     };
-    let operation = if hwnd.0.is_null() {
-        UserConsentVerifier::RequestVerificationAsync(&message)
+    let operation = if hwnd.is_null() {
+        UserConsentVerifier::RequestVerificationAsync(prompt)
     } else {
         let interop =
             factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(|err| {
@@ -151,6 +150,7 @@ fn request_windows_hello_approval(
                     "native Windows security approval could not load Windows Hello interop: {err}"
                 ))
             })?;
+        let message = HSTRING::from(prompt);
         unsafe {
             // SAFETY: `interop` is the activation factory for UserConsentVerifier, `hwnd`
             // belongs to this process's console window, and `message` is a live HSTRING.

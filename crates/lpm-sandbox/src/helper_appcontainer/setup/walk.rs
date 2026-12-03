@@ -243,9 +243,9 @@ fn names(
             buffer.as_mut_ptr().cast(),
             std::mem::size_of_val(buffer) as u32,
             FileNamesInformation,
-            false,
+            u8::from(false),
             ptr::null(),
-            *restart,
+            u8::from(*restart),
         )
     };
     *restart = false;

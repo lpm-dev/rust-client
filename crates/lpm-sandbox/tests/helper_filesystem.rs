@@ -145,7 +145,9 @@ fn a_failed_script_is_told_which_path_directories_it_could_not_read() {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(&removed)
         .unwrap();
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     // SAFETY: the handle stays open for the call, and the buffer is the
     // class's record.
     let marked = unsafe {
