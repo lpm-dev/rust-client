@@ -350,27 +350,40 @@ fn materialize_into_portable_with_integrity_inner(
     warm_source: bool,
     allow_parallel_files: bool,
 ) -> Result<TreeMetadataDigests, LpmError> {
-    if allow_parallel_files {
-        return materialize_tree_parallel_with_integrity(
+    #[cfg(target_os = "linux")]
+    {
+        materialize_tree_linux_with_integrity(
             src,
             dst,
             allow_source_symlinks,
             warm_source,
-        );
+            allow_parallel_files,
+        )
     }
-    let mut metadata = TreeMetadataBuilder::new();
-    materialize_into_inner_impl(
-        src,
-        src,
-        dst,
-        dst,
-        allow_source_symlinks,
-        false,
-        warm_source,
-        false,
-        Some(&mut metadata),
-    )?;
-    Ok(metadata.finish())
+    #[cfg(not(target_os = "linux"))]
+    {
+        if allow_parallel_files {
+            return materialize_tree_parallel_with_integrity(
+                src,
+                dst,
+                allow_source_symlinks,
+                warm_source,
+            );
+        }
+        let mut metadata = TreeMetadataBuilder::new();
+        materialize_into_inner_impl(
+            src,
+            src,
+            dst,
+            dst,
+            allow_source_symlinks,
+            false,
+            warm_source,
+            false,
+            Some(&mut metadata),
+        )?;
+        Ok(metadata.finish())
+    }
 }
 
 enum MaterializeWalkEvent {
@@ -380,6 +393,345 @@ enum MaterializeWalkEvent {
     Symlink { src: PathBuf, dst: PathBuf },
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxMaterializeFile {
+    dir_id: usize,
+    name: std::ffi::CString,
+}
+
+#[cfg(target_os = "linux")]
+fn collect_materialize_tree_plan_linux(
+    root: &Path,
+    src: &Path,
+    dst: &Path,
+    allow_source_symlinks: bool,
+    dirs: &mut Vec<(PathBuf, PathBuf)>,
+    files: &mut Vec<LinuxMaterializeFile>,
+    events: &mut Vec<MaterializeWalkEvent>,
+) -> Result<(), LpmError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    std::fs::create_dir_all(dst).map_err(|e| {
+        LpmError::Store(format!(
+            "failed to create virtual-store link package dir at {}: {e}",
+            dst.display()
+        ))
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(src).map_err(|e| {
+        LpmError::Store(format!(
+            "failed to read virtual-store source object dir {}: {e}",
+            src.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| {
+            LpmError::Store(format!("failed to enumerate virtual-store source dir: {e}"))
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            LpmError::Store(format!(
+                "failed to stat virtual-store source entry {}: {e}",
+                entry.path().display()
+            ))
+        })?;
+        entries.push((entry.file_name(), file_type));
+    }
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
+    let mut dir_id: Option<usize> = None;
+    for (name, file_type) in entries {
+        if is_object_metadata_sidecar_name(root, src, &name) {
+            continue;
+        }
+        if file_type.is_dir() {
+            let src_path = src.join(&name);
+            let dst_path = dst.join(&name);
+            events.push(MaterializeWalkEvent::DirEnter(dst_path.clone()));
+            collect_materialize_tree_plan_linux(
+                root,
+                &src_path,
+                &dst_path,
+                allow_source_symlinks,
+                dirs,
+                files,
+                events,
+            )?;
+            events.push(MaterializeWalkEvent::DirExit(dst_path));
+        } else if file_type.is_symlink() {
+            let src_path = src.join(&name);
+            if !allow_source_symlinks {
+                let target = std::fs::read_link(&src_path).unwrap_or_default();
+                return Err(LpmError::Store(format!(
+                    "refusing virtual-store symlink entry {} → {}; symlinks must not appear under objects/",
+                    src_path.display(),
+                    target.display(),
+                )));
+            }
+            let dst_path = dst.join(&name);
+            events.push(MaterializeWalkEvent::Symlink {
+                src: src_path,
+                dst: dst_path,
+            });
+        } else {
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|e| {
+                LpmError::Store(format!(
+                    "invalid filename in virtual-store source dir {}: {e}",
+                    src.display()
+                ))
+            })?;
+            let id = *dir_id.get_or_insert_with(|| {
+                let id = dirs.len();
+                dirs.push((src.to_path_buf(), dst.to_path_buf()));
+                id
+            });
+            let slot = files.len();
+            files.push(LinuxMaterializeFile {
+                dir_id: id,
+                name: c_name,
+            });
+            events.push(MaterializeWalkEvent::File(slot));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_linux_planned_file(
+    dirs: &[(PathBuf, PathBuf)],
+    file: &LinuxMaterializeFile,
+    warm_source: bool,
+    known_dst_dev: Option<u64>,
+    cached_dir: &mut Option<(usize, std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+) -> Result<Option<std::fs::Metadata>, LpmError> {
+    use std::ffi::OsStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (src_dir, dst_dir) = &dirs[file.dir_id];
+    let needs_open = cached_dir
+        .as_ref()
+        .is_none_or(|(cached_id, _, _)| *cached_id != file.dir_id);
+    if needs_open {
+        // Close previous pair first so each worker holds at most two directory fds.
+        *cached_dir = None;
+        if let (Ok(src_fd), Ok(dst_fd)) = (
+            linux_copy::open_dir_fd(src_dir),
+            linux_copy::open_dir_fd(dst_dir),
+        ) {
+            *cached_dir = Some((file.dir_id, src_fd, dst_fd));
+        }
+    }
+    if let Some((_, src_fd, dst_fd)) = cached_dir.as_ref() {
+        return linux_copy::copy_file_at_with_metadata(
+            src_fd.as_raw_fd(),
+            dst_fd.as_raw_fd(),
+            &file.name,
+            src_dir,
+            dst_dir,
+            warm_source,
+            known_dst_dev,
+        );
+    }
+    let os_name = OsStr::from_bytes(file.name.as_bytes());
+    linux_copy::copy_file_with_metadata_and_dst_dev(
+        &src_dir.join(os_name),
+        &dst_dir.join(os_name),
+        warm_source,
+        known_dst_dev,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn materialize_regular_files_parallel_linux(
+    dirs: &[(PathBuf, PathBuf)],
+    files: &[LinuxMaterializeFile],
+    warm_source: bool,
+    known_dst_dev: Option<u64>,
+    workers: usize,
+) -> Result<Vec<Option<std::fs::Metadata>>, LpmError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const WORKER_CHUNK_FILES: usize = 16;
+
+    let global_helper_cap = lpm_common::resources::effective_cpu_count().clamp(2, 8);
+    let desired_helpers = workers.min(files.len()).saturating_sub(1);
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    let run_worker = || -> MaterializeWorkerResult {
+        let mut local = Vec::new();
+        let mut cached_dir: Option<(usize, std::os::fd::OwnedFd, std::os::fd::OwnedFd)> = None;
+        while !failed.load(Ordering::Relaxed) {
+            let start = next_index.fetch_add(WORKER_CHUNK_FILES, Ordering::Relaxed);
+            if start >= files.len() {
+                break;
+            }
+            let end = (start + WORKER_CHUNK_FILES).min(files.len());
+            for (idx, file) in files[start..end].iter().enumerate() {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                match copy_linux_planned_file(
+                    dirs,
+                    file,
+                    warm_source,
+                    known_dst_dev,
+                    &mut cached_dir,
+                ) {
+                    Ok(meta) => local.push((start + idx, meta)),
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(local)
+    };
+
+    let worker_outputs: Vec<MaterializeWorkerResult> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(desired_helpers);
+        for _ in 0..desired_helpers {
+            let Some(slot) = MaterializeHelperSlot::try_acquire(global_helper_cap) else {
+                break;
+            };
+            match spawn_materialize_helper(scope, move || {
+                let _slot = slot;
+                run_worker()
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        let local_result = run_worker();
+        let mut outputs = Vec::with_capacity(handles.len() + 1);
+        outputs.push(local_result);
+        for handle in handles {
+            outputs.push(match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(LpmError::Store(
+                    "virtual-store parallel file materialization panicked".into(),
+                )),
+            });
+        }
+        outputs
+    });
+
+    let mut results: Vec<Option<std::fs::Metadata>> = vec![None; files.len()];
+    for output in worker_outputs {
+        for (idx, meta) in output? {
+            results[idx] = meta;
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(target_os = "linux")]
+fn materialize_tree_linux_with_integrity(
+    src: &Path,
+    dst: &Path,
+    allow_source_symlinks: bool,
+    warm_source: bool,
+    allow_parallel_files: bool,
+) -> Result<TreeMetadataDigests, LpmError> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut events = Vec::new();
+    collect_materialize_tree_plan_linux(
+        src,
+        src,
+        dst,
+        allow_source_symlinks,
+        &mut dirs,
+        &mut files,
+        &mut events,
+    )?;
+
+    // All directories created under `dst` share its filesystem device, so
+    // querying `dst_dev` once eliminates a pre-copy `fstat` on every file.
+    let known_dst_dev = std::fs::metadata(dst).ok().map(|meta| meta.dev());
+    let workers = if allow_parallel_files && files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
+        lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
+    } else {
+        1
+    };
+    let file_metas = if workers > 1 {
+        materialize_regular_files_parallel_linux(
+            &dirs,
+            &files,
+            warm_source,
+            known_dst_dev,
+            workers,
+        )?
+    } else {
+        let mut metas = Vec::with_capacity(files.len());
+        let mut cached_dir: Option<(usize, std::os::fd::OwnedFd, std::os::fd::OwnedFd)> = None;
+        for file in &files {
+            metas.push(copy_linux_planned_file(
+                &dirs,
+                file,
+                warm_source,
+                known_dst_dev,
+                &mut cached_dir,
+            )?);
+        }
+        metas
+    };
+
+    let mut metadata = TreeMetadataBuilder::new();
+    let mut dir_stack: Vec<usize> = Vec::new();
+    let mut dst_path_scratch = PathBuf::with_capacity(dst.as_os_str().len().saturating_add(128));
+    for event in events {
+        match event {
+            MaterializeWalkEvent::DirEnter(dst_path) => {
+                let record = metadata.reserve(dst, &dst_path, TreeMetadataKind::Directory)?;
+                dir_stack.push(record);
+            }
+            MaterializeWalkEvent::DirExit(dst_path) => {
+                let record = dir_stack.pop().ok_or_else(|| {
+                    LpmError::Store("unbalanced directory walk stack during materialization".into())
+                })?;
+                metadata.refresh(record, &dst_path, Vec::new())?;
+            }
+            MaterializeWalkEvent::File(slot) => {
+                let file = &files[slot];
+                dst_path_scratch.clear();
+                dst_path_scratch.push(&dirs[file.dir_id].1);
+                dst_path_scratch.push(OsStr::from_bytes(file.name.as_bytes()));
+                if let Some(dst_meta) = &file_metas[slot] {
+                    metadata.record_with_metadata(
+                        dst,
+                        &dst_path_scratch,
+                        TreeMetadataKind::File,
+                        dst_meta,
+                        Vec::new(),
+                    )?;
+                } else {
+                    metadata.record(dst, &dst_path_scratch, TreeMetadataKind::File, Vec::new())?;
+                }
+            }
+            MaterializeWalkEvent::Symlink {
+                src: src_path,
+                dst: dst_path,
+            } => {
+                materialize_symlink_entry(
+                    &src_path,
+                    &dst_path,
+                    dst,
+                    allow_source_symlinks,
+                    Some(&mut metadata),
+                )?;
+            }
+        }
+    }
+    Ok(metadata.finish())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn collect_materialize_tree_plan(
     root: &Path,
     src: &Path,
@@ -454,6 +806,7 @@ fn collect_materialize_tree_plan(
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn materialize_tree_parallel_with_integrity(
     src: &Path,
     dst: &Path,
@@ -1126,9 +1479,11 @@ fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_copy {
     use lpm_common::LpmError;
+    use std::ffi::{CStr, OsStr};
     use std::fs::{File, Metadata, OpenOptions};
     use std::io::{Read as _, Write as _};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1261,8 +1616,16 @@ pub(crate) mod linux_copy {
             const { std::cell::Cell::new(0) };
     }
 
+    pub(super) fn open_dir_fd(path: &Path) -> std::io::Result<OwnedFd> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)?;
+        Ok(file.into())
+    }
+
     pub fn copy_file(src: &Path, dst: &Path) -> Result<(), LpmError> {
-        copy_file_io(src, dst, false)
+        copy_file_io(src, dst, false, None)
             .map(|_| ())
             .map_err(|(action, error)| {
                 LpmError::Store(format!(
@@ -1278,7 +1641,16 @@ pub(crate) mod linux_copy {
         dst: &Path,
         warm_source: bool,
     ) -> Result<Option<Metadata>, LpmError> {
-        copy_file_io(src, dst, warm_source).map_err(|(action, error)| {
+        copy_file_with_metadata_and_dst_dev(src, dst, warm_source, None)
+    }
+
+    pub(super) fn copy_file_with_metadata_and_dst_dev(
+        src: &Path,
+        dst: &Path,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+    ) -> Result<Option<Metadata>, LpmError> {
+        copy_file_io(src, dst, warm_source, known_dst_dev).map_err(|(action, error)| {
             LpmError::Store(format!(
                 "failed to {action} virtual-store source file {} → {}: {error}",
                 src.display(),
@@ -1287,22 +1659,67 @@ pub(crate) mod linux_copy {
         })
     }
 
+    pub(super) fn copy_file_at_with_metadata(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        src_display_dir: &Path,
+        dst_display_dir: &Path,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+    ) -> Result<Option<Metadata>, LpmError> {
+        copy_file_at_io(src_dir_fd, dst_dir_fd, name, warm_source, known_dst_dev).map_err(
+            |(action, error)| {
+                let os_name = OsStr::from_bytes(name.to_bytes());
+                LpmError::Store(format!(
+                    "failed to {action} virtual-store source file {} → {}: {error}",
+                    src_display_dir.join(os_name).display(),
+                    dst_display_dir.join(os_name).display()
+                ))
+            },
+        )
+    }
+
     pub fn copy_file_plain_io(src: &Path, dst: &Path) -> std::io::Result<()> {
-        copy_file_io(src, dst, false)
+        copy_file_io(src, dst, false, None)
             .map(|_| ())
             .map_err(|(_, error)| error)
     }
 
     pub fn copy_file_warm_plain_io(src: &Path, dst: &Path) -> std::io::Result<()> {
-        copy_file_io(src, dst, true)
+        copy_file_io(src, dst, true, None)
             .map(|_| ())
             .map_err(|(_, error)| error)
+    }
+
+    fn copy_open_files(
+        source: &mut File,
+        destination: &mut File,
+        source_metadata: &Metadata,
+        mode: u32,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+    ) -> std::io::Result<Option<Metadata>> {
+        fill(
+            source,
+            destination,
+            source_metadata,
+            warm_source,
+            known_dst_dev,
+        )?;
+        let mut dst_meta = destination.metadata()?;
+        if (dst_meta.permissions().mode() & 0o7777) != mode {
+            destination.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            dst_meta = destination.metadata()?;
+        }
+        Ok(is_local_linux_fs(destination.as_raw_fd(), dst_meta.dev()).then_some(dst_meta))
     }
 
     fn copy_file_io(
         src: &Path,
         dst: &Path,
         warm_source: bool,
+        known_dst_dev: Option<u64>,
     ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
         let mut source = OpenOptions::new()
             .read(true)
@@ -1323,18 +1740,77 @@ pub(crate) mod linux_copy {
             .mode(mode)
             .open(dst)
             .map_err(|error| ("create", error))?;
-        let copied = (|| -> std::io::Result<Option<Metadata>> {
-            fill(&mut source, &mut destination, &source_metadata, warm_source)?;
-            let mut dst_meta = destination.metadata()?;
-            if (dst_meta.permissions().mode() & 0o7777) != mode {
-                destination.set_permissions(std::fs::Permissions::from_mode(mode))?;
-                dst_meta = destination.metadata()?;
-            }
-            Ok(is_local_linux_fs(destination.as_raw_fd(), dst_meta.dev()).then_some(dst_meta))
-        })();
+        let copied = copy_open_files(
+            &mut source,
+            &mut destination,
+            &source_metadata,
+            mode,
+            warm_source,
+            known_dst_dev,
+        );
         copied.map_err(|error| {
             drop(destination);
             let _ = std::fs::remove_file(dst);
+            ("copy", error)
+        })
+    }
+
+    fn copy_file_at_io(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+    ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
+        // SAFETY: `src_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+        let src_fd = unsafe {
+            libc::openat(
+                src_dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if src_fd < 0 {
+            return Err(("open", std::io::Error::last_os_error()));
+        }
+        // SAFETY: `src_fd` is a newly created descriptor owned exclusively by `source`.
+        let mut source = unsafe { File::from_raw_fd(src_fd) };
+        let source_metadata = source.metadata().map_err(|error| ("inspect", error))?;
+        if !source_metadata.is_file() {
+            return Err((
+                "copy",
+                std::io::Error::other("the source is not a regular file"),
+            ));
+        }
+        let mode = source_metadata.permissions().mode() & 0o7777;
+        // SAFETY: `dst_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+        let dst_fd = unsafe {
+            libc::openat(
+                dst_dir_fd,
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                mode as libc::mode_t,
+            )
+        };
+        if dst_fd < 0 {
+            return Err(("create", std::io::Error::last_os_error()));
+        }
+        // SAFETY: `dst_fd` is a newly created descriptor owned exclusively by `destination`.
+        let mut destination = unsafe { File::from_raw_fd(dst_fd) };
+        let copied = copy_open_files(
+            &mut source,
+            &mut destination,
+            &source_metadata,
+            mode,
+            warm_source,
+            known_dst_dev,
+        );
+        copied.map_err(|error| {
+            drop(destination);
+            // SAFETY: `dst_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(dst_dir_fd, name.as_ptr(), 0);
+            }
             ("copy", error)
         })
     }
@@ -1344,6 +1820,7 @@ pub(crate) mod linux_copy {
         destination: &mut File,
         source_metadata: &Metadata,
         warm_source: bool,
+        known_dst_dev: Option<u64>,
     ) -> std::io::Result<()> {
         let len = source_metadata.len();
         let src_dev = source_metadata.dev();
@@ -1353,8 +1830,20 @@ pub(crate) mod linux_copy {
         } else {
             MIN_REFLINK_BYTES
         };
+        #[cfg(test)]
+        {
+            let reflink_threshold = if warm_source {
+                WARM_MIN_REFLINK_BYTES
+            } else {
+                MIN_REFLINK_BYTES
+            };
+            if len >= reflink_threshold {
+                REFLINK_CANDIDATES.with(|candidates| candidates.set(candidates.get() + 1));
+            }
+        }
         if len >= threshold {
-            let mut cached_pair: Option<u64> = None;
+            let mut cached_pair: Option<u64> =
+                known_dst_dev.map(|dst_dev| device_pair_tag(src_dev, dst_dev));
             let mut pair_for = || -> std::io::Result<u64> {
                 if let Some(pair) = cached_pair {
                     return Ok(pair);
@@ -1379,8 +1868,6 @@ pub(crate) mod linux_copy {
         device: u64,
         pair_for: &mut impl FnMut() -> std::io::Result<u64>,
     ) -> std::io::Result<bool> {
-        #[cfg(test)]
-        REFLINK_CANDIDATES.with(|candidates| candidates.set(candidates.get() + 1));
         if NO_REFLINK_DEVICES.contains(device) {
             return Ok(false);
         }
@@ -1655,6 +2142,81 @@ pub(crate) mod linux_copy {
                 std::fs::metadata(&dst_755).unwrap().permissions().mode() & 0o777,
                 0o755
             );
+        }
+
+        #[test]
+        fn copy_file_at_preserves_bytes_permissions_and_rejects_symlinks_and_existing_dst() {
+            use std::ffi::CString;
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            let dir = tempfile::tempdir().unwrap();
+            let src_dir = dir.path().join("src");
+            let dst_dir = dir.path().join("dst");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::create_dir_all(&dst_dir).unwrap();
+
+            let payload = vec![0x42u8; usize::try_from(WARM_MIN_REFLINK_BYTES).unwrap() + 123];
+            let src_file = src_dir.join("run.sh");
+            std::fs::write(&src_file, &payload).unwrap();
+            std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let src_link = src_dir.join("link.js");
+            std::os::unix::fs::symlink(&src_file, &src_link).unwrap();
+
+            let src_fd = super::open_dir_fd(&src_dir).unwrap();
+            let dst_fd = super::open_dir_fd(&dst_dir).unwrap();
+            let dst_dev = std::fs::metadata(&dst_dir).unwrap().dev();
+
+            let run_name = CString::new("run.sh").unwrap();
+            let meta = super::copy_file_at_with_metadata(
+                src_fd.as_raw_fd(),
+                dst_fd.as_raw_fd(),
+                &run_name,
+                &src_dir,
+                &dst_dir,
+                true,
+                Some(dst_dev),
+            )
+            .unwrap()
+            .expect("local linux directory must return inline destination metadata");
+            let dst_file = dst_dir.join("run.sh");
+            assert_eq!(std::fs::read(&dst_file).unwrap(), payload);
+            assert_eq!(
+                std::fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(meta.len(), payload.len() as u64);
+
+            // Second copy to the same destination must fail with O_EXCL.
+            assert!(
+                super::copy_file_at_with_metadata(
+                    src_fd.as_raw_fd(),
+                    dst_fd.as_raw_fd(),
+                    &run_name,
+                    &src_dir,
+                    &dst_dir,
+                    true,
+                    Some(dst_dev),
+                )
+                .is_err()
+            );
+
+            // Source symlink must fail with O_NOFOLLOW.
+            let link_name = CString::new("link.js").unwrap();
+            assert!(
+                super::copy_file_at_with_metadata(
+                    src_fd.as_raw_fd(),
+                    dst_fd.as_raw_fd(),
+                    &link_name,
+                    &src_dir,
+                    &dst_dir,
+                    true,
+                    Some(dst_dev),
+                )
+                .is_err()
+            );
+            assert!(!dst_dir.join("link.js").exists());
         }
     }
 }
