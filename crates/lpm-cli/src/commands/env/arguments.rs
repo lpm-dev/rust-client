@@ -87,7 +87,7 @@ Examples:
 #[cfg(target_os = "macos")]
 macro_rules! refusing_releases_help {
     () => {
-        "LPM CLI 0.82.0 to 0.88.0 and LPM Vault 1.1.0 to 1.3.0
+        "LPM CLI 0.82.0 to 0.89.0 and LPM Vault 1.1.0 to 1.3.0
 can't use a project with overrides until they're updated, and an LPM CLI older
 than 0.82.0 runs it with team values."
     };
@@ -95,7 +95,7 @@ than 0.82.0 runs it with team values."
 #[cfg(not(target_os = "macos"))]
 macro_rules! refusing_releases_help {
     () => {
-        "LPM CLI 0.82.0 to 0.88.0 can't use
+        "LPM CLI 0.82.0 to 0.89.0 can't use
 a project with overrides until it's updated, and an LPM CLI older than 0.82.0
 runs it with team values."
     };
@@ -572,7 +572,19 @@ mod tests {
             super::OVERRIDE_SET_AFTER_HELP.contains("LPM Vault"),
             cfg!(target_os = "macos")
         );
-        assert!(super::OVERRIDE_SET_AFTER_HELP.contains("LPM CLI 0.82.0 to 0.88.0"));
+        assert!(super::OVERRIDE_SET_AFTER_HELP.contains("LPM CLI 0.82.0 to 0.89.0"));
+    }
+
+    #[test]
+    fn override_set_help_names_the_releases_the_first_override_s_notice_names() {
+        let help = super::OVERRIDE_SET_AFTER_HELP
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let notice = super::super::personal_overrides::refusing_releases(cfg!(target_os = "macos"))
+            .to_string();
+        let releases = notice.split(" can't use").next().unwrap_or_default();
+        assert!(help.contains(releases), "{help}\n{releases}");
     }
 
     /// The long help of the subcommand at `path`, its whitespace collapsed.

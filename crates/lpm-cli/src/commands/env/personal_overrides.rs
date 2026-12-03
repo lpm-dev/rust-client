@@ -18,7 +18,7 @@ const HIDDEN: &str = "••••••••";
 /// and their GitHub Actions print, so this client writes v2, which they
 /// refuse, and which those LPM Vault releases hide the values of. An older
 /// LPM CLI runs a project with team values only.
-const RELEASES_THAT_REFUSE_OVERRIDES: (&str, &str) = ("0.82.0", "0.88.0");
+const RELEASES_THAT_REFUSE_OVERRIDES: (&str, &str) = ("0.82.0", "0.89.0");
 const VAULT_RELEASES_THAT_REFUSE_OVERRIDES: (&str, &str) = ("1.1.0", "1.3.0");
 
 pub(super) fn run(
@@ -321,7 +321,7 @@ fn report_storage(change: &lpm_vault::overrides::Change) {
 
 /// Which releases can't use a project once it has personal overrides, and
 /// how to update them: LPM Vault's only on a Mac, which alone has it.
-fn refusing_releases(mac: bool) -> install_ui::TerminalLine {
+pub(super) fn refusing_releases(mac: bool) -> install_ui::TerminalLine {
     let (first, last) = RELEASES_THAT_REFUSE_OVERRIDES;
     let (first_vault, last_vault) = VAULT_RELEASES_THAT_REFUSE_OVERRIDES;
     if mac {
@@ -642,7 +642,7 @@ mod tests {
         );
         let other = refusing_releases(false).to_string();
         assert!(!other.contains("LPM Vault"), "{other}");
-        assert!(other.contains("LPM CLI 0.82.0 to 0.88.0"), "{other}");
+        assert!(other.contains("LPM CLI 0.82.0 to 0.89.0"), "{other}");
     }
 
     #[test]
