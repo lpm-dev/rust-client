@@ -123,6 +123,21 @@ def pinned_toolchain(root):
     return channel
 
 
+def toolchain_identity(toolchain, env):
+    """The sysroot, host and commit of the rustc that toolchain names."""
+    sysroot = Path(subprocess.check_output(['rustc', '+' + toolchain, '--print', 'sysroot'], env=env, text=True).strip())
+    fields = dict(line.split(': ', 1) for line in subprocess.check_output(['rustc', '+' + toolchain, '-vV'], env=env, text=True).splitlines() if ': ' in line)
+    if not fields.get('host') or not re.fullmatch(r'[0-9a-f]{40}', fields.get('commit-hash', '')):
+        raise RuntimeError('rustc -vV must name the host and the commit the toolchain was built from')
+    return sysroot, fields['host'], fields['commit-hash']
+
+
+def local_paths_in(library, directories):
+    """Each of directories that library names, as a directory: a path under it in a panic location or a string."""
+    contents = library.read_bytes()
+    return [directory for directory in directories if (directory.rstrip('/') + '/').encode() in contents]
+
+
 def linked_packages(metadata_by_target):
     """The registry packages linked into lpm-env-ffi for any of the targets: those its
     normal dependencies reach, without proc macros, which only run while compiling."""
@@ -281,12 +296,17 @@ def export_locked(root, target_dir, output):
         env = {key: value for key, value in os.environ.items() if key in {
             'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'RUSTUP_HOME', 'DEVELOPER_DIR', 'SDKROOT',
         }}
+        sysroot, host, commit = toolchain_identity(toolchain, env)
         cargo_home = Path(env.get('CARGO_HOME', str(Path.home() / '.cargo')))
         if not cargo_home.is_absolute():
             cargo_home = frozen / cargo_home
         # Cargo names sources under its home as given, which a symlink, such as macOS's /tmp, keeps apart from the resolved path.
         homes = dict.fromkeys([str(cargo_home.resolve()), str(cargo_home)])
+        # A toolchain with its library sources installed (rust-src) makes rustc write their local path in place of
+        # /rustc/<commit>, the path the standard library was built with; mapped back, both build the same library.
+        library_sources = sysroot / 'lib/rustlib/src/rust'
         flags = ['--remap-path-prefix=' + str(frozen) + '=/lpm-rust-client'] + ['--remap-path-prefix=' + home + '=/lpm-cargo' for home in homes]
+        flags += ['--remap-path-prefix=' + path + '=/rustc/' + commit for path in dict.fromkeys([str(library_sources.resolve()), str(library_sources)])]
         env.update(CARGO_TARGET_DIR=str(target_dir), CARGO_INCREMENTAL='0', ZERO_AR_DATE='1', CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags))
         for target in targets:
             if shutil.disk_usage(target_dir).free < 10 * 1024**3:
@@ -297,16 +317,18 @@ def export_locked(root, target_dir, output):
         library = Path(publication) / 'libLPMEnv.a'
         artifact = staging / 'LPMEnv.xcframework'
         subprocess.run(['lipo', '-create', *[str(target_dir / target / 'release/liblpm_env_ffi.a') for target in targets], '-output', str(library)], env=env, check=True)
-        sysroot = subprocess.check_output(['rustc', '+' + toolchain, '--print', 'sysroot'], env=env, text=True).strip()
-        version = subprocess.check_output(['rustc', '+' + toolchain, '-vV'], env=env, text=True)
-        host = next(line.removeprefix('host: ') for line in version.splitlines() if line.startswith('host: '))
-        objcopy = Path(sysroot) / 'lib/rustlib' / host / 'bin/llvm-objcopy'
+        objcopy = sysroot / 'lib/rustlib' / host / 'bin/llvm-objcopy'
         subprocess.run([str(objcopy), '--strip-debug', '--enable-deterministic-archives', '--remove-section=__LLVM,__bitcode', '--remove-section=__LLVM,__cmdline', str(library)], env=env, check=True)
+        home = Path.home()
+        local = [str(target_dir), *homes, *dict.fromkeys([str(sysroot.resolve()), str(sysroot)]),
+                 *(dict.fromkeys([str(home.resolve()), str(home)]) if len(home.resolve().parts) > 1 else [])]
+        if leaked := local_paths_in(library, list(dict.fromkeys(local))):
+            raise RuntimeError('The engine library names a local path, so another computer could never rebuild it: ' + ', '.join(leaked))
         subprocess.run(['xcodebuild', '-create-xcframework', '-library', str(library), '-headers', str(frozen / 'crates/lpm-env-ffi/include'), '-output', str(artifact)], env=env, check=True)
         files = {str(path.relative_to(staging)): file_hash(path) for path in artifact.rglob('*') if path.is_file()}
         # Not offline: metadata resolves every workspace package, beyond what building lpm-env-ffi fetched.
         metadata = [json.loads(subprocess.check_output(['cargo', '+' + toolchain, 'metadata', '--locked', '--format-version', '1', '--filter-platform', target], cwd=frozen, env=env)) for target in targets]
-        licenses = Path(sysroot) / 'share/doc/rust'
+        licenses = sysroot / 'share/doc/rust'
         notices = third_party_notices(
             linked_packages(metadata),
             (licenses / 'licenses/MIT.txt').read_text(),
