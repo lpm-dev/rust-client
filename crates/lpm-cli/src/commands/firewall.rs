@@ -213,10 +213,20 @@ enum Preview {
     Unavailable(String),
 }
 
+/// How long `add` waits for a verdict exchange without `--allow-malware`.
+/// That preview informs the prompt and refuses early a rule that couldn't
+/// lift its block; install keeps such a block either way. The client
+/// retries a request that fails or never answers, which offline, or against
+/// a server that never answers, kept the person waiting for seconds to
+/// minutes before they were asked. `--allow-malware`, which needs the
+/// verdict, waits for the retries.
+const INFORMATIONAL_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn preview_exact_specs(
     client: &RegistryClient,
     specs: &[&FirewallBypassSpec],
     profile: lpm_registry::client::NpmFirewallPolicyProfile,
+    timeout: Option<std::time::Duration>,
 ) -> HashMap<String, Preview> {
     let packages: Vec<NpmFirewallBatchPackage> = specs
         .iter()
@@ -234,14 +244,15 @@ async fn preview_exact_specs(
     if packages.is_empty() {
         return previews;
     }
-    match client
-        .npm_firewall_batch_verdicts_with_posture_and_policy(
+    let answer = client
+        .npm_firewall_batch_verdicts_within(
             &packages,
             AuthPosture::AuthRequired,
             Some(profile),
+            timeout,
         )
-        .await
-    {
+        .await;
+    match answer {
         Ok(response) => {
             // As installs count them: a block row for a version this preview
             // didn't ask about, or a second row for one it did, names nothing
@@ -536,7 +547,10 @@ fn print_add_request(
                 install_ui::detail_line(install_ui::terminal_line!(
                     "  › {} - {}",
                     install_ui::field(&spec.to_string()),
-                    install_ui::dim(&format!("current verdict unavailable: {reason}")),
+                    install_ui::dim(&format!(
+                        "current verdict unavailable ({reason}); the rule won't lift a malware \
+                         block or an LPM review hold"
+                    )),
                 ));
             }
             None => install_ui::detail_line(install_ui::terminal_line!(
@@ -861,7 +875,8 @@ async fn approve_and_save_attempts(
                             .map_err(AddRefusal::settings_unreadable)?,
                     ),
                 };
-                let previews = preview_exact_specs(client, &pending_specs, profile).await;
+                let timeout = (!plan.allow_malware).then_some(INFORMATIONAL_PREVIEW_TIMEOUT);
+                let previews = preview_exact_specs(client, &pending_specs, profile, timeout).await;
                 check_previews(&pending_specs, &previews, plan.allow_malware)?;
                 print_add_request(&pending_specs, &previews, plan.scope);
                 for rule in &mut pending {
