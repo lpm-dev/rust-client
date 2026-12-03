@@ -413,7 +413,15 @@ mod tty {
             denied.transcript
         );
 
+        // The harness makes the command's directory its home, where a
+        // directory with no project in it is refused as LPM's default home
+        // before env is asked; a project with no env values yet is not.
         let elsewhere = TempDir::new().expect("create a directory without an env project");
+        std::fs::write(
+            elsewhere.path().join("package.json"),
+            r#"{"name":"no-env-yet","version":"1.0.0"}"#,
+        )
+        .expect("write the project's package.json");
         let unlinked = run_in_pty(
             elsewhere.path(),
             lpm_home.path(),
