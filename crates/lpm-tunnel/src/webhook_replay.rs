@@ -112,7 +112,7 @@ fn replay_request(
     for (key, value) in &webhook.request_headers {
         let k = key.to_lowercase();
         if k != "host" && k != "content-length" && k != "transfer-encoding" {
-            builder = builder.header(key.as_str(), value.as_str());
+            builder = builder.header(key.as_str(), value.as_bytes());
         }
     }
 
@@ -342,6 +342,66 @@ mod tests {
         assert!(
             msg.contains("streamed body exceeded cap"),
             "expected mid-stream rejection, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_a_non_ascii_header_value_byte_for_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const NON_ASCII_COOKIE: &str = "name=Jürgen; city=Köln";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            request.truncate(read);
+            request
+        });
+        let captured = CapturedWebhook {
+            id: "replay-non-ascii".into(),
+            timestamp: lpm_common::Timestamp::now().to_rfc3339(),
+            method: "POST".into(),
+            path: "/hooks/stripe".into(),
+            request_headers: std::collections::HashMap::from([(
+                "cookie".to_string(),
+                NON_ASCII_COOKIE.to_string(),
+            )]),
+            request_body: br#"{"id":"evt_1"}"#.to_vec(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: vec![],
+            duration_ms: 0,
+            provider: None,
+            summary: String::new(),
+            signature_diagnostic: None,
+            auto_acked: false,
+            response_body_incomplete: false,
+        };
+        let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, port);
+
+        let result = replay_webhook(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &captured,
+            &target,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.status, 204);
+        let raw_request = server.await.unwrap();
+        let expected = format!("cookie: {NON_ASCII_COOKIE}\r\n");
+        assert!(
+            raw_request
+                .windows(expected.len())
+                .any(|window| window == expected.as_bytes()),
+            "the replayed request must carry the captured cookie unchanged, got:\n{}",
+            String::from_utf8_lossy(&raw_request)
         );
     }
 

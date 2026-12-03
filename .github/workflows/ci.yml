@@ -231,7 +231,7 @@ jobs:
           git diff --exit-code -- crates/lpm-cli/src/security_approval/windows_hello_bindings.rs
 
       - name: Cargo dependency policy
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           rust-version: ${{ env.RUST_TOOLCHAIN }}
           command: check
@@ -276,7 +276,7 @@ jobs:
         run: bash scripts/ci/test-with-hermetic-workflow-cli.sh
 
       - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -451,12 +451,12 @@ jobs:
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
 
       - name: Install nextest
-        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest
 
       - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -516,12 +516,12 @@ jobs:
           bash scripts/ci/with-unlocked-gnome-keyring.sh cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored
 
       - name: Install nextest
-        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest
 
       - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -656,7 +656,7 @@ jobs:
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
 
       - name: Install nextest
-        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest
 
@@ -804,7 +804,7 @@ jobs:
           name: registry
 
       - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -991,7 +991,7 @@ jobs:
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev jq
 
       - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -1047,7 +1047,7 @@ jobs:
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev jq
 
       - name: Install Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 

@@ -405,7 +405,9 @@ impl LocalRequest<'_> {
         let nominated = connection_nominated_headers(self.headers);
         for (key, value) in self.headers {
             if forwards_request_header(key, &nominated) {
-                builder = builder.header(key.as_str(), value.as_str());
+                // Field values may carry opaque non-ASCII bytes (RFC 9110
+                // section 5.5), which `http`'s string conversions reject.
+                builder = builder.header(key.as_str(), value.as_bytes());
             }
         }
         builder = builder.header("host", target.authority());
@@ -714,10 +716,11 @@ fn build_local_websocket_request(
                 key.as_bytes(),
             )
             .map_err(|e| LpmError::Tunnel(format!("invalid WebSocket header name '{key}': {e}")))?;
-            let header_value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(value)
-                .map_err(|e| {
-                LpmError::Tunnel(format!("invalid WebSocket header value for '{key}': {e}"))
-            })?;
+            let header_value =
+                tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(value.as_bytes())
+                    .map_err(|e| {
+                        LpmError::Tunnel(format!("invalid WebSocket header value for '{key}': {e}"))
+                    })?;
             request.headers_mut().insert(header_name, header_value);
         }
     }
@@ -1466,6 +1469,133 @@ mod tests {
         );
     }
 
+    const NON_ASCII_COOKIE: &str = "name=Jürgen; city=Köln";
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    #[tokio::test]
+    async fn forwarded_request_keeps_a_non_ascii_header_value_byte_for_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 4096];
+            let read = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            request.truncate(read);
+            request
+        });
+        let request = ServerMessage::HttpRequest {
+            id: "non-ascii-cookie".into(),
+            method: "GET".into(),
+            url: "/".into(),
+            headers: HashMap::from([("cookie".to_string(), NON_ASCII_COOKIE.to_string())]),
+            body: String::new(),
+            accepted_requests: None,
+        };
+        let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, port);
+
+        let response = forward_request_inner(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &target,
+            None,
+            &request,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let ForwardedPayload::RawHttpResponse(RawHttpResponse { status, .. }) = response.payload
+        else {
+            panic!("expected HTTP response")
+        };
+        assert_eq!(status, 204);
+        let raw_request = server.await.unwrap();
+        assert!(
+            contains_bytes(
+                &raw_request,
+                format!("cookie: {NON_ASCII_COOKIE}\r\n").as_bytes()
+            ),
+            "the local server must see the visitor's cookie unchanged, got:\n{}",
+            String::from_utf8_lossy(&raw_request)
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarded_request_with_a_control_character_in_a_header_value_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = ServerMessage::HttpRequest {
+            id: "control-character".into(),
+            method: "GET".into(),
+            url: "/".into(),
+            headers: HashMap::from([("x-note".to_string(), "line\r\nx-injected: 1".to_string())]),
+            body: String::new(),
+            accepted_requests: None,
+        };
+        let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, port);
+
+        let error = forward_request_inner(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &target,
+            None,
+            &request,
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("a header value with CR LF must not be forwarded");
+
+        assert!(
+            error.to_string().contains("failed to forward request"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn local_websocket_request_keeps_a_non_ascii_header_value_byte_for_byte() {
+        let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 3000);
+        let headers = HashMap::from([("cookie".to_string(), NON_ASCII_COOKIE.to_string())]);
+
+        let request = build_local_websocket_request(&target, "/ws", &headers).unwrap();
+
+        assert_eq!(
+            request
+                .headers()
+                .get("cookie")
+                .map(|value| value.as_bytes()),
+            Some(NON_ASCII_COOKIE.as_bytes())
+        );
+    }
+
+    #[test]
+    fn local_websocket_request_rejects_a_header_value_with_a_control_character() {
+        let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 3000);
+        let headers = HashMap::from([("x-note".to_string(), "line\r\nx-injected: 1".to_string())]);
+
+        let error = build_local_websocket_request(&target, "/ws", &headers).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("invalid WebSocket header value for 'x-note'"),
+            "{error}"
+        );
+    }
+
     /// An IPv6-only listener on a port whose IPv4 loopback address refuses
     /// connections, as `npm run dev` leaves Vite on macOS.
     async fn ipv6_only_listener() -> (tokio::net::TcpListener, tokio::net::TcpSocket) {
@@ -1611,10 +1741,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite fixes the handshake callback's rejection type"
-    )]
     async fn websocket_upgrade_offers_the_visitors_subprotocol_and_reports_the_selection() {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
