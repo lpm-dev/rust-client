@@ -653,7 +653,8 @@ fn display_path(path: PathBuf) -> String {
 /// three seconds; a session refresh it needs runs to its end, within its own
 /// ten seconds, since one cut short would sign the user out. With a refresh
 /// before the request and one after a rejected token, that is at most about
-/// half a minute, and usually three seconds.
+/// half a minute, plus any wait for another lpm process refreshing the same
+/// session, and usually three seconds.
 async fn resolve_owner_default(client: &RegistryClient) -> String {
     const TIMEOUT: Duration = Duration::from_secs(3);
 

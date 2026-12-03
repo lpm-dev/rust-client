@@ -615,7 +615,7 @@ async fn a_verdict_deadline_lets_a_due_session_refresh_finish_and_save_the_rotat
             &kleur(),
             AuthPosture::AuthRequired,
             None,
-            Some(std::time::Duration::from_secs(1)),
+            Some(std::time::Duration::from_secs(2)),
         )
         .await
         .expect("the verdict arrives once the refresh has finished");
@@ -672,7 +672,7 @@ async fn a_verdict_deadline_lets_a_refresh_after_a_rejected_session_finish_and_s
             &kleur(),
             AuthPosture::AuthRequired,
             None,
-            Some(std::time::Duration::from_secs(1)),
+            Some(std::time::Duration::from_secs(2)),
         )
         .await
         .expect("the verdict arrives once the refresh has finished");

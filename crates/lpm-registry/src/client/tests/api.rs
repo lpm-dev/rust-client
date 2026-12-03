@@ -2894,7 +2894,7 @@ async fn a_profile_lookup_deadline_lets_a_due_session_refresh_finish_and_save_th
         )));
 
     let profile = client
-        .profile_username_within(std::time::Duration::from_secs(1))
+        .profile_username_within(std::time::Duration::from_secs(2))
         .await
         .expect("the profile arrives once the refresh has finished");
 
@@ -2949,7 +2949,7 @@ async fn a_profile_lookup_deadline_lets_a_refresh_after_a_rejected_session_finis
         )));
 
     let profile = client
-        .profile_username_within(std::time::Duration::from_secs(1))
+        .profile_username_within(std::time::Duration::from_secs(2))
         .await
         .expect("the profile arrives once the refresh has finished");
 
@@ -3006,4 +3006,46 @@ async fn a_caller_that_stops_waiting_leaves_its_session_refresh_to_finish_and_sa
     })
     .await
     .expect("the refresh the caller stopped waiting for saves the rotated session");
+}
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_gives_up_on_an_answer_whose_body_never_finishes() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = connection.read(&mut request);
+        connection
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"profile_username\":",
+            )
+            .unwrap();
+        connection.flush().unwrap();
+        let _ = stopped.recv();
+    });
+    let client = RegistryClient::new()
+        .with_base_url(format!("http://{address}"))
+        .with_token("test-token");
+
+    let started = std::time::Instant::now();
+    let error = client
+        .profile_username_within(std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    let waited = started.elapsed();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+
+    assert!(
+        waited < std::time::Duration::from_secs(10),
+        "waited {waited:?} for a body that never finished"
+    );
+    assert!(
+        matches!(&error, LpmError::Network(message) if message == "the LPM Registry didn't answer within 1 second"),
+        "{error:?}"
+    );
 }

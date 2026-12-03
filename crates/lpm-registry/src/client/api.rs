@@ -415,10 +415,10 @@ impl RegistryClient {
 
     /// The signed-in account's lpm.dev profile name, from the first
     /// [`Self::whoami`] page without the organization pages after it. A
-    /// request gives up `timeout` after it starts, with
-    /// [`LpmError::Network`]; the session recovery around it, a silent
-    /// refresh and the one retry after it, is never cut short, so the
-    /// lookup can take two requests' time plus the refresh.
+    /// request, its answer's body included, gives up `timeout` after it
+    /// starts, with [`LpmError::Network`]. The session recovery around it,
+    /// a silent refresh and the one retry after it, stays outside that
+    /// deadline, so the lookup can take two requests' time plus the refresh.
     pub async fn profile_username_within(
         &self,
         timeout: std::time::Duration,
@@ -754,7 +754,7 @@ impl RegistryClient {
 
     /// [`Self::get_publication_status`] whose requests give up at
     /// `deadline`, with [`LpmError::Network`]; the session recovery around
-    /// them, a silent refresh, is never cut short.
+    /// them, a silent refresh, stays outside that deadline.
     pub async fn get_publication_status_until(
         &self,
         name: &str,
