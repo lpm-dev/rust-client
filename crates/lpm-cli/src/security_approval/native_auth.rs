@@ -153,7 +153,8 @@ fn request_windows_hello_approval(
         let message = HSTRING::from(prompt);
         unsafe {
             // SAFETY: `interop` is the activation factory for UserConsentVerifier, `hwnd`
-            // belongs to this process's console window, and `message` is a live HSTRING.
+            // is a window `dialog_owner` found for this process's console, and
+            // `message` is a live HSTRING.
             interop.RequestVerificationForWindowAsync::<IAsyncOperation<UserConsentVerificationResult>>(
                 hwnd, &message,
             )
@@ -173,24 +174,52 @@ fn request_windows_hello_approval(
     Ok(windows_hello_verification_action(result.0))
 }
 
-/// The window Windows Hello's dialog belongs to, for this process's console
-/// window: the top-level window that owns it. A console that Windows
-/// Terminal or another ConPTY host draws has a hidden 0×0 window owned by
-/// the terminal's, and a dialog owned by that opens at the screen's corner.
-/// A classic console window owns itself; no window stays none.
+/// The window Windows Hello's dialog opens over, for this process's console
+/// window `console`, with the Win32 answers [`choose_dialog_owner`] needs.
 #[cfg(target_os = "windows")]
 fn dialog_owner(
     console: super::windows_hello_bindings::HWND,
 ) -> super::windows_hello_bindings::HWND {
-    use super::windows_hello_bindings::{GA_ROOTOWNER, GetAncestor, UINT};
+    use super::windows_hello_bindings::{
+        GA_ROOTOWNER, GetAncestor, GetForegroundWindow, HWND, IsWindowVisible, UINT,
+    };
 
-    if console.is_null() {
-        return console;
+    let window = |hwnd: HWND| (!hwnd.is_null()).then_some(hwnd);
+    choose_dialog_owner(
+        window(console),
+        // SAFETY: `GetAncestor` reads window relationships only, and answers
+        // null for a window that no longer exists.
+        |console| window(unsafe { GetAncestor(console, GA_ROOTOWNER as UINT) }),
+        // SAFETY: `IsWindowVisible` reads the window's style only, and answers
+        // false for a window that no longer exists.
+        |owner| unsafe { IsWindowVisible(owner) }.as_bool(),
+        // SAFETY: `GetForegroundWindow` takes no arguments and may answer null.
+        || window(unsafe { GetForegroundWindow() }),
+    )
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// The window Windows Hello's dialog opens over, for this process's console
+/// window `console`. A classic console window is its own. Windows Terminal
+/// draws a console in a hidden 0×0 window that it owns, and a dialog over
+/// that opens at the screen's corner, so the dialog goes over the top-level
+/// window that owns the console's, `root_owner`. A terminal that owns no
+/// such window, as VS Code's can, leaves the window in front, `foreground`:
+/// the terminal the command was just run from. With no console window, the
+/// dialog opens over none.
+#[cfg(any(target_os = "windows", test))]
+fn choose_dialog_owner<W: Copy>(
+    console: Option<W>,
+    root_owner: impl FnOnce(W) -> Option<W>,
+    is_visible: impl FnOnce(W) -> bool,
+    foreground: impl FnOnce() -> Option<W>,
+) -> Option<W> {
+    let console = console?;
+    let owner = root_owner(console).unwrap_or(console);
+    if is_visible(owner) {
+        return Some(owner);
     }
-    // SAFETY: `GetAncestor` reads window relationships only, and answers
-    // null for a window that no longer exists.
-    let owner = unsafe { GetAncestor(console, GA_ROOTOWNER as UINT) };
-    if owner.is_null() { console } else { owner }
+    Some(foreground().unwrap_or(owner))
 }
 
 #[cfg(target_os = "windows")]
@@ -473,10 +502,12 @@ mod backend_tests {
 mod windows_hello_dialog_owner_tests {
     use super::dialog_owner;
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetForegroundWindow, WINDOW_STYLE, WS_POPUP, WS_VISIBLE,
+    };
 
-    /// A hidden window of the predefined `STATIC` class, owned by `owner`.
-    fn window(owner: HWND) -> HWND {
+    /// A 0×0 window of the predefined `STATIC` class, owned by `owner`.
+    fn window(owner: HWND, style: WINDOW_STYLE) -> HWND {
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         // SAFETY: the class name is NUL-terminated and outlives the call; the
         // other pointers are null, which the call accepts.
@@ -485,7 +516,7 @@ mod windows_hello_dialog_owner_tests {
                 0,
                 class.as_ptr(),
                 std::ptr::null(),
-                WS_POPUP,
+                style,
                 0,
                 0,
                 0,
@@ -501,19 +532,103 @@ mod windows_hello_dialog_owner_tests {
     }
 
     #[test]
-    fn the_dialog_belongs_to_the_terminal_window_that_owns_the_console_window() {
-        let terminal = window(std::ptr::null_mut());
-        let pseudo_console = window(terminal);
+    fn the_dialog_opens_over_the_terminal_window_that_owns_the_console_window() {
+        let terminal = window(std::ptr::null_mut(), WS_POPUP | WS_VISIBLE);
+        let pseudo_console = window(terminal, WS_POPUP);
+        let unowned_pseudo_console = window(std::ptr::null_mut(), WS_POPUP);
+        // SAFETY: `GetForegroundWindow` takes no arguments and may answer null.
+        let foreground = unsafe { GetForegroundWindow() };
 
         assert_eq!(dialog_owner(pseudo_console.cast()), terminal.cast());
         assert_eq!(dialog_owner(terminal.cast()), terminal.cast());
+        assert_eq!(
+            dialog_owner(unowned_pseudo_console.cast()),
+            if foreground.is_null() {
+                unowned_pseudo_console.cast()
+            } else {
+                foreground.cast()
+            }
+        );
         assert!(dialog_owner(std::ptr::null_mut()).is_null());
 
-        // SAFETY: both windows were created on this thread above.
+        // SAFETY: the windows were created on this thread above.
         unsafe {
+            DestroyWindow(unowned_pseudo_console);
             DestroyWindow(pseudo_console);
             DestroyWindow(terminal);
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_hello_dialog_owner_choice_tests {
+    use super::choose_dialog_owner;
+
+    const CONSOLE: u32 = 1;
+    const TERMINAL: u32 = 2;
+    const FRONT: u32 = 3;
+
+    fn choose(
+        console: Option<u32>,
+        root_owner: Option<u32>,
+        visible: &[u32],
+        foreground: Option<u32>,
+    ) -> Option<u32> {
+        choose_dialog_owner(
+            console,
+            |_| root_owner,
+            |window| visible.contains(&window),
+            || foreground,
+        )
+    }
+
+    #[test]
+    fn a_classic_console_window_holds_the_dialog() {
+        assert_eq!(
+            choose(Some(CONSOLE), Some(CONSOLE), &[CONSOLE], Some(FRONT)),
+            Some(CONSOLE)
+        );
+        assert_eq!(
+            choose(Some(CONSOLE), None, &[CONSOLE], Some(FRONT)),
+            Some(CONSOLE)
+        );
+    }
+
+    #[test]
+    fn the_terminal_that_owns_a_hidden_console_window_holds_the_dialog() {
+        assert_eq!(
+            choose(Some(CONSOLE), Some(TERMINAL), &[TERMINAL], Some(FRONT)),
+            Some(TERMINAL)
+        );
+    }
+
+    #[test]
+    fn the_window_in_front_holds_the_dialog_when_no_visible_window_owns_the_console_window() {
+        assert_eq!(
+            choose(Some(CONSOLE), Some(CONSOLE), &[], Some(FRONT)),
+            Some(FRONT)
+        );
+        assert_eq!(
+            choose(Some(CONSOLE), Some(TERMINAL), &[], Some(FRONT)),
+            Some(FRONT)
+        );
+    }
+
+    #[test]
+    fn a_hidden_console_window_holds_the_dialog_when_no_window_is_in_front() {
+        assert_eq!(
+            choose(Some(CONSOLE), Some(CONSOLE), &[], None),
+            Some(CONSOLE)
+        );
+        assert_eq!(
+            choose(Some(CONSOLE), Some(TERMINAL), &[], None),
+            Some(TERMINAL)
+        );
+    }
+
+    #[test]
+    fn without_a_console_window_the_dialog_opens_over_none() {
+        assert_eq!(choose(None, Some(TERMINAL), &[TERMINAL], Some(FRONT)), None);
     }
 }
 

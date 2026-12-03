@@ -1,5 +1,7 @@
 windows_core::link!("user32.dll" "system" fn GetAncestor(hwnd : HWND, gaflags : UINT) -> HWND);
 windows_core::link!("kernel32.dll" "system" fn GetConsoleWindow() -> HWND);
+windows_core::link!("user32.dll" "system" fn GetForegroundWindow() -> HWND);
+windows_core::link!("user32.dll" "system" fn IsWindowVisible(hwnd : HWND) -> windows_core::BOOL);
 windows_core::link!("api-ms-win-core-winrt-l1-1-0.dll" "system" fn RoInitialize(inittype : RO_INIT_TYPE) -> windows_core::HRESULT);
 windows_core::link!("api-ms-win-core-winrt-l1-1-0.dll" "system" fn RoUninitialize());
 pub const GA_ROOTOWNER: i32 = 3;
