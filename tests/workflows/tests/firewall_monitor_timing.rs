@@ -169,6 +169,32 @@ async fn monitor_install_downloads_without_waiting_for_the_verdict() {
 }
 
 #[tokio::test]
+async fn monitor_install_json_timing_reports_verdict_and_join_wait_without_blocking_downloads() {
+    let registry = TimedRegistry::start("monitor").await;
+    let project = consumer_project();
+    write_npm_firewall_global_config(&project, "monitor");
+
+    let output = registry.install_with(&project, &["--json", "--timing"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("valid install JSON");
+    assert_eq!(json["timing"]["firewall"]["mode"], "monitor");
+    assert_eq!(json["timing"]["firewall"]["warn_count"], 1);
+    assert!(
+        json["timing"]["firewall"]["join_wait_ms"].is_u64(),
+        "monitor timing JSON must report residual join_wait_ms: {}",
+        json["timing"]["firewall"]
+    );
+    let gap = registry.download_start_after_verdict_request();
+    assert!(
+        gap < VERDICT_DELAY.as_secs_f64() / 2.0,
+        "monitor mode held the download {gap:.2}s for a verdict delayed {VERDICT_DELAY:?}"
+    );
+}
+
+#[tokio::test]
 async fn monitor_lockfile_install_downloads_without_waiting_for_the_verdict() {
     let registry = TimedRegistry::start("monitor").await;
     let project = consumer_project();

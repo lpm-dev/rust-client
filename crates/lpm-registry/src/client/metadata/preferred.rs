@@ -9,6 +9,76 @@ use serde::de::{DeserializeSeed, Error, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 
+#[derive(serde::Deserialize)]
+struct PreferredCoverageHeader {
+    metadata: PreferredCoverageMetadata,
+    versions_complete: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PreferredCoverageMetadata {
+    name: String,
+    #[serde(default, rename = "dist-tags")]
+    dist_tags: HashMap<String, String>,
+}
+
+pub(super) enum StalePreferredCoverage {
+    Complete,
+    LatestOnly(String),
+}
+
+impl StalePreferredCoverage {
+    pub(super) fn covers(&self, accepts: &impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Complete => true,
+            Self::LatestOnly(latest) => accepts(latest),
+        }
+    }
+}
+
+pub(super) fn read_stale_preferred_coverage_from_entry(
+    entry: &mut super::super::cache::OpenedMetadataCacheEntry,
+    expected_name: &str,
+) -> Option<StalePreferredCoverage> {
+    let header = super::super::cache::decode_metadata_cache_payload::<PreferredCoverageHeader>(
+        &mut entry.reader,
+    )?;
+    if header.metadata.name != expected_name {
+        return None;
+    }
+    if header.versions_complete {
+        Some(StalePreferredCoverage::Complete)
+    } else {
+        header
+            .metadata
+            .dist_tags
+            .get("latest")
+            .cloned()
+            .map(StalePreferredCoverage::LatestOnly)
+    }
+}
+
+fn read_stale_preferred_validator_and_coverage(
+    path: &std::path::Path,
+    expected_name: &str,
+) -> Option<(CacheValidator, StalePreferredCoverage)> {
+    let mut entry = super::super::cache::open_metadata_cache_entry(path)?;
+    let etag = entry.header.etag.clone()?;
+    let validated_at = entry.modified.checked_sub(entry.header.fresh_for)?;
+    let age_seconds = std::time::SystemTime::now()
+        .duration_since(validated_at)
+        .ok()
+        .map(|age| age.as_secs());
+    let coverage = read_stale_preferred_coverage_from_entry(&mut entry, expected_name)?;
+    Some((
+        CacheValidator {
+            etag: Some(etag),
+            age_seconds,
+        },
+        coverage,
+    ))
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PreferredMetadata {
     metadata: PackageMetadata,
@@ -500,7 +570,10 @@ impl RegistryClient {
     {
         let cache_key = self.npm_preferred_metadata_cache_key(name, access);
         let complete_key = self.npm_direct_metadata_cache_key(name, access);
-        let _flight = metadata_fetch_flight_guard(&cache_key).await;
+        // Share the abbreviated-packument flight key with complete-history
+        // callers so concurrent preferred and complete demand for the same
+        // package coalesces onto a single HTTP request.
+        let _flight = metadata_fetch_flight_guard(&complete_key).await;
         let coalesced_start = std::time::Instant::now();
         if let Some(cached) = self
             .read_preferred_cache_for_use::<RESOLVER, P>(name, &cache_key)
@@ -521,22 +594,31 @@ impl RegistryClient {
         }
         timings.cache_read_ms += coalesced_start.elapsed().as_millis();
         let validator_start = std::time::Instant::now();
-        // Both entries hold selections of the same response, so a stale
-        // complete history is revalidated when no preferred selection exists.
-        let (validator, revalidates_complete) =
+        // Only send a stale partial preferred ETag when that cached record
+        // actually covers `accepts`; otherwise a 304 would miss and force a
+        // second unconditional GET. Fall back to the complete-history
+        // validator (which covers every version) or an unconditional fetch.
+        let (preferred_validator, complete_validator) =
             match (self.cache_path(&cache_key), self.cache_path(&complete_key)) {
                 (Some(preferred_path), Some(complete_path)) => {
+                    let target_name = name.to_owned();
                     tokio::task::spawn_blocking(move || {
-                        match Self::read_cache_validator_path(&preferred_path) {
-                            Some(validator) => (Some(validator), false),
-                            None => (Self::read_cache_validator_path(&complete_path), true),
-                        }
+                        let preferred = read_stale_preferred_validator_and_coverage(
+                            &preferred_path,
+                            &target_name,
+                        );
+                        let complete = Self::read_cache_validator_path(&complete_path);
+                        (preferred, complete)
                     })
                     .await
-                    .unwrap_or((None, true))
+                    .unwrap_or((None, None))
                 }
-                _ => (None, true),
+                _ => (None, None),
             };
+        let (validator, revalidates_complete) = match preferred_validator {
+            Some((validator, coverage)) if coverage.covers(&accepts) => (Some(validator), false),
+            _ => (complete_validator, true),
+        };
         timings.validator_read_ms = validator_start.elapsed().as_millis();
         let url = format!("{}/{name}", self.npm_registry_url);
         let rpc_start = std::time::Instant::now();

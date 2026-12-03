@@ -979,6 +979,9 @@ function runInstall({ manager, root, output, measured, timing = false, allowUpTo
     timeout_cleanup_ms: cleanupMs,
     background_drain_ms: backgroundDrainMs,
     max_rss_bytes: timed.enabled ? parseMaxRssBytes(timeOutput, process.platform) : undefined,
+    peak_memory_footprint_bytes: timed.enabled
+      ? parsePeakMemoryFootprintBytes(timeOutput, process.platform)
+      : undefined,
     stdout_tail: tail(result.stdout ?? ''),
     stderr_tail: tail(result.stderr ?? ''),
     duration_ms: numberAt(parsed, ['duration_ms']),
@@ -1431,6 +1434,9 @@ function summarize(rows) {
               ? summarizeFirewall(group) : undefined,
             wall_ms: stats(group.map((row) => row.wall_ms)),
             max_rss_bytes: stats(group.map((row) => row.max_rss_bytes)),
+            peak_memory_footprint_bytes: stats(
+              group.map((row) => row.peak_memory_footprint_bytes),
+            ),
             node_modules_entries: stats(group.map((row) => row.node_modules_stats?.total_entries)),
             node_modules_symlinks: stats(group.map((row) => row.node_modules_stats?.symlinks)),
             resolve_ms: stats(group.map((row) => row.resolve_ms)),
@@ -1685,6 +1691,14 @@ function parseMaxRssBytes(output, platform) {
   return undefined;
 }
 
+function parsePeakMemoryFootprintBytes(output, platform) {
+  if (platform === 'darwin') {
+    const match = output.match(/^\s*(\d+)\s+peak memory footprint\s*$/im);
+    return match ? Number(match[1]) : undefined;
+  }
+  return undefined;
+}
+
 function parseJson(value) {
   try {
     return JSON.parse(value);
@@ -1701,41 +1715,57 @@ function numberAt(value, keys) {
   return Number.isFinite(current) ? current : undefined;
 }
 
-function streamedTask(value) {
-  const fetchTasks = value?.timing?.detail?.trace?.slow_packages?.fetch_tasks;
-  if (Array.isArray(fetchTasks?.by_pipeline) && fetchTasks.by_pipeline.length > 0) {
-    return fetchTasks.by_pipeline[0];
+function streamedTaskCandidates(fetchTasks) {
+  if (!fetchTasks || typeof fetchTasks !== 'object') return [];
+  if (Array.isArray(fetchTasks.by_pipeline) && fetchTasks.by_pipeline.length > 0) {
+    return fetchTasks.by_pipeline;
   }
-  return Array.isArray(fetchTasks?.by_total)
-    ? fetchTasks.by_total.find((row) => Number(row?.pipeline_wall_ms) > 0)
-    : undefined;
+  if (Array.isArray(fetchTasks.by_total)) {
+    return fetchTasks.by_total.filter((row) => Number(row?.pipeline_wall_ms) > 0);
+  }
+  return [];
+}
+
+function streamedTask(value) {
+  const candidates = [
+    ...streamedTaskCandidates(value?.timing?.detail?.trace?.slow_packages?.fetch_tasks),
+    ...streamedTaskCandidates(value?.timing?.speculative?.work?.slow_packages?.fetch_tasks),
+  ];
+  if (candidates.length === 0) return undefined;
+  return candidates.reduce((best, row) =>
+    (Number(row?.pipeline_wall_ms) || 0) > (Number(best?.pipeline_wall_ms) || 0) ? row : best,
+  );
 }
 
 function streamedPackage(value) {
   return streamedTask(value)?.package;
 }
 
+function combineMetricSum(a, b) {
+  if (a === undefined && b === undefined) return undefined;
+  return (a ?? 0) + (b ?? 0);
+}
+
+function combineMetricMax(a, b) {
+  if (a === undefined && b === undefined) return undefined;
+  return Math.max(a ?? 0, b ?? 0);
+}
+
 function streamingPipelineMetrics(value) {
   const task = streamedTask(value);
   return {
-    pipeline_wall_sum_ms: numberAt(value, [
-      'timing',
-      'fetch_breakdown',
-      'pipeline_wall',
-      'sum_ms',
-    ]),
-    pipeline_wall_task_count: numberAt(value, [
-      'timing',
-      'fetch_breakdown',
-      'pipeline_wall',
-      'task_count',
-    ]),
-    pipeline_wall_max_ms: numberAt(value, [
-      'timing',
-      'fetch_breakdown',
-      'pipeline_wall',
-      'max_ms',
-    ]),
+    pipeline_wall_sum_ms: combineMetricSum(
+      numberAt(value, ['timing', 'fetch_breakdown', 'pipeline_wall', 'sum_ms']),
+      numberAt(value, ['timing', 'speculative', 'work', 'pipeline_wall', 'sum_ms']),
+    ),
+    pipeline_wall_task_count: combineMetricSum(
+      numberAt(value, ['timing', 'fetch_breakdown', 'pipeline_wall', 'task_count']),
+      numberAt(value, ['timing', 'speculative', 'work', 'pipeline_wall', 'task_count']),
+    ),
+    pipeline_wall_max_ms: combineMetricMax(
+      numberAt(value, ['timing', 'fetch_breakdown', 'pipeline_wall', 'max_ms']),
+      numberAt(value, ['timing', 'speculative', 'work', 'pipeline_wall', 'max_ms']),
+    ),
     stream_body_wall_ms: numberAt(task, ['stream_body_wall_ms']),
     streaming_weight_requested: numberAt(task, ['streaming_weight_requested']),
     streaming_weight_acquired: numberAt(task, ['streaming_weight_acquired']),
@@ -2258,8 +2288,45 @@ function selfTest() {
   });
   assert.equal(parseMaxRssBytes('  12345  maximum resident set size\n', 'darwin'), 12345);
   assert.equal(
+    parsePeakMemoryFootprintBytes('  987654  peak memory footprint\n', 'darwin'),
+    987_654,
+  );
+  assert.equal(
+    parsePeakMemoryFootprintBytes('  987654  peak memory footprint\n', 'linux'),
+    undefined,
+  );
+  assert.equal(
     parseMaxRssBytes('Maximum resident set size (kbytes): 12345\n', 'linux'),
     12_641_280,
+  );
+  assert.equal(
+    streamingPipelineMetrics({
+      timing: {
+        fetch_breakdown: { pipeline_wall: { task_count: 0, sum_ms: 0, max_ms: 0 } },
+        speculative: {
+          work: {
+            pipeline_wall: { task_count: 1, sum_ms: 1011, max_ms: 1011 },
+            slow_packages: {
+              fetch_tasks: {
+                by_pipeline: [
+                  {
+                    package: 'next@16.4.6',
+                    pipeline_wall_ms: 1011,
+                    stream_body_wall_ms: 982,
+                    streaming_weight_requested: 2,
+                    streaming_weight_acquired: 2,
+                    declared_unpacked_bytes: 192293410,
+                    unpacked_bytes: 192293410,
+                  },
+                ],
+              },
+            },
+          },
+        },
+        detail: { trace: { slow_packages: { fetch_tasks: { by_pipeline: [] } } } },
+      },
+    }).streamed_package,
+    'next@16.4.6',
   );
   assert.equal(ratio(20, 10), 2);
   assert.deepEqual(

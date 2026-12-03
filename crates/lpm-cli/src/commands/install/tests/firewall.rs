@@ -566,6 +566,7 @@ fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
         mode: NpmFirewallMode::Monitor,
         checked_count: 12,
         batch_ms: 34,
+        join_wait_ms: 9,
         chunk_count: 2,
         chunk_sum_ms: 30,
         chunk_max_ms: 21,
@@ -635,6 +636,7 @@ fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
     assert_eq!(json["lookup_mode"], "package_only");
     assert_eq!(json["checked_count"], 12);
     assert_eq!(json["batch_ms"], 34);
+    assert_eq!(json["join_wait_ms"], 9);
     assert_eq!(json["chunk_count"], 2);
     assert_eq!(json["chunk_sum_ms"], 30);
     assert_eq!(json["chunk_max_ms"], 21);
