@@ -186,6 +186,31 @@ impl DependencyEnginePolicy {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_recorded_node(bin_dir: &Path, version: &str) -> Self {
+        use std::io::Write;
+
+        let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node_path = bin_dir.join(bin_name);
+        let mut file = std::fs::File::create(&node_path).unwrap();
+        let header = if cfg!(windows) { b"MZ\0\0" } else { b"\x7fELF" };
+        file.write_all(header).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&node_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = bin_dir.as_os_str().to_os_string();
+        let observed = ObservedNodeVersion::new(
+            probe_node_fingerprint_on_path(bin_dir, &path).unwrap(),
+            version,
+        );
+        Self::new(bin_dir.to_path_buf(), path, true, true)
+            .with_node_versions(NodeVersionReuse::recorded(Some(observed)))
+    }
+
     fn effective_node_version(&self) -> Option<&str> {
         self.effective_node_resolution().version()
     }
@@ -600,7 +625,7 @@ pub(crate) fn resolve_root_node_engine_requirement_from_package(
 pub(crate) fn resolve_execution_node_engine_requirements(
     start_dir: &Path,
 ) -> Result<Vec<NodeEngineRequirement>, LpmError> {
-    let workspace = lpm_workspace::find_workspace_root_package(start_dir)
+    let workspace = crate::workspace_discovery_cache::find_workspace_root_package(start_dir)
         .map_err(|error| LpmError::Workspace(format!("could not discover workspace: {error}")))?;
     let (root_dir, root_pkg) = match workspace.as_ref() {
         Some((root, root_package)) => (root.as_path(), root_package),
@@ -744,7 +769,7 @@ fn enforce_root_with_policy(
 /// `lpm add`'s plain source copy into a manifest-less directory; the
 /// gate skips silently rather than blocking the flow.
 fn resolve_root_package(start_dir: &Path) -> Result<Option<(PathBuf, PackageJson)>, LpmError> {
-    if let Some(root) = lpm_workspace::find_workspace_root_package(start_dir)
+    if let Some(root) = crate::workspace_discovery_cache::find_workspace_root_package(start_dir)
         .map_err(|e| LpmError::Workspace(format!("could not discover workspace: {e}")))?
     {
         return Ok(Some(root));
@@ -1234,7 +1259,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let mut file = fs::File::create(path).unwrap();
-        file.write_all(&[0x7f, b'E', b'L', b'F']).unwrap();
+        let header = if cfg!(windows) { b"MZ\0\0" } else { b"\x7fELF" };
+        file.write_all(header).unwrap();
         file.set_len(16 * 1024 * 1024).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }

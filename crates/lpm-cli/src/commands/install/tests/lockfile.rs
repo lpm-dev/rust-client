@@ -3104,3 +3104,48 @@ fn local_source_replay_validates_transitive_file_chain_and_tracks_verified_local
         "tampered local archive must invalidate lockfile replay"
     );
 }
+
+#[test]
+fn filter_dependency_engine_packages_preserves_order_and_prunes_unreachable_in_place() {
+    let bin_dir = tempfile::tempdir().unwrap();
+    let policy = crate::engine_check::DependencyEnginePolicy::for_test_recorded_node(
+        bin_dir.path(),
+        "20.0.0",
+    );
+
+    let make_pkg = |name: &str, is_direct: bool, optional: bool, node_engine: Option<&str>| {
+        let mut pkg = installing(PROVEN_SHA1);
+        pkg.name = name.to_string();
+        pkg.is_direct = is_direct;
+        pkg.optional = optional;
+        pkg.node_engine = node_engine.map(str::to_owned);
+        pkg
+    };
+
+    let mut dropped_opt = make_pkg("opt-needs-22", true, true, Some(">=22.0.0"));
+    dropped_opt
+        .dependencies
+        .push(("opt-child".to_string(), "1.0.0".to_string()));
+    let mut kept_direct = make_pkg("kept-a", true, false, Some(">=18.0.0"));
+    kept_direct
+        .dependencies
+        .push(("kept-child".to_string(), "1.0.0".to_string()));
+    let kept_child = make_pkg("kept-child", false, false, None);
+    let opt_child = make_pkg("opt-child", false, false, None);
+    let dropped_opt_2 = make_pkg("opt-needs-24", true, true, Some(">=24.0.0"));
+    let kept_b = make_pkg("kept-b", true, false, None);
+
+    let mut packages = vec![
+        dropped_opt,
+        kept_direct,
+        opt_child,
+        dropped_opt_2,
+        kept_child,
+        kept_b,
+    ];
+    let skipped =
+        filter_dependency_engine_packages_for_install(&mut packages, &policy, &[]).unwrap();
+    assert_eq!(skipped, 2);
+    let names: Vec<&str> = packages.iter().map(|pkg| pkg.name.as_str()).collect();
+    assert_eq!(names, vec!["kept-a", "kept-child", "kept-b"]);
+}

@@ -461,10 +461,10 @@ pub(crate) fn project_policy_root(dir: &Path) -> Result<std::path::PathBuf, LpmE
                 dir.display()
             ))
         })?;
-    let root = lpm_workspace::find_workspace_root(package_root)
+    let root = crate::workspace_discovery_cache::find_workspace_root(package_root)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
         .unwrap_or_else(|| package_root.to_path_buf());
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let root = crate::workspace_discovery_cache::canonicalize_cached(&root).unwrap_or(root);
     if cfg!(windows)
         && let Some(plain) = root.to_str().and_then(crate::project_fs::plain_drive_path)
     {

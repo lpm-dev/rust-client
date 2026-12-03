@@ -66,13 +66,14 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::commands::install) linker_mode: lpm_linker::LinkerMode,
     pub(in crate::commands::install) strict_integrity: bool,
     pub(in crate::commands::install) streaming_fetch: bool,
+    pub(in crate::commands::install) needs_packages_for_lockfile: bool,
     pub(in crate::commands::install) dependency_engine_policy:
         Arc<crate::engine_check::DependencyEnginePolicy>,
 }
 
 pub(in crate::commands::install) struct OnlineResolutionPhaseResult {
     pub(in crate::commands::install) packages: Vec<InstallPackage>,
-    pub(in crate::commands::install) packages_for_lockfile: Vec<InstallPackage>,
+    pub(in crate::commands::install) packages_for_lockfile: Option<Vec<InstallPackage>>,
     pub(in crate::commands::install) resolve_ms: u128,
     pub(in crate::commands::install) used_lockfile: bool,
     pub(in crate::commands::install) platform_skipped: usize,
@@ -167,6 +168,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         linker_mode,
         strict_integrity,
         streaming_fetch,
+        needs_packages_for_lockfile,
         dependency_engine_policy,
     } = input;
 
@@ -981,7 +983,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         &mut ambient_peer_installs_for_lockfile,
         &super::super::manifest_install_deps(pkg),
     )?;
-    let packages_for_lockfile = packages.clone();
+    // Only retain an unfiltered snapshot when a downstream stage needs rows
+    // that platform, optional, dev, or engine filtering may drop.
+    let packages_for_lockfile =
+        (!used_lockfile || needs_packages_for_lockfile).then(|| packages.clone());
     if omit_policy.dev {
         filter_dev_packages(&mut packages, production_dependency_names);
     }

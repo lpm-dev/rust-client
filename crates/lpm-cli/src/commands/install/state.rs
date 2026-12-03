@@ -55,6 +55,8 @@ pub(super) fn write_post_install_hash_with_proof(
              the next freshness check will fall through to the slow path"
         );
     }
+    drop(lock);
+    workspace_lockfile::release_active_projection_content();
 }
 
 #[cfg(test)]
@@ -152,7 +154,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             || crate::install_state::package_json_needs_slow_freshness(&pkg)
             || lock.path != project_dir.join(lpm_lockfile::LOCKFILE_NAME)
             || crate::install_state::has_pnpm_workspace_yaml(project_dir)
-            || lpm_workspace::find_workspace_root(project_dir)
+            || crate::workspace_discovery_cache::find_workspace_root(project_dir)
                 .ok()
                 .flatten()
                 .is_some()

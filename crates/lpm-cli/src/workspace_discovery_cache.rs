@@ -274,6 +274,41 @@ pub(crate) fn find_workspace_root(start_dir: &Path) -> Result<Option<PathBuf>, W
     lpm_workspace::find_workspace_root(start_dir)
 }
 
+pub(crate) fn find_workspace_root_package(
+    start_dir: &Path,
+) -> Result<Option<(PathBuf, lpm_workspace::PackageJson)>, WorkspaceError> {
+    if let Ok(Some(cached)) = ACTIVE_WORKSPACE.try_with(|context| {
+        if let Some(workspace) = &context.workspace {
+            if start_dir == workspace.root {
+                return Some(Some((
+                    workspace.root.clone(),
+                    workspace.root_package.clone(),
+                )));
+            }
+            let canonical = canonicalize_or_original(start_dir);
+            if canonical == canonicalize_or_original(&workspace.root)
+                || context
+                    .freshness_cache
+                    .canonical_member_paths(workspace)
+                    .contains(&canonical)
+            {
+                return Some(Some((
+                    workspace.root.clone(),
+                    workspace.root_package.clone(),
+                )));
+            }
+            None
+        } else if start_dir == context.scope_root {
+            Some(None)
+        } else {
+            None
+        }
+    }) {
+        return Ok(cached);
+    }
+    lpm_workspace::find_workspace_root_package(start_dir)
+}
+
 pub(crate) fn read_workspace_root_package(
     root: &Path,
 ) -> Result<lpm_workspace::PackageJson, WorkspaceError> {
@@ -546,5 +581,65 @@ mod tests {
             !Arc::ptr_eq(&first_set, &rebuilt),
             "invalidate() must force rebuilding the canonical member set"
         );
+    }
+
+    #[tokio::test]
+    async fn find_workspace_root_package_uses_scoped_cache_and_falls_back_for_excluded_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/app");
+        let excluded_dir = dir.path().join("standalone");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::create_dir_all(&excluded_dir).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"disk-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            excluded_dir.join("package.json"),
+            r#"{"name":"standalone","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let workspace = Arc::new(Workspace {
+            root: dir.path().to_path_buf(),
+            root_package: lpm_workspace::PackageJson {
+                name: Some("cached-root".to_string()),
+                ..lpm_workspace::PackageJson::default()
+            },
+            members: vec![lpm_workspace::WorkspaceMember {
+                path: member_dir.clone(),
+                package: lpm_workspace::PackageJson {
+                    name: Some("app".to_string()),
+                    version: Some("1.0.0".to_string()),
+                    ..lpm_workspace::PackageJson::default()
+                },
+            }],
+        });
+        let cache = Arc::new(WorkspaceFreshnessCache::default());
+
+        scope(workspace, None, cache, async {
+            let (root_dir, root_pkg) = find_workspace_root_package(dir.path()).unwrap().unwrap();
+            assert_eq!(root_dir, dir.path());
+            assert_eq!(root_pkg.name.as_deref(), Some("cached-root"));
+
+            let (member_root, member_root_pkg) =
+                find_workspace_root_package(&member_dir).unwrap().unwrap();
+            assert_eq!(member_root, dir.path());
+            assert_eq!(member_root_pkg.name.as_deref(), Some("cached-root"));
+
+            assert!(
+                find_workspace_root_package(&excluded_dir)
+                    .unwrap()
+                    .is_none(),
+                "excluded subdirectory must fall back to disk discovery instead of falsely matching the workspace"
+            );
+        })
+        .await;
     }
 }
