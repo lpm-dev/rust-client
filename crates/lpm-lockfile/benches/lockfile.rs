@@ -193,6 +193,21 @@ fn bench_workspace_union(c: &mut Criterion) {
             }
         })
     });
+    group.bench_function("serialize_workspace_union_to_toml", |b| {
+        b.iter(|| {
+            let text = validated.as_lockfile().to_toml().unwrap();
+            black_box(text);
+        })
+    });
+    group.bench_function("project_importer_to_toml_single", |b| {
+        let first = &importers[0];
+        b.iter(|| {
+            let text = validated
+                .project_importer_to_toml(black_box(first))
+                .unwrap();
+            black_box(text);
+        })
+    });
     group.finish();
 }
 
