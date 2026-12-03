@@ -637,34 +637,43 @@ fn package_root_below(
 }
 
 /// [`project_root_for`] for a command that writes project state, which it
-/// refuses where the project's `.lpm` would be the LPM home itself: in the
-/// home directory with no project around it, or in a project that is the
-/// home directory.
+/// refuses where the project's `.lpm` would be an LPM home, as
+/// [`lpm_workspace::lpm_home_at_project_state`] finds: in the home directory
+/// with no project there, or in a project whose `.lpm` is the active home.
 pub(super) fn project_root_for_state(
     cwd: &std::path::Path,
     json_output: bool,
 ) -> Result<std::path::PathBuf, lpm_common::LpmError> {
+    use lpm_workspace::LpmHomeAtProjectState;
+
     let root = project_root_for(cwd, json_output);
-    let state = lpm_common::project_state_dir(&root);
-    let is_lpm_home = lpm_common::LpmRoot::from_env()
-        .is_ok_and(|home| lpm_common::LpmRoot::from_dir(&state).identity() == home.identity());
-    if is_lpm_home {
-        let is_project = root.join("package.json").is_file() || root.join("lpm.json").is_file();
-        return Err(lpm_common::LpmError::ProjectFile(if is_project {
+    let active = lpm_common::LpmRoot::from_env().ok();
+    let user_home = dirs::home_dir();
+    let message = match lpm_workspace::lpm_home_at_project_state(
+        &root,
+        active.as_ref(),
+        user_home.as_deref(),
+    ) {
+        None => return Ok(root),
+        Some(LpmHomeAtProjectState::Active) if lpm_workspace::is_project_config_root(&root) => {
             format!(
                 "{} is LPM's own home, so the project can't keep its state there; set \
                  LPM_HOME to a directory outside the project",
-                state.display()
+                lpm_common::project_state_dir(&root).display()
             )
-        } else {
-            format!(
-                "{} is not inside a project: its .lpm is LPM's own home. Run the command in \
-                 a directory with a package.json or an lpm.json",
-                root.display()
-            )
-        }));
-    }
-    Ok(root)
+        }
+        Some(LpmHomeAtProjectState::Active) => format!(
+            "{} is not inside a project: its .lpm is LPM's own home. Run the command in a \
+             directory with a package.json or an lpm.json",
+            root.display()
+        ),
+        Some(LpmHomeAtProjectState::Default) => format!(
+            "{} is not inside a project: its .lpm is your default LPM home. Run the command in \
+             a directory with a package.json or an lpm.json",
+            root.display()
+        ),
+    };
+    Err(lpm_common::LpmError::ProjectFile(message))
 }
 
 /// The directory whose `.npmrc` installs read for `cwd`, the workspace root

@@ -171,8 +171,9 @@ fn create_owner_only(directory: &Path) -> std::io::Result<()> {
 /// The project the CLI acts on for `folder`, as its env commands choose
 /// it: the nearest directory at or above `folder` that holds a
 /// `package.json` or an `lpm.json`, stopping before `user_home`, else
-/// `folder`. `stateIsHome` says the project's `.lpm` would be the LPM home
-/// at `home`, where the CLI refuses to keep project state.
+/// `folder`. `stateIsHome` says the project's `.lpm` would be an LPM home,
+/// where the CLI refuses to keep project state: the one at `home`, or the
+/// default one in `user_home` while no project lives there.
 /// # Safety
 /// Each pointer must reference readable bytes for its length during the call.
 #[unsafe(no_mangle)]
@@ -205,10 +206,13 @@ pub unsafe extern "C" fn lpm_env_project_root(
         }
         let root = lpm_workspace::find_project_config_root(&folder, Some(user_home.as_path()))
             .unwrap_or(folder);
-        let is_project = root.join("package.json").is_file() || root.join("lpm.json").is_file();
-        let state_is_home = lpm_common::LpmRoot::from_dir(lpm_common::project_state_dir(&root))
-            .identity()
-            == lpm_common::LpmRoot::from_dir(home).identity();
+        let is_project = lpm_workspace::is_project_config_root(&root);
+        let state_is_home = lpm_workspace::lpm_home_at_project_state(
+            &root,
+            Some(&lpm_common::LpmRoot::from_dir(home)),
+            Some(&user_home),
+        )
+        .is_some();
         json(&Output {
             abi_version: ABI_VERSION,
             root: shown(&root),
@@ -683,6 +687,12 @@ mod tests {
         assert_eq!(output["stateIsHome"], true);
         let (_, output) = project_root(user.path(), user.path(), &user.path().join("lpm-home"));
         assert_eq!(output["stateIsHome"], false);
+
+        // With no project in the home directory, its `.lpm` stays the user's
+        // default home under another one.
+        std::fs::remove_file(user.path().join("package.json")).unwrap();
+        let (_, output) = project_root(user.path(), user.path(), &user.path().join("lpm-home"));
+        assert_eq!(output["stateIsHome"], true);
     }
 
     #[test]

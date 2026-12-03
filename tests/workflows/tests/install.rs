@@ -19773,6 +19773,38 @@ fn a_command_run_from_the_home_directory_leaves_the_default_lpm_home_alone_under
     );
 }
 
+/// A project in the home directory keeps its state in `~/.lpm` once
+/// `LPM_HOME` names another home, so that state stays out of git there.
+#[cfg(unix)]
+#[test]
+fn a_project_in_the_home_directory_keeps_its_state_out_of_git_under_another_lpm_home() {
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+    std::fs::write(
+        project.home().join("package.json"),
+        r#"{"name":"home-project","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let state = project.home().join(".lpm");
+    std::fs::create_dir_all(&state).unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.home())
+        .env("LPM_HOME", other_home.path())
+        .args(["config", "list"])
+        .output()
+        .expect("run lpm config list");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ignore = std::fs::read_to_string(state.join(".gitignore"))
+        .expect("the home directory project's state wasn't kept out of git");
+    assert!(ignore.lines().any(|line| line.trim() == "*"), "{ignore}");
+}
+
 #[test]
 fn a_command_refuses_an_lpm_home_git_could_commit() {
     let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);

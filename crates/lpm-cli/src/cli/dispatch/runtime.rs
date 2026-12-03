@@ -42,9 +42,11 @@ pub(crate) fn keep_state_ignored_at_exit() {
     let Some(cwd) = STARTED_IN.lock().ok().and_then(|mut slot| slot.take()) else {
         return;
     };
-    let home = dirs::home_dir();
-    let project_dir = lpm_workspace::find_project_config_root(&cwd, home.as_deref()).unwrap_or(cwd);
-    keep_project_state_ignored(&project_dir);
+    let user_home = dirs::home_dir();
+    let project_dir =
+        lpm_workspace::find_project_config_root(&cwd, user_home.as_deref()).unwrap_or(cwd);
+    let active = lpm_common::LpmRoot::from_env().ok();
+    keep_project_state_ignored(&project_dir, active.as_ref(), user_home.as_deref());
 }
 
 pub(super) fn run_async_main() -> Result<()> {
@@ -113,24 +115,21 @@ fn resolve_max_blocking_threads(env_override: Option<&str>) -> Option<usize> {
         .map(std::num::NonZeroUsize::get)
 }
 
-/// Keeps the project's `.lpm` and the LPM home out of git after any
-/// command, whichever path wrote state there. A project `.lpm` that is the
-/// LPM home is kept as the LPM home. One that is the user's default home,
-/// `~/.lpm`, while `LPM_HOME` names another, is left alone: a command run
-/// from the home directory with an isolated home must not change the real one.
-pub(super) fn keep_project_state_ignored(project_dir: &std::path::Path) {
-    let state_dir = lpm_common::project_state_dir(project_dir);
-    let home = lpm_common::LpmRoot::from_env().ok();
-    let is_lpm_home = home.as_ref().is_some_and(|root| {
-        match (state_dir.canonicalize(), root.root().canonicalize()) {
-            (Ok(state), Ok(home)) => state == home,
-            _ => false,
-        }
-    }) || lpm_common::LpmRoot::from_dir(&state_dir).is_default();
-    if !is_lpm_home {
+/// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
+/// any command, whichever path wrote state there. A project `.lpm` that is
+/// an LPM home, as [`lpm_workspace::lpm_home_at_project_state`] finds for
+/// the user whose home directory is `user_home`, is left to that home: a
+/// command run from the home directory under another `LPM_HOME` must not
+/// change the real one.
+fn keep_project_state_ignored(
+    project_dir: &std::path::Path,
+    active: Option<&lpm_common::LpmRoot>,
+    user_home: Option<&std::path::Path>,
+) {
+    if lpm_workspace::lpm_home_at_project_state(project_dir, active, user_home).is_none() {
         lpm_common::keep_existing_project_state_ignored(project_dir);
     }
-    if let Some(root) = home {
+    if let Some(root) = active {
         lpm_common::keep_existing_lpm_home_ignored(root.root());
     }
 }
@@ -334,8 +333,42 @@ fn runtime_worker_threads(
 #[cfg(test)]
 mod tests {
     use super::super::Cli;
-    use super::{runtime_worker_threads, writes_nothing};
+    use super::{keep_project_state_ignored, runtime_worker_threads, writes_nothing};
     use clap::Parser;
+
+    /// A user home directory with its default `.lpm`, and the home that
+    /// `LPM_HOME` names elsewhere.
+    fn user_home_and_other_lpm_home(
+        tmp: &std::path::Path,
+    ) -> (std::path::PathBuf, lpm_common::LpmRoot) {
+        let user_home = tmp.join("home");
+        std::fs::create_dir_all(user_home.join(".lpm")).unwrap();
+        let other = tmp.join("other-lpm-home");
+        std::fs::create_dir_all(&other).unwrap();
+        (user_home, lpm_common::LpmRoot::from_dir(other))
+    }
+
+    #[test]
+    fn the_exit_hook_leaves_the_default_lpm_home_alone_under_another_lpm_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, other) = user_home_and_other_lpm_home(tmp.path());
+
+        keep_project_state_ignored(&user_home, Some(&other), Some(&user_home));
+
+        assert!(!user_home.join(".lpm/.gitignore").exists());
+    }
+
+    #[test]
+    fn the_exit_hook_keeps_a_home_directory_project_s_state_ignored_under_another_lpm_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, other) = user_home_and_other_lpm_home(tmp.path());
+        std::fs::write(user_home.join("package.json"), "{}").unwrap();
+
+        keep_project_state_ignored(&user_home, Some(&other), Some(&user_home));
+
+        let ignore = std::fs::read_to_string(user_home.join(".lpm/.gitignore")).unwrap();
+        assert!(ignore.lines().any(|line| line == "*"), "{ignore}");
+    }
 
     /// The elevated helpers keep what the exit hook would write, a
     /// project's `.lpm` and its `.gitignore`, as they found it.

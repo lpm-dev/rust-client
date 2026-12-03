@@ -1381,9 +1381,46 @@ pub fn find_package_root(start_dir: &Path, home: Option<&Path>) -> Option<PathBu
 /// stops before `home`, so a stray `~/package.json` never makes the home
 /// directory a project. `None` when no such directory is found.
 pub fn find_project_config_root(start_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    nearest_below_home(start_dir, home, |directory| {
-        directory.join("package.json").is_file() || directory.join("lpm.json").is_file()
-    })
+    nearest_below_home(start_dir, home, is_project_config_root)
+}
+
+/// Whether `directory` holds a project's `package.json` or `lpm.json`.
+#[inline]
+pub fn is_project_config_root(directory: &Path) -> bool {
+    directory.join("package.json").is_file() || directory.join("lpm.json").is_file()
+}
+
+/// An LPM home that a project's `.lpm` would be, where no project keeps
+/// its state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LpmHomeAtProjectState {
+    /// The home LPM runs with, from `LPM_HOME` or the default.
+    Active,
+    /// The user's default home, `.lpm` in their home directory, while
+    /// `LPM_HOME` names another and no project lives in the home directory.
+    Default,
+}
+
+/// Which LPM home the `.lpm` of `project_dir` would be: the active home,
+/// `active`, or the user's default home, `.lpm` in `user_home`. A project
+/// in the home directory keeps its state in the default home once
+/// `LPM_HOME` names another, as on hosts that run an app from its home
+/// directory; anywhere else, the default home stays the user's.
+pub fn lpm_home_at_project_state(
+    project_dir: &Path,
+    active: Option<&lpm_common::LpmRoot>,
+    user_home: Option<&Path>,
+) -> Option<LpmHomeAtProjectState> {
+    let state = lpm_common::canonical_identity(&lpm_common::project_state_dir(project_dir));
+    if active.is_some_and(|root| root.identity() == state) {
+        return Some(LpmHomeAtProjectState::Active);
+    }
+    let is_default = || {
+        user_home.is_some_and(|home| {
+            lpm_common::canonical_identity(&home.join(lpm_common::PROJECT_STATE_DIR)) == state
+        })
+    };
+    (!is_project_config_root(project_dir) && is_default()).then_some(LpmHomeAtProjectState::Default)
 }
 
 /// Whether `a` and `b` name the same directory, by name or by identity, as
@@ -2668,6 +2705,95 @@ mod tests {
 
         assert_eq!(find_project_config_root(&nested, Some(&home)), None);
         assert_eq!(find_project_config_root(&home, Some(&home)), None);
+    }
+
+    /// A user home directory with its default `.lpm`, and a home that
+    /// `LPM_HOME` names elsewhere.
+    fn user_home_and_other_lpm_home(tmp: &Path) -> (PathBuf, lpm_common::LpmRoot) {
+        let user_home = tmp.join("home");
+        std::fs::create_dir_all(user_home.join(".lpm")).unwrap();
+        let other = tmp.join("other-lpm-home");
+        std::fs::create_dir_all(&other).unwrap();
+        (user_home, lpm_common::LpmRoot::from_dir(other))
+    }
+
+    #[test]
+    fn the_default_lpm_home_is_no_project_state_when_lpm_home_names_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, other) = user_home_and_other_lpm_home(tmp.path());
+
+        assert_eq!(
+            lpm_home_at_project_state(&user_home, Some(&other), Some(&user_home)),
+            Some(LpmHomeAtProjectState::Default)
+        );
+    }
+
+    #[test]
+    fn a_project_in_the_home_directory_keeps_its_state_in_the_default_lpm_home_when_lpm_home_names_another()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, other) = user_home_and_other_lpm_home(tmp.path());
+        std::fs::write(user_home.join("package.json"), "{}").unwrap();
+
+        assert_eq!(
+            lpm_home_at_project_state(&user_home, Some(&other), Some(&user_home)),
+            None
+        );
+        std::fs::remove_file(user_home.join("package.json")).unwrap();
+        std::fs::write(user_home.join("lpm.json"), "{}").unwrap();
+        assert_eq!(
+            lpm_home_at_project_state(&user_home, Some(&other), Some(&user_home)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_active_lpm_home_is_no_project_state_even_for_a_project_in_the_home_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, _) = user_home_and_other_lpm_home(tmp.path());
+        std::fs::write(user_home.join("package.json"), "{}").unwrap();
+        let default = lpm_common::LpmRoot::from_dir(user_home.join(".lpm"));
+
+        assert_eq!(
+            lpm_home_at_project_state(&user_home, Some(&default), Some(&user_home)),
+            Some(LpmHomeAtProjectState::Active)
+        );
+    }
+
+    #[test]
+    fn a_project_away_from_both_lpm_homes_keeps_its_own_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, other) = user_home_and_other_lpm_home(tmp.path());
+        let project = user_home.join("work/app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        assert_eq!(
+            lpm_home_at_project_state(&project, Some(&other), Some(&user_home)),
+            None
+        );
+        assert_eq!(
+            lpm_home_at_project_state(&project, Some(&other), None),
+            None
+        );
+        assert_eq!(lpm_home_at_project_state(&user_home, None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_default_lpm_home_is_found_through_a_linked_home_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user_home, other) = user_home_and_other_lpm_home(tmp.path());
+        let linked_home = tmp.path().join("linked-home");
+        std::os::unix::fs::symlink(&user_home, &linked_home).unwrap();
+
+        assert_eq!(
+            lpm_home_at_project_state(&user_home, Some(&other), Some(&linked_home)),
+            Some(LpmHomeAtProjectState::Default)
+        );
+        assert_eq!(
+            lpm_home_at_project_state(&linked_home, Some(&other), Some(&user_home)),
+            Some(LpmHomeAtProjectState::Default)
+        );
     }
 
     /// `parent/package.json` around a home directory with an empty `work`
