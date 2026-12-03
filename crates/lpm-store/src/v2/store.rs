@@ -32,8 +32,8 @@ enum ExistingBuildEntryReadLock {
 use super::finalize_permits::v2_finalize_limiter;
 use super::fs_util::{
     copy_dir_recursively, create_dir_symlink, create_tmp_dir_locked, ensure_store_tier_dir_locked,
-    ensure_store_tier_dir_locked_once, harden_store_tier_once, invalidate_hardened_store_tier,
-    materialize_into_with_integrity, tmp_sibling,
+    ensure_store_tier_dir_locked_once, harden_store_tier_once_if_present,
+    invalidate_hardened_store_tier, materialize_into_with_integrity, tmp_sibling,
 };
 pub use super::integrity::{
     ENV_TRUST_RESTORED_STORE, ENV_V2_OBJECT_INTEGRITY, FreshObjectIntegrity, ObjectIntegrityPolicy,
@@ -49,7 +49,8 @@ use super::integrity::{
     has_local_source_sentinel, is_complete_object_dir, object_dir_is_reusable_or_remove,
     object_integrity_for_link, object_integrity_or_remove, object_integrity_or_remove_with_timings,
     object_integrity_policy_from_env, read_object_integrity, read_shallow_package_guard,
-    read_tree_snapshot, refresh_link_snapshot_shallow_guard_best_effort,
+    read_shallow_package_guard_with_pkg_json_meta, read_tree_snapshot,
+    refresh_link_snapshot_shallow_guard_best_effort,
     refresh_link_snapshot_shallow_guard_with_guard_best_effort, remove_unusable_object_dir,
     source_object_integrity, source_policy_uses_source_integrity,
     write_link_tree_snapshot_best_effort, write_link_tree_snapshot_unpublished,
@@ -1060,13 +1061,20 @@ impl Store {
         // on a read-only filesystem (or owned chmod-denied directory) for an
         // existing real directory, continue into the non-creating read-only
         // shared lock instead of bypassing lock acquisition or failing reuse.
-        if let Err(error) = harden_store_tier_once(locks_root) {
-            let can_degrade_readonly = is_readonly_owned_real_dir(locks_root, &error);
-            if !can_degrade_readonly {
-                return Err(LpmError::Store(format!(
-                    "failed to validate virtual-store build-entry locks dir: {error}"
-                )));
+        let locks_dir_present = match harden_store_tier_once_if_present(locks_root) {
+            Ok(present) => present,
+            Err(error) => {
+                let can_degrade_readonly = is_readonly_owned_real_dir(locks_root, &error);
+                if !can_degrade_readonly {
+                    return Err(LpmError::Store(format!(
+                        "failed to validate virtual-store build-entry locks dir: {error}"
+                    )));
+                }
+                true
             }
+        };
+        if !locks_dir_present {
+            return Ok((lock_path, ExistingBuildEntryReadLock::Absent));
         }
         let outcome = match lpm_common::try_acquire_existing_single_file_shared_lock(&lock_path) {
             Ok(Some(handle)) => ExistingBuildEntryReadLock::Held(handle),
@@ -1106,16 +1114,18 @@ impl Store {
         else {
             return Ok(None);
         };
-        match self.finish_file_cas_source(
-            &object_dir,
-            sri,
-            has_local_source_sentinel(&object_dir),
-            None,
-            policy,
-        )? {
-            FileCasSourceFinish::Ready(Some(refreshed)) => object_integrity = refreshed,
-            FileCasSourceFinish::Ready(None) => {}
-            FileCasSourceFinish::Unusable => return Ok(None),
+        if self.file_cas.is_some() {
+            match self.finish_file_cas_source(
+                &object_dir,
+                sri,
+                has_local_source_sentinel(&object_dir),
+                None,
+                policy,
+            )? {
+                FileCasSourceFinish::Ready(Some(refreshed)) => object_integrity = refreshed,
+                FileCasSourceFinish::Ready(None) => {}
+                FileCasSourceFinish::Unusable => return Ok(None),
+            }
         }
         self.backfill_security_cache_if_enabled(&object_dir, sri);
         Ok(Some(ReusableObject {
@@ -1174,23 +1184,25 @@ impl Store {
             timings.total_ms = total_start.elapsed().as_millis();
             return Ok((None, timings));
         };
-        match self.finish_file_cas_source_with_timings(
-            &object_dir,
-            sri,
-            has_local_source_sentinel(&object_dir),
-            policy,
-            FileCasFinishContext {
-                prepared: None,
-                reuse_timings: Some(&mut timings),
-                validation_batch,
-            },
-        )? {
-            FileCasSourceFinish::Ready(Some(refreshed)) => object_integrity = refreshed,
-            FileCasSourceFinish::Ready(None) => {}
-            FileCasSourceFinish::Unusable => {
-                timings.removed_count = timings.removed_count.saturating_add(1);
-                timings.total_ms = total_start.elapsed().as_millis();
-                return Ok((None, timings));
+        if self.file_cas.is_some() {
+            match self.finish_file_cas_source_with_timings(
+                &object_dir,
+                sri,
+                has_local_source_sentinel(&object_dir),
+                policy,
+                FileCasFinishContext {
+                    prepared: None,
+                    reuse_timings: Some(&mut timings),
+                    validation_batch,
+                },
+            )? {
+                FileCasSourceFinish::Ready(Some(refreshed)) => object_integrity = refreshed,
+                FileCasSourceFinish::Ready(None) => {}
+                FileCasSourceFinish::Unusable => {
+                    timings.removed_count = timings.removed_count.saturating_add(1);
+                    timings.total_ms = total_start.elapsed().as_millis();
+                    return Ok((None, timings));
+                }
             }
         }
         self.backfill_security_cache_if_enabled(&object_dir, sri);
@@ -4323,9 +4335,19 @@ fn link_entry_is_reusable(
         return Ok(None);
     };
     let package_dir = link_entry_package_dir(dir, key);
-    if !package_dir.join("package.json").is_file() {
-        return Ok(None);
-    }
+    let mut pkg_probe = PathBuf::with_capacity(package_dir.as_os_str().len() + 16);
+    pkg_probe.push(&package_dir);
+    pkg_probe.push("package.json");
+    let prechecked_pkg_json_meta = match std::fs::symlink_metadata(&pkg_probe) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if !pkg_probe.is_file() {
+                return Ok(None);
+            }
+            None
+        }
+        Ok(meta) if meta.is_file() => Some(meta),
+        _ => return Ok(None),
+    };
     if sidecar.graph_key_digest_hex != key.digest_hex()
         || sidecar.source_sri != source_sri
         || sidecar.tree_digest.as_deref() != tree_digest
@@ -4337,12 +4359,13 @@ fn link_entry_is_reusable(
         Some(digest) => Cow::Borrowed(digest.as_str()),
         None => Cow::Owned(object_integrity_for_link(object_dir, source_sri, policy)?),
     };
-    let source_policy = source_policy_uses_source_integrity(object_dir, policy);
-    let source_shallow_eligible = source_policy
-        && package_dir
-            .join(LINK_BUILD_MARKER)
-            .symlink_metadata()
-            .is_err();
+    let source_policy = policy == ObjectIntegrityPolicy::Source
+        && verified_object_digest
+            .and_then(VerifiedObjectIntegrity::uses_source_integrity)
+            .unwrap_or_else(|| !has_local_source_sentinel(object_dir));
+    pkg_probe.pop();
+    pkg_probe.push(LINK_BUILD_MARKER);
+    let source_shallow_eligible = source_policy && pkg_probe.symlink_metadata().is_err();
     // Local-source objects enforce Tree integrity even under default Source
     // policy, so restored-store ctime relaxation only applies when this entry's
     // effective policy is Source.
@@ -4353,7 +4376,10 @@ fn link_entry_is_reusable(
     {
         let wants_guard = source_shallow_eligible && snapshot.layout_content_integrity.is_none();
         let observed_guard = if wants_guard {
-            read_shallow_package_guard(&package_dir)
+            read_shallow_package_guard_with_pkg_json_meta(
+                &package_dir,
+                prechecked_pkg_json_meta.as_ref(),
+            )
         } else {
             None
         };
@@ -4613,6 +4639,38 @@ fn object_snapshot_matches_live_object(
     Ok(live_metadata == object_snapshot.metadata_integrity)
 }
 
+enum ExpectedWrapperSlots<'a> {
+    Single(&'a str),
+    Small {
+        own_name: &'a str,
+        deps: &'a [DepLink],
+        unique_len: usize,
+    },
+    Set(std::collections::HashSet<&'a str>),
+}
+
+impl ExpectedWrapperSlots<'_> {
+    #[inline]
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Single(own) => *own == name,
+            Self::Small { own_name, deps, .. } => {
+                *own_name == name || deps.iter().any(|dep| dep.local == name)
+            }
+            Self::Set(set) => set.contains(name),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Small { unique_len, .. } => *unique_len,
+            Self::Set(set) => set.len(),
+        }
+    }
+}
+
 fn dependency_links_match(
     dir: &Path,
     key: &GraphKey,
@@ -4622,30 +4680,73 @@ fn dependency_links_match(
     if deps.len() != recorded.len() {
         return Ok(false);
     }
-    let by_local: std::collections::HashMap<_, _> = recorded
-        .iter()
-        .map(|dep| (dep.local.as_str(), dep))
-        .collect();
-    if by_local.len() != deps.len() {
-        return Ok(false);
-    }
-    // Validate recorded metadata before touching the filesystem so mismatched
-    // link metadata fails without a `read_dir` scan.
-    for dep in deps {
-        let Some(recorded) = by_local.get(dep.local.as_str()) else {
-            return Ok(false);
-        };
-        if recorded.target_graph_key != dep.target.digest_hex()
-            || recorded.target_name != dep.target.name()
-            || recorded.target_version != dep.target.version()
-        {
-            return Ok(false);
+    if !deps.is_empty() {
+        if deps.len() <= 8 {
+            for (index, item) in recorded.iter().enumerate() {
+                if recorded[..index]
+                    .iter()
+                    .any(|prior| prior.local == item.local)
+                {
+                    return Ok(false);
+                }
+            }
+            for dep in deps {
+                let Some(recorded) = recorded.iter().find(|entry| entry.local == dep.local) else {
+                    return Ok(false);
+                };
+                if recorded.target_graph_key != dep.target.digest_hex()
+                    || recorded.target_name != dep.target.name()
+                    || recorded.target_version != dep.target.version()
+                {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let by_local: std::collections::HashMap<_, _> = recorded
+                .iter()
+                .map(|dep| (dep.local.as_str(), dep))
+                .collect();
+            if by_local.len() != deps.len() {
+                return Ok(false);
+            }
+            // Validate recorded metadata before touching the filesystem so mismatched
+            // link metadata fails without a `read_dir` scan.
+            for dep in deps {
+                let Some(recorded) = by_local.get(dep.local.as_str()) else {
+                    return Ok(false);
+                };
+                if recorded.target_graph_key != dep.target.digest_hex()
+                    || recorded.target_name != dep.target.name()
+                    || recorded.target_version != dep.target.version()
+                {
+                    return Ok(false);
+                }
+            }
         }
     }
     let node_modules = dir.join(LINK_NODE_MODULES);
-    let mut expected_slots = std::collections::HashSet::with_capacity(deps.len() + 1);
-    expected_slots.insert(key.name());
-    expected_slots.extend(deps.iter().map(|dep| dep.local.as_str()));
+    let expected_slots = if deps.is_empty() {
+        ExpectedWrapperSlots::Single(key.name())
+    } else if deps.len() <= 8 {
+        let mut unique_len = 1;
+        for (index, dep) in deps.iter().enumerate() {
+            if dep.local != key.name()
+                && !deps[..index].iter().any(|prior| prior.local == dep.local)
+            {
+                unique_len += 1;
+            }
+        }
+        ExpectedWrapperSlots::Small {
+            own_name: key.name(),
+            deps,
+            unique_len,
+        }
+    } else {
+        let mut set = std::collections::HashSet::with_capacity(deps.len() + 1);
+        set.insert(key.name());
+        set.extend(deps.iter().map(|dep| dep.local.as_str()));
+        ExpectedWrapperSlots::Set(set)
+    };
     if !is_real_link_directory(dir)?
         || !wrapper_slots_match(&node_modules, key.name(), &expected_slots)?
     {
@@ -4750,7 +4851,7 @@ fn entry_is_real_link_directory(entry: &std::fs::DirEntry) -> Result<bool, LpmEr
 fn wrapper_slots_match(
     node_modules: &Path,
     own_name: &str,
-    expected: &std::collections::HashSet<&str>,
+    expected: &ExpectedWrapperSlots<'_>,
 ) -> Result<bool, LpmError> {
     if !is_real_link_directory(node_modules)? {
         return Ok(false);
