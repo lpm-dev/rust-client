@@ -51,6 +51,26 @@ async fn auth_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
         .await
 }
 
+/// A silent refresh that the Registry answers after 1.5 s, with a rotated
+/// session, `rotated-access` and `rotated-refresh`.
+fn slow_session_refresh() -> wiremock::Mock {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    Mock::given(method("POST"))
+        .and(path("/api/cli/refresh"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(1500))
+                .set_body_json(serde_json::json!({
+                    "token": "rotated-access",
+                    "refreshToken": "rotated-refresh",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                })),
+        )
+        .expect(1)
+}
+
 mod api;
 mod body;
 mod cache;

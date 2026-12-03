@@ -2819,3 +2819,143 @@ async fn a_search_registry_url_with_a_query_is_a_config_error_before_any_request
     assert_eq!(error.error_code(), "config");
     assert!(!error.to_string().contains("token=abc"), "{error}");
 }
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_gives_up_on_a_registry_that_never_answers() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(30))
+                .set_body_json(serde_json::json!({ "profile_username": "owner" })),
+        )
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("test-token");
+
+    let started = std::time::Instant::now();
+    let error = client
+        .profile_username_within(std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, LpmError::Network(message) if message == "the LPM Registry didn't answer within 1 second"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_lets_a_due_session_refresh_finish_and_save_the_rotated_session()
+{
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profile_username": "owner",
+            "organizations_next_cursor": "00000000-0000-4000-8000-000000000001"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let profile = client
+        .profile_username_within(std::time::Duration::from_secs(1))
+        .await
+        .expect("the profile arrives once the refresh has finished");
+
+    assert_eq!(profile.as_deref(), Some("owner"));
+    assert_eq!(
+        lpm_auth::get_refresh_token(&server.uri()).as_deref(),
+        Some("rotated-refresh")
+    );
+}
+
+#[tokio::test]
+async fn a_profile_lookup_deadline_lets_a_refresh_after_a_rejected_session_finish_and_save_the_rotated_session()
+ {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .and(header("authorization", "Bearer stale-access"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "profile_username": "owner" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "stale-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let profile = client
+        .profile_username_within(std::time::Duration::from_secs(1))
+        .await
+        .expect("the profile arrives once the refresh has finished");
+
+    assert_eq!(profile.as_deref(), Some("owner"));
+    assert_eq!(
+        lpm_auth::get_refresh_token(&server.uri()).as_deref(),
+        Some("rotated-refresh")
+    );
+}

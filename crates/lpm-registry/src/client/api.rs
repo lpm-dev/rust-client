@@ -1,6 +1,6 @@
 use super::transport::{
-    Answered, FailedResponse, MAX_RETRIES, backoff_delay, publish_refusal_is_version_exists,
-    version_exists_error,
+    Answered, ExchangeDeadline, FailedResponse, MAX_RETRIES, backoff_delay,
+    publish_refusal_is_version_exists, version_exists_error,
 };
 use super::*;
 
@@ -412,6 +412,27 @@ impl RegistryClient {
     }
 
     // ─── Auth Endpoints ─────────────────────────────────────────────
+
+    /// The signed-in account's lpm.dev profile name, from the first
+    /// [`Self::whoami`] page without the organization pages after it. Each
+    /// request gives up `timeout` after it starts, with
+    /// [`LpmError::Network`]; the session recovery around it, a silent
+    /// refresh, is never cut short.
+    pub async fn profile_username_within(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, LpmError> {
+        let url = format!("{}/api/registry/-/whoami", self.base_url);
+        let response: WhoamiResponse = self
+            .execute_with_recovery(AuthPosture::AuthRequired, || {
+                ExchangeDeadline::bound(
+                    Some(ExchangeDeadline::starting_now(timeout, "the LPM Registry")),
+                    self.get_json(&url),
+                )
+            })
+            .await?;
+        Ok(response.profile_username)
+    }
 
     /// Get current user info.
     ///

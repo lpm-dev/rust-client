@@ -648,17 +648,19 @@ fn display_path(path: PathBuf) -> String {
 
 /// Look up the logged-in user's lpm.dev profile name to pre-fill the owner
 /// default. Falls back to the literal `"username"` on any failure (offline,
-/// no token, expired session, profile not set on the account) — init must
-/// not block on the network or fail for users who haven't logged in yet.
+/// no token, expired session, profile not set on the account), so init never
+/// fails for users who haven't logged in yet. The request gives up after
+/// three seconds; a session refresh it needs first runs to its end, within
+/// its own ten seconds, since one cut short would sign the user out.
 async fn resolve_owner_default(client: &RegistryClient) -> String {
     const TIMEOUT: Duration = Duration::from_secs(3);
 
-    match tokio::time::timeout(TIMEOUT, client.whoami()).await {
-        Ok(Ok(user)) => user
-            .profile_username
-            .unwrap_or_else(|| DEFAULT_OWNER.to_string()),
-        _ => DEFAULT_OWNER.to_string(),
-    }
+    client
+        .profile_username_within(TIMEOUT)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| DEFAULT_OWNER.to_string())
 }
 
 #[cfg(test)]

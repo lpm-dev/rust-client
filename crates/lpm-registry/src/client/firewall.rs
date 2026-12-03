@@ -1,3 +1,4 @@
+use super::transport::ExchangeDeadline;
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -356,7 +357,8 @@ impl RegistryClient {
             .execute_with_recovery(posture, || {
                 let body = body.clone();
                 let url = url.clone();
-                let deadline = timeout.map(ExchangeDeadline::starting_now);
+                let deadline =
+                    timeout.map(|timeout| ExchangeDeadline::starting_now(timeout, "LPM Firewall"));
                 *exchange_deadline
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = deadline;
@@ -424,41 +426,5 @@ impl RegistryClient {
             response_body_bytes: body_timings.body_bytes,
         });
         Ok(parsed)
-    }
-}
-
-/// When a verdict exchange of
-/// [`RegistryClient::npm_firewall_batch_verdicts_within`] gives up.
-#[derive(Clone, Copy)]
-struct ExchangeDeadline {
-    at: tokio::time::Instant,
-    timeout: std::time::Duration,
-}
-
-impl ExchangeDeadline {
-    fn starting_now(timeout: std::time::Duration) -> Self {
-        Self {
-            at: tokio::time::Instant::now() + timeout,
-            timeout,
-        }
-    }
-
-    /// `work` until `deadline`, or all of it without one.
-    async fn bound<T>(
-        deadline: Option<Self>,
-        work: impl std::future::Future<Output = Result<T, LpmError>>,
-    ) -> Result<T, LpmError> {
-        let Some(deadline) = deadline else {
-            return work.await;
-        };
-        tokio::time::timeout_at(deadline.at, work)
-            .await
-            .unwrap_or_else(|_| {
-                let seconds = deadline.timeout.as_secs();
-                Err(LpmError::Network(format!(
-                    "LPM Firewall didn't answer within {seconds} second{}",
-                    if seconds == 1 { "" } else { "s" }
-                )))
-            })
     }
 }

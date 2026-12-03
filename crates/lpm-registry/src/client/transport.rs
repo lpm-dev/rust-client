@@ -1609,3 +1609,45 @@ mod tests {
         });
     }
 }
+
+/// When a bounded request gives up: `timeout` after it starts, with an
+/// [`LpmError::Network`] that names `service`. Only the request is bounded,
+/// never the session recovery around it: the Registry spends the stored
+/// refresh token once it answers a silent refresh, so a refresh dropped then
+/// would lose the rotated session and sign the user out.
+#[derive(Clone, Copy)]
+pub(super) struct ExchangeDeadline {
+    at: tokio::time::Instant,
+    timeout: std::time::Duration,
+    service: &'static str,
+}
+
+impl ExchangeDeadline {
+    pub(super) fn starting_now(timeout: std::time::Duration, service: &'static str) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + timeout,
+            timeout,
+            service,
+        }
+    }
+
+    /// `work` until `deadline`, or all of it without one.
+    pub(super) async fn bound<T>(
+        deadline: Option<Self>,
+        work: impl std::future::Future<Output = Result<T, LpmError>>,
+    ) -> Result<T, LpmError> {
+        let Some(deadline) = deadline else {
+            return work.await;
+        };
+        tokio::time::timeout_at(deadline.at, work)
+            .await
+            .unwrap_or_else(|_| {
+                let seconds = deadline.timeout.as_secs();
+                Err(LpmError::Network(format!(
+                    "{} didn't answer within {seconds} second{}",
+                    deadline.service,
+                    if seconds == 1 { "" } else { "s" }
+                )))
+            })
+    }
+}
