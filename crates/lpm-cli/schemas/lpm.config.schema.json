@@ -114,7 +114,7 @@
         "required": {
           "type": "boolean",
           "default": false,
-          "description": "When `true`, the field needs an answer: the prompt offers no \"None\" choice, a multi-select needs at least one option, and an empty answer is rejected. Without a terminal, a required field with no saved answer or default is an error, except that a boolean becomes `false` and a select with a single option takes it."
+          "description": "When `true`, the field needs an answer: the prompt offers no \"None\" choice, a multi-select needs at least one option, and an empty answer is rejected. Without a terminal, a required field with no saved answer or default is an error, except that a boolean becomes `false`, a select with a single option takes it, and a multi-select stays unanswered, which selects every option."
         },
         "multiSelect": {
           "type": "boolean",
@@ -202,7 +202,7 @@
         },
         "condition": {
           "type": "object",
-          "description": "Required when `include` is `when`, and used only then. Map of field name → expected value, or a list of values any of which matches; every entry must match. Native booleans and numbers are accepted alongside strings. A multi-select matches when the expected value is among its selected options. An unanswered field matches as `configSchema` describes. A key `configSchema` doesn't declare can never be answered, so it doesn't narrow the condition.",
+          "description": "Required when `include` is `when`, and used only then. Map of field name → expected value, or a list of values any of which matches; every entry must match. Native booleans and numbers are accepted alongside strings. A multi-select matches when the expected value is among its selected options. An unanswered field matches as `configSchema` describes. In a package with `configSchema`, a key it doesn't declare can never be answered, so it doesn't narrow the condition.",
           "additionalProperties": {
             "anyOf": [
               {
@@ -260,7 +260,7 @@
     },
     "dependencySpec": {
       "type": "string",
-      "description": "A registry dependency: a bare name (`react`) or name@range (`react@^18`, `lodash@4.17.21`, `react@latest`). Bare names and dist-tags resolve against the registry and save as `^resolved` (or as `~/.lpm/config.toml > save-prefix|save-exact` says); ranges, exact versions and `*` are saved verbatim. `workspace:` selectors are refused.",
+      "description": "A registry dependency: a bare name (`react`) or name@range (`react@^18`, `lodash@4.17.21`, `react@latest`). Bare names and dist-tags resolve against the registry and save as `^resolved` (or as `~/.lpm/config.toml > save-prefix|save-exact` says); ranges, exact versions and `*` are saved verbatim. `workspace:` and `catalog:` selectors, `npm:` aliases, and file, Git and URL specs are refused.",
       "not": {
         "pattern": "@workspace:"
       }
