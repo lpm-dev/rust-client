@@ -64,6 +64,18 @@ impl LexerCheckpoint<'_> {
     pub(crate) fn errors_len(&self) -> usize {
         self.errors_len
     }
+
+    pub(crate) fn tokens_len(&self) -> usize {
+        self.tokens_len
+    }
+
+    pub(crate) fn comments_len(&self) -> usize {
+        self.trivia.comments_len
+    }
+
+    pub(crate) fn irregular_whitespaces_len(&self) -> usize {
+        self.trivia.irregular_whitespaces_len
+    }
 }
 
 /// Number of bytes which are always available to read from the position passed to a token handler.
@@ -149,6 +161,11 @@ pub struct Lexer<'a, C: Config> {
     /// A rewind left the lexer having read more beyond its position than
     /// `speculation_limit` allows.
     speculation_budget_exhausted: bool,
+
+    /// Where the first parse of top-level statements resumes while some of them are parsed
+    /// again as a module, or `0`. The source between the position and there is skipped over
+    /// afterwards, not read again, so it costs nothing until it is read.
+    resume_frontier: u32,
 }
 
 impl<'a, C: Config> Lexer<'a, C> {
@@ -200,6 +217,7 @@ impl<'a, C: Config> Lexer<'a, C> {
             speculation_limit: u64::MAX,
             stop_below: Cell::new(0),
             speculation_budget_exhausted: false,
+            resume_frontier: 0,
         }
     }
 
@@ -289,26 +307,70 @@ impl<'a, C: Config> Lexer<'a, C> {
         self.errors.truncate(checkpoint.errors_len);
 
         self.tokens.truncate(checkpoint.tokens_len);
+        self.move_to(checkpoint.source_position);
+        self.trivia_builder.rewind(checkpoint.trivia);
+    }
+
+    /// Continue lexing after the token of `checkpoint`, keeping all output.
+    ///
+    /// The output before `checkpoint` must have been put back, though maybe at different indexes.
+    pub(crate) fn resume(&mut self, checkpoint: &LexerCheckpoint<'a>) {
+        debug_assert_eq!(self.pending, PendingToken::NONE);
+
+        self.move_to(checkpoint.source_position);
+        self.trivia_builder.resume(&checkpoint.trivia);
+    }
+
+    /// Move the source cursor to `position`, back or forward. Bytes moved back over count as
+    /// rewound and bytes moved forward over as skipped, so that the lexer has read at most its
+    /// position plus `bytes_read_ahead` bytes after any move. Resuming the parse of top-level
+    /// statements moves both ways.
+    fn move_to(&mut self, position: SourcePosition<'a>) {
         let from = self.offset();
-        self.source.set_position(checkpoint.source_position);
-        self.bytes_rewound += u64::from(from.saturating_sub(self.offset()));
+        self.source.set_position(position);
+        let to = self.offset();
+        if to < from {
+            self.bytes_rewound += u64::from(from - to);
+            self.check_speculation_budget();
+        } else {
+            self.bytes_skipped += u64::from(to - from);
+            // Below the frontier, what was read since the last rewind counts too
+            if self.resume_frontier > 0 {
+                self.check_speculation_budget();
+            }
+        }
+    }
+
+    /// Bytes the lexer has read beyond its current position, or beyond `resume_frontier` while
+    /// that is ahead of it: those it read and then rewound over, less those it skipped without
+    /// reading and those it will skip over to the frontier. In all it has read at most the
+    /// larger of its position and the frontier plus this many bytes.
+    fn bytes_read_ahead(&self) -> u64 {
+        let skipped_to_frontier = self.resume_frontier.saturating_sub(self.offset());
+        self.bytes_rewound
+            .saturating_sub(self.bytes_skipped)
+            .saturating_sub(u64::from(skipped_to_frontier))
+    }
+
+    /// Stop the parse once the lexer has read more beyond its position than the budget allows.
+    pub(crate) fn check_speculation_budget(&mut self) {
         if self.bytes_read_ahead() > self.speculation_limit {
             self.speculation_budget_exhausted = true;
             self.stop_before_every_token();
         }
-        self.trivia_builder.rewind(checkpoint.trivia);
     }
 
-    /// Bytes the lexer has read beyond its current position: those it read
-    /// and then rewound over, less those it skipped without reading. In all
-    /// it has read at most its position plus this many bytes.
-    fn bytes_read_ahead(&self) -> u64 {
-        self.bytes_rewound.saturating_sub(self.bytes_skipped)
+    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`.
+    pub(crate) fn set_resume_frontier(&mut self, checkpoint: &LexerCheckpoint<'a>) {
+        self.resume_frontier = self.source.offset_of(checkpoint.source_position);
     }
 
-    /// Make rewinding to `checkpoint` keep the comments and irregular whitespace lexed after it.
-    pub(crate) fn keep_trivia(&self, checkpoint: &mut LexerCheckpoint<'a>) {
-        self.trivia_builder.keep_trivia(&mut checkpoint.trivia);
+    /// The first parse has resumed. What was read again below the frontier since the last
+    /// rewind is checked against the budget here: the budget is checked at moves back, and
+    /// source read again in one forward pass has none.
+    pub(crate) fn clear_resume_frontier(&mut self) {
+        self.resume_frontier = 0;
+        self.check_speculation_budget();
     }
 
     pub fn peek_token(&mut self) -> Token {
@@ -604,8 +666,9 @@ impl<'a, C: Config> Lexer<'a, C> {
         mem::replace(&mut self.tokens, ArenaVec::new_in(&self.allocator))
     }
 
-    pub(crate) fn set_tokens(&mut self, tokens: ArenaVec<'a, Token>) {
-        self.tokens = tokens;
+    /// Collected tokens. Empty if tokens are disabled.
+    pub(crate) fn tokens_mut(&mut self) -> &mut ArenaVec<'a, Token> {
+        &mut self.tokens
     }
 
     /// Finalize tokens and return them.

@@ -67,9 +67,10 @@ impl Ancestry {
                 Some(_) => Some(parent),
                 None => ancestry.block[up],
             };
-            ancestry.numeric_property[child] = match parent_kind {
-                AstKind::ObjectProperty(property) if has_numeric_key(property) => Some(parent),
-                _ => ancestry.numeric_property[up],
+            ancestry.numeric_property[child] = if numeric_key(parent_kind).is_some() {
+                Some(parent)
+            } else {
+                ancestry.numeric_property[up]
             };
             ancestry.declarator[child] = match parent_kind {
                 AstKind::VariableDeclarator(_) => Some(parent),
@@ -153,13 +154,19 @@ impl Ancestry {
     }
 }
 
-/// Whether a property is keyed by a number, plain (`17:`) or computed
-/// (`[17]:`), as a bundle's module table keys its factories.
-fn has_numeric_key(property: &ObjectProperty<'_>) -> bool {
-    matches!(
-        property.key,
-        PropertyKey::StaticNumericLiteral(_) | PropertyKey::NumericLiteral(_)
-    )
+/// The key of a property or method keyed by a number, plain (`17:`, `17()`)
+/// or computed (`[17]:`, `[17]()`), as a bundle's module table keys its
+/// factories.
+pub(super) fn numeric_key<'a>(kind: AstKind<'a>) -> Option<&'a NumericLiteral<'a>> {
+    let key = match kind {
+        AstKind::ObjectProperty(property) => &property.key,
+        AstKind::ObjectMethodProperty(method) => &method.key,
+        _ => return None,
+    };
+    match key {
+        PropertyKey::StaticNumericLiteral(key) | PropertyKey::NumericLiteral(key) => Some(key),
+        _ => None,
+    }
 }
 
 /// Whether a node starting at `start`, under `statement`, is in the branch
@@ -313,11 +320,7 @@ mod tests {
             );
             assert_eq!(
                 ancestry.numeric_property(id),
-                walked(
-                    semantic,
-                    id,
-                    |kind| matches!(kind, AstKind::ObjectProperty(property) if has_numeric_key(property))
-                ),
+                walked(semantic, id, |kind| numeric_key(kind).is_some()),
             );
             assert_eq!(
                 ancestry.declarator[id.index()],

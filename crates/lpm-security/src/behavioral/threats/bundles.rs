@@ -91,11 +91,7 @@ impl Bundles {
                     let Some(factory) = ancestry.numeric_property(node.id()) else {
                         continue;
                     };
-                    let AstKind::ObjectProperty(ObjectProperty {
-                        key:
-                            PropertyKey::StaticNumericLiteral(key) | PropertyKey::NumericLiteral(key),
-                        ..
-                    }) = semantic.nodes().kind(factory)
+                    let Some(key) = super::ancestry::numeric_key(semantic.nodes().kind(factory))
                     else {
                         continue;
                     };

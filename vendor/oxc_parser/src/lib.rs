@@ -75,6 +75,7 @@ mod list;
 mod modifiers;
 mod module_record;
 mod state;
+mod top_level_await;
 
 mod js;
 mod jsx;
@@ -91,20 +92,18 @@ pub mod lexer;
 
 use oxc_allocator::{Allocator, ArenaBox, ArenaVec, Dummy, GetAllocator};
 use oxc_ast::{
-    ast::{Expression, Program, Statement},
+    ast::{Expression, Program},
     builder::{AstBuilder, GetAstBuilder},
 };
 use oxc_data_structures::brands::{BrandOrigin, BrandScope, Unbranded};
 use oxc_diagnostics::Diagnostics;
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{SourceType, Span};
 use oxc_syntax::module_record::ModuleRecord;
 
 pub use crate::lexer::{Kind, Token};
 use crate::{
     ast_builder::ParserAstBuilder,
-    config::{
-        LexerConfig, NoTokensParserConfig, ParserConfig, RuntimeParserConfig, TokensParserConfig,
-    },
+    config::{NoTokensParserConfig, ParserConfig, RuntimeParserConfig, TokensParserConfig},
     context::{Context, StatementContext},
     diagnostics::ParserDiagnostic,
     error_handler::FatalError,
@@ -684,6 +683,15 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         let mut program = self.parse_program();
         let mut has_fatal_error = false;
 
+        // A parse that reaches a limit stops with a fatal error at the next token it reads. One
+        // that reads none after it, as when putting back the first parse of top-level statements
+        // at its end, stops here, so a reached limit always comes with a fatal error.
+        if self.fatal_error.is_none()
+            && (self.stack_exhausted.get() || self.lexer.speculation_budget_exhausted())
+        {
+            self.stop_at_parse_limit();
+        }
+
         if let Some(fatal_error) = self.fatal_error.take() {
             has_fatal_error = true;
             self.errors.truncate(fatal_error.errors_len);
@@ -835,21 +843,8 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
 
         let hashbang = self.parse_hashbang();
         self.ctx |= Context::TopLevel;
-        let (directives, mut statements) =
+        let (directives, statements) =
             self.parse_directives_and_statements(/* in_ts_namespace_body */ false);
-
-        // In unambiguous mode, if ESM syntax was detected (import/export/import.meta),
-        // we need to reparse statements that were originally parsed with `await` as identifier.
-        // TypeScript's behavior: initially parse `await /x/` as division, then reparse as
-        // await expression with regex when ESM is detected.
-        // Preserve a fatal error from the initial parse instead of rewinding past it.
-        if self.fatal_error.is_none()
-            && self.source_type.is_unambiguous()
-            && self.module_record_builder.has_module_syntax()
-            && !self.state.potential_await_reparse.is_empty()
-        {
-            self.reparse_potential_top_level_awaits(&mut statements);
-        }
 
         let span = Span::new(0, self.source_text.len() as u32);
         Program::new(
@@ -865,154 +860,6 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
             // ParserAstBuilder starts at one, keeping every child ID distinct.
             &AstBuilder::new(self.allocator()),
         )
-    }
-
-    /// Reparse statements that may contain top-level await expressions.
-    ///
-    /// In unambiguous mode, statements like `await /x/u` are initially parsed as
-    /// `await / x / u` (identifier with divisions). If ESM syntax is detected,
-    /// we need to reparse them with the await context enabled.
-    fn reparse_potential_top_level_awaits(&mut self, statements: &mut ArenaVec<'a, Statement<'a>>) {
-        let original_tokens =
-            if self.lexer.config.tokens() { Some(self.lexer.take_tokens()) } else { None };
-        let original = original_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
-        let mut original_index = 0;
-        let mut replacements = ArenaVec::new_in(self);
-
-        let checkpoints = std::mem::take(&mut self.state.potential_await_reparse);
-        // Ranges refer to the original tokens and to the flat replacement buffer
-        let mut edits = ArenaVec::with_capacity_in(
-            if self.lexer.config.tokens() { checkpoints.len() } else { 0 },
-            self,
-        );
-        let original_spans: Vec<Span> = statements.iter().map(GetSpan::span).collect();
-        let mut replaced_statements = Vec::new();
-        let mut reparsed_until = 0;
-        for (stmt_index, checkpoint) in checkpoints {
-            // A statement parsed again can take in the candidates after it, as in
-            // `await\nawait 0`. They are part of it, and parsing each of them again as well
-            // took time and memory quadratic in their number.
-            if checkpoint.token_start() < reparsed_until {
-                continue;
-            }
-            // Only the statement is parsed again, so trivia after it is not lexed again.
-            self.rewind_keeping_trivia(checkpoint);
-            let replacement_start = replacements.len();
-
-            if self.lexer.config.tokens() {
-                original_index += original[original_index..]
-                    .iter()
-                    .position(|token| token.start() >= self.token.start())
-                    .unwrap_or(original.len() - original_index);
-                // The checkpoint's current token has already been lexed
-                replacements.push(self.token);
-                self.lexer.set_tokens(std::mem::replace(&mut replacements, ArenaVec::new_in(self)));
-            }
-            let edit_start = original_index;
-
-            // Parse the statement with await context enabled (TopLevel context is already set).
-            // It can end inside a statement the first parse read, as `await\nawait /x/` does
-            // inside `await / x / foo()`: parse on to the end of one, so the rest is parsed again.
-            let mut reparsed = ArenaVec::new_in(self);
-            loop {
-                let start = self.prev_token_end;
-                let stmt = self.context_add(Context::Await, |p| {
-                    p.parse_statement_list_item(StatementContext::Program)
-                });
-                reparsed.push(stmt);
-                let end = self.prev_token_end;
-                let following = original_spans.partition_point(|span| span.start < end);
-                let ends_inside = following > 0 && original_spans[following - 1].end > end;
-                if !ends_inside || end <= start || self.has_fatal_error() {
-                    break;
-                }
-            }
-
-            reparsed_until = self.prev_token_end;
-            if stmt_index < statements.len() {
-                replaced_statements.push((stmt_index, reparsed));
-            }
-
-            if self.lexer.config.tokens() {
-                replacements = self.lexer.take_tokens();
-                // Exclude the next statement's token (or EOF)
-                replacements.pop();
-                // An earlier reparse can consume a later candidate, as in `await\nawait /x/u`.
-                // Record overlapping source ranges only once.
-                let end = replacements[..replacement_start].last().map_or(0, Token::end);
-                let overlap_len =
-                    replacements[replacement_start..].partition_point(|token| token.start() < end);
-                if overlap_len != 0 {
-                    replacements.copy_within(replacement_start + overlap_len.., replacement_start);
-                    let len = replacements.len() - overlap_len;
-                    replacements.truncate(len);
-                }
-                original_index += original[original_index..]
-                    .iter()
-                    .position(|token| token.start() >= self.token.start())
-                    .unwrap_or(original.len() - original_index);
-                edits.push((edit_start..original_index, replacement_start..replacements.len()));
-            }
-        }
-
-        if !replaced_statements.is_empty() {
-            let added: usize = replaced_statements.iter().map(|(_, new)| new.len() - 1).sum();
-            let mut replaced_statements = replaced_statements.into_iter().peekable();
-            let mut rebuilt = ArenaVec::with_capacity_in(statements.len() + added, self);
-            for (index, statement) in statements.drain(..).enumerate() {
-                match replaced_statements.next_if(|(replaced, _)| *replaced == index) {
-                    Some((_, new)) => rebuilt.extend(new),
-                    None => rebuilt.push(statement),
-                }
-            }
-            *statements = rebuilt;
-        }
-
-        // Drop the statements that statements parsed again took in, so none overlap. One that
-        // reaches past them, which only a parse again stopped by an error leaves, stays: an
-        // overlap loses no code.
-        let mut covered_until = 0;
-        statements.retain(|statement| {
-            let span = statement.span();
-            let covered = span.start < covered_until && span.end <= covered_until;
-            covered_until = covered_until.max(span.end);
-            !covered
-        });
-
-        if let Some(mut tokens) = original_tokens {
-            let mut read = 0;
-            if edits.iter().all(|(range, replacement)| replacement.len() <= range.len()) {
-                // Compact in place. Original indices remain valid because the write cursor
-                // never overtakes the read cursor.
-                let mut write = 0;
-                for (range, replacement) in edits {
-                    tokens.copy_within(read..range.start, write);
-                    write += range.start - read;
-                    let replacement = &replacements[replacement];
-                    tokens[write..write + replacement.len()].copy_from_slice(replacement);
-                    write += replacement.len();
-                    read = range.end;
-                }
-                let tail_len = tokens.len() - read;
-                tokens.copy_within(read.., write);
-                tokens.truncate(write + tail_len);
-                self.lexer.set_tokens(tokens);
-            } else {
-                // A growing replacement could overwrite unread tokens.
-                // Use a separate output buffer, still applying all edits in one forward pass.
-                let len = edits.iter().fold(tokens.len(), |len, (range, replacement)| {
-                    len - range.len() + replacement.len()
-                });
-                let mut output = ArenaVec::with_capacity_in(len, self);
-                for (range, replacement) in edits {
-                    output.extend_from_slice(&tokens[read..range.start]);
-                    output.extend_from_slice(&replacements[replacement]);
-                    read = range.end;
-                }
-                output.extend_from_slice(&tokens[read..]);
-                self.lexer.set_tokens(output);
-            }
-        }
     }
 
     fn default_context(source_type: SourceType, options: ParseOptions) -> Context {
@@ -1211,6 +1058,45 @@ mod test {
         }
     }
 
+    /// Only a bare array or object is a pattern in a `for-in` or `for-of` head,
+    /// also when the parentheses are not preserved.
+    #[test]
+    fn parenthesized_for_in_of_pattern() {
+        let allocator = Allocator::default();
+        for preserve_parens in [true, false] {
+            let options = ParseOptions { preserve_parens, ..ParseOptions::default() };
+            for source in
+                ["for ([x] of xs);", "for ({x} in xs);", "for ((x) of xs);", "for (([x]);;);"]
+            {
+                let ret = Parser::new(&allocator, source, SourceType::default())
+                    .with_options(options)
+                    .parse();
+                assert!(ret.diagnostics.is_empty(), "{source}, preserve_parens={preserve_parens}");
+            }
+
+            for target in ["([x])", "({x})", "([1])"] {
+                for keyword in ["in", "of"] {
+                    let source = format!("for ({target} {keyword} xs);");
+                    let ret = Parser::new(&allocator, &source, SourceType::default())
+                        .with_options(options)
+                        .parse();
+                    assert_eq!(
+                        ret.diagnostics.len(),
+                        1,
+                        "{source}, preserve_parens={preserve_parens}"
+                    );
+                    let label = &ret.diagnostics[0].labels[0];
+                    let start = label.offset() as usize;
+                    assert_eq!(
+                        &source[start..start + label.len() as usize],
+                        target,
+                        "{source}, preserve_parens={preserve_parens}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn simple_arrow_no_side_effects_annotations() {
         for source in [
@@ -1399,6 +1285,33 @@ mod test {
                     .parse();
                 assert!(ret.program.directives.is_empty(), "{source}");
                 assert_eq!(ret.program.body.len(), body_length, "{source}");
+            }
+        }
+    }
+
+    /// A label is a bare identifier, also when the parentheses are not preserved.
+    #[test]
+    fn parenthesized_label() {
+        let allocator = Allocator::default();
+        for preserve_parens in [true, false] {
+            let options = ParseOptions { preserve_parens, ..ParseOptions::default() };
+            let ret = Parser::new(&allocator, "x: /* comment */ y:;", SourceType::default())
+                .with_options(options)
+                .parse();
+            assert!(ret.diagnostics.is_empty(), "preserve_parens={preserve_parens}");
+            let Some(Statement::LabeledStatement(outer)) = ret.program.body.first() else {
+                panic!("preserve_parens={preserve_parens}");
+            };
+            assert!(
+                matches!(outer.body, Statement::LabeledStatement(_)),
+                "preserve_parens={preserve_parens}"
+            );
+
+            for source in ["(x):;", "((x)):;", "x: (y):;"] {
+                let ret = Parser::new(&allocator, source, SourceType::default())
+                    .with_options(options)
+                    .parse();
+                assert_eq!(ret.diagnostics.len(), 1, "{source}, preserve_parens={preserve_parens}");
             }
         }
     }

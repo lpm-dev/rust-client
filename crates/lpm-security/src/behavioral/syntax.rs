@@ -1563,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_comments_and_jsx_names_on_member_chains_of_any_length_parse_without_overflowing() {
+    fn pure_jsx_and_decorator_member_chains_of_any_length_parse_without_overflowing() {
         // The parser reads a member chain without recursing, so what runs
         // over the chain afterwards must not recurse once per member either.
         for (filename, source) in [
@@ -1574,6 +1574,14 @@ mod tests {
             (
                 "index.jsx",
                 format!("x=<a{0}></a{0}>;", ".b".repeat(200_000)),
+            ),
+            (
+                "index.js",
+                format!("@a{} class C {{}}", ".a".repeat(200_000)),
+            ),
+            (
+                "index.js",
+                format!("@a{}() class C {{}}", ".a".repeat(200_000)),
             ),
         ] {
             let parsed = std::thread::Builder::new()
@@ -1845,6 +1853,108 @@ mod tests {
             parsed_again < flat * 5 + std::time::Duration::from_millis(200),
             "parsed again {parsed_again:?}, flat {flat:?}"
         );
+    }
+
+    #[test]
+    fn shorthand_initializers_left_by_top_level_awaits_parsed_again_take_linear_time() {
+        // `({a = 1})` leaves an initializer to report at the end, and each
+        // `await(0)` is parsed again once `export` shows the source is a
+        // module. Telling which initializers are in source parsed again must
+        // not search every span parsed again for each of them.
+        let pairs = 40_000;
+        let source = format!("{}export {{}};\n", "await(0);\n({a = 1});\n".repeat(pairs));
+        let flat = "x;".repeat(source.len() / 2);
+        let parsed_again = time_to_parse(source, SourceType::unambiguous());
+        let flat = time_to_parse(flat, SourceType::unambiguous());
+        assert!(
+            parsed_again < flat * 5 + std::time::Duration::from_millis(200),
+            "parsed again {parsed_again:?}, flat {flat:?}"
+        );
+    }
+
+    #[test]
+    fn source_skipped_over_after_top_level_statements_are_parsed_again_costs_no_speculation_budget()
+    {
+        // Parsing top-level statements again as a module moves back to the
+        // first one with an `await` identifier and on to where the first
+        // parse stopped, over source it doesn't read again.
+        let filler = "var x = 1;\n".repeat(4_000);
+        for (source, filename) in [
+            // Errors and no module syntax: every statement is parsed again as
+            // a module, which fails too, and the first parse is put back.
+            (
+                format!("await(0);\nasync function f() {{}}\n{filler}({{a = 1}});\n"),
+                "index.js",
+            ),
+            // Module syntax at the end: only `await(0);` is parsed again.
+            (
+                format!(
+                    "await(0);\n{}export {{}};\n",
+                    "async<A, B>(1);\n".repeat(2_500)
+                ),
+                "index.ts",
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let parsed = Parser::new(
+                &allocator,
+                &source,
+                SourceType::from_path(filename).unwrap(),
+            )
+            .with_options(ParseOptions {
+                speculation_budget: parse_speculation_budget(&source),
+                ..ParseOptions::default()
+            })
+            .parse();
+            assert!(
+                !parsed.speculation_budget_exhausted,
+                "{filename}: fatal error {}",
+                parsed.fatal_error
+            );
+        }
+    }
+
+    /// Parses `source` as an unambiguous script or module with `budget`, and
+    /// returns whether the budget ran out and whether the parse failed.
+    fn parse_with_budget(source: &str, budget: u64) -> (bool, bool) {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, SourceType::unambiguous())
+            .with_options(ParseOptions {
+                speculation_budget: budget,
+                ..ParseOptions::default()
+            })
+            .parse();
+        (parsed.speculation_budget_exhausted, parsed.fatal_error)
+    }
+
+    #[test]
+    fn top_level_statements_read_again_past_the_speculation_budget_stop_the_parse() {
+        // Found to be a module, `await + (…)` is an `await`, and its statement
+        // is read again in one forward pass with no rewind to check the
+        // budget at.
+        let source = format!("await + (0{});\nexport {{}};\n", " + 0".repeat(10_000));
+        let budget = source.len() as u64 / 2;
+        assert_eq!(parse_with_budget(&source, budget), (true, true));
+        assert_eq!(
+            parse_with_budget(&source, 2 * source.len() as u64),
+            (false, false)
+        );
+        // Many statements read again, each reached by moving forward to it.
+        let regions = format!(
+            "{}export {{}};\n",
+            format!("var y = await + {}1; var x = 1;\n", "1 + ".repeat(500)).repeat(100)
+        );
+        assert_eq!(parse_with_budget(&regions, 1_000), (true, true));
+    }
+
+    #[test]
+    fn a_parse_over_its_speculation_budget_reports_a_fatal_error_even_when_the_first_parse_is_put_back()
+     {
+        // The script has an error and no module syntax, so its statements are
+        // parsed again as a module, which the budget stops; the script's
+        // parse, which had no fatal error, is then put back.
+        let source = format!("await(0);\n{}({{a = 1}});\n", "var x = 1;\n".repeat(400));
+        assert_eq!(parse_with_budget(&source, 64), (true, true));
     }
 
     /// Visits `source` with the floor `room` bytes below where the visit
