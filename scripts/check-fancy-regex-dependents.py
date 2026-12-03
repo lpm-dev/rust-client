@@ -19,7 +19,7 @@ REVIEWED = {
         'over at most the first 100 characters of a passphrase the person types; '
         'opening a backup never estimates strength'
     )),
-    ('jsonschema', '0.63.2'): ('built', (
+    ('jsonschema', '0.64.1'): ('built', (
         'lpm-cli builds its lpm.config.json validator with PatternOptions::regex(), and '
         'every keyword that compiles a pattern (pattern, patternProperties, '
         'additionalProperties and unevaluatedProperties) follows that choice, so schema '

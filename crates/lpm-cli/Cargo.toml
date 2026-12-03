@@ -252,7 +252,7 @@ optional = true
 flate2 = { workspace = true }
 
 [dev-dependencies]
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 # Disk images the macOS deploy tests attach.
 lpm-common = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true, features = ["blocking"] }
