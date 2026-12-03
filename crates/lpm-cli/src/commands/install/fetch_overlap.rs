@@ -147,6 +147,7 @@ async fn run_workspace_fetch_overlap_hub(
     let mut pending: VecDeque<PendingWorkspaceFetch> = VecDeque::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut identities_by_task = HashMap::new();
+    let streaming_lane = Arc::new(super::fetch::V2StreamingLane::default());
 
     let spawn_one =
         |item: PendingWorkspaceFetch,
@@ -156,10 +157,17 @@ async fn run_workspace_fetch_overlap_hub(
             let shared_pool =
                 pool.get_or_insert_with(|| WorkspaceFetchPool::from_context(&item.context));
             let context = item.context;
+            let qualifies_for_streaming = super::resolve::is_streaming_candidate(&item.package)
+                && item
+                    .package
+                    .unpacked_size
+                    .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
+            let package_streaming_lane =
+                qualifies_for_streaming.then(|| Arc::clone(&streaming_lane));
             let abort_handle = tasks.spawn(
                 fetch_selected_package(
                     item.package,
-                    None,
+                    package_streaming_lane,
                     context.client.clone(),
                     context.route_table.clone(),
                     shared_pool.store.clone(),
@@ -179,9 +187,15 @@ async fn run_workspace_fetch_overlap_hub(
         };
 
     loop {
-        while tasks.len() < task_limit
-            && let Some(item) = pending.pop_front()
-        {
+        while tasks.len() < task_limit && !pending.is_empty() {
+            let best_idx = pending
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| entry.package.unpacked_size.map_or(0, |s| s.get()))
+                .map_or(0, |(idx, _)| idx);
+            let Some(item) = pending.remove(best_idx) else {
+                break;
+            };
             spawn_one(item, &mut pool, &mut tasks, &mut identities_by_task);
         }
         tokio::select! {
@@ -430,9 +444,8 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
                                     .enumerate()
                                     .filter_map(|(index, entry)| {
                                         let size = entry.event.unpacked_size?.get();
-                                        (size >= super::fetch::LARGE_V2_STREAMING_OBJECT_BYTES
-                                            && entry.event.integrity.is_some()
-                                            && !entry.event.optional)
+                                        (size >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES
+                                            && entry.event.integrity.is_some())
                                             .then_some((index, size))
                                     })
                                     .max_by_key(|&(_, size)| size)
@@ -722,19 +735,34 @@ pub(super) fn spawn_fetch_overlap_for_packages(
     streaming_lane: Option<Arc<super::fetch::V2StreamingLane>>,
 ) -> FetchOverlapJoin {
     let mut packages = packages;
-    // The package the fetch phase would stream starts first, and streams.
-    let streamed_key = streaming_lane.as_ref().and_then(|_| {
-        super::resolve::streaming_candidate(
-            packages
-                .iter()
-                .filter(|package| package_platform_compatible(package)),
-        )
-        .map(install_pkg_key)
-    });
-    let mut streaming_lane = streamed_key.as_ref().and(streaming_lane);
-    if let Some(key) = &streamed_key {
-        super::resolve::promote_fetch_candidate(&mut packages, key);
-    }
+    super::resolve::prioritize_fetch_schedule(&mut packages);
+    let streamed_keys: HashSet<String> = if streaming_lane.is_some() {
+        let mut ranked: Vec<&InstallPackage> = packages
+            .iter()
+            .filter(|package| {
+                package_platform_compatible(package)
+                    && super::resolve::is_streaming_candidate(package)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.unpacked_size
+                .cmp(&a.unpacked_size)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        let top_keys: Vec<String> = ranked
+            .into_iter()
+            .map(install_pkg_key)
+            .take(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY)
+            .collect();
+        for key in top_keys.iter().rev() {
+            super::resolve::promote_fetch_candidate(&mut packages, key);
+        }
+        top_keys.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
     let task = async move {
         let mut seen = HashSet::with_capacity(packages.len());
         let mut tasks = tokio::task::JoinSet::new();
@@ -743,7 +771,6 @@ pub(super) fn spawn_fetch_overlap_for_packages(
         let task_limit = fetch_overlap_queue_capacity(fetch_semaphore.available_permits());
 
         for package in packages {
-            let package_lane = streaming_lane.take();
             stats.selected_count = stats.selected_count.saturating_add(1);
             if !package_platform_compatible(&package) {
                 stats.skipped_platform_count = stats.skipped_platform_count.saturating_add(1);
@@ -759,6 +786,14 @@ pub(super) fn spawn_fetch_overlap_for_packages(
             ) {
                 continue;
             }
+            let qualifies_for_streaming = streamed_keys.contains(&install_pkg_key(&package))
+                || (super::resolve::is_streaming_candidate(&package)
+                    && package.unpacked_size.is_some_and(|size| {
+                        size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES
+                    }));
+            let package_lane = qualifies_for_streaming
+                .then(|| streaming_lane.clone())
+                .flatten();
             if tasks.len() >= task_limit {
                 let joined = tasks.join_next().await;
                 record_overlap_task(joined, &mut stats, &mut outcomes);
@@ -849,13 +884,12 @@ fn dispatch_selected_event(
     ) {
         return;
     }
-    let qualifies_for_streaming = !package.optional
-        && super::resolve::is_streaming_candidate(&package)
+    let qualifies_for_streaming = super::resolve::is_streaming_candidate(&package)
         && package
             .unpacked_size
-            .is_some_and(|size| size.get() >= super::fetch::LARGE_V2_STREAMING_OBJECT_BYTES);
+            .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
     let package_streaming_lane = if qualifies_for_streaming {
-        streaming_lane.take()
+        streaming_lane.clone()
     } else {
         None
     };
@@ -1356,7 +1390,7 @@ mod tests {
 
         assert_eq!(result.stats.completed_count, 2);
         assert_eq!(result.stats.failed_count, 0);
-        assert!(!lane.try_claim(), "the overlap streams a package");
+        assert!(lane.claims_count() >= 1, "the overlap streams a package");
     }
 
     /// The overlap decides on credentials before it looks in the store, so
@@ -1711,8 +1745,9 @@ mod tests {
 
         let result = join.drain().await.unwrap();
         assert_eq!(result.stats.completed_count, 1);
-        assert!(
-            lane.try_claim(),
+        assert_eq!(
+            lane.claims_count(),
+            0,
             "packages without integrity metadata must not claim the streaming lane"
         );
     }
@@ -1834,9 +1869,10 @@ mod tests {
         assert_eq!(result.stats.completed_count, 1);
         assert_eq!(result.stats.skipped_platform_count, 1);
         assert_eq!(result.stats.skipped_optional_count, 0);
-        assert!(
-            lane.try_claim(),
-            "optional packages must not claim the streaming lane"
+        assert_eq!(
+            lane.claims_count(),
+            1,
+            "compatible large optional packages may stream through the rolling lane"
         );
 
         let (tx_omitted, rx_omitted) = tokio::sync::mpsc::channel(4);

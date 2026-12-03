@@ -73,14 +73,14 @@ pub use self::projection::{MetadataProjection, NoProjection, ProjectionSlot, Res
 pub use self::public_npm::PublicNpmAccess;
 pub use self::second_factor::SecondFactorProof;
 pub use self::state::{
-    CompressedTarballSpoolReservation, DownloadedTarball, FanOutStats, HttpClients,
-    PackageMetadataFetchError, PackageMetadataFetchTimings, RegistryClient, TimedDirectResolution,
-    TimedPackageMetadata, TimedPreferredMetadata, TimedPreferredResolution,
-    TimedReleaseTimeMetadata,
+    AdaptiveDownloadedTarball, BufferedTarball, CompressedTarballSpoolReservation,
+    DownloadedTarball, FanOutStats, HttpClients, PackageMetadataFetchError,
+    PackageMetadataFetchTimings, RegistryClient, TimedDirectResolution, TimedPackageMetadata,
+    TimedPreferredMetadata, TimedPreferredResolution, TimedReleaseTimeMetadata,
 };
 pub use self::tarball::{
-    MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, TARBALL_BODY_ATTEMPTS,
-    TarballBodyError, TarballBodyRetry, reserve_compressed_tarball_spool,
+    MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_IN_MEMORY_TARBALL_BYTES,
+    TARBALL_BODY_ATTEMPTS, TarballBodyError, TarballBodyRetry, reserve_compressed_tarball_spool,
 };
 pub use self::transport::{RefusedAnswer, SentCredentials};
 pub use self::url_gate::{

@@ -280,6 +280,73 @@ impl WorkspaceLockfileCoordinator {
         result
     }
 
+    pub(super) fn unique_replay_packages_for_prefetch(
+        &self,
+        client: &lpm_registry::RegistryClient,
+        route_table: &lpm_registry::route::RouteTable,
+        gate_stats: &super::GateStats,
+        dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
+    ) -> Vec<super::InstallPackage> {
+        let Some(existing) = self.existing.as_ref() else {
+            return Vec::new();
+        };
+        let lockfile = existing.as_lockfile();
+        let packages_iter = if lockfile.workspace_packages.is_empty() {
+            lockfile.packages.iter().collect::<Vec<_>>()
+        } else {
+            lockfile.workspace_packages.values().collect::<Vec<_>>()
+        };
+        let empty_root_links = std::collections::HashMap::new();
+        let empty_deps = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::with_capacity(packages_iter.len());
+        let mut result = Vec::with_capacity(packages_iter.len());
+        for lp in packages_iter {
+            if !matches!(
+                lp.source_kind(),
+                None | Some(Ok(lpm_lockfile::Source::Registry { .. }))
+            ) {
+                continue;
+            }
+            // Only prefetch entries already indexed by SHA-512; weaker hashes
+            // must go through the importer's pin-upgrading fetch so they aren't
+            // downloaded twice.
+            if !lp
+                .integrity
+                .as_deref()
+                .is_some_and(|sri| sri.starts_with("sha512-"))
+            {
+                continue;
+            }
+            if lp.optional && dependency_engine_policy.skips_optional_mismatches() {
+                continue;
+            }
+            if !dependency_engine_policy
+                .allows_dependency_materialization_on_runtime(lp.node_engine.as_deref())
+            {
+                continue;
+            }
+            let package = super::lockfile::locked_package_to_install_package(
+                lp,
+                &empty_root_links,
+                &empty_deps,
+                &[],
+                client,
+                route_table,
+                gate_stats,
+            );
+            if package.tarball_url.as_deref().is_none_or(str::is_empty)
+                || !super::package_platform_compatible(&package)
+            {
+                continue;
+            }
+            if seen.insert(super::install_pkg_key(&package)) {
+                result.push(package);
+            }
+        }
+        super::resolve::prioritize_fetch_schedule(&mut result);
+        result
+    }
+
     pub(super) fn projection_metadata_shared(
         &self,
         importer: &str,
@@ -2704,5 +2771,84 @@ mod tests {
             bytes_before,
             "frozen commit must preserve lpm.lock byte-for-byte"
         );
+    }
+
+    #[test]
+    fn unique_replay_packages_for_prefetch_deduplicates_and_orders_large_packages_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut union = lpm_lockfile::Lockfile::new();
+
+        let sri = |seed: &[u8]| {
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha512,
+                seed,
+            )
+            .to_string()
+        };
+
+        let mut small = exact_package("small-pkg", "1.0.0", "small-pkg@1");
+        small.integrity = Some(sri(b"small"));
+        small.tarball = Some("https://registry.npmjs.org/small-pkg/-/small-pkg-1.0.0.tgz".into());
+        small.unpacked_size = std::num::NonZeroU64::new(4096);
+
+        let mut huge = exact_package("huge-pkg", "2.0.0", "huge-pkg@2");
+        huge.integrity = Some(sri(b"huge"));
+        huge.tarball = Some("https://registry.npmjs.org/huge-pkg/-/huge-pkg-2.0.0.tgz".into());
+        huge.unpacked_size = std::num::NonZeroU64::new(90 * 1024 * 1024);
+
+        let mut engine_gated = exact_package("engine-pkg", "1.0.0", "engine-pkg@1");
+        engine_gated.integrity = Some(sri(b"engine"));
+        engine_gated.tarball =
+            Some("https://registry.npmjs.org/engine-pkg/-/engine-pkg-1.0.0.tgz".into());
+        engine_gated.unpacked_size = std::num::NonZeroU64::new(40 * 1024 * 1024);
+        engine_gated.node_engine = Some(">=18".into());
+
+        let mut sha1_only = exact_package("sha1-pkg", "1.0.0", "sha1-pkg@1");
+        sha1_only.integrity = Some(
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha1,
+                b"sha1",
+            )
+            .to_string(),
+        );
+        sha1_only.tarball = Some("https://registry.npmjs.org/sha1-pkg/-/sha1-pkg-1.0.0.tgz".into());
+
+        let mut app_a = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut app_a, "small-pkg", "1.0.0", small.clone());
+        add_exact_root(&mut app_a, "huge-pkg", "2.0.0", huge.clone());
+        add_exact_root(&mut app_a, "engine-pkg", "1.0.0", engine_gated);
+        add_exact_root(&mut app_a, "sha1-pkg", "1.0.0", sha1_only);
+
+        let mut app_b = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut app_b, "small-pkg", "1.0.0", small);
+        add_exact_root(&mut app_b, "huge-pkg", "2.0.0", huge);
+
+        union.absorb_importer("apps/a", app_a).unwrap();
+        union.absorb_importer("apps/b", app_b).unwrap();
+        union
+            .write_to_file(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        let client = lpm_registry::RegistryClient::new();
+        let routes =
+            lpm_registry::route::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let gate_stats = super::super::GateStats::default();
+        let dependency_engine_policy = crate::engine_check::prepare_dependency_policy_in_context(
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+            crate::engine_check::NodeVersionReuse::recorded(None),
+        )
+        .unwrap();
+        let prefetched = coordinator.unique_replay_packages_for_prefetch(
+            &client,
+            &routes,
+            &gate_stats,
+            &dependency_engine_policy,
+        );
+        let names: Vec<&str> = prefetched.iter().map(|pkg| pkg.name.as_str()).collect();
+        assert_eq!(names, vec!["huge-pkg", "engine-pkg", "small-pkg"]);
     }
 }

@@ -1403,6 +1403,38 @@ impl Store {
         Ok((object, canonical_sri.to_string(), timings, verification_ms))
     }
 
+    /// In-memory extraction with the integrity-verification wall time.
+    ///
+    /// Mirrors [`Self::extract_object_from_file_with_fresh_integrity_timed`] for
+    /// small tarballs kept in bounded memory to avoid temp-file creation overhead.
+    pub fn extract_object_from_bytes_with_fresh_integrity_timed(
+        &self,
+        tarball_bytes: &[u8],
+        canonical_sri: &str,
+        expected_integrity: Option<&str>,
+    ) -> Result<(ExtractedObject, String, StageTimings, u128), LpmError> {
+        if Integrity::parse(canonical_sri)?.algorithm != HashAlgorithm::Sha512 {
+            return Err(LpmError::InvalidIntegrity(
+                "virtual-store object identity must use sha512".to_string(),
+            ));
+        }
+        let expected = expected_integrity
+            .filter(|expected| *expected != canonical_sri)
+            .map(Integrity::parse)
+            .transpose()?;
+        let verification_start = std::time::Instant::now();
+        if let Some(expected) = &expected {
+            expected.verify(tarball_bytes)?;
+        }
+        let verification_ms = verification_start.elapsed().as_millis();
+        let (object, timings) = self.extract_object_from_input_with_policy(
+            canonical_sri,
+            TarballInput::Bytes(tarball_bytes),
+            self.object_integrity_policy,
+        )?;
+        Ok((object, canonical_sri.to_string(), timings, verification_ms))
+    }
+
     fn extract_object_with_timings_and_policy(
         &self,
         sri: &str,

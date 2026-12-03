@@ -94,12 +94,19 @@ pub fn default_fetch_extract_permits_for_os(
     }
 }
 
-/// Default concurrent tarball download ceiling.
+/// Default concurrent tarball download ceiling for the current OS.
 pub fn default_max_concurrent_downloads(memory_limit: Option<u64>) -> usize {
+    default_max_concurrent_downloads_for_os(memory_limit, cfg!(target_os = "macos"))
+}
+
+/// Default concurrent tarball download ceiling parameterized by OS so
+/// cross-platform policies remain directly testable.
+pub fn default_max_concurrent_downloads_for_os(memory_limit: Option<u64>, is_macos: bool) -> usize {
     match memory_limit {
         Some(bytes) if bytes <= 512 * MIB => 8,
         Some(bytes) if bytes <= GIB => 12,
-        _ => 24,
+        _ if is_macos => 24,
+        _ => 48,
     }
 }
 
@@ -805,7 +812,14 @@ mod tests {
             default_fetch_extract_permits_for_os(16, Some(32 * GIB), false),
             8
         );
-        assert_eq!(default_max_concurrent_downloads(Some(32 * GIB)), 24);
+        assert_eq!(
+            default_max_concurrent_downloads_for_os(Some(32 * GIB), true),
+            24
+        );
+        assert_eq!(
+            default_max_concurrent_downloads_for_os(Some(32 * GIB), false),
+            48
+        );
         assert_eq!(default_max_blocking_threads(16, Some(32 * GIB)), 32);
         assert_eq!(default_tree_walk_helper_cap(16), 3);
     }

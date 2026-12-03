@@ -522,3 +522,97 @@ async fn an_oversized_history_is_read_again_after_a_week_or_a_larger_cap() {
         server.verify().await;
     }
 }
+
+#[tokio::test]
+async fn direct_version_attempt_reuses_cached_in_memory_history_without_network() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/shared-history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(history()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_exact_documents(&server, &[("2.0.0", 0)]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = history_client(&server, cache.path());
+
+    // Populate in-memory raw history via one history fetch.
+    let first = fetch(&client, "1.0.0").await;
+    assert!(first.timings.selected_from_history);
+
+    // Direct version attempt for a sibling version must hit the retained in-memory
+    // history without issuing a network request to /shared-history/2.0.0.
+    let second = client
+        .get_npm_version_metadata_direct_attempt(
+            "shared-history",
+            "2.0.0",
+            PublicNpmAccess::ANONYMOUS,
+        )
+        .await
+        .expect("direct attempt should reuse retained history");
+    assert!(second.timings.cache_hit);
+    assert!(second.timings.selected_from_history);
+    assert!(second.metadata.versions.contains_key("2.0.0"));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn history_attempt_bails_before_reading_body_when_content_length_exceeds_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry_url = format!("http://{}", listener.local_addr().unwrap());
+    let oversized_len = (MAX_VERSION_METADATA_BYTES as u64) + 1024;
+    let exact_body = serde_json::to_vec(&history()["versions"]["1.0.0"]).unwrap();
+    let exact_len = exact_body.len() as u64;
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let byte = socket.read_u8().await.unwrap();
+                request.push(byte);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            if path == "/shared-history" {
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                // Client must drop the response on Content-Length without reading 4 MiB.
+                let _ = socket.shutdown().await;
+            } else {
+                assert_eq!(path, "/shared-history/1.0.0");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    exact_body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&exact_body).await.unwrap();
+            }
+        }
+    });
+
+    let cache = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new()
+        .with_npm_registry_url(registry_url)
+        .with_cache_dir(Some(cache.path().to_path_buf()));
+
+    let fetched = fetch(&client, "1.0.0").await;
+    assert!(!fetched.timings.selected_from_history);
+    assert_eq!(fetched.timings.body_bytes, exact_len);
+    assert!(
+        client
+            .history_known_oversized("shared-history", PublicNpmAccess::ANONYMOUS)
+            .await
+    );
+    server.await.unwrap();
+}

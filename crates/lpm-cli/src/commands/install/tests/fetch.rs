@@ -1396,7 +1396,7 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
     Mock::given(method("GET"))
         .and(path("/test-tarball-pkg/-/test-tarball-pkg-1.0.0.tgz"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
-        .expect(3)
+        .expect(4)
         .mount(&server)
         .await;
     let url = format!(
@@ -1459,6 +1459,7 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
     .unwrap();
     assert!(streamed_timings.pipeline_wall_recorded);
 
+    let busy_slots = lane.claim_all_for_test();
     let loser = fetch_and_store_streaming(
         &client,
         &route_table,
@@ -1480,6 +1481,28 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         .unwrap();
 
     assert!(!loser_timings.pipeline_wall_recorded);
+    drop(busy_slots);
+    let (_, recovered_timings, _, _) = fetch_and_store_streaming(
+        &client,
+        &route_table,
+        &store,
+        Some(&store_v2),
+        &package,
+        0,
+        ArtifactSelection::LockfileReplay,
+        &gate_stats,
+        install_pkg_acquire_permit(),
+        &limiter,
+        ManagedInstallAccounting,
+        V2StreamingEligibility::CriticalCandidate(&lane),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        recovered_timings.pipeline_wall_recorded,
+        "releasing rolling streaming slots must let subsequent large packages stream"
+    );
     assert_eq!(extract_semaphore.available_permits(), 1);
 }
 
@@ -2241,9 +2264,8 @@ async fn assert_large_speculation_streams(mode: SpeculationStreamMode, cancel: b
     let download_slots = Arc::clone(&downloads);
     let fetch = tokio::spawn(async move {
         let lane = V2StreamingLane::default();
-        if matches!(mode, SpeculationStreamMode::Claimed) {
-            assert!(lane.try_claim());
-        }
+        let _busy_slots =
+            matches!(mode, SpeculationStreamMode::Claimed).then(|| lane.claim_all_for_test());
         let offered_lane = (!matches!(mode, SpeculationStreamMode::Disabled)).then_some(&lane);
         let result = speculative_download_and_store(
             &client,
@@ -2268,8 +2290,9 @@ async fn assert_large_speculation_streams(mode: SpeculationStreamMode, cancel: b
         )
         .await;
         if medium {
-            assert!(
-                lane.try_claim(),
+            assert_eq!(
+                lane.claims_count(),
+                0,
                 "medium files must leave the live lane free"
             );
         }
@@ -2756,9 +2779,8 @@ async fn fetch_from_interrupted_server(
         "{base_url}/test-tarball-pkg/-/test-tarball-pkg-1.0.0.tgz"
     ));
     let streaming_lane = V2StreamingLane::default();
-    if matches!(lane, InterruptedFetchLane::V2LaneLostToSibling) {
-        assert!(streaming_lane.try_claim());
-    }
+    let _busy_slots = matches!(lane, InterruptedFetchLane::V2LaneLostToSibling)
+        .then(|| streaming_lane.claim_all_for_test());
     let (store_v2, eligibility) = match lane {
         InterruptedFetchLane::V1Buffered => (None, V2StreamingEligibility::Disabled),
         InterruptedFetchLane::V2Spooled => (Some(&store_v2), V2StreamingEligibility::Disabled),

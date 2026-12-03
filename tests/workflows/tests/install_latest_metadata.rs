@@ -191,7 +191,16 @@ async fn credentialed_npm_registry_install_uses_the_direct_npm_documents() {
         .into();
     pinned["versions"]["1.2.3"]["scripts"] = manifest["scripts"].clone();
     pinned["time"]["1.2.3"] = serde_json::json!("2025-01-01T00:00:00Z");
-    // Exact pins and their publication times come from selected history.
+    // Cold exact pins fetch the direct version document; blocked-set metadata
+    // still fetches the full document (never abbreviated) with the same token.
+    Mock::given(method("GET"))
+        .and(path("/pinned/1.2.3"))
+        .and(header("Accept", "application/json"))
+        .and(header("Authorization", "Bearer npm-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pinned["versions"]["1.2.3"]))
+        .expect(1)
+        .mount(registry.server())
+        .await;
     Mock::given(method("GET"))
         .and(path("/pinned"))
         .and(header("Accept", ABBREVIATED))

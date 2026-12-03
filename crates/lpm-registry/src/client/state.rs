@@ -301,6 +301,79 @@ impl DownloadedTarball {
     }
 }
 
+/// Small compressed tarball held in memory under a bounded process-wide byte budget.
+#[derive(Debug)]
+pub struct BufferedTarball {
+    /// Raw compressed tarball bytes.
+    pub bytes: Vec<u8>,
+    /// Verified SRI in the declaration's algorithm, or SHA-512 for TOFU.
+    pub sri: String,
+    /// Canonical SHA-512 SRI used for content-addressed object storage.
+    pub sha512_sri: String,
+    _memory_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+// A Drop implementation prevents disjoint closure capture from separating
+// the buffered bytes from their memory budget permit.
+impl Drop for BufferedTarball {
+    fn drop(&mut self) {}
+}
+
+impl BufferedTarball {
+    pub(super) fn new(
+        bytes: Vec<u8>,
+        sri: String,
+        sha512_sri: String,
+        mut memory_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        let retained_permits = super::tarball::in_memory_tarball_permits(bytes.len() as u64);
+        let excess = memory_permit.num_permits().saturating_sub(retained_permits);
+        if excess > 0 {
+            drop(memory_permit.split(excess));
+        }
+        Self {
+            bytes,
+            sri,
+            sha512_sri,
+            _memory_permit: memory_permit,
+        }
+    }
+}
+
+/// Verified tarball download stored either in bounded memory (for small archives)
+/// or spooled to a temporary file on disk.
+#[derive(Debug)]
+pub enum AdaptiveDownloadedTarball {
+    InMemory(BufferedTarball),
+    File(DownloadedTarball),
+}
+
+impl AdaptiveDownloadedTarball {
+    #[inline]
+    pub fn sri(&self) -> &str {
+        match self {
+            Self::InMemory(buffered) => &buffered.sri,
+            Self::File(file) => &file.sri,
+        }
+    }
+
+    #[inline]
+    pub fn sha512_sri(&self) -> &str {
+        match self {
+            Self::InMemory(buffered) => &buffered.sha512_sri,
+            Self::File(file) => &file.sha512_sri,
+        }
+    }
+
+    #[inline]
+    pub fn compressed_size(&self) -> u64 {
+        match self {
+            Self::InMemory(buffered) => buffered.bytes.len() as u64,
+            Self::File(file) => file.compressed_size,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PackageMetadataFetchTimings {
     /// The selected version came from the full-history representation.

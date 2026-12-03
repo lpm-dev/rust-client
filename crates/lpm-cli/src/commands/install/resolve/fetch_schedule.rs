@@ -25,9 +25,21 @@ pub(in crate::commands::install) fn prioritize_fetch_schedule(packages: &mut [In
     packages.sort_by(fetch_schedule_order);
 }
 
+const LARGE_FETCH_SCHEDULE_BYTES: u64 = 8 * 1024 * 1024;
+const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
+fn large_fetch_size_bucket(package: &InstallPackage) -> u64 {
+    package
+        .unpacked_size
+        .map(std::num::NonZeroU64::get)
+        .filter(|&size| size >= LARGE_FETCH_SCHEDULE_BYTES)
+        .unwrap_or(0)
+}
+
 fn fetch_schedule_order(a: &InstallPackage, b: &InstallPackage) -> std::cmp::Ordering {
-    b.is_direct
-        .cmp(&a.is_direct)
+    large_fetch_size_bucket(b)
+        .cmp(&large_fetch_size_bucket(a))
+        .then_with(|| b.is_direct.cmp(&a.is_direct))
         .then_with(|| b.dependencies.len().cmp(&a.dependencies.len()))
         .then_with(|| b.peers.len().cmp(&a.peers.len()))
         .then_with(|| a.name.cmp(&b.name))
@@ -63,31 +75,58 @@ pub(in crate::commands::install) fn streaming_candidate<'a>(
         .min_by(|a, b| streaming_candidate_order(a, b))
 }
 
+#[cfg(test)]
 pub(in crate::commands::install) async fn reserve_v2_streaming_candidate(
     packages: &[InstallPackage],
     coordinator: &FetchCoordinator,
 ) -> Option<(String, tokio::sync::OwnedMutexGuard<()>)> {
+    reserve_v2_streaming_candidates(packages, coordinator, 1)
+        .await
+        .into_iter()
+        .next()
+}
+
+pub(in crate::commands::install) async fn reserve_v2_streaming_candidates(
+    packages: &[InstallPackage],
+    coordinator: &FetchCoordinator,
+    limit: usize,
+) -> Vec<(String, tokio::sync::OwnedMutexGuard<()>)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<&InstallPackage> = packages
+        .iter()
+        .filter(|package| is_streaming_candidate(package))
+        .collect();
+    ranked.sort_by(|a, b| streaming_candidate_order(a, b));
     let mut locks = coordinator.locks.lock().await;
-    let mut selected: Option<(&InstallPackage, String, tokio::sync::OwnedMutexGuard<()>)> = None;
-    for package in packages {
-        if !is_streaming_candidate(package)
-            || selected
-                .as_ref()
-                .is_some_and(|(current, _, _)| !streaming_candidate_order(package, current).is_lt())
+    let mut selected = Vec::with_capacity(limit.min(ranked.len()));
+    let mut seen_keys = HashSet::with_capacity(limit.min(ranked.len()));
+    for package in ranked {
+        if !selected.is_empty()
+            && !package
+                .unpacked_size
+                .is_some_and(|size| size.get() >= SECONDARY_STREAMING_CANDIDATE_MIN_BYTES)
         {
-            continue;
+            break;
         }
         let key = install_pkg_key(package);
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
         let lock = locks
             .entry(key.clone())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
         // Keep ownership until the authoritative task starts so speculation
         // cannot consume the selected package and strand the streaming lane.
         if let Ok(guard) = Arc::clone(lock).try_lock_owned() {
-            selected = Some((package, key, guard));
+            selected.push((key, guard));
+            if selected.len() >= limit {
+                break;
+            }
         }
     }
-    selected.map(|(_, key, guard)| (key, guard))
+    selected
 }
 
 pub(in crate::commands::install) fn promote_fetch_candidate(

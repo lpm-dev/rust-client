@@ -7866,3 +7866,39 @@ fn extract_object_from_verified_file_enforces_max_compressed_size_ceiling() {
     );
     assert!(store.reusable_object_dir(&sri).unwrap().is_none());
 }
+
+#[test]
+fn extract_object_from_bytes_with_fresh_integrity_extracts_and_rejects_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"in-mem\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"module.exports = 42;\n"),
+    ]);
+    let sha512_sri =
+        Integrity::from_bytes(lpm_common::integrity::HashAlgorithm::Sha512, &tgz).to_string();
+    let sha256_sri =
+        Integrity::from_bytes(lpm_common::integrity::HashAlgorithm::Sha256, &tgz).to_string();
+
+    let (object, sri, _, _) = store
+        .extract_object_from_bytes_with_fresh_integrity_timed(&tgz, &sha512_sri, Some(&sha256_sri))
+        .expect("matching sha256 declaration and sha512 canonical key should extract");
+    assert_eq!(sri, sha512_sri);
+    assert_eq!(
+        std::fs::read_to_string(object.path.join("index.js")).unwrap(),
+        "module.exports = 42;\n"
+    );
+
+    let bad_sha256 =
+        Integrity::from_bytes(lpm_common::integrity::HashAlgorithm::Sha256, b"wrong").to_string();
+    let err = store
+        .extract_object_from_bytes_with_fresh_integrity_timed(&tgz, &sha512_sri, Some(&bad_sha256))
+        .unwrap_err();
+    assert!(
+        matches!(err, LpmError::IntegrityMismatch { .. }),
+        "expected IntegrityMismatch, got: {err}"
+    );
+}

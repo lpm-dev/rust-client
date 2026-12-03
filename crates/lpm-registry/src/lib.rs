@@ -11,14 +11,14 @@ pub mod tls_identity;
 pub mod types;
 
 pub use client::{
-    BatchMetadataEntryStream, CachedPlatformMetadata, CachedPlatformVersion,
-    CachedVersionManifestSummary, CompressedTarballSpoolReservation, DownloadedTarball,
-    FanOutStats, GateDecision, HostedMcpAnswer, HostedMcpRequest, InstallCheckError,
-    MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
+    AdaptiveDownloadedTarball, BatchMetadataEntryStream, BufferedTarball, CachedPlatformMetadata,
+    CachedPlatformVersion, CachedVersionManifestSummary, CompressedTarballSpoolReservation,
+    DownloadedTarball, FanOutStats, GateDecision, HostedMcpAnswer, HostedMcpRequest,
+    InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
     MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_HOSTED_MCP_RESPONSE_BYTES,
-    MAX_MANAGED_POOL_INSTALL_EDGES, MAX_MANAGED_POOL_INSTALL_LPM_NODES,
-    MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting, ManagedInstallGraph,
-    ManagedInstallNode, ManagedInstallRoot, MetadataProjection, NoProjection,
+    MAX_IN_MEMORY_TARBALL_BYTES, MAX_MANAGED_POOL_INSTALL_EDGES,
+    MAX_MANAGED_POOL_INSTALL_LPM_NODES, MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting,
+    ManagedInstallGraph, ManagedInstallNode, ManagedInstallRoot, MetadataProjection, NoProjection,
     PackageMetadataFetchTimings, PoolInstallReport, ProjectionSlot, PublicNpmAccess, RefusedAnswer,
     RegistryClient, ReleaseTimeSuffixHint, ResolutionMetadata, SecondFactorProof, SentCredentials,
     TARBALL_BODY_ATTEMPTS, TarballBodyError, TarballBodyRetry, TimedDirectResolution,

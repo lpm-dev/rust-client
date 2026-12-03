@@ -46,3 +46,26 @@ fn production_fetch_schedule_prioritizes_only_the_supplied_remote_misses() {
     assert_eq!(names, vec!["direct-root", "transitive"]);
     assert!(!names.contains(&cached_direct.name.as_str()));
 }
+
+#[test]
+fn lockfile_fetch_schedule_prioritizes_largest_unpacked_size_first() {
+    let mut small_direct = fake_package("small-direct", "1.0.0", &[]);
+    small_direct.is_direct = true;
+    small_direct.unpacked_size = std::num::NonZeroU64::new(4 * 1024);
+
+    let mut huge_optional_leaf = fake_package("huge-native-binary", "1.0.0", &[]);
+    huge_optional_leaf.unpacked_size = std::num::NonZeroU64::new(90 * 1024 * 1024);
+
+    let mut medium_transitive = fake_package("medium-pkg", "1.0.0", &[("a", "1.0.0")]);
+    medium_transitive.unpacked_size = std::num::NonZeroU64::new(25 * 1024 * 1024);
+
+    let scheduled = lockfile_fetch_schedule(&[small_direct, medium_transitive, huge_optional_leaf]);
+    let names: Vec<_> = scheduled
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["huge-native-binary", "medium-pkg", "small-direct"]
+    );
+}
