@@ -201,37 +201,41 @@ pub(crate) fn invalidate_hardened_store_tier(path: &Path) {
 /// ACL/chmod work while deleted or replaced tiers are re-checked. A missing
 /// tier is left for the writer that creates it.
 pub(crate) fn harden_store_tier_once(path: &Path) -> std::io::Result<()> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex, PoisonError};
+    harden_store_tier_once_if_present(path).map(|_| ())
+}
 
-    static HARDENED: LazyLock<Mutex<HashMap<PathBuf, StoreTierDirIdentity>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<bool> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, PoisonError, RwLock};
+
+    static HARDENED: LazyLock<RwLock<HashMap<PathBuf, StoreTierDirIdentity>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
     let cached_identity = HARDENED
-        .lock()
+        .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(path)
         .copied();
     if let Some(expected) = cached_identity {
         if read_verified_tier_identity(path) == Some(expected) {
-            return Ok(());
+            return Ok(true);
         }
         HARDENED
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(path);
     }
     match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         _ => {}
     }
     ensure_store_tier_dir_locked(path)?;
     if let Some(identity) = read_verified_tier_identity(path) {
         HARDENED
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf(), identity);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Drops the access list entries the store directory at `path` took from

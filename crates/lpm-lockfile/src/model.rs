@@ -2536,8 +2536,7 @@ impl ValidatedLockfile {
             || self.0.workspace_packages.is_empty() && self.0.importers.keys().all(|key| key == ".")
         {
             if importer == "." {
-                return toml::to_string_pretty(&self.0)
-                    .map_err(|e| LockfileError::Serialize(e.to_string()));
+                return Ok(crate::toml_writer::serialize_lockfile_to_toml(&self.0));
             }
             return Err(LockfileError::Deserialize(format!(
                 "lockfile has no workspace importer {importer:?}"
@@ -2560,47 +2559,9 @@ impl ValidatedLockfile {
             ),
             auto_isolated_peer_conflicts: snapshot.auto_isolated_peer_conflicts,
         };
-        let mut importers = BTreeMap::new();
-        importers.insert(".", snapshot.without_projection());
-
-        #[derive(Serialize)]
-        struct BorrowedStandaloneLockfile<'a> {
-            metadata: LockfileMetadata,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            importers: BTreeMap<&'static str, ImporterSnapshot>,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            patches: &'a LockfilePatches,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            catalogs: &'a CatalogSnapshots,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            provenance: &'a BTreeMap<String, LockedProvenance>,
-            packages: Vec<&'a LockedPackage>,
-            #[serde(rename = "root-aliases", skip_serializing_if = "BTreeMap::is_empty")]
-            root_aliases: &'a BTreeMap<String, String>,
-            #[serde(
-                rename = "root-resolutions",
-                skip_serializing_if = "BTreeMap::is_empty"
-            )]
-            root_resolutions: &'a RootResolutions,
-            #[serde(
-                rename = "ambient-peer-installs",
-                skip_serializing_if = "Vec::is_empty"
-            )]
-            ambient_peer_installs: &'a Vec<String>,
-        }
-
-        let borrowed = BorrowedStandaloneLockfile {
-            metadata,
-            importers,
-            patches: &snapshot.patches,
-            catalogs: &snapshot.catalog_resolutions,
-            provenance: &snapshot.provenance,
-            packages,
-            root_aliases: &snapshot.root_aliases,
-            root_resolutions: &snapshot.root_resolutions,
-            ambient_peer_installs: &snapshot.ambient_peer_installs,
-        };
-        toml::to_string_pretty(&borrowed).map_err(|e| LockfileError::Serialize(e.to_string()))
+        Ok(crate::toml_writer::serialize_projected_importer_to_toml(
+            &metadata, snapshot, &packages,
+        ))
     }
 
     /// Reuse validated union rows while pruning removed importers and replacing changed ones.

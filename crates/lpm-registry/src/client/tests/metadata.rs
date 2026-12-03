@@ -4498,3 +4498,167 @@ async fn blocked_set_meta_caches_selected_version_bound_to_source_content_id() {
         Some("sha512-second")
     );
 }
+
+#[tokio::test]
+async fn blocked_set_meta_hydrates_missing_publish_time_via_suffix_range_and_caches_for_warm_reuse()
+{
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let suffix_body = br#","time":{"created":"2020-01-01T00:00:00.000Z","modified":"2026-12-01T08:35:13.677Z","5.22.0":"2024-11-05T15:33:34.738Z"}}"#;
+    let total_len: u64 = 68_698_557;
+    let start = total_len - suffix_body.len() as u64;
+    let end = total_len - 1;
+    Mock::given(method("GET"))
+        .and(path("/oversized-scripted"))
+        .and(header("range", "bytes=-1048576"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-type", "application/json")
+                .insert_header("content-range", format!("bytes {start}-{end}/{total_len}"))
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_bytes(suffix_body.as_slice()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .clone_with_metadata_memory_cache();
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+
+    // Seed an abbreviated packument without `time` (mirrors default npm resolution).
+    let abbreviated: PackageMetadata = serde_json::from_value(serde_json::json!({
+        "name": "oversized-scripted",
+        "modified": "2026-12-01T08:35:13.677Z",
+        "versions": {
+            "5.22.0": {
+                "name": "oversized-scripted",
+                "version": "5.22.0",
+                "dist": {
+                    "tarball": format!("{}/oversized-scripted/-/oversized-scripted-5.22.0.tgz", server.uri()),
+                    "integrity": "sha512-oversized"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let source_key =
+        client.npm_direct_metadata_cache_key("oversized-scripted", PublicNpmAccess::ANONYMOUS);
+    client.write_metadata_cache_entry(
+        &source_key,
+        &abbreviated,
+        None,
+        MetadataCacheDirective::Unspecified,
+    );
+
+    // Cold blocked-set lookup hydrates `time` via the 206 suffix Range fast path
+    // and backfills both the release-time cache and npm-blocked-v1 sidecar.
+    let first = client
+        .get_npm_blocked_set_meta_for_versions(
+            "oversized-scripted",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("cold blocked-set meta should succeed via suffix range");
+    assert_eq!(
+        first.time.get("5.22.0").map(String::as_str),
+        Some("2024-11-05T15:33:34.738Z")
+    );
+    assert_eq!(
+        first.versions["5.22.0"]
+            .dist
+            .as_ref()
+            .and_then(|d| d.integrity.as_deref()),
+        Some("sha512-oversized")
+    );
+
+    // A fresh process (new client, empty RAM cache) hitting the warm disk cache
+    // must satisfy both version metadata and publish time with zero HTTP calls.
+    let mut warm_client = RegistryClient::new().with_npm_registry_url(server.uri());
+    warm_client.cache_dir = Some(tmp.path().to_path_buf());
+    let second = warm_client
+        .get_npm_blocked_set_meta_for_versions(
+            "oversized-scripted",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("warm blocked-set meta should hit local cache");
+    assert_eq!(
+        second.time.get("5.22.0").map(String::as_str),
+        Some("2024-11-05T15:33:34.738Z")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn direct_version_document_hits_in_memory_command_cache_without_re_reading_disk() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/exact-cached-pkg/1.2.3"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(serde_json::json!({
+                    "name": "exact-cached-pkg",
+                    "version": "1.2.3",
+                    "dist": {
+                        "tarball": format!("{}/exact-cached-pkg/-/exact-cached-pkg-1.2.3.tgz", server.uri()),
+                        "integrity": "sha512-exactcached"
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .clone_with_metadata_memory_cache();
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+
+    let (first, _) = client
+        .get_npm_selected_version_with_timings(
+            "exact-cached-pkg",
+            "1.2.3",
+            false,
+            PublicNpmAccess::ANONYMOUS,
+        )
+        .await;
+    assert!(first.is_ok(), "first fetch should succeed: {first:?}");
+
+    // Remove the on-disk cache entry to prove the second call hits the
+    // in-memory command cache without touching disk or network.
+    let cache_key = client.npm_direct_version_metadata_cache_key(
+        "exact-cached-pkg",
+        "1.2.3",
+        PublicNpmAccess::ANONYMOUS,
+    );
+    if let Some(cache_path) = client.cache_path(&cache_key) {
+        let _ = std::fs::remove_file(cache_path);
+    }
+
+    let (second, second_timings) = client
+        .get_npm_selected_version_with_timings(
+            "exact-cached-pkg",
+            "1.2.3",
+            false,
+            PublicNpmAccess::ANONYMOUS,
+        )
+        .await;
+    let second = second.expect("second call should hit in-memory cache");
+    assert!(second_timings.cache_hit);
+    assert!(second.metadata.versions.contains_key("1.2.3"));
+    server.verify().await;
+}

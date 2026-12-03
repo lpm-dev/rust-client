@@ -42,13 +42,68 @@ pub(super) enum MetadataReader {
     Portable,
 }
 
-impl MetadataReader {
-    fn buffer(self) -> Vec<u8> {
-        match self {
+#[cfg(target_os = "macos")]
+const BULK_METADATA_BUFFER_LEN: usize = 64 * 1024;
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static BULK_METADATA_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ReaderBuffer {
+    bytes: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    return_to_tls: bool,
+}
+
+impl ReaderBuffer {
+    fn acquire(reader: MetadataReader) -> Self {
+        match reader {
             #[cfg(target_os = "macos")]
-            Self::Bulk => vec![0; 64 * 1024],
-            Self::Portable => Vec::new(),
+            MetadataReader::Bulk => {
+                let mut bytes = BULK_METADATA_SCRATCH
+                    .try_with(|cell| {
+                        cell.try_borrow_mut()
+                            .map(|mut buf| std::mem::take(&mut *buf))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                if bytes.len() < BULK_METADATA_BUFFER_LEN {
+                    bytes.resize(BULK_METADATA_BUFFER_LEN, 0);
+                }
+                Self {
+                    bytes,
+                    return_to_tls: true,
+                }
+            }
+            MetadataReader::Portable => Self {
+                bytes: Vec::new(),
+                #[cfg(target_os = "macos")]
+                return_to_tls: false,
+            },
         }
+    }
+}
+
+impl Drop for ReaderBuffer {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.return_to_tls && !self.bytes.is_empty() {
+            let bytes = std::mem::take(&mut self.bytes);
+            let _ = BULK_METADATA_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.capacity() < bytes.capacity()
+                {
+                    *slot = bytes;
+                }
+            });
+        }
+    }
+}
+
+impl MetadataReader {
+    fn buffer(self) -> ReaderBuffer {
+        ReaderBuffer::acquire(self)
     }
 
     fn read(
@@ -207,7 +262,7 @@ impl Walk<'_> {
     fn work(&self) {
         let mut buffer = self.reader.buffer();
         while let Some(dir) = self.next_dir() {
-            self.process(dir, &mut buffer);
+            self.process(dir, &mut buffer.bytes);
         }
     }
 }
@@ -266,7 +321,7 @@ fn collect(root: &Path, reader: MetadataReader) -> Result<Collected, LpmError> {
     std::thread::scope(|scope| {
         let mut buffer = reader.buffer();
         while let Some(dir) = walk.next_dir() {
-            let pending = walk.process(dir, &mut buffer);
+            let pending = walk.process(dir, &mut buffer.bytes);
             if !helpers_requested && pending >= HELPER_START_PENDING_DIRS {
                 helpers_requested = true;
                 for _ in 0..helper_cap {

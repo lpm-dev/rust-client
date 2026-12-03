@@ -213,7 +213,7 @@ impl Lockfile {
                 crate::LOCKFILE_VERSION_WITH_GIT_RESOLUTIONS
             )));
         }
-        toml::to_string_pretty(self).map_err(|e| LockfileError::Serialize(e.to_string()))
+        Ok(crate::toml_writer::serialize_lockfile_to_toml(self))
     }
 
     /// Deserialize and validate a TOML lockfile.

@@ -266,12 +266,27 @@ fn metadata_ctime_nanos(_metadata: &std::fs::Metadata) -> Option<i128> {
 }
 
 pub(crate) fn read_shallow_package_guard(package_dir: &Path) -> Option<ShallowPackageGuard> {
+    read_shallow_package_guard_with_pkg_json_meta(package_dir, None)
+}
+
+pub(crate) fn read_shallow_package_guard_with_pkg_json_meta(
+    package_dir: &Path,
+    prechecked_pkg_json_meta: Option<&std::fs::Metadata>,
+) -> Option<ShallowPackageGuard> {
     let dir_meta = std::fs::symlink_metadata(package_dir).ok()?;
     if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
         return None;
     }
     let dir_mtime = dir_meta.modified().ok()?;
-    let pkg_json_meta = std::fs::symlink_metadata(package_dir.join("package.json")).ok()?;
+    let owned_pkg_json_meta;
+    let pkg_json_meta = match prechecked_pkg_json_meta {
+        Some(meta) => meta,
+        None => {
+            owned_pkg_json_meta =
+                std::fs::symlink_metadata(package_dir.join("package.json")).ok()?;
+            &owned_pkg_json_meta
+        }
+    };
     if !pkg_json_meta.is_file() || pkg_json_meta.file_type().is_symlink() {
         return None;
     }
@@ -295,7 +310,7 @@ pub(crate) fn read_shallow_package_guard(package_dir: &Path) -> Option<ShallowPa
         package_dir_ctime_nanos: metadata_ctime_nanos(&dir_meta),
         package_json_size: pkg_json_meta.len(),
         package_json_mtime_nanos: system_time_nanos(pkg_json_mtime),
-        package_json_ctime_nanos: metadata_ctime_nanos(&pkg_json_meta),
+        package_json_ctime_nanos: metadata_ctime_nanos(pkg_json_meta),
         package_dir_entry_count,
         captured_at_nanos: Some(system_time_nanos(std::time::SystemTime::now())),
     })
@@ -303,17 +318,44 @@ pub(crate) fn read_shallow_package_guard(package_dir: &Path) -> Option<ShallowPa
 
 /// Object digest validated according to the active integrity policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedObjectIntegrity(String);
+pub struct VerifiedObjectIntegrity {
+    digest: String,
+    source_integrity: Option<bool>,
+}
 
 impl VerifiedObjectIntegrity {
     #[inline]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.digest
     }
 
     #[inline]
     pub(crate) fn new(digest: String) -> Self {
-        Self(digest)
+        Self {
+            digest,
+            source_integrity: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn new_source(digest: String) -> Self {
+        Self {
+            digest,
+            source_integrity: Some(true),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn new_tree(digest: String) -> Self {
+        Self {
+            digest,
+            source_integrity: Some(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn uses_source_integrity(&self) -> Option<bool> {
+        self.source_integrity
     }
 }
 
@@ -611,35 +653,50 @@ pub(crate) fn object_integrity_or_remove_with_timings(
     policy: ObjectIntegrityPolicy,
 ) -> Result<Option<VerifiedObjectIntegrity>, LpmError> {
     harden_tier_of(dir, "objects")?;
-    let complete_check_start = std::time::Instant::now();
-    let complete = is_complete_object_dir(dir);
-    timings.complete_check_ms = timings
-        .complete_check_ms
-        .saturating_add(complete_check_start.elapsed().as_millis());
-    if !complete {
-        let remove_start = std::time::Instant::now();
-        remove_unusable_object_dir(dir, context)?;
-        timings.removed_count = timings.removed_count.saturating_add(1);
-        timings.remove_ms = timings
-            .remove_ms
-            .saturating_add(remove_start.elapsed().as_millis());
-        return Ok(None);
-    }
-    if source_policy_uses_source_integrity(dir, policy) {
+    let uses_source_integrity = source_policy_uses_source_integrity(dir, policy);
+    if uses_source_integrity {
+        let complete_check_start = std::time::Instant::now();
+        let mut probe = PathBuf::with_capacity(dir.as_os_str().len() + 16);
+        probe.push(dir);
+        probe.push("package.json");
+        let has_pkg_json = probe.is_file();
+        timings.complete_check_ms = timings
+            .complete_check_ms
+            .saturating_add(complete_check_start.elapsed().as_millis());
+        if !has_pkg_json {
+            let remove_start = std::time::Instant::now();
+            remove_unusable_object_dir(dir, context)?;
+            timings.removed_count = timings.removed_count.saturating_add(1);
+            timings.remove_ms = timings
+                .remove_ms
+                .saturating_add(remove_start.elapsed().as_millis());
+            return Ok(None);
+        }
         timings.object_sidecar_read_count = timings.object_sidecar_read_count.saturating_add(1);
         let sidecar_start = std::time::Instant::now();
-        let result =
-            verified_source_object_integrity(dir, source_sri).map(VerifiedObjectIntegrity::new);
+        let result = verified_source_object_integrity(dir, source_sri)
+            .map(VerifiedObjectIntegrity::new_source);
         timings.object_sidecar_read_ms = timings
             .object_sidecar_read_ms
             .saturating_add(sidecar_start.elapsed().as_millis());
         return match result {
             Ok(digest) => Ok(Some(digest)),
             Err(err) => {
+                if !dir.join(OBJECT_INTEGRITY_FILENAME).is_file() {
+                    let remove_start = std::time::Instant::now();
+                    remove_unusable_object_dir(dir, context)?;
+                    timings.removed_count = timings.removed_count.saturating_add(1);
+                    timings.remove_ms = timings
+                        .remove_ms
+                        .saturating_add(remove_start.elapsed().as_millis());
+                    return Ok(None);
+                }
                 match try_migrate_legacy_tree_object_integrity_to_source_with_timings(
                     dir, source_sri, timings,
                 ) {
-                    Ok(Some(digest)) => return Ok(Some(digest)),
+                    Ok(Some(digest)) => {
+                        return Ok(Some(VerifiedObjectIntegrity::new_source(digest.digest)));
+                    }
                     Ok(None) => {}
                     Err(migration_err) => {
                         tracing::warn!(
@@ -669,8 +726,22 @@ pub(crate) fn object_integrity_or_remove_with_timings(
             }
         };
     }
+    let complete_check_start = std::time::Instant::now();
+    let complete = is_complete_object_dir(dir);
+    timings.complete_check_ms = timings
+        .complete_check_ms
+        .saturating_add(complete_check_start.elapsed().as_millis());
+    if !complete {
+        let remove_start = std::time::Instant::now();
+        remove_unusable_object_dir(dir, context)?;
+        timings.removed_count = timings.removed_count.saturating_add(1);
+        timings.remove_ms = timings
+            .remove_ms
+            .saturating_add(remove_start.elapsed().as_millis());
+        return Ok(None);
+    }
     match verified_tree_object_integrity_or_migrate_with_timings(dir, source_sri, timings) {
-        Ok(digest) => Ok(Some(digest)),
+        Ok(digest) => Ok(Some(VerifiedObjectIntegrity::new_tree(digest.digest))),
         Err(err) => {
             if source_object_lacks_tree_baseline(dir, source_sri).unwrap_or(false) {
                 return Ok(None);

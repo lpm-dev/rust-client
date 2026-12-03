@@ -356,7 +356,13 @@ impl WorkspaceLinkHandle {
     }
 }
 
-type BlockedSetMetaKey = (String, bool, Vec<String>);
+#[derive(Clone)]
+struct CachedBlockedSetVersion {
+    version_meta: Option<lpm_registry::types::BlockedSetVersionMeta>,
+    time: Option<String>,
+}
+
+type BlockedSetVersionKey = (String, bool, String);
 type SharedBlockedSetMeta = Option<Arc<lpm_registry::types::BlockedSetPackageMeta>>;
 
 pub(crate) struct WorkspaceMaterializationCoordinator {
@@ -382,8 +388,9 @@ pub(crate) struct WorkspaceMaterializationCoordinator {
         std::path::PathBuf,
         Result<Option<lpm_security::script_hash::ScriptHashWithPhaseBodies>, String>,
     >,
-    blocked_set_meta_cache:
-        StdMutex<HashMap<BlockedSetMetaKey, Arc<RetainedOperation<SharedBlockedSetMeta>>>>,
+    blocked_set_meta_cache: StdMutex<
+        HashMap<BlockedSetVersionKey, Arc<RetainedOperation<Option<CachedBlockedSetVersion>>>>,
+    >,
 }
 
 impl Default for WorkspaceMaterializationCoordinator {
@@ -433,35 +440,77 @@ impl WorkspaceMaterializationCoordinator {
         load: F,
     ) -> SharedBlockedSetMeta
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Vec<String>) -> Fut,
         Fut: Future<Output = Option<lpm_registry::types::BlockedSetPackageMeta>>,
     {
-        let mut sorted_versions: Vec<String> = versions.iter().map(|v| (*v).to_owned()).collect();
-        sorted_versions.sort_unstable();
-        sorted_versions.dedup();
-        let key = (name.to_owned(), is_lpm, sorted_versions);
-        let (operation, performed) = {
+        let mut requested: Vec<String> = Vec::with_capacity(versions.len());
+        for &version in versions {
+            if !requested.iter().any(|existing| existing == version) {
+                requested.push(version.to_owned());
+            }
+        }
+        if requested.is_empty() {
+            return None;
+        }
+        let mut to_load: Vec<(
+            String,
+            Arc<RetainedOperation<Option<CachedBlockedSetVersion>>>,
+        )> = Vec::new();
+        let mut wait_ops: Vec<(
+            String,
+            Arc<RetainedOperation<Option<CachedBlockedSetVersion>>>,
+        )> = Vec::with_capacity(requested.len());
+        {
             let mut cache = self
                 .blocked_set_meta_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match cache.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    (Arc::clone(entry.get()), false)
+            for version in requested {
+                let key = (name.to_owned(), is_lpm, version.clone());
+                let (operation, performed) = match cache.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        (Arc::clone(entry.get()), false)
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let operation = Arc::new(RetainedOperation::default());
+                        entry.insert(Arc::clone(&operation));
+                        (operation, true)
+                    }
+                };
+                if performed {
+                    to_load.push((version.clone(), Arc::clone(&operation)));
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let operation = Arc::new(RetainedOperation::default());
-                    entry.insert(Arc::clone(&operation));
-                    (operation, true)
+                wait_ops.push((version, operation));
+            }
+        }
+        if !to_load.is_empty() {
+            let missing_versions: Vec<String> = to_load.iter().map(|(v, _)| v.clone()).collect();
+            let mut loaded = load(missing_versions).await;
+            for (version, operation) in to_load {
+                let entry = loaded.as_mut().and_then(|meta| {
+                    let version_meta = meta.versions.remove(&version);
+                    let time = meta.time.remove(&version);
+                    (version_meta.is_some() || time.is_some())
+                        .then_some(CachedBlockedSetVersion { version_meta, time })
+                });
+                operation.complete(Ok(entry));
+            }
+        }
+        let mut assembled = lpm_registry::types::BlockedSetPackageMeta {
+            time: HashMap::with_capacity(wait_ops.len()),
+            versions: HashMap::with_capacity(wait_ops.len()),
+        };
+        for (version, operation) in wait_ops {
+            if let Ok(Some(entry)) = operation.wait().await {
+                if let Some(version_meta) = entry.version_meta {
+                    assembled.versions.insert(version.clone(), version_meta);
+                }
+                if let Some(time) = entry.time {
+                    assembled.time.insert(version, time);
                 }
             }
-        };
-        if performed {
-            let value = load().await.map(Arc::new);
-            operation.complete(Ok(value.clone()));
-            return value;
         }
-        operation.wait().await.ok().flatten()
+        (!assembled.versions.is_empty() || !assembled.time.is_empty()).then(|| Arc::new(assembled))
     }
 
     pub(crate) fn cached_script_hash_with_phase_bodies(
@@ -1911,16 +1960,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_blocked_set_meta_coalesces_identical_requests() {
+    async fn cached_blocked_set_meta_coalesces_identical_and_overlapping_version_requests() {
         let coordinator = Arc::new(WorkspaceMaterializationCoordinator::new(Vec::new()));
         let loads = Arc::new(AtomicUsize::new(0));
-        let make_load = |loads: Arc<AtomicUsize>| {
-            move || async move {
+        let loaded_versions = Arc::new(StdMutex::new(Vec::<Vec<String>>::new()));
+        let make_load = |loads: Arc<AtomicUsize>,
+                         loaded_versions: Arc<StdMutex<Vec<Vec<String>>>>| {
+            move |versions: Vec<String>| async move {
                 loads.fetch_add(1, Ordering::SeqCst);
+                loaded_versions.lock().unwrap().push(versions.clone());
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 let mut meta = lpm_registry::types::BlockedSetPackageMeta::default();
-                meta.time
-                    .insert("1.0.0".to_string(), "2026-01-01T00:00:00Z".to_string());
+                for version in versions {
+                    meta.time
+                        .insert(version, "2026-01-01T00:00:00Z".to_string());
+                }
                 Some(meta)
             }
         };
@@ -1929,18 +1983,49 @@ mod tests {
                 "esbuild",
                 false,
                 &["1.0.0"],
-                make_load(Arc::clone(&loads))
+                make_load(Arc::clone(&loads), Arc::clone(&loaded_versions))
             ),
             coordinator.cached_blocked_set_meta(
                 "esbuild",
                 false,
                 &["1.0.0", "1.0.0"],
-                make_load(Arc::clone(&loads))
+                make_load(Arc::clone(&loads), Arc::clone(&loaded_versions))
             ),
         );
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         let a = a.expect("first caller receives meta");
         let b = b.expect("second caller receives meta");
-        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(
+            a.time.get("1.0.0").map(String::as_str),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            b.time.get("1.0.0").map(String::as_str),
+            Some("2026-01-01T00:00:00Z")
+        );
+
+        // An overlapping subset request only loads the uncached version.
+        let c = coordinator
+            .cached_blocked_set_meta(
+                "esbuild",
+                false,
+                &["1.0.0", "2.0.0"],
+                make_load(Arc::clone(&loads), Arc::clone(&loaded_versions)),
+            )
+            .await
+            .expect("overlapping caller receives combined meta");
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *loaded_versions.lock().unwrap(),
+            vec![vec!["1.0.0".to_string()], vec!["2.0.0".to_string()]]
+        );
+        assert_eq!(
+            c.time.get("1.0.0").map(String::as_str),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            c.time.get("2.0.0").map(String::as_str),
+            Some("2026-01-01T00:00:00Z")
+        );
     }
 }

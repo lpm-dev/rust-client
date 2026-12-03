@@ -16,6 +16,53 @@ pub struct ReleaseTimeSuffixHint<'a> {
     pub known_versions: &'a [&'a str],
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SuffixRangeStrategy<'a> {
+    FromAbbreviated(ReleaseTimeSuffixHint<'a>),
+    ForRequestedVersions {
+        expected_modified: Option<&'a str>,
+        required_versions: &'a [&'a str],
+        range_bytes: usize,
+    },
+}
+
+impl<'a> SuffixRangeStrategy<'a> {
+    fn range_bytes(&self) -> Option<usize> {
+        match *self {
+            Self::FromAbbreviated(hint) => (hint.known_versions.len()
+                >= super::release_time_stream::SUFFIX_RANGE_MIN_VERSIONS)
+                .then(|| {
+                    super::release_time_stream::compute_suffix_range_bytes(
+                        hint.known_versions.len(),
+                    )
+                }),
+            Self::ForRequestedVersions {
+                required_versions,
+                range_bytes,
+                ..
+            } => (!required_versions.is_empty()).then_some(range_bytes),
+        }
+    }
+
+    fn expected_modified(&self) -> Option<&'a str> {
+        match *self {
+            Self::FromAbbreviated(hint) => Some(hint.expected_modified),
+            Self::ForRequestedVersions {
+                expected_modified, ..
+            } => expected_modified,
+        }
+    }
+
+    fn required_versions(&self) -> &'a [&'a str] {
+        match *self {
+            Self::FromAbbreviated(hint) => hint.known_versions,
+            Self::ForRequestedVersions {
+                required_versions, ..
+            } => required_versions,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum MetadataCachePolicy {
     UseFresh,
@@ -2460,7 +2507,7 @@ impl RegistryClient {
         }
     }
 
-    async fn get_npm_selected_version_with_timings(
+    pub(super) async fn get_npm_selected_version_with_timings(
         &self,
         name: &str,
         version: &str,
@@ -2476,6 +2523,7 @@ impl RegistryClient {
         } else {
             self.npm_direct_version_metadata_cache_key(name, version, access)
         };
+        let memory_cache_key = self.direct_metadata_memory_cache_key(&cache_key);
         let mut timings = PackageMetadataFetchTimings {
             selected_from_history: from_history,
             ..PackageMetadataFetchTimings::default()
@@ -2483,6 +2531,45 @@ impl RegistryClient {
 
         let result = async {
             let cache_read_start = std::time::Instant::now();
+            if let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
+                && package_metadata_matches_version_doc(name, version, &cached)
+            {
+                timings.cache_read_ms = cache_read_start.elapsed().as_millis();
+                timings.cache_hit = true;
+                crate::timing::record_metadata_cache_hit();
+                return Ok(TimedPackageMetadata {
+                    metadata: cached,
+                    timings,
+                });
+            }
+            if !from_history {
+                let full_memory_key = self.direct_metadata_memory_cache_key(
+                    &self.npm_direct_metadata_cache_key(name, access),
+                );
+                if let Some(full) = self.read_metadata_memory_cache_arc(&full_memory_key)
+                    && let Some(manifest) = full.versions.get(version)
+                    && let Ok(mut projected) =
+                        package_metadata_from_version_doc(name, version, manifest.clone())
+                {
+                    if let Some(published_at) = full.time.get(version) {
+                        projected
+                            .time
+                            .insert(version.to_owned(), published_at.clone());
+                    }
+                    self.remember_metadata_for_command(
+                        &memory_cache_key,
+                        &projected,
+                        super::cache::METADATA_CACHE_TTL,
+                    );
+                    timings.cache_read_ms = cache_read_start.elapsed().as_millis();
+                    timings.cache_hit = true;
+                    crate::timing::record_metadata_cache_hit();
+                    return Ok(TimedPackageMetadata {
+                        metadata: projected,
+                        timings,
+                    });
+                }
+            }
             if let Some(cache_path) = self.cache_path(&cache_key) {
                 let secondary_path = if from_history {
                     self.cache_path(
@@ -2497,11 +2584,16 @@ impl RegistryClient {
                 let target_version = version.to_owned();
                 let cached_hit =
                     tokio::task::spawn_blocking(move || {
-                        let mut stale_version_hit: Option<(PackageMetadata, bool)> = None;
+                        let mut stale_version_hit: Option<(
+                            PackageMetadata,
+                            bool,
+                            std::time::Duration,
+                        )> = None;
                         if let Some(mut entry) =
                             super::cache::open_metadata_cache_entry(&cache_path)
                         {
-                            let is_fresh = entry.remaining_freshness().is_some();
+                            let remaining = entry.remaining_freshness();
+                            let is_fresh = remaining.is_some();
                             if let Some(doc) = super::cache::decode_metadata_cache_payload::<
                                 PackageMetadata,
                             >(&mut entry.reader)
@@ -2514,7 +2606,11 @@ impl RegistryClient {
                                             &doc,
                                         )
                                     {
-                                        return Some((doc, from_history));
+                                        return Some((
+                                            doc,
+                                            from_history,
+                                            remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                        ));
                                     }
                                 } else if batch_metadata_entry_matches_name(&target_name, &doc)
                                     && version_doc_has_immutable_dist(
@@ -2523,7 +2619,8 @@ impl RegistryClient {
                                         &doc,
                                     )
                                 {
-                                    stale_version_hit = Some((doc, from_history));
+                                    stale_version_hit =
+                                        Some((doc, from_history, super::cache::METADATA_CACHE_TTL));
                                 }
                             }
                         }
@@ -2531,7 +2628,8 @@ impl RegistryClient {
                             && let Some(mut entry) =
                                 super::cache::open_metadata_cache_entry(&secondary_path)
                         {
-                            let is_fresh = entry.remaining_freshness().is_some();
+                            let remaining = entry.remaining_freshness();
+                            let is_fresh = remaining.is_some();
                             if (is_fresh || stale_version_hit.is_none())
                                 && let Some(doc) =
                                     super::cache::decode_metadata_cache_payload::<PackageMetadata>(
@@ -2546,7 +2644,11 @@ impl RegistryClient {
                                         &doc,
                                     )
                                 {
-                                    return Some((doc, !from_history));
+                                    return Some((
+                                        doc,
+                                        !from_history,
+                                        remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                    ));
                                 }
                                 if !is_fresh
                                     && stale_version_hit.is_none()
@@ -2557,7 +2659,11 @@ impl RegistryClient {
                                         &doc,
                                     )
                                 {
-                                    stale_version_hit = Some((doc, !from_history));
+                                    stale_version_hit = Some((
+                                        doc,
+                                        !from_history,
+                                        super::cache::METADATA_CACHE_TTL,
+                                    ));
                                 }
                             }
                         }
@@ -2565,7 +2671,8 @@ impl RegistryClient {
                             && let Some(mut entry) =
                                 super::cache::open_metadata_cache_entry(&full_path)
                         {
-                            let is_fresh = entry.remaining_freshness().is_some();
+                            let remaining = entry.remaining_freshness();
+                            let is_fresh = remaining.is_some();
                             if is_fresh || stale_version_hit.is_none() {
                                 let seed = version_selection::SingleVersionPackumentSeed {
                                     expected_name: target_name.clone(),
@@ -2578,7 +2685,11 @@ impl RegistryClient {
                                     )
                                 {
                                     if is_fresh {
-                                        return Some((doc, false));
+                                        return Some((
+                                            doc,
+                                            false,
+                                            remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                        ));
                                     }
                                     if doc
                                         .versions
@@ -2588,7 +2699,11 @@ impl RegistryClient {
                                             d.integrity.is_some() && d.tarball.is_some()
                                         })
                                     {
-                                        return Some((doc, false));
+                                        return Some((
+                                            doc,
+                                            false,
+                                            super::cache::METADATA_CACHE_TTL,
+                                        ));
                                     }
                                 }
                             }
@@ -2598,7 +2713,8 @@ impl RegistryClient {
                     .await
                     .ok()
                     .flatten();
-                if let Some((cached, selected_from_history)) = cached_hit {
+                if let Some((cached, selected_from_history, fresh_for)) = cached_hit {
+                    self.remember_metadata_for_command(&memory_cache_key, &cached, fresh_for);
                     timings.cache_read_ms = cache_read_start.elapsed().as_millis();
                     timings.cache_hit = true;
                     timings.selected_from_history = selected_from_history;
@@ -2615,9 +2731,28 @@ impl RegistryClient {
 
             let _flight = metadata_fetch_flight_guard(&cache_key).await;
             let coalesced_read_start = std::time::Instant::now();
-            if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+            if let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
                 && package_metadata_matches_version_doc(name, version, &cached)
             {
+                timings.cache_read_ms = timings
+                    .cache_read_ms
+                    .saturating_add(coalesced_read_start.elapsed().as_millis());
+                timings.cache_hit = true;
+                return Ok(TimedPackageMetadata {
+                    metadata: cached,
+                    timings,
+                });
+            }
+            if let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .await
+                && package_metadata_matches_version_doc(name, version, &cached.value)
+            {
+                self.remember_metadata_for_command(
+                    &memory_cache_key,
+                    &cached.value,
+                    cached.remaining_freshness,
+                );
                 timings.cache_read_ms = timings
                     .cache_read_ms
                     .saturating_add(coalesced_read_start.elapsed().as_millis());
@@ -2626,7 +2761,7 @@ impl RegistryClient {
                     "metadata cache hit (direct version, coalesced): npm:{name}@{version}"
                 );
                 return Ok(TimedPackageMetadata {
-                    metadata: cached,
+                    metadata: cached.value,
                     timings,
                 });
             }
@@ -2699,6 +2834,10 @@ impl RegistryClient {
                         )
                         .await?;
                     timings.cache_write_dispatch_ms = write_start.elapsed().as_millis();
+                    let fresh_for = history
+                        .expires_at
+                        .saturating_duration_since(std::time::Instant::now());
+                    self.remember_metadata_for_command(&memory_cache_key, &metadata, fresh_for);
                     timings.cache_hit = true;
                     timings.selected_from_history = true;
                     crate::timing::record_metadata_cache_hit();
@@ -2766,6 +2905,11 @@ impl RegistryClient {
                     )
                     .await
                 {
+                    self.remember_metadata_for_command(
+                        &memory_cache_key,
+                        &cached.value,
+                        cached.remaining_freshness,
+                    );
                     timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
                     tracing::debug!(
                         "metadata cache revalidated (direct version 304): npm:{name}@{version}"
@@ -2909,6 +3053,11 @@ impl RegistryClient {
                 Err(error) => return finish!(Err(error)),
             };
             timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
+            self.remember_metadata_for_command(
+                &memory_cache_key,
+                &metadata,
+                cache_directive.local_freshness().unwrap_or_default(),
+            );
             finish!(Ok(TimedPackageMetadata { metadata, timings }))
         }
         .await;
@@ -3731,6 +3880,22 @@ impl RegistryClient {
         expected_modified: Option<&str>,
         suffix_hint: Option<ReleaseTimeSuffixHint<'_>>,
     ) -> Result<TimedReleaseTimeMetadata, LpmError> {
+        self.get_npm_release_times_direct_full_inner_with_strategy(
+            name,
+            use_cache,
+            expected_modified,
+            suffix_hint.map(SuffixRangeStrategy::FromAbbreviated),
+        )
+        .await
+    }
+
+    async fn get_npm_release_times_direct_full_inner_with_strategy(
+        &self,
+        name: &str,
+        use_cache: bool,
+        expected_modified: Option<&str>,
+        suffix_strategy: Option<SuffixRangeStrategy<'_>>,
+    ) -> Result<TimedReleaseTimeMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_direct_release_times_cache_key(name);
         let memory_cache_key = self.direct_metadata_memory_cache_key(&cache_key);
@@ -3882,11 +4047,9 @@ impl RegistryClient {
         // near the end of multi-MB packuments, turning ~1.1 s gzip transfers
         // into ~35 ms tail reads. Any mismatch or non-206 falls back cleanly.
         let mut full_response_override: Option<reqwest::Response> = None;
-        if let Some(hint) = suffix_hint
-            && hint.known_versions.len() >= super::release_time_stream::SUFFIX_RANGE_MIN_VERSIONS
+        if let Some(strategy) = suffix_strategy
+            && let Some(range_bytes) = strategy.range_bytes()
         {
-            let range_bytes =
-                super::release_time_stream::compute_suffix_range_bytes(hint.known_versions.len());
             let suffix_req = self
                 .http
                 .for_policy_metadata_url_lane(&npm_url, lane)
@@ -3962,11 +4125,11 @@ impl RegistryClient {
                                 timings.body_bytes = suffix_bytes.len() as u64;
                                 if suffix_bytes.len() as u64 == expected_len {
                                     let parse_start = std::time::Instant::now();
-                                    let extracted = super::release_time_stream::extract_verified_time_from_packument_suffix(
+                                    let extracted = super::release_time_stream::extract_verified_time_from_packument_suffix_with_optional_modified(
                                         &suffix_bytes,
                                         start == 0,
-                                        hint.expected_modified,
-                                        hint.known_versions,
+                                        strategy.expected_modified(),
+                                        strategy.required_versions(),
                                     );
                                     timings.json_decode_ms = parse_start.elapsed().as_millis();
                                     if let Some(time) = extracted {
@@ -4368,12 +4531,33 @@ impl RegistryClient {
             version_meta: Option<crate::types::BlockedSetVersionMeta>,
         }
 
-        let mut result = crate::types::BlockedSetPackageMeta {
-            time: HashMap::with_capacity(versions.len()),
-            versions: HashMap::with_capacity(versions.len()),
-        };
-        let mut missing = std::collections::HashSet::with_capacity(versions.len());
-        let mut missing_times = std::collections::HashSet::with_capacity(versions.len());
+        struct VersionLookupPaths {
+            version: String,
+            selected_history: Option<std::path::PathBuf>,
+            blocked_sidecar: Option<std::path::PathBuf>,
+            direct_version: Option<std::path::PathBuf>,
+        }
+
+        struct LocalLookupOutcome {
+            source_content_id: Option<u128>,
+            result: crate::types::BlockedSetPackageMeta,
+            missing: Vec<String>,
+            missing_times: Vec<String>,
+            cache_hit_count: usize,
+            release_times_cache_hit: Option<(ReleaseTimeMetadata, std::time::Duration)>,
+            sidecars_to_backfill: Vec<String>,
+        }
+
+        let mut unique_versions: Vec<&str> = Vec::with_capacity(versions.len());
+        for &version in versions {
+            if !unique_versions.contains(&version) {
+                unique_versions.push(version);
+            }
+        }
+        if unique_versions.is_empty() {
+            return None;
+        }
+
         let access = self.public_npm_access(&route);
         let source_cache_key = match (&route, access) {
             (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
@@ -4382,100 +4566,224 @@ impl RegistryClient {
             }
             (_, None) => None,
         };
-        let source_content_id = match source_cache_key.as_deref() {
-            Some(key) => self.read_fresh_metadata_cache_content_id(key).await,
-            None => None,
+        let release_times_cache_key = (route == crate::UpstreamRoute::NpmDirect)
+            .then(|| self.npm_direct_release_times_cache_key(name));
+        let release_times_memory_key = release_times_cache_key
+            .as_deref()
+            .map(|key| self.direct_metadata_memory_cache_key(key));
+        let memory_release_times = release_times_memory_key
+            .as_deref()
+            .and_then(|key| self.read_release_time_memory_cache(key));
+
+        let source_cache_path = source_cache_key
+            .as_deref()
+            .and_then(|key| self.cache_path(key));
+        let release_times_cache_path = if memory_release_times.is_none() {
+            release_times_cache_key
+                .as_deref()
+                .and_then(|key| self.cache_path(key))
+        } else {
+            None
         };
-        for &version in versions {
-            if result.versions.contains_key(version) || missing.contains(version) {
-                continue;
-            }
-            if let Some(access) = access
-                && let Some((mut metadata, _)) = self
-                    .read_metadata_cache_async(
-                        &self.npm_selected_history_cache_key(name, version, access),
-                    )
-                    .await
-                && package_metadata_matches_version_doc(name, version, &metadata)
-                && metadata.time.contains_key(version)
-            {
-                crate::timing::record_metadata_request(name);
-                crate::timing::record_metadata_cache_hit();
-                let manifest = metadata.versions.remove(version)?;
-                if let Some(time) = metadata.time.remove(version) {
-                    result.time.insert(version.to_owned(), time);
-                }
-                result.versions.insert(
-                    version.to_owned(),
-                    crate::types::BlockedSetVersionMeta {
-                        behavioral_tags: manifest.behavioral_tags,
-                        dist: manifest.dist.map(Into::into),
-                    },
-                );
-            } else if let (Some(source_key), Some(content_id)) =
-                (source_cache_key.as_deref(), source_content_id)
-                && let Some((entry, _)) = self
-                    .read_metadata_cache_as_async::<CachedBlockedSetVersionEntry>(&format!(
-                        "npm-blocked-v1:{source_key}:{version}"
-                    ))
-                    .await
-                && entry.source_content_id == content_id
-            {
-                crate::timing::record_metadata_request(name);
-                crate::timing::record_metadata_cache_hit();
-                if let Some(time) = entry.time {
-                    result.time.insert(version.to_owned(), time);
-                } else if entry.version_meta.is_some() {
-                    missing_times.insert(version);
-                }
-                if let Some(version_meta) = entry.version_meta {
-                    result.versions.insert(version.to_owned(), version_meta);
-                }
-            } else if let Some(access) = access
-                && let Some((mut metadata, _)) = self
-                    .read_metadata_cache_async(
+        let full_cache_path =
+            if memory_release_times.is_none() && route == crate::UpstreamRoute::NpmDirect {
+                self.cache_path(&self.npm_direct_full_metadata_cache_key(name))
+            } else {
+                None
+            };
+        let version_paths: Vec<VersionLookupPaths> = unique_versions
+            .iter()
+            .map(|&version| VersionLookupPaths {
+                version: version.to_owned(),
+                selected_history: access.and_then(|access| {
+                    self.cache_path(&self.npm_selected_history_cache_key(name, version, access))
+                }),
+                blocked_sidecar: source_cache_key.as_deref().and_then(|source_key| {
+                    self.cache_path(&format!("npm-blocked-v1:{source_key}:{version}"))
+                }),
+                direct_version: access.and_then(|access| {
+                    self.cache_path(
                         &self.npm_direct_version_metadata_cache_key(name, version, access),
                     )
-                    .await
-                && package_metadata_matches_version_doc(name, version, &metadata)
-                && let Some(manifest) = metadata.versions.remove(version)
-            {
-                crate::timing::record_metadata_request(name);
-                crate::timing::record_metadata_cache_hit();
-                if let Some(time) = metadata.time.remove(version) {
-                    result.time.insert(version.to_owned(), time);
-                } else {
-                    missing_times.insert(version);
-                }
-                result.versions.insert(
-                    version.to_owned(),
-                    crate::types::BlockedSetVersionMeta {
-                        behavioral_tags: manifest.behavioral_tags,
-                        dist: manifest.dist.map(Into::into),
-                    },
-                );
-            } else {
-                missing.insert(version);
-            }
-        }
-        if !missing.is_empty()
-            && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route.clone()).await
-        {
-            let content_id_for_write = match source_cache_key.as_deref() {
-                Some(key) => {
-                    if let Some(cid) = source_content_id {
-                        Some(cid)
-                    } else {
-                        self.read_fresh_metadata_cache_content_id(key).await
+                }),
+            })
+            .collect();
+
+        let pkg_name_owned = name.to_owned();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut result = crate::types::BlockedSetPackageMeta {
+                time: HashMap::with_capacity(version_paths.len()),
+                versions: HashMap::with_capacity(version_paths.len()),
+            };
+            let mut missing = Vec::new();
+            let mut missing_times = Vec::new();
+            let mut cache_hit_count = 0usize;
+            let mut sidecars_to_backfill = Vec::new();
+
+            let source_content_id = source_cache_path.as_deref().and_then(|path| {
+                let opened = super::cache::open_metadata_cache_entry(path)?;
+                super::cache::remaining_cache_freshness(opened.modified)?;
+                Some(opened.header.content_id)
+            });
+
+            for vp in version_paths {
+                let version = vp.version;
+                if let Some(path) = vp.selected_history.as_deref()
+                    && let Some(entry) =
+                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
+                    && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
+                    && entry.value.time.contains_key(&version)
+                {
+                    let mut metadata = entry.value;
+                    if let Some(manifest) = metadata.versions.remove(&version) {
+                        cache_hit_count += 1;
+                        if let Some(time) = metadata.time.remove(&version) {
+                            result.time.insert(version.clone(), time);
+                        }
+                        result.versions.insert(
+                            version,
+                            crate::types::BlockedSetVersionMeta {
+                                behavioral_tags: manifest.behavioral_tags,
+                                dist: manifest.dist.map(Into::into),
+                            },
+                        );
+                        continue;
                     }
                 }
-                None => None,
-            };
-            for version in missing {
-                let manifest = fallback.versions.remove(version);
-                let time = fallback.time.remove(version);
+                if let (Some(content_id), Some(path)) =
+                    (source_content_id, vp.blocked_sidecar.as_deref())
+                    && let Some(entry) = Self::read_metadata_cache_path_entry_as::<
+                        CachedBlockedSetVersionEntry,
+                    >(path)
+                    && entry.value.source_content_id == content_id
+                {
+                    cache_hit_count += 1;
+                    if let Some(time) = entry.value.time {
+                        result.time.insert(version.clone(), time);
+                    } else if entry.value.version_meta.is_some() {
+                        missing_times.push(version.clone());
+                    }
+                    if let Some(version_meta) = entry.value.version_meta {
+                        result.versions.insert(version, version_meta);
+                    }
+                    continue;
+                }
+                if let Some(path) = vp.direct_version.as_deref()
+                    && let Some(entry) =
+                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
+                    && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
+                {
+                    let mut metadata = entry.value;
+                    if let Some(manifest) = metadata.versions.remove(&version) {
+                        cache_hit_count += 1;
+                        if let Some(time) = metadata.time.remove(&version) {
+                            result.time.insert(version.clone(), time);
+                        } else {
+                            missing_times.push(version.clone());
+                        }
+                        result.versions.insert(
+                            version,
+                            crate::types::BlockedSetVersionMeta {
+                                behavioral_tags: manifest.behavioral_tags,
+                                dist: manifest.dist.map(Into::into),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                missing.push(version);
+            }
+
+            let mut release_times_cache_hit = None;
+            if !missing_times.is_empty() {
+                if let Some(rt) = memory_release_times {
+                    missing_times.retain(|version| {
+                        if let Some(time) = rt.time.get(version) {
+                            result.time.insert(version.clone(), time.clone());
+                            sidecars_to_backfill.push(version.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                } else {
+                    let disk_rt = release_times_cache_path
+                        .as_deref()
+                        .and_then(|path| {
+                            Self::read_metadata_cache_path_entry_as::<ReleaseTimeMetadata>(path)
+                        })
+                        .filter(|entry| entry.value.matches_package(&pkg_name_owned))
+                        .or_else(|| {
+                            full_cache_path
+                                .as_deref()
+                                .and_then(|path| {
+                                    Self::read_metadata_cache_path_entry_as::<ReleaseTimeMetadata>(
+                                        path,
+                                    )
+                                })
+                                .filter(|entry| {
+                                    entry.value.matches_package(&pkg_name_owned)
+                                        && !entry.value.time.is_empty()
+                                })
+                        });
+                    if let Some(entry) = disk_rt {
+                        missing_times.retain(|version| {
+                            if let Some(time) = entry.value.time.get(version) {
+                                result.time.insert(version.clone(), time.clone());
+                                sidecars_to_backfill.push(version.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        release_times_cache_hit = Some((entry.value, entry.remaining_freshness));
+                    }
+                }
+            }
+
+            LocalLookupOutcome {
+                source_content_id,
+                result,
+                missing,
+                missing_times,
+                cache_hit_count,
+                release_times_cache_hit,
+                sidecars_to_backfill,
+            }
+        })
+        .await
+        .ok()?;
+
+        for _ in 0..outcome.cache_hit_count {
+            crate::timing::record_metadata_request(name);
+            crate::timing::record_metadata_cache_hit();
+        }
+        if let (Some(memory_key), Some((rt, fresh_for))) = (
+            release_times_memory_key.as_deref(),
+            outcome.release_times_cache_hit,
+        ) {
+            self.remember_release_times_for_command(memory_key, Arc::new(rt), fresh_for);
+        }
+
+        let mut result = outcome.result;
+        let mut source_content_id = outcome.source_content_id;
+        let mut missing_times: std::collections::HashSet<String> =
+            outcome.missing_times.into_iter().collect();
+        let mut sidecars_to_backfill = outcome.sidecars_to_backfill;
+
+        if !outcome.missing.is_empty()
+            && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route.clone()).await
+        {
+            if source_content_id.is_none()
+                && let Some(key) = source_cache_key.as_deref()
+            {
+                source_content_id = self.read_fresh_metadata_cache_content_id(key).await;
+            }
+            for version in outcome.missing {
+                let manifest = fallback.versions.remove(&version);
+                let time = fallback.time.remove(&version);
                 if let (Some(source_key), Some(content_id)) =
-                    (source_cache_key.as_deref(), content_id_for_write)
+                    (source_cache_key.as_deref(), source_content_id)
                 {
                     let entry = CachedBlockedSetVersionEntry {
                         source_content_id: content_id,
@@ -4490,24 +4798,74 @@ impl RegistryClient {
                     );
                 }
                 if let Some(manifest) = manifest {
-                    result.versions.insert(version.to_owned(), manifest);
+                    result.versions.insert(version.clone(), manifest);
                     if let Some(time) = time {
-                        result.time.insert(version.to_owned(), time);
+                        result.time.insert(version, time);
                     } else {
                         missing_times.insert(version);
                     }
                 }
             }
         }
-        if !missing_times.is_empty()
-            && let Ok(release_times) = self.get_npm_release_times_routed_full(name, route).await
-        {
-            for version in missing_times {
-                if let Some(time) = release_times.time.get(version) {
-                    result.time.insert(version.to_owned(), time.clone());
+
+        if !missing_times.is_empty() {
+            let fetched_release_times = if route == crate::UpstreamRoute::NpmDirect {
+                let expected_modified = source_cache_key
+                    .as_deref()
+                    .map(|key| self.direct_metadata_memory_cache_key(key))
+                    .and_then(|memory_key| self.read_metadata_memory_cache_arc(&memory_key))
+                    .and_then(|meta| meta.modified.clone());
+                let required_versions: Vec<&str> =
+                    missing_times.iter().map(String::as_str).collect();
+                self.get_npm_release_times_direct_full_inner_with_strategy(
+                    name,
+                    true,
+                    expected_modified.as_deref(),
+                    Some(SuffixRangeStrategy::ForRequestedVersions {
+                        expected_modified: expected_modified.as_deref(),
+                        required_versions: &required_versions,
+                        range_bytes: super::release_time_stream::SUFFIX_RANGE_MAX_BYTES,
+                    }),
+                )
+                .await
+                .ok()
+                .map(|timed| timed.metadata)
+            } else {
+                self.get_npm_release_times_routed_full(name, route)
+                    .await
+                    .ok()
+                    .map(Arc::new)
+            };
+            if let Some(release_times) = fetched_release_times {
+                for version in missing_times {
+                    if let Some(time) = release_times.time.get(&version) {
+                        result.time.insert(version.clone(), time.clone());
+                        sidecars_to_backfill.push(version);
+                    }
                 }
             }
         }
+
+        if let (Some(source_key), Some(content_id)) =
+            (source_cache_key.as_deref(), source_content_id)
+        {
+            for version in sidecars_to_backfill {
+                if let Some(version_meta) = result.versions.get(&version) {
+                    let entry = CachedBlockedSetVersionEntry {
+                        source_content_id: content_id,
+                        time: result.time.get(&version).cloned(),
+                        version_meta: Some(version_meta.clone()),
+                    };
+                    self.write_metadata_cache_entry(
+                        &format!("npm-blocked-v1:{source_key}:{version}"),
+                        &entry,
+                        None,
+                        MetadataCacheDirective::Unspecified,
+                    );
+                }
+            }
+        }
+
         (!result.versions.is_empty()).then_some(result)
     }
 

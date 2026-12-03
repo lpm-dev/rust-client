@@ -11,6 +11,7 @@ mod io;
 mod model;
 mod parse_cache;
 pub mod source;
+mod toml_writer;
 
 pub use error::LockfileError;
 pub use io::{ProjectLockfile, ProjectLockfileView, remove_obsolete_binary_lockfile};

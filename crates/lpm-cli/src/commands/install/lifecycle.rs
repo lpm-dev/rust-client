@@ -1194,20 +1194,22 @@ pub(super) async fn build_blocked_set_metadata(
         let coordinator = coordinator.clone();
         async move {
             let meta_start = std::time::Instant::now();
-            let load = || async {
+            let load = |requested_versions: Vec<String>| async move {
+                let version_refs: Vec<&str> =
+                    requested_versions.iter().map(String::as_str).collect();
                 if is_lpm {
                     match lpm_common::PackageName::parse(name) {
                         Ok(pkg_name) => client
                             .get_package_metadata(&pkg_name)
                             .await
                             .ok()
-                            .map(|full| blocked_metadata_for_versions(full, &versions)),
+                            .map(|full| blocked_metadata_for_versions(full, &version_refs)),
                         Err(_) => None,
                     }
                 } else {
                     let route = route_table.route_for_package(name);
                     client
-                        .get_npm_blocked_set_meta_for_versions(name, &versions, route)
+                        .get_npm_blocked_set_meta_for_versions(name, &version_refs, route)
                         .await
                 }
             };
@@ -1216,7 +1218,9 @@ pub(super) async fn build_blocked_set_metadata(
                     .cached_blocked_set_meta(name, is_lpm, &versions, load)
                     .await
             } else {
-                load().await.map(std::sync::Arc::new)
+                let owned_versions: Vec<String> =
+                    versions.iter().map(|v| (*v).to_owned()).collect();
+                load(owned_versions).await.map(std::sync::Arc::new)
             };
             meta_ns_ref.fetch_add(
                 meta_start.elapsed().as_nanos() as u64,
