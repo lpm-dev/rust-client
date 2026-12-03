@@ -549,23 +549,43 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The fat-LTO link of lpm-rs peaks at about 20 GB on arm64 Linux and 9 GB
-      # on x64, and GitHub's Linux runners have 16 GB of memory and at most a
-      # 3 GB swap file. x64 gets the swap too, as headroom. It goes on whichever
-      # of / and /mnt has more room: x64 runners keep their scratch disk at /mnt.
+      # The fat-LTO link of lpm-rs peaks at about 20 GB on arm64 Linux, whose
+      # runner has 16 GB of memory and 3 GB of swap, and at about 9 GB on x64.
+      # arm64 needs the extra swap, so it stops here when it can't have it,
+      # not in an out-of-memory kill 25 minutes into the build; x64 takes it as
+      # headroom when / has room to spare.
       - name: Add swap for the release link
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          dir=/
-          if mountpoint -q /mnt \
-            && [ "$(df --output=avail -k /mnt | tail -1)" -gt "$(df --output=avail -k / | tail -1)" ]; then
-            dir=/mnt
+          swap=/lpm-release-swap
+          size_gb=12
+          keep_free_gb=30
+          refuse() {
+            if [ "$RUNNER_ARCH" = ARM64 ]; then
+              echo "::error::$1"
+              exit 1
+            fi
+            echo "::warning::$1; building without extra swap"
+            exit 0
+          }
+          if ! swapon --show=NAME --noheadings | grep -qxF "$swap"; then
+            free_kb=$(df --output=avail -k / | tail -1 | tr -d ' ')
+            case "$free_kb" in
+              '' | *[!0-9]*) refuse "couldn't read the free space on /" ;;
+            esac
+            free_gb=$(( free_kb / 1048576 ))
+            if [ "$free_gb" -lt $(( size_gb + keep_free_gb )) ]; then
+              refuse "only ${free_gb} GB free on /, too little for ${size_gb} GB of swap and the build"
+            fi
+            if ! { sudo install -m 600 /dev/null "$swap" \
+              && sudo fallocate -l "${size_gb}G" "$swap" \
+              && sudo mkswap "$swap" > /dev/null \
+              && sudo swapon "$swap"; }; then
+              sudo rm -f "$swap"
+              refuse "couldn't add ${size_gb} GB of swap at $swap"
+            fi
           fi
-          sudo fallocate -l 12G "$dir/lpm-release-swap"
-          sudo chmod 600 "$dir/lpm-release-swap"
-          sudo mkswap "$dir/lpm-release-swap" > /dev/null
-          sudo swapon "$dir/lpm-release-swap"
           swapon --show
 
       - name: Install Rust
@@ -883,6 +903,18 @@ jobs:
           )
           actual=$("$bundle/lpm-rs" --version)
           test "$actual" = "lpm $LPM_BUILD_VERSION"
+
+      # How close the release link came to the memory it has, logged so that
+      # growth shows before it fails a build: the swap still in use after the
+      # link, and the memory swapped out over the job.
+      - name: Report the release link's memory use
+        if: always() && runner.os == 'Linux'
+        run: |
+          free -m
+          swapon --show
+          awk -v page="$(getconf PAGESIZE)" \
+            '/^pswpout / { printf "swapped out during the job: %d MB\n", $2 * page / 1048576 }' \
+            /proc/vmstat
 
       - name: Upload scheduled acceptance artifact
         if: github.event_name == 'schedule' && matrix.target == 'x86_64-unknown-linux-gnu'
