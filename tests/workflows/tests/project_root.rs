@@ -203,6 +203,75 @@ fn state_writing_commands_in_a_project_that_is_the_home_directory_name_lpm_home(
     assert!(!project.path().join("lpm.json").exists());
 }
 
+/// `dirs::home_dir` follows `HOME` on Unix only; Windows reads the profile
+/// from the registry, so the test can't point it at a temporary home there.
+#[cfg(unix)]
+#[test]
+fn state_writing_commands_refuse_the_default_lpm_home_under_another_lpm_home() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = TempProject::empty(r#"{"name":"home-guard","version":"1.0.0"}"#);
+    let default_home = project.home().join(".lpm");
+    std::fs::create_dir_all(&default_home).unwrap();
+    std::fs::set_permissions(&default_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.home())
+        .env("LPM_HOME", other_home.path())
+        .args(["env", "set", "TOKEN=fixture"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not inside a project") && stderr.contains("default LPM home"),
+        "{stderr}"
+    );
+    assert!(!project.home().join("lpm.json").exists());
+    let left: Vec<_> = std::fs::read_dir(&default_home)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "the default LPM home gained {left:?}");
+    assert_eq!(
+        std::fs::metadata(&default_home)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+/// `HOME=/app` with the app in `/app`, as some hosts run one, and `LPM_HOME`
+/// elsewhere, as the refusal above advises.
+#[cfg(unix)]
+#[test]
+fn state_writing_commands_in_a_project_that_is_the_home_directory_run_under_another_lpm_home() {
+    let project = TempProject::empty(r#"{"name":"home-app","version":"1.0.0"}"#);
+    let other_home = tempfile::tempdir().unwrap();
+
+    let output = lpm(&project)
+        .env("HOME", project.path())
+        .env("LPM_HOME", other_home.path())
+        .args(["--json", "env", "set", "--unknown-flag"])
+        .output()
+        .unwrap();
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(combined.contains("--unknown-flag"), "{combined}");
+    assert!(
+        !combined.contains("LPM home") && !combined.contains("LPM's own home"),
+        "{combined}"
+    );
+}
+
 #[test]
 fn account_env_actions_run_in_the_home_directory() {
     let project = TempProject::empty(r#"{"name":"home-guard","version":"1.0.0"}"#);

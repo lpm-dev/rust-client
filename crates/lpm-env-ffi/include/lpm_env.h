@@ -126,7 +126,8 @@ LPMEnvResult lpm_env_prepare_home(const uint8_t *home, size_t home_length);
 /* The project the CLI's env commands act on for `folder`: the nearest directory at
  * or above it with a package.json or lpm.json, stopping before `user_home`, else
  * `folder`. Output {root, isProject, stateIsHome}; stateIsHome means the project's
- * .lpm is the LPM home at `home`, where project state must not be kept.
+ * .lpm is an LPM home, where project state must not be kept: the one at `home`, or
+ * the default one in `user_home` while no project lives there.
  * status: 0=found, 2=invalid input, 3=panic. */
 LPMEnvResult lpm_env_project_root(const uint8_t *folder, size_t folder_length,
                                 const uint8_t *user_home, size_t user_home_length,

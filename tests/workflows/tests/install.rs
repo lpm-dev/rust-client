@@ -19733,6 +19733,78 @@ async fn a_failed_install_leaves_an_lpm_home_in_the_repository_ignored() {
     );
 }
 
+/// `dirs::home_dir` follows `HOME` on Unix only; Windows reads the profile
+/// from the registry, so the test can't point it at a temporary home there.
+#[cfg(unix)]
+#[test]
+fn a_command_run_from_the_home_directory_leaves_the_default_lpm_home_alone_under_another_lpm_home()
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+    let default_home = project.home().join(".lpm");
+    std::fs::create_dir_all(&default_home).unwrap();
+    std::fs::set_permissions(&default_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.home())
+        .env("LPM_HOME", other_home.path())
+        .args(["config", "list"])
+        .output()
+        .expect("run lpm config list");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !default_home.join(".gitignore").exists(),
+        "the default LPM home was kept as a project's state directory"
+    );
+    assert_eq!(
+        std::fs::metadata(&default_home)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+/// A project in the home directory keeps its state in `~/.lpm` once
+/// `LPM_HOME` names another home, so that state stays out of git there.
+#[cfg(unix)]
+#[test]
+fn a_project_in_the_home_directory_keeps_its_state_out_of_git_under_another_lpm_home() {
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+    std::fs::write(
+        project.home().join("package.json"),
+        r#"{"name":"home-project","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let state = project.home().join(".lpm");
+    std::fs::create_dir_all(&state).unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.home())
+        .env("LPM_HOME", other_home.path())
+        .args(["config", "list"])
+        .output()
+        .expect("run lpm config list");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ignore = std::fs::read_to_string(state.join(".gitignore"))
+        .expect("the home directory project's state wasn't kept out of git");
+    assert!(ignore.lines().any(|line| line.trim() == "*"), "{ignore}");
+}
+
 #[test]
 fn a_command_refuses_an_lpm_home_git_could_commit() {
     let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);

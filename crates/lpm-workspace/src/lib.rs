@@ -28,13 +28,14 @@ pub use compat::{
     PNPM_PATCHES_DRIFT_META, PNPM_PEER_RULES_DRIFT_META, UNSUPPORTED_OVERRIDE_VALUES_META,
 };
 pub use discovery::{
-    OpenWorkspaceRoot, PublishProjectionContext, PublishWorkspaceGeneration, Workspace,
-    WorkspaceMember, capture_publish_workspace_generation_from_open_root, collect_all_dependencies,
-    discover_release_workspace_from_open_root, discover_workspace,
+    LpmHomeAtProjectState, OpenWorkspaceRoot, PublishProjectionContext, PublishWorkspaceGeneration,
+    Workspace, WorkspaceMember, capture_publish_workspace_generation_from_open_root,
+    collect_all_dependencies, discover_release_workspace_from_open_root, discover_workspace,
     discover_workspace_from_open_root, find_package_root, find_project_config_root,
     find_project_root, find_workspace_root, find_workspace_root_from_open_project,
-    find_workspace_root_package, is_same_directory, read_publish_projection_from_open_root,
-    read_workspace_root_package, workspace_declares_member, workspace_discovery_watch_dirs,
+    find_workspace_root_package, is_project_config_root, is_same_directory,
+    lpm_home_at_project_state, read_publish_projection_from_open_root, read_workspace_root_package,
+    workspace_declares_member, workspace_discovery_watch_dirs,
     workspace_manifest_paths_from_open_root,
 };
 pub use error::WorkspaceError;
