@@ -3280,7 +3280,10 @@ async fn run_with_options_under_store_lock(
     // logged + dropped: the registry is non-load-bearing (prune
     // degrades gracefully without it) so a flaky write must never
     // block a successful install.
-    if let Err(e) = lpm_common::known_projects::register(&lpm_root.known_projects(), project_dir) {
+    if workspace_materialization::current().is_none()
+        && let Err(e) =
+            lpm_common::known_projects::register(&lpm_root.known_projects(), project_dir)
+    {
         tracing::debug!("failed to register project in known-projects registry: {e}");
     }
 

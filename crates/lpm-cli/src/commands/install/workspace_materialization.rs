@@ -5,7 +5,6 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use futures::StreamExt;
 use lpm_common::LpmError;
 use tokio::sync::{Mutex, Notify, OnceCell, Semaphore};
 use tracing::Instrument as _;
@@ -357,6 +356,9 @@ impl WorkspaceLinkHandle {
     }
 }
 
+type BlockedSetMetaKey = (String, bool, Vec<String>);
+type SharedBlockedSetMeta = Option<Arc<lpm_registry::types::BlockedSetPackageMeta>>;
+
 pub(crate) struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
     fetch_semaphore: Arc<Semaphore>,
@@ -380,6 +382,8 @@ pub(crate) struct WorkspaceMaterializationCoordinator {
         std::path::PathBuf,
         Result<Option<lpm_security::script_hash::ScriptHashWithPhaseBodies>, String>,
     >,
+    blocked_set_meta_cache:
+        StdMutex<HashMap<BlockedSetMetaKey, Arc<RetainedOperation<SharedBlockedSetMeta>>>>,
 }
 
 impl Default for WorkspaceMaterializationCoordinator {
@@ -417,7 +421,47 @@ impl WorkspaceMaterializationCoordinator {
             local_source_populations: SingleFlight::default(),
             link_materializations: StdMutex::new(HashMap::new()),
             script_hash_cache: dashmap::DashMap::new(),
+            blocked_set_meta_cache: StdMutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) async fn cached_blocked_set_meta<F, Fut>(
+        &self,
+        name: &str,
+        is_lpm: bool,
+        versions: &[&str],
+        load: F,
+    ) -> SharedBlockedSetMeta
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<lpm_registry::types::BlockedSetPackageMeta>>,
+    {
+        let mut sorted_versions: Vec<String> = versions.iter().map(|v| (*v).to_owned()).collect();
+        sorted_versions.sort_unstable();
+        sorted_versions.dedup();
+        let key = (name.to_owned(), is_lpm, sorted_versions);
+        let (operation, performed) = {
+            let mut cache = self
+                .blocked_set_meta_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    (Arc::clone(entry.get()), false)
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let operation = Arc::new(RetainedOperation::default());
+                    entry.insert(Arc::clone(&operation));
+                    (operation, true)
+                }
+            }
+        };
+        if performed {
+            let value = load().await.map(Arc::new);
+            operation.complete(Ok(value.clone()));
+            return value;
+        }
+        operation.wait().await.ok().flatten()
     }
 
     pub(crate) fn cached_script_hash_with_phase_bodies(
@@ -458,6 +502,12 @@ impl WorkspaceMaterializationCoordinator {
 
     pub(super) fn v2_link_task_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.v2_link_task_semaphore)
+    }
+
+    pub(super) fn known_reusable_object_dir(&self, source_sri: &str) -> Option<std::path::PathBuf> {
+        self.object_validation_results
+            .get(source_sri)
+            .and_then(|entry| entry.reusable.as_ref().map(|obj| obj.path.clone()))
     }
 
     pub(super) fn graph_key_cache(&self) -> &lpm_linker::v2::GraphKeyCache {
@@ -626,7 +676,7 @@ impl WorkspaceMaterializationCoordinator {
                     == lpm_store::v2::ObjectIntegrityPolicy::Source
                     && store.supports_streamed_object_ingest()
                     && claimed.len() <= 256;
-                let mut remaining = if inline_source_check {
+                let remaining = if inline_source_check {
                     const INLINE_SLOW_CHECK_THRESHOLD_MS: u128 = 10;
                     max_concurrency = max_concurrency.max(1);
                     let permit = self.object_validation_permits.acquire().await.map_err(|_| {
@@ -692,26 +742,53 @@ impl WorkspaceMaterializationCoordinator {
                 if !remaining.is_empty() {
                     let concurrency = self.object_validation_concurrency(remaining.len());
                     max_concurrency = max_concurrency.max(concurrency);
+                    let worker_count = concurrency.min(remaining.len());
+                    let work_queue = Arc::new(StdMutex::new(remaining.into_iter()));
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let permits = Arc::clone(&self.object_validation_permits);
-                    let mut checks = futures::stream::iter(remaining.drain(..).map(|source_sri| {
+                    let mut workers = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        let work_queue = Arc::clone(&work_queue);
+                        let cancel = Arc::clone(&cancel);
                         let permits = Arc::clone(&permits);
                         let store = Arc::clone(&store);
                         let validation_batch = validation_batch.clone();
-                        async move {
+                        workers.push(async move {
                             let _permit = permits.acquire_owned().await.map_err(|_| {
                                 LpmError::Internal(
                                     "virtual-store object validation semaphore closed".into(),
                                 )
                             })?;
                             tokio::task::spawn_blocking(move || {
-                                store
-                                    .reusable_object_with_timings_in_batch(
+                                let mut local = Vec::new();
+                                loop {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let next = work_queue
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .next();
+                                    let Some(source_sri) = next else {
+                                        break;
+                                    };
+                                    match store.reusable_object_with_timings_in_batch(
                                         &source_sri,
                                         &validation_batch,
-                                    )
-                                    .map(|(reusable, timings)| {
-                                        (source_sri, ObjectValidation { reusable, timings })
-                                    })
+                                    ) {
+                                        Ok((reusable, timings)) => {
+                                            local.push((
+                                                source_sri,
+                                                ObjectValidation { reusable, timings },
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            cancel.store(true, Ordering::Relaxed);
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                                Ok::<_, LpmError>(local)
                             })
                             .await
                             .map_err(|error| {
@@ -719,13 +796,12 @@ impl WorkspaceMaterializationCoordinator {
                                     "virtual-store cache check task panicked: {error}"
                                 ))
                             })?
-                        }
-                    }))
-                    .buffer_unordered(concurrency);
-
-                    while let Some(result) = checks.next().await {
+                        });
+                    }
+                    let worker_results = futures::future::join_all(workers).await;
+                    for result in worker_results {
                         match result {
-                            Ok(result) => completed.push(result),
+                            Ok(batch) => completed.extend(batch),
                             Err(error) => {
                                 let mut in_flight = self.object_validations_in_flight.lock().await;
                                 for source_sri in &claimed {
@@ -878,6 +954,163 @@ impl WorkspaceMaterializationCoordinator {
             performed,
             target_instance_id,
         })
+    }
+
+    pub(super) fn dispatch_links_batched(
+        &self,
+        plan: Arc<lpm_linker::v2::LinkPlanV2>,
+        targets: Vec<Arc<lpm_linker::v2::V2Target>>,
+        store: Arc<lpm_store::v2::Store>,
+    ) -> Result<Vec<WorkspaceLinkHandle>, LpmError> {
+        let mut handles = Vec::with_capacity(targets.len());
+        let mut work_items = Vec::new();
+        {
+            let mut materializations = self
+                .link_materializations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for target in targets {
+                let target_instance_id = target.instance_id;
+                let graph_key = plan.graph_key_for(&target)?;
+                let key = LinkMaterializationKey { graph_key };
+                let (operation, performed) = match materializations.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        (Arc::clone(entry.get()), false)
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let operation = Arc::new(RetainedOperation::default());
+                        entry.insert(Arc::clone(&operation));
+                        (operation, true)
+                    }
+                };
+                if performed {
+                    work_items.push((target, Arc::clone(&operation)));
+                }
+                handles.push(WorkspaceLinkHandle {
+                    operation,
+                    performed,
+                    target_instance_id,
+                });
+            }
+        }
+        if !work_items.is_empty() {
+            let worker_count =
+                super::concurrency::v2_cached_link_task_concurrency(work_items.len())
+                    .min(work_items.len());
+            let mut work_iter = work_items.into_iter();
+            let seeded: Vec<_> = work_iter.by_ref().take(worker_count).collect();
+            let work_queue = Arc::new(StdMutex::new(work_iter));
+            for (first_target, first_operation) in seeded {
+                let work_queue = Arc::clone(&work_queue);
+                let semaphore = Arc::clone(&self.v2_link_task_semaphore);
+                let plan = Arc::clone(&plan);
+                let store = Arc::clone(&store);
+                let worker_span =
+                    tracing::trace_span!(target: "lpm_install_timeline", "v2_link_task");
+                tokio::spawn(
+                    async move {
+                        tracing::event!(
+                            name: "admission_start",
+                            target: "lpm_install_timeline",
+                            tracing::Level::TRACE,
+                            {}
+                        );
+                        let permit = match semaphore.acquire_owned().await {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let err = SharedMaterializationError::from(LpmError::Internal(
+                                    "virtual-store link semaphore closed".to_string(),
+                                ));
+                                first_operation.complete(Err(err.clone()));
+                                loop {
+                                    let next = work_queue
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .next();
+                                    let Some((_, operation)) = next else {
+                                        break;
+                                    };
+                                    operation.complete(Err(err.clone()));
+                                }
+                                return;
+                            }
+                        };
+                        tracing::event!(
+                            name: "admission_end",
+                            target: "lpm_install_timeline",
+                            tracing::Level::TRACE,
+                            {}
+                        );
+                        let blocking_span = tracing::Span::current();
+                        tracing::event!(
+                            name: "enqueue",
+                            target: "lpm_install_timeline",
+                            tracing::Level::TRACE,
+                            {}
+                        );
+                        let queue_for_blocking = Arc::clone(&work_queue);
+                        let join_result = tokio::task::spawn_blocking(move || {
+                            let _entered = blocking_span.enter();
+                            tracing::event!(
+                                name: "work_start",
+                                target: "lpm_install_timeline",
+                                tracing::Level::TRACE,
+                                {}
+                            );
+                            let mut all_ok = true;
+                            let mut current = Some((first_target, first_operation));
+                            while let Some((target, operation)) = current.take().or_else(|| {
+                                queue_for_blocking
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .next()
+                            }) {
+                                let started = std::time::Instant::now();
+                                let result = lpm_linker::v2::link_v2_one_with_timings(
+                                    &plan, &target, &store,
+                                )
+                                .map(|(materialized, freshly_populated, timings)| {
+                                    LinkMaterialization {
+                                        materialized,
+                                        freshly_populated,
+                                        ms: started.elapsed().as_millis(),
+                                        timings,
+                                    }
+                                })
+                                .map_err(SharedMaterializationError::from);
+                                all_ok &= result.is_ok();
+                                operation.complete(result);
+                            }
+                            tracing::event!(
+                                name: "work_end",
+                                target: "lpm_install_timeline",
+                                tracing::Level::TRACE,
+                                success = all_ok
+                            );
+                        })
+                        .await;
+                        drop(permit);
+                        if let Err(error) = join_result {
+                            let err = SharedMaterializationError::from(LpmError::Internal(
+                                format!("virtual-store link task panicked: {error}"),
+                            ));
+                            loop {
+                                let next = work_queue
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .next();
+                                let Some((_, operation)) = next else {
+                                    break;
+                                };
+                                operation.complete(Err(err.clone()));
+                            }
+                        }
+                    }
+                    .instrument(worker_span),
+                );
+            }
+        }
+        Ok(handles)
     }
 }
 
@@ -1675,5 +1908,39 @@ mod tests {
         assert_eq!(snapshot.performed_count, 2);
         assert_eq!(snapshot.performed_hit_count, 2);
         assert_eq!(snapshot.concurrency, 1);
+    }
+
+    #[tokio::test]
+    async fn cached_blocked_set_meta_coalesces_identical_requests() {
+        let coordinator = Arc::new(WorkspaceMaterializationCoordinator::new(Vec::new()));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let make_load = |loads: Arc<AtomicUsize>| {
+            move || async move {
+                loads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                let mut meta = lpm_registry::types::BlockedSetPackageMeta::default();
+                meta.time
+                    .insert("1.0.0".to_string(), "2026-01-01T00:00:00Z".to_string());
+                Some(meta)
+            }
+        };
+        let (a, b) = tokio::join!(
+            coordinator.cached_blocked_set_meta(
+                "esbuild",
+                false,
+                &["1.0.0"],
+                make_load(Arc::clone(&loads))
+            ),
+            coordinator.cached_blocked_set_meta(
+                "esbuild",
+                false,
+                &["1.0.0", "1.0.0"],
+                make_load(Arc::clone(&loads))
+            ),
+        );
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        let a = a.expect("first caller receives meta");
+        let b = b.expect("second caller receives meta");
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

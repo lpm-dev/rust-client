@@ -50,7 +50,8 @@ use super::integrity::{
     object_integrity_for_link, object_integrity_or_remove, object_integrity_or_remove_with_timings,
     object_integrity_policy_from_env, read_object_integrity, read_shallow_package_guard,
     read_tree_snapshot, refresh_link_snapshot_shallow_guard_best_effort,
-    remove_unusable_object_dir, source_object_integrity, source_policy_uses_source_integrity,
+    refresh_link_snapshot_shallow_guard_with_guard_best_effort, remove_unusable_object_dir,
+    source_object_integrity, source_policy_uses_source_integrity,
     write_link_tree_snapshot_best_effort, write_link_tree_snapshot_unpublished,
     write_object_integrity_for_policy, write_object_integrity_for_policy_with_tree,
     write_object_integrity_for_policy_with_tree_unpublished, write_tree_snapshot,
@@ -4136,6 +4137,7 @@ enum DeferredLinkSnapshotHeal {
         snapshot: Box<super::integrity::TreeSnapshot>,
         expected_metadata: String,
         expected_no_ctime: Option<String>,
+        observed_guard: super::integrity::ShallowPackageGuard,
     },
     FullSnapshot {
         integrities: TreeIntegrities,
@@ -4191,37 +4193,49 @@ fn apply_deferred_link_snapshot_heal(
     {
         return Ok(None);
     }
-    let expected_metadata = match heal {
-        DeferredLinkSnapshotHeal::ShallowGuard {
-            expected_metadata, ..
-        } => expected_metadata.as_str(),
-        DeferredLinkSnapshotHeal::FullSnapshot { integrities } => integrities.metadata.as_str(),
-        DeferredLinkSnapshotHeal::LayoutSnapshot { actual, .. } => actual.metadata.as_str(),
-    };
-    if compute_tree_metadata_integrity(package_dir)? != expected_metadata {
-        return Ok(None);
-    }
     match heal {
         DeferredLinkSnapshotHeal::ShallowGuard {
             snapshot,
             expected_metadata,
             expected_no_ctime,
+            observed_guard,
         } => {
-            refresh_link_snapshot_shallow_guard_best_effort(
-                dir,
-                package_dir,
-                snapshot,
-                expected_metadata,
-                expected_no_ctime.as_deref(),
-            );
+            if read_shallow_package_guard(package_dir)
+                .is_some_and(|current| current.matches_non_racy(observed_guard))
+            {
+                refresh_link_snapshot_shallow_guard_with_guard_best_effort(
+                    dir,
+                    snapshot,
+                    expected_metadata,
+                    expected_no_ctime.as_deref(),
+                    *observed_guard,
+                );
+            } else {
+                if compute_tree_metadata_integrity(package_dir)? != expected_metadata.as_str() {
+                    return Ok(None);
+                }
+                refresh_link_snapshot_shallow_guard_best_effort(
+                    dir,
+                    package_dir,
+                    snapshot,
+                    expected_metadata,
+                    expected_no_ctime.as_deref(),
+                );
+            }
         }
         DeferredLinkSnapshotHeal::FullSnapshot { integrities } => {
+            if compute_tree_metadata_integrity(package_dir)? != integrities.metadata.as_str() {
+                return Ok(None);
+            }
             write_link_tree_snapshot_best_effort(dir, package_dir, integrities);
         }
         DeferredLinkSnapshotHeal::LayoutSnapshot {
             content_integrity,
             actual,
         } => {
+            if compute_tree_metadata_integrity(package_dir)? != actual.metadata.as_str() {
+                return Ok(None);
+            }
             if let Err(error) =
                 write_tree_snapshot_with_layout_content(dir, content_integrity, actual)
             {
@@ -4305,38 +4319,44 @@ fn link_entry_is_reusable(
     if let Some(snapshot) = existing_snapshot.as_ref()
         && snapshot.content_integrity == expected.as_ref()
     {
-        if source_shallow_eligible
-            && snapshot.layout_content_integrity.is_none()
-            && let Some(recorded_guard) = snapshot.shallow_guard()
-            && let Some(current_guard) = read_shallow_package_guard(&package_dir)
-            && current_guard.matches_non_racy(&recorded_guard)
+        let wants_guard = source_shallow_eligible && snapshot.layout_content_integrity.is_none();
+        let observed_guard = if wants_guard {
+            read_shallow_package_guard(&package_dir)
+        } else {
+            None
+        };
+        if let (Some(recorded_guard), Some(current_guard)) = (
+            wants_guard.then(|| snapshot.shallow_guard()).flatten(),
+            observed_guard,
+        ) && current_guard.matches_non_racy(&recorded_guard)
         {
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
         if !trust_restored {
             let actual_metadata = compute_tree_metadata_integrity(&package_dir)?;
             if actual_metadata == snapshot.metadata_integrity {
-                let wants_guard =
-                    source_shallow_eligible && snapshot.layout_content_integrity.is_none();
                 if allow_snapshot_writes && wants_guard {
-                    refresh_link_snapshot_shallow_guard_best_effort(
-                        dir,
-                        &package_dir,
-                        snapshot,
-                        &actual_metadata,
-                        snapshot.metadata_integrity_no_ctime.as_deref(),
-                    );
+                    if let Some(guard) = observed_guard {
+                        refresh_link_snapshot_shallow_guard_with_guard_best_effort(
+                            dir,
+                            snapshot,
+                            &actual_metadata,
+                            snapshot.metadata_integrity_no_ctime.as_deref(),
+                            guard,
+                        );
+                    }
                     return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
                 }
-                let deferred = (wants_guard
-                    && !allow_snapshot_writes
-                    && read_shallow_package_guard(&package_dir)
-                        .is_some_and(|guard| guard.is_non_racy()))
-                .then(|| DeferredLinkSnapshotHeal::ShallowGuard {
-                    snapshot: Box::new(snapshot.clone()),
-                    expected_metadata: actual_metadata,
-                    expected_no_ctime: snapshot.metadata_integrity_no_ctime.clone(),
-                });
+                let deferred = (!allow_snapshot_writes)
+                    .then_some(observed_guard)
+                    .flatten()
+                    .filter(|guard| guard.is_non_racy())
+                    .map(|observed_guard| DeferredLinkSnapshotHeal::ShallowGuard {
+                        snapshot: Box::new(snapshot.clone()),
+                        expected_metadata: actual_metadata,
+                        expected_no_ctime: snapshot.metadata_integrity_no_ctime.clone(),
+                        observed_guard,
+                    });
                 return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
                     sidecar_mtime,
                     deferred,
@@ -4345,27 +4365,28 @@ fn link_entry_is_reusable(
         } else {
             let actual_metadata = compute_tree_metadata_integrities(&package_dir)?;
             if actual_metadata.metadata == snapshot.metadata_integrity {
-                let wants_guard =
-                    source_shallow_eligible && snapshot.layout_content_integrity.is_none();
                 if allow_snapshot_writes && wants_guard {
-                    refresh_link_snapshot_shallow_guard_best_effort(
-                        dir,
-                        &package_dir,
-                        snapshot,
-                        &actual_metadata.metadata,
-                        Some(&actual_metadata.metadata_no_ctime),
-                    );
+                    if let Some(guard) = observed_guard {
+                        refresh_link_snapshot_shallow_guard_with_guard_best_effort(
+                            dir,
+                            snapshot,
+                            &actual_metadata.metadata,
+                            Some(&actual_metadata.metadata_no_ctime),
+                            guard,
+                        );
+                    }
                     return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
                 }
-                let deferred = (wants_guard
-                    && !allow_snapshot_writes
-                    && read_shallow_package_guard(&package_dir)
-                        .is_some_and(|guard| guard.is_non_racy()))
-                .then(|| DeferredLinkSnapshotHeal::ShallowGuard {
-                    snapshot: Box::new(snapshot.clone()),
-                    expected_metadata: actual_metadata.metadata,
-                    expected_no_ctime: Some(actual_metadata.metadata_no_ctime),
-                });
+                let deferred = (!allow_snapshot_writes)
+                    .then_some(observed_guard)
+                    .flatten()
+                    .filter(|guard| guard.is_non_racy())
+                    .map(|observed_guard| DeferredLinkSnapshotHeal::ShallowGuard {
+                        snapshot: Box::new(snapshot.clone()),
+                        expected_metadata: actual_metadata.metadata,
+                        expected_no_ctime: Some(actual_metadata.metadata_no_ctime),
+                        observed_guard,
+                    });
                 return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
                     sidecar_mtime,
                     deferred,

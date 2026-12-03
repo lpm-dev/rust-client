@@ -2063,7 +2063,7 @@ pub struct BlockedSetPackageMeta {
 
 /// Per-version artifact identity and behavioral tags for blocked-set review.
 /// Other version metadata is skipped during deserialization.
-#[derive(serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct BlockedSetVersionMeta {
     #[serde(default)]
     pub dist: Option<BlockedSetDist>,
@@ -2072,7 +2072,7 @@ pub struct BlockedSetVersionMeta {
 }
 
 /// Distribution identity retained by the lightweight blocked-set metadata reader.
-#[derive(serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct BlockedSetDist {
     #[serde(default)]
     pub integrity: Option<String>,

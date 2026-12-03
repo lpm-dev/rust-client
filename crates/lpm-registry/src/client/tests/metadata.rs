@@ -4384,3 +4384,117 @@ async fn selected_history_returns_a_firewall_refusal_without_trying_the_exact_do
 
     assert!(matches!(error, LpmError::NpmFirewallBlocked(_)), "{error}");
 }
+
+#[tokio::test]
+async fn blocked_set_meta_caches_selected_version_bound_to_source_content_id() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    let initial_body = serde_json::json!({
+        "name": "scripted-pkg",
+        "time": { "1.0.0": "2026-01-01T00:00:00Z" },
+        "versions": {
+            "1.0.0": {
+                "name": "scripted-pkg",
+                "version": "1.0.0",
+                "dist": { "integrity": "sha512-first" },
+                "_behavioralTags": { "hasNetworkAccess": true }
+            }
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/scripted-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(initial_body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let first = client
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-pkg",
+            &["1.0.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("initial blocked-set metadata");
+    assert_eq!(
+        first.time.get("1.0.0").map(String::as_str),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        first.versions["1.0.0"]
+            .dist
+            .as_ref()
+            .and_then(|d| d.integrity.as_deref()),
+        Some("sha512-first")
+    );
+
+    // Warm hit on a fresh client must use the content-id-bound per-version cache
+    // without issuing a network request.
+    let warm_client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+    let warm = warm_client
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-pkg",
+            &["1.0.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("warm blocked-set metadata");
+    assert_eq!(
+        warm.time.get("1.0.0").map(String::as_str),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert!(warm.versions["1.0.0"].behavioral_tags.is_some());
+
+    // Replacing the source packument changes its content_id and invalidates the sidecar.
+    let updated: PackageMetadata = serde_json::from_value(serde_json::json!({
+        "name": "scripted-pkg",
+        "time": { "1.0.0": "2026-02-02T00:00:00Z" },
+        "versions": {
+            "1.0.0": {
+                "name": "scripted-pkg",
+                "version": "1.0.0",
+                "dist": { "integrity": "sha512-second" }
+            }
+        }
+    }))
+    .unwrap();
+    let source_key =
+        warm_client.npm_direct_metadata_cache_key("scripted-pkg", PublicNpmAccess::ANONYMOUS);
+    warm_client.write_metadata_cache_entry(
+        &source_key,
+        &updated,
+        None,
+        MetadataCacheDirective::Unspecified,
+    );
+
+    let refreshed = warm_client
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-pkg",
+            &["1.0.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("refreshed blocked-set metadata");
+    assert_eq!(
+        refreshed.time.get("1.0.0").map(String::as_str),
+        Some("2026-02-02T00:00:00Z")
+    );
+    assert_eq!(
+        refreshed.versions["1.0.0"]
+            .dist
+            .as_ref()
+            .and_then(|d| d.integrity.as_deref()),
+        Some("sha512-second")
+    );
+}

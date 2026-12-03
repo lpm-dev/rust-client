@@ -730,6 +730,14 @@ pub(crate) async fn run_recursive_workspace_install(
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
         }
 
+        let known_project_paths: Vec<&Path> =
+            outcomes.iter().map(|outcome| outcome.path.as_path()).collect();
+        if let Err(e) =
+            lpm_common::known_projects::register_many(&lpm_root.known_projects(), &known_project_paths)
+        {
+            tracing::debug!("failed to register workspace projects in known-projects registry: {e}");
+        }
+
         let sync_noop_targets: Vec<sync_noop::WorkspaceSyncNoopTargetInput<'_>> = outcomes
             .iter()
             .map(|outcome| sync_noop::WorkspaceSyncNoopTargetInput {
@@ -752,11 +760,12 @@ pub(crate) async fn run_recursive_workspace_install(
                     .unwrap_or(false),
             })
             .collect();
-        sync_noop::write_workspace_sync_noop_state(
+        sync_noop::write_workspace_sync_noop_state_with_flags(
             &active_workspace,
             &sync_noop_targets,
             &options,
             filters.is_empty() && filter_prod.is_empty(),
+            workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
         );
 
         let dependency_skills = if super::dependency_skills_deferred() {

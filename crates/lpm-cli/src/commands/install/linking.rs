@@ -262,6 +262,8 @@ pub(super) fn build_materialized_baseline_index(
             })
             .or_insert(pkg);
     }
+    let coordinator = workspace_materialization::current();
+    let mut object_dir_exists: HashMap<&str, Option<PathBuf>> = HashMap::new();
     let mut ordered: Vec<(bool, String, String, PathBuf, PathBuf, String)> =
         Vec::with_capacity(materialized.len());
     for entry in materialized {
@@ -275,21 +277,40 @@ pub(super) fn build_materialized_baseline_index(
                     .copied()
             });
         let is_direct = matched_pkg.is_some_and(|pkg| pkg.is_direct);
-        let integrity = matched_pkg
-            .and_then(|pkg| pkg.integrity.clone())
-            .unwrap_or_default();
-        let pristine_dir = store_v2
-            .filter(|_| !integrity.is_empty())
-            .and_then(|store_v2| store_v2.paths().object_dir(&integrity).ok())
-            .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| entry.destination.clone());
+        let integrity_ref = matched_pkg
+            .and_then(|pkg| pkg.integrity.as_deref())
+            .unwrap_or("");
+        let pristine_dir = if !integrity_ref.is_empty()
+            && let Some(store_v2) = store_v2
+        {
+            if let Some(path) = coordinator
+                .as_deref()
+                .and_then(|c| c.known_reusable_object_dir(integrity_ref))
+            {
+                path
+            } else {
+                object_dir_exists
+                    .entry(integrity_ref)
+                    .or_insert_with(|| {
+                        store_v2
+                            .paths()
+                            .object_dir(integrity_ref)
+                            .ok()
+                            .filter(|dir| dir.is_dir())
+                    })
+                    .clone()
+                    .unwrap_or_else(|| entry.destination.clone())
+            }
+        } else {
+            entry.destination.clone()
+        };
         ordered.push((
             is_direct,
             entry.name.clone(),
             entry.version.clone(),
             entry.destination.clone(),
             pristine_dir,
-            integrity,
+            integrity_ref.to_owned(),
         ));
     }
     ordered.sort_by_key(|(is_direct, ..)| !*is_direct);

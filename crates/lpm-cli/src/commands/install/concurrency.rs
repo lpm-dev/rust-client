@@ -1,4 +1,3 @@
-use futures::StreamExt;
 use lpm_linker::MaterializedPackage;
 use tracing::Instrument as _;
 
@@ -213,9 +212,32 @@ pub(super) fn spawn_cached_v2_link_tasks(
             "cached link tasks require a virtual store plan".into(),
         ));
     };
-    if workspace_coordinator.is_none() && jobs.jobs.len() > 1 {
+    if jobs.jobs.len() > 1 {
         jobs.jobs
             .sort_unstable_by_key(|(ordinal, size, _)| (std::cmp::Reverse(*size), *ordinal));
+        if let Some(coordinator) = workspace_coordinator {
+            let total = jobs.jobs.len();
+            let mut ordinals = Vec::with_capacity(total);
+            let mut targets = Vec::with_capacity(total);
+            for (ordinal, _, target) in jobs.jobs.drain(..) {
+                ordinals.push(ordinal);
+                targets.push(target);
+            }
+            let workspace_handles =
+                coordinator.dispatch_links_batched(Arc::clone(plan), targets, Arc::clone(store))?;
+            let dispatched = workspace_handles
+                .iter()
+                .filter(|handle| handle.performed())
+                .count();
+            let mut ordered: Vec<(usize, V2LinkHandle)> = ordinals
+                .into_iter()
+                .zip(workspace_handles.into_iter().map(V2LinkHandle::Workspace))
+                .collect();
+            // Scheduling must not change materialized-result or error-reporting order.
+            ordered.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+            handles.extend(ordered.into_iter().map(|(_, handle)| handle));
+            return Ok(dispatched as u64);
+        }
         let total = jobs.jobs.len();
         let mut ordered_receivers = Vec::with_capacity(total);
         let mut work_items = Vec::with_capacity(total);
@@ -350,7 +372,7 @@ pub(super) async fn prevalidate_v2_reusable_objects(
         v2_cache_check_concurrency(candidate_count)
     };
 
-    let mut remaining_candidates = if inline_source_check {
+    let remaining_candidates = if inline_source_check {
         const INLINE_SLOW_CHECK_THRESHOLD_MS: u128 = 10;
         let store_v2 = Arc::clone(&store_v2);
         let validation_batch = validation_batch.clone();
@@ -387,28 +409,48 @@ pub(super) async fn prevalidate_v2_reusable_objects(
 
     if !remaining_candidates.is_empty() {
         concurrency = v2_cache_check_concurrency(remaining_candidates.len());
-        let mut checks = futures::stream::iter(remaining_candidates.drain(..).map(|sri| {
+        let worker_count = concurrency.min(remaining_candidates.len());
+        let work_queue = Arc::new(std::sync::Mutex::new(remaining_candidates.into_iter()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work_queue = Arc::clone(&work_queue);
+            let cancel = Arc::clone(&cancel);
             let store_v2 = Arc::clone(&store_v2);
             let validation_batch = validation_batch.clone();
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    store_v2
-                        .reusable_object_with_timings_in_batch(&sri, &validation_batch)
-                        .map(|(hit, timings)| (sri, hit, timings))
-                })
-                .await
-                .map_err(|error| {
-                    LpmError::Internal(format!("virtual-store cache check task panicked: {error}"))
-                })?
-            }
-        }))
-        .buffer_unordered(concurrency);
-
-        while let Some(result) = checks.next().await {
-            let (sri, hit, timings) = result?;
-            validation_timings.record(timings, hit.is_some());
-            if let Some(hit) = hit {
-                hits.insert(sri, hit);
+            workers.push(tokio::task::spawn_blocking(move || {
+                let mut local = Vec::new();
+                loop {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let next = work_queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next();
+                    let Some(sri) = next else {
+                        break;
+                    };
+                    match store_v2.reusable_object_with_timings_in_batch(&sri, &validation_batch) {
+                        Ok((hit, timings)) => local.push((sri, hit, timings)),
+                        Err(error) => {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok::<_, LpmError>(local)
+            }));
+        }
+        for worker in workers {
+            let batch = worker.await.map_err(|error| {
+                LpmError::Internal(format!("virtual-store cache check task panicked: {error}"))
+            })??;
+            for (sri, hit, timings) in batch {
+                validation_timings.record(timings, hit.is_some());
+                if let Some(hit) = hit {
+                    hits.insert(sri, hit);
+                }
             }
         }
     }
