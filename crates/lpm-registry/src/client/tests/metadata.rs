@@ -4525,8 +4525,11 @@ async fn blocked_set_meta_hydrates_missing_publish_time_via_suffix_range_and_cac
         .await;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    let mut client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .clone_with_metadata_memory_cache();
     client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
 
     // Seed an abbreviated packument without `time` (mirrors default npm resolution).
     let abbreviated: PackageMetadata = serde_json::from_value(serde_json::json!({
@@ -4619,8 +4622,11 @@ async fn direct_version_document_hits_in_memory_command_cache_without_re_reading
         .await;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    let mut client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .clone_with_metadata_memory_cache();
     client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
 
     let (first, _) = client
         .get_npm_selected_version_with_timings(
