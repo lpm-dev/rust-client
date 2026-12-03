@@ -614,6 +614,82 @@ async fn managed_policy_turns_off_local_bypass_rules_and_applies_its_own_list() 
 }
 
 #[test]
+fn bypass_add_asks_for_approval_soon_when_lpm_firewall_never_answers_the_verdict_preview() {
+    // The preview only informs the prompt. A server that accepts the
+    // connection and never answers held it for the client's read timeout on
+    // every retry, minutes before the person was asked.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for connection in listener.incoming() {
+            held.push(connection);
+        }
+    });
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+
+    let started = std::time::Instant::now();
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", format!("http://{address}"))
+        .args(["firewall", "bypass", "add", "agent-tool@1.0.0"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("lpm firewall bypass add finishes within a minute");
+    let elapsed = started.elapsed();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "waited {elapsed:?} for the preview: {stderr}"
+    );
+    assert!(
+        stderr.contains("current verdict unavailable") && stderr.contains("didn't answer"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("needs your approval at an interactive terminal"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn bypass_add_with_allow_malware_waits_for_a_slow_malware_verdict() {
+    // `--allow-malware` needs LPM Firewall to report the malware verdict, so
+    // it waits past the deadline of a preview that only informs the prompt.
+    let mock = MockRegistry::start().await;
+    mount_block_verdicts_after(
+        &mock,
+        &["hijacked"],
+        "malicious",
+        "lpm_ai_confirmed_malware",
+        std::time::Duration::from_secs(7),
+    )
+    .await;
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "firewall",
+            "bypass",
+            "add",
+            "hijacked@1.0.0",
+            "--allow-malware",
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("couldn't check the current verdict"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("needs your approval at an interactive terminal"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn bypass_add_in_json_mode_asks_a_person_to_approve_it() {
     let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
 
