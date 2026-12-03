@@ -19,7 +19,7 @@ pub enum DebugCompanionState {
         set: Vec<(String, String)>,
         unset: Vec<String>,
     },
-    /// The same, as version 1, which LPM CLI 0.82.0 to 0.88.0 also apply; the
+    /// The same, as version 1, which LPM CLI 0.82.0 to 0.89.0 also apply; the
     /// next change moves them to the version this LPM writes.
     OverridesV1 {
         environment: String,
@@ -232,7 +232,7 @@ pub(crate) fn planting(
                 overrides_record(vault_id, 1, environment, set, unset),
             )],
             format!(
-                "Planted personal overrides v1 of {environment}: {}. lpm and LPM CLI 0.82.0 to 0.88.0 apply them, and LPM Vault 1.1.0 to 1.3.0 show the project's team values; the next change of the project's overrides moves them to v{OVERRIDES_VERSION}, which those releases can't use.",
+                "Planted personal overrides v1 of {environment}: {}. lpm and LPM CLI 0.82.0 to 0.89.0 apply them, and LPM Vault 1.1.0 to 1.3.0 show the project's team values; the next change of the project's overrides moves them to v{OVERRIDES_VERSION}, which those releases can't use.",
                 overrides_summary(set, unset)
             ),
         ),

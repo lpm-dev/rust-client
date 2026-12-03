@@ -18,7 +18,7 @@ pub struct KnownFeature {
     pub supported_versions: &'static [u16],
 }
 
-/// Versions 1 and 2 have the same record. Releases 0.82.0 to 0.88.0 apply
+/// Versions 1 and 2 have the same record. Releases 0.82.0 to 0.89.0 apply
 /// version 1 but can share what they build with it, through the remote task
 /// cache or CI emission, so this client writes version 2, which they refuse.
 pub const OVERRIDES: KnownFeature = KnownFeature {
