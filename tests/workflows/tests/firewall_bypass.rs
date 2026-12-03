@@ -613,37 +613,70 @@ async fn managed_policy_turns_off_local_bypass_rules_and_applies_its_own_list() 
     );
 }
 
+/// A server that accepts connections and never answers, until dropped.
+struct SilentServer {
+    address: std::net::SocketAddr,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    accepting: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SilentServer {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepting = std::thread::spawn({
+            let stopping = std::sync::Arc::clone(&stopping);
+            move || {
+                let mut held = Vec::new();
+                for connection in listener.incoming() {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    held.push(connection);
+                }
+            }
+        });
+        Self {
+            address,
+            stopping,
+            accepting: Some(accepting),
+        }
+    }
+}
+
+impl Drop for SilentServer {
+    fn drop(&mut self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Wakes the accept loop, which then sees that it's stopping.
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.join();
+        }
+    }
+}
+
 #[test]
 fn bypass_add_asks_for_approval_soon_when_lpm_firewall_never_answers_the_verdict_preview() {
     // The preview only informs the prompt. A server that accepts the
     // connection and never answers held it for the client's read timeout on
     // every retry, minutes before the person was asked.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for connection in listener.incoming() {
-            held.push(connection);
-        }
-    });
+    let server = SilentServer::start();
     let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
 
-    let started = std::time::Instant::now();
     let output = lpm(&project)
-        .env("LPM_REGISTRY_URL", format!("http://{address}"))
+        .env("LPM_REGISTRY_URL", format!("http://{}", server.address))
         .args(["firewall", "bypass", "add", "agent-tool@1.0.0"])
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(30))
         .output()
-        .expect("lpm firewall bypass add finishes within a minute");
-    let elapsed = started.elapsed();
+        .expect("lpm firewall bypass add runs");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        elapsed < std::time::Duration::from_secs(20),
-        "waited {elapsed:?} for the preview: {stderr}"
-    );
-    assert!(
-        stderr.contains("current verdict unavailable") && stderr.contains("didn't answer"),
+        stderr.contains("current verdict unavailable")
+            && stderr.contains("LPM Firewall didn't answer within 5 seconds")
+            && stderr.contains("the rule won't lift a malware block or an LPM review hold"),
         "{stderr}"
     );
     assert!(

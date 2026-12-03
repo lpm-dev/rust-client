@@ -502,3 +502,202 @@ async fn npm_firewall_batch_verdicts_can_run_anonymously_even_when_token_is_set(
         "anonymous firewall verdict requests must not attach bearer auth"
     );
 }
+
+fn kleur() -> [NpmFirewallBatchPackage; 1] {
+    [NpmFirewallBatchPackage {
+        name: "kleur".to_string(),
+        version: "4.1.5".to_string(),
+        integrity: None,
+        published_at: None,
+    }]
+}
+
+fn kleur_allowed() -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200)
+        .append_header("content-type", "application/json")
+        .set_body_json(serde_json::json!({
+            "requestId": "req-1",
+            "policyMode": "product_default",
+            "summary": {
+                "total": 1,
+                "allow": 1,
+                "warn": 0,
+                "block": 0,
+                "unknown": 1,
+                "matched": 0
+            },
+            "decisions": [{
+                "decisionId": "req-1:1",
+                "name": "kleur",
+                "version": "4.1.5",
+                "action": "allow",
+                "verdict": "unknown",
+                "reason": "unknown package is allowed by default policy",
+                "matchSource": "none",
+                "matchedKey": null,
+                "policyMode": "product_default"
+            }]
+        }))
+}
+
+fn slow_refresh() -> wiremock::Mock {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    Mock::given(method("POST"))
+        .and(path("/api/cli/refresh"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(1500))
+                .set_body_json(serde_json::json!({
+                    "token": "rotated-access",
+                    "refreshToken": "rotated-refresh",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                })),
+        )
+        .expect(1)
+}
+
+#[tokio::test]
+async fn a_verdict_deadline_gives_up_on_a_firewall_that_never_answers() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(kleur_allowed().set_delay(std::time::Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_token("firewall-token");
+
+    let started = std::time::Instant::now();
+    let error = client
+        .npm_firewall_batch_verdicts_within(
+            &kleur(),
+            AuthPosture::AuthRequired,
+            None,
+            Some(std::time::Duration::from_secs(1)),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, LpmError::Network(message) if message == "LPM Firewall didn't answer within 1 second"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_verdict_deadline_lets_a_due_session_refresh_finish_and_save_the_rotated_session() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    slow_refresh().mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(kleur_allowed())
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let response = client
+        .npm_firewall_batch_verdicts_within(
+            &kleur(),
+            AuthPosture::AuthRequired,
+            None,
+            Some(std::time::Duration::from_secs(1)),
+        )
+        .await
+        .expect("the verdict arrives once the refresh has finished");
+
+    assert_eq!(response.summary.allow, 1);
+    assert_eq!(
+        lpm_auth::get_refresh_token(&server.uri()).as_deref(),
+        Some("rotated-refresh")
+    );
+}
+
+#[tokio::test]
+async fn a_verdict_deadline_lets_a_refresh_after_a_rejected_session_finish_and_save_the_rotated_session()
+ {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(header("authorization", "Bearer stale-access"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    slow_refresh().mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(kleur_allowed())
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "stale-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    let response = client
+        .npm_firewall_batch_verdicts_within(
+            &kleur(),
+            AuthPosture::AuthRequired,
+            None,
+            Some(std::time::Duration::from_secs(1)),
+        )
+        .await
+        .expect("the verdict arrives once the refresh has finished");
+
+    assert_eq!(response.summary.allow, 1);
+    assert_eq!(
+        lpm_auth::get_refresh_token(&server.uri()).as_deref(),
+        Some("rotated-refresh")
+    );
+}

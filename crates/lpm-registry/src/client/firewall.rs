@@ -298,11 +298,40 @@ impl RegistryClient {
             .await
     }
 
+    /// [`Self::npm_firewall_batch_verdicts_with_posture_and_policy`] that
+    /// gives up on a verdict exchange, a request with its retries and then
+    /// the answer's body, `timeout` after it starts, with
+    /// [`LpmError::Network`]. The session recovery around an exchange, a
+    /// silent refresh, is never cut short: the Registry spends the stored
+    /// refresh token once it answers one, so a refresh dropped then would
+    /// lose the rotated session and sign the user out.
+    pub async fn npm_firewall_batch_verdicts_within(
+        &self,
+        packages: &[NpmFirewallBatchPackage],
+        posture: AuthPosture,
+        policy_profile: Option<NpmFirewallPolicyProfile>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<NpmFirewallBatchResponse, LpmError> {
+        self.npm_firewall_batch_verdicts_bounded(packages, posture, policy_profile, timeout)
+            .await
+    }
+
     pub async fn npm_firewall_batch_verdicts_with_posture_and_policy(
         &self,
         packages: &[NpmFirewallBatchPackage],
         posture: AuthPosture,
         policy_profile: Option<NpmFirewallPolicyProfile>,
+    ) -> Result<NpmFirewallBatchResponse, LpmError> {
+        self.npm_firewall_batch_verdicts_bounded(packages, posture, policy_profile, None)
+            .await
+    }
+
+    async fn npm_firewall_batch_verdicts_bounded(
+        &self,
+        packages: &[NpmFirewallBatchPackage],
+        posture: AuthPosture,
+        policy_profile: Option<NpmFirewallPolicyProfile>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<NpmFirewallBatchResponse, LpmError> {
         let url = format!("{}/api/registry/-/npm-firewall/verdicts", self.base_url);
         let mut request = serde_json::json!({
@@ -322,11 +351,16 @@ impl RegistryClient {
         let request_body_bytes = body.len() as u64;
         let total_started = std::time::Instant::now();
         let request_started = std::time::Instant::now();
+        let exchange_deadline = std::sync::Mutex::new(None);
         let response = self
             .execute_with_recovery(posture, || {
                 let body = body.clone();
                 let url = url.clone();
-                async move {
+                let deadline = timeout.map(ExchangeDeadline::starting_now);
+                *exchange_deadline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = deadline;
+                ExchangeDeadline::bound(deadline, async move {
                     let mut req = self
                         .http
                         .for_manual_redirect_url(&url)
@@ -339,9 +373,12 @@ impl RegistryClient {
                         req = req.bearer_auth(bearer);
                     }
                     self.send_with_retry(req).await
-                }
+                })
             })
             .await?;
+        let exchange_deadline = exchange_deadline
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let request_ms = elapsed_millis(request_started);
         let age_secs = response
             .headers()
@@ -369,9 +406,13 @@ impl RegistryClient {
             }
             MetadataCacheDirective::NoStore => NpmFirewallCacheDirective::NoStore,
         };
-        let (mut parsed, body_timings) = parse_capped_api_json_with_timing::<
-            NpmFirewallBatchResponse,
-        >(response, "npm firewall batch verdict response")
+        let (mut parsed, body_timings) = ExchangeDeadline::bound(
+            exchange_deadline,
+            parse_capped_api_json_with_timing::<NpmFirewallBatchResponse>(
+                response,
+                "npm firewall batch verdict response",
+            ),
+        )
         .await?;
         parsed.cache_directive = cache_directive;
         parsed.client_timing = Some(NpmFirewallClientTiming {
@@ -383,5 +424,41 @@ impl RegistryClient {
             response_body_bytes: body_timings.body_bytes,
         });
         Ok(parsed)
+    }
+}
+
+/// When a verdict exchange of
+/// [`RegistryClient::npm_firewall_batch_verdicts_within`] gives up.
+#[derive(Clone, Copy)]
+struct ExchangeDeadline {
+    at: tokio::time::Instant,
+    timeout: std::time::Duration,
+}
+
+impl ExchangeDeadline {
+    fn starting_now(timeout: std::time::Duration) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + timeout,
+            timeout,
+        }
+    }
+
+    /// `work` until `deadline`, or all of it without one.
+    async fn bound<T>(
+        deadline: Option<Self>,
+        work: impl std::future::Future<Output = Result<T, LpmError>>,
+    ) -> Result<T, LpmError> {
+        let Some(deadline) = deadline else {
+            return work.await;
+        };
+        tokio::time::timeout_at(deadline.at, work)
+            .await
+            .unwrap_or_else(|_| {
+                let seconds = deadline.timeout.as_secs();
+                Err(LpmError::Network(format!(
+                    "LPM Firewall didn't answer within {seconds} second{}",
+                    if seconds == 1 { "" } else { "s" }
+                )))
+            })
     }
 }

@@ -213,11 +213,13 @@ enum Preview {
     Unavailable(String),
 }
 
-/// How long `add` waits for a verdict preview that only informs the prompt.
-/// The client retries a request that fails or never answers, which offline,
-/// or against a server that never answers, kept the person waiting for
-/// seconds to minutes before they were asked. `--allow-malware`, which needs
-/// the verdict, waits for the retries.
+/// How long `add` waits for a verdict exchange without `--allow-malware`.
+/// That preview informs the prompt and refuses early a rule that couldn't
+/// lift its block; install keeps such a block either way. The client
+/// retries a request that fails or never answers, which offline, or against
+/// a server that never answers, kept the person waiting for seconds to
+/// minutes before they were asked. `--allow-malware`, which needs the
+/// verdict, waits for the retries.
 const INFORMATIONAL_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn preview_exact_specs(
@@ -242,22 +244,14 @@ async fn preview_exact_specs(
     if packages.is_empty() {
         return previews;
     }
-    let request = client.npm_firewall_batch_verdicts_with_posture_and_policy(
-        &packages,
-        AuthPosture::AuthRequired,
-        Some(profile),
-    );
-    let answer = match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, request)
-            .await
-            .unwrap_or_else(|_| {
-                Err(LpmError::Network(format!(
-                    "LPM Firewall didn't answer within {} seconds",
-                    timeout.as_secs()
-                )))
-            }),
-        None => request.await,
-    };
+    let answer = client
+        .npm_firewall_batch_verdicts_within(
+            &packages,
+            AuthPosture::AuthRequired,
+            Some(profile),
+            timeout,
+        )
+        .await;
     match answer {
         Ok(response) => {
             // As installs count them: a block row for a version this preview
@@ -553,7 +547,10 @@ fn print_add_request(
                 install_ui::detail_line(install_ui::terminal_line!(
                     "  › {} - {}",
                     install_ui::field(&spec.to_string()),
-                    install_ui::dim(&format!("current verdict unavailable: {reason}")),
+                    install_ui::dim(&format!(
+                        "current verdict unavailable ({reason}); the rule won't lift a malware \
+                         block or an LPM review hold"
+                    )),
                 ));
             }
             None => install_ui::detail_line(install_ui::terminal_line!(
