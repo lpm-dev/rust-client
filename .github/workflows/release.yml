@@ -549,6 +549,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The fat-LTO link of lpm-rs peaks at about 20 GB on arm64 Linux and 9 GB
+      # on x64, and GitHub's Linux runners have 16 GB of memory and at most a
+      # 3 GB swap file. x64 gets the swap too, as headroom. It goes on whichever
+      # of / and /mnt has more room: x64 runners keep their scratch disk at /mnt.
+      - name: Add swap for the release link
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          dir=/
+          if mountpoint -q /mnt \
+            && [ "$(df --output=avail -k /mnt | tail -1)" -gt "$(df --output=avail -k / | tail -1)" ]; then
+            dir=/mnt
+          fi
+          sudo fallocate -l 12G "$dir/lpm-release-swap"
+          sudo chmod 600 "$dir/lpm-release-swap"
+          sudo mkswap "$dir/lpm-release-swap" > /dev/null
+          sudo swapon "$dir/lpm-release-swap"
+          swapon --show
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
