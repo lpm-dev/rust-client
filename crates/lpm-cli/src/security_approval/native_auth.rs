@@ -136,11 +136,11 @@ fn request_windows_hello_approval(
         }
     }
 
-    let hwnd = unsafe {
+    let hwnd = dialog_owner(unsafe {
         // SAFETY: `GetConsoleWindow` only returns the HWND associated with this process's
         // console, or a null HWND when there is no console window.
         GetConsoleWindow()
-    };
+    });
     let operation = if hwnd.is_null() {
         UserConsentVerifier::RequestVerificationAsync(prompt)
     } else {
@@ -171,6 +171,26 @@ fn request_windows_hello_approval(
         ))
     })?;
     Ok(windows_hello_verification_action(result.0))
+}
+
+/// The window Windows Hello's dialog belongs to, for this process's console
+/// window: the top-level window that owns it. A console that Windows
+/// Terminal or another ConPTY host draws has a hidden 0×0 window owned by
+/// the terminal's, and a dialog owned by that opens at the screen's corner.
+/// A classic console window owns itself; no window stays none.
+#[cfg(target_os = "windows")]
+fn dialog_owner(
+    console: super::windows_hello_bindings::HWND,
+) -> super::windows_hello_bindings::HWND {
+    use super::windows_hello_bindings::{GA_ROOTOWNER, GetAncestor, UINT};
+
+    if console.is_null() {
+        return console;
+    }
+    // SAFETY: `GetAncestor` reads window relationships only, and answers
+    // null for a window that no longer exists.
+    let owner = unsafe { GetAncestor(console, GA_ROOTOWNER as UINT) };
+    if owner.is_null() { console } else { owner }
 }
 
 #[cfg(target_os = "windows")]
@@ -446,6 +466,54 @@ mod backend_tests {
         // SAFETY: constructing an LAContext has no preconditions and verifies
         // LocalAuthentication.framework stays linked under -Wl,-dead_strip_dylibs.
         let _context = unsafe { objc2_local_authentication::LAContext::new() };
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_hello_dialog_owner_tests {
+    use super::dialog_owner;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    /// A hidden window of the predefined `STATIC` class, owned by `owner`.
+    fn window(owner: HWND) -> HWND {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: the class name is NUL-terminated and outlives the call; the
+        // other pointers are null, which the call accepts.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!window.is_null(), "{}", std::io::Error::last_os_error());
+        window
+    }
+
+    #[test]
+    fn the_dialog_belongs_to_the_terminal_window_that_owns_the_console_window() {
+        let terminal = window(std::ptr::null_mut());
+        let pseudo_console = window(terminal);
+
+        assert_eq!(dialog_owner(pseudo_console.cast()), terminal.cast());
+        assert_eq!(dialog_owner(terminal.cast()), terminal.cast());
+        assert!(dialog_owner(std::ptr::null_mut()).is_null());
+
+        // SAFETY: both windows were created on this thread above.
+        unsafe {
+            DestroyWindow(pseudo_console);
+            DestroyWindow(terminal);
+        }
     }
 }
 

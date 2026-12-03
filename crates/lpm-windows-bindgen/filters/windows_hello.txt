@@ -8,6 +8,10 @@ Windows.Security.Credentials.UI.UserConsentVerificationResult
 // Windows.Win32 namespace, without the Windows.Win32.System.* sub-namespaces.
 Windows.Win32.IUserConsentVerifierInterop
 Windows.Win32.GetConsoleWindow
+// The terminal window that owns the hidden window of a console a ConPTY host
+// such as Windows Terminal draws.
+Windows.Win32.GetAncestor
+Windows.Win32.GA_ROOTOWNER
 Windows.Win32.RoInitialize
 Windows.Win32.RoUninitialize
 Windows.Win32.RO_INIT_MULTITHREADED
