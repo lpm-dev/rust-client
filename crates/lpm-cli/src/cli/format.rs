@@ -2310,13 +2310,11 @@ mod tests {
                 "  policy hijacked@1.0.0 is a policy block (Policy · Credential sent to publisher), not malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)"
             ]
         );
-        assert_eq!(
-            plain("lpm_policy_blocks"),
-            [
-                "  policy hijacked@1.0.0 is a policy block, not malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)"
-            ]
-        );
-        for malware_group in ["lpm_ai_malware_typosquat", "lpm_ai_confirmed_malware"] {
+        for malware_group in [
+            "lpm_ai_malware_typosquat",
+            "lpm_ai_confirmed_malware",
+            "lpm_policy_blocks",
+        ] {
             assert_eq!(
                 plain(malware_group),
                 [

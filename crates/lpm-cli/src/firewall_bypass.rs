@@ -273,12 +273,15 @@ fn valid_npm_name(name: &str) -> bool {
     }
 }
 
-/// Whether `group` is a policy-block category, `lpm_policy_blocks`, or an
-/// AI-confirmed malware type: the groups split out of
-/// `lpm_ai_confirmed_malware`.
+/// Whether `group` is a policy-block category or an AI-confirmed malware
+/// type: the groups split out of `lpm_ai_confirmed_malware`.
+/// `lpm_policy_blocks` is only a profile key, so a block under it is an
+/// unknown group.
 fn is_policy_block_or_ai_malware_group(group: &str) -> bool {
-    lpm_registry::client::NpmFirewallPolicyKey::parse(group)
-        .is_some_and(lpm_registry::client::NpmFirewallPolicyKey::is_optional)
+    use lpm_registry::client::NpmFirewallPolicyKey as Key;
+    Key::parse(group).is_some_and(|key| {
+        Key::POLICY_BLOCK_CATEGORIES.contains(&key) || Key::AI_MALWARE_TYPES.contains(&key)
+    })
 }
 
 /// What a block is about, which decides the rules that may lift it.
@@ -1118,6 +1121,7 @@ mod tests {
             ("suspicious", Some("lpm_ai_confirmed_malware")),
             ("suspicious", Some("trusted_public_malicious_advisories")),
             ("suspicious", Some("lpm_ai_group_from_the_future")),
+            ("suspicious", Some("lpm_policy_blocks")),
             ("suspicious", None),
         ] {
             let class = BlockClass::of(verdict, group);
@@ -1132,9 +1136,9 @@ mod tests {
     #[test]
     fn policy_blocks_and_ai_malware_categories_are_lifted_as_malware_whatever_the_verdict() {
         use lpm_registry::client::NpmFirewallPolicyKey;
-        for key in NpmFirewallPolicyKey::ALL
+        for key in NpmFirewallPolicyKey::POLICY_BLOCK_CATEGORIES
             .into_iter()
-            .filter(|key| key.is_optional())
+            .chain(NpmFirewallPolicyKey::AI_MALWARE_TYPES)
         {
             for verdict in ["malicious", "suspicious"] {
                 let class = BlockClass::of(verdict, Some(key.as_str()));

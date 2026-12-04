@@ -467,9 +467,6 @@ pub(crate) fn policy_key_title(key: NpmFirewallPolicyKey) -> &'static str {
 /// `None` for any other group, including malware.
 pub(crate) fn policy_block_description(group: &str) -> Option<String> {
     let key = NpmFirewallPolicyKey::parse(group)?;
-    if key == NpmFirewallPolicyKey::LpmPolicyBlocks {
-        return Some("a policy block".to_string());
-    }
     NpmFirewallPolicyKey::POLICY_BLOCK_CATEGORIES
         .contains(&key)
         .then(|| format!("a policy block ({})", policy_key_title(key)))
