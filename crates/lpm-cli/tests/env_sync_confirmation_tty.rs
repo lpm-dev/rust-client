@@ -172,12 +172,56 @@ mod tty {
         server
     }
 
+    /// Whether lpm asked the registry about [`PAIRING_CODE`].
+    async fn asked_about_the_code(server: &MockServer) -> bool {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|request| request.url.path().starts_with("/api/vault/pair/"))
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn json_env_pair_still_asks_in_a_terminal_and_a_no_sends_no_key() {
+    async fn json_env_pair_in_a_terminal_refuses_without_asking_or_sending_the_code() {
         let project = TempDir::new().expect("create project");
         let lpm_home = TempDir::new().expect("create LPM home");
         let server = pairing_registry(lpm_home.path()).await;
         let options = PtyOptions {
+            registry_url: Some(server.uri()),
+            ..PtyOptions::default()
+        };
+
+        let (session, _) = run_in_pty_with(
+            project.path(),
+            lpm_home.path(),
+            &["--json", "env", "pair", PAIRING_CODE],
+            &[],
+            &options,
+        );
+
+        assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
+        assert!(
+            session.transcript.contains("confirmation_required")
+                && session.transcript.contains("`--yes`"),
+            "{}",
+            session.transcript
+        );
+        assert!(
+            !session.transcript.contains("Type 'y' to approve"),
+            "{}",
+            session.transcript
+        );
+        assert!(!asked_about_the_code(&server).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn env_pair_with_its_output_redirected_still_asks_in_the_terminal() {
+        let project = TempDir::new().expect("create project");
+        let lpm_home = TempDir::new().expect("create LPM home");
+        let server = pairing_registry(lpm_home.path()).await;
+        let options = PtyOptions {
+            capture_stdout: true,
             registry_url: Some(server.uri()),
             line_prompts: true,
             ..PtyOptions::default()
@@ -186,17 +230,55 @@ mod tty {
         let (session, _) = run_in_pty_with(
             project.path(),
             lpm_home.path(),
-            &["--json", "env", "pair", PAIRING_CODE],
+            &["env", "pair", PAIRING_CODE],
             &[(b"Type 'y' to approve", vec![b"n\n"])],
             &options,
         );
 
         assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
+        for shown in [
+            "Browser key fingerprint",
+            "Verify the dashboard shows the same number",
+            "No wrapping key was sent.",
+        ] {
+            assert!(
+                session.transcript.contains(shown),
+                "the terminal must show {shown:?}: {}",
+                session.transcript
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn env_pair_with_its_errors_redirected_refuses_without_asking_or_sending_the_code() {
+        let project = TempDir::new().expect("create project");
+        let lpm_home = TempDir::new().expect("create LPM home");
+        let server = pairing_registry(lpm_home.path()).await;
+        let options = PtyOptions {
+            capture_stderr: true,
+            registry_url: Some(server.uri()),
+            ..PtyOptions::default()
+        };
+
+        let (session, stderr) = run_in_pty_with(
+            project.path(),
+            lpm_home.path(),
+            &["env", "pair", PAIRING_CODE],
+            &[],
+            &options,
+        );
+        let stderr = common::strip_ansi(&stderr.unwrap_or_default());
+
+        assert_eq!(session.status.code(), Some(1), "{stderr}");
         assert!(
-            session.transcript.contains("confirmation_declined")
-                && session.transcript.contains("No wrapping key was sent."),
+            stderr.contains("Confirmation required") && stderr.contains("`--yes`"),
+            "{stderr}"
+        );
+        assert!(
+            !session.transcript.contains("Type 'y' to approve"),
             "{}",
             session.transcript
         );
+        assert!(!asked_about_the_code(&server).await);
     }
 }
