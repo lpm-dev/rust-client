@@ -756,6 +756,9 @@ pub fn bundled_root_certificates() -> impl Iterator<Item = reqwest::Certificate>
         })
 }
 
+/// How LPM names itself to servers that ask clients to identify themselves.
+pub const USER_AGENT: &str = concat!("lpm-rs/", env!("CARGO_PKG_VERSION"));
+
 /// Build an asynchronous reqwest client with the workspace redirect policy,
 /// trusting the [bundled root certificates](bundled_root_certificates).
 pub fn client_builder() -> reqwest::ClientBuilder {

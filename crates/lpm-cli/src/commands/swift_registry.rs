@@ -3504,6 +3504,7 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
                 github: false,
                 gitlab: false,
                 socket: false,
+                vercel: false,
                 custom_registry: None,
                 all_custom_registries: false,
             },

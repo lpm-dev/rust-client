@@ -23,13 +23,16 @@ pub(in crate::commands::config) async fn run_integrations_menu(
     config_path: &std::path::Path,
 ) -> Result<(), LpmError> {
     let socket = read_socket_settings(config_path)?;
+    let vercel = super::vercel::project_cache_summary();
     let choice: &str = cliclack::select(INTEGRATIONS_GUIDED_MENU_LABEL)
         .item("socket", "Socket.dev", format_socket_settings(socket))
+        .item("vercel", "Vercel Remote Cache", vercel)
         .item("back", "Back", "return to the settings")
         .interact()
         .map_err(prompt_err)?;
     match choice {
         "socket" => run_socket_wizard(config_path, None, false).await,
+        "vercel" => super::vercel::run_vercel_wizard(None, false).await,
         _ => Ok(()),
     }
 }

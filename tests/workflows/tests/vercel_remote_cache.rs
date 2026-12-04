@@ -305,6 +305,13 @@ async fn cache_status_json_names_vercel_its_team_and_a_read_only_token() {
     assert_eq!(remote["status"], serde_json::json!("enabled"));
     assert_eq!(remote["read_only"], serde_json::json!(true));
     assert_eq!(remote["error"], serde_json::Value::Null);
+    insta::with_settings!({
+        filters => vec![(r"http://127\.0\.0\.1:\d+", "[VERCEL_API]")],
+    }, {
+        insta::assert_json_snapshot!("vercel_cache_status", envelope, {
+            ".local" => "[local]",
+        });
+    });
 }
 
 #[tokio::test]
@@ -332,22 +339,226 @@ async fn cache_status_says_which_team_vercel_refused_the_token() {
     );
 }
 
-#[test]
-fn a_vercel_project_without_a_vercel_token_says_how_to_give_it_one() {
+#[tokio::test]
+async fn a_vercel_project_without_a_vercel_token_says_how_to_give_it_one() {
+    let (server, _cache) = vercel_api().await;
     let project = vercel_project();
 
-    let output = lpm(&project)
+    let output = on_vercel(&project, &server)
         .env("LPM_REMOTE_CACHE_TOKEN", "lpm_token_never_sent_to_vercel")
         .args(["--json", "cache", "status"])
         .output()
         .unwrap();
+
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "LPM_REMOTE_CACHE_TOKEN never goes to Vercel"
+    );
 
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["remote"]["provider"], serde_json::json!("vercel"));
     assert_eq!(
         envelope["remote"]["error"],
         serde_json::json!(
-            "remote cache provider is vercel but no Vercel token is set; set TURBO_TOKEN, and TURBO_TEAM to the team's slug"
+            "remote cache provider is vercel but no Vercel token is set; run `lpm login --vercel`, or set TURBO_TOKEN and TURBO_TEAM"
         )
     );
+}
+
+/// Vercel's account endpoints, as `lpm login --vercel` asks them about
+/// `TOKEN`, a token scoped to `TEAM_ID` (slug `acme`).
+async fn mount_account(server: &MockServer) {
+    let answer = |route: &'static str, body: serde_json::Value| {
+        Mock::given(wiremock::matchers::path(route))
+            .and(wiremock::matchers::header(
+                "authorization",
+                format!("Bearer {TOKEN}").as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+    };
+    answer(
+        "/v2/user",
+        serde_json::json!({ "user": { "username": "ada", "defaultTeamId": TEAM_ID } }),
+    )
+    .mount(server)
+    .await;
+    answer(
+        "/v2/teams",
+        serde_json::json!({ "teams": [{ "id": TEAM_ID, "slug": "acme", "limited": false }] }),
+    )
+    .mount(server)
+    .await;
+    answer(
+        "/v5/user/tokens/current",
+        serde_json::json!({ "token": { "scopes": [{ "type": "team", "teamId": TEAM_ID }] } }),
+    )
+    .mount(server)
+    .await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(vercel_error(
+            403,
+            serde_json::json!({ "code": "forbidden", "message": "Not authorized", "invalidToken": true }),
+        ))
+        .with_priority(10)
+        .mount(server)
+        .await;
+}
+
+fn cache_status_error(project: &TempProject, server: &MockServer) -> serde_json::Value {
+    let output = on_vercel(project, server)
+        .args(["--json", "cache", "status"])
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    envelope["remote"]["error"].clone()
+}
+
+#[tokio::test]
+async fn login_vercel_checks_the_token_with_vercel_and_logout_removes_it() {
+    let (server, _cache) = vercel_api().await;
+    mount_account(&server).await;
+    let project = vercel_project();
+
+    let login = on_vercel(&project, &server)
+        .args(["--json", "login", "--vercel", "--token", TOKEN])
+        .output()
+        .unwrap();
+
+    assert!(login.status.success(), "{}", output_text(&login));
+    assert!(!output_text(&login).contains(TOKEN));
+    let report: serde_json::Value = serde_json::from_slice(&login.stdout).unwrap();
+    insta::assert_json_snapshot!("vercel_login", report, {
+        ".storage_backend" => "[backend]",
+        ".storage_degraded" => "[degraded]",
+    });
+    assert_eq!(
+        cache_status_error(&project, &server),
+        serde_json::json!(
+            "LPM_VERCEL_API_URL points away from Vercel's API, and LPM sends the Vercel login it stores only to Vercel; set TURBO_TOKEN for that endpoint"
+        ),
+        "the stored login is found, and kept from a test API"
+    );
+
+    let logout = lpm(&project).args(["logout", "--vercel"]).output().unwrap();
+
+    assert!(logout.status.success(), "{}", output_text(&logout));
+    assert!(output_text(&logout).contains("Logged out from Vercel"));
+    assert_eq!(
+        cache_status_error(&project, &server),
+        serde_json::json!(
+            "remote cache provider is vercel but no Vercel token is set; run `lpm login --vercel`, or set TURBO_TOKEN and TURBO_TEAM"
+        )
+    );
+}
+
+#[tokio::test]
+async fn login_vercel_with_a_token_vercel_refuses_is_forbidden_and_stores_nothing() {
+    let (server, _cache) = vercel_api().await;
+    mount_account(&server).await;
+    let project = vercel_project();
+
+    let login = on_vercel(&project, &server)
+        .args(["--json", "login", "--vercel", "--token", "vcp_revoked"])
+        .output()
+        .unwrap();
+
+    assert_eq!(login.status.code(), Some(1), "{}", output_text(&login));
+    let envelope: serde_json::Value = serde_json::from_slice(&login.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "forbidden", "{envelope}");
+    assert!(
+        envelope["error"].as_str().is_some_and(|error| error
+            .ends_with("Vercel refused the token: the token isn't valid or has expired")),
+        "{envelope}"
+    );
+    assert!(!output_text(&login).contains("vcp_revoked"));
+    assert_eq!(
+        cache_status_error(&project, &server),
+        serde_json::json!(
+            "remote cache provider is vercel but no Vercel token is set; run `lpm login --vercel`, or set TURBO_TOKEN and TURBO_TEAM"
+        )
+    );
+}
+
+#[test]
+fn login_vercel_without_a_token_outside_a_terminal_says_how_to_give_one() {
+    let project = vercel_project();
+
+    let output = lpm(&project)
+        .args(["--json", "login", "--vercel"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "missing_required_argument", "{envelope}");
+    assert_eq!(
+        envelope["error"],
+        "pass a Vercel access token with `--token`, or set TURBO_TOKEN instead of storing one",
+        "{envelope}"
+    );
+}
+
+#[test]
+fn config_vercel_outside_a_terminal_names_the_scripted_setup() {
+    let project = vercel_project();
+
+    let output = lpm(&project).args(["config", "vercel"]).output().unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        output_text(&output).contains(
+            "lpm config vercel requires a TTY; for scripts, set remoteCache.provider to \"vercel\" in lpm.json, and run `lpm login --vercel` or set TURBO_TOKEN"
+        ),
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[tokio::test]
+async fn whoami_lists_the_vercel_credential_remote_cache_requests_would_send() {
+    use support::auth_state::{SessionSeed, seed_sessions};
+    use support::mock_registry::MockRegistry;
+
+    let (server, _cache) = vercel_api().await;
+    mount_account(&server).await;
+    let project = vercel_project();
+    let registry = MockRegistry::start().await;
+    registry
+        .with_authenticated_whoami("lpm-access", "testuser", "test@example.com")
+        .await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &registry.url(),
+            access_token: Some("lpm-access"),
+            refresh_token: None,
+            session_access_expires_at: None,
+        }],
+    );
+    let integrations = |turbo_token: Option<&str>| {
+        let mut command = support::lpm_with_registry(&project, &registry.url());
+        if let Some(token) = turbo_token {
+            command.env("TURBO_TOKEN", token);
+        }
+        let output = command.args(["whoami", "--json"]).output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["integrations"].clone()
+    };
+
+    assert_eq!(integrations(None), serde_json::json!([]));
+    assert_eq!(
+        integrations(Some("vcp_env"))[0]["status"],
+        serde_json::json!("configured (env: TURBO_TOKEN)")
+    );
+    let login = on_vercel(&project, &server)
+        .args(["login", "--vercel", "--token", TOKEN])
+        .output()
+        .unwrap();
+    assert!(login.status.success(), "{}", output_text(&login));
+    let stored = integrations(None);
+    insta::assert_json_snapshot!("whoami_vercel_integration", stored, {
+        "[].storage_backend" => "[backend]",
+        "[].storage_degraded" => "[degraded]",
+    });
 }

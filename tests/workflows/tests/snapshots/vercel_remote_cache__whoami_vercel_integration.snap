@@ -1,0 +1,12 @@
+---
+source: tests/workflows/tests/vercel_remote_cache.rs
+expression: stored
+---
+[
+  {
+    "name": "vercel.com",
+    "status": "ada (access token, team acme)",
+    "storage_backend": "[backend]",
+    "storage_degraded": "[degraded]"
+  }
+]

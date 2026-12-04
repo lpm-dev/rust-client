@@ -288,7 +288,8 @@ impl ThirdPartyCredentialSource {
         }
     }
 
-    fn registry_status(self) -> &'static str {
+    /// How `whoami` describes where the credential comes from.
+    pub fn registry_status(self) -> &'static str {
         match self {
             Self::GithubEnvironment => "configured (env: GITHUB_TOKEN)",
             Self::GitlabEnvironment => "configured (env: GITLAB_TOKEN)",
@@ -877,6 +878,38 @@ pub fn set_socket_token_with_backend(token: &str) -> Result<AuthStorageBackend, 
 pub fn clear_socket_token() -> Result<(), String> {
     clear_stored_token(SOCKET_CREDENTIAL_KEY)
         .map_err(|e| format!("failed to clear Socket token: {e}"))
+}
+
+// ─── Vercel Login ──────────────────────────────────────────────────
+
+/// The key `lpm login --vercel` stores its login under: not a URL, so no
+/// registry lookup or custom-registry listing ever takes it for a
+/// registry's token. The value is the CLI's own serialized login, a token or
+/// an OAuth session.
+const VERCEL_CREDENTIAL_KEY: &str = "vercel:login";
+
+/// The login `lpm login --vercel` stored, as it serialized it, and where.
+pub fn stored_vercel_login() -> Option<(String, AuthStorageBackend)> {
+    get_stored_builtin_token_with_backend(VERCEL_CREDENTIAL_KEY)
+        .map(|stored| (stored.token, stored.backend))
+}
+
+/// Stores the serialized Vercel login (`lpm login --vercel`, or an OAuth
+/// session's refresh).
+pub fn set_vercel_login_with_backend(serialized: &str) -> Result<AuthStorageBackend, String> {
+    set_token_with_backend(VERCEL_CREDENTIAL_KEY, serialized)
+}
+
+/// Clears the stored Vercel login (`lpm logout --vercel`).
+pub fn clear_vercel_login() -> Result<(), String> {
+    clear_stored_token(VERCEL_CREDENTIAL_KEY)
+        .map_err(|e| format!("failed to clear Vercel login: {e}"))
+}
+
+/// The lock every process holds while it reads, refreshes, and stores the
+/// Vercel OAuth session, whose refresh tokens work once each.
+pub fn vercel_login_lock_path() -> Result<PathBuf, String> {
+    session_lock_path(VERCEL_CREDENTIAL_KEY)
 }
 
 // ─── GitHub Token ──────────────────────────────────────────────────
@@ -1553,7 +1586,11 @@ fn write_custom_registries_checked(
 fn is_builtin_registry_url(registry_url: &str) -> bool {
     matches!(
         registry_url,
-        NPM_REGISTRY_URL | GITHUB_REGISTRY_URL | GITLAB_REGISTRY_URL | SOCKET_CREDENTIAL_KEY
+        NPM_REGISTRY_URL
+            | GITHUB_REGISTRY_URL
+            | GITLAB_REGISTRY_URL
+            | SOCKET_CREDENTIAL_KEY
+            | VERCEL_CREDENTIAL_KEY
     )
 }
 
@@ -6473,6 +6510,36 @@ mod tests {
                 resolve_socket_credential()
                     .map(|credential| credential.with_exposed_token(str::to_owned)),
                 Some("socket-file-token".to_string())
+            );
+        });
+    }
+
+    #[test]
+    fn a_stored_vercel_login_is_never_listed_or_used_as_a_registry_token() {
+        with_temp_home(|_home| {
+            let _env = LocalEnvGuard::update([("LPM_FORCE_FILE_AUTH", Some("1".into()))]);
+
+            set_vercel_login_with_backend(r#"{"kind":"token","token":"vcp_file"}"#)
+                .expect("store the Vercel login");
+
+            assert!(
+                list_custom_registries().is_empty(),
+                "{:?}",
+                list_custom_registries()
+            );
+            assert!(
+                list_registry_auth_statuses().is_empty(),
+                "a Vercel login isn't a registry"
+            );
+            assert_eq!(
+                stored_vercel_login().map(|(serialized, _)| serialized),
+                Some(r#"{"kind":"token","token":"vcp_file"}"#.to_string())
+            );
+
+            clear_vercel_login().expect("clear the Vercel login");
+            assert_eq!(
+                stored_vercel_login().map(|(serialized, _)| serialized),
+                None
             );
         });
     }

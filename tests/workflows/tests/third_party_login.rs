@@ -126,7 +126,7 @@ fn a_login_registry_value_that_starts_with_a_dash_is_refused_without_repeating_i
 fn login_with_an_empty_token_is_a_usage_error() {
     let project = TempProject::empty(r#"{"name":"login-empty","version":"1.0.0"}"#);
 
-    for target in ["--npm", "--socket"] {
+    for target in ["--npm", "--socket", "--vercel"] {
         let output = lpm(&project)
             .args(["--json", "login", target, "--token", ""])
             .output()

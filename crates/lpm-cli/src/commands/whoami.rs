@@ -56,6 +56,12 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
                 "role": o.role,
             })).collect::<Vec<_>>(),
             "registries": build_registries_json(storage_status),
+            "integrations": integrations().iter().map(|integration| serde_json::json!({
+                "name": integration.name,
+                "status": integration.status,
+                "storage_backend": integration.storage.backend_json_value(),
+                "storage_degraded": integration.storage.degraded,
+            })).collect::<Vec<_>>(),
             "storage_backend": storage_status.backend_json_value(),
             "storage_degraded": storage_status.degraded,
         });
@@ -313,6 +319,14 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     for registry in &external_registries {
         whoami_ui::registry(&registry.name, &registry.status, true);
     }
+    let integrations = integrations();
+    if !integrations.is_empty() {
+        whoami_ui::blank_line();
+        whoami_ui::section("integrations");
+        for integration in &integrations {
+            whoami_ui::registry(integration.name, &integration.status, true);
+        }
+    }
 
     // Show token expiry warnings
     let expiry_warnings = auth::check_token_expiry_warnings();
@@ -321,6 +335,51 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     }
     whoami_ui::done("Identity loaded");
     Ok(())
+}
+
+/// A service other than a registry that LPM holds a credential for.
+struct Integration {
+    name: &'static str,
+    status: String,
+    storage: auth::AuthStorageStatus,
+}
+
+/// Socket.dev and Vercel, each when LPM has a credential for it.
+fn integrations() -> Vec<Integration> {
+    let mut integrations = Vec::with_capacity(2);
+    if let Some(credential) = lpm_auth::resolve_socket_credential() {
+        let source = credential.source();
+        integrations.push(Integration {
+            name: "socket.dev",
+            status: source.registry_status().into(),
+            storage: source.storage_status(),
+        });
+    }
+    let vercel_environment = ["TURBO_TOKEN", "VERCEL_ARTIFACTS_TOKEN"]
+        .into_iter()
+        .find(|variable| std::env::var(variable).is_ok_and(|value| !value.trim().is_empty()));
+    let vercel = match vercel_environment {
+        Some(variable) => Some(Integration {
+            name: "vercel.com",
+            status: format!("configured (env: {variable})"),
+            storage: auth::AuthStorageStatus::none(),
+        }),
+        None => match crate::vercel::stored_login() {
+            Ok(Some((login, backend))) => Some(Integration {
+                name: "vercel.com",
+                status: login.describe(),
+                storage: auth::AuthStorageStatus::from_backend(backend),
+            }),
+            Ok(None) => None,
+            Err(error) => Some(Integration {
+                name: "vercel.com",
+                status: error,
+                storage: auth::AuthStorageStatus::none(),
+            }),
+        },
+    };
+    integrations.extend(vercel);
+    integrations
 }
 
 /// Build the registries array for JSON output.

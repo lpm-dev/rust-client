@@ -167,10 +167,10 @@ pub(crate) struct StageArgs {
 
 #[derive(Args)]
 #[command(
-    after_help = "Pass --token <TOKEN> to store an explicit token for npm, GitHub Packages, GitLab Packages, a custom registry, or Socket.",
+    after_help = "Pass --token <TOKEN> to store an explicit token for npm, GitHub Packages, GitLab Packages, a custom registry, Socket, or Vercel.",
     group(
         clap::ArgGroup::new("login_target")
-            .args(["npm", "github", "gitlab", "login_registry", "socket"])
+            .args(["npm", "github", "gitlab", "login_registry", "socket", "vercel"])
             .multiple(false)
     ),
     group(
@@ -206,6 +206,10 @@ pub(crate) struct LoginArgs {
     #[arg(long)]
     pub(crate) socket: bool,
 
+    /// Store a Vercel access token for the `vercel` remote cache provider.
+    #[arg(long)]
+    pub(crate) vercel: bool,
+
     /// Save GITHUB_TOKEN or GITLAB_TOKEN to secure storage.
     #[arg(long, conflicts_with = "token", requires = "environment_import_target")]
     pub(crate) save_env_token: bool,
@@ -233,7 +237,11 @@ pub(crate) struct LogoutArgs {
     #[arg(long)]
     pub(crate) socket: bool,
 
-    /// Log out from all registries (LPM + npm + GitHub + GitLab + custom) and Socket.
+    /// Remove the stored Vercel login, revoking a browser login.
+    #[arg(long)]
+    pub(crate) vercel: bool,
+
+    /// Log out from all registries (LPM + npm + GitHub + GitLab + custom), Socket and Vercel.
     #[arg(long)]
     pub(crate) all: bool,
 

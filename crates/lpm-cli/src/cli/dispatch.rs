@@ -1844,11 +1844,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                 gitlab,
                 login_registry,
                 socket,
+                vercel,
                 save_env_token,
             } = args;
             let token = cli.token.clone();
             if socket {
                 commands::third_party_login::run_socket(token, cli.json).await
+            } else if vercel {
+                commands::third_party_login::run_vercel(token, cli.json).await
             } else if npm {
                 commands::third_party_login::run_npm(&client, token, cli.json).await
             } else if github {
@@ -1874,10 +1877,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                 github,
                 gitlab,
                 socket,
+                vercel,
                 all,
                 logout_registry,
             } = args;
-            let has_specific = npm || github || gitlab || socket || logout_registry.is_some();
+            let has_specific =
+                npm || github || gitlab || socket || vercel || logout_registry.is_some();
             if revoke && has_specific && !all {
                 return Err(lpm_common::LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,
@@ -1902,6 +1907,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     github: all || github,
                     gitlab: all || gitlab,
                     socket: all || socket,
+                    vercel: all || vercel,
                     custom_registry: (!all).then_some(logout_registry.as_deref()).flatten(),
                     all_custom_registries: all,
                 },

@@ -15,6 +15,7 @@ mod source_analysis;
 mod triage;
 mod trust_policy;
 mod typosquat;
+mod vercel;
 
 mod prelude {
     pub(in crate::commands::config) use crate::install_ui;
@@ -115,3 +116,4 @@ pub(crate) use typosquat::{TYPOSQUAT_GUARD_KEY, TyposquatGuardSelection};
 pub(in crate::commands::config) use typosquat::{
     format_current_typosquat_guard, parse_typosquat_guard_selection, run_typosquat_wizard,
 };
+pub(in crate::commands::config) use vercel::run_vercel_wizard;
