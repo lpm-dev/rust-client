@@ -988,6 +988,13 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("TURBO_TEAMID");
     cmd.remove_env("VERCEL_ARTIFACTS_TOKEN");
     cmd.remove_env("VERCEL_ARTIFACTS_OWNER");
+    // The GitHub Actions cache's credentials, which a job's steps see only
+    // once a step such as setup-lpm exports them.
+    cmd.remove_env("ACTIONS_RUNTIME_TOKEN");
+    cmd.remove_env("ACTIONS_RESULTS_URL");
+    cmd.remove_env("ACTIONS_CACHE_URL");
+    cmd.remove_env("ACTIONS_CACHE_SERVICE_V2");
+    cmd.remove_env("ACTIONS_CACHE_MODE");
     cmd.remove_env("NPM_TOKEN");
     cmd.remove_env("GITHUB_TOKEN");
     cmd.remove_env("GITLAB_TOKEN");

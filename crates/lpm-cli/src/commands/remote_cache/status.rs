@@ -282,6 +282,9 @@ impl RemoteCacheClient {
     }
 
     pub(super) async fn fetch_status_async(self) -> Result<FetchedRemoteStatus, String> {
+        if let Some(github) = self.github.as_deref() {
+            return Ok(self.github_status(github));
+        }
         let client = http_client()?;
         let url = self.status_url()?;
         let idle = self.idle_timeout;

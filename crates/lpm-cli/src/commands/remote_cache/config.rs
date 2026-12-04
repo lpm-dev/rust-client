@@ -15,6 +15,7 @@ pub(super) fn resolve_client(
     match resolve_provider(config)? {
         RemoteCacheProvider::Lpm => resolve_lpm_client(config, session).map(Some),
         RemoteCacheProvider::Vercel => resolve_vercel_client(config).map(Some),
+        RemoteCacheProvider::Github => resolve_github_client(config).map(Some),
     }
 }
 
@@ -31,8 +32,9 @@ pub(super) fn resolve_provider(
     match value.trim() {
         "lpm" => Ok(RemoteCacheProvider::Lpm),
         "vercel" => Ok(RemoteCacheProvider::Vercel),
+        "github" => Ok(RemoteCacheProvider::Github),
         other => Err(format!(
-            "{PROVIDER_VARIABLE} must be \"lpm\" or \"vercel\", not \"{other}\""
+            "{PROVIDER_VARIABLE} must be \"lpm\", \"vercel\" or \"github\", not \"{other}\""
         )),
     }
 }
@@ -41,6 +43,7 @@ pub(super) fn resolve_lpm_client(
     config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> Result<RemoteCacheClient, String> {
+    reject_max_artifact_size(config)?;
     let active_registry = session.as_ref().map(|session| session.registry_url());
     let env_url_set = std::env::var("LPM_REMOTE_CACHE_URL")
         .ok()
@@ -116,6 +119,7 @@ pub(super) fn resolve_lpm_client(
         },
         idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
         limits,
+        github: None,
     })
 }
 

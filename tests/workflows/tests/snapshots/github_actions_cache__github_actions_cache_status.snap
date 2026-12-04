@@ -1,0 +1,21 @@
+---
+source: tests/workflows/tests/github_actions_cache.rs
+expression: envelope
+---
+{
+  "success": true,
+  "local": "[local]",
+  "remote": {
+    "enabled": true,
+    "provider": "github",
+    "url": "[RESULTS_URL]",
+    "team": null,
+    "status": "enabled",
+    "read_only": true,
+    "usage_bytes": null,
+    "usage": null,
+    "limit_bytes": null,
+    "limit": null,
+    "error": null
+  }
+}
