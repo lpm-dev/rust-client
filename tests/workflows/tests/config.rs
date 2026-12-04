@@ -1774,6 +1774,154 @@ fn deleting_a_policy_category_leaves_it_to_its_parent_again() {
     );
 }
 
+fn config_delete_json(project: &TempProject, key: &str) -> std::process::Output {
+    lpm(project)
+        .args(["--json", "config", "delete", key])
+        .output()
+        .expect("failed to run lpm config delete")
+}
+
+fn approved_firewall_policies(project: &TempProject) -> serde_json::Value {
+    let envelope: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.home().join(".lpm/security/approved-posture.json"))
+            .expect("read the approved posture"),
+    )
+    .expect("parse the approved posture");
+    envelope["payload"]["firewall_policies"].clone()
+}
+
+#[test]
+fn deleting_an_approved_policy_category_asks_for_approval_before_it_follows_a_looser_parent() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(
+        &project,
+        "enforce",
+        &[
+            ("lpm_policy_blocks", "warn"),
+            ("lpm_policy_review_rule", "block"),
+        ],
+    );
+    let config = "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_policy_blocks = \"warn\"\nlpm_policy_review_rule = \"block\"\n";
+    seed_config(&project, config);
+
+    let output = config_delete_json(&project, "firewall.npm.policies.lpm_policy_review_rule");
+
+    let envelope = assertions::assert_security_approval_required(&output);
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lpm_policy_review_rule = warn (approved: block)"),
+        "{envelope}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(config_path(&project)).unwrap(),
+        config
+    );
+    assert_eq!(
+        approved_firewall_policies(&project)["lpm_policy_review_rule"],
+        "block"
+    );
+}
+
+#[test]
+fn deleting_an_approved_policy_category_removes_it_from_the_approved_posture() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(
+        &project,
+        "enforce",
+        &[("lpm_policy_review_rule", "warn")],
+    );
+    seed_config(
+        &project,
+        "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_policy_review_rule = \"warn\"\n",
+    );
+    let key = "firewall.npm.policies.lpm_policy_review_rule";
+
+    let output = config_delete_json(&project, key);
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["existed"], true, "{envelope}");
+    let approved = approved_firewall_policies(&project);
+    assert!(
+        approved.get("lpm_policy_review_rule").is_none(),
+        "{approved}"
+    );
+    assert_eq!(config_list_entry(&project, key)["value"], "block");
+}
+
+#[test]
+fn deleting_a_policy_category_a_managed_policy_holds_leaves_the_managed_action() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    std::fs::create_dir_all(project.home().join(".lpm")).unwrap();
+    std::fs::write(
+        project.home().join(".lpm/security-policy.toml"),
+        "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_policy_blocks = \"warn\"\nlpm_policy_review_rule = \"block\"\n",
+    )
+    .unwrap();
+    seed_config(
+        &project,
+        "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_policy_review_rule = \"block\"\n",
+    );
+    let key = "firewall.npm.policies.lpm_policy_review_rule";
+
+    let output = config_delete_json(&project, key);
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written: toml::Table =
+        toml::from_str(&std::fs::read_to_string(config_path(&project)).unwrap()).unwrap();
+    assert!(
+        written["firewall"]["npm"]["policies"]
+            .get("lpm_policy_review_rule")
+            .is_none(),
+        "{written}"
+    );
+    assert_eq!(config_list_entry(&project, key)["value"], "block");
+}
+
+#[test]
+fn deleting_a_policy_category_only_the_approved_posture_sets_removes_it_there() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(
+        &project,
+        "enforce",
+        &[("lpm_ai_malware_typosquat", "warn")],
+    );
+    let config = "[firewall]\nmode = \"enforce\"\n";
+    seed_config(&project, config);
+
+    let output = config_delete_json(&project, "firewall.npm.policies.lpm_ai_malware_typosquat");
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["existed"], true, "{envelope}");
+    let approved = approved_firewall_policies(&project);
+    assert!(
+        approved.get("lpm_ai_malware_typosquat").is_none(),
+        "{approved}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(config_path(&project)).unwrap(),
+        config
+    );
+}
+
 #[test]
 fn config_list_reports_whether_the_telemetry_policy_is_default_configured_or_inherited() {
     for (config, expected_value, expected_source) in [

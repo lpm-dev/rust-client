@@ -428,7 +428,7 @@ pub async fn run(
                     apply_firewall_policy_setting(
                         &config_path,
                         policy_key,
-                        action,
+                        Some(action),
                         json_output,
                         &format!("lpm config set {key} {}", action.as_str()),
                     )
@@ -612,6 +612,18 @@ pub async fn run(
                         Ok(((existed, false), existed))
                     })
                     .await?
+                } else if let GenericSetTarget::FirewallPolicy(policy_key) = generic_set_target(key)
+                    && policy_key.is_optional()
+                {
+                    let existed = apply_firewall_policy_setting(
+                        &config_path,
+                        policy_key,
+                        None,
+                        json_output,
+                        &format!("lpm config delete {key}"),
+                    )
+                    .await?;
+                    (existed, false)
                 } else {
                     update_config(&config_path, |config| {
                 if config_value_at_path(config.table(), key).is_none() {

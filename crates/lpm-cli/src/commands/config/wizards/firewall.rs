@@ -301,34 +301,80 @@ fn firewall_policies_table_mut(
         .ok_or_else(|| LpmError::Config("`firewall.npm.policies` is not a TOML table".to_string()))
 }
 
-/// Sets one `[firewall.npm.policies]` key, as `lpm config set` does. The
+/// Sets one `[firewall.npm.policies]` key, as `lpm config set` does, or with
+/// no `action` leaves an optional key to its parent, as `lpm config delete`
+/// does. A key left to its parent leaves the approved posture too, since a
+/// category a table leaves out keeps the action the posture sets for it. The
 /// profile installs run afterwards must pass a managed security policy and
 /// the forced floor, and what it loosens against the approved posture needs
 /// approval, which signs it; the firewall mode stays as it is.
+///
+/// Returns whether there was anything to change: always for a set, and for a
+/// removal whether `config.toml` or the local approved posture set the key.
 pub(in crate::commands::config) async fn apply_firewall_policy_setting(
     config_path: &std::path::Path,
     key: NpmFirewallPolicyKey,
-    action: NpmFirewallPolicyAction,
+    action: Option<NpmFirewallPolicyAction>,
     json_output: bool,
     proposed_command: &str,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
+    debug_assert!(
+        action.is_some() || key.is_optional(),
+        "only an optional key can be left to its parent"
+    );
     update_config(config_path, |config| {
         let mut after = GlobalConfig::from_value(toml::Value::Table(config.table().clone()))?;
-        let policies = firewall_policies_table_mut(&mut after)?;
-        if key == NpmFirewallPolicyKey::LpmAiSuspicious {
-            policies.remove(crate::npm_firewall_config::LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY);
+        let in_config = match action {
+            Some(action) => {
+                let policies = firewall_policies_table_mut(&mut after)?;
+                if key == NpmFirewallPolicyKey::LpmAiSuspicious {
+                    policies.remove(
+                        crate::npm_firewall_config::LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY,
+                    );
+                }
+                policies.insert(key.as_str().to_string(), policy_action_value(action));
+                true
+            }
+            None => super::super::io::remove_config_value_at_path(
+                after.table_mut(),
+                &format!(
+                    "{FIREWALL_CONFIG_SECTION}.{}.{}.{}",
+                    crate::npm_firewall_config::FIREWALL_NPM_CONFIG_SECTION,
+                    crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_SECTION,
+                    key.as_str()
+                ),
+            ),
+        };
+        if action.is_none()
+            && !in_config
+            && crate::security_approval::load_authorized_posture()?
+                .firewall_policy_profile()
+                .action(key)
+                .is_none()
+        {
+            return Ok((false, false));
         }
-        policies.insert(key.as_str().to_string(), policy_action_value(action));
 
         let effective = crate::security_approval::load_effective_authorized_posture()?;
         let base = crate::npm_firewall_config::PolicyTableBase::of_posture(&effective);
-        let requested = crate::npm_firewall_config::config_policy_request_over(&after, base)?
+        let mut requested = crate::npm_firewall_config::config_policy_request_over(&after, base)?
             .unwrap_or(base.tableless);
-        crate::security_floor::reject_firewall_policy_set(config, &requested)?;
         let local_base = super::super::io::local_policy_table_base()?;
-        let local_requested =
+        let mut local_requested =
             crate::npm_firewall_config::config_policy_request_over(&after, local_base)?
                 .unwrap_or(local_base.tableless);
+        if action.is_none() {
+            // Installs run a managed policy's profile as written, so only a
+            // base the local posture gives loses the key with it.
+            if !matches!(
+                effective.sources.firewall_policies,
+                crate::security_approval::PostureSourceKind::ManagedPolicy
+            ) {
+                requested.clear_action(key);
+            }
+            local_requested.clear_action(key);
+        }
+        crate::security_floor::reject_firewall_policy_set(config, &requested)?;
         let requested_mode = crate::npm_firewall_config::runtime_request_mode(config)?.map_or_else(
             || effective.posture.firewall_mode(),
             |request| request.mode(),
@@ -341,7 +387,7 @@ pub(in crate::commands::config) async fn apply_firewall_policy_setting(
             proposed_command,
         )?;
         *config = after;
-        Ok(((), true))
+        Ok((true, true))
     })
     .await
 }
