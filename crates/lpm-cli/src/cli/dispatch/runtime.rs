@@ -57,15 +57,31 @@ pub(crate) fn keep_state_ignored_at_exit() {
 pub(crate) fn finish_session_refreshes_at_exit() {
     let outcome =
         lpm_auth::finish_session_refreshes_before_exit(lpm_auth::SESSION_REFRESH_EXIT_WAIT, || {
-            crate::output::info(
-                "waiting for the login session refresh to finish, so you stay logged in",
-            )
+            write_exit_notice(
+                &mut std::io::stderr().lock(),
+                &crate::install_ui::phase_row(&crate::install_ui::TerminalLine::new(
+                    "waiting for the login session refresh to finish, so you stay logged in",
+                )),
+            );
         });
-    if outcome == lpm_auth::SessionRefreshesAtExit::StillRunning {
-        crate::output::warn(
-            "the login session refresh didn't finish; if a later command asks you to log in, run `lpm login`",
+    if matches!(
+        outcome,
+        lpm_auth::SessionRefreshesAtExit::NotStored
+            | lpm_auth::SessionRefreshesAtExit::StillRunning
+    ) {
+        write_exit_notice(
+            &mut std::io::stderr().lock(),
+            &crate::install_ui::warn_row(&crate::install_ui::TerminalLine::new(
+                "the login session refresh didn't finish; if a later command asks you to log in, run `lpm login`",
+            )),
         );
     }
+}
+
+/// Writes `row` as best it can: a closed or broken standard error must not
+/// stop the wait for a refresh, which would log the user out.
+fn write_exit_notice(stderr: &mut impl std::io::Write, row: &str) {
+    let _ = writeln!(stderr, "{row}").and_then(|()| stderr.flush());
 }
 
 pub(super) fn run_async_main() -> Result<()> {
@@ -353,8 +369,28 @@ fn runtime_worker_threads(
 #[cfg(test)]
 mod tests {
     use super::super::Cli;
-    use super::{keep_project_state_ignored, runtime_worker_threads, writes_nothing};
+    use super::{
+        keep_project_state_ignored, runtime_worker_threads, write_exit_notice, writes_nothing,
+    };
     use clap::Parser;
+
+    #[test]
+    fn an_exit_notice_that_cannot_be_written_is_skipped() {
+        struct BrokenPipe;
+        impl std::io::Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        write_exit_notice(&mut BrokenPipe, "a notice no one reads");
+
+        let mut written = Vec::new();
+        write_exit_notice(&mut written, "a notice");
+        assert_eq!(written, b"a notice\n");
+    }
 
     /// A user home directory with its default `.lpm`, and the home that
     /// `LPM_HOME` names elsewhere.

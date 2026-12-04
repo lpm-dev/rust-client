@@ -164,9 +164,11 @@ struct SessionState {
     /// peer rotated the token and they return the cached value
     /// without making a redundant HTTP call.
     refresh_generation: AtomicU64,
-    /// In-process single-flight gate around refresh coordination. The
-    /// per-registry file lock provides the matching cross-process gate.
-    refresh_lock: Mutex<()>,
+    /// In-process single-flight gate around refresh coordination, held
+    /// until a refresh's own task finishes, even when its caller stopped
+    /// waiting. The per-registry file lock provides the matching
+    /// cross-process gate.
+    refresh_lock: Arc<Mutex<()>>,
     /// The silent refresh's HTTP client, built on the first refresh (no
     /// startup cost when refresh never happens), and where it comes from.
     refresh_client: std::sync::Mutex<RefreshClient>,
@@ -178,6 +180,9 @@ struct SessionState {
     /// The pair a refresh rotated to while `persists_refreshed_session` is
     /// off: the stored refresh token is spent once the Registry rotates it.
     unsaved_rotation: std::sync::Mutex<Option<UnsavedRotation>>,
+    /// Counts this session's refreshes in flight, so the process can wait
+    /// for them as it exits.
+    refresh_exchanges: &'static crate::refresh_exchanges::RefreshExchanges,
 }
 
 /// Builds the HTTP client a silent refresh sends with, for a registry whose
@@ -307,12 +312,13 @@ impl SessionManager {
             classified,
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
             auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges: &crate::refresh_exchanges::SESSION_REFRESHES,
         })
     }
 
@@ -623,7 +629,7 @@ impl SessionManager {
             classified: AtomicBool::new(false),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient {
                 source: self.refresh_client_source(),
                 client: None,
@@ -632,6 +638,7 @@ impl SessionManager {
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session,
             unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges: self.state.refresh_exchanges,
         }
     }
 
@@ -912,7 +919,7 @@ impl SessionManager {
         let gen_before = self.state.refresh_generation.load(Ordering::Acquire);
 
         // Single-flight: serialize concurrent refresh attempts.
-        let _guard = self.state.refresh_lock.lock().await;
+        let single_flight = Arc::clone(&self.state.refresh_lock).lock_owned().await;
 
         if self.state.refresh_generation.load(Ordering::Acquire) != gen_before
             && let Some(secret) = self.cached_non_empty_refreshable_secret()
@@ -929,8 +936,12 @@ impl SessionManager {
         // the rest runs on its own task: a caller that stops waiting, at a
         // deadline or because the command was interrupted, doesn't cut it
         // short, and the process waits for it as it exits.
+        // The task holds the single-flight gate too, so the next caller
+        // waits for this refresh and reuses its session instead of
+        // spending the rotated token again.
         let session = self.share();
         match tokio::spawn(async move {
+            let _single_flight = single_flight;
             session
                 .refresh_under_session_lock(
                     lock_path,
@@ -980,7 +991,13 @@ impl SessionManager {
             }
 
             let rejected_access = self.load_access_token()?;
-            let _exchange = crate::refresh_exchanges::SESSION_REFRESHES.begin()?;
+            // A revocation keeps the rotated pair in memory, which the exit
+            // loses anyway, so only a refresh that stores it counts.
+            let exchange = if self.state.persists_refreshed_session {
+                Some(self.state.refresh_exchanges.begin()?)
+            } else {
+                None
+            };
             let refreshed = self
                 .do_silent_refresh(rejected_access.as_deref(), &current_refresh)
                 .await?;
@@ -1007,6 +1024,10 @@ impl SessionManager {
                     refresh_token: refreshed.refresh_token.clone(),
                     expires_at: lpm_common::Timestamp::parse_rfc3339(&refreshed.expires_at).ok(),
                 });
+            }
+
+            if let Some(exchange) = exchange {
+                exchange.stored();
             }
 
             let secret = SecretString::from(refreshed.token);
@@ -1710,12 +1731,13 @@ mod tests {
             classified: AtomicBool::new(true),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
             auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges: &crate::refresh_exchanges::SESSION_REFRESHES,
         })
     }
 
@@ -1726,12 +1748,13 @@ mod tests {
             classified: AtomicBool::new(true),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
             auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges: &crate::refresh_exchanges::SESSION_REFRESHES,
         })
     }
 
@@ -2592,6 +2615,14 @@ mod refresh_http_tests {
     /// of the test** so the writes land in a per-test temp HOME and
     /// don't escape into the user's keychain.
     fn manager_for(server_url: &str) -> SessionManager {
+        manager_for_tracked(server_url, &crate::refresh_exchanges::SESSION_REFRESHES)
+    }
+
+    /// [`manager_for`] with `refresh_exchanges` counting its refreshes.
+    fn manager_for_tracked(
+        server_url: &str,
+        refresh_exchanges: &'static crate::refresh_exchanges::RefreshExchanges,
+    ) -> SessionManager {
         crate::set_refresh_token(server_url, "rt-original").unwrap();
 
         // classified=true so the pre-seeded `cached` StoredSession value is
@@ -2609,13 +2640,111 @@ mod refresh_http_tests {
             classified: AtomicBool::new(true),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
             auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges,
         })
+    }
+
+    /// A tracker of its own, so that closing it for an exit affects this
+    /// test alone.
+    fn own_refresh_exchanges() -> &'static crate::refresh_exchanges::RefreshExchanges {
+        Box::leak(Box::new(crate::refresh_exchanges::RefreshExchanges::new()))
+    }
+
+    /// A Registry that rotates the session after `delay`, once.
+    async fn delayed_refresh_server(delay: std::time::Duration) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/cli/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "token": "at-rotated",
+                        "refreshToken": "rt-rotated",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                    }))
+                    .set_delay(delay),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn wait_for_the_refresh_request(server: &MockServer) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refresh must reach the Registry");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_exit_waits_for_a_refresh_storing_its_session_even_from_the_only_worker() {
+        let server = delayed_refresh_server(std::time::Duration::from_millis(300)).await;
+        let _isolated = isolate_test_env();
+        let exchanges = own_refresh_exchanges();
+        let session = Arc::new(manager_for_tracked(&server.uri(), exchanges));
+        let refresh = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.refresh_now().await }
+        });
+        wait_for_the_refresh_request(&server).await;
+
+        let outcome = tokio::spawn(async move {
+            exchanges.finish_before_exit(std::time::Duration::from_secs(3), || {})
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            crate::refresh_exchanges::SessionRefreshesAtExit::Finished
+        );
+        assert_eq!(
+            crate::get_refresh_token(&server.uri()).as_deref(),
+            Some("rt-rotated")
+        );
+        refresh.await.unwrap().expect("the refresh succeeds");
+    }
+
+    /// A revocation keeps the rotated pair in memory, which the exit loses
+    /// anyway, so there is nothing to wait for.
+    #[tokio::test]
+    async fn a_revocation_refresh_never_holds_up_the_exit() {
+        let server = delayed_refresh_server(std::time::Duration::from_millis(300)).await;
+        let _isolated = isolate_test_env();
+        let exchanges = own_refresh_exchanges();
+        let session =
+            Arc::new(manager_for_tracked(&server.uri(), exchanges).stored_session_for_revocation());
+        let refresh = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.refresh_now().await }
+        });
+        wait_for_the_refresh_request(&server).await;
+
+        assert_eq!(
+            exchanges.finish_before_exit(std::time::Duration::from_millis(200), || {
+                panic!("a revocation's refresh stores nothing to wait for")
+            }),
+            crate::refresh_exchanges::SessionRefreshesAtExit::Idle
+        );
+        refresh
+            .await
+            .unwrap()
+            .expect("the revocation's refresh succeeds");
     }
 
     async fn spawn_chunked_refresh_server(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
@@ -2868,6 +2997,54 @@ mod refresh_http_tests {
         assert_eq!(cached.unwrap().expose_secret(), "at-rotated");
     }
 
+    /// A revocation manager keeps the rotated pair in memory, so the next
+    /// refresh can't find it in storage: it must wait for the refresh in
+    /// flight and reuse its session, not spend the rotated token again.
+    #[tokio::test]
+    async fn a_refresh_whose_caller_stops_waiting_holds_off_the_next_until_it_finishes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/cli/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "token": "at-rotated",
+                        "refreshToken": "rt-rotated",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                    }))
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _isolated = isolate_test_env();
+        let session = Arc::new(manager_for(&server.uri()).stored_session_for_revocation());
+        let first = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.refresh_now().await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first refresh must reach the Registry");
+        first.abort();
+
+        let second = session
+            .refresh_now()
+            .await
+            .expect("the next refresh reuses the session the first one rotated to");
+        assert_eq!(second.expose_secret(), "at-rotated");
+    }
+
     #[tokio::test]
     async fn a_refresh_whose_caller_stops_waiting_still_stores_the_rotated_session() {
         let server = MockServer::start().await;
@@ -2893,12 +3070,16 @@ mod refresh_http_tests {
         assert!(gave_up.is_err(), "the caller stops waiting mid-exchange");
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while crate::get_refresh_token(&server.uri()).as_deref() != Some("rt-rotated") {
+            while mgr.state.refresh_generation.load(Ordering::Acquire) == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the refresh must store the rotated refresh token");
+        .expect("the refresh must finish");
+        assert_eq!(
+            crate::get_refresh_token(&server.uri()).as_deref(),
+            Some("rt-rotated")
+        );
         assert_eq!(
             crate::get_stored_access_token(&server.uri()).as_deref(),
             Some("at-rotated")

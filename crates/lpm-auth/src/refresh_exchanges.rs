@@ -23,8 +23,12 @@ pub const SESSION_REFRESH_EXIT_WAIT: Duration =
 pub enum SessionRefreshesAtExit {
     /// None was in flight.
     Idle,
-    /// Each one in flight finished.
+    /// Each one in flight stored the session the Registry rotated to.
     Finished,
+    /// One ended without storing a new session, as when the Registry
+    /// refused it, its answer never came, or storing it failed: the stored
+    /// login may no longer work.
+    NotStored,
     /// One was still in flight when the wait ran out.
     StillRunning,
 }
@@ -38,12 +42,24 @@ struct ExchangesState {
     in_flight: usize,
     /// The process is exiting, so no new exchange may start.
     closed: bool,
+    /// An exchange ended without storing its session while the process
+    /// was exiting, when no caller may be left to report it.
+    not_stored_while_closed: bool,
 }
 
-/// One exchange in flight, until it is dropped.
+/// One exchange in flight, until it is dropped: [`Self::stored`] once the
+/// session it got is stored, or as it is, when it ends any other way.
 #[must_use = "the exchange counts as in flight only while this is held"]
 pub(crate) struct ExchangeInFlight<'a> {
     exchanges: &'a RefreshExchanges,
+    stored: bool,
+}
+
+impl ExchangeInFlight<'_> {
+    /// The exchange stored the session the Registry rotated to.
+    pub(crate) fn stored(mut self) {
+        self.stored = true;
+    }
 }
 
 impl RefreshExchanges {
@@ -52,6 +68,7 @@ impl RefreshExchanges {
             state: Mutex::new(ExchangesState {
                 in_flight: 0,
                 closed: false,
+                not_stored_while_closed: false,
             }),
             finished: Condvar::new(),
         }
@@ -67,16 +84,21 @@ impl RefreshExchanges {
             ));
         }
         state.in_flight += 1;
-        Ok(ExchangeInFlight { exchanges: self })
+        Ok(ExchangeInFlight {
+            exchanges: self,
+            stored: false,
+        })
     }
 
-    /// Stops new exchanges and waits, for at most `limit`, until those in
-    /// flight finish, calling `on_wait` first when there are any.
+    /// Stops new exchanges and waits, for at most `limit` from the call,
+    /// until those in flight finish, calling `on_wait` first when there are
+    /// any.
     pub(crate) fn finish_before_exit(
         &self,
         limit: Duration,
         on_wait: impl FnOnce(),
     ) -> SessionRefreshesAtExit {
+        let deadline = Instant::now().checked_add(limit);
         let in_flight = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
@@ -86,20 +108,45 @@ impl RefreshExchanges {
             return SessionRefreshesAtExit::Idle;
         }
         on_wait();
-        let deadline = Instant::now() + limit;
+        outside_the_runtime_workers(|| self.wait_until_finished(deadline))
+    }
+
+    fn wait_until_finished(&self, deadline: Option<Instant>) -> SessionRefreshesAtExit {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.in_flight > 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return SessionRefreshesAtExit::StillRunning;
-            }
-            state = self
-                .finished
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return SessionRefreshesAtExit::StillRunning;
+                    }
+                    self.finished
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .finished
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
-        SessionRefreshesAtExit::Finished
+        if state.not_stored_while_closed {
+            SessionRefreshesAtExit::NotStored
+        } else {
+            SessionRefreshesAtExit::Finished
+        }
+    }
+}
+
+/// Runs `wait` so that it doesn't hold up the tasks of the multi-thread
+/// runtime it may be called on: the refreshes it waits for run there.
+fn outside_the_runtime_workers<T>(wait: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
     }
 }
 
@@ -111,6 +158,9 @@ impl Drop for ExchangeInFlight<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.in_flight -= 1;
+        if state.closed && !self.stored {
+            state.not_stored_while_closed = true;
+        }
         if state.in_flight == 0 {
             self.exchanges.finished.notify_all();
         }
@@ -122,10 +172,14 @@ pub(crate) static SESSION_REFRESHES: RefreshExchanges = RefreshExchanges::new();
 /// Stops new silent refreshes and waits, for at most `limit`, until those
 /// already talking to the Registry have stored the session it rotated to.
 /// `on_wait` runs first when there are any, to say why the process hasn't
-/// exited yet.
+/// exited yet; its own time counts toward `limit`.
 ///
-/// Call it as the process exits, from a thread that doesn't run the async
-/// runtime's tasks: the refreshes finish on the runtime's workers.
+/// Call it as the process exits, while the runtime that started the
+/// refreshes still runs them. On a multi-thread runtime's worker it steps
+/// aside for the runtime's other tasks while it waits. A refresh on a
+/// runtime nothing drives meanwhile, such as a current-thread runtime whose
+/// `block_on` has returned but which hasn't been dropped, can't finish, and
+/// the wait runs to `limit`.
 pub fn finish_session_refreshes_before_exit(
     limit: Duration,
     on_wait: impl FnOnce(),
@@ -165,7 +219,7 @@ mod tests {
                 started.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(200));
                 finished.store(true, Ordering::SeqCst);
-                drop(exchange);
+                exchange.stored();
             })
         };
         wait_for_start.recv().unwrap();
@@ -192,6 +246,70 @@ mod tests {
         );
         assert!(started.elapsed() >= Duration::from_millis(100));
         drop(exchange);
+    }
+
+    #[test]
+    fn exiting_reports_a_refresh_that_ended_without_storing_its_session() {
+        let exchanges = Arc::new(RefreshExchanges::new());
+        drop(exchanges.begin().expect("an exchange ends before the exit"));
+        let (started, wait_for_start) = std::sync::mpsc::channel();
+        let refresh = {
+            let exchanges = Arc::clone(&exchanges);
+            std::thread::spawn(move || {
+                let exchange = exchanges.begin().expect("an exchange starts");
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                drop(exchange);
+            })
+        };
+        wait_for_start.recv().unwrap();
+
+        assert_eq!(
+            exchanges.finish_before_exit(Duration::from_secs(5), || {}),
+            SessionRefreshesAtExit::NotStored
+        );
+        refresh.join().unwrap();
+    }
+
+    #[test]
+    fn the_exit_wait_counts_the_time_its_notice_takes() {
+        let exchanges = RefreshExchanges::new();
+        let exchange = exchanges.begin().expect("an exchange starts");
+        let started = Instant::now();
+        assert_eq!(
+            exchanges.finish_before_exit(Duration::from_millis(200), || {
+                std::thread::sleep(Duration::from_millis(300));
+            }),
+            SessionRefreshesAtExit::StillRunning
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(480),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(exchange);
+    }
+
+    #[test]
+    fn an_exit_wait_without_a_limit_waits_until_the_refresh_finishes() {
+        let exchanges = Arc::new(RefreshExchanges::new());
+        let exchange_started = {
+            let exchanges = Arc::clone(&exchanges);
+            let (started, wait_for_start) = std::sync::mpsc::channel();
+            let refresh = std::thread::spawn(move || {
+                let exchange = exchanges.begin().expect("an exchange starts");
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                exchange.stored();
+            });
+            wait_for_start.recv().unwrap();
+            refresh
+        };
+        assert_eq!(
+            exchanges.finish_before_exit(Duration::MAX, || {}),
+            SessionRefreshesAtExit::Finished
+        );
+        exchange_started.join().unwrap();
     }
 
     #[test]
