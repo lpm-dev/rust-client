@@ -1,6 +1,7 @@
 mod answers;
 mod config;
 mod env_policy;
+mod github;
 mod integrity;
 mod redirect;
 mod status;
@@ -11,6 +12,7 @@ use answers::*;
 pub(crate) use config::remote_cache_requested;
 use config::*;
 use env_policy::*;
+use github::*;
 use integrity::*;
 use redirect::*;
 use status::*;
@@ -95,6 +97,9 @@ pub struct RemoteCacheClient {
     max_artifact_bytes: u64,
     idle_timeout: Duration,
     limits: Arc<RequestLimits>,
+    /// What the job may do with the GitHub Actions cache, for the `github`
+    /// provider.
+    github: Option<Arc<GithubCache>>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +123,8 @@ struct RequestLimits {
     uploads_busy_noted: AtomicBool,
     uploads_refused: AtomicBool,
     lookups_refused: AtomicBool,
+    /// Downloads that stopped arriving midway this run.
+    stalled_downloads: std::sync::atomic::AtomicU32,
     /// The cache's status, asked before the run's first upload where it can
     /// refuse uploads that the server would accept and drop.
     upload_status: tokio::sync::OnceCell<Option<FetchedRemoteStatus>>,
@@ -353,6 +360,9 @@ pub fn client_from_config(
 ) -> Option<RemoteCacheClient> {
     match resolve_client(lpm_config, session) {
         Ok(client) => client,
+        // A project that keeps its tasks in the GitHub Actions cache runs
+        // anywhere else with the local cache alone; that isn't news each run.
+        Err(reason) if reason == OUTSIDE_GITHUB_ACTIONS => None,
         Err(reason) => {
             warn_once(&reason);
             None
@@ -382,7 +392,7 @@ pub fn try_restore(
     applies: impl FnOnce(&lpm_task::cache::CacheMeta) -> Applies,
     validate: impl FnOnce(&lpm_task::cache::CacheMeta) -> Result<bool, lpm_common::LpmError>,
 ) -> Option<lpm_task::cache::CacheHit> {
-    if client.limits.lookups_refused() {
+    if client.limits.lookups_refused() || !client.github_lookups_allowed() {
         return None;
     }
     if client.limits.lookups_paused() {
@@ -601,6 +611,9 @@ impl RemoteCacheClient {
         key: String,
     ) -> Result<Option<tempfile::NamedTempFile>, String> {
         let key = key.as_str();
+        if self.provider == RemoteCacheProvider::Github {
+            return self.fetch_github_artifact(key).await;
+        }
         let client = lookup_client()?;
         let url = self.artifact_url(key)?;
         let idle = self.idle_timeout;
@@ -657,7 +670,7 @@ impl RemoteCacheClient {
 
         let tag = artifact_header(&response, ARTIFACT_TAG_HEADER);
         let advertised_sha = artifact_header(&response, ARTIFACT_SHA_HEADER);
-        let mut response = match response.status() {
+        let response = match response.status() {
             StatusCode::OK => response,
             status if status.is_redirection() => {
                 // The redirect carries what verifies the download; without it
@@ -693,7 +706,18 @@ impl RemoteCacheClient {
             }
             _ => return Err(self.http_error(response, "lookup").await),
         };
+        self.verified_download(response, advertised_sha, tag).await
+    }
 
+    /// Downloads the artifact in `response` to a private temporary file,
+    /// which it returns only once the content hash its upload recorded, and
+    /// the signature when a key is configured, pass.
+    async fn verified_download(
+        &self,
+        mut response: reqwest::Response,
+        advertised_sha: Option<String>,
+        tag: Option<String>,
+    ) -> Result<Option<tempfile::NamedTempFile>, String> {
         if let Some(length) = response.content_length()
             && length > self.max_artifact_bytes
         {
@@ -702,14 +726,33 @@ impl RemoteCacheClient {
 
         let mut temp = tempfile::NamedTempFile::new()
             .map_err(|e| format!("failed to create remote cache temp file: {e}"))?;
-        let digests = copy_response_to_temp(
+        let digests = match copy_response_to_temp(
             &mut response,
             &mut temp,
             self.signature_key.as_deref(),
             self.max_artifact_bytes,
-            idle,
+            self.idle_timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(digests) => digests,
+            // One artifact that stops arriving is a miss; a second means
+            // storage would cost every later hit the same wait.
+            Err(reason)
+                if reason.starts_with(DOWNLOAD_STALLED)
+                    && self
+                        .limits
+                        .stalled_downloads
+                        .fetch_add(1, Ordering::Relaxed)
+                        >= 1 =>
+            {
+                self.limits.stop_lookups();
+                return Err(format!(
+                    "{reason}; skipping remote cache lookups for the rest of this run"
+                ));
+            }
+            Err(reason) => return Err(reason),
+        };
 
         // A downloaded artifact is extracted into the project tree only after
         // the advertised content hash passes. When a signing key is configured,
@@ -783,6 +826,11 @@ impl RemoteCacheClient {
         if self.limits.uploads_paused() {
             self.skipping_while_busy(LimitedRequest::Upload);
             return Ok(());
+        }
+        if self.provider == RemoteCacheProvider::Github {
+            return self
+                .upload_github_artifact(&key, artifact.path(), artifact_len, &digests)
+                .await;
         }
         self.upload_artifact(
             &key,

@@ -12,6 +12,7 @@ pub(super) const VERCEL_MAX_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
 pub(super) fn resolve_vercel_client(
     config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
 ) -> Result<RemoteCacheClient, String> {
+    reject_max_artifact_size(config)?;
     if config.is_some_and(|cfg| cfg.url.is_some()) {
         return Err(
             "remoteCache.url doesn't apply to the vercel provider; remove it, or set remoteCache.provider to \"lpm\" to use another cache server"
@@ -43,6 +44,7 @@ pub(super) fn resolve_vercel_client(
         max_artifact_bytes: VERCEL_MAX_ARTIFACT_BYTES,
         idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
         limits,
+        github: None,
     })
 }
 

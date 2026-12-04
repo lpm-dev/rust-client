@@ -111,6 +111,7 @@ fn test_client(base_url: &str, max_artifact_bytes: u64) -> RemoteCacheClient {
         max_artifact_bytes,
         idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
         limits: Arc::new(RequestLimits::default()),
+        github: None,
     }
 }
 
@@ -416,7 +417,29 @@ async fn a_download_that_stops_arriving_is_a_miss_after_the_idle_timeout() {
         "{:?}",
         started.elapsed()
     );
-    assert!(!client.limits.lookups_refused());
+    assert!(
+        !client.limits.lookups_refused(),
+        "one stalled artifact leaves the cache on"
+    );
+
+    // The first server still holds its stalled connection; the second
+    // stall comes from another, under the same run's limits.
+    let second = RemoteCacheClient {
+        base_url: format!("{}/v8", paced_artifact_server(20, Duration::ZERO, Some(2))),
+        ..client.clone()
+    };
+    let again = second.fetch_verified_artifact("b".repeat(64)).await;
+
+    assert_eq!(
+        again.err().as_deref(),
+        Some(
+            "remote cache download stalled: nothing arrived for 1 second; treating it as a miss; skipping remote cache lookups for the rest of this run"
+        )
+    );
+    assert!(
+        client.limits.lookups_refused(),
+        "a second would make every later hit wait as long"
+    );
 }
 
 #[tokio::test]
@@ -1470,7 +1493,7 @@ fn a_pause_of_up_to_five_seconds_gets_its_own_notice_and_leaves_the_warning_for_
     }
 }
 
-const VERCEL_VARIABLES: [&str; 12] = [
+const PROVIDER_VARIABLES: [&str; 18] = [
     "LPM_REMOTE_CACHE",
     "LPM_REMOTE_CACHE_PROVIDER",
     "LPM_REMOTE_CACHE_URL",
@@ -1483,23 +1506,29 @@ const VERCEL_VARIABLES: [&str; 12] = [
     "TURBO_TEAMID",
     "VERCEL_ARTIFACTS_TOKEN",
     "VERCEL_ARTIFACTS_OWNER",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_RESULTS_URL",
+    "ACTIONS_CACHE_MODE",
+    "GITHUB_SERVER_URL",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_REPOSITORY",
 ];
 
-/// Every variable the provider reads cleared, then `set`, with logins
+/// Every variable the providers read cleared, then `set`, with logins
 /// stored in a home of their own.
-struct VercelEnv {
+struct ProviderEnv {
     _env: crate::test_env::ScopedEnv,
     _home: tempfile::TempDir,
 }
 
-fn vercel_env(set: &[(&'static str, &str)]) -> VercelEnv {
+fn provider_env(set: &[(&'static str, &str)]) -> ProviderEnv {
     let home = tempfile::tempdir().unwrap();
     let isolated = [
         ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
         ("LPM_FORCE_FILE_AUTH", Some("1".into())),
     ];
     let env = crate::test_env::ScopedEnv::update(
-        VERCEL_VARIABLES
+        PROVIDER_VARIABLES
             .iter()
             .map(|name| {
                 let value = set
@@ -1510,7 +1539,7 @@ fn vercel_env(set: &[(&'static str, &str)]) -> VercelEnv {
             })
             .chain(isolated),
     );
-    VercelEnv {
+    ProviderEnv {
         _env: env,
         _home: home,
     }
@@ -1532,7 +1561,7 @@ fn vercel_account(team: Option<(&str, &str)>) -> crate::vercel::Account {
 
 #[test]
 fn a_stored_vercel_login_comes_after_the_environment_and_names_its_own_team() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     store_vercel_login(&crate::vercel::StoredLogin::Token {
         token: "vcp_stored".into(),
         account: vercel_account(Some(("team_scoped", "acme"))),
@@ -1552,7 +1581,7 @@ fn a_stored_vercel_login_comes_after_the_environment_and_names_its_own_team() {
     assert_eq!(configured.team.as_deref(), Some("other"));
 
     drop(_env);
-    let _env = vercel_env(&[("TURBO_TOKEN", "turbo")]);
+    let _env = provider_env(&[("TURBO_TOKEN", "turbo")]);
     store_vercel_login(&crate::vercel::StoredLogin::Token {
         token: "vcp_stored".into(),
         account: vercel_account(None),
@@ -1565,7 +1594,7 @@ fn a_stored_vercel_login_comes_after_the_environment_and_names_its_own_team() {
 
 #[test]
 fn a_stored_vercel_login_is_never_sent_to_an_overriding_api() {
-    let _env = vercel_env(&[("LPM_VERCEL_API_URL", "https://vercel.example")]);
+    let _env = provider_env(&[("LPM_VERCEL_API_URL", "https://vercel.example")]);
     store_vercel_login(&crate::vercel::StoredLogin::Token {
         token: "vcp_stored".into(),
         account: vercel_account(None),
@@ -1583,7 +1612,7 @@ fn a_stored_vercel_login_is_never_sent_to_an_overriding_api() {
 
 #[test]
 fn a_stored_browser_login_sends_its_fresh_access_token() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     let fresh_until = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -1634,7 +1663,7 @@ fn bearer_of(client: &RemoteCacheClient) -> &str {
 
 #[test]
 fn the_vercel_provider_sends_turbo_token_only_to_vercel_naming_its_team() {
-    let _env = vercel_env(&[
+    let _env = provider_env(&[
         ("TURBO_TOKEN", " vercel-token\n"),
         ("TURBO_TEAM", "acme"),
         ("LPM_REMOTE_CACHE_TOKEN", "lpm-token"),
@@ -1698,7 +1727,7 @@ fn a_team_named_by_an_id_variable_is_sent_as_team_id_whatever_its_form() {
             "slug=legacyOwner1",
         ),
     ] {
-        let _env = vercel_env(&set);
+        let _env = provider_env(&set);
         let client = resolve_client(Some(&vercel_config(None)), None)
             .unwrap()
             .unwrap();
@@ -1709,7 +1738,7 @@ fn a_team_named_by_an_id_variable_is_sent_as_team_id_whatever_its_form() {
 #[test]
 fn each_vercel_token_names_the_team_it_comes_with() {
     let team_of = |set: &[(&'static str, &str)], config_team: Option<&str>| {
-        let _env = vercel_env(set);
+        let _env = provider_env(set);
         let client = resolve_client(Some(&vercel_config(config_team)), None)
             .unwrap()
             .unwrap();
@@ -1777,7 +1806,7 @@ fn each_vercel_token_names_the_team_it_comes_with() {
 
 #[test]
 fn the_vercel_provider_never_sends_lpm_credentials() {
-    let _env = vercel_env(&[("LPM_REMOTE_CACHE_TOKEN", "lpm-token")]);
+    let _env = provider_env(&[("LPM_REMOTE_CACHE_TOKEN", "lpm-token")]);
 
     let error = resolve_client(Some(&vercel_config(Some("acme"))), None)
         .err()
@@ -1791,7 +1820,7 @@ fn the_vercel_provider_never_sends_lpm_credentials() {
 
 #[test]
 fn turbo_variables_never_move_a_cache_on_the_lpm_provider() {
-    let _env = vercel_env(&[
+    let _env = provider_env(&[
         ("TURBO_TOKEN", "turbo"),
         ("TURBO_TEAM", "acme"),
         ("LPM_REMOTE_CACHE_TOKEN", "lpm-token"),
@@ -1816,7 +1845,7 @@ fn turbo_variables_never_move_a_cache_on_the_lpm_provider() {
 
 #[test]
 fn the_vercel_provider_takes_no_cache_url_and_needs_no_signature_key() {
-    let _env = vercel_env(&[("TURBO_TOKEN", "turbo")]);
+    let _env = provider_env(&[("TURBO_TOKEN", "turbo")]);
     let mut config = vercel_config(None);
     assert!(resolve_client(Some(&config), None).unwrap().is_some());
 
@@ -1846,17 +1875,29 @@ fn lpm_remote_cache_provider_overrides_the_project_and_names_only_known_provider
         ..Default::default()
     };
     {
-        let _env = vercel_env(&[
+        let _env = provider_env(&[
             ("LPM_REMOTE_CACHE_PROVIDER", "vercel"),
             ("TURBO_TOKEN", "turbo"),
         ]);
         let client = resolve_client(Some(&lpm_project), None).unwrap().unwrap();
         assert_eq!(client.provider, RemoteCacheProvider::Vercel);
     }
-    let _env = vercel_env(&[("LPM_REMOTE_CACHE_PROVIDER", "turbo")]);
+    {
+        let _env = provider_env(&[
+            ("LPM_REMOTE_CACHE_PROVIDER", "github"),
+            ("ACTIONS_RUNTIME_TOKEN", "runtime-token"),
+            (
+                "ACTIONS_RESULTS_URL",
+                "https://results-receiver.actions.githubusercontent.com/",
+            ),
+        ]);
+        let client = resolve_client(Some(&lpm_project), None).unwrap().unwrap();
+        assert_eq!(client.provider, RemoteCacheProvider::Github);
+    }
+    let _env = provider_env(&[("LPM_REMOTE_CACHE_PROVIDER", "turbo")]);
     assert_eq!(
         resolve_client(Some(&lpm_project), None).err().as_deref(),
-        Some("LPM_REMOTE_CACHE_PROVIDER must be \"lpm\" or \"vercel\", not \"turbo\"")
+        Some("LPM_REMOTE_CACHE_PROVIDER must be \"lpm\", \"vercel\" or \"github\", not \"turbo\"")
     );
 }
 
@@ -1872,7 +1913,7 @@ fn a_vercel_api_override_must_be_https_or_loopback() {
         ("https://user:pass@vercel.example", None),
         ("https://vercel.example?x=1", None),
     ] {
-        let _env = vercel_env(&[("LPM_VERCEL_API_URL", url)]);
+        let _env = provider_env(&[("LPM_VERCEL_API_URL", url)]);
         assert_eq!(crate::vercel::api_base().ok().as_deref(), base, "{url}");
     }
 }
@@ -2104,7 +2145,7 @@ fn token_requests(requests: &[wiremock::Request]) -> usize {
 
 #[test]
 fn a_browser_login_vercel_calls_invalid_is_refreshed_and_the_lookup_sent_again() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
     REMOTE_RUNTIME.block_on(async {
         wiremock::Mock::given(wiremock::matchers::header(
@@ -2138,7 +2179,7 @@ fn a_browser_login_vercel_calls_invalid_is_refreshed_and_the_lookup_sent_again()
 
 #[test]
 fn a_browser_login_s_team_refusal_is_reported_without_a_refresh() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
     REMOTE_RUNTIME.block_on(async {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -2165,7 +2206,7 @@ fn a_browser_login_s_team_refusal_is_reported_without_a_refresh() {
 
 #[test]
 fn a_browser_login_vercel_still_refuses_after_a_refresh_names_the_login() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
     REMOTE_RUNTIME.block_on(async {
         wiremock::Mock::given(wiremock::matchers::path_regex("^/v8/"))
@@ -2208,7 +2249,7 @@ fn unix_now() -> u64 {
 
 #[test]
 fn a_browser_login_that_cant_be_refreshed_stops_the_cache_after_one_try() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
     REMOTE_RUNTIME.block_on(
         wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token"))
@@ -2247,7 +2288,7 @@ fn a_browser_login_that_cant_be_refreshed_stops_the_cache_after_one_try() {
 
 #[test]
 fn the_stored_vercel_login_is_read_once_a_process_and_its_session_shared() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     store_browser_login("vca_access", unix_now() + 3600);
     let session = || match resolve_client(Some(&vercel_config(None)), None)
         .unwrap()
@@ -2272,7 +2313,7 @@ fn the_stored_vercel_login_is_read_once_a_process_and_its_session_shared() {
 
 #[test]
 fn a_stored_token_goes_to_vercel_as_its_bearer_naming_its_team_by_id() {
-    let _env = vercel_env(&[]);
+    let _env = provider_env(&[]);
     store_vercel_login(&crate::vercel::StoredLogin::Token {
         token: "vcp_stored".into(),
         account: vercel_account(Some(("legacyOwner1", "acme"))),
@@ -2498,4 +2539,44 @@ async fn uploads_at_once_each_get_a_connection_of_their_own_from_a_server_prefer
             .as_ref()
             .is_ok_and(|answer| answer.status().is_success())
     }));
+}
+
+#[test]
+fn only_the_github_provider_takes_an_artifact_size_cap() {
+    let capped = |provider| lpm_runner::lpm_json::LpmJsonConfig {
+        remote_cache: Some(lpm_runner::lpm_json::RemoteCacheConfig {
+            enabled: true,
+            provider,
+            max_artifact_mib: Some(250),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let refused = "remoteCache.maxArtifactMib applies only to the github provider; remove it";
+    {
+        let _env = provider_env(&[
+            ("LPM_REMOTE_CACHE_TOKEN", "lpm-token"),
+            ("TURBO_TOKEN", "turbo"),
+        ]);
+        for provider in [RemoteCacheProvider::Lpm, RemoteCacheProvider::Vercel] {
+            assert_eq!(
+                resolve_client(Some(&capped(provider)), None)
+                    .err()
+                    .as_deref(),
+                Some(refused),
+                "{provider:?}"
+            );
+        }
+    }
+    let _env = provider_env(&[
+        ("ACTIONS_RUNTIME_TOKEN", "runtime-token"),
+        (
+            "ACTIONS_RESULTS_URL",
+            "https://results-receiver.actions.githubusercontent.com/",
+        ),
+    ]);
+    let client = resolve_client(Some(&capped(RemoteCacheProvider::Github)), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.max_artifact_bytes, 250 * MIB);
 }

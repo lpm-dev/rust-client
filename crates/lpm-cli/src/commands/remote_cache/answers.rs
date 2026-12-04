@@ -92,12 +92,15 @@ pub(super) async fn read_limit_reached(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, SystemTime::now()));
     let body = read_remote_status_body(response, idle).await.ok();
-    // The LPM.dev Registry's error is a string; Vercel's an object with a
-    // message.
+    // The LPM.dev Registry's error is a string, Vercel's an object with a
+    // message, and the GitHub Actions cache's a Twirp error's `msg`.
     let message = body
         .as_ref()
-        .and_then(|body| body.get("error"))
-        .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
+        .and_then(|body| {
+            body.get("error")
+                .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
+                .or_else(|| body.get("msg")?.as_str())
+        })
         .unwrap_or("remote cache limit reached")
         .to_owned();
     let wait = header_wait
@@ -173,6 +176,14 @@ impl RemoteCacheClient {
         match self.provider {
             RemoteCacheProvider::Lpm => lpm_refusal(status, body.as_ref(), operation),
             RemoteCacheProvider::Vercel => self.vercel_refusal(status, body.as_ref(), operation),
+            RemoteCacheProvider::Github => Refusal {
+                detail: format!(
+                    "GitHub Actions cache {operation} returned HTTP {}",
+                    status.as_u16()
+                ),
+                code: None,
+                token_rejected: false,
+            },
         }
     }
 
@@ -189,6 +200,10 @@ impl RemoteCacheClient {
         match self.provider {
             RemoteCacheProvider::Lpm => lpm_message.to_string(),
             RemoteCacheProvider::Vercel => self.vercel_rejection(),
+            RemoteCacheProvider::Github => format!(
+                "the GitHub Actions cache rejected {}; it may have expired",
+                self.credential
+            ),
         }
     }
 

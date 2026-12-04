@@ -29,6 +29,10 @@ const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     "AWS_SESSION_TOKEN",
     "AZURE_CLIENT_SECRET",
     "LPM_KEY_PASSPHRASE",
+    // Useless without the request token stripped beside it, and named like a
+    // secret, so a task that saw it would keep its outputs from the remote
+    // cache in every OIDC job.
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
 ];
 
 const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
@@ -132,6 +136,12 @@ mod tests {
                 .any(|line| line.starts_with(b"LPM_TEST_\xff_TOKEN="))
         );
         assert!(lines.contains(&b"LPM_TEST_PLAIN=value-\xff".as_slice()));
+    }
+
+    #[test]
+    fn the_oidc_request_url_goes_with_its_token() {
+        assert!(inherited_env_is_stripped("ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
+        assert!(inherited_env_is_stripped("ACTIONS_ID_TOKEN_REQUEST_URL"));
     }
 
     #[test]

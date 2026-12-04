@@ -270,20 +270,27 @@ pub struct RemoteCacheConfig {
     pub enabled: bool,
 
     /// The service that holds the cache: `lpm` (the default) for the LPM
-    /// registry or the server at `url`, or `vercel` for Vercel Remote Cache.
+    /// registry or the server at `url`, `vercel` for Vercel Remote Cache, or
+    /// `github` for the GitHub Actions cache of the repository a workflow runs in.
     #[serde(default)]
     pub provider: RemoteCacheProvider,
 
     /// Organization slug/team namespace. Omit for the authenticated personal namespace.
     /// With the `vercel` provider, the Vercel team's slug or ID (`team_…`); omit it
-    /// for a token scoped to one team.
+    /// for a token scoped to one team. Not used with the `github` provider.
     #[serde(default)]
     pub team: Option<String>,
 
     /// Remote cache service URL. Defaults to the configured LPM registry plus `/v8`.
-    /// Not used with the `vercel` provider.
+    /// Not used with the `vercel` or `github` provider.
     #[serde(default)]
     pub url: Option<String>,
+
+    /// The largest artifact, in MiB, that the `github` provider uploads or
+    /// restores. Defaults to 100.
+    #[serde(default, rename = "maxArtifactMib")]
+    #[schemars(range(min = 1, max = 500))]
+    pub max_artifact_mib: Option<u64>,
 
     /// Require HMAC tags on downloads and attach them to uploads.
     #[serde(default)]
@@ -307,6 +314,9 @@ pub enum RemoteCacheProvider {
     Lpm,
     /// Vercel Remote Cache, the cache Turborepo uses, without Turborepo.
     Vercel,
+    /// The GitHub Actions cache, the storage behind `actions/cache`, for the
+    /// repository a workflow runs in.
+    Github,
 }
 
 impl RemoteCacheProvider {
@@ -315,6 +325,7 @@ impl RemoteCacheProvider {
         match self {
             Self::Lpm => "lpm",
             Self::Vercel => "vercel",
+            Self::Github => "github",
         }
     }
 }
@@ -1685,6 +1696,7 @@ mod tests {
                     "url": "http://localhost:3000/v8",
                     "signature": true,
                     "readOnly": true,
+                    "maxArtifactMib": 250,
                     "env": {
                         "include": ["CI"],
                         "exclude": ["*_TOKEN"],
@@ -1702,6 +1714,7 @@ mod tests {
         assert_eq!(remote.url.as_deref(), Some("http://localhost:3000/v8"));
         assert!(remote.signature);
         assert!(remote.read_only);
+        assert_eq!(remote.max_artifact_mib, Some(250));
         assert_eq!(remote.env.include, vec!["CI"]);
         assert_eq!(remote.env.exclude, vec!["*_TOKEN"]);
         assert!(remote.env.allow_secrets);
@@ -1709,7 +1722,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_cache_names_vercel_as_its_provider_and_nothing_else() {
+    fn a_remote_cache_names_a_known_provider_and_nothing_else() {
         let parse = |provider: &str| {
             serde_json::from_str::<LpmJsonConfig>(&format!(
                 r#"{{ "remoteCache": {{ "enabled": true, "provider": {provider} }} }}"#
@@ -1719,7 +1732,8 @@ mod tests {
 
         assert_eq!(parse(r#""vercel""#).unwrap(), RemoteCacheProvider::Vercel);
         assert_eq!(parse(r#""lpm""#).unwrap(), RemoteCacheProvider::Lpm);
-        for unknown in [r#""Vercel""#, r#""turbo""#, "null"] {
+        assert_eq!(parse(r#""github""#).unwrap(), RemoteCacheProvider::Github);
+        for unknown in [r#""Vercel""#, r#""turbo""#, r#""GitHub""#, "null"] {
             assert!(parse(unknown).is_err(), "{unknown}");
         }
     }
