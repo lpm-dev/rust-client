@@ -1791,10 +1791,6 @@ fn upload_request(
         .header(ARTIFACT_DURATION_HEADER, duration_ms.to_string())
         .header(ARTIFACT_SHA_HEADER, digests.sha256_hex.as_str())
         .header(
-            ARTIFACT_CLIENT_CI_HEADER,
-            if is_ci_environment() { "1" } else { "0" },
-        )
-        .header(
             ARTIFACT_CLIENT_INTERACTIVE_HEADER,
             if std::io::stdout().is_terminal() {
                 "1"
@@ -1805,6 +1801,9 @@ fn upload_request(
         .body(Body::wrap_stream(body));
     if let Some(tag) = digests.hmac_tag.as_deref() {
         request = request.header(ARTIFACT_TAG_HEADER, tag);
+    }
+    if let Some(ci) = ci_name() {
+        request = request.header(ARTIFACT_CLIENT_CI_HEADER, ci);
     }
     Ok((request, progress))
 }
@@ -2505,10 +2504,21 @@ fn pattern_matches(name: &[u8], pattern: &str) -> bool {
     ends_with_star || cursor == name.len()
 }
 
-fn is_ci_environment() -> bool {
-    ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI"]
-        .iter()
-        .any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()))
+/// The CI the artifact was built in, as `x-artifact-client-ci` names it, or
+/// None outside CI. Vercel's cache refuses a value that reads as a number.
+fn ci_name() -> Option<&'static str> {
+    const NAMED: [&str; 5] = [
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "BUILDKITE",
+        "CIRCLECI",
+        "VERCEL",
+    ];
+    let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    NAMED
+        .into_iter()
+        .find(|name| set(name))
+        .or_else(|| set("CI").then_some("CI"))
 }
 
 /// Warns, once a process, that `task` has no `cacheEnv`: every inherited
@@ -3831,6 +3841,73 @@ mod tests {
         assert_eq!(uploaded, Ok(()));
         assert!(!client.limits.uploads_paused());
         server.verify().await;
+    }
+
+    /// Vercel's cache refuses an upload whose `x-artifact-client-ci` reads
+    /// as a number (HTTP 400, "should be string").
+    struct RefusesNumericCiHeader;
+
+    impl wiremock::Respond for RefusesNumericCiHeader {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let ci = request
+                .headers
+                .get(ARTIFACT_CLIENT_CI_HEADER)
+                .and_then(|value| value.to_str().ok());
+            if ci.is_some_and(|ci| ci.parse::<f64>().is_ok()) {
+                return wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": { "code": "bad_request", "message": "Invalid request: `x-artifact-client-ci` should be string." }
+                }));
+            }
+            wiremock::ResponseTemplate::new(202).set_body_json(serde_json::json!({ "urls": [] }))
+        }
+    }
+
+    #[test]
+    fn an_upload_names_the_ci_it_runs_in_and_leaves_the_header_out_elsewhere() {
+        for (set, expected) in [
+            (vec![], None),
+            (vec![("CI", "true")], Some("CI")),
+            (
+                vec![("CI", "true"), ("GITHUB_ACTIONS", "true")],
+                Some("GITHUB_ACTIONS"),
+            ),
+            (vec![("VERCEL", "1")], Some("VERCEL")),
+        ] {
+            let _env = crate::test_env::ScopedEnv::update(
+                [
+                    "CI",
+                    "GITHUB_ACTIONS",
+                    "GITLAB_CI",
+                    "BUILDKITE",
+                    "CIRCLECI",
+                    "VERCEL",
+                ]
+                .into_iter()
+                .map(|name| {
+                    let value = set
+                        .iter()
+                        .find(|(set_name, _)| *set_name == name)
+                        .map(|(_, value)| std::ffi::OsString::from(value));
+                    (name, value)
+                }),
+            );
+            let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+            REMOTE_RUNTIME.block_on(
+                wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                    .respond_with(RefusesNumericCiHeader)
+                    .mount(&server),
+            );
+
+            let (_, uploaded) = REMOTE_RUNTIME.block_on(upload_to(&server));
+
+            assert_eq!(uploaded, Ok(()), "{set:?}");
+            let requests = REMOTE_RUNTIME.block_on(server.received_requests()).unwrap();
+            let sent = requests[0]
+                .headers
+                .get(ARTIFACT_CLIENT_CI_HEADER)
+                .and_then(|value| value.to_str().ok());
+            assert_eq!(sent, expected, "{set:?}");
+        }
     }
 
     #[tokio::test]
