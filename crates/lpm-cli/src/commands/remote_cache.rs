@@ -84,6 +84,8 @@ pub struct RemoteCacheClient {
     /// What the token is called in messages about it, such as `TURBO_TOKEN`.
     credential: &'static str,
     team: Option<String>,
+    /// Where the team came from names it by ID, whatever its form.
+    team_by_id: bool,
     signature_key: Option<String>,
     read_only: bool,
     env_policy: lpm_runner::lpm_json::RemoteCacheEnvConfig,
@@ -1083,11 +1085,14 @@ impl RemoteCacheClient {
         Ok(url)
     }
 
-    /// The query parameter that names the team. Vercel tells a team ID from
-    /// a slug by its `team_` prefix, as turbo does.
+    /// The query parameter that names the team. Vercel takes a team ID as
+    /// `teamId`: one whose source names it by ID, or one with the `team_`
+    /// prefix, as turbo tells them apart.
     fn team_query(&self) -> Option<(&'static str, &str)> {
         let team = self.team.as_deref()?;
-        let name = if self.provider == RemoteCacheProvider::Vercel && team.starts_with("team_") {
+        let name = if self.provider == RemoteCacheProvider::Vercel
+            && (self.team_by_id || team.starts_with("team_"))
+        {
             "teamId"
         } else {
             "slug"
@@ -1240,6 +1245,7 @@ fn resolve_lpm_client(
         auth,
         credential,
         team,
+        team_by_id: false,
         signature_key,
         read_only: read_only(config),
         env_policy: config.map(|cfg| cfg.env.clone()).unwrap_or_default(),
@@ -1281,13 +1287,17 @@ fn resolve_vercel_client(
         ));
     }
     let signature_key = resolve_signature_key(config)?;
-    let limits = RequestLimits::for_cache(&base_url, credential.team.as_deref());
+    let limits = RequestLimits::for_cache(
+        &base_url,
+        credential.team.as_ref().map(|team| team.name.as_str()),
+    );
     Ok(RemoteCacheClient {
         provider: RemoteCacheProvider::Vercel,
         base_url,
         auth: RemoteCacheAuth::Static(credential.token),
         credential: credential.source,
-        team: credential.team,
+        team_by_id: credential.team.as_ref().is_some_and(|team| team.by_id),
+        team: credential.team.map(|team| team.name),
         signature_key,
         read_only: read_only(config),
         env_policy: config.map(|cfg| cfg.env.clone()).unwrap_or_default(),
@@ -1321,8 +1331,27 @@ fn vercel_api_base() -> Result<String, String> {
 /// the variable it came from.
 struct VercelCredential {
     token: String,
-    team: Option<String>,
+    team: Option<Team>,
     source: &'static str,
+}
+
+/// The team a cache's requests name, and whether where it came from names
+/// it by ID, as `TURBO_TEAMID` and `VERCEL_ARTIFACTS_OWNER` do, rather than
+/// by a slug or either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Team {
+    name: String,
+    by_id: bool,
+}
+
+impl Team {
+    fn named(name: String) -> Self {
+        Self { name, by_id: false }
+    }
+
+    fn id(name: String) -> Self {
+        Self { name, by_id: true }
+    }
 }
 
 /// `TURBO_TOKEN`, with `TURBO_TEAMID` or `TURBO_TEAM`, as CI and Vercel's
@@ -1331,14 +1360,14 @@ struct VercelCredential {
 /// names the team in `remoteCache.team` when it gives none, and
 /// `LPM_REMOTE_CACHE_TEAM` names it over both.
 fn vercel_credential(config_team: Option<&str>) -> Option<VercelCredential> {
-    let team_override = non_empty_env("LPM_REMOTE_CACHE_TEAM");
-    let config_team = || config_team.map(ToOwned::to_owned);
+    let team_override = non_empty_env("LPM_REMOTE_CACHE_TEAM").map(Team::named);
+    let config_team = || config_team.map(|team| Team::named(team.to_owned()));
     if let Some(token) = non_empty_env("TURBO_TOKEN") {
         return Some(VercelCredential {
             token,
             team: team_override
-                .or_else(|| non_empty_env("TURBO_TEAMID"))
-                .or_else(|| non_empty_env("TURBO_TEAM"))
+                .or_else(|| non_empty_env("TURBO_TEAMID").map(Team::id))
+                .or_else(|| non_empty_env("TURBO_TEAM").map(Team::named))
                 .or_else(config_team),
             source: "TURBO_TOKEN",
         });
@@ -1347,7 +1376,7 @@ fn vercel_credential(config_team: Option<&str>) -> Option<VercelCredential> {
     Some(VercelCredential {
         token,
         team: team_override
-            .or_else(|| non_empty_env("VERCEL_ARTIFACTS_OWNER"))
+            .or_else(|| non_empty_env("VERCEL_ARTIFACTS_OWNER").map(Team::id))
             .or_else(config_team),
         source: "VERCEL_ARTIFACTS_TOKEN",
     })
@@ -3303,6 +3332,7 @@ mod tests {
             auth: RemoteCacheAuth::Static("remote-token".into()),
             credential: "LPM_REMOTE_CACHE_TOKEN",
             team: None,
+            team_by_id: false,
             signature_key: None,
             read_only: false,
             env_policy: lpm_runner::lpm_json::RemoteCacheEnvConfig::default(),
@@ -5109,6 +5139,33 @@ mod tests {
         let mut lpm = test_client("https://lpm.dev/v8", MIB);
         lpm.team = Some("team_acme".into());
         assert_eq!(lpm.status_url().unwrap().query(), Some("slug=team_acme"));
+    }
+
+    #[test]
+    fn a_team_named_by_an_id_variable_is_sent_as_team_id_whatever_its_form() {
+        for (set, query) in [
+            (
+                [("TURBO_TOKEN", "turbo"), ("TURBO_TEAMID", "legacyOwner1")],
+                "teamId=legacyOwner1",
+            ),
+            (
+                [
+                    ("VERCEL_ARTIFACTS_TOKEN", "artifacts"),
+                    ("VERCEL_ARTIFACTS_OWNER", "legacyOwner1"),
+                ],
+                "teamId=legacyOwner1",
+            ),
+            (
+                [("TURBO_TOKEN", "turbo"), ("TURBO_TEAM", "legacyOwner1")],
+                "slug=legacyOwner1",
+            ),
+        ] {
+            let _env = vercel_env(&set);
+            let client = resolve_client(Some(&vercel_config(None)), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(client.status_url().unwrap().query(), Some(query), "{set:?}");
+        }
     }
 
     #[test]
