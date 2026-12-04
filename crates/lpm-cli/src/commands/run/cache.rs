@@ -1,5 +1,6 @@
 use lpm_common::LpmError;
 use lpm_runtime::task_identity::{TaskRuntimeIdentity, TaskRuntimeScope, TaskRuntimeVersions};
+use lpm_task::cache::LocalRestore;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -738,24 +739,23 @@ pub(super) fn try_cache_hit_with_context(
         return Ok(None);
     }
     let check = HitCheck::new(project_dir, ctx);
-    if lpm_task::cache::has_cache_hit(&ctx.cache_key) {
-        let restored = lpm_task::cache::restore_cache_if(
-            &ctx.cache_key,
-            project_dir,
-            &ctx.task_config.outputs,
-            |meta| check.verdict(meta, Source::Local, Check::Early) == Verdict::Use,
-            |meta| check.still_applies(meta, Source::Local),
-        );
-        check.reported()?;
-        match restored {
-            Ok(Some(hit)) => return Ok(Some(hit)),
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::warn!(
-                    "local task cache entry {} is invalid; treating it as a miss: {error}",
-                    ctx.cache_key
-                );
-            }
+    let restored = lpm_task::cache::restore_cache_if(
+        &ctx.cache_key,
+        project_dir,
+        &ctx.task_config.outputs,
+        |meta| check.verdict(meta, Source::Local, Check::Early) == Verdict::Use,
+        |meta| check.still_applies(meta, Source::Local),
+    );
+    check.reported()?;
+    match restored {
+        Ok(LocalRestore::Hit(hit)) => return Ok(Some(hit)),
+        Ok(LocalRestore::Declined) => return Ok(None),
+        Ok(LocalRestore::Missing) => {}
+        Err(error) => {
+            tracing::warn!(
+                "local task cache entry {} is invalid; treating it as a miss: {error}",
+                ctx.cache_key
+            );
         }
     }
 

@@ -67,10 +67,6 @@ static CACHE_STORE_STAGING_RACE_BARRIER: std::sync::Mutex<Vec<CacheRaceBarrier>>
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-static CACHE_PROBE_RACE_BARRIER: std::sync::Mutex<Vec<CacheRaceBarrier>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
 #[derive(Clone)]
 struct StagedFileFinalizeFailure {
     project: PathBuf,
@@ -127,14 +123,14 @@ static STAGING_CLEANUP_LEFTOVER: std::sync::Mutex<Option<std::ffi::OsString>> =
 
 #[cfg(test)]
 std::thread_local! {
-    static RESTORE_DURABILITY_SYNC_COUNT: std::cell::Cell<Option<usize>> = const {
+    static DURABILITY_SYNC_COUNT: std::cell::Cell<Option<usize>> = const {
         std::cell::Cell::new(None)
     };
 }
 
 #[cfg(test)]
-fn record_restore_durability_sync() {
-    RESTORE_DURABILITY_SYNC_COUNT.with(|count| {
+fn record_durability_sync() {
+    DURABILITY_SYNC_COUNT.with(|count| {
         if let Some(current) = count.get() {
             count.set(Some(current + 1));
         }
@@ -142,13 +138,16 @@ fn record_restore_durability_sync() {
 }
 
 #[cfg(not(test))]
-fn record_restore_durability_sync() {}
+#[inline]
+fn record_durability_sync() {}
 
+/// Runs `operation` and counts the file and directory syncs it issues on
+/// this thread, through `sync_file` and `sync_open_directory`.
 #[cfg(test)]
-fn count_restore_durability_syncs<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-    RESTORE_DURABILITY_SYNC_COUNT.with(|count| count.set(Some(0)));
+fn count_durability_syncs<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    DURABILITY_SYNC_COUNT.with(|count| count.set(Some(0)));
     let result = operation();
-    let syncs = RESTORE_DURABILITY_SYNC_COUNT.with(|count| count.replace(None).unwrap_or(0));
+    let syncs = DURABILITY_SYNC_COUNT.with(|count| count.replace(None).unwrap_or(0));
     (result, syncs)
 }
 
@@ -240,7 +239,7 @@ fn open_or_create_directory(
 /// Opens `name` in `parent`, creating it when `create` is set, and syncing
 /// `parent` after a creation when `durable` is: cache entries need that, a
 /// restore's own bookkeeping doesn't.
-pub(super) fn open_or_create_directory_with(
+fn open_or_create_directory_with(
     parent: &Dir,
     name: &str,
     create: bool,
@@ -282,7 +281,15 @@ pub(super) fn open_or_create_directory_with(
 fn restrict_open_directory(dir: &Dir, label: &str) -> Result<(), LpmError> {
     use cap_std::fs::PermissionsExt as _;
 
-    let restricted = dir.set_permissions(".", cap_std::fs::Permissions::from_mode(0o700));
+    // A directory already restricted, as one is after its first open, is
+    // left alone: a mode change writes its inode each time.
+    let restricted = dir.dir_metadata().and_then(|metadata| {
+        if metadata.permissions().mode() & 0o7777 == 0o700 {
+            Ok(())
+        } else {
+            dir.set_permissions(".", cap_std::fs::Permissions::from_mode(0o700))
+        }
+    });
     #[cfg(target_os = "macos")]
     let restricted = restricted.and_then(|()| lpm_common::macos_acl::drop_extended_acl(dir));
     restricted
@@ -298,9 +305,9 @@ fn restrict_open_directory(_dir: &Dir, _label: &str) -> Result<(), LpmError> {
     Ok(())
 }
 
-fn sync_open_directory(directory: &Dir) -> Result<(), std::io::Error> {
-    record_restore_durability_sync();
-    sync_directory_handle(directory)
+fn sync_file(file: &std::fs::File) -> Result<(), std::io::Error> {
+    record_durability_sync();
+    file.sync_all()
 }
 
 #[cfg_attr(
@@ -310,7 +317,8 @@ fn sync_open_directory(directory: &Dir) -> Result<(), std::io::Error> {
         reason = "Unix syncs the directory, which can fail"
     )
 )]
-fn sync_directory_handle(directory: &Dir) -> Result<(), std::io::Error> {
+fn sync_open_directory(directory: &Dir) -> Result<(), std::io::Error> {
+    record_durability_sync();
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{Mode, OFlags, fsync, openat};
@@ -451,39 +459,16 @@ fn hash_path_identity(hasher: &mut Sha256, path: &Path) {
     }
 }
 
-/// Check if a cache entry exists for the given key.
-pub fn has_cache_hit(key: &str) -> bool {
-    let Ok(root) = LpmRoot::from_env() else {
-        return false;
-    };
-    has_cache_hit_with_root(&root, key)
-}
-
-/// Probes under the shared locks a restore takes, without the project's: a
-/// store or clean then waits instead of replacing an entry the probe holds
-/// open, which Windows refuses, and a probe of a missing entry doesn't hold
-/// up restores in the project.
-fn has_cache_hit_with_root(root: &LpmRoot, key: &str) -> bool {
-    let Ok(Some(cache)) = open_task_cache(root, false) else {
-        return false;
-    };
-    let Ok(entry_lock) = cache_entry_lock_path(root, key) else {
-        return false;
-    };
-    lpm_common::with_shared_lock(root.cache_clean_lock(), || {
-        let _entry_lock = lpm_common::acquire_single_file_shared_lock(entry_lock)?;
-        Ok(open_cache_entry(&cache, key).is_ok_and(|entry| {
-            #[cfg(test)]
-            wait_for_cache_race_barrier(&CACHE_PROBE_RACE_BARRIER, &entry.path);
-            ["meta.json", "stdout.log", "stderr.log"]
-                .into_iter()
-                .all(|name| {
-                    open_cache_entry_file(&entry, name, "task cache entry file")
-                        .is_ok_and(|file| file.is_some())
-                })
-        }))
-    })
-    .unwrap_or(false)
+/// What a restore from this computer's task cache did.
+#[derive(Debug)]
+pub enum LocalRestore {
+    /// The entry's outputs were restored.
+    Hit(CacheHit),
+    /// The entry was turned down: `applies` refused it, or `validate` did
+    /// once its outputs were staged.
+    Declined,
+    /// No entry is stored under the key.
+    Missing,
 }
 
 /// Restore cached outputs to the project directory.
@@ -494,9 +479,23 @@ pub fn restore_cache(
     project_dir: &Path,
     output_globs: &[String],
 ) -> Result<CacheHit, LpmError> {
-    restore_cache_if(key, project_dir, output_globs, |_| true, |_| Ok(true))?.ok_or_else(|| {
-        LpmError::Task("unconditional task cache restore was unexpectedly rejected".into())
-    })
+    unconditional_hit(restore_cache_if(
+        key,
+        project_dir,
+        output_globs,
+        |_| true,
+        |_| Ok(true),
+    )?)
+}
+
+fn unconditional_hit(restored: LocalRestore) -> Result<CacheHit, LpmError> {
+    match restored {
+        LocalRestore::Hit(hit) => Ok(hit),
+        LocalRestore::Declined => Err(LpmError::Task(
+            "unconditional task cache restore was unexpectedly rejected".into(),
+        )),
+        LocalRestore::Missing => Err(LpmError::Task("task cache entry is missing".into())),
+    }
 }
 
 /// Restore the entry under `key` if `applies`, given its metadata, accepts
@@ -508,7 +507,7 @@ pub fn restore_cache_if(
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
-) -> Result<Option<CacheHit>, LpmError> {
+) -> Result<LocalRestore, LpmError> {
     let root = LpmRoot::from_env()
         .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
     restore_cache_with_root_if(&root, key, project_dir, output_globs, applies, validate)
@@ -521,12 +520,20 @@ fn restore_cache_with_root(
     project_dir: &Path,
     output_globs: &[String],
 ) -> Result<CacheHit, LpmError> {
-    restore_cache_with_root_if(root, key, project_dir, output_globs, |_| true, |_| Ok(true))?
-        .ok_or_else(|| {
-            LpmError::Task("unconditional task cache restore was unexpectedly rejected".into())
-        })
+    unconditional_hit(restore_cache_with_root_if(
+        root,
+        key,
+        project_dir,
+        output_globs,
+        |_| true,
+        |_| Ok(true),
+    )?)
 }
 
+/// Restores under the shared locks a store or clean waits for, so neither
+/// replaces an entry the restore holds open, which Windows refuses. A
+/// missing entry is answered before the project's lock is taken, so it
+/// doesn't hold up restores in the project.
 fn restore_cache_with_root_if(
     root: &LpmRoot,
     key: &str,
@@ -534,45 +541,44 @@ fn restore_cache_with_root_if(
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
-) -> Result<Option<CacheHit>, LpmError> {
+) -> Result<LocalRestore, LpmError> {
     validate_cache_key(key)?;
     let project = open_project(project_dir)?;
-    let cache = open_task_cache(root, false)?.ok_or_else(|| {
-        LpmError::Task(format!(
-            "task cache directory is missing: {}",
-            root.cache_tasks().display()
-        ))
-    })?;
+    let Some(cache) = open_task_cache(root, false)? else {
+        return Ok(LocalRestore::Missing);
+    };
     lpm_common::with_shared_lock(root.cache_clean_lock(), || {
         let _entry_lock =
             lpm_common::acquire_single_file_shared_lock(cache_entry_lock_path(root, key)?)?;
+        let Some(entry) = open_existing_cache_entry(&cache, key)? else {
+            return Ok(LocalRestore::Missing);
+        };
         let _project_lock = lpm_common::acquire_single_file_exclusive_lock(
             canonical_project_restore_lock_path(root, &project.path),
         )?;
         #[cfg(test)]
         wait_for_cache_race_barrier(&PROJECT_PATH_RACE_BARRIER, &project.path);
         verify_open_project(&project)?;
-        restore_cache_locked_if(root, &cache, key, &project, output_globs, applies, validate)
+        restore_cache_locked_if(root, &entry, key, &project, output_globs, applies, validate)
     })
 }
 
 fn restore_cache_locked_if(
     root: &LpmRoot,
-    cache: &OpenTaskCache,
+    entry: &OpenCacheEntry,
     key: &str,
     project: &OpenProject,
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
-) -> Result<Option<CacheHit>, LpmError> {
-    let entry = open_cache_entry(cache, key)?;
-    let meta = read_cache_meta(&entry, key)?;
+) -> Result<LocalRestore, LpmError> {
+    let meta = read_cache_meta(entry, key)?;
     if !applies(&meta) {
-        return Ok(None);
+        return Ok(LocalRestore::Declined);
     }
-    let stdout = read_cache_log(&entry, "stdout.log")?;
-    let stderr = read_cache_log(&entry, "stderr.log")?;
-    let archive = open_cache_entry_file(&entry, "outputs.tar.gz", "task cache archive")?;
+    let stdout = read_cache_log(entry, "stdout.log")?;
+    let stderr = read_cache_log(entry, "stderr.log")?;
+    let archive = open_cache_entry_file(entry, "outputs.tar.gz", "task cache archive")?;
 
     if meta.output_file_count > 0 && archive.is_none() {
         return Err(LpmError::Task(
@@ -597,10 +603,10 @@ fn restore_cache_locked_if(
         validate(&meta)?
     };
     if !accepted {
-        return Ok(None);
+        return Ok(LocalRestore::Declined);
     }
 
-    Ok(Some(CacheHit {
+    Ok(LocalRestore::Hit(CacheHit {
         meta,
         stdout,
         stderr,
@@ -998,7 +1004,7 @@ fn create_private_cache_file(dir: &Dir, name: &str) -> Result<std::fs::File, Lpm
 fn write_private_cache_file(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), LpmError> {
     let mut file = create_private_cache_file(dir, name)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    sync_file(&file)?;
     Ok(())
 }
 
@@ -1008,13 +1014,31 @@ struct OpenCacheEntry {
 }
 
 fn open_cache_entry(cache: &OpenTaskCache, key: &str) -> Result<OpenCacheEntry, LpmError> {
-    validate_cache_key(key)?;
-    let dir = cache.tasks.open_dir_nofollow(key).map_err(|error| {
+    open_existing_cache_entry(cache, key)?.ok_or_else(|| {
         LpmError::Task(format!(
-            "failed to open task cache entry {}: {error}",
-            cache.path.join(key).display()
+            "failed to open task cache entry {}: {}",
+            cache.path.join(key).display(),
+            std::io::Error::from(std::io::ErrorKind::NotFound)
         ))
-    })?;
+    })
+}
+
+/// Opens the entry stored under `key`, or `None` when there is none.
+fn open_existing_cache_entry(
+    cache: &OpenTaskCache,
+    key: &str,
+) -> Result<Option<OpenCacheEntry>, LpmError> {
+    validate_cache_key(key)?;
+    let dir = match cache.tasks.open_dir_nofollow(key) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(LpmError::Task(format!(
+                "failed to open task cache entry {}: {error}",
+                cache.path.join(key).display()
+            )));
+        }
+    };
     // An entry another account could write, as one an earlier release left
     // under a directory that hands access down, may hold what it put there.
     #[cfg(target_os = "macos")]
@@ -1024,10 +1048,10 @@ fn open_cache_entry(cache: &OpenTaskCache, key: &str) -> Result<OpenCacheEntry, 
             cache.path.join(key).display()
         )));
     }
-    Ok(OpenCacheEntry {
+    Ok(Some(OpenCacheEntry {
         dir,
         path: cache.path.join(key),
-    })
+    }))
 }
 
 fn open_cache_entry_file(
@@ -1320,7 +1344,7 @@ fn write_remote_artifact(
     let artifact = buffered
         .into_inner()
         .map_err(|error| LpmError::Io(error.into_error()))?;
-    artifact.sync_all()?;
+    sync_file(artifact)?;
     artifact.rewind()?;
 
     Ok(())
@@ -1788,7 +1812,7 @@ fn create_archive_in_file(
     let file = buffered
         .into_inner()
         .map_err(|error| LpmError::Io(error.into_error()))?;
-    file.sync_all()?;
+    sync_file(file)?;
     file.rewind()?;
     Ok(file_count)
 }
@@ -2150,9 +2174,9 @@ pub use artifact::{store_cache_from_remote_artifact, write_remote_artifact_from_
 
 #[cfg(test)]
 use restore::{
-    RESTORE_JOURNAL_MAGIC, RESTORE_OWNER_NAME, RestoreTransaction,
-    mark_restore_registration_committed_for_test, register_restore_for_test, restore_archive,
-    write_restore_committed_for_test, write_restore_journal,
+    MAX_RESTORE_JOURNAL_BYTES, RESTORE_JOURNAL_MAGIC, RESTORE_JOURNAL_NAME, RESTORE_OWNER_NAME,
+    RestoreTransaction, mark_restore_registration_committed_for_test, register_restore_for_test,
+    restore_archive, write_restore_committed_for_test, write_restore_journal,
 };
 use restore::{StagedOutputs, restore_archive_with_expected_count_if, scan_cache_archive};
 fn normalize_archive_path(path: &Path, label: &str) -> Result<PathBuf, LpmError> {
@@ -2340,7 +2364,9 @@ mod tests {
         }
 
         fn has_hit(&self, key: &str) -> bool {
-            has_cache_hit_with_root(&self.root, key)
+            open_task_cache(&self.root, false)
+                .unwrap()
+                .is_some_and(|cache| open_existing_cache_entry(&cache, key).unwrap().is_some())
         }
 
         #[expect(
@@ -2710,20 +2736,29 @@ mod tests {
     }
 
     #[test]
-    fn a_store_waits_for_a_probe_reading_the_same_entry() {
+    fn a_store_waits_for_a_restore_reading_the_same_entry() {
         let cache = TestCache::new();
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join("dist")).unwrap();
         fs::write(project.path().join("dist/out.txt"), "built").unwrap();
-        let key = unique_key("probe-store-race");
+        let key = unique_key("restore-store-race");
         let outputs = ["dist/**".to_string()];
         cache
             .store(&key, project.path(), "build", &outputs, "", "", 1)
             .unwrap();
-        let barrier = install_race_barrier(&CACHE_PROBE_RACE_BARRIER, cache.entry(&key));
-        let probe = {
-            let (root, key) = (cache.root.clone(), key.clone());
-            std::thread::spawn(move || has_cache_hit_with_root(&root, &key))
+        let barrier = install_race_barrier(
+            &CACHE_FILE_READ_RACE_BARRIER,
+            cache.entry(&key).join("meta.json"),
+        );
+        let restore = {
+            let (root, key, project) = (
+                cache.root.clone(),
+                key.clone(),
+                project.path().to_path_buf(),
+            );
+            std::thread::spawn(move || {
+                restore_cache_with_root(&root, &key, &project, &["dist/**".into()]).is_ok()
+            })
         };
         barrier.validated.wait();
         let (stored, store_finished) = std::sync::mpsc::channel();
@@ -2751,13 +2786,13 @@ mod tests {
             .recv_timeout(std::time::Duration::from_millis(500))
             .is_ok();
         barrier.resume.wait();
-        clear_race_barrier(&CACHE_PROBE_RACE_BARRIER, &barrier);
+        clear_race_barrier(&CACHE_FILE_READ_RACE_BARRIER, &barrier);
 
-        assert!(probe.join().unwrap());
+        assert!(restore.join().unwrap());
         store.join().unwrap().unwrap();
         assert!(
             !replaced_while_read,
-            "a store replaced the entry while a probe was reading it"
+            "a store replaced the entry while a restore was reading it"
         );
     }
 
@@ -2975,7 +3010,10 @@ mod tests {
             |_| panic!("a refused entry goes no further"),
         )
         .unwrap();
-        assert!(refused.is_none(), "a refusing check is a miss");
+        assert!(
+            matches!(refused, LocalRestore::Declined),
+            "a refusing check is a miss"
+        );
         assert_eq!(seen.take(), folders);
         assert_build_outputs(project.path());
 
@@ -3031,7 +3069,7 @@ mod tests {
         );
 
         assert!(
-            matches!(refused, Ok(None)),
+            matches!(refused, Ok(LocalRestore::Declined)),
             "turned down without reading the archive: {refused:?}"
         );
     }
@@ -3166,8 +3204,10 @@ mod tests {
             |_| true,
             |_| Ok(true),
         )
-        .unwrap()
-        .expect("a hit");
+        .unwrap();
+        let LocalRestore::Hit(hit) = hit else {
+            panic!("a hit, not {hit:?}");
+        };
         assert!(hit.meta.folders_without_env_project.is_empty());
     }
 
@@ -4614,7 +4654,7 @@ mod tests {
         )
         .unwrap();
         let restore = || {
-            let (restored, syncs) = count_restore_durability_syncs(|| {
+            let (restored, syncs) = count_durability_syncs(|| {
                 restore_cache_with_root(&root, &key, project.path(), &globs)
             });
             restored.unwrap();
@@ -4658,7 +4698,7 @@ mod tests {
         create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
         let target = tempfile::tempdir().unwrap();
 
-        let (result, syncs) = count_restore_durability_syncs(|| {
+        let (result, syncs) = count_durability_syncs(|| {
             restore_archive(&archive_path, target.path(), &["dist/**".into()])
         });
 
@@ -4684,7 +4724,7 @@ mod tests {
         create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
         let target = tempfile::tempdir().unwrap();
 
-        let (result, syncs) = count_restore_durability_syncs(|| {
+        let (result, syncs) = count_durability_syncs(|| {
             restore_archive(&archive_path, target.path(), &["dist/**".into()])
         });
 
@@ -4732,7 +4772,7 @@ mod tests {
         let output = target.path().join("dist/value-07.txt");
         let identity_before = file_identity(&output);
 
-        let (result, syncs) = count_restore_durability_syncs(|| {
+        let (result, syncs) = count_durability_syncs(|| {
             restore_archive(&archive_path, target.path(), &["dist/**".into()])
         });
 
@@ -4780,6 +4820,91 @@ mod tests {
             restored_mtime,
             "a restored output carries the archived mtime"
         );
+    }
+
+    /// What a build leaves before its first hit: the output's own mtime,
+    /// finer than the whole second the archive keeps.
+    #[cfg(unix)]
+    fn output_written_within_the_archived_second(
+        target: &Path,
+        name: &str,
+    ) -> Option<(PathBuf, std::time::SystemTime, std::time::SystemTime)> {
+        let output = target.join("dist").join(name);
+        let archived = fs::metadata(&output).unwrap().modified().unwrap();
+        let written = archived + std::time::Duration::from_millis(500);
+        set_test_mtime(&output, written);
+        (fs::metadata(&output).unwrap().modified().unwrap() == written)
+            .then_some((output, archived, written))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restoring_sets_the_archived_mtime_in_place_on_an_output_written_within_its_second() {
+        let (_archive_dir, archive_path) = archive_of_dist_outputs(4);
+        let target = tempfile::tempdir().unwrap();
+        restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap();
+        let Some((output, archived, _)) =
+            output_written_within_the_archived_second(target.path(), "value-00.txt")
+        else {
+            return; // The file system keeps whole seconds only.
+        };
+        let identity_before = file_identity(&output);
+
+        restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap();
+
+        assert!(
+            file_identity(&output) == identity_before,
+            "an output that differed only below the archived second was replaced"
+        );
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), archived);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restoring_replaces_a_linked_output_written_within_its_second() {
+        let (_archive_dir, archive_path) = archive_of_dist_outputs(4);
+        let target = tempfile::tempdir().unwrap();
+        restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap();
+        let Some((output, archived, written)) =
+            output_written_within_the_archived_second(target.path(), "value-00.txt")
+        else {
+            return; // The file system keeps whole seconds only.
+        };
+        let other_link = target.path().join("other-link.txt");
+        fs::hard_link(&output, &other_link).unwrap();
+
+        restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap();
+
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), archived);
+        assert_eq!(
+            fs::metadata(&other_link).unwrap().modified().unwrap(),
+            written,
+            "the restore changed a file another link shares"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rolled_back_restore_puts_back_the_mtime_it_set_in_place() {
+        let (_archive_dir, archive_path) = archive_of_dist_outputs(2);
+        let target = tempfile::tempdir().unwrap();
+        restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap();
+        let Some((output, _, written)) =
+            output_written_within_the_archived_second(target.path(), "value-00.txt")
+        else {
+            return; // The file system keeps whole seconds only.
+        };
+        fs::write(target.path().join("dist/value-01.txt"), "locally edited").unwrap();
+        let injected = InjectedBackupFailure::new(
+            std::fs::canonicalize(target.path()).unwrap(),
+            "dist/value-01.txt",
+        );
+
+        let result = restore_archive(&archive_path, target.path(), &["dist/**".into()]);
+        drop(injected);
+
+        assert_injected_backup_failure(result, "dist/value-01.txt");
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), written);
     }
 
     #[test]
@@ -4875,6 +5000,20 @@ mod tests {
         assert!(same);
     }
 
+    fn assert_injected_backup_failure<T: std::fmt::Debug>(
+        result: Result<T, LpmError>,
+        relative: &str,
+    ) {
+        let error = result.expect_err("the injected backup failure was not observed");
+        assert_eq!(
+            error.to_string(),
+            LpmError::Task(format!(
+                "failed to back up task cache output {relative}: injected failure"
+            ))
+            .to_string()
+        );
+    }
+
     #[test]
     fn restore_rollback_leaves_outputs_that_already_matched_in_place() {
         let (_archive_dir, archive_path) = archive_of_dist_outputs(2);
@@ -4892,10 +5031,7 @@ mod tests {
         let result = restore_archive(&archive_path, target.path(), &["dist/**".into()]);
         drop(injected);
 
-        assert!(
-            result.is_err(),
-            "the injected sync failure was not observed"
-        );
+        assert_injected_backup_failure(result, "dist/value-01.txt");
         assert!(file_identity(&matching) == matching_identity);
         assert_eq!(fs::read_to_string(&matching).unwrap(), "cached-value-0");
         assert_eq!(fs::read_to_string(&changed).unwrap(), "locally edited");
@@ -4936,7 +5072,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_install_sync_failure_preserves_the_original_output() {
+    fn restore_install_backup_failure_preserves_the_original_output() {
         let project = tempfile::tempdir().unwrap();
         fs::write(project.path().join("value.txt"), "original").unwrap();
         let staging = tempfile::tempdir_in(project.path()).unwrap();
@@ -4951,10 +5087,7 @@ mod tests {
         drop(injected);
         drop(transaction);
 
-        assert!(
-            result.is_err(),
-            "the injected sync failure was not observed"
-        );
+        assert_injected_backup_failure(result, "value.txt");
         assert_eq!(
             fs::read_to_string(project.path().join("value.txt"))
                 .ok()
@@ -4964,7 +5097,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_output_backup_sync_failure_preserves_the_original_output() {
+    fn stale_output_backup_failure_preserves_the_original_output() {
         let cache = TestCache::new();
         let project = tempfile::tempdir().unwrap();
         fs::write(project.path().join("stale.txt"), "original").unwrap();
@@ -4975,10 +5108,7 @@ mod tests {
         let result = staged.apply(&["stale.txt".into()]);
         drop(injected);
 
-        assert!(
-            result.is_err(),
-            "the injected sync failure was not observed"
-        );
+        assert_injected_backup_failure(result, "stale.txt");
         assert_eq!(
             fs::read_to_string(project.path().join("stale.txt"))
                 .ok()
@@ -5046,6 +5176,55 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(32), "{error}");
     }
 
+    #[test]
+    fn restoring_a_missing_entry_answers_without_waiting_for_the_project_s_restores() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let stored = unique_key("stored-beside-the-missing-one");
+        fs::create_dir(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.txt"), "built").unwrap();
+        cache
+            .store(
+                &stored,
+                project.path(),
+                "build",
+                &["dist/**".into()],
+                "",
+                "",
+                1,
+            )
+            .unwrap();
+        let _project_restore =
+            lpm_common::acquire_single_file_exclusive_lock(canonical_project_restore_lock_path(
+                &cache.root,
+                &fs::canonicalize(project.path()).unwrap(),
+            ))
+            .unwrap();
+
+        let (answered, answer) = std::sync::mpsc::channel();
+        let missing = unique_key("never-stored");
+        let (root, project_path) = (cache.root, project.path().to_path_buf());
+        std::thread::spawn(move || {
+            let restored = restore_cache_with_root_if(
+                &root,
+                &missing,
+                &project_path,
+                &["dist/**".into()],
+                |_| true,
+                |_| Ok(true),
+            );
+            answered.send(restored).unwrap();
+        });
+
+        let restored = answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a missing entry waited for the project's restore lock");
+        assert!(
+            matches!(restored, Ok(LocalRestore::Missing)),
+            "{restored:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn restore_rejects_a_parent_replaced_by_a_symlink_after_validation() {
@@ -5084,6 +5263,62 @@ mod tests {
         assert!(
             result.is_err(),
             "a raced restore parent redirected output outside the project"
+        );
+        assert!(
+            !outside.path().join("value.txt").exists(),
+            "restore wrote through a raced parent symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_restore_refuses_to_commit_through_a_parent_replaced_by_a_symlink() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::os::unix::fs::symlink;
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join("dist")).unwrap();
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        {
+            let encoder = GzEncoder::new(archive.reopen().unwrap(), Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            append_bytes(&mut builder, Path::new("dist/value.txt"), b"cached").unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let mut archive =
+            tar::Archive::new(flate2::read::GzDecoder::new(archive.reopen().unwrap()));
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        let header = entry.header().clone();
+        let mut staged = StagedOutputs::new(&cache.root, project.path()).unwrap();
+        staged
+            .append(&mut entry, &header, Path::new("dist/value.txt"))
+            .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let barrier = install_race_barrier(
+            &RESTORE_RACE_BARRIER,
+            fs::canonicalize(project.path())
+                .unwrap()
+                .join("dist/value.txt"),
+        );
+        let worker = std::thread::spawn(move || staged.apply(&["dist/**".into()]));
+
+        barrier.validated.wait();
+        fs::rename(
+            project.path().join("dist"),
+            project.path().join("original-dist"),
+        )
+        .unwrap();
+        symlink(outside.path(), project.path().join("dist")).unwrap();
+        barrier.resume.wait();
+        let result = worker.join().unwrap();
+        clear_race_barrier(&RESTORE_RACE_BARRIER, &barrier);
+
+        assert!(
+            result.is_err(),
+            "a restore committed through a parent replaced by a symlink"
         );
         assert!(
             !outside.path().join("value.txt").exists(),
@@ -5370,6 +5605,55 @@ mod tests {
             !abandoned.exists(),
             "recovered restore directory was not removed"
         );
+    }
+
+    #[test]
+    fn a_torn_restore_journal_is_abandoned_rather_than_failing_every_later_restore() {
+        enum Tear {
+            Empty,
+            Half,
+            Oversized,
+        }
+        for tear in [Tear::Empty, Tear::Half, Tear::Oversized] {
+            let cache = TestCache::new();
+            let project = tempfile::tempdir().unwrap();
+            let abandoned = project.path().join(".lpm/.lpm-cache-restore-torn-journal");
+            fs::create_dir_all(abandoned.join("outputs/dist")).unwrap();
+            fs::create_dir_all(abandoned.join("backups/dist")).unwrap();
+            write_restore_journal(
+                &abandoned,
+                project.path(),
+                &[PathBuf::from("dist/value.txt")],
+            )
+            .unwrap();
+            let journal_path = abandoned.join(RESTORE_JOURNAL_NAME);
+            let journal = fs::read(&journal_path).unwrap();
+            match tear {
+                Tear::Empty => fs::write(&journal_path, []).unwrap(),
+                Tear::Half => fs::write(&journal_path, &journal[..journal.len() / 2]).unwrap(),
+                Tear::Oversized => fs::File::options()
+                    .write(true)
+                    .open(&journal_path)
+                    .unwrap()
+                    .set_len(MAX_RESTORE_JOURNAL_BYTES + 1)
+                    .unwrap(),
+            }
+            register_restore_for_test(&cache.root, project.path(), &abandoned).unwrap();
+            fs::create_dir(project.path().join("dist")).unwrap();
+            fs::write(project.path().join("dist/value.txt"), "keep").unwrap();
+
+            drop(StagedOutputs::new(&cache.root, project.path()).unwrap());
+            drop(StagedOutputs::new(&cache.root, project.path()).unwrap());
+
+            assert_eq!(
+                fs::read_to_string(project.path().join("dist/value.txt")).unwrap(),
+                "keep"
+            );
+            assert!(
+                !abandoned.exists(),
+                "the torn restore's staging directory was left behind"
+            );
+        }
     }
 
     #[cfg(unix)]

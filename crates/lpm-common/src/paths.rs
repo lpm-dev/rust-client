@@ -514,9 +514,33 @@ impl LpmRoot {
 /// "waiting for…" hint message. Below this, brief contention stays
 /// silent.
 const LOCK_WAIT_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-/// Polling interval while waiting for a contended lock. 100 ms gives
-/// near-instant wake-up after release at negligible CPU cost.
+/// The longest wait between attempts at a contended lock, which a long
+/// wait settles at: ten attempts a second cost next to nothing.
 const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// The first wait between attempts at a contended lock. Readers probe the
+/// writer queue exclusively for a moment, so two readers probing at once
+/// see contention that clears within microseconds.
+const LOCK_POLL_FIRST: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// The waits between attempts at a contended lock: from `LOCK_POLL_FIRST`,
+/// doubling up to `LOCK_POLL_INTERVAL`.
+struct LockBackoff {
+    next: std::time::Duration,
+}
+
+impl LockBackoff {
+    const fn new() -> Self {
+        Self {
+            next: LOCK_POLL_FIRST,
+        }
+    }
+
+    fn next_delay(&mut self) -> std::time::Duration {
+        let delay = self.next;
+        self.next = (delay * 2).min(LOCK_POLL_INTERVAL);
+        delay
+    }
+}
 const TEST_LOCK_CONTENTION_MARKER_ENV: &str = "LPM_TEST_LOCK_CONTENTION_MARKER";
 
 type LockWaitCallback = Box<dyn FnOnce() + Send>;
@@ -878,11 +902,6 @@ pub(crate) fn capability_metadata_is_link_or_reparse(metadata: &cap_std::fs::Met
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Acquire a shared lock with a delayed wait-hint callback that fires
-/// **at most once** per acquisition. Polls with a 100 ms interval; the
-/// hint fires the first time `LOCK_WAIT_HINT_AFTER` elapses. Tests
-/// pass a counter-incrementing closure to verify "fires once, not on
-/// every poll."
 /// What lock mode a poll iteration is trying to acquire.
 #[derive(Clone, Copy)]
 enum LockMode {
@@ -919,6 +938,7 @@ fn poll_until_acquired(
     mut on_first_contention: Option<&mut Option<LockWaitCallback>>,
 ) -> Result<(), LpmError> {
     let start = std::time::Instant::now();
+    let mut backoff = LockBackoff::new();
     loop {
         if try_acquire(rw, mode)? {
             return Ok(());
@@ -932,7 +952,7 @@ fn poll_until_acquired(
         {
             cb();
         }
-        std::thread::sleep(LOCK_POLL_INTERVAL);
+        std::thread::sleep(backoff.next_delay());
     }
 }
 
@@ -1067,6 +1087,7 @@ fn acquire_shared_from_source(
     let mut on_first_wait = Some(Box::new(on_first_wait) as Box<dyn FnOnce() + Send>);
     let mut on_first_contention = test_lock_contention_callback(source.display_path());
     let start = std::time::Instant::now();
+    let mut backoff = LockBackoff::new();
 
     // poll the writer-queue baton until no writer is queued.
     // Re-open the file each iteration — the probe transitions through
@@ -1089,7 +1110,7 @@ fn acquire_shared_from_source(
         {
             cb();
         }
-        std::thread::sleep(LOCK_POLL_INTERVAL);
+        std::thread::sleep(backoff.next_delay());
     }
 
     // acquire gate-shared. Uncontended in the steady state.
@@ -1698,6 +1719,7 @@ pub fn acquire_single_file_exclusive_lock_from_file_within(
 ) -> Result<Option<SingleFileExclusiveLockHandle>, LpmError> {
     let mut data = fd_lock::RwLock::new(file);
     let start = std::time::Instant::now();
+    let mut backoff = LockBackoff::new();
     let mut hinted = false;
     loop {
         if try_acquire(&mut data, LockMode::Exclusive)? {
@@ -1713,7 +1735,7 @@ pub fn acquire_single_file_exclusive_lock_from_file_within(
             hinted = true;
             default_wait_hint();
         }
-        std::thread::sleep(LOCK_POLL_INTERVAL.min(left));
+        std::thread::sleep(backoff.next_delay().min(left));
     }
 }
 
@@ -2690,6 +2712,58 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    /// Readers probe the writer queue exclusively for a moment, so two
+    /// readers that probe at once see each other as a queued writer. The one
+    /// that backs off must retry within milliseconds, not a full poll
+    /// interval later.
+    #[test]
+    fn a_reader_whose_probe_collides_with_another_reader_s_retries_within_milliseconds() {
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("test.lock");
+        let queue_path = writer_queue_path_for(&lock_path);
+        let (probing_tx, probing_rx) = std::sync::mpsc::channel::<()>();
+        let other_reader = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(queue_path)
+                .unwrap();
+            let mut queue = fd_lock::RwLock::new(file);
+            let probe = queue.try_write().unwrap();
+            probing_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            drop(probe);
+        });
+        probing_rx.recv().unwrap();
+
+        let started = Instant::now();
+        with_shared_lock(&lock_path, || Ok::<_, LpmError>(())).unwrap();
+        let waited = started.elapsed();
+        other_reader.join().unwrap();
+
+        assert!(
+            waited < LOCK_POLL_INTERVAL / 2,
+            "a reader waited {waited:?} after another reader's momentary probe"
+        );
+    }
+
+    #[test]
+    fn lock_backoff_doubles_from_microseconds_up_to_the_poll_interval() {
+        let mut backoff = LockBackoff::new();
+        let delays: Vec<Duration> = std::iter::repeat_with(|| backoff.next_delay())
+            .take(14)
+            .collect();
+
+        assert_eq!(delays[0], LOCK_POLL_FIRST);
+        assert!(LOCK_POLL_FIRST <= Duration::from_micros(100));
+        for pair in delays.windows(2) {
+            assert_eq!(pair[1], (pair[0] * 2).min(LOCK_POLL_INTERVAL));
+        }
+        assert_eq!(delays.last(), Some(&LOCK_POLL_INTERVAL));
+    }
 
     /// Two shared acquires on the same path may overlap.
     #[test]
