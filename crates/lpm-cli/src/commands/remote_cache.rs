@@ -5396,11 +5396,15 @@ mod tests {
     fn vercel_status(body: serde_json::Value) -> wiremock::Mock {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/v8/artifacts/status"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(body)
+                    .set_delay(Duration::from_millis(300)),
+            )
     }
 
     #[test]
-    fn a_read_only_vercel_token_skips_uploads_vercel_would_drop() {
+    fn a_read_only_vercel_token_skips_every_upload_vercel_would_drop() {
         let (lpm_home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let _env = scoped_lpm_home(lpm_home.path());
         let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
@@ -5417,18 +5421,20 @@ mod tests {
         );
         let client = vercel_test_client(&server, None);
 
+        // Both uploads start before either finishes, and the status answer
+        // waits, so both reach the check while it is still being asked.
         for key in ["e", "f"] {
             let entry = published(publish_entry(project.path(), &key.repeat(64), "output"));
             try_store(&client, entry, "", "", 1, &HashMap::new(), &HashMap::new());
-            REMOTE_RUNTIME.block_on(finish_background_work(true));
         }
+        REMOTE_RUNTIME.block_on(finish_background_work(true));
 
         assert!(client.limits.uploads_refused() && !client.limits.lookups_refused());
         REMOTE_RUNTIME.block_on(server.verify());
     }
 
     #[test]
-    fn a_vercel_cache_that_takes_uploads_is_asked_once_a_run() {
+    fn concurrent_uploads_ask_a_vercel_cache_s_status_once_a_run() {
         let (lpm_home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let _env = scoped_lpm_home(lpm_home.path());
         let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
@@ -5445,11 +5451,13 @@ mod tests {
         );
         let client = vercel_test_client(&server, None);
 
+        // Both uploads start before either finishes, and the status answer
+        // waits, so both reach the check while it is still being asked.
         for key in ["e", "f"] {
             let entry = published(publish_entry(project.path(), &key.repeat(64), "output"));
             try_store(&client, entry, "", "", 1, &HashMap::new(), &HashMap::new());
-            REMOTE_RUNTIME.block_on(finish_background_work(true));
         }
+        REMOTE_RUNTIME.block_on(finish_background_work(true));
 
         assert!(!client.limits.uploads_refused());
         REMOTE_RUNTIME.block_on(server.verify());
