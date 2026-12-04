@@ -1749,7 +1749,7 @@ fn env_pair_without_auth_under_json_emits_error_envelope_on_stdout() {
     let project = TempProject::empty(r#"{"name":"env-pair-auth","version":"1.0.0"}"#);
 
     let output = lpm(&project)
-        .args(["--json", "env", "pair", "ABC123"])
+        .args(["--json", "env", "pair", "ABC123", "--yes"])
         .output()
         .expect("failed to run lpm --json env pair");
 

@@ -291,10 +291,8 @@ pub(super) async fn env_pair(
 ) -> Result<(), LpmError> {
     let parsed = parse_pair_args(args)?;
 
-    super::auth::resolve_session_bearer(client).await?;
-
-    // Refuse a pair that can't ask before sending the social-engineered
-    // pairing code to the registry.
+    // Refuse a pair that can't ask before reading the login or sending the
+    // social-engineered pairing code to the registry.
     let asks = {
         use std::io::IsTerminal as _;
         match pair_consent(
@@ -308,6 +306,8 @@ pub(super) async fn env_pair(
             PairConsent::Required(help) => return Err(pair_confirmation_required(help)),
         }
     };
+
+    super::auth::resolve_session_bearer(client).await?;
 
     output::info("fetching pairing session...");
     let (expected_principal_id, expected_origin) =

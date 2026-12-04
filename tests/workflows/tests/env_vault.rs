@@ -1503,6 +1503,43 @@ async fn env_pair_approval_retry_remains_bound_to_the_principal_captured_before_
     );
 }
 
+/// A pair that can't ask refuses before it reads the login, so it neither
+/// reports a login problem in place of the refusal nor refreshes a session
+/// for a pairing that won't happen.
+#[tokio::test]
+async fn json_env_pair_without_yes_refuses_before_it_reads_the_login() {
+    let project = TempProject::empty(r#"{"name":"vault-pair-no-login","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: None,
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: None,
+        }],
+    );
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["--json", "env", "pair", "nologn"])
+        .output()
+        .expect("failed to spawn lpm --json env pair without --yes");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "confirmation_required", "{json}");
+    let requests = mock.server().received_requests().await.unwrap_or_default();
+    assert!(
+        requests.is_empty(),
+        "nothing may reach the registry: {:?}",
+        requests
+            .iter()
+            .map(|request| request.url.path().to_owned())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[tokio::test]
 async fn env_pair_refuses_when_stdin_is_not_a_tty_and_yes_flag_absent() {
     use p256::elliptic_curve::{Generate, sec1::ToSec1Point};
@@ -2259,7 +2296,7 @@ async fn env_pair_then_logout_revoke_revokes_pairings_and_blocks_future_pairing_
 
     let pair_after_logout = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "new123"])
+        .args(["env", "pair", "new123", "--yes"])
         .output()
         .expect("failed to run pair after logout");
 
@@ -2386,7 +2423,7 @@ async fn env_pair_refresh_only_session_then_logout_revoke_revokes_pairings_and_b
 
     let pair_after_logout = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "ABC123"])
+        .args(["env", "pair", "ABC123", "--yes"])
         .output()
         .expect("failed to run pair after logout for refresh-only session");
 
@@ -2515,7 +2552,7 @@ async fn env_pair_unpair_then_logout_revoke_on_refresh_backed_session_keeps_norm
 
     let pair_after_logout = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "NEW123"])
+        .args(["env", "pair", "NEW123", "--yes"])
         .output()
         .expect("failed to run pair after refresh-backed logout chain");
 
@@ -2648,7 +2685,7 @@ async fn env_pair_unpair_then_logout_all_revoke_on_refresh_backed_session_clears
 
     let pair_after_logout_all = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "NEW123"])
+        .args(["env", "pair", "NEW123", "--yes"])
         .output()
         .expect("failed to run pair after refresh-backed logout-all chain");
 

@@ -274,11 +274,11 @@ mod tty {
             stderr.contains("Confirmation required") && stderr.contains("`--yes`"),
             "{stderr}"
         );
-        assert!(
-            !session.transcript.contains("Type 'y' to approve"),
-            "{}",
-            session.transcript
-        );
+        for output in [&stderr, &session.transcript] {
+            for asked in ["Type 'y' to approve", "Browser key fingerprint"] {
+                assert!(!output.contains(asked), "{output}");
+            }
+        }
         assert!(!asked_about_the_code(&server).await);
     }
 }
