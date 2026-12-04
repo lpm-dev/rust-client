@@ -92,6 +92,32 @@ fn generic_set_target_rejects_dotted_paths_for_nested_sections() {
 }
 
 #[test]
+fn generic_set_target_routes_every_firewall_policy_key_and_refuses_unknown_ones() {
+    for key in lpm_registry::client::NpmFirewallPolicyKey::ALL {
+        assert_eq!(
+            generic_set_target(&format!("firewall.npm.policies.{}", key.as_str())),
+            GenericSetTarget::FirewallPolicy(key),
+            "{key:?}"
+        );
+    }
+    for key in [
+        "firewall.npm.policies.lpm_policy_future_rule",
+        "firewall.npm.policies.static_only_suspicious",
+        "firewall.npm.policies.lpmAiMalwareTyposquat",
+    ] {
+        assert_eq!(
+            generic_set_target(key),
+            GenericSetTarget::UnknownFirewallPolicy,
+            "{key}"
+        );
+    }
+    assert_eq!(
+        generic_set_target("firewall.npm.policies"),
+        GenericSetTarget::UnsupportedNested
+    );
+}
+
+#[test]
 fn firewall_wizard_copy_uses_npm_package_language() {
     assert_eq!(
         (

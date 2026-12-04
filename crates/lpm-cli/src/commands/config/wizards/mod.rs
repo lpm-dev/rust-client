@@ -51,8 +51,8 @@ pub(in crate::commands::config) use firewall::{
     FIREWALL_ENFORCE_HINT, FIREWALL_MONITOR_HINT, FIREWALL_OFF_HINT, FIREWALL_WIZARD_PROMPT,
 };
 pub(in crate::commands::config) use firewall::{
-    FIREWALL_GUIDED_MENU_LABEL, apply_firewall_mode, format_current_firewall_mode,
-    parse_firewall_mode_selection, run_firewall_wizard,
+    FIREWALL_GUIDED_MENU_LABEL, apply_firewall_mode, apply_firewall_policy_setting,
+    format_current_firewall_mode, parse_firewall_mode_selection, run_firewall_wizard,
 };
 pub(in crate::commands::config) use integrations::{
     INTEGRATIONS_GUIDED_MENU_LABEL, format_socket_settings, persist_socket_firewall,

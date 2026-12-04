@@ -4070,6 +4070,48 @@ mod tests {
     }
 
     #[test]
+    fn firewall_decision_lines_name_the_category_group_and_the_key_that_decided_it() {
+        for (group, verdict_action, reason) in [
+            (
+                "lpm_policy_credential_to_publisher",
+                NpmFirewallAction::Warn,
+                "client policy maps lpm_policy_blocks to warn (Policy · Credential sent to publisher)",
+            ),
+            (
+                "lpm_ai_malware_typosquat",
+                NpmFirewallAction::Block,
+                "client policy maps lpm_ai_confirmed_malware to block (Typosquat)",
+            ),
+        ] {
+            let mut decision = firewall_decision_with_display(
+                "",
+                "https://firewall.lpm.dev/npm/moi-computer/v/0.1.0",
+            );
+            decision.action = verdict_action;
+            decision.verdict = "malicious".to_string();
+            decision.reason = reason.to_string();
+            decision.policy = Some(NpmFirewallDecisionPolicy {
+                group: group.to_string(),
+                key: None,
+                intent: None,
+                default_action: Some(lpm_registry::client::NpmFirewallPolicyAction::Block),
+            });
+            decision.authority = Some(NpmFirewallDecisionAuthority {
+                source: "lpm_ai".to_string(),
+                source_type: None,
+                external_intel: None,
+            });
+
+            assert_eq!(
+                plain_firewall_decision_lines(&decision)[0],
+                format!(
+                    "  › moi-computer@0.1.0 - malicious: {reason} (policy {group}, source lpm_ai)"
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn firewall_decision_lines_name_telemetry_and_dependency_script_policy_groups() {
         for (group, reason) in [
             (
