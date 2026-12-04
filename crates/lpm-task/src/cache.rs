@@ -83,7 +83,7 @@ static STAGED_FILE_FINALIZE_FAILURE: std::sync::Mutex<Option<StagedFileFinalizeF
 
 #[cfg(test)]
 #[derive(Clone)]
-struct BackupSyncFailure {
+struct BackupFailure {
     project: PathBuf,
     relative: PathBuf,
 }
@@ -91,30 +91,26 @@ struct BackupSyncFailure {
 // One slot per project, so tests that inject failures in parallel don't
 // clear each other's.
 #[cfg(test)]
-static BACKUP_SYNC_FAILURES: std::sync::Mutex<Vec<BackupSyncFailure>> =
-    std::sync::Mutex::new(Vec::new());
+static BACKUP_FAILURES: std::sync::Mutex<Vec<BackupFailure>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-struct InjectedBackupSyncFailure(PathBuf);
+struct InjectedBackupFailure(PathBuf);
 
 #[cfg(test)]
-impl InjectedBackupSyncFailure {
+impl InjectedBackupFailure {
     fn new(project: PathBuf, relative: &str) -> Self {
-        BACKUP_SYNC_FAILURES
-            .lock()
-            .unwrap()
-            .push(BackupSyncFailure {
-                project: project.clone(),
-                relative: PathBuf::from(relative),
-            });
+        BACKUP_FAILURES.lock().unwrap().push(BackupFailure {
+            project: project.clone(),
+            relative: PathBuf::from(relative),
+        });
         Self(project)
     }
 }
 
 #[cfg(test)]
-impl Drop for InjectedBackupSyncFailure {
+impl Drop for InjectedBackupFailure {
     fn drop(&mut self) {
-        BACKUP_SYNC_FAILURES
+        BACKUP_FAILURES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|failure| failure.project != self.0);
@@ -215,6 +211,8 @@ fn open_task_cache(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCache>
     }))
 }
 
+/// The LPM cache root a restore keeps its records in, created without a
+/// sync: a restore's bookkeeping needs none.
 fn open_cache_root(root: &LpmRoot, create: bool) -> Result<Option<(Dir, PathBuf)>, LpmError> {
     if create {
         std::fs::create_dir_all(root.root())?;
@@ -225,7 +223,7 @@ fn open_cache_root(root: &LpmRoot, create: bool) -> Result<Option<(Dir, PathBuf)
         Err(error) => return Err(error.into()),
     };
     Ok(
-        open_or_create_directory(&lpm, "cache", create, "cache directory")?
+        open_or_create_directory_with(&lpm, "cache", create, false, "cache directory")?
             .map(|cache| (cache, root.cache_root())),
     )
 }
@@ -234,6 +232,19 @@ fn open_or_create_directory(
     parent: &Dir,
     name: &str,
     create: bool,
+    label: &str,
+) -> Result<Option<Dir>, LpmError> {
+    open_or_create_directory_with(parent, name, create, true, label)
+}
+
+/// Opens `name` in `parent`, creating it when `create` is set, and syncing
+/// `parent` after a creation when `durable` is: cache entries need that, a
+/// restore's own bookkeeping doesn't.
+pub(super) fn open_or_create_directory_with(
+    parent: &Dir,
+    name: &str,
+    create: bool,
+    durable: bool,
     label: &str,
 ) -> Result<Option<Dir>, LpmError> {
     let open = || parent.open_dir_nofollow(name);
@@ -245,7 +256,8 @@ fn open_or_create_directory(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match parent.create_dir(name) {
-                Ok(()) => sync_open_directory(parent)?,
+                Ok(()) if durable => sync_open_directory(parent)?,
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
@@ -4570,8 +4582,68 @@ mod tests {
         );
     }
 
+    /// Restored outputs can always be restored again or rebuilt, so a
+    /// restore doesn't sync them, or its own staging, to disk; builds don't
+    /// either. Its transaction still guards against an error or a killed run.
     #[test]
-    fn restoring_many_new_outputs_uses_a_bounded_number_of_durability_syncs() {
+    fn restoring_a_local_entry_issues_no_durability_syncs_whatever_the_outputs_hold() {
+        let home = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(home.path().join(".lpm"));
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join("dist")).unwrap();
+        for index in 0..10 {
+            fs::write(
+                project.path().join(format!("dist/chunk-{index}.js")),
+                format!("built-{index}"),
+            )
+            .unwrap();
+        }
+        let key = "a".repeat(64);
+        let globs = vec!["dist/**".to_string()];
+        store_cache_with_root(
+            &root,
+            &key,
+            project.path(),
+            "build",
+            &globs,
+            "out",
+            "",
+            1,
+            &[],
+            &|| true,
+        )
+        .unwrap();
+        let restore = || {
+            let (restored, syncs) = count_restore_durability_syncs(|| {
+                restore_cache_with_root(&root, &key, project.path(), &globs)
+            });
+            restored.unwrap();
+            syncs
+        };
+
+        let over_built = restore();
+        let already_restored = restore();
+        fs::write(project.path().join("dist/chunk-3.js"), "edited").unwrap();
+        let over_a_change = restore();
+        assert_eq!(
+            fs::read_to_string(project.path().join("dist/chunk-3.js")).unwrap(),
+            "built-3"
+        );
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        let into_nothing = restore();
+        assert_eq!(
+            fs::read_to_string(project.path().join("dist/chunk-9.js")).unwrap(),
+            "built-9"
+        );
+
+        assert_eq!(
+            (over_built, already_restored, over_a_change, into_nothing),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn restoring_many_new_outputs_issues_no_durability_syncs() {
         let source = tempfile::tempdir().unwrap();
         fs::create_dir(source.path().join("dist")).unwrap();
         for index in 0..64 {
@@ -4591,14 +4663,14 @@ mod tests {
         });
 
         result.unwrap();
-        assert!(
-            syncs <= 16,
+        assert_eq!(
+            syncs, 0,
             "restoring 64 reconstructible outputs issued {syncs} durability syncs"
         );
     }
 
     #[test]
-    fn restoring_a_deep_new_output_uses_a_bounded_number_of_durability_syncs() {
+    fn restoring_a_deep_new_output_issues_no_durability_syncs() {
         let source = tempfile::tempdir().unwrap();
         let mut relative = PathBuf::from("dist");
         for index in 0..64 {
@@ -4617,8 +4689,8 @@ mod tests {
         });
 
         result.unwrap();
-        assert!(
-            syncs <= 16,
+        assert_eq!(
+            syncs, 0,
             "restoring one deeply nested reconstructible output issued {syncs} durability syncs"
         );
     }
@@ -4665,8 +4737,8 @@ mod tests {
         });
 
         result.unwrap();
-        assert!(
-            syncs <= 16,
+        assert_eq!(
+            syncs, 0,
             "restoring 64 outputs that already match issued {syncs} durability syncs"
         );
         assert!(
@@ -4812,7 +4884,7 @@ mod tests {
         let changed = target.path().join("dist/value-01.txt");
         let matching_identity = file_identity(&matching);
         fs::write(&changed, "locally edited").unwrap();
-        let injected = InjectedBackupSyncFailure::new(
+        let injected = InjectedBackupFailure::new(
             std::fs::canonicalize(target.path()).unwrap(),
             "dist/value-01.txt",
         );
@@ -4872,7 +4944,7 @@ mod tests {
         fs::create_dir(staging.path().join("backups")).unwrap();
         fs::write(staging.path().join("outputs/value.txt"), "replacement").unwrap();
         let project_path = project.path().to_path_buf();
-        let injected = InjectedBackupSyncFailure::new(project_path.clone(), "value.txt");
+        let injected = InjectedBackupFailure::new(project_path.clone(), "value.txt");
 
         let mut transaction = RestoreTransaction::new(project_path, staging.path(), 1).unwrap();
         let result = transaction.install(Path::new("value.txt"), true);
@@ -4898,7 +4970,7 @@ mod tests {
         fs::write(project.path().join("stale.txt"), "original").unwrap();
         let staged = StagedOutputs::new(&cache.root, project.path()).unwrap();
         let canonical_project = std::fs::canonicalize(project.path()).unwrap();
-        let injected = InjectedBackupSyncFailure::new(canonical_project, "stale.txt");
+        let injected = InjectedBackupFailure::new(canonical_project, "stale.txt");
 
         let result = staged.apply(&["stale.txt".into()]);
         drop(injected);
