@@ -75,20 +75,23 @@ fn each_kind_of_limit_warns_once() {
 #[test]
 fn clients_share_limits_per_cache_server_and_team() {
     let url = "https://limits-test.example/v8";
-    let shared = RequestLimits::for_cache(url, Some("team-a"));
+    let shared = RequestLimits::for_cache(url, Some("team-a"), UPLOAD_SLOTS);
 
     assert!(Arc::ptr_eq(
         &shared,
-        &RequestLimits::for_cache(url, Some("team-a"))
+        &RequestLimits::for_cache(url, Some("team-a"), UPLOAD_SLOTS)
     ));
     assert!(!Arc::ptr_eq(
         &shared,
-        &RequestLimits::for_cache(url, Some("team-b"))
+        &RequestLimits::for_cache(url, Some("team-b"), UPLOAD_SLOTS)
     ));
-    assert!(!Arc::ptr_eq(&shared, &RequestLimits::for_cache(url, None)));
     assert!(!Arc::ptr_eq(
         &shared,
-        &RequestLimits::for_cache("https://other.example/v8", Some("team-a"))
+        &RequestLimits::for_cache(url, None, UPLOAD_SLOTS)
+    ));
+    assert!(!Arc::ptr_eq(
+        &shared,
+        &RequestLimits::for_cache("https://other.example/v8", Some("team-a"), UPLOAD_SLOTS)
     ));
 }
 
@@ -2297,4 +2300,50 @@ fn a_stored_token_goes_to_vercel_as_its_bearer_naming_its_team_by_id() {
 
     assert!(matches!(restored, Ok(None)), "{:?}", restored.err());
     REMOTE_RUNTIME.block_on(server.verify());
+}
+
+#[tokio::test]
+async fn a_large_upload_takes_two_slots_and_a_small_one_takes_one() {
+    let limits = RequestLimits::for_cache("https://upload-weights.example/v8", None, UPLOAD_SLOTS);
+
+    let large =
+        futures::future::join_all((0..4).map(|_| limits.uploads.take(LARGE_UPLOAD_BYTES + 1)))
+            .await;
+    assert_eq!(
+        limits.uploads.permits.available_permits(),
+        0,
+        "four large uploads fill the slots"
+    );
+    drop(large);
+
+    let small =
+        futures::future::join_all((0..8).map(|_| limits.uploads.take(LARGE_UPLOAD_BYTES))).await;
+    assert_eq!(
+        limits.uploads.permits.available_permits(),
+        0,
+        "eight small uploads fill them"
+    );
+    drop(small);
+}
+
+#[tokio::test]
+async fn the_first_refusal_for_uploads_at_once_halves_a_runs_uploads() {
+    let limits = RequestLimits::for_cache("https://upload-halving.example/v8", None, UPLOAD_SLOTS);
+    let held = limits.uploads.take(0).await;
+
+    RequestLimits::halve_uploads(&limits);
+    RequestLimits::halve_uploads(&limits);
+    drop(held);
+    for _ in 0..200 {
+        if limits.uploads.permits.available_permits() == UPLOAD_SLOTS as usize / 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        limits.uploads.permits.available_permits(),
+        UPLOAD_SLOTS as usize / 2,
+        "halved once, by slots uploads gave back"
+    );
 }

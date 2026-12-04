@@ -10,16 +10,28 @@ pub(super) const UPLOAD_BYTES_IN_FLIGHT: u64 = 4 * 1024 * 1024;
 pub(super) const SLOWEST_UPLINK_BYTES_PER_SECOND: u64 = 128 * 1024;
 /// One upload attempt's request, reading the artifact from its start, and
 /// how its body moves.
+/// The artifact an upload sends, and what its headers say of it.
+pub(super) struct ArtifactUpload<'a> {
+    pub(super) file: &'a File,
+    pub(super) len: u64,
+    pub(super) digests: &'a ArtifactDigests,
+    pub(super) duration_ms: u64,
+}
+
 pub(super) fn upload_request(
     client: &Client,
     url: &reqwest::Url,
     bearer: String,
-    artifact: &File,
-    artifact_len: u64,
-    digests: &ArtifactDigests,
-    duration_ms: u64,
+    artifact: &ArtifactUpload<'_>,
+    queued: &Arc<AtomicU64>,
 ) -> Result<(reqwest::RequestBuilder, Arc<UploadProgress>), RemoteCacheRequestError> {
-    let mut body_file = artifact.try_clone().map_err(|error| {
+    let ArtifactUpload {
+        file,
+        len: artifact_len,
+        digests,
+        duration_ms,
+    } = *artifact;
+    let mut body_file = file.try_clone().map_err(|error| {
         RemoteCacheRequestError::Message(format!(
             "failed to retain remote cache artifact for upload: {error}"
         ))
@@ -29,7 +41,7 @@ pub(super) fn upload_request(
             "failed to rewind remote cache artifact for upload: {error}"
         ))
     })?;
-    let progress = UploadProgress::new(artifact_len);
+    let progress = UploadProgress::new(artifact_len, queued);
     let moved = Arc::clone(&progress);
     let body = futures::StreamExt::inspect(
         tokio_util::io::ReaderStream::with_capacity(
@@ -75,15 +87,20 @@ pub(super) struct UploadProgress {
     pub(super) last_moved_ms: AtomicU64,
     pub(super) sent: AtomicU64,
     pub(super) len: u64,
+    /// What every upload to the same cache may still hold queued in the
+    /// operating system, this one's share included while it runs.
+    queued: Arc<AtomicU64>,
 }
 
 impl UploadProgress {
-    pub(super) fn new(len: u64) -> Arc<Self> {
+    pub(super) fn new(len: u64, queued: &Arc<AtomicU64>) -> Arc<Self> {
+        queued.fetch_add(len.min(UPLOAD_BYTES_IN_FLIGHT), Ordering::Relaxed);
         Arc::new(Self {
             started: tokio::time::Instant::now(),
             last_moved_ms: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             len,
+            queued: Arc::clone(queued),
         })
     }
 
@@ -106,20 +123,31 @@ impl UploadProgress {
     }
 }
 
+impl Drop for UploadProgress {
+    fn drop(&mut self) {
+        self.queued
+            .fetch_sub(self.len.min(UPLOAD_BYTES_IN_FLIGHT), Ordering::Relaxed);
+    }
+}
+
 /// Runs an upload's request until it answers, or until its body stops moving
 /// for `idle`; None when it stalled. The operating system may still be
-/// sending up to [`UPLOAD_BYTES_IN_FLIGHT`] once the body is all handed over,
-/// so the server then gets as long as those bytes take at the slowest uplink,
-/// on top of `idle`, to receive them and answer.
+/// sending up to [`UPLOAD_BYTES_IN_FLIGHT`] of each upload once its body is
+/// all handed over, and uploads to the same cache share the uplink, so the
+/// server then gets as long as all their queued bytes take at the slowest
+/// uplink, on top of `idle`, to receive them and answer.
 pub(super) async fn until_stalled<T>(
     progress: &UploadProgress,
     idle: Duration,
     request: impl Future<Output = T>,
 ) -> Option<T> {
-    let draining = idle + in_flight_drain(progress.len);
     tokio::pin!(request);
     loop {
-        let allowed = if progress.body_sent() { draining } else { idle };
+        let allowed = if progress.body_sent() {
+            idle + queued_drain(progress.queued.load(Ordering::Relaxed))
+        } else {
+            idle
+        };
         let quiet = progress.quiet_for();
         if quiet >= allowed {
             return None;
@@ -132,10 +160,10 @@ pub(super) async fn until_stalled<T>(
     }
 }
 
-/// How long the part of an upload of `len` bytes the operating system may
-/// still hold takes to leave at the slowest uplink allowed for.
-pub(super) fn in_flight_drain(len: u64) -> Duration {
-    Duration::from_millis(len.min(UPLOAD_BYTES_IN_FLIGHT) * 1000 / SLOWEST_UPLINK_BYTES_PER_SECOND)
+/// How long `bytes` queued in the operating system take to leave at the
+/// slowest uplink allowed for.
+pub(super) fn queued_drain(bytes: u64) -> Duration {
+    Duration::from_millis(bytes * 1000 / SLOWEST_UPLINK_BYTES_PER_SECOND)
 }
 
 /// Writes the artifact for `key` from its local cache entry to a private
@@ -185,7 +213,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_upload_has_no_deadline_while_its_body_keeps_moving() {
         let idle = Duration::from_secs(30);
-        let progress = UploadProgress::new(10 * MIB);
+        let progress = UploadProgress::new(10 * MIB, &Arc::default());
         let moving = Arc::clone(&progress);
         let started = tokio::time::Instant::now();
 
@@ -206,7 +234,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_upload_whose_body_stops_moving_is_given_up_after_the_idle_timeout() {
         let idle = Duration::from_secs(30);
-        let progress = UploadProgress::new(10 * MIB);
+        let progress = UploadProgress::new(10 * MIB, &Arc::default());
         progress.moved(MIB as usize);
         let started = tokio::time::Instant::now();
 
@@ -219,11 +247,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_sent_upload_waits_for_the_bytes_the_os_still_holds_to_drain() {
         let idle = Duration::from_secs(30);
-        let drain = in_flight_drain(64 * MIB);
+        let drain = queued_drain(UPLOAD_BYTES_IN_FLIGHT);
         assert_eq!(drain, Duration::from_secs(32), "4 MiB at 1 Mbit/s");
-        assert_eq!(in_flight_drain(64 * 1024), Duration::from_millis(500));
+        assert_eq!(queued_drain(64 * 1024), Duration::from_millis(500));
 
-        let sent = UploadProgress::new(64 * MIB);
+        let sent = UploadProgress::new(64 * MIB, &Arc::default());
         sent.moved(64 * MIB as usize);
         let answered = until_stalled(&sent, idle, async {
             tokio::time::sleep(idle + drain - Duration::from_secs(1)).await;
@@ -232,11 +260,39 @@ mod tests {
         .await;
         assert_eq!(answered, Some("answered"));
 
-        let unanswered = UploadProgress::new(64 * MIB);
+        let unanswered = UploadProgress::new(64 * MIB, &Arc::default());
         unanswered.moved(64 * MIB as usize);
         let started = tokio::time::Instant::now();
         let answered = until_stalled(&unanswered, idle, std::future::pending::<()>()).await;
         assert_eq!(answered, None);
         assert_eq!(started.elapsed(), idle + drain);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_upload_waits_for_every_upload_queued_on_the_same_uplink() {
+        let idle = Duration::from_secs(30);
+        let queued = Arc::default();
+        let others: Vec<_> = (0..3)
+            .map(|_| UploadProgress::new(64 * MIB, &queued))
+            .collect();
+        let sent = UploadProgress::new(64 * MIB, &queued);
+        sent.moved(64 * MIB as usize);
+        let started = tokio::time::Instant::now();
+
+        let answered = until_stalled(&sent, idle, std::future::pending::<()>()).await;
+
+        assert_eq!(answered, None);
+        assert_eq!(
+            started.elapsed(),
+            idle + queued_drain(4 * UPLOAD_BYTES_IN_FLIGHT),
+            "four uploads' queued bytes at 1 Mbit/s"
+        );
+        drop(others);
+        drop(sent);
+        assert_eq!(
+            queued.load(Ordering::Relaxed),
+            0,
+            "each upload takes its share back"
+        );
     }
 }
