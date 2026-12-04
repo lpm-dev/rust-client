@@ -33,19 +33,7 @@ pub(crate) fn refresh_backed_provider(
         move || {
             let session = Arc::clone(&session);
             Box::pin(async move {
-                // The tunnel stops waiting for a renewal after a while. The
-                // refresh runs on its own task so that it still finishes and
-                // saves the rotated session the Registry has already issued.
-                let refreshing = Arc::clone(&session);
-                match tokio::spawn(async move { refreshing.refresh_now().await }).await {
-                    Ok(refreshed) => refreshed?,
-                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                    Err(error) => {
-                        return Err(lpm_common::LpmError::Tunnel(format!(
-                            "the session refresh stopped before it finished: {error}"
-                        )));
-                    }
-                };
+                session.refresh_now().await?;
                 session.bearer_string_for(requirement).await
             }) as TunnelTokenFuture
         },

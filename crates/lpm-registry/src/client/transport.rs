@@ -460,7 +460,7 @@ impl RegistryClient {
             return Ok(false);
         }
         *attempted = true;
-        match refresh_to_completion(session).await {
+        match session.refresh_now().await {
             Ok(_) => Ok(true),
             Err(error) if error.is_credential_storage_failure() => Err(error),
             Err(_) => Ok(false),
@@ -572,7 +572,7 @@ impl RegistryClient {
             let needs_proactive = !session.has_token()?
                 || lpm_auth::session_needs_proactive_refresh(session.registry_url());
             if needs_proactive
-                && let Err(error) = refresh_to_completion(session).await
+                && let Err(error) = session.refresh_now().await
                 && error.is_credential_storage_failure()
             {
                 return Err(error);
@@ -598,7 +598,7 @@ impl RegistryClient {
                     return Err(LpmError::AuthRequired);
                 }
 
-                match refresh_to_completion(session).await {
+                match session.refresh_now().await {
                     Ok(_rotated) => {
                         // Re-run; the closure re-reads `current_bearer`,
                         // which now returns the rotated value via the
@@ -1452,29 +1452,10 @@ pub(super) fn backoff_override() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-/// Runs a silent refresh of `session` on its own task, so that a caller
-/// that stops waiting, at a deadline or when its own task is cancelled,
-/// doesn't cut it short: the Registry spends the stored refresh token once
-/// it answers, and a refresh dropped then would lose the rotated session
-/// and sign the user out.
-async fn refresh_to_completion(
-    session: &Arc<lpm_auth::SessionManager>,
-) -> Result<secrecy::SecretString, LpmError> {
-    let session = Arc::clone(session);
-    match tokio::spawn(async move { session.refresh_now().await }).await {
-        Ok(refreshed) => refreshed,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(LpmError::Internal(format!(
-            "the session refresh stopped before it finished: {error}"
-        ))),
-    }
-}
-
 /// When a bounded request gives up, with an [`LpmError::Network`] that
 /// names `service`. Only the request is bounded, never the session recovery
-/// around it: the Registry spends the stored refresh token once it answers a
-/// silent refresh, so a refresh dropped then would lose the rotated session
-/// and sign the user out.
+/// around it, so a request that needed a refresh still gets its answer once
+/// the refresh is done.
 #[derive(Clone, Copy)]
 pub(super) struct ExchangeDeadline {
     at: tokio::time::Instant,

@@ -127,6 +127,15 @@ impl AuthStorageAccessKind {
 /// Lazy session orchestrator — loaded once at startup, refreshed only
 /// when an auth-required operation actually needs it.
 pub struct SessionManager {
+    /// Shared with the task a silent refresh runs on, which outlives a
+    /// caller that stops waiting for it.
+    state: Arc<SessionState>,
+}
+
+/// A notice that a stored credential lookup is about to ask the OS.
+type AuthStorageNotice = Arc<dyn Fn(AuthStorageAccessKind) + Send + Sync + 'static>;
+
+struct SessionState {
     registry_url: String,
     /// Effective token + its source. `RwLock` so concurrent readers
     /// don't block on the (rare) refresh path.
@@ -155,13 +164,15 @@ pub struct SessionManager {
     /// peer rotated the token and they return the cached value
     /// without making a redundant HTTP call.
     refresh_generation: AtomicU64,
-    /// In-process single-flight gate around refresh coordination. The
-    /// per-registry file lock provides the matching cross-process gate.
-    refresh_lock: Mutex<()>,
+    /// In-process single-flight gate around refresh coordination, held
+    /// until a refresh's own task finishes, even when its caller stopped
+    /// waiting. The per-registry file lock provides the matching
+    /// cross-process gate.
+    refresh_lock: Arc<Mutex<()>>,
     /// The silent refresh's HTTP client, built on the first refresh (no
     /// startup cost when refresh never happens), and where it comes from.
     refresh_client: std::sync::Mutex<RefreshClient>,
-    auth_storage_notice: Option<Arc<dyn Fn(AuthStorageAccessKind) + Send + Sync + 'static>>,
+    auth_storage_notice: RwLock<Option<AuthStorageNotice>>,
     auth_storage_notice_bits: AtomicU8,
     /// Whether a refresh saves the rotated pair, or keeps it in memory for a
     /// session that is about to be revoked and cleared.
@@ -169,6 +180,9 @@ pub struct SessionManager {
     /// The pair a refresh rotated to while `persists_refreshed_session` is
     /// off: the stored refresh token is spent once the Registry rotates it.
     unsaved_rotation: std::sync::Mutex<Option<UnsavedRotation>>,
+    /// Counts this session's refreshes in flight, so the process can wait
+    /// for them as it exits.
+    refresh_exchanges: &'static crate::refresh_exchanges::RefreshExchanges,
 }
 
 /// Builds the HTTP client a silent refresh sends with, for a registry whose
@@ -292,18 +306,32 @@ impl SessionManager {
         // queries) is pure win.
         let eager = classify_eager_sources(explicit_flag_token);
         let classified = AtomicBool::new(eager.is_some());
-        Self {
+        Self::from_state(SessionState {
             registry_url,
             cached: RwLock::new(eager),
             classified,
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
-            auth_storage_notice: None,
+            auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges: &crate::refresh_exchanges::SESSION_REFRESHES,
+        })
+    }
+
+    fn from_state(state: SessionState) -> Self {
+        Self {
+            state: Arc::new(state),
+        }
+    }
+
+    /// Another handle to this session, for the task a silent refresh runs on.
+    fn share(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
         }
     }
 
@@ -316,21 +344,34 @@ impl SessionManager {
     /// CLI surfaces can explain the imminent OS prompt without making the auth
     /// crate depend on terminal rendering.
     pub fn with_auth_storage_access_notice(
-        mut self,
+        self,
         notice: impl Fn(AuthStorageAccessKind) + Send + Sync + 'static,
     ) -> Self {
-        self.auth_storage_notice = Some(Arc::new(notice));
+        *self
+            .state
+            .auth_storage_notice
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(notice));
         self
+    }
+
+    fn auth_storage_notice(&self) -> Option<AuthStorageNotice> {
+        self.state
+            .auth_storage_notice
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn emit_auth_storage_notice(&self, kind: AuthStorageAccessKind) {
         let bit = kind.notice_bit();
         if self
+            .state
             .auth_storage_notice_bits
             .fetch_or(bit, Ordering::AcqRel)
             & bit
             == 0
-            && let Some(notice) = &self.auth_storage_notice
+            && let Some(notice) = self.auth_storage_notice()
         {
             notice(kind);
         }
@@ -343,29 +384,33 @@ impl SessionManager {
     /// startup — running it here instead of at `new()` ensures it fires at
     /// most once, and only when a read actually depends on the answer.
     fn ensure_classified(&self) -> Result<(), LpmError> {
-        if self.classified.load(Ordering::Acquire) {
+        if self.state.classified.load(Ordering::Acquire) {
             return Ok(());
         }
         // Serialize the actual keychain call so parallel readers don't both
         // hit secure storage. Short-held.
-        let _guard = self.classify_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.classified.load(Ordering::Acquire) {
+        let _guard = self
+            .state
+            .classify_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.state.classified.load(Ordering::Acquire) {
             return Ok(());
         }
         if let Some(resolved) = credential_io(|| {
-            classify_keychain_sources(&self.registry_url, |kind| {
+            classify_keychain_sources(&self.state.registry_url, |kind| {
                 self.emit_auth_storage_notice(kind);
             })
-        })? && let Ok(mut guard) = self.cached.write()
+        })? && let Ok(mut guard) = self.state.cached.write()
         {
             *guard = Some(resolved);
         }
-        self.classified.store(true, Ordering::Release);
+        self.state.classified.store(true, Ordering::Release);
         Ok(())
     }
 
     fn mark_refresh_available(&self) {
-        if let Ok(mut guard) = self.cached.write()
+        if let Ok(mut guard) = self.state.cached.write()
             && let Some(cached) = guard.as_mut()
             && cached.source == TokenSource::StoredSession
         {
@@ -374,7 +419,7 @@ impl SessionManager {
     }
 
     fn mark_refresh_unavailable(&self) {
-        if let Ok(mut guard) = self.cached.write()
+        if let Ok(mut guard) = self.state.cached.write()
             && let Some(cached) = guard.as_mut()
             && cached.source == TokenSource::StoredSession
         {
@@ -388,6 +433,7 @@ impl SessionManager {
 
     fn load_refresh_token(&self) -> Result<String, LpmError> {
         if let Some(rotation) = self
+            .state
             .unsaved_rotation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -396,7 +442,7 @@ impl SessionManager {
             return Ok(rotation.refresh_token.clone());
         }
         match credential_io(|| {
-            crate::get_refresh_token_with_interaction_notice(&self.registry_url, || {
+            crate::get_refresh_token_with_interaction_notice(&self.state.registry_url, || {
                 self.emit_auth_storage_notice(AuthStorageAccessKind::RefreshToken);
             })
         })
@@ -415,7 +461,7 @@ impl SessionManager {
 
     fn load_access_token(&self) -> Result<Option<String>, LpmError> {
         credential_io(|| {
-            crate::get_stored_access_token_with_interaction_notice(&self.registry_url, || {
+            crate::get_stored_access_token_with_interaction_notice(&self.state.registry_url, || {
                 self.emit_auth_storage_notice(AuthStorageAccessKind::AccessToken);
             })
         })
@@ -424,7 +470,7 @@ impl SessionManager {
 
     /// The registry URL this session is bound to.
     pub fn registry_url(&self) -> &str {
-        &self.registry_url
+        &self.state.registry_url
     }
 
     /// Returns the source of the currently cached token, if any.
@@ -437,6 +483,7 @@ impl SessionManager {
     pub fn current_source(&self) -> Result<Option<TokenSource>, LpmError> {
         self.ensure_classified()?;
         Ok(self
+            .state
             .cached
             .read()
             .ok()
@@ -448,7 +495,8 @@ impl SessionManager {
     /// IPC. Suitable for diagnostics or fast-lane checks where "not yet
     /// known" is an acceptable answer.
     pub fn current_source_peek(&self) -> Option<TokenSource> {
-        self.cached
+        self.state
+            .cached
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|c| c.source))
@@ -458,18 +506,23 @@ impl SessionManager {
         if self.ensure_classified().is_err() {
             return crate::AuthStorageStatus::none();
         }
-        let cached = self.cached.read().ok().and_then(|guard| guard.clone());
+        let cached = self
+            .state
+            .cached
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
         let Some(cached) = cached else {
             return crate::AuthStorageStatus::none();
         };
         let Some(access_or_refresh_backend) = cached.storage_backend else {
-            return crate::auth_storage_status(&self.registry_url);
+            return crate::auth_storage_status(&self.state.registry_url);
         };
         let refresh_backend = if cached.source == TokenSource::StoredSession
             && cached.refresh_state != RefreshState::NotRefreshable
         {
             crate::get_stored_credential_with_backend_result(
-                &self.registry_url,
+                &self.state.registry_url,
                 crate::CredentialKind::Refresh,
                 || self.emit_auth_storage_notice(AuthStorageAccessKind::RefreshToken),
             )
@@ -558,22 +611,7 @@ impl SessionManager {
     /// ignored. Keeping the manager alive lets request clients refresh and
     /// retry the stored session without falling back to another credential.
     pub fn stored_session_only(&self) -> Self {
-        Self {
-            registry_url: self.registry_url.clone(),
-            cached: RwLock::new(None),
-            classified: AtomicBool::new(false),
-            classify_lock: std::sync::Mutex::new(()),
-            refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
-            refresh_client: std::sync::Mutex::new(RefreshClient {
-                source: self.refresh_client_source(),
-                client: None,
-            }),
-            auth_storage_notice: self.auth_storage_notice.clone(),
-            auth_storage_notice_bits: AtomicU8::new(0),
-            persists_refreshed_session: true,
-            unsaved_rotation: std::sync::Mutex::new(None),
-        }
+        Self::from_state(self.stored_session_state(true))
     }
 
     /// [`Self::stored_session_only`] for revoking the stored session, which
@@ -581,9 +619,26 @@ impl SessionManager {
     /// revoking also works where git could commit the LPM home, which must
     /// get no new login state.
     pub fn stored_session_for_revocation(&self) -> Self {
-        Self {
-            persists_refreshed_session: false,
-            ..self.stored_session_only()
+        Self::from_state(self.stored_session_state(false))
+    }
+
+    fn stored_session_state(&self, persists_refreshed_session: bool) -> SessionState {
+        SessionState {
+            registry_url: self.state.registry_url.clone(),
+            cached: RwLock::new(None),
+            classified: AtomicBool::new(false),
+            classify_lock: std::sync::Mutex::new(()),
+            refresh_generation: AtomicU64::new(0),
+            refresh_lock: Arc::new(Mutex::new(())),
+            refresh_client: std::sync::Mutex::new(RefreshClient {
+                source: self.refresh_client_source(),
+                client: None,
+            }),
+            auth_storage_notice: RwLock::new(self.auth_storage_notice()),
+            auth_storage_notice_bits: AtomicU8::new(0),
+            persists_refreshed_session,
+            unsaved_rotation: std::sync::Mutex::new(None),
+            refresh_exchanges: self.state.refresh_exchanges,
         }
     }
 
@@ -592,6 +647,7 @@ impl SessionManager {
     /// its client from it, and a session derived from this one keeps it.
     pub fn use_refresh_client_source(&self, source: Arc<dyn RefreshClientSource>) {
         *self
+            .state
             .refresh_client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = RefreshClient {
@@ -601,7 +657,8 @@ impl SessionManager {
     }
 
     fn refresh_client_source(&self) -> Option<Arc<dyn RefreshClientSource>> {
-        self.refresh_client
+        self.state
+            .refresh_client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .source
@@ -611,6 +668,7 @@ impl SessionManager {
     async fn refresh_http_client(&self, refresh_url: &str) -> Result<reqwest::Client, LpmError> {
         let source = {
             let state = self
+                .state
                 .refresh_client
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -623,7 +681,7 @@ impl SessionManager {
             Some(source) => source.refresh_client_builder(refresh_url).await?,
             None => lpm_http::client_builder(),
         };
-        let base_scope = reqwest::Url::parse(&self.registry_url)
+        let base_scope = reqwest::Url::parse(&self.state.registry_url)
             .or_else(|_| reqwest::Url::parse(refresh_url))
             .map_err(|e| LpmError::Network(format!("refresh client init: {e}")))?;
         // A refresh carries the refresh token, and the registry's client
@@ -656,10 +714,11 @@ impl SessionManager {
                     attempt.stop()
                 }
             }))
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(crate::refresh_exchanges::REFRESH_EXCHANGE_TIMEOUT)
             .build()
             .map_err(|e| LpmError::Network(format!("refresh client init: {e}")))?;
         let mut state = self
+            .state
             .refresh_client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -688,7 +747,8 @@ impl SessionManager {
     /// ([`Self::current_bearer_lazy`]) is the one that actually resolves
     /// the keychain at request time.
     pub fn current_bearer_for_bridge(&self) -> Option<String> {
-        self.cached
+        self.state
+            .cached
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|c| c.secret.expose_secret().to_string()))
@@ -703,6 +763,7 @@ impl SessionManager {
     pub fn current_bearer_lazy(&self) -> Result<Option<String>, LpmError> {
         self.ensure_classified()?;
         Ok(self
+            .state
             .cached
             .read()
             .ok()
@@ -718,6 +779,7 @@ impl SessionManager {
     pub fn has_token(&self) -> Result<bool, LpmError> {
         self.ensure_classified()?;
         Ok(self
+            .state
             .cached
             .read()
             .ok()
@@ -729,7 +791,8 @@ impl SessionManager {
     /// non-empty token is in the cache *right now* without triggering
     /// keychain classification.
     pub fn has_token_peek(&self) -> bool {
-        self.cached
+        self.state
+            .cached
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|c| !c.secret.expose_secret().is_empty()))
@@ -751,7 +814,7 @@ impl SessionManager {
         // fires. First call pays the macOS Keychain IPC; subsequent calls
         // are cache hits.
         self.ensure_classified()?;
-        let cached = self.cached.read().ok().and_then(|g| g.clone());
+        let cached = self.state.cached.read().ok().and_then(|g| g.clone());
 
         match requirement {
             AuthRequirement::AnonymousAllowed => Ok(cached.and_then(non_empty)),
@@ -780,14 +843,15 @@ impl SessionManager {
 
     #[cfg(test)]
     fn cached_source_and_refresh_state(&self) -> Option<(TokenSource, RefreshState)> {
-        self.cached
+        self.state
+            .cached
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|c| (c.source, c.refresh_state)))
     }
 
     fn cached_non_empty_refreshable_secret(&self) -> Option<SecretString> {
-        self.cached.read().ok().and_then(|g| {
+        self.state.cached.read().ok().and_then(|g| {
             g.as_ref().and_then(|cached| {
                 if cached.source.refresh_policy() == RefreshPolicy::IfRefreshable
                     && cached.refresh_state == RefreshState::Available
@@ -805,6 +869,7 @@ impl SessionManager {
     /// the rotated pair this session keeps says, else as stored.
     fn access_token_needs_refresh(&self) -> bool {
         match self
+            .state
             .unsaved_rotation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -813,12 +878,12 @@ impl SessionManager {
             Some(rotation) => rotation.expires_at.is_none_or(|expiry| {
                 expiry <= lpm_common::Timestamp::now() + lpm_common::timestamp::Duration::minutes(5)
             }),
-            None => crate::should_refresh_session_access_token(&self.registry_url),
+            None => crate::should_refresh_session_access_token(&self.state.registry_url),
         }
     }
 
     fn cache_rotated_stored_session(&self, secret: SecretString) {
-        if let Ok(mut guard) = self.cached.write() {
+        if let Ok(mut guard) = self.state.cached.write() {
             *guard = Some(CachedToken {
                 secret,
                 source: TokenSource::StoredSession,
@@ -836,6 +901,11 @@ impl SessionManager {
     /// `LpmError::SessionExpired` if the cached source is not
     /// refreshable, the refresh token is missing, or the server
     /// rejects the refresh.
+    ///
+    /// A caller may stop waiting for it: once it holds the session lock,
+    /// the refresh runs on its own task and stores what the Registry
+    /// answers, and [`crate::finish_session_refreshes_before_exit`] waits
+    /// for that as the process exits.
     pub async fn refresh_now(&self) -> Result<SecretString, LpmError> {
         // Source must be refresh-eligible.
         let source = self.current_source()?.ok_or(LpmError::SessionExpired)?;
@@ -846,12 +916,12 @@ impl SessionManager {
         // Snapshot the rotation generation BEFORE taking the lock.
         // If it advances while we wait, a peer rotated for us and we
         // can return their result without an extra HTTP call.
-        let gen_before = self.refresh_generation.load(Ordering::Acquire);
+        let gen_before = self.state.refresh_generation.load(Ordering::Acquire);
 
         // Single-flight: serialize concurrent refresh attempts.
-        let _guard = self.refresh_lock.lock().await;
+        let single_flight = Arc::clone(&self.state.refresh_lock).lock_owned().await;
 
-        if self.refresh_generation.load(Ordering::Acquire) != gen_before
+        if self.state.refresh_generation.load(Ordering::Acquire) != gen_before
             && let Some(secret) = self.cached_non_empty_refreshable_secret()
         {
             return Ok(secret);
@@ -859,9 +929,46 @@ impl SessionManager {
 
         let refresh_before_process_lock = self.load_refresh_token()?;
         let access_before_process_lock = self.load_access_token()?;
-        let lock_path = session_lock_path(&self.registry_url).map_err(|error| {
+        let lock_path = session_lock_path(&self.state.registry_url).map_err(|error| {
             LpmError::CredentialStorage(format!("failed to resolve session lock: {error}"))
         })?;
+        // The Registry spends the stored refresh token once it answers, so
+        // the rest runs on its own task: a caller that stops waiting, at a
+        // deadline or because the command was interrupted, doesn't cut it
+        // short, and the process waits for it as it exits.
+        // The task holds the single-flight gate too, so the next caller
+        // waits for this refresh and reuses its session instead of
+        // spending the rotated token again.
+        let session = self.share();
+        match tokio::spawn(async move {
+            let _single_flight = single_flight;
+            session
+                .refresh_under_session_lock(
+                    lock_path,
+                    refresh_before_process_lock,
+                    access_before_process_lock,
+                )
+                .await
+        })
+        .await
+        {
+            Ok(refreshed) => refreshed,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(LpmError::Internal(format!(
+                "the session refresh stopped before it finished: {error}"
+            ))),
+        }
+    }
+
+    /// The part of [`Self::refresh_now`] that holds the cross-process session
+    /// lock: it takes a session a peer rotated to, or exchanges the stored
+    /// refresh token and stores what the Registry answers.
+    async fn refresh_under_session_lock(
+        &self,
+        lock_path: std::path::PathBuf,
+        refresh_before_process_lock: String,
+        access_before_process_lock: Option<String>,
+    ) -> Result<SecretString, LpmError> {
         let secret = lpm_common::paths::with_exclusive_lock_async(lock_path, async {
             if let Some(error) = crate::session_metadata_corruption_error() {
                 return Err(LpmError::CredentialStorage(format!(
@@ -884,13 +991,20 @@ impl SessionManager {
             }
 
             let rejected_access = self.load_access_token()?;
+            // A revocation keeps the rotated pair in memory, which the exit
+            // loses anyway, so only a refresh that stores it counts.
+            let exchange = if self.state.persists_refreshed_session {
+                Some(self.state.refresh_exchanges.begin()?)
+            } else {
+                None
+            };
             let refreshed = self
                 .do_silent_refresh(rejected_access.as_deref(), &current_refresh)
                 .await?;
-            if self.persists_refreshed_session {
+            if self.state.persists_refreshed_session {
                 credential_io(|| {
                     persist_refresh_backed_session_unlocked(
-                        &self.registry_url,
+                        &self.state.registry_url,
                         &refreshed.token,
                         &refreshed.refresh_token,
                         &refreshed.expires_at,
@@ -903,6 +1017,7 @@ impl SessionManager {
                 })?;
             } else {
                 *self
+                    .state
                     .unsaved_rotation
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UnsavedRotation {
@@ -911,13 +1026,17 @@ impl SessionManager {
                 });
             }
 
+            if let Some(exchange) = exchange {
+                exchange.stored();
+            }
+
             let secret = SecretString::from(refreshed.token);
             self.cache_rotated_stored_session(secret.clone());
             Ok(secret)
         })
         .await?;
 
-        self.refresh_generation.fetch_add(1, Ordering::AcqRel);
+        self.state.refresh_generation.fetch_add(1, Ordering::AcqRel);
 
         Ok(secret)
     }
@@ -935,8 +1054,13 @@ impl SessionManager {
     /// that classified before the re-read reads the cache without
     /// classifying again, so the cache must never be empty in between.
     pub fn reread_stored_credentials(&self) -> Result<bool, LpmError> {
-        let _guard = self.classify_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .state
+            .classify_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self
+            .state
             .cached
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -946,12 +1070,12 @@ impl SessionManager {
             return Ok(false);
         }
         let resolved = credential_io(|| {
-            classify_keychain_sources(&self.registry_url, |kind| {
+            classify_keychain_sources(&self.state.registry_url, |kind| {
                 self.emit_auth_storage_notice(kind);
             })
         })?;
-        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = resolved;
-        self.classified.store(true, Ordering::Release);
+        *self.state.cached.write().unwrap_or_else(|e| e.into_inner()) = resolved;
+        self.state.classified.store(true, Ordering::Release);
         Ok(true)
     }
 
@@ -960,7 +1084,7 @@ impl SessionManager {
     /// authoritatively rejects the session.
     pub fn clear_session(&self) -> Result<(), LpmError> {
         let result =
-            credential_io(|| crate::clear_login_state(&self.registry_url)).map_err(|error| {
+            credential_io(|| crate::clear_login_state(&self.state.registry_url)).map_err(|error| {
                 LpmError::CredentialStorage(format!(
                     "failed to clear rejected local session state: {error}"
                 ))
@@ -970,7 +1094,7 @@ impl SessionManager {
     }
 
     fn clear_cached_session(&self) {
-        if let Ok(mut guard) = self.cached.write() {
+        if let Ok(mut guard) = self.state.cached.write() {
             *guard = None;
         }
     }
@@ -981,7 +1105,7 @@ impl SessionManager {
         rejected_refresh: &str,
     ) -> Result<(), LpmError> {
         let result = crate::clear_rejected_refresh_session_if_current(
-            &self.registry_url,
+            &self.state.registry_url,
             rejected_access,
             rejected_refresh,
             || self.emit_auth_storage_notice(AuthStorageAccessKind::AccessToken),
@@ -1002,7 +1126,7 @@ impl SessionManager {
         refresh_token: &str,
     ) -> Result<RefreshSessionResponse, LpmError> {
         let device_fingerprint = compute_device_fingerprint();
-        let refresh_url = format!("{}/api/cli/refresh", self.registry_url);
+        let refresh_url = format!("{}/api/cli/refresh", self.state.registry_url);
 
         let http = self.refresh_http_client(&refresh_url).await?;
 
@@ -1596,7 +1720,7 @@ mod tests {
     fn manager_with(source: TokenSource, token: &str) -> SessionManager {
         // Set classified=true so ensure_classified short-circuits and the
         // pre-seeded `cached` value stands.
-        SessionManager {
+        SessionManager::from_state(SessionState {
             registry_url: "https://example.invalid".into(),
             cached: RwLock::new(Some(CachedToken {
                 secret: SecretString::from(token.to_string()),
@@ -1607,29 +1731,31 @@ mod tests {
             classified: AtomicBool::new(true),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
-            auth_storage_notice: None,
+            auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
-        }
+            refresh_exchanges: &crate::refresh_exchanges::SESSION_REFRESHES,
+        })
     }
 
     fn manager_empty() -> SessionManager {
-        SessionManager {
+        SessionManager::from_state(SessionState {
             registry_url: "https://example.invalid".into(),
             cached: RwLock::new(None),
             classified: AtomicBool::new(true),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
-            auth_storage_notice: None,
+            auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
-        }
+            refresh_exchanges: &crate::refresh_exchanges::SESSION_REFRESHES,
+        })
     }
 
     #[tokio::test]
@@ -1685,7 +1811,8 @@ mod tests {
         std::fs::write(&authority_path, b"not-json")
             .expect("write corrupt credential authority store");
         let mgr = manager_with(TokenSource::StoredSession, "stored-access");
-        mgr.cached
+        mgr.state
+            .cached
             .write()
             .expect("cached session lock should be available")
             .as_mut()
@@ -1955,7 +2082,7 @@ mod tests {
             manager.current_bearer_for_bridge().as_deref(),
             Some("second-access")
         );
-        assert!(manager.classified.load(Ordering::Acquire));
+        assert!(manager.state.classified.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2038,7 +2165,7 @@ mod tests {
         // false and run `classify_keychain_sources`.
         let _ = mgr.current_bearer_for_bridge();
         assert!(
-            !mgr.classified.load(Ordering::Acquire),
+            !mgr.state.classified.load(Ordering::Acquire),
             "current_bearer_for_bridge must not trigger keychain classification"
         );
     }
@@ -2047,16 +2174,16 @@ mod tests {
     fn lazy_bearer_triggers_classification() {
         let _env = token_classify_isolate();
         let mgr = SessionManager::new("https://example.invalid", None);
-        assert!(!mgr.classified.load(Ordering::Acquire));
+        assert!(!mgr.state.classified.load(Ordering::Acquire));
         // Calling the lazy variant must run ensure_classified once.
         let _ = mgr.current_bearer_lazy();
         assert!(
-            mgr.classified.load(Ordering::Acquire),
+            mgr.state.classified.load(Ordering::Acquire),
             "current_bearer_lazy must trigger classification"
         );
         // Idempotent — a second call stays on the atomic-load fast path.
         let _ = mgr.current_bearer_lazy();
-        assert!(mgr.classified.load(Ordering::Acquire));
+        assert!(mgr.state.classified.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2242,7 +2369,7 @@ mod tests {
             token_classify_isolate_with_lpm_token(Some("env-token-value"), CiTokenTestEnv::Cleared);
         let mgr = SessionManager::new("https://example.invalid", None);
         assert!(
-            mgr.classified.load(Ordering::Acquire),
+            mgr.state.classified.load(Ordering::Acquire),
             "LPM_TOKEN in env must produce eager-classified state"
         );
         assert_eq!(mgr.current_source_peek(), Some(TokenSource::EnvVar));
@@ -2256,7 +2383,7 @@ mod tests {
         );
         let mgr = SessionManager::new("https://example.invalid", None);
         assert!(
-            mgr.classified.load(Ordering::Acquire),
+            mgr.state.classified.load(Ordering::Acquire),
             "CI-issued LPM_TOKEN must produce eager-classified state"
         );
         assert_eq!(mgr.current_source_peek(), Some(TokenSource::CiToken));
@@ -2290,7 +2417,7 @@ mod tests {
             Some("flag-token-value".to_string()),
         );
         assert!(
-            mgr.classified.load(Ordering::Acquire),
+            mgr.state.classified.load(Ordering::Acquire),
             "--token value must produce eager-classified state"
         );
         assert_eq!(mgr.current_source_peek(), Some(TokenSource::ExplicitFlag));
@@ -2488,13 +2615,21 @@ mod refresh_http_tests {
     /// of the test** so the writes land in a per-test temp HOME and
     /// don't escape into the user's keychain.
     fn manager_for(server_url: &str) -> SessionManager {
+        manager_for_tracked(server_url, &crate::refresh_exchanges::SESSION_REFRESHES)
+    }
+
+    /// [`manager_for`] with `refresh_exchanges` counting its refreshes.
+    fn manager_for_tracked(
+        server_url: &str,
+        refresh_exchanges: &'static crate::refresh_exchanges::RefreshExchanges,
+    ) -> SessionManager {
         crate::set_refresh_token(server_url, "rt-original").unwrap();
 
         // classified=true so the pre-seeded `cached` StoredSession value is
         // authoritative without triggering `classify_keychain_sources`
         // (which would overwrite from the keychain the test doesn't want
         // to touch).
-        SessionManager {
+        SessionManager::from_state(SessionState {
             registry_url: server_url.to_string(),
             cached: RwLock::new(Some(CachedToken {
                 secret: SecretString::from("at-stale".to_string()),
@@ -2505,13 +2640,111 @@ mod refresh_http_tests {
             classified: AtomicBool::new(true),
             classify_lock: std::sync::Mutex::new(()),
             refresh_generation: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Arc::new(Mutex::new(())),
             refresh_client: std::sync::Mutex::new(RefreshClient::default()),
-            auth_storage_notice: None,
+            auth_storage_notice: RwLock::new(None),
             auth_storage_notice_bits: AtomicU8::new(0),
             persists_refreshed_session: true,
             unsaved_rotation: std::sync::Mutex::new(None),
-        }
+            refresh_exchanges,
+        })
+    }
+
+    /// A tracker of its own, so that closing it for an exit affects this
+    /// test alone.
+    fn own_refresh_exchanges() -> &'static crate::refresh_exchanges::RefreshExchanges {
+        Box::leak(Box::new(crate::refresh_exchanges::RefreshExchanges::new()))
+    }
+
+    /// A Registry that rotates the session after `delay`, once.
+    async fn delayed_refresh_server(delay: std::time::Duration) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/cli/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "token": "at-rotated",
+                        "refreshToken": "rt-rotated",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                    }))
+                    .set_delay(delay),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn wait_for_the_refresh_request(server: &MockServer) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refresh must reach the Registry");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_exit_waits_for_a_refresh_storing_its_session_even_from_the_only_worker() {
+        let server = delayed_refresh_server(std::time::Duration::from_millis(300)).await;
+        let _isolated = isolate_test_env();
+        let exchanges = own_refresh_exchanges();
+        let session = Arc::new(manager_for_tracked(&server.uri(), exchanges));
+        let refresh = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.refresh_now().await }
+        });
+        wait_for_the_refresh_request(&server).await;
+
+        let outcome = tokio::spawn(async move {
+            exchanges.finish_before_exit(std::time::Duration::from_secs(3), || {})
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            crate::refresh_exchanges::SessionRefreshesAtExit::Finished
+        );
+        assert_eq!(
+            crate::get_refresh_token(&server.uri()).as_deref(),
+            Some("rt-rotated")
+        );
+        refresh.await.unwrap().expect("the refresh succeeds");
+    }
+
+    /// A revocation keeps the rotated pair in memory, which the exit loses
+    /// anyway, so there is nothing to wait for.
+    #[tokio::test]
+    async fn a_revocation_refresh_never_holds_up_the_exit() {
+        let server = delayed_refresh_server(std::time::Duration::from_millis(300)).await;
+        let _isolated = isolate_test_env();
+        let exchanges = own_refresh_exchanges();
+        let session =
+            Arc::new(manager_for_tracked(&server.uri(), exchanges).stored_session_for_revocation());
+        let refresh = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.refresh_now().await }
+        });
+        wait_for_the_refresh_request(&server).await;
+
+        assert_eq!(
+            exchanges.finish_before_exit(std::time::Duration::from_millis(200), || {
+                panic!("a revocation's refresh stores nothing to wait for")
+            }),
+            crate::refresh_exchanges::SessionRefreshesAtExit::Idle
+        );
+        refresh
+            .await
+            .unwrap()
+            .expect("the revocation's refresh succeeds");
     }
 
     async fn spawn_chunked_refresh_server(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
@@ -2760,6 +2993,97 @@ mod refresh_http_tests {
         let new_token = mgr.refresh_now().await.expect("refresh should succeed");
         assert_eq!(new_token.expose_secret(), "at-rotated");
         // Cache is updated.
+        let cached = mgr.token_for(AuthRequirement::TokenRequired).await.unwrap();
+        assert_eq!(cached.unwrap().expose_secret(), "at-rotated");
+    }
+
+    /// A revocation manager keeps the rotated pair in memory, so the next
+    /// refresh can't find it in storage: it must wait for the refresh in
+    /// flight and reuse its session, not spend the rotated token again.
+    #[tokio::test]
+    async fn a_refresh_whose_caller_stops_waiting_holds_off_the_next_until_it_finishes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/cli/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "token": "at-rotated",
+                        "refreshToken": "rt-rotated",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                    }))
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _isolated = isolate_test_env();
+        let session = Arc::new(manager_for(&server.uri()).stored_session_for_revocation());
+        let first = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.refresh_now().await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first refresh must reach the Registry");
+        first.abort();
+
+        let second = session
+            .refresh_now()
+            .await
+            .expect("the next refresh reuses the session the first one rotated to");
+        assert_eq!(second.expose_secret(), "at-rotated");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_whose_caller_stops_waiting_still_stores_the_rotated_session() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/cli/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "token": "at-rotated",
+                        "refreshToken": "rt-rotated",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                    }))
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _isolated = isolate_test_env();
+        let mgr = manager_for(&server.uri());
+        let gave_up =
+            tokio::time::timeout(std::time::Duration::from_millis(50), mgr.refresh_now()).await;
+        assert!(gave_up.is_err(), "the caller stops waiting mid-exchange");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mgr.state.refresh_generation.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refresh must finish");
+        assert_eq!(
+            crate::get_refresh_token(&server.uri()).as_deref(),
+            Some("rt-rotated")
+        );
+        assert_eq!(
+            crate::get_stored_access_token(&server.uri()).as_deref(),
+            Some("at-rotated")
+        );
         let cached = mgr.token_for(AuthRequirement::TokenRequired).await.unwrap();
         assert_eq!(cached.unwrap().expose_secret(), "at-rotated");
     }
