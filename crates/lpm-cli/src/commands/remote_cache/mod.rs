@@ -1063,13 +1063,22 @@ fn build_lookup_client() -> Result<Client, String> {
 }
 
 fn build_http_client() -> Result<Client, String> {
-    lpm_http::client_builder()
+    upload_client_settings(lpm_http::client_builder())
+        .build()
+        .map_err(|e| format!("failed to initialize remote cache HTTP client: {e}"))
+}
+
+/// The settings of the client that uploads artifacts and reads the cache's
+/// status. HTTP/1.1 gives each upload running at once a connection of its
+/// own: over one HTTP/2 connection they share a single TCP connection's
+/// congestion window, and four 30 MiB uploads to lpm.dev took a fifth longer.
+fn upload_client_settings(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|e| format!("failed to initialize remote cache HTTP client: {e}"))
+        .http1_only()
 }
 
 fn lookup_client() -> Result<&'static Client, String> {

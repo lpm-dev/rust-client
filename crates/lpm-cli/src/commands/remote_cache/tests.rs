@@ -2347,3 +2347,155 @@ async fn the_first_refusal_for_uploads_at_once_halves_a_runs_uploads() {
         "halved once, by slots uploads gave back"
     );
 }
+
+/// A TLS server on 127.0.0.1 that offers HTTP/2 before HTTP/1.1, as
+/// Cloudflare does. It answers HTTP/1.1 requests, holding each upload's
+/// answer until `uploads_at_once` uploads are open together, and records the
+/// protocol every connection settled on.
+async fn server_preferring_http2(
+    uploads_at_once: usize,
+) -> (u16, reqwest::Certificate, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certified.cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into()),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let protocols = Arc::new(Mutex::new(Vec::new()));
+    let uploads_open = Arc::new(tokio::sync::Barrier::new(uploads_at_once));
+    let recorded = Arc::clone(&protocols);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, recorded, uploads_open) = (
+                acceptor.clone(),
+                Arc::clone(&recorded),
+                Arc::clone(&uploads_open),
+            );
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let protocol = tls
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .map_or_else(String::new, |p| String::from_utf8_lossy(p).into_owned());
+                recorded.lock().unwrap().push(protocol.clone());
+                if protocol != "http/1.1" {
+                    return;
+                }
+                let mut buffered = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 16 * 1024];
+                    let head_end = loop {
+                        if let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffered[..head_end]).to_ascii_lowercase();
+                    let body_len = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+                    while buffered.len() < head_end + body_len {
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    buffered.drain(..head_end + body_len);
+                    if head.starts_with("put ") {
+                        uploads_open.wait().await;
+                    }
+                    let answered = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+                        )
+                        .await;
+                    if answered.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let certificate = reqwest::Certificate::from_der(certified.cert.der()).unwrap();
+    (port, certificate, protocols)
+}
+
+#[tokio::test]
+async fn uploads_at_once_each_get_a_connection_of_their_own_from_a_server_preferring_http2() {
+    let (port, certificate, protocols) = server_preferring_http2(4).await;
+    let client = upload_client_settings(
+        reqwest::Client::builder()
+            .tls_certs_only([certificate])
+            .resolve(
+                "localhost",
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            ),
+    )
+    .build()
+    .unwrap();
+    let base = format!("https://localhost:{port}/v8/artifacts");
+    let status = match client.get(format!("{base}/status")).send().await {
+        Ok(answer) => answer.text().await.is_ok(),
+        Err(_) => false,
+    };
+    let artifacts: Vec<File> = (0..4)
+        .map(|_| {
+            let artifact = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut &artifact, &[7u8; 64 * 1024]).unwrap();
+            artifact
+        })
+        .collect();
+    let queued = Arc::new(AtomicU64::new(0));
+    let digests = test_digests();
+    let uploads = artifacts.iter().enumerate().map(|(index, artifact)| {
+        let (request, _progress) = upload_request(
+            &client,
+            &reqwest::Url::parse(&format!("{base}/{index:064x}")).unwrap(),
+            "lpm_token".into(),
+            &ArtifactUpload {
+                file: artifact,
+                len: 64 * 1024,
+                digests: &digests,
+                duration_ms: 1,
+            },
+            &queued,
+        )
+        .unwrap_or_else(|_| panic!("upload {index}'s request"));
+        request.send()
+    });
+    let answers =
+        tokio::time::timeout(Duration::from_secs(20), futures::future::join_all(uploads)).await;
+
+    let protocols = protocols.lock().unwrap().clone();
+    assert_eq!(
+        protocols,
+        vec!["http/1.1"; 4],
+        "the status read's connection and three more, one per upload"
+    );
+    assert!(status, "the status read was answered");
+    let answers = answers.expect("the uploads were open together");
+    assert!(answers.iter().all(|answer| {
+        answer
+            .as_ref()
+            .is_ok_and(|answer| answer.status().is_success())
+    }));
+}

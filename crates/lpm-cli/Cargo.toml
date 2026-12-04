@@ -273,6 +273,9 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # extractor against deterministic inputs, and issuers built from those
 # certificates. Same version as lpm-cert uses.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+# A local TLS server that offers HTTP/2, for the remote cache's connection tests.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = "0.26"
 
 [lints]
 workspace = true
