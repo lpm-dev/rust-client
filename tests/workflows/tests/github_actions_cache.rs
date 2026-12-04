@@ -17,10 +17,10 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const SERVICE: &str = "/twirp/github.actions.results.api.v1.CacheService/";
 /// Far enough ahead that no test sees the token expire.
 const VALID_UNTIL: u64 = 4_102_444_800;
+const WRITE_DENIED: &str = "cache write denied: token has no writable scopes";
 
 struct Entry {
     blob: u64,
-    version: String,
     finalized: bool,
 }
 
@@ -35,15 +35,34 @@ struct Blob {
 struct State {
     /// The mock's own address, which the signed URLs point at.
     origin: String,
-    entries: HashMap<String, Entry>,
+    /// Entries by key and version, which together name one, as the service
+    /// says when it refuses a second.
+    entries: HashMap<(String, String), Entry>,
     blobs: HashMap<u64, Blob>,
     calls: Vec<String>,
-    deny_writes: bool,
-    deny_reads: bool,
+    /// `CreateCacheEntry` answers `ok: false` with this message.
+    create_refusal: Option<&'static str>,
+    /// `CreateCacheEntry` answers 200 with a page that isn't JSON, as a proxy might.
+    garbled_creates: bool,
+    /// Every `CreateCacheEntry` finds its key taken by another job.
+    creates_conflict: bool,
+    creates_limited_for: Option<u64>,
+    /// `GetCacheEntryDownloadURL` answers this Twirp error.
+    lookup_refusal: Option<(u16, &'static str, &'static str)>,
     lookups_limited_for: Option<u64>,
+    /// The next `FinalizeCacheEntryUpload` answers 429 with this wait.
+    finalize_limited_once: Option<u64>,
+    finalizes_refused: bool,
+    /// The next this many uploads to storage answer 500.
+    storage_failures: u32,
+    /// A hit's download URL points at this origin instead of the mock.
+    download_origin: Option<&'static str>,
+    hits_name_another_key: bool,
+    downloads_without_metadata: bool,
     single_puts: usize,
     block_puts: usize,
     block_lists: usize,
+    blob_gets: usize,
     bearers_to_storage: usize,
 }
 
@@ -75,19 +94,39 @@ impl GithubCache {
             .count()
     }
 
-    /// Replaces a stored blob's bytes, as the job holding its upload URL can
-    /// for an hour after creating it.
-    fn tamper_with_every_blob(&self) {
-        for blob in self.state().blobs.values_mut() {
-            if let Some(last) = blob.bytes.last_mut() {
-                *last ^= 0xff;
-            }
-        }
+    /// Gives blob `into` the bytes of blob `from` and keeps its metadata, as
+    /// storage corruption, or a replacement through the upload URL that
+    /// leaves the recorded hash, would.
+    fn swap_bytes(&self, from: u64, into: u64) {
+        let mut state = self.state();
+        let bytes = state.blobs[&from].bytes.clone();
+        state.blobs.get_mut(&into).unwrap().bytes = bytes;
+    }
+
+    /// Gives blob `into` the bytes and the content hash of blob `from`, as a
+    /// job holding `into`'s upload URL can for an hour after creating it.
+    fn replace_with_matching_hash(&self, from: u64, into: u64) {
+        let mut state = self.state();
+        let (bytes, sha) = {
+            let source = &state.blobs[&from];
+            (
+                source.bytes.clone(),
+                source.metadata["x-ms-meta-lpmsha256"].clone(),
+            )
+        };
+        let target = state.blobs.get_mut(&into).unwrap();
+        target.bytes = bytes;
+        target.metadata.insert("x-ms-meta-lpmsha256".into(), sha);
     }
 }
 
 fn twirp_error(status: u16, code: &str, message: &str) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(serde_json::json!({ "code": code, "msg": message }))
+}
+
+fn limited(seconds: u64) -> ResponseTemplate {
+    twirp_error(429, "resource_exhausted", "rate limit exceeded")
+        .insert_header("retry-after", seconds.to_string().as_str())
 }
 
 impl Respond for GithubCache {
@@ -113,23 +152,24 @@ impl Respond for GithubCache {
             let version = body["version"].as_str().unwrap_or_default().to_owned();
             return match method {
                 "GetCacheEntryDownloadURL" => {
-                    if state.deny_reads {
-                        return twirp_error(
-                            403,
-                            "permission_denied",
-                            "cache read denied: token has no readable scopes",
-                        );
+                    if let Some((status, code, message)) = state.lookup_refusal {
+                        return twirp_error(status, code, message);
                     }
                     if let Some(seconds) = state.lookups_limited_for {
-                        return twirp_error(429, "resource_exhausted", "rate limit exceeded")
-                            .insert_header("retry-after", seconds.to_string().as_str());
+                        return limited(seconds);
                     }
-                    match state.entries.get(&key) {
-                        Some(entry) if entry.finalized && entry.version == version => {
+                    let download_origin = state.download_origin.unwrap_or(&origin).to_owned();
+                    let matched_key = if state.hits_name_another_key {
+                        format!("{key}-other")
+                    } else {
+                        key.clone()
+                    };
+                    match state.entries.get(&(key, version)) {
+                        Some(entry) if entry.finalized => {
                             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                                 "ok": true,
-                                "signed_download_url": format!("{origin}/blob/{}?sv=2025-11-05&sp=r&sig=read", entry.blob),
-                                "matched_key": key,
+                                "signed_download_url": format!("{download_origin}/blob/{}?sv=2025-11-05&sp=r&sig=read", entry.blob),
+                                "matched_key": matched_key,
                             }))
                         }
                         _ => ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -138,14 +178,22 @@ impl Respond for GithubCache {
                     }
                 }
                 "CreateCacheEntry" => {
-                    if state.deny_writes {
+                    if let Some(seconds) = state.creates_limited_for {
+                        return limited(seconds);
+                    }
+                    if let Some(message) = state.create_refusal {
                         return ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                            "ok": false,
-                            "signed_upload_url": "",
-                            "message": "cache write denied: token has no writable scopes",
+                            "ok": false, "signed_upload_url": "", "message": message,
                         }));
                     }
-                    if state.entries.contains_key(&key) {
+                    if state.garbled_creates {
+                        return ResponseTemplate::new(200)
+                            .insert_header("content-type", "text/html")
+                            .set_body_string("<html>proxy</html>");
+                    }
+                    if state.creates_conflict
+                        || state.entries.contains_key(&(key.clone(), version.clone()))
+                    {
                         return twirp_error(
                             409,
                             "already_exists",
@@ -155,10 +203,9 @@ impl Respond for GithubCache {
                     let blob = state.blobs.len() as u64;
                     state.blobs.insert(blob, Blob::default());
                     state.entries.insert(
-                        key,
+                        (key, version),
                         Entry {
                             blob,
-                            version,
                             finalized: false,
                         },
                     );
@@ -168,15 +215,19 @@ impl Respond for GithubCache {
                     }))
                 }
                 "FinalizeCacheEntryUpload" => {
+                    if let Some(seconds) = state.finalize_limited_once.take() {
+                        return limited(seconds);
+                    }
+                    if state.finalizes_refused {
+                        return twirp_error(404, "not_found", "cache entry not found");
+                    }
                     let size = body["size_bytes"]
                         .as_str()
                         .and_then(|size| size.parse::<usize>().ok());
                     let State { entries, blobs, .. } = &mut *state;
-                    match entries.get_mut(&key) {
+                    match entries.get_mut(&(key, version)) {
                         Some(entry)
-                            if !entry.finalized
-                                && entry.version == version
-                                && Some(blobs[&entry.blob].bytes.len()) == size =>
+                            if !entry.finalized && Some(blobs[&entry.blob].bytes.len()) == size =>
                         {
                             entry.finalized = true;
                             ResponseTemplate::new(200)
@@ -205,8 +256,16 @@ impl Respond for GithubCache {
             .filter(|(name, _)| name.as_str().starts_with("x-ms-meta-"))
             .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
             .collect();
+        let comp = query.get("comp").map(String::as_str);
+        if request.method.as_str() == "PUT"
+            && comp != Some("blocklist")
+            && state.storage_failures > 0
+        {
+            state.storage_failures -= 1;
+            return ResponseTemplate::new(500).insert_header("x-ms-error-code", "InternalError");
+        }
         match request.method.as_str() {
-            "PUT" => match query.get("comp").map(String::as_str) {
+            "PUT" => match comp {
                 Some("block") => {
                     state.block_puts += 1;
                     let id = query["blockid"].clone();
@@ -253,18 +312,24 @@ impl Respond for GithubCache {
                     ResponseTemplate::new(201)
                 }
             },
-            "GET" => match state.blobs.get(&blob) {
-                Some(stored) => {
-                    let mut response = ResponseTemplate::new(200)
-                        .insert_header("content-type", "application/octet-stream")
-                        .set_body_bytes(stored.bytes.clone());
-                    for (name, value) in &stored.metadata {
-                        response = response.insert_header(name.as_str(), value.as_str());
+            "GET" => {
+                state.blob_gets += 1;
+                let without_metadata = state.downloads_without_metadata;
+                match state.blobs.get(&blob) {
+                    Some(stored) => {
+                        let mut response = ResponseTemplate::new(200)
+                            .insert_header("content-type", "application/octet-stream")
+                            .set_body_bytes(stored.bytes.clone());
+                        if !without_metadata {
+                            for (name, value) in &stored.metadata {
+                                response = response.insert_header(name.as_str(), value.as_str());
+                            }
+                        }
+                        response
                     }
-                    response
+                    None => ResponseTemplate::new(404),
                 }
-                None => ResponseTemplate::new(404),
-            },
+            }
             _ => ResponseTemplate::new(405),
         }
     }
@@ -281,18 +346,32 @@ async fn github_cache() -> (MockServer, GithubCache) {
     (server, cache)
 }
 
-/// A runtime token whose `ac` claim grants `permission` (1 read, 2 write)
-/// on the branch, and reading on the default branch, as the runner's does.
-fn runtime_token(permission: u8, expires: u64) -> String {
-    let scopes = serde_json::json!([
-        { "Scope": "refs/heads/topic", "Permission": permission },
-        { "Scope": "refs/heads/main", "Permission": 1 },
-    ]);
-    let claims = serde_json::json!({ "ac": scopes.to_string(), "exp": expires });
+/// A runtime token whose `ac` claim grants `scopes`, each a ref and its
+/// permission (1 read, 2 write), as the runner's does.
+fn token_with(scopes: &[(&str, u8)], expires: u64) -> String {
+    let scopes: Vec<serde_json::Value> = scopes
+        .iter()
+        .map(|(scope, permission)| serde_json::json!({ "Scope": scope, "Permission": permission }))
+        .collect();
+    let claims =
+        serde_json::json!({ "ac": serde_json::Value::Array(scopes).to_string(), "exp": expires });
+    jwt(&claims)
+}
+
+fn jwt(claims: &serde_json::Value) -> String {
     format!(
         "{}.{}.signature",
         URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#),
         URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
+/// A branch job's token: `permission` on the branch, reading on the default
+/// branch.
+fn runtime_token(permission: u8, expires: u64) -> String {
+    token_with(
+        &[("refs/heads/topic", permission), ("refs/heads/main", 1)],
+        expires,
     )
 }
 
@@ -308,9 +387,34 @@ fn github_project(build: &str, extra_remote_config: &str) -> TempProject {
         &format!(
             r#"{{
             "remoteCache": {{ "enabled": true, "provider": "github"{extra_remote_config} }},
-            "tasks": {{ "build": {{ "cache": true, "outputs": ["dist/**"], "cacheEnv": [] }} }}
+            "tasks": {{ "build": {{ "cache": true, "inputs": ["src.txt"], "outputs": ["dist/**"], "cacheEnv": [] }} }}
         }}"#
         ),
+    );
+    project.write_file("src.txt", "first");
+    project
+}
+
+/// Two cached tasks, each with its own key: `build` runs after `prepare`.
+fn two_task_project() -> TempProject {
+    let package = serde_json::json!({
+        "name": "github-actions-cache-two-tasks",
+        "version": "1.0.0",
+        "scripts": {
+            "prepare": "node -e \"require('fs').mkdirSync('prep',{recursive:true}); require('fs').writeFileSync('prep/value.txt','prepared'); require('fs').writeFileSync('prepare-marker','ran')\"",
+            "build": SMALL_BUILD,
+        },
+    });
+    let project = TempProject::empty(&package.to_string());
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "remoteCache": { "enabled": true, "provider": "github" },
+            "tasks": {
+                "prepare": { "cache": true, "outputs": ["prep/**"], "cacheEnv": [] },
+                "build": { "cache": true, "dependsOn": ["prepare"], "outputs": ["dist/**"], "cacheEnv": [] }
+            }
+        }"#,
     );
     project
 }
@@ -328,6 +432,7 @@ fn in_a_job(project: &TempProject, server: &MockServer, token: &str) -> assert_c
     let mut command = lpm(project);
     command
         .env("CI", "true")
+        .env("GITHUB_ACTIONS", "true")
         .env("ACTIONS_RUNTIME_TOKEN", token)
         .env("ACTIONS_RESULTS_URL", format!("{}/", server.uri()))
         .env("ACTIONS_CACHE_SERVICE_V2", "True")
@@ -347,17 +452,35 @@ fn output_text(output: &std::process::Output) -> String {
 
 fn forget_the_local_build(project: &TempProject) {
     let _ = std::fs::remove_dir_all(project.cache_dir().join("tasks"));
-    let _ = std::fs::remove_dir_all(project.path().join("dist"));
-    let _ = std::fs::remove_file(project.path().join("executed-marker"));
+    for output in ["dist", "prep"] {
+        let _ = std::fs::remove_dir_all(project.path().join(output));
+    }
+    for marker in ["executed-marker", "prepare-marker"] {
+        let _ = std::fs::remove_file(project.path().join(marker));
+    }
+}
+
+fn run_in_a_job(
+    project: &TempProject,
+    server: &MockServer,
+    token: &str,
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut command = in_a_job(project, server, token);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.args(["run", "build"]).output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    output
 }
 
 fn build(project: &TempProject, server: &MockServer, token: &str) -> std::process::Output {
-    let output = in_a_job(project, server, token)
-        .args(["run", "build"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", output_text(&output));
-    output
+    run_in_a_job(project, server, token, &[])
+}
+
+fn ran(project: &TempProject) -> bool {
+    project.file_exists("executed-marker")
 }
 
 #[tokio::test]
@@ -374,7 +497,7 @@ async fn a_build_stored_in_the_github_actions_cache_restores_in_a_later_job() {
 
     assert_eq!(project.read_file("dist/value.txt"), "built");
     assert!(
-        !project.file_exists("executed-marker"),
+        !ran(&project),
         "the hit restores the outputs without running the script\n{}",
         output_text(&restore)
     );
@@ -418,10 +541,91 @@ async fn a_large_artifact_goes_to_storage_in_blocks_and_restores() {
     forget_the_local_build(&project);
     build(&project, &server, &token);
 
-    assert!(!project.file_exists("executed-marker"));
+    assert!(!ran(&project));
     assert_eq!(
         std::fs::read(project.path().join("dist/asset.bin")).unwrap(),
         built
+    );
+}
+
+#[tokio::test]
+async fn a_storage_request_that_fails_once_is_sent_again() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(&incompressible_build(17), "");
+    cache.state().storage_failures = 2;
+
+    build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    assert_eq!(
+        cache.stored(),
+        1,
+        "two failed blocks went again and the entry was finalized"
+    );
+}
+
+#[tokio::test]
+async fn storage_that_keeps_failing_leaves_the_task_uncached_with_a_warning() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    cache.state().storage_failures = 100;
+
+    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    assert_eq!(cache.stored(), 0);
+    assert!(
+        output_text(&output)
+            .contains("GitHub Actions cache storage refused the upload (HTTP 500, InternalError)"),
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[tokio::test]
+async fn a_finalize_limited_for_a_moment_is_sent_again() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    cache.state().finalize_limited_once = Some(1);
+
+    build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    assert_eq!(cache.calls("FinalizeCacheEntryUpload"), 2);
+    assert_eq!(
+        cache.stored(),
+        1,
+        "the uploaded blob isn't left without its entry"
+    );
+}
+
+#[tokio::test]
+async fn a_finalize_the_service_refuses_is_reported() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    cache.state().finalizes_refused = true;
+
+    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    assert!(
+        output_text(&output).contains(
+            "GitHub Actions cache didn't keep the upload (cache entry not found); continuing without it"
+        ),
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[tokio::test]
+async fn an_entry_another_job_holds_is_not_an_error() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    cache.state().creates_conflict = true;
+
+    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    assert_eq!(cache.calls("CreateCacheEntry"), 1);
+    assert!(
+        !output_text(&output).contains("GitHub Actions cache"),
+        "{}",
+        output_text(&output)
     );
 }
 
@@ -433,26 +637,13 @@ async fn a_job_whose_token_can_only_read_restores_but_never_uploads() {
 
     forget_the_local_build(&project);
     build(&project, &server, &runtime_token(1, VALID_UNTIL));
-    assert!(
-        !project.file_exists("executed-marker"),
-        "a read-only job still restores"
-    );
+    assert!(!ran(&project), "a read-only job still restores");
 
     project.write_file("src.txt", "changed");
-    project.write_file(
-        "lpm.json",
-        r#"{
-            "remoteCache": { "enabled": true, "provider": "github" },
-            "tasks": { "build": { "cache": true, "inputs": ["src.txt"], "outputs": ["dist/**"], "cacheEnv": [] } }
-        }"#,
-    );
     forget_the_local_build(&project);
     build(&project, &server, &runtime_token(1, VALID_UNTIL));
 
-    assert!(
-        project.file_exists("executed-marker"),
-        "the changed task runs"
-    );
+    assert!(ran(&project), "the changed task runs");
     assert_eq!(
         cache.calls("CreateCacheEntry"),
         1,
@@ -465,15 +656,36 @@ async fn a_write_only_job_uploads_without_looking_anything_up() {
     let (server, cache) = github_cache().await;
     let project = github_project(SMALL_BUILD, "");
 
-    let output = in_a_job(&project, &server, &runtime_token(3, VALID_UNTIL))
-        .env("ACTIONS_CACHE_MODE", "write-only")
-        .args(["run", "build"])
-        .output()
-        .unwrap();
+    run_in_a_job(
+        &project,
+        &server,
+        &runtime_token(3, VALID_UNTIL),
+        &[("ACTIONS_CACHE_MODE", "write-only")],
+    );
 
-    assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(cache.calls("GetCacheEntryDownloadURL"), 0);
     assert_eq!(cache.stored(), 1);
+}
+
+#[tokio::test]
+async fn a_job_with_no_cache_access_runs_without_the_remote_cache_and_says_so() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+
+    let output = build(
+        &project,
+        &server,
+        &jwt(&serde_json::json!({ "exp": VALID_UNTIL })),
+    );
+
+    assert!(cache.state().calls.is_empty());
+    assert!(
+        output_text(&output).contains(
+            "ACTIONS_RUNTIME_TOKEN allows neither reading nor writing the GitHub Actions cache"
+        ),
+        "{}",
+        output_text(&output)
+    );
 }
 
 #[tokio::test]
@@ -481,13 +693,13 @@ async fn a_merge_queue_run_uploads_nothing_no_later_run_could_read() {
     let (server, cache) = github_cache().await;
     let project = github_project(SMALL_BUILD, "");
 
-    let output = in_a_job(&project, &server, &runtime_token(3, VALID_UNTIL))
-        .env("GITHUB_EVENT_NAME", "merge_group")
-        .args(["run", "build"])
-        .output()
-        .unwrap();
+    run_in_a_job(
+        &project,
+        &server,
+        &runtime_token(3, VALID_UNTIL),
+        &[("GITHUB_EVENT_NAME", "merge_group")],
+    );
 
-    assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(
         cache.calls("GetCacheEntryDownloadURL"),
         1,
@@ -497,109 +709,304 @@ async fn a_merge_queue_run_uploads_nothing_no_later_run_could_read() {
 }
 
 #[tokio::test]
-async fn a_refused_write_stops_uploads_with_one_warning() {
+async fn a_tag_or_merge_queue_scope_uploads_nothing() {
+    for scope in [
+        "refs/tags/v1.0.0",
+        "refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef",
+    ] {
+        let (server, cache) = github_cache().await;
+        let project = github_project(SMALL_BUILD, "");
+
+        build(
+            &project,
+            &server,
+            &token_with(&[(scope, 3), ("refs/heads/main", 1)], VALID_UNTIL),
+        );
+
+        assert_eq!(cache.calls("CreateCacheEntry"), 0, "{scope}");
+        assert_eq!(cache.calls("GetCacheEntryDownloadURL"), 1, "{scope}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_write_stops_the_run_s_uploads_with_one_warning() {
     let (server, cache) = github_cache().await;
-    cache.state().deny_writes = true;
-    let project = github_project(SMALL_BUILD, "");
+    cache.state().create_refusal = Some(WRITE_DENIED);
+    let project = two_task_project();
 
     let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
 
     let text = output_text(&output);
+    assert_eq!(cache.calls("CreateCacheEntry"), 1, "{text}");
     assert_eq!(
-        text.matches("GitHub Actions cache refused this job's uploads (cache write denied: token has no writable scopes); skipping remote cache uploads for this run").count(),
+        text.matches(&format!("GitHub Actions cache refused this job's uploads ({WRITE_DENIED}); skipping remote cache uploads for this run")).count(),
         1,
         "{text}"
     );
-    assert_eq!(cache.stored(), 0);
 }
 
 #[tokio::test]
-async fn a_refused_lookup_stops_lookups_and_the_task_runs() {
+async fn an_entry_the_service_won_t_create_skips_only_that_upload() {
+    for refusal in ["refused", "garbled"] {
+        let (server, cache) = github_cache().await;
+        if refusal == "refused" {
+            cache.state().create_refusal = Some("another job may be creating this cache");
+        } else {
+            cache.state().garbled_creates = true;
+        }
+        let project = two_task_project();
+
+        let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+        let text = output_text(&output);
+        assert_eq!(
+            cache.calls("CreateCacheEntry"),
+            2,
+            "{refusal}: both tasks still try\n{text}"
+        );
+        assert!(!text.contains("refused this job's uploads"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_lookup_stops_the_run_s_lookups() {
     let (server, cache) = github_cache().await;
-    cache.state().deny_reads = true;
-    let project = github_project(SMALL_BUILD, "");
+    cache.state().lookup_refusal = Some((
+        403,
+        "permission_denied",
+        "cache read denied: token has no readable scopes",
+    ));
+    let project = two_task_project();
 
     let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
 
-    assert!(project.file_exists("executed-marker"));
+    let text = output_text(&output);
+    assert!(ran(&project));
+    assert_eq!(cache.calls("GetCacheEntryDownloadURL"), 1, "{text}");
+    assert_eq!(
+        text.matches("GitHub Actions cache refused this job's lookups (cache read denied: token has no readable scopes); skipping remote cache lookups for this run").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_unexpected_lookup_answer_stops_the_run_s_lookups() {
+    let (server, cache) = github_cache().await;
+    cache.state().lookup_refusal = Some((404, "bad_route", "no such method"));
+    let project = two_task_project();
+
+    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    let text = output_text(&output);
+    assert_eq!(cache.calls("GetCacheEntryDownloadURL"), 1, "{text}");
     assert!(
-        output_text(&output).contains("GitHub Actions cache refused this job's lookups (cache read denied: token has no readable scopes); skipping remote cache lookups for this run"),
+        text.contains(
+            "GitHub Actions cache lookup failed (no such method); skipping remote cache lookups for this run"
+        ),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_lookup_pauses_lookups_and_uploads_with_one_warning() {
+    let (server, cache) = github_cache().await;
+    cache.state().lookups_limited_for = Some(30);
+    let project = two_task_project();
+
+    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    let text = output_text(&output);
+    assert!(ran(&project));
+    assert_eq!(cache.calls("GetCacheEntryDownloadURL"), 1, "{text}");
+    assert_eq!(cache.calls("CreateCacheEntry"), 0, "{text}");
+    assert_eq!(
+        text.matches("GitHub Actions cache: rate limit exceeded; skipping remote cache lookups and uploads for 30 seconds").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_upload_pauses_uploads_with_one_warning() {
+    let (server, cache) = github_cache().await;
+    cache.state().creates_limited_for = Some(30);
+    let project = two_task_project();
+
+    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+
+    let text = output_text(&output);
+    assert_eq!(cache.calls("CreateCacheEntry"), 1, "{text}");
+    assert_eq!(
+        text.matches("GitHub Actions cache: rate limit exceeded; skipping remote cache uploads for 30 seconds").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_token_stops_the_remote_cache_with_one_warning() {
+    let (server, cache) = github_cache().await;
+    let project = two_task_project();
+
+    let output = build(&project, &server, "not-a-jwt");
+
+    let text = output_text(&output);
+    assert_eq!(cache.calls("GetCacheEntryDownloadURL"), 1, "{text}");
+    assert_eq!(cache.calls("CreateCacheEntry"), 0, "{text}");
+    assert_eq!(
+        text.matches("the GitHub Actions cache rejected ACTIONS_RUNTIME_TOKEN; it may have expired; skipping the remote cache for the rest of this run").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_artifact_whose_bytes_changed_in_storage_is_a_miss() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    let token = runtime_token(3, VALID_UNTIL);
+    build(&project, &server, &token);
+    project.write_file("src.txt", "second");
+    forget_the_local_build(&project);
+    build(&project, &server, &token);
+    cache.swap_bytes(1, 0);
+
+    project.write_file("src.txt", "first");
+    forget_the_local_build(&project);
+    let output = build(&project, &server, &token);
+
+    assert!(ran(&project), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("failed content-hash verification"),
         "{}",
         output_text(&output)
     );
 }
 
 #[tokio::test]
-async fn a_rate_limited_lookup_runs_the_task_and_warns_once() {
+async fn a_signed_artifact_replaced_with_a_matching_hash_is_a_miss() {
     let (server, cache) = github_cache().await;
-    cache.state().lookups_limited_for = Some(30);
     let project = github_project(SMALL_BUILD, "");
+    let token = runtime_token(3, VALID_UNTIL);
+    let signed = [("LPM_REMOTE_CACHE_SIGNATURE_KEY", "the-key-that-signed")];
+    run_in_a_job(&project, &server, &token, &signed);
+    project.write_file("src.txt", "second");
+    forget_the_local_build(&project);
+    run_in_a_job(&project, &server, &token, &signed);
+    cache.replace_with_matching_hash(1, 0);
 
-    let output = build(&project, &server, &runtime_token(3, VALID_UNTIL));
+    project.write_file("src.txt", "first");
+    forget_the_local_build(&project);
+    let output = run_in_a_job(&project, &server, &token, &signed);
 
-    let text = output_text(&output);
-    assert!(project.file_exists("executed-marker"));
-    assert_eq!(
-        text.matches("GitHub Actions cache: rate limit exceeded; skipping remote cache lookups and uploads for 30 seconds").count(),
-        1,
-        "{text}"
+    assert!(ran(&project), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("signature is invalid"),
+        "{}",
+        output_text(&output)
     );
+}
+
+#[tokio::test]
+async fn a_rotated_signing_key_stores_and_restores_new_entries() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    let token = runtime_token(3, VALID_UNTIL);
+    run_in_a_job(
+        &project,
+        &server,
+        &token,
+        &[("LPM_REMOTE_CACHE_SIGNATURE_KEY", "the-old-key")],
+    );
+
+    let rotated = [("LPM_REMOTE_CACHE_SIGNATURE_KEY", "the-new-key")];
+    forget_the_local_build(&project);
+    run_in_a_job(&project, &server, &token, &rotated);
+    assert!(ran(&project));
     assert_eq!(
-        cache.calls("CreateCacheEntry"),
+        cache.state().blob_gets,
         0,
-        "a lookup's limit pauses uploads too"
+        "the old key's entry isn't downloaded"
     );
+    assert_eq!(cache.stored(), 2, "the new key's entry is stored beside it");
+
+    forget_the_local_build(&project);
+    run_in_a_job(&project, &server, &token, &rotated);
+    assert!(!ran(&project), "the new key's entry restores");
 }
 
 #[tokio::test]
-async fn an_artifact_changed_in_storage_is_a_miss() {
+async fn a_hit_without_its_content_hash_is_a_miss() {
     let (server, cache) = github_cache().await;
     let project = github_project(SMALL_BUILD, "");
     let token = runtime_token(3, VALID_UNTIL);
     build(&project, &server, &token);
-    cache.tamper_with_every_blob();
+    cache.state().downloads_without_metadata = true;
 
     forget_the_local_build(&project);
-    build(&project, &server, &token);
+    let output = build(&project, &server, &token);
 
+    assert!(ran(&project));
     assert!(
-        project.file_exists("executed-marker"),
-        "the changed artifact isn't restored"
+        output_text(&output).contains("missing a content hash"),
+        "{}",
+        output_text(&output)
     );
 }
 
 #[tokio::test]
-async fn an_artifact_signed_with_another_key_is_a_miss() {
-    let (server, _cache) = github_cache().await;
+async fn a_hit_under_another_key_is_a_miss() {
+    let (server, cache) = github_cache().await;
     let project = github_project(SMALL_BUILD, "");
     let token = runtime_token(3, VALID_UNTIL);
-    let output = in_a_job(&project, &server, &token)
-        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "the-key-that-signed")
-        .args(["run", "build"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", output_text(&output));
+    build(&project, &server, &token);
+    cache.state().hits_name_another_key = true;
 
     forget_the_local_build(&project);
-    let same_key = in_a_job(&project, &server, &token)
-        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "the-key-that-signed")
-        .args(["run", "build"])
-        .output()
-        .unwrap();
-    assert!(same_key.status.success(), "{}", output_text(&same_key));
+    build(&project, &server, &token);
+
+    assert!(ran(&project));
+    assert_eq!(cache.state().blob_gets, 0);
+}
+
+#[tokio::test]
+async fn a_download_url_to_another_plain_http_host_is_refused() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    let token = runtime_token(3, VALID_UNTIL);
+    build(&project, &server, &token);
+    cache.state().download_origin = Some("http://storage.example");
+
+    forget_the_local_build(&project);
+    let output = build(&project, &server, &token);
+
+    assert!(ran(&project));
     assert!(
-        !project.file_exists("executed-marker"),
-        "the signature travels with the blob"
+        output_text(&output).contains("download URL must use HTTPS"),
+        "{}",
+        output_text(&output)
     );
+}
 
+#[tokio::test]
+async fn an_oversized_download_is_a_miss() {
+    let (server, _cache) = github_cache().await;
+    let project = github_project(&incompressible_build(2), "");
+    let token = runtime_token(3, VALID_UNTIL);
+    build(&project, &server, &token);
+
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "remoteCache": { "enabled": true, "provider": "github", "maxArtifactMib": 1 },
+            "tasks": { "build": { "cache": true, "inputs": ["src.txt"], "outputs": ["dist/**"], "cacheEnv": [] } }
+        }"#,
+    );
     forget_the_local_build(&project);
-    let other_key = in_a_job(&project, &server, &token)
-        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "another-key")
-        .args(["run", "build"])
-        .output()
-        .unwrap();
-    assert!(other_key.status.success(), "{}", output_text(&other_key));
-    assert!(project.file_exists("executed-marker"));
+    let output = build(&project, &server, &token);
+
+    assert!(ran(&project), "{}", output_text(&output));
 }
 
 #[tokio::test]
@@ -618,19 +1025,98 @@ async fn an_artifact_over_max_artifact_mib_isn_t_uploaded() {
 }
 
 #[tokio::test]
-async fn without_the_exported_credentials_the_warning_names_the_setup_step() {
+async fn a_job_with_oidc_still_uploads() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+
+    let output = run_in_a_job(
+        &project,
+        &server,
+        &runtime_token(3, VALID_UNTIL),
+        &[
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://pipelines.actions.githubusercontent.com/oidc/token",
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "oidc-request-token"),
+        ],
+    );
+
+    assert_eq!(cache.stored(), 1, "{}", output_text(&output));
+}
+
+#[tokio::test]
+async fn a_provider_from_the_environment_ignores_another_provider_s_fields() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "remoteCache": { "enabled": true, "team": "acme", "url": "https://cache.example/v8" },
+            "tasks": { "build": { "cache": true, "inputs": ["src.txt"], "outputs": ["dist/**"], "cacheEnv": [] } }
+        }"#,
+    );
+
+    run_in_a_job(
+        &project,
+        &server,
+        &runtime_token(3, VALID_UNTIL),
+        &[("LPM_REMOTE_CACHE_PROVIDER", "github")],
+    );
+
+    assert_eq!(cache.stored(), 1);
+}
+
+#[tokio::test]
+async fn in_github_actions_without_the_credentials_the_warning_names_the_setup_step() {
     let project = github_project(SMALL_BUILD, "");
 
     let output = lpm(&project)
+        .env("GITHUB_ACTIONS", "true")
         .env("GITHUB_EVENT_NAME", "push")
         .args(["run", "build"])
         .output()
         .unwrap();
 
     assert!(output.status.success(), "{}", output_text(&output));
-    assert!(project.file_exists("executed-marker"));
+    assert!(ran(&project));
     assert!(
         output_text(&output).contains("lpm-dev/setup-lpm with `remote-cache: github`"),
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[tokio::test]
+async fn outside_github_actions_the_provider_keeps_quiet() {
+    let project = github_project(SMALL_BUILD, "");
+
+    let output = lpm(&project).args(["run", "build"]).output().unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(ran(&project));
+    assert!(
+        !output_text(&output).contains("ACTIONS_RUNTIME_TOKEN"),
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[tokio::test]
+async fn a_results_url_outside_github_is_refused_before_the_token_goes_there() {
+    let (server, cache) = github_cache().await;
+    let project = github_project(SMALL_BUILD, "");
+
+    let output = run_in_a_job(
+        &project,
+        &server,
+        &runtime_token(3, VALID_UNTIL),
+        &[("ACTIONS_RESULTS_URL", "https://results.example/")],
+    );
+
+    assert!(cache.state().calls.is_empty());
+    assert!(
+        output_text(&output).contains("ACTIONS_RESULTS_URL must be GitHub's cache service"),
         "{}",
         output_text(&output)
     );
@@ -641,13 +1127,13 @@ async fn github_enterprise_server_is_skipped_with_a_reason() {
     let (server, cache) = github_cache().await;
     let project = github_project(SMALL_BUILD, "");
 
-    let output = in_a_job(&project, &server, &runtime_token(3, VALID_UNTIL))
-        .env("GITHUB_SERVER_URL", "https://github.acme.example")
-        .args(["run", "build"])
-        .output()
-        .unwrap();
+    let output = run_in_a_job(
+        &project,
+        &server,
+        &runtime_token(3, VALID_UNTIL),
+        &[("GITHUB_SERVER_URL", "https://github.acme.example")],
+    );
 
-    assert!(output.status.success(), "{}", output_text(&output));
     assert!(output_text(&output).contains("doesn't support GitHub Enterprise Server"));
     assert!(cache.state().calls.is_empty());
 }

@@ -90,17 +90,30 @@ pub(super) struct UploadProgress {
     /// What every upload to the same cache may still hold queued in the
     /// operating system, this one's share included while it runs.
     queued: Arc<AtomicU64>,
+    /// This upload's share of `queued`, which it gives back when done.
+    share: u64,
 }
 
 impl UploadProgress {
     pub(super) fn new(len: u64, queued: &Arc<AtomicU64>) -> Arc<Self> {
-        queued.fetch_add(len.min(UPLOAD_BYTES_IN_FLIGHT), Ordering::Relaxed);
+        Self::with_share(len, queued, len.min(UPLOAD_BYTES_IN_FLIGHT))
+    }
+
+    /// The progress of one part of an artifact sent in several requests,
+    /// whose share of `queued` the artifact's own progress already holds.
+    pub(super) fn part(len: u64, queued: &Arc<AtomicU64>) -> Arc<Self> {
+        Self::with_share(len, queued, 0)
+    }
+
+    fn with_share(len: u64, queued: &Arc<AtomicU64>, share: u64) -> Arc<Self> {
+        queued.fetch_add(share, Ordering::Relaxed);
         Arc::new(Self {
             started: tokio::time::Instant::now(),
             last_moved_ms: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             len,
             queued: Arc::clone(queued),
+            share,
         })
     }
 
@@ -125,8 +138,7 @@ impl UploadProgress {
 
 impl Drop for UploadProgress {
     fn drop(&mut self) {
-        self.queued
-            .fetch_sub(self.len.min(UPLOAD_BYTES_IN_FLIGHT), Ordering::Relaxed);
+        self.queued.fetch_sub(self.share, Ordering::Relaxed);
     }
 }
 
@@ -209,6 +221,20 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn an_artifact_s_parts_hold_no_share_beyond_the_artifact_s_own() {
+        let queued = Arc::new(AtomicU64::new(0));
+        let artifact = UploadProgress::new(100 * MIB, &queued);
+        let parts: Vec<_> = (0..8)
+            .map(|_| UploadProgress::part(8 * MIB, &queued))
+            .collect();
+
+        assert_eq!(queued.load(Ordering::Relaxed), UPLOAD_BYTES_IN_FLIGHT);
+        drop(parts);
+        drop(artifact);
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_upload_has_no_deadline_while_its_body_keeps_moving() {

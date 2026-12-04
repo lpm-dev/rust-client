@@ -12,7 +12,24 @@ pub(super) fn resolve_client(
     }
 
     let config = lpm_config.and_then(|cfg| cfg.remote_cache.as_ref());
-    match resolve_provider(config)? {
+    let provider = resolve_provider(config)?;
+    // `LPM_REMOTE_CACHE_PROVIDER` naming another provider than the project's,
+    // as setup-lpm's `remote-cache: github` does in CI, leaves the fields that
+    // configure the project's own provider aside.
+    let for_another_provider;
+    let config = match config {
+        Some(cfg) if cfg.provider != provider => {
+            for_another_provider = lpm_runner::lpm_json::RemoteCacheConfig {
+                url: None,
+                team: None,
+                max_artifact_mib: None,
+                ..cfg.clone()
+            };
+            Some(&for_another_provider)
+        }
+        config => config,
+    };
+    match provider {
         RemoteCacheProvider::Lpm => resolve_lpm_client(config, session).map(Some),
         RemoteCacheProvider::Vercel => resolve_vercel_client(config).map(Some),
         RemoteCacheProvider::Github => resolve_github_client(config).map(Some),

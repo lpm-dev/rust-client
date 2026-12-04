@@ -123,6 +123,8 @@ struct RequestLimits {
     uploads_busy_noted: AtomicBool,
     uploads_refused: AtomicBool,
     lookups_refused: AtomicBool,
+    /// Downloads that stopped arriving midway this run.
+    stalled_downloads: std::sync::atomic::AtomicU32,
     /// The cache's status, asked before the run's first upload where it can
     /// refuse uploads that the server would accept and drop.
     upload_status: tokio::sync::OnceCell<Option<FetchedRemoteStatus>>,
@@ -358,6 +360,9 @@ pub fn client_from_config(
 ) -> Option<RemoteCacheClient> {
     match resolve_client(lpm_config, session) {
         Ok(client) => client,
+        // A project that keeps its tasks in the GitHub Actions cache runs
+        // anywhere else with the local cache alone; that isn't news each run.
+        Err(reason) if reason == OUTSIDE_GITHUB_ACTIONS => None,
         Err(reason) => {
             warn_once(&reason);
             None
@@ -721,14 +726,33 @@ impl RemoteCacheClient {
 
         let mut temp = tempfile::NamedTempFile::new()
             .map_err(|e| format!("failed to create remote cache temp file: {e}"))?;
-        let digests = copy_response_to_temp(
+        let digests = match copy_response_to_temp(
             &mut response,
             &mut temp,
             self.signature_key.as_deref(),
             self.max_artifact_bytes,
             self.idle_timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(digests) => digests,
+            // One artifact that stops arriving is a miss; a second means
+            // storage would cost every later hit the same wait.
+            Err(reason)
+                if reason.starts_with(DOWNLOAD_STALLED)
+                    && self
+                        .limits
+                        .stalled_downloads
+                        .fetch_add(1, Ordering::Relaxed)
+                        >= 1 =>
+            {
+                self.limits.stop_lookups();
+                return Err(format!(
+                    "{reason}; skipping remote cache lookups for the rest of this run"
+                ));
+            }
+            Err(reason) => return Err(reason),
+        };
 
         // A downloaded artifact is extracted into the project tree only after
         // the advertised content hash passes. When a signing key is configured,

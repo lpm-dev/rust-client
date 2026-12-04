@@ -417,7 +417,29 @@ async fn a_download_that_stops_arriving_is_a_miss_after_the_idle_timeout() {
         "{:?}",
         started.elapsed()
     );
-    assert!(!client.limits.lookups_refused());
+    assert!(
+        !client.limits.lookups_refused(),
+        "one stalled artifact leaves the cache on"
+    );
+
+    // The first server still holds its stalled connection; the second
+    // stall comes from another, under the same run's limits.
+    let second = RemoteCacheClient {
+        base_url: format!("{}/v8", paced_artifact_server(20, Duration::ZERO, Some(2))),
+        ..client.clone()
+    };
+    let again = second.fetch_verified_artifact("b".repeat(64)).await;
+
+    assert_eq!(
+        again.err().as_deref(),
+        Some(
+            "remote cache download stalled: nothing arrived for 1 second; treating it as a miss; skipping remote cache lookups for the rest of this run"
+        )
+    );
+    assert!(
+        client.limits.lookups_refused(),
+        "a second would make every later hit wait as long"
+    );
 }
 
 #[tokio::test]
@@ -1864,7 +1886,10 @@ fn lpm_remote_cache_provider_overrides_the_project_and_names_only_known_provider
         let _env = provider_env(&[
             ("LPM_REMOTE_CACHE_PROVIDER", "github"),
             ("ACTIONS_RUNTIME_TOKEN", "runtime-token"),
-            ("ACTIONS_RESULTS_URL", "https://results.example/"),
+            (
+                "ACTIONS_RESULTS_URL",
+                "https://results-receiver.actions.githubusercontent.com/",
+            ),
         ]);
         let client = resolve_client(Some(&lpm_project), None).unwrap().unwrap();
         assert_eq!(client.provider, RemoteCacheProvider::Github);
@@ -2545,7 +2570,10 @@ fn only_the_github_provider_takes_an_artifact_size_cap() {
     }
     let _env = provider_env(&[
         ("ACTIONS_RUNTIME_TOKEN", "runtime-token"),
-        ("ACTIONS_RESULTS_URL", "https://results.example/"),
+        (
+            "ACTIONS_RESULTS_URL",
+            "https://results-receiver.actions.githubusercontent.com/",
+        ),
     ]);
     let client = resolve_client(Some(&capped(RemoteCacheProvider::Github)), None)
         .unwrap()

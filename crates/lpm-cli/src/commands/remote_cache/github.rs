@@ -17,15 +17,21 @@ pub(super) const GITHUB_DEFAULT_MAX_ARTIFACT_BYTES: u64 = 100 * MIB;
 const CACHE_SERVICE: &str = "twirp/github.actions.results.api.v1.CacheService";
 /// Keeps LPM's entries apart from the repository's other caches.
 const ENTRY_KEY_PREFIX: &str = "lpm-task-";
-/// Every entry's version, which a lookup must name exactly. A new artifact
-/// format changes it, so entries of another format never match.
-static ENTRY_VERSION: LazyLock<String> =
-    LazyLock::new(|| hex::encode(Sha256::digest(b"lpm-task-artifact|1")));
+/// Names the artifact format in every entry's version, which a lookup must
+/// name exactly, so entries of another format never match.
+const ENTRY_FORMAT: &str = "lpm-task-artifact|1";
 /// An artifact larger than one block goes up in blocks, several at once.
 /// From GitHub's runners, 100 MiB took 1.1 s in 8 MiB blocks against 1.8 s
 /// in one request on Linux, and 2.6 s against 32–75 s on macOS.
 const BLOCK_BYTES: u64 = 8 * MIB;
 const BLOCKS_AT_ONCE: usize = 8;
+/// A storage request that fails, as Azure's do now and then, goes this many
+/// times in all; a failed one would leave its entry unfinished, which
+/// blocks the key until GitHub clears it.
+const STORAGE_ATTEMPTS: u32 = 3;
+/// The longest wait a finalize sits out after a 429 before going once more:
+/// the service counts requests a minute.
+const MAX_FINALIZE_WAIT: Duration = Duration::from_secs(60);
 /// An artifact's content hash and signature ride in its blob's metadata,
 /// which comes back with every download.
 const SHA_METADATA: &str = "x-ms-meta-lpmsha256";
@@ -36,21 +42,32 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 const TOKEN_VARIABLE: &str = "ACTIONS_RUNTIME_TOKEN";
 const RESULTS_URL_VARIABLE: &str = "ACTIONS_RESULTS_URL";
+const WRITE_DENIED_PREFIX: &str = "cache write denied:";
 const MISSING_CREDENTIALS: &str = "remote cache provider is github but ACTIONS_RUNTIME_TOKEN and ACTIONS_RESULTS_URL aren't set; GitHub gives them only to JavaScript actions, so add lpm-dev/setup-lpm with `remote-cache: github`, or crazy-max/ghaction-github-runtime, before this step";
+/// Why a run outside GitHub Actions has no remote cache with this provider,
+/// which `lpm cache status` reports and a run keeps quiet about.
+pub(super) const OUTSIDE_GITHUB_ACTIONS: &str = "the github remote cache provider works only in GitHub Actions; runs elsewhere use the local cache";
 
-/// What the job may do with its repository's cache: what its runtime token's
-/// scopes and the runner's cache mode allow, and when the token expires.
-pub(super) struct GithubCache {
+/// What the job's runtime token and the runner's cache mode allow, and when
+/// the token expires.
+pub(super) struct Access {
     readable: bool,
     writable: bool,
     expires_at: Option<SystemTime>,
 }
 
-impl GithubCache {
+impl Access {
     fn expired(&self, now: SystemTime) -> bool {
         self.expires_at
             .is_some_and(|expires_at| now + EXPIRY_MARGIN >= expires_at)
     }
+}
+
+/// What the job may do with its repository's cache, and the version its
+/// entries go under.
+pub(super) struct GithubCache {
+    access: Access,
+    version: String,
 }
 
 /// The client for the GitHub Actions cache of the repository the workflow
@@ -83,7 +100,13 @@ pub(super) fn resolve_github_client(
         non_empty_env(TOKEN_VARIABLE),
         non_empty_env(RESULTS_URL_VARIABLE),
     ) else {
-        return Err(MISSING_CREDENTIALS.into());
+        return Err(
+            if non_empty_env("GITHUB_ACTIONS").as_deref() == Some("true") {
+                MISSING_CREDENTIALS.into()
+            } else {
+                OUTSIDE_GITHUB_ACTIONS.into()
+            },
+        );
     };
     if token
         .bytes()
@@ -94,14 +117,21 @@ pub(super) fn resolve_github_client(
         ));
     }
     let base_url = service_origin(&results_url)?;
-    let github = github_access(&token, non_empty_env("ACTIONS_CACHE_MODE").as_deref());
-    if github.expired(SystemTime::now()) {
+    let access = github_access(&token, non_empty_env("ACTIONS_CACHE_MODE").as_deref());
+    if access.expired(SystemTime::now()) {
         return Err(format!(
             "{TOKEN_VARIABLE} has expired; skipping the remote cache for this run"
         ));
     }
+    if !access.readable && !access.writable {
+        return Err(format!(
+            "{TOKEN_VARIABLE} allows neither reading nor writing the GitHub Actions cache; skipping the remote cache for this run"
+        ));
+    }
     // A merge queue's runs write under a ref no later run can read.
     let merge_queue = non_empty_env("GITHUB_EVENT_NAME").as_deref() == Some("merge_group");
+    let signature_key = resolve_signature_key(config)?;
+    let version = entry_version(signature_key.as_deref())?;
     let repository = non_empty_env("GITHUB_REPOSITORY");
     let limits = RequestLimits::for_cache(&base_url, repository.as_deref(), UPLOAD_SLOTS);
     Ok(RemoteCacheClient {
@@ -111,8 +141,8 @@ pub(super) fn resolve_github_client(
         credential: TOKEN_VARIABLE,
         team: None,
         team_by_id: false,
-        signature_key: resolve_signature_key(config)?,
-        read_only: read_only(config) || !github.writable || merge_queue,
+        signature_key,
+        read_only: read_only(config) || !access.writable || merge_queue,
         env_policy: config.map(|cfg| cfg.env.clone()).unwrap_or_default(),
         max_artifact_bytes: config.and_then(|cfg| cfg.max_artifact_mib).map_or(
             Ok(GITHUB_DEFAULT_MAX_ARTIFACT_BYTES),
@@ -120,8 +150,26 @@ pub(super) fn resolve_github_client(
         )?,
         idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
         limits,
-        github: Some(Arc::new(github)),
+        github: Some(Arc::new(GithubCache { access, version })),
     })
+}
+
+/// The version every entry goes under: the artifact format, and the key
+/// that signs it, as a fingerprint that doesn't reveal it. Entries can't be
+/// overwritten, so without the key in the version, an entry signed with
+/// another key, or unsigned, would hold its key against every later upload.
+fn entry_version(signature_key: Option<&str>) -> Result<String, String> {
+    let signer = match signature_key {
+        Some(key) => {
+            let mut mac = new_hmac(key)?;
+            mac.update(b"lpm github actions cache entry version");
+            hex::encode(mac.finalize().into_bytes())
+        }
+        None => "unsigned".to_owned(),
+    };
+    Ok(hex::encode(Sha256::digest(format!(
+        "{ENTRY_FORMAT}|{signer}"
+    ))))
 }
 
 /// `remoteCache.maxArtifactMib`, which can't exceed what any cache server
@@ -163,65 +211,88 @@ fn is_enterprise_server(server_url: &str) -> bool {
     !(host == "github.com" || host.ends_with(".ghe.com") || host.ends_with(".localhost"))
 }
 
-/// The origin of a URL the token, or an artifact, goes to: HTTPS, or HTTP to
-/// this machine, which only a test serves.
+/// The origin the token goes to: GitHub's cache service over HTTPS, at a
+/// host under `actions.githubusercontent.com` or a data-residency
+/// `*.ghe.com` one. A step can rewrite `ACTIONS_RESULTS_URL` for the steps
+/// after it, so any other host could collect the token. Debug builds also
+/// take HTTP to this machine, which only tests serve.
 fn service_origin(value: &str) -> Result<String, String> {
-    let url = checked_service_url(value, RESULTS_URL_VARIABLE)?;
-    Ok(url.origin().ascii_serialization())
-}
-
-fn checked_service_url(value: &str, name: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(value).map_err(|_| format!("{name} is not a URL"))?;
-    let local = url.host().is_some_and(is_loopback_host);
-    if !(url.scheme() == "https" || (url.scheme() == "http" && local)) {
-        return Err(format!("{name} must use HTTPS"));
-    }
+    let refused = || {
+        format!(
+            "{RESULTS_URL_VARIABLE} must be GitHub's cache service, an HTTPS host under actions.githubusercontent.com or ghe.com; skipping the remote cache"
+        )
+    };
+    let url = reqwest::Url::parse(value).map_err(|_| refused())?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(format!("{name} must not carry credentials"));
+        return Err(refused());
     }
-    Ok(url)
+    let github_host = url.scheme() == "https"
+        && url.host_str().is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            host.ends_with(".actions.githubusercontent.com") || host.ends_with(".ghe.com")
+        });
+    let test_host = cfg!(debug_assertions)
+        && url.scheme() == "http"
+        && url.host().is_some_and(is_loopback_host);
+    if !(github_host || test_host) {
+        return Err(refused());
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 /// What the runtime token's `ac` claim and the runner's cache mode allow.
 /// Each scope's permission is a bit field, 1 to read and 2 to write, and a
-/// token the runner gives no cache access carries no scopes. The service
-/// enforces them; reading them first spares requests it would refuse. A
-/// token that isn't a readable JWT is taken to allow both, as the service
-/// still decides.
-fn github_access(token: &str, cache_mode: Option<&str>) -> GithubCache {
+/// token the runner gives no cache access carries no `ac` at all. Writing
+/// counts only where a later run can read the entry: not a tag's scope, nor
+/// a merge queue's. The service enforces the scopes; reading them first
+/// spares requests it would refuse. A claim this can't read leaves the
+/// decision to the service.
+fn github_access(token: &str, cache_mode: Option<&str>) -> Access {
     let claims = token
         .split('.')
         .nth(1)
         .and_then(|payload| URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok())
         .and_then(|payload| serde_json::from_slice::<serde_json::Value>(&payload).ok());
-    let (mut readable, mut writable, expires_at) = match claims {
-        None => (true, true, None),
-        Some(claims) => {
-            let scopes = match claims.get("ac") {
-                Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
-                other => other.cloned(),
+    let expires_at = claims
+        .as_ref()
+        .and_then(|claims| claims.get("exp"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|seconds| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+    let scopes = claims.as_ref().map(|claims| match claims.get("ac") {
+        None => Some(Vec::new()),
+        Some(serde_json::Value::String(text)) => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|scopes| scopes.as_array().cloned()),
+        Some(serde_json::Value::Array(scopes)) => Some(scopes.clone()),
+        Some(_) => None,
+    });
+    let (mut readable, mut writable) = match scopes.flatten() {
+        None => (true, true),
+        Some(scopes) => {
+            let granted = |scope: &serde_json::Value| {
+                let name = scope.get("Scope").and_then(serde_json::Value::as_str)?;
+                let permission = scope
+                    .get("Permission")
+                    .and_then(serde_json::Value::as_u64)?;
+                Some((name.to_owned(), permission))
             };
-            let permissions = scopes
-                .as_ref()
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|scope| scope.get("Permission").and_then(serde_json::Value::as_u64))
-                .fold(0, |all, permission| all | permission);
-            let expires_at = claims
-                .get("exp")
-                .and_then(serde_json::Value::as_u64)
-                .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-            (permissions & 1 != 0, permissions & 2 != 0, expires_at)
+            let granted: Vec<(String, u64)> = scopes.iter().filter_map(granted).collect();
+            let readable = granted.iter().any(|(_, permission)| permission & 1 != 0);
+            let writable = granted.iter().any(|(name, permission)| {
+                permission & 2 != 0
+                    && !name.starts_with("refs/tags/")
+                    && !name.contains("gh-readonly-queue/")
+            });
+            (readable, writable)
         }
     };
-    match cache_mode {
+    match cache_mode.map(str::to_ascii_lowercase).as_deref() {
         Some("read") => writable = false,
         Some("write-only") => readable = false,
         Some("none") => (readable, writable) = (false, false),
         _ => {}
     }
-    GithubCache {
+    Access {
         readable,
         writable,
         expires_at,
@@ -255,7 +326,7 @@ fn block_list(ids: &[String]) -> String {
 
 /// A Twirp call's answer.
 enum Twirp {
-    /// A 200's JSON body.
+    /// A 200's JSON body, or null when it isn't JSON.
     Answer(serde_json::Value),
     /// A Twirp error: its status and message.
     Refused {
@@ -281,6 +352,24 @@ fn with_github_limit(mut limit: LimitReached) -> LimitReached {
     limit
 }
 
+/// Whether storage may take the same request a moment later: Azure's
+/// server errors, timeouts and throttling, and a dropped connection.
+fn storage_retryable(answer: &Result<reqwest::Response, reqwest::Error>) -> bool {
+    match answer {
+        Ok(response) => {
+            let status = response.status();
+            status.is_server_error()
+                || status == StatusCode::REQUEST_TIMEOUT
+                || status == StatusCode::TOO_MANY_REQUESTS
+        }
+        Err(error) => error.is_connect() || error.is_request() || error.is_timeout(),
+    }
+}
+
+fn storage_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(200 * 4u64.pow(attempt.saturating_sub(1)))
+}
+
 impl RemoteCacheClient {
     fn github_cache(&self) -> Option<&GithubCache> {
         self.github.as_deref()
@@ -288,7 +377,13 @@ impl RemoteCacheClient {
 
     /// Whether the job's token can read the cache at all.
     pub(super) fn github_lookups_allowed(&self) -> bool {
-        self.github_cache().is_none_or(|github| github.readable)
+        self.github_cache()
+            .is_none_or(|github| github.access.readable)
+    }
+
+    fn github_version(&self) -> &str {
+        self.github_cache()
+            .map_or("", |github| github.version.as_str())
     }
 
     /// True, and the remote cache stopped for the rest of the run, once the
@@ -296,13 +391,28 @@ impl RemoteCacheClient {
     fn github_token_expired(&self) -> bool {
         let expired = self
             .github_cache()
-            .is_some_and(|github| github.expired(SystemTime::now()));
+            .is_some_and(|github| github.access.expired(SystemTime::now()));
         if expired && self.limits.refuse_lookups() {
             install_ui::warn_untrusted(&format!(
                 "{TOKEN_VARIABLE} has expired; skipping the remote cache for the rest of this run"
             ));
         }
         expired
+    }
+
+    /// A storage URL the service gave: HTTPS, or HTTP to this machine when
+    /// the service itself is there, which only tests serve.
+    fn checked_storage_url(&self, value: &str, name: &str) -> Result<reqwest::Url, String> {
+        let url = reqwest::Url::parse(value).map_err(|_| format!("{name} is not a URL"))?;
+        let local_service = self.base_url.starts_with("http://");
+        let local = local_service && url.host().is_some_and(is_loopback_host);
+        if !(url.scheme() == "https" || (url.scheme() == "http" && local)) {
+            return Err(format!("{name} must use HTTPS; treating it as a miss"));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(format!("{name} must not carry credentials"));
+        }
+        Ok(url)
     }
 
     async fn twirp(
@@ -365,7 +475,7 @@ impl RemoteCacheClient {
             return Ok(None);
         }
         let entry = entry_key(key);
-        let request = serde_json::json!({ "key": entry, "version": *ENTRY_VERSION });
+        let request = serde_json::json!({ "key": entry, "version": self.github_version() });
         let mut retried = false;
         let answer = loop {
             match self
@@ -402,6 +512,17 @@ impl RemoteCacheClient {
                     }
                     return Ok(None);
                 }
+                // Another refusal, such as a route the service no longer has,
+                // would meet every later lookup, each counting against the
+                // repository's lookups a minute.
+                Twirp::Refused { status, message } if status.is_client_error() => {
+                    if self.limits.stop_lookups() {
+                        install_ui::warn_untrusted(&format!(
+                            "GitHub Actions cache lookup failed ({message}); skipping remote cache lookups for this run"
+                        ));
+                    }
+                    return Ok(None);
+                }
                 Twirp::Refused { message, .. } => {
                     return Err(format!(
                         "GitHub Actions cache lookup failed ({message}); continuing without it"
@@ -415,7 +536,7 @@ impl RemoteCacheClient {
         let url = answer_text(&answer, "signed_download_url").ok_or(
             "GitHub Actions cache answered a hit without a download URL; treating it as a miss",
         )?;
-        let url = checked_service_url(url, "the GitHub Actions cache's download URL")?;
+        let url = self.checked_storage_url(url, "the GitHub Actions cache's download URL")?;
         let idle = self.idle_timeout;
         let request = lookup_client()?
             .get(url)
@@ -453,8 +574,16 @@ impl RemoteCacheClient {
                 ));
             }
         }
+        // What verifies the artifact comes before its bytes, so an entry
+        // without it isn't downloaded only to be turned down.
         let sha = artifact_header(&response, SHA_METADATA);
         let tag = artifact_header(&response, TAG_METADATA);
+        if sha.is_none() {
+            return Err(MISSING_CONTENT_HASH.into());
+        }
+        if self.signature_key.is_some() && tag.is_none() {
+            return Err(MISSING_SIGNATURE_TAG.into());
+        }
         self.verified_download(response, sha, tag).await
     }
 
@@ -472,22 +601,31 @@ impl RemoteCacheClient {
             return Ok(());
         }
         let entry = entry_key(key);
+        let version = self.github_version();
         let created = self
             .twirp(
                 LimitedRequest::Upload,
                 "CreateCacheEntry",
-                &serde_json::json!({ "key": entry, "version": *ENTRY_VERSION }),
+                &serde_json::json!({ "key": entry, "version": version }),
             )
             .await?;
         let upload_url = match created {
             Twirp::Answer(body) if answer_ok(&body) => answer_text(&body, "signed_upload_url")
                 .ok_or("GitHub Actions cache created an entry without an upload URL; skipping the upload")?
                 .to_owned(),
+            // Only a refused write stops the run's uploads, as `actions/cache`
+            // reads it; any other `ok: false`, or an answer that isn't the
+            // service's, skips this one.
             Twirp::Answer(body) => {
-                self.refuse_github_uploads(
-                    answer_text(&body, "message").unwrap_or("the cache service refused the entry"),
-                );
-                return Ok(());
+                let message = answer_text(&body, "message");
+                if let Some(message) = message.filter(|message| message.starts_with(WRITE_DENIED_PREFIX)) {
+                    self.refuse_github_uploads(message);
+                    return Ok(());
+                }
+                return Err(format!(
+                    "GitHub Actions cache didn't create the entry ({}); continuing without it",
+                    message.unwrap_or("unexpected answer")
+                ));
             }
             Twirp::Refused {
                 status: StatusCode::CONFLICT,
@@ -510,33 +648,54 @@ impl RemoteCacheClient {
                 return Ok(());
             }
         };
-        let upload_url = checked_service_url(&upload_url, "the GitHub Actions cache's upload URL")?;
+        let upload_url =
+            self.checked_storage_url(&upload_url, "the GitHub Actions cache's upload URL")?;
         self.put_github_blob(&upload_url, path, artifact_len, digests)
             .await?;
-        let finalized = self
-            .twirp(
-                LimitedRequest::Upload,
-                "FinalizeCacheEntryUpload",
-                &serde_json::json!({
-                    "key": entry,
-                    "version": *ENTRY_VERSION,
-                    "size_bytes": artifact_len.to_string(),
-                }),
-            )
-            .await?;
-        match finalized {
-            Twirp::Answer(body) if answer_ok(&body) => Ok(()),
-            Twirp::Limited(limit) => {
-                self.limit_reached(LimitedRequest::Upload, limit);
-                Ok(())
+        self.finalize_github_entry(&entry, artifact_len).await
+    }
+
+    /// Finalizes the entry whose artifact storage now holds. A 429 here
+    /// would leave the stored artifact without its entry, and the key taken,
+    /// so a wait up to the end of the service's minute is worth sitting out
+    /// once.
+    async fn finalize_github_entry(&self, entry: &str, artifact_len: u64) -> Result<(), String> {
+        let request = serde_json::json!({
+            "key": entry,
+            "version": self.github_version(),
+            "size_bytes": artifact_len.to_string(),
+        });
+        let mut retried = false;
+        loop {
+            match self
+                .twirp(LimitedRequest::Upload, "FinalizeCacheEntryUpload", &request)
+                .await?
+            {
+                Twirp::Answer(body) if answer_ok(&body) => return Ok(()),
+                Twirp::Limited(limit) if !retried && limit.wait <= MAX_FINALIZE_WAIT => {
+                    retried = true;
+                    tokio::time::sleep(limit.wait).await;
+                }
+                Twirp::Refused { status, .. } if !retried && status.is_server_error() => {
+                    retried = true;
+                    tokio::time::sleep(storage_backoff(1)).await;
+                }
+                Twirp::Limited(limit) => {
+                    self.limit_reached(LimitedRequest::Upload, limit);
+                    return Ok(());
+                }
+                Twirp::Answer(body) => {
+                    return Err(format!(
+                        "GitHub Actions cache didn't keep the upload ({}); continuing without it",
+                        answer_text(&body, "message").unwrap_or("not finalized")
+                    ));
+                }
+                Twirp::Refused { message, .. } => {
+                    return Err(format!(
+                        "GitHub Actions cache didn't keep the upload ({message}); continuing without it"
+                    ));
+                }
             }
-            Twirp::Answer(body) => Err(format!(
-                "GitHub Actions cache didn't keep the upload ({}); continuing without it",
-                answer_text(&body, "message").unwrap_or("not finalized")
-            )),
-            Twirp::Refused { message, .. } => Err(format!(
-                "GitHub Actions cache didn't keep the upload ({message}); continuing without it"
-            )),
         }
     }
 
@@ -566,6 +725,9 @@ impl RemoteCacheClient {
             }
             request
         };
+        // The artifact holds one upload's share of what the uplink may still
+        // have queued, however many of its blocks are under way.
+        let _artifact_share = UploadProgress::new(artifact_len, &self.limits.uploads.queued_bytes);
         if artifact_len <= BLOCK_BYTES {
             let request = with_metadata(
                 client
@@ -584,13 +746,9 @@ impl RemoteCacheClient {
                 .append_pair("comp", "block")
                 .append_pair("blockid", &block_id(index));
             let offset = index * BLOCK_BYTES;
+            let part_len = BLOCK_BYTES.min(artifact_len - offset);
             let request = client.put(target).header(CONTENT_TYPE, OCTET_STREAM);
-            self.send_blob_part(
-                request,
-                path,
-                offset,
-                BLOCK_BYTES.min(artifact_len - offset),
-            )
+            self.send_blob_part(request, path, offset, part_len)
         });
         futures::StreamExt::buffer_unordered(futures::stream::iter(parts), BLOCKS_AT_ONCE)
             .try_collect::<Vec<()>>()
@@ -607,25 +765,37 @@ impl RemoteCacheClient {
         )
         .body(block_list(&ids));
         let idle = self.idle_timeout;
-        let response = match tokio::time::timeout(idle, request.send()).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                return Err(format!(
+        let mut attempt = 1;
+        loop {
+            let attempt_request = request
+                .try_clone()
+                .expect("a block list's body is in memory");
+            let answer = match tokio::time::timeout(idle, attempt_request.send()).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    return Err(self.github_storage_unreachable(&format!(
+                        "didn't answer for {}",
+                        format_wait(idle)
+                    )));
+                }
+            };
+            if attempt < STORAGE_ATTEMPTS && storage_retryable(&answer) {
+                tokio::time::sleep(storage_backoff(attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            return match answer {
+                Ok(response) => storage_answer(&response),
+                Err(error) => Err(format!(
                     "GitHub Actions cache upload failed: {}",
                     lpm_http::display_error(&error.without_url())
-                ));
-            }
-            Err(_) => {
-                return Err(self.github_storage_unreachable(&format!(
-                    "didn't answer for {}",
-                    format_wait(idle)
-                )));
-            }
-        };
-        storage_answer(&response)
+                )),
+            };
+        }
     }
 
-    /// Sends `part_len` bytes of the artifact at `path` from `offset`, which
+    /// Sends `part_len` bytes of the artifact at `path` from `offset`, going
+    /// again after an answer storage may give a moment later. Each attempt
     /// gives up once nothing moves for the idle timeout, as every upload does.
     async fn send_blob_part(
         &self,
@@ -636,47 +806,55 @@ impl RemoteCacheClient {
     ) -> Result<(), String> {
         use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-        let mut file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| format!("failed to reopen remote cache artifact for upload: {e}"))?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| format!("failed to read remote cache artifact for upload: {e}"))?;
-        let progress = UploadProgress::new(part_len, &self.limits.uploads.queued_bytes);
-        let moved = Arc::clone(&progress);
-        let body = futures::StreamExt::inspect(
-            tokio_util::io::ReaderStream::with_capacity(file.take(part_len), UPLOAD_READ_BYTES),
-            move |chunk| {
-                if let Ok(chunk) = chunk {
-                    moved.moved(chunk.len());
-                }
-            },
-        );
-        let request = request
-            .header(CONTENT_LENGTH, part_len.to_string())
-            .body(Body::wrap_stream(body));
-        let response = match until_stalled(&progress, self.idle_timeout, request.send()).await {
-            Some(Ok(response)) => response,
-            Some(Err(error)) if !(error.is_connect() || error.is_timeout()) => {
-                return Err(format!(
-                    "GitHub Actions cache upload failed: {}",
-                    lpm_http::display_error(&error.without_url())
-                ));
-            }
-            Some(Err(error)) => {
-                return Err(self.github_storage_unreachable(&format!(
-                    "couldn't be reached ({})",
-                    lpm_http::display_error(&error.without_url())
-                )));
-            }
-            None => {
+        let mut attempt = 1;
+        loop {
+            let progress = UploadProgress::part(part_len, &self.limits.uploads.queued_bytes);
+            let mut file = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| format!("failed to reopen remote cache artifact for upload: {e}"))?;
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| format!("failed to read remote cache artifact for upload: {e}"))?;
+            let moved = Arc::clone(&progress);
+            let body = futures::StreamExt::inspect(
+                tokio_util::io::ReaderStream::with_capacity(file.take(part_len), UPLOAD_READ_BYTES),
+                move |chunk| {
+                    if let Ok(chunk) = chunk {
+                        moved.moved(chunk.len());
+                    }
+                },
+            );
+            let attempt_request = request
+                .try_clone()
+                .expect("a storage request has no body until it's sent")
+                .header(CONTENT_LENGTH, part_len.to_string())
+                .body(Body::wrap_stream(body));
+            let Some(answer) =
+                until_stalled(&progress, self.idle_timeout, attempt_request.send()).await
+            else {
                 return Err(self.github_storage_unreachable(&format!(
                     "stopped taking the upload: nothing moved for {}",
                     format_wait(self.idle_timeout)
                 )));
+            };
+            if attempt < STORAGE_ATTEMPTS && storage_retryable(&answer) {
+                tokio::time::sleep(storage_backoff(attempt)).await;
+                attempt += 1;
+                continue;
             }
-        };
-        storage_answer(&response)
+            return match answer {
+                Ok(response) => storage_answer(&response),
+                Err(error) if error.is_connect() || error.is_timeout() => Err(self
+                    .github_storage_unreachable(&format!(
+                        "couldn't be reached ({})",
+                        lpm_http::display_error(&error.without_url())
+                    ))),
+                Err(error) => Err(format!(
+                    "GitHub Actions cache upload failed: {}",
+                    lpm_http::display_error(&error.without_url())
+                )),
+            };
+        }
     }
 
     /// Storage that can't be reached, or stops taking bytes, would cost every
@@ -689,12 +867,12 @@ impl RemoteCacheClient {
     }
 
     /// The job's access to the cache, from its token alone: the service has no
-    /// status call to ask. An expired token never gets this far.
+    /// status call to ask.
     pub(super) fn github_status(&self, github: &GithubCache) -> FetchedRemoteStatus {
-        let status = match (github.readable, github.writable) {
-            (true, _) => "enabled",
-            (false, true) => "write-only",
-            (false, false) => "disabled",
+        let status = if github.access.readable {
+            "enabled"
+        } else {
+            "write-only"
         };
         FetchedRemoteStatus {
             status: Some(status.to_owned()),
@@ -818,23 +996,84 @@ mod tests {
     }
 
     #[test]
-    fn the_token_goes_only_to_an_https_service_or_this_machine() {
-        assert_eq!(
-            service_origin("https://results-receiver.actions.githubusercontent.com/").unwrap(),
-            "https://results-receiver.actions.githubusercontent.com"
-        );
-        assert_eq!(
-            service_origin("http://127.0.0.1:4000/path").unwrap(),
-            "http://127.0.0.1:4000"
-        );
+    fn the_token_goes_only_to_github_s_cache_service_or_a_test_host() {
+        for (url, origin) in [
+            (
+                "https://results-receiver.actions.githubusercontent.com/",
+                "https://results-receiver.actions.githubusercontent.com",
+            ),
+            (
+                "https://results-receiver.actions.acme.ghe.com/",
+                "https://results-receiver.actions.acme.ghe.com",
+            ),
+            ("http://127.0.0.1:4000/path", "http://127.0.0.1:4000"),
+        ] {
+            assert_eq!(service_origin(url).unwrap(), origin, "{url}");
+        }
         for refused in [
+            "https://results.example/",
+            "https://actions.githubusercontent.com.example.net/",
+            "http://results-receiver.actions.githubusercontent.com/",
+            "https://user:pass@results-receiver.actions.githubusercontent.com/",
             "http://results.example",
-            "ftp://results.example",
-            "https://user:pass@results.example",
             "not a url",
         ] {
             assert!(service_origin(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_claim_this_can_t_read_leaves_the_decision_to_the_service_and_a_missing_one_allows_nothing()
+    {
+        let unreadable = github_access(
+            &token(serde_json::json!({ "ac": "not json", "exp": 4_102_444_800u64 })),
+            None,
+        );
+        assert!(unreadable.readable && unreadable.writable);
+        let missing = github_access(&token(serde_json::json!({ "exp": 4_102_444_800u64 })), None);
+        assert!(!missing.readable && !missing.writable);
+    }
+
+    #[test]
+    fn a_tag_or_merge_queue_scope_doesn_t_count_as_writable() {
+        for scope in [
+            "refs/tags/v1.0.0",
+            "refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef",
+        ] {
+            assert_eq!(
+                access(scopes(&[(scope, 3), ("refs/heads/main", 1)]), None),
+                (true, false),
+                "{scope}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_expiry_past_what_a_clock_holds_is_no_expiry() {
+        let github = github_access(
+            &token(serde_json::json!({ "ac": "[]", "exp": u64::MAX })),
+            None,
+        );
+        assert_eq!(github.expires_at, None);
+    }
+
+    #[test]
+    fn the_cache_mode_is_read_whatever_its_case() {
+        assert_eq!(
+            access(scopes(&[("refs/heads/main", 3)]), Some("READ")),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn each_signing_key_and_unsigned_entries_get_versions_of_their_own() {
+        let unsigned = entry_version(None).unwrap();
+        let one = entry_version(Some("one-key")).unwrap();
+        let other = entry_version(Some("another-key")).unwrap();
+        assert_eq!(entry_version(Some("one-key")).unwrap(), one);
+        assert_ne!(unsigned, one);
+        assert_ne!(one, other);
+        assert!(!one.contains("one-key"));
     }
 
     #[test]

@@ -54,6 +54,9 @@ impl<W: Write> Write for DigestWriter<W> {
     }
 }
 
+/// How a download that stopped arriving is reported.
+pub(super) const DOWNLOAD_STALLED: &str = "remote cache download stalled";
+
 pub(super) async fn copy_response_to_temp(
     response: &mut reqwest::Response,
     temp: &mut tempfile::NamedTempFile,
@@ -77,7 +80,7 @@ pub(super) async fn copy_response_to_temp(
         .await
         .map_err(|_| {
             format!(
-                "remote cache download stalled: nothing arrived for {}; treating it as a miss",
+                "{DOWNLOAD_STALLED}: nothing arrived for {}; treating it as a miss",
                 format_wait(idle)
             )
         })?
