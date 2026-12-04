@@ -578,7 +578,9 @@ impl RemoteCacheAuth {
         }
     }
 
-    async fn refresh_after_rejection(&self) -> Result<Option<String>, String> {
+    /// A replacement for `rejected`, the bearer a request sent, if this kind
+    /// of credential can get one.
+    async fn refresh_after_rejection(&self, rejected: &str) -> Result<Option<String>, String> {
         match self {
             Self::Static(_) => Ok(None),
             Self::Session(session) => session
@@ -589,7 +591,7 @@ impl RemoteCacheAuth {
                     Some(secret.expose_secret().to_string())
                 })
                 .map_err(|error| format!("remote cache session refresh failed: {error}")),
-            Self::VercelBrowserLogin(session) => session.refresh_after_rejection().await,
+            Self::VercelBrowserLogin(session) => session.refresh_after_rejection(rejected).await,
         }
     }
 }
@@ -627,9 +629,9 @@ impl RemoteCacheClient {
         F: Future<Output = Result<T, RemoteCacheRequestError>>,
     {
         let bearer = self.auth.bearer().await?;
-        let result = match send(bearer).await {
+        let result = match send(bearer.clone()).await {
             Err(RemoteCacheRequestError::Unauthorized) => {
-                match self.auth.refresh_after_rejection().await? {
+                match self.auth.refresh_after_rejection(&bearer).await? {
                     Some(rotated) => send(rotated).await,
                     None => Err(RemoteCacheRequestError::Unauthorized),
                 }
@@ -724,38 +726,32 @@ impl RemoteCacheClient {
         let url = self.artifact_url(key)?;
         let idle = self.idle_timeout;
         let provider = self.provider;
+        let browser_login = self.refreshes_on_vercel_rejection();
+        let refused = self.token_refused("remote cache authorization failed");
         let mut retried = false;
         let response = loop {
             let response = self
-                .send_authenticated(
-                    Some(LimitedRequest::Lookup),
-                    "remote cache authorization failed",
-                    |bearer: String| {
-                        let mut request = client
-                            .get(url.clone())
-                            .bearer_auth(bearer)
-                            .header(ACCEPT_ENCODING, STORED_ENCODING);
-                        if provider == RemoteCacheProvider::Lpm {
-                            request = request.header(DOWNLOAD_REDIRECT_HEADER, "1");
-                        }
-                        async move {
-                            let response = tokio::time::timeout(idle, request.send())
-                                .await
-                                .map_err(|_| no_answer("remote cache lookup failed", idle))?
-                                .map_err(|error| {
-                                    RemoteCacheRequestError::from_send(
-                                        "remote cache lookup failed",
-                                        &error,
-                                    )
-                                })?;
-                            if response.status() == StatusCode::UNAUTHORIZED {
-                                Err(RemoteCacheRequestError::Unauthorized)
-                            } else {
-                                Ok(response)
-                            }
-                        }
-                    },
-                )
+                .send_authenticated(Some(LimitedRequest::Lookup), &refused, |bearer: String| {
+                    let mut request = client
+                        .get(url.clone())
+                        .bearer_auth(bearer)
+                        .header(ACCEPT_ENCODING, STORED_ENCODING);
+                    if provider == RemoteCacheProvider::Lpm {
+                        request = request.header(DOWNLOAD_REDIRECT_HEADER, "1");
+                    }
+                    async move {
+                        let response = tokio::time::timeout(idle, request.send())
+                            .await
+                            .map_err(|_| no_answer("remote cache lookup failed", idle))?
+                            .map_err(|error| {
+                                RemoteCacheRequestError::from_send(
+                                    "remote cache lookup failed",
+                                    &error,
+                                )
+                            })?;
+                        answer_or_rejection(response, browser_login, idle).await
+                    }
+                })
                 .await?;
             if response.status() != StatusCode::TOO_MANY_REQUESTS {
                 break response;
@@ -936,46 +932,40 @@ impl RemoteCacheClient {
         let client = http_client()?;
         let url = self.artifact_url(key)?;
         let idle = self.idle_timeout;
+        let browser_login = self.refreshes_on_vercel_rejection();
+        let refused = self.token_refused("remote cache upload was not authorized");
         let mut retried = false;
         loop {
             let response = self
-                .send_authenticated(
-                    Some(LimitedRequest::Upload),
-                    "remote cache upload was not authorized",
-                    |bearer: String| {
-                        let request = upload_request(
-                            client,
-                            &url,
-                            bearer,
-                            artifact,
-                            artifact_len,
-                            digests,
-                            duration_ms,
-                        );
-                        async move {
-                            let (request, progress) = request?;
-                            let response = until_stalled(&progress, idle, request.send())
-                                .await
-                                .ok_or_else(|| {
-                                    RemoteCacheRequestError::Unreachable(format!(
-                                        "remote cache upload stalled: nothing moved for {}",
-                                        format_wait(idle)
-                                    ))
-                                })?
-                                .map_err(|error| {
-                                    RemoteCacheRequestError::from_send(
-                                        "remote cache upload failed",
-                                        &error,
-                                    )
-                                })?;
-                            if response.status() == StatusCode::UNAUTHORIZED {
-                                Err(RemoteCacheRequestError::Unauthorized)
-                            } else {
-                                Ok(response)
-                            }
-                        }
-                    },
-                )
+                .send_authenticated(Some(LimitedRequest::Upload), &refused, |bearer: String| {
+                    let request = upload_request(
+                        client,
+                        &url,
+                        bearer,
+                        artifact,
+                        artifact_len,
+                        digests,
+                        duration_ms,
+                    );
+                    async move {
+                        let (request, progress) = request?;
+                        let response = until_stalled(&progress, idle, request.send())
+                            .await
+                            .ok_or_else(|| {
+                                RemoteCacheRequestError::Unreachable(format!(
+                                    "remote cache upload stalled: nothing moved for {}",
+                                    format_wait(idle)
+                                ))
+                            })?
+                            .map_err(|error| {
+                                RemoteCacheRequestError::from_send(
+                                    "remote cache upload failed",
+                                    &error,
+                                )
+                            })?;
+                        answer_or_rejection(response, browser_login, idle).await
+                    }
+                })
                 .await?;
 
             // A conflict is another upload storing this artifact, which serves
@@ -1500,16 +1490,17 @@ impl RemoteCacheClient {
         let client = http_client()?;
         let url = self.status_url()?;
         let idle = self.idle_timeout;
-        let rejected = match self.auth {
-            RemoteCacheAuth::Static(_) | RemoteCacheAuth::VercelBrowserLogin(_) => {
-                "the remote cache rejected LPM_REMOTE_CACHE_TOKEN (HTTP 401); check that the token is valid and has a cache scope"
-            }
+        let browser_login = self.refreshes_on_vercel_rejection();
+        let rejected = self.token_refused(match self.auth {
             RemoteCacheAuth::Session(_) => {
                 "the remote cache rejected your LPM credentials (HTTP 401); run `lpm login` or check LPM_TOKEN"
             }
-        };
+            RemoteCacheAuth::Static(_) | RemoteCacheAuth::VercelBrowserLogin(_) => {
+                "the remote cache rejected LPM_REMOTE_CACHE_TOKEN (HTTP 401); check that the token is valid and has a cache scope"
+            }
+        });
         let response = self
-            .send_authenticated(None, rejected, |bearer: String| {
+            .send_authenticated(None, &rejected, |bearer: String| {
                 let request = client.get(url.clone()).bearer_auth(bearer);
                 async move {
                     let response = tokio::time::timeout(idle, request.send())
@@ -1521,11 +1512,7 @@ impl RemoteCacheClient {
                                 lpm_http::display_error(&error)
                             ))
                         })?;
-                    if response.status() == StatusCode::UNAUTHORIZED {
-                        Err(RemoteCacheRequestError::Unauthorized)
-                    } else {
-                        Ok(response)
-                    }
+                    answer_or_rejection(response, browser_login, idle).await
                 }
             })
             .await?;
@@ -1556,9 +1543,48 @@ impl RemoteCacheClient {
 /// Read a status or error body of at most `MAX_REMOTE_STATUS_BYTES`, giving
 /// up once it stops arriving for `idle`.
 async fn read_remote_status_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     idle: Duration,
 ) -> Result<serde_json::Value, String> {
+    let bytes = read_remote_status_bytes(response, idle).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("remote cache status returned invalid JSON: {error}"))
+}
+
+/// The cache server's answer, or the token's rejection: HTTP 401, or, for a
+/// Vercel browser login (`browser_login`), Vercel's 403 with `invalidToken`,
+/// which a refresh can get past. Any other 403 comes back as it was, read.
+async fn answer_or_rejection(
+    response: reqwest::Response,
+    browser_login: bool,
+    idle: Duration,
+) -> Result<reqwest::Response, RemoteCacheRequestError> {
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(RemoteCacheRequestError::Unauthorized);
+    }
+    if status != StatusCode::FORBIDDEN || !browser_login {
+        return Ok(response);
+    }
+    let headers = response.headers().clone();
+    let body = read_remote_status_bytes(response, idle)
+        .await
+        .map_err(RemoteCacheRequestError::Message)?;
+    let token_rejected = serde_json::from_slice::<serde_json::Value>(&body)
+        .is_ok_and(|body| body["error"]["invalidToken"].as_bool() == Some(true));
+    if token_rejected {
+        return Err(RemoteCacheRequestError::Unauthorized);
+    }
+    let mut read = http::Response::new(body);
+    *read.status_mut() = status;
+    *read.headers_mut() = headers;
+    Ok(reqwest::Response::from(read))
+}
+
+async fn read_remote_status_bytes(
+    mut response: reqwest::Response,
+    idle: Duration,
+) -> Result<Vec<u8>, String> {
     let limit = MAX_REMOTE_STATUS_BYTES as usize;
     let content_length = response.content_length();
     if content_length.is_some_and(|length| length > MAX_REMOTE_STATUS_BYTES) {
@@ -1580,8 +1606,7 @@ async fn read_remote_status_body(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|error| format!("remote cache status returned invalid JSON: {error}"))
+    Ok(bytes)
 }
 
 fn status_body_too_large() -> String {
@@ -1681,6 +1706,36 @@ impl RemoteCacheClient {
         }
     }
 
+    /// Whether a refresh may follow Vercel's 403 with `invalidToken`, which
+    /// is how it refuses an expired or revoked token: only a browser login
+    /// has anything to refresh.
+    fn refreshes_on_vercel_rejection(&self) -> bool {
+        matches!(self.auth, RemoteCacheAuth::VercelBrowserLogin(_))
+    }
+
+    /// What a token the server still refuses after any refresh is called:
+    /// `lpm_message` for the `lpm` provider, Vercel's own words for Vercel.
+    fn token_refused(&self, lpm_message: &'static str) -> String {
+        match self.provider {
+            RemoteCacheProvider::Lpm => lpm_message.to_string(),
+            RemoteCacheProvider::Vercel => self.vercel_rejection(),
+        }
+    }
+
+    fn vercel_rejection(&self) -> String {
+        if self.credential == STORED_VERCEL_LOGIN {
+            format!(
+                "Vercel rejected {}; run `lpm login --vercel` again",
+                self.credential
+            )
+        } else {
+            format!(
+                "Vercel rejected {}; check that it is valid and hasn't expired",
+                self.credential
+            )
+        }
+    }
+
     /// Vercel's refusals: `{"error": {"code", "message"}}`, with
     /// `invalidToken` set when the token itself is no good.
     fn vercel_refusal(
@@ -1698,10 +1753,8 @@ impl RemoteCacheClient {
             .and_then(serde_json::Value::as_bool)
             == Some(true);
         let credential = self.credential;
-        let detail = if token_rejected && credential == STORED_VERCEL_LOGIN {
-            format!("Vercel rejected {credential}; run `lpm login --vercel` again")
-        } else if token_rejected {
-            format!("Vercel rejected {credential}; check that it is valid and hasn't expired")
+        let detail = if token_rejected {
+            self.vercel_rejection()
         } else if status == StatusCode::PAYMENT_REQUIRED {
             "Vercel Remote Cache needs a payment method for this team; update it in the team's billing settings".to_string()
         } else {
@@ -5648,6 +5701,139 @@ mod tests {
         REMOTE_RUNTIME.block_on(finish_background_work(true));
 
         assert!(!client.limits.uploads_refused());
+        REMOTE_RUNTIME.block_on(server.verify());
+    }
+
+    /// A Vercel client whose browser login, stored in the isolated home,
+    /// holds `access`, refreshed at `server`.
+    fn vercel_browser_client(server: &wiremock::MockServer, access: &str) -> RemoteCacheClient {
+        let fresh_until = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        store_vercel_login(&crate::vercel::StoredLogin::Oauth {
+            access_token: access.into(),
+            expires_at: fresh_until,
+            refresh_token: "vcr_old".into(),
+            client_id: "cl_test".into(),
+            account: vercel_account(None),
+        });
+        RemoteCacheClient {
+            auth: RemoteCacheAuth::VercelBrowserLogin(Arc::new(
+                crate::vercel::oauth::OauthSession::new(server.uri(), access.into(), fresh_until),
+            )),
+            credential: STORED_VERCEL_LOGIN,
+            ..vercel_test_client(server, Some("acme"))
+        }
+    }
+
+    async fn vercel_token_endpoint(server: &wiremock::MockServer, access: &str) {
+        wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": access,
+                    "refresh_token": "vcr_new",
+                    "expires_in": 3600,
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    fn token_requests(requests: &[wiremock::Request]) -> usize {
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/login/oauth/token")
+            .count()
+    }
+
+    #[test]
+    fn a_browser_login_vercel_calls_invalid_is_refreshed_and_the_lookup_sent_again() {
+        let _env = vercel_env(&[]);
+        let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+        REMOTE_RUNTIME.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::header(
+                "authorization",
+                "Bearer vca_old",
+            ))
+            .respond_with(vercel_refusal_body("forbidden", true))
+            .expect(1)
+            .mount(&server)
+            .await;
+            wiremock::Mock::given(wiremock::matchers::header(
+                "authorization",
+                "Bearer vca_new",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+            vercel_token_endpoint(&server, "vca_new").await;
+        });
+        let client = vercel_browser_client(&server, "vca_old");
+
+        let restored =
+            REMOTE_RUNTIME.block_on(client.clone().fetch_verified_artifact("a".repeat(64)));
+
+        assert!(matches!(restored, Ok(None)), "{:?}", restored.err());
+        assert!(!client.limits.lookups_refused());
+        let requests = REMOTE_RUNTIME.block_on(server.received_requests()).unwrap();
+        assert_eq!(token_requests(&requests), 1);
+        REMOTE_RUNTIME.block_on(server.verify());
+    }
+
+    #[test]
+    fn a_browser_login_s_team_refusal_is_reported_without_a_refresh() {
+        let _env = vercel_env(&[]);
+        let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+        REMOTE_RUNTIME.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path_regex("^/v8/"))
+                .respond_with(vercel_refusal_body("forbidden", false))
+                .expect(1)
+                .mount(&server)
+                .await;
+            vercel_token_endpoint(&server, "vca_new").await;
+        });
+        let client = vercel_browser_client(&server, "vca_old");
+
+        let status = REMOTE_RUNTIME.block_on(client.clone().fetch_status_async());
+
+        assert_eq!(
+            status.err().as_deref(),
+            Some(
+                "Vercel refused your `lpm login --vercel` login access to team acme's remote cache; check the team and the token's scope"
+            )
+        );
+        let requests = REMOTE_RUNTIME.block_on(server.received_requests()).unwrap();
+        assert_eq!(token_requests(&requests), 0);
+    }
+
+    #[test]
+    fn a_browser_login_vercel_still_refuses_after_a_refresh_names_the_login() {
+        let _env = vercel_env(&[]);
+        let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+        REMOTE_RUNTIME.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path_regex("^/v8/"))
+                .respond_with(vercel_refusal_body("forbidden", true))
+                .expect(2)
+                .mount(&server)
+                .await;
+            vercel_token_endpoint(&server, "vca_new").await;
+        });
+        let client = vercel_browser_client(&server, "vca_old");
+
+        let restored =
+            REMOTE_RUNTIME.block_on(client.clone().fetch_verified_artifact("a".repeat(64)));
+
+        assert_eq!(
+            restored.err().as_deref(),
+            Some(
+                "Vercel rejected your `lpm login --vercel` login; run `lpm login --vercel` again; skipping the remote cache for the rest of this run"
+            )
+        );
+        assert!(client.limits.lookups_refused());
         REMOTE_RUNTIME.block_on(server.verify());
     }
 }

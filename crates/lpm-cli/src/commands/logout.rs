@@ -19,23 +19,34 @@ pub(crate) struct LogoutTargets<'a> {
 /// revoked first, which ends its access tokens too; revoking is best effort,
 /// and the local login goes either way.
 pub(crate) async fn revoke_and_clear_vercel_login(json_output: bool) -> Result<(), String> {
-    if let Ok(Some((
-        crate::vercel::StoredLogin::Oauth {
-            refresh_token,
-            client_id,
-            ..
-        },
-        _,
-    ))) = crate::vercel::stored_login()
-        && let Err(error) =
-            crate::vercel::oauth::revoke(crate::vercel::API, &client_id, &refresh_token).await
-        && !json_output
-    {
-        install_ui::warn_untrusted(&format!(
-            "{error}; revoke LPM's access in your Vercel account settings"
-        ));
-    }
-    lpm_auth::clear_vercel_login()
+    revoke_and_clear_vercel_login_at(crate::vercel::API, json_output).await
+}
+
+/// Revokes at `api`, under the login lock, so a refresh in flight finishes
+/// first and its rotated token is the one revoked and cleared.
+pub(crate) async fn revoke_and_clear_vercel_login_at(
+    api: &str,
+    json_output: bool,
+) -> Result<(), String> {
+    crate::vercel::with_login_lock(async {
+        if let Ok(Some((
+            crate::vercel::StoredLogin::Oauth {
+                refresh_token,
+                client_id,
+                ..
+            },
+            _,
+        ))) = crate::vercel::stored_login()
+            && let Err(error) = crate::vercel::oauth::revoke(api, &client_id, &refresh_token).await
+            && !json_output
+        {
+            install_ui::warn_untrusted(&format!(
+                "{error}; revoke LPM's access in your Vercel account settings"
+            ));
+        }
+        lpm_auth::clear_vercel_login()
+    })
+    .await
 }
 
 pub async fn run(

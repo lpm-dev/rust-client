@@ -124,6 +124,20 @@ pub(crate) fn stored_login() -> Result<Option<(StoredLogin, AuthStorageBackend)>
         })
 }
 
+/// Runs `change` under the lock every refresh of a browser login holds while
+/// it reads, refreshes, and stores the login, so a refresh in flight can't
+/// store its login back over a logout or a newer login.
+pub(crate) async fn with_login_lock<T>(
+    change: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let lock = lpm_auth::vercel_login_lock_path()?;
+    lpm_common::paths::with_exclusive_lock_async(lock, async {
+        Ok::<_, lpm_common::LpmError>(change.await)
+    })
+    .await
+    .map_err(|error| format!("failed to lock the Vercel login: {error}"))?
+}
+
 pub(crate) fn store_login(login: &StoredLogin) -> Result<AuthStorageBackend, String> {
     let serialized = serde_json::to_string(login)
         .map_err(|error| format!("failed to encode the Vercel login: {error}"))?;

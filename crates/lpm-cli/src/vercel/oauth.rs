@@ -3,7 +3,6 @@
 //! lasts an hour and whose refresh token works once.
 
 use super::{StoredLogin, client, read_capped};
-use lpm_common::LpmError;
 use secrecy::{ExposeSecret, SecretString};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -296,12 +295,18 @@ impl OauthSession {
         Ok(token)
     }
 
-    /// A new access token after Vercel refused `current`, unless another
-    /// process already replaced it.
-    pub(crate) async fn refresh_after_rejection(&self) -> Result<Option<String>, String> {
+    /// A new access token after Vercel refused `rejected`, the one a request
+    /// sent. A request refused alongside it finds it already replaced, here
+    /// or by another process, and takes the replacement.
+    pub(crate) async fn refresh_after_rejection(
+        &self,
+        rejected: &str,
+    ) -> Result<Option<String>, String> {
         let mut current = self.current.lock().await;
-        let rejected = current.0.expose_secret().to_owned();
-        let (token, expires_at) = refresh_stored(&self.base, Some(&rejected)).await?;
+        if current.0.expose_secret() != rejected {
+            return Ok(Some(current.0.expose_secret().to_owned()));
+        }
+        let (token, expires_at) = refresh_stored(&self.base, Some(rejected)).await?;
         *current = (SecretString::from(token.clone()), expires_at);
         Ok(Some(token))
     }
@@ -311,12 +316,7 @@ impl OauthSession {
 /// under the login lock unless another process already did so meanwhile.
 /// An access token Vercel `rejected` is refreshed however long it has left.
 async fn refresh_stored(base: &str, rejected: Option<&str>) -> Result<(String, u64), String> {
-    let lock = lpm_auth::vercel_login_lock_path()?;
-    lpm_common::paths::with_exclusive_lock_async(lock, async {
-        Ok::<_, LpmError>(refresh_stored_locked(base, rejected).await)
-    })
-    .await
-    .map_err(|error| format!("failed to lock the Vercel login: {error}"))?
+    super::with_login_lock(refresh_stored_locked(base, rejected)).await
 }
 
 async fn refresh_stored_locked(
@@ -632,13 +632,81 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .block_on(session.refresh_after_rejection())
+                .block_on(session.refresh_after_rejection("vca_peer"))
                 .unwrap()
                 .as_deref(),
             Some("vca_mine"),
             "a token Vercel refused is refreshed however long it has left"
         );
         assert_eq!(stored_tokens(), ("vca_mine".into(), "vcr_mine".into()));
+    }
+
+    #[test]
+    fn requests_refused_together_refresh_the_token_they_sent_once() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, asked) = runtime.block_on(token_endpoint(vec![granted("vca_new", "vcr_new")]));
+        store_oauth("vca_old", now() + 3600, "vcr_old");
+        let session = OauthSession::new(server.uri(), "vca_old".into(), now() + 3600);
+
+        let (first, second) = runtime.block_on(async {
+            tokio::join!(
+                session.refresh_after_rejection("vca_old"),
+                session.refresh_after_rejection("vca_old")
+            )
+        });
+
+        assert_eq!(first.unwrap().as_deref(), Some("vca_new"));
+        assert_eq!(second.unwrap().as_deref(), Some("vca_new"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(stored_tokens(), ("vca_new".into(), "vcr_new".into()));
+    }
+
+    #[test]
+    fn a_logout_waits_for_a_refresh_in_flight_and_revokes_what_it_stored() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, _) = runtime.block_on(token_endpoint(vec![
+            granted("vca_new", "vcr_new").set_delay(Duration::from_millis(500)),
+        ]));
+        runtime.block_on(
+            wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token/revoke"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server),
+        );
+        store_oauth("vca_old", now() + 30, "vcr_old");
+        let session = Arc::new(OauthSession::new(
+            server.uri(),
+            "vca_old".into(),
+            now() + 30,
+        ));
+
+        let refreshing = {
+            let session = Arc::clone(&session);
+            runtime.spawn(async move { session.bearer().await })
+        };
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::commands::logout::revoke_and_clear_vercel_login_at(&server.uri(), true)
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(runtime.block_on(refreshing).unwrap().unwrap(), "vca_new");
+        assert!(
+            stored_login().unwrap().is_none(),
+            "the refresh can't undo the logout"
+        );
+        let revoked = runtime
+            .block_on(server.received_requests())
+            .unwrap()
+            .into_iter()
+            .find(|request| request.url.path() == "/login/oauth/token/revoke")
+            .expect("the logout revoked the login");
+        assert!(
+            String::from_utf8_lossy(&revoked.body).contains("token=vcr_new"),
+            "the rotated refresh token is the one revoked"
+        );
     }
 
     #[test]

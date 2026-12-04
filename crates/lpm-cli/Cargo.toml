@@ -63,6 +63,7 @@ cvss = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 reqwest = { workspace = true }
+http = { workspace = true }
 httpdate = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
