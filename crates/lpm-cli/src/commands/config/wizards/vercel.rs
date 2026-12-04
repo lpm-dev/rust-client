@@ -89,6 +89,23 @@ pub(in crate::commands::config) fn write_project_cache(
     .map_err(|error| LpmError::ProjectFile(format!("failed to update lpm.json: {error}")))
 }
 
+/// The Integrations menu's hint for the current directory. An lpm.json it
+/// can't read shows here, and fails only once this item is chosen, so the
+/// other integrations stay reachable.
+pub(in crate::commands::config) fn project_cache_summary() -> String {
+    match std::env::current_dir() {
+        Ok(dir) => project_cache_summary_in(&dir),
+        Err(_) => "the current directory can't be read".into(),
+    }
+}
+
+fn project_cache_summary_in(dir: &Path) -> String {
+    match read_project_cache(dir) {
+        Ok(project) => format_project_cache(&project),
+        Err(_) => "lpm.json can't be read".into(),
+    }
+}
+
 /// Where the Vercel credential remote cache requests would send comes from.
 fn login_summary() -> String {
     for variable in ["TURBO_TOKEN", "VERCEL_ARTIFACTS_TOKEN"] {
@@ -266,6 +283,20 @@ mod tests {
         assert_eq!(
             format_project_cache(&ProjectCache::NotAProject),
             "not in a project"
+        );
+    }
+
+    #[test]
+    fn an_lpm_json_that_cant_be_read_is_a_hint_not_a_menu_failure() {
+        let dir = project(Some("{ not json"));
+
+        assert_eq!(
+            project_cache_summary_in(dir.path()),
+            "lpm.json can't be read"
+        );
+        assert_eq!(
+            project_cache_summary_in(project(None).path()),
+            "this project: off"
         );
     }
 

@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// LPM's "Sign in with Vercel" app.
-// Blocked: Vercel's Remote Cache permission for "Sign in with Vercel" apps is in private beta; set LPM's app's client ID once Vercel grants it.
+// Blocked: Vercel's Remote Cache permission for "Sign in with Vercel" apps is in private beta. Tracked at https://github.com/lpm-dev/rust-client/issues/1470.
 const CLIENT_ID: Option<&str> = None;
 /// The client ID of another "Sign in with Vercel" app, to try the browser
 /// login before LPM's own app has one.
@@ -22,6 +22,8 @@ const REFRESH_AHEAD_SECONDS: u64 = 5 * 60;
 const DEFAULT_EXPIRY: Duration = Duration::from_secs(600);
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+/// An `interval` of 0 would ask for the tokens in a tight loop.
+const MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CODE_EXPIRED: &str =
     "the login code expired before it was approved; run `lpm login --vercel` again";
 
@@ -83,15 +85,24 @@ pub(crate) async fn start_device_login(base: &str, client_id: &str) -> Result<De
     };
     let seconds =
         |name: &str, default: Duration| body[name].as_u64().map_or(default, Duration::from_secs);
+    // The address is opened in the browser, so only a web page will do.
+    let page = |uri: String| {
+        if crate::release_lookup::accept_override(&uri) {
+            Ok(uri)
+        } else {
+            Err("Vercel's login answer names a page that isn't an HTTPS address".to_string())
+        }
+    };
     Ok(DeviceLogin {
         device_code: SecretString::from(field("device_code")?),
         user_code: field("user_code")?,
-        verification_uri: field("verification_uri")?,
+        verification_uri: page(field("verification_uri")?)?,
         verification_uri_complete: body["verification_uri_complete"]
             .as_str()
-            .map(ToOwned::to_owned),
+            .map(|uri| page(uri.to_owned()))
+            .transpose()?,
         expires_in: seconds("expires_in", DEFAULT_EXPIRY),
-        interval: seconds("interval", DEFAULT_INTERVAL),
+        interval: seconds("interval", DEFAULT_INTERVAL).max(MIN_INTERVAL),
     })
 }
 
@@ -323,6 +334,16 @@ async fn refresh_stored_locked(
     base: &str,
     rejected: Option<&str>,
 ) -> Result<(String, u64), String> {
+    refresh_stored_locked_with(base, rejected, super::store_login).await
+}
+
+/// A refresh spends the stored refresh token, so its new tokens are this
+/// run's even when `store` fails to save them for the next run.
+async fn refresh_stored_locked_with(
+    base: &str,
+    rejected: Option<&str>,
+    store: impl FnOnce(&StoredLogin) -> Result<lpm_auth::AuthStorageBackend, String>,
+) -> Result<(String, u64), String> {
     let Some((
         StoredLogin::Oauth {
             access_token,
@@ -348,13 +369,18 @@ async fn refresh_stored_locked(
             }
             RefreshError::Failed(message) => message,
         })?;
-    super::store_login(&StoredLogin::Oauth {
+    let refreshed = StoredLogin::Oauth {
         access_token: tokens.access_token.clone(),
         expires_at: tokens.expires_at,
         refresh_token: tokens.refresh_token.unwrap_or(refresh_token),
         client_id,
         account,
-    })?;
+    };
+    if let Err(error) = store(&refreshed) {
+        crate::install_ui::warn_untrusted(&format!(
+            "the refreshed Vercel login couldn't be saved ({error}); this run goes on with it, and the next needs `lpm login --vercel` again"
+        ));
+    }
     Ok((tokens.access_token, tokens.expires_at))
 }
 
@@ -706,6 +732,63 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&revoked.body).contains("token=vcr_new"),
             "the rotated refresh token is the one revoked"
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_cant_be_saved_still_gives_this_run_its_new_token() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, _) = runtime.block_on(token_endpoint(vec![granted("vca_new", "vcr_new")]));
+        store_oauth("vca_old", now(), "vcr_old");
+
+        let refreshed = runtime.block_on(refresh_stored_locked_with(&server.uri(), None, |_| {
+            Err("the keychain is locked".into())
+        }));
+
+        assert_eq!(refreshed.unwrap().0, "vca_new");
+    }
+
+    #[tokio::test]
+    async fn a_device_login_opens_only_a_web_page_and_asks_at_most_once_a_second() {
+        let answer = |uri: &str, interval: u64| {
+            serde_json::json!({
+                "device_code": "device-code",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": uri,
+                "expires_in": 900,
+                "interval": interval,
+            })
+        };
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/login/oauth/device-authorization",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(answer("https://vercel.com/device", 0)),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/login/oauth/device-authorization",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(answer("file:///etc/passwd", 5)),
+        )
+        .mount(&server)
+        .await;
+
+        let login = start_device_login(&server.uri(), "cl_test").await.unwrap();
+        assert_eq!(login.interval, Duration::from_secs(1));
+
+        assert_eq!(
+            start_device_login(&server.uri(), "cl_test")
+                .await
+                .err()
+                .as_deref(),
+            Some("Vercel's login answer names a page that isn't an HTTPS address")
         );
     }
 

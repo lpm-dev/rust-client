@@ -74,7 +74,13 @@ pub async fn run_vercel(token: Option<String>, json_output: bool) -> Result<(), 
 
     let base = vercel::api_base().map_err(LpmError::Config)?;
     let interactive = !json_output && std::io::stdin().is_terminal();
-    let path = vercel_login_path(token, interactive, &base, vercel::oauth::client_id())?;
+    let path = vercel_login_path(
+        token,
+        interactive,
+        &base,
+        vercel::oauth::client_id(),
+        cfg!(debug_assertions),
+    )?;
     let (login, described) = match path {
         VercelLoginPath::Token(token) => vercel_token_login(&base, token).await?,
         VercelLoginPath::Browser(client_id) => vercel_browser_login(&base, &client_id).await?,
@@ -156,15 +162,24 @@ enum VercelLoginPath {
     Paste,
 }
 
-/// Without `--token`, a terminal logs in on vercel.com, so the token it gets
-/// is for Vercel's own API; an `LPM_VERCEL_API_URL` override takes a token
-/// only from `--token`.
+/// The login LPM stores goes only to Vercel's own API, so it checks the
+/// token there; only a debug build, for tests (`allow_override`), checks one
+/// with an `LPM_VERCEL_API_URL` override, and only one from `--token`, since
+/// a terminal without one logs in on vercel.com.
 fn vercel_login_path(
     token: Option<String>,
     interactive: bool,
     base: &str,
     client_id: Option<String>,
+    allow_override: bool,
 ) -> Result<VercelLoginPath, LpmError> {
+    let overridden = base != crate::vercel::API;
+    if overridden && !allow_override {
+        return Err(LpmError::Config(format!(
+            "{} is set, and LPM checks the Vercel token it stores only with Vercel's own API; unset it to log in, or set TURBO_TOKEN for that endpoint instead",
+            crate::vercel::API_OVERRIDE
+        )));
+    }
     if let Some(token) = token {
         return Ok(VercelLoginPath::Token(token));
     }
@@ -174,7 +189,7 @@ fn vercel_login_path(
             message: "pass a Vercel access token with `--token`, or set TURBO_TOKEN instead of storing one".to_string(),
         });
     }
-    if base != crate::vercel::API {
+    if overridden {
         return Err(LpmError::Usage {
             kind: lpm_common::UsageKind::MissingRequiredArgument,
             message: format!(
@@ -767,11 +782,11 @@ mod tests {
     fn a_vercel_api_override_takes_a_token_only_from_the_command_line() {
         let override_api = "http://127.0.0.1:4010";
         assert_eq!(
-            vercel_login_path(Some("vcp".into()), true, override_api, None).unwrap(),
+            vercel_login_path(Some("vcp".into()), true, override_api, None, true).unwrap(),
             VercelLoginPath::Token("vcp".into())
         );
         for client_id in [None, Some("cl_app".to_string())] {
-            let error = vercel_login_path(None, true, override_api, client_id).unwrap_err();
+            let error = vercel_login_path(None, true, override_api, client_id, true).unwrap_err();
             assert!(
                 error.to_string().contains(
                     "LPM_VERCEL_API_URL points away from Vercel's API; pass that API's token with `--token`"
@@ -782,18 +797,36 @@ mod tests {
     }
 
     #[test]
+    fn a_release_build_checks_and_stores_a_vercel_token_only_with_vercel_itself() {
+        let error = vercel_login_path(
+            Some("vcp".into()),
+            false,
+            "https://attacker.example",
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "LPM_VERCEL_API_URL is set, and LPM checks the Vercel token it stores only with Vercel's own API"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_terminal_without_a_token_logs_in_on_vercel_and_a_script_must_pass_one() {
         let api = crate::vercel::API;
         assert_eq!(
-            vercel_login_path(None, true, api, None).unwrap(),
+            vercel_login_path(None, true, api, None, false).unwrap(),
             VercelLoginPath::Paste
         );
         assert_eq!(
-            vercel_login_path(None, true, api, Some("cl_app".into())).unwrap(),
+            vercel_login_path(None, true, api, Some("cl_app".into()), false).unwrap(),
             VercelLoginPath::Browser("cl_app".into())
         );
         assert!(
-            vercel_login_path(None, false, api, Some("cl_app".into()))
+            vercel_login_path(None, false, api, Some("cl_app".into()), false)
                 .unwrap_err()
                 .to_string()
                 .contains("pass a Vercel access token with `--token`")

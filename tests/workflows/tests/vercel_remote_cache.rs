@@ -305,6 +305,13 @@ async fn cache_status_json_names_vercel_its_team_and_a_read_only_token() {
     assert_eq!(remote["status"], serde_json::json!("enabled"));
     assert_eq!(remote["read_only"], serde_json::json!(true));
     assert_eq!(remote["error"], serde_json::Value::Null);
+    insta::with_settings!({
+        filters => vec![(r"http://127\.0\.0\.1:\d+", "[VERCEL_API]")],
+    }, {
+        insta::assert_json_snapshot!("vercel_cache_status", envelope, {
+            ".local" => "[local]",
+        });
+    });
 }
 
 #[tokio::test]
@@ -332,15 +339,21 @@ async fn cache_status_says_which_team_vercel_refused_the_token() {
     );
 }
 
-#[test]
-fn a_vercel_project_without_a_vercel_token_says_how_to_give_it_one() {
+#[tokio::test]
+async fn a_vercel_project_without_a_vercel_token_says_how_to_give_it_one() {
+    let (server, _cache) = vercel_api().await;
     let project = vercel_project();
 
-    let output = lpm(&project)
+    let output = on_vercel(&project, &server)
         .env("LPM_REMOTE_CACHE_TOKEN", "lpm_token_never_sent_to_vercel")
         .args(["--json", "cache", "status"])
         .output()
         .unwrap();
+
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "LPM_REMOTE_CACHE_TOKEN never goes to Vercel"
+    );
 
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["remote"]["provider"], serde_json::json!("vercel"));
@@ -544,9 +557,8 @@ async fn whoami_lists_the_vercel_credential_remote_cache_requests_would_send() {
         .unwrap();
     assert!(login.status.success(), "{}", output_text(&login));
     let stored = integrations(None);
-    assert_eq!(stored[0]["name"], serde_json::json!("vercel.com"));
-    assert_eq!(
-        stored[0]["status"],
-        serde_json::json!("ada (access token, team acme)")
-    );
+    insta::assert_json_snapshot!("whoami_vercel_integration", stored, {
+        "[].storage_backend" => "[backend]",
+        "[].storage_degraded" => "[degraded]",
+    });
 }

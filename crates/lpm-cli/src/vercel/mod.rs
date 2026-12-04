@@ -193,24 +193,10 @@ pub(crate) async fn describe_token(base: &str, token: &str) -> Result<TokenDescr
         .as_str()
         .ok_or_else(|| ApiError::Refused("Vercel's account answer has no username".into()))?
         .to_owned();
-    let teams: Vec<Team> = get_json(base, "/v2/teams?limit=100", token).await?["teams"]
-        .as_array()
-        .map(|teams| {
-            teams
-                .iter()
-                .filter(|team| team["limited"].as_bool() != Some(true))
-                .filter_map(|team| {
-                    Some(Team {
-                        id: team["id"].as_str()?.to_owned(),
-                        slug: team["slug"].as_str()?.to_owned(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let teams = list_teams(base, token).await?;
     // A browser login's token has no token record to read; it reaches every
     // team the user granted.
-    let scoped_team = get_json(base, "/v5/user/tokens/current", token)
+    let scoped_id = get_json(base, "/v5/user/tokens/current", token)
         .await
         .ok()
         .and_then(|current| {
@@ -220,8 +206,14 @@ pub(crate) async fn describe_token(base: &str, token: &str) -> Result<TokenDescr
                 .find(|scope| scope["type"] == "team")?["teamId"]
                 .as_str()
                 .map(ToOwned::to_owned)
-        })
-        .and_then(|team_id| teams.iter().find(|team| team.id == team_id).cloned());
+        });
+    let scoped_team = match scoped_id {
+        Some(id) => Some(match teams.iter().find(|team| team.id == id) {
+            Some(team) => team.clone(),
+            None => scoped_team_outside_the_list(base, token, id).await,
+        }),
+        None => None,
+    };
     let status_path = match &scoped_team {
         Some(team) => format!("/v8/artifacts/status?teamId={}", team.id),
         None => "/v8/artifacts/status".to_string(),
@@ -236,6 +228,52 @@ pub(crate) async fn describe_token(base: &str, token: &str) -> Result<TokenDescr
         teams,
         remote_cache,
     })
+}
+
+/// The most pages of 100 teams `describe_token` reads.
+const MAX_TEAM_PAGES: usize = 20;
+
+/// The teams the token can use fully, every page of them: Vercel marks one
+/// it can't, such as a SAML team without a fresh sign-in, `limited`.
+async fn list_teams(base: &str, token: &str) -> Result<Vec<Team>, ApiError> {
+    let mut teams = Vec::new();
+    let mut until: Option<u64> = None;
+    for _ in 0..MAX_TEAM_PAGES {
+        let path = match until {
+            Some(until) => format!("/v2/teams?limit=100&until={until}"),
+            None => "/v2/teams?limit=100".to_string(),
+        };
+        let page = get_json(base, &path, token).await?;
+        let listed = page["teams"].as_array().map_or(&[][..], Vec::as_slice);
+        teams.extend(
+            listed
+                .iter()
+                .filter(|team| team["limited"].as_bool() != Some(true))
+                .filter_map(|team| {
+                    Some(Team {
+                        id: team["id"].as_str()?.to_owned(),
+                        slug: team["slug"].as_str()?.to_owned(),
+                    })
+                }),
+        );
+        match page["pagination"]["next"].as_u64() {
+            Some(next) if !listed.is_empty() => until = Some(next),
+            _ => break,
+        }
+    }
+    Ok(teams)
+}
+
+/// The team a token is scoped to that its team list leaves out, as it does a
+/// `limited` one. Its ID is what requests name it by; a slug Vercel won't
+/// give stands in as the ID.
+async fn scoped_team_outside_the_list(base: &str, token: &str, id: String) -> Team {
+    let slug = get_json(base, &format!("/v2/teams/{id}"), token)
+        .await
+        .ok()
+        .and_then(|team| team["slug"].as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| id.clone());
+    Team { id, slug }
 }
 
 async fn get_json(base: &str, path: &str, token: &str) -> Result<serde_json::Value, ApiError> {
@@ -377,6 +415,71 @@ mod tests {
         assert_eq!(described.scoped_team, Some(acme.clone()));
         assert_eq!(described.teams, vec![acme]);
         assert_eq!(described.remote_cache.as_deref(), Some("enabled"));
+    }
+
+    #[tokio::test]
+    async fn every_page_of_teams_is_read_and_a_scoped_team_outside_them_is_looked_up() {
+        let server = wiremock::MockServer::start().await;
+        let answer = |route: &'static str, body: serde_json::Value| {
+            wiremock::Mock::given(wiremock::matchers::path(route))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+        };
+        answer(
+            "/v2/user",
+            serde_json::json!({ "user": { "username": "ada" } }),
+        )
+        .mount(&server)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/v2/teams"))
+            .and(wiremock::matchers::query_param("until", "42"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "teams": [{ "id": "team_2", "slug": "second" }],
+                    "pagination": { "next": null },
+                })),
+            )
+            .mount(&server)
+            .await;
+        answer(
+            "/v2/teams",
+            serde_json::json!({
+                "teams": [
+                    { "id": "team_1", "slug": "first" },
+                    { "id": "team_saml", "slug": "saml", "limited": true },
+                ],
+                "pagination": { "next": 42 },
+            }),
+        )
+        .mount(&server)
+        .await;
+        answer(
+            "/v5/user/tokens/current",
+            serde_json::json!({ "token": { "scopes": [{ "type": "team", "teamId": "team_saml" }] } }),
+        )
+        .mount(&server)
+        .await;
+        answer(
+            "/v2/teams/team_saml",
+            serde_json::json!({ "id": "team_saml", "slug": "saml" }),
+        )
+        .mount(&server)
+        .await;
+
+        let described = describe_token(&server.uri(), "vcp_token").await.unwrap();
+
+        let slugs: Vec<_> = described
+            .teams
+            .iter()
+            .map(|team| team.slug.as_str())
+            .collect();
+        assert_eq!(slugs, ["first", "second"]);
+        assert_eq!(
+            described.scoped_team,
+            Some(Team {
+                id: "team_saml".into(),
+                slug: "saml".into()
+            })
+        );
     }
 
     #[tokio::test]

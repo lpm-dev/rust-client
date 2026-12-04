@@ -1,0 +1,21 @@
+---
+source: tests/workflows/tests/vercel_remote_cache.rs
+expression: envelope
+---
+{
+  "success": true,
+  "local": "[local]",
+  "remote": {
+    "enabled": true,
+    "provider": "vercel",
+    "url": "[VERCEL_API]/v8",
+    "team": "team_workflow0000000000000000",
+    "status": "enabled",
+    "read_only": true,
+    "usage_bytes": null,
+    "usage": null,
+    "limit_bytes": null,
+    "limit": null,
+    "error": null
+  }
+}
