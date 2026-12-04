@@ -201,16 +201,21 @@ mod tty {
         );
 
         assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
-        assert!(
-            session.transcript.contains("confirmation_required")
-                && session.transcript.contains("`--yes`"),
-            "{}",
-            session.transcript
+        let envelope: serde_json::Value = serde_json::from_str(session.transcript.trim())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the terminal must show the JSON error alone ({error}):\n{}",
+                    session.transcript
+                )
+            });
+        assert_eq!(
+            envelope["error_code"], "confirmation_required",
+            "{envelope}"
         );
+        let help = envelope["error"]["help"].as_str().unwrap_or_default();
         assert!(
-            !session.transcript.contains("Type 'y' to approve"),
-            "{}",
-            session.transcript
+            help.contains("without `--json`") && help.contains("`--yes`"),
+            "{envelope}"
         );
         assert!(!asked_about_the_code(&server).await);
     }
@@ -227,7 +232,7 @@ mod tty {
             ..PtyOptions::default()
         };
 
-        let (session, _) = run_in_pty_with(
+        let (session, stdout) = run_in_pty_with(
             project.path(),
             lpm_home.path(),
             &["env", "pair", PAIRING_CODE],
@@ -236,6 +241,11 @@ mod tty {
         );
 
         assert_eq!(session.status.code(), Some(1), "{}", session.transcript);
+        let stdout = stdout.unwrap_or_default();
+        assert!(
+            stdout.is_empty(),
+            "a declined pair prints nothing to stdout: {stdout}"
+        );
         for shown in [
             "Browser key fingerprint",
             "Verify the dashboard shows the same number",
