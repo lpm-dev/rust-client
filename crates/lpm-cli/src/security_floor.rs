@@ -496,13 +496,17 @@ pub fn reject_firewall_policy_save(
     reject_looser_firewall_policy_write(global, requested)
 }
 
-/// Refuses `requested`, the profile installs run once `lpm config set` writes
-/// a `[firewall.npm.policies]` key, as [`reject_firewall_policy_save`] refuses
-/// an editor save, but at the mode installs run now, which the key leaves
-/// alone.
+/// Refuses the profiles `lpm config set` or `lpm config delete` leaves once it
+/// writes or removes a `[firewall.npm.policies]` key, as
+/// [`reject_firewall_policy_save`] refuses an editor save, but at the mode
+/// installs run now, which the key leaves alone. `requested` is the profile
+/// installs run and `local_requested` the same table over the local posture,
+/// which is what gets signed: each is measured against what it replaces, so
+/// a managed action in `requested` never counts against the local posture.
 pub fn reject_firewall_policy_set(
     global: &GlobalConfig,
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    local_requested: &lpm_registry::client::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
     let effective = crate::security_approval::load_effective_authorized_posture()?;
     let installs_mode = installs_firewall_mode(global, &effective)?;
@@ -510,7 +514,32 @@ pub fn reject_firewall_policy_set(
         requested,
         installs_mode,
     )?;
-    reject_looser_firewall_policy_write_at(global, requested, installs_mode)
+    if !force_security_floor_enabled(global) {
+        return Ok(());
+    }
+    let enforced = crate::npm_firewall_config::enforced_policy_profile(global, &effective)?;
+    reject_policy_below_floors(
+        installs_mode,
+        requested,
+        &[PolicyFloor {
+            mode: installs_mode,
+            profile: &enforced,
+            source: PolicyFloorSource::Enforced,
+        }],
+        |_| true,
+    )?;
+    let local = crate::security_approval::load_authorized_posture()?;
+    let local_mode = local.firewall_mode();
+    reject_policy_below_floors(
+        local_mode,
+        local_requested,
+        &[PolicyFloor {
+            mode: local_mode,
+            profile: &local.firewall_policy_profile(),
+            source: PolicyFloorSource::ApprovedPosture,
+        }],
+        |_| true,
+    )
 }
 
 /// Refuses a `[firewall.npm.policies]` profile the firewall editor saves, and
@@ -525,18 +554,6 @@ pub fn reject_looser_firewall_policy_write(
     global: &GlobalConfig,
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
-    reject_looser_firewall_policy_write_at(
-        global,
-        requested,
-        crate::npm_firewall_config::NpmFirewallMode::Enforce,
-    )
-}
-
-fn reject_looser_firewall_policy_write_at(
-    global: &GlobalConfig,
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
-    requested_mode: crate::npm_firewall_config::NpmFirewallMode,
-) -> Result<(), LpmError> {
     if !force_security_floor_enabled(global) {
         return Ok(());
     }
@@ -546,7 +563,7 @@ fn reject_looser_firewall_policy_write_at(
     let local = crate::security_approval::load_authorized_posture()?;
     let local_profile = local.firewall_policy_profile();
     reject_policy_below_floors(
-        requested_mode,
+        crate::npm_firewall_config::NpmFirewallMode::Enforce,
         requested,
         &[
             PolicyFloor {

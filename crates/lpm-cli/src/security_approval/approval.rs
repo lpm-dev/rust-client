@@ -960,9 +960,11 @@ pub fn authorize_persistent_npm_firewall_mode(
 }
 
 /// The keys a save of `requested`, run at `requested_mode`, loosens against
-/// the effective approved profile, compared as installs compare them. Where a
-/// managed security policy holds one, the save is refused, naming the policy,
-/// and the attempt is recorded.
+/// the effective approved profile, compared as installs compare them. A
+/// managed profile is compared at `enforce` whatever the mode: a saved request
+/// outlives the mode it was saved at, and the managed profile binds whenever
+/// the firewall runs. Where a managed security policy holds one, the save is
+/// refused, naming the policy, and the attempt is recorded.
 fn loosenings_a_managed_policy_allows(
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
     requested_mode: crate::npm_firewall_config::NpmFirewallMode,
@@ -972,11 +974,16 @@ fn loosenings_a_managed_policy_allows(
         effective.sources.firewall_policies,
         PostureSourceKind::ManagedPolicy
     );
-    let (requested_mode, approved_mode) = crate::npm_firewall_config::policy_comparison_modes(
-        requested_mode,
-        effective.posture.firewall_mode(),
-        policies_managed,
-    );
+    let (requested_mode, approved_mode) = if policies_managed {
+        let enforce = crate::npm_firewall_config::NpmFirewallMode::Enforce;
+        (enforce, enforce)
+    } else {
+        crate::npm_firewall_config::policy_comparison_modes(
+            requested_mode,
+            effective.posture.firewall_mode(),
+            false,
+        )
+    };
     let weakened = crate::npm_firewall_config::loosened_firewall_policies(
         requested_mode,
         requested,
@@ -1133,7 +1140,16 @@ fn authorize_persistent_firewall_policy_change(
         )?;
     }
 
-    let policies = crate::npm_firewall_config::policy_profile_overrides(change.local_requested);
+    let signed = if change.sets_enforce {
+        *change.local_requested
+    } else {
+        approved_part_of(
+            change.local_requested,
+            &posture.firewall_policy_profile(),
+            &weakened,
+        )
+    };
+    let policies = crate::npm_firewall_config::policy_profile_overrides(&signed);
     let mode_unchanged = !change.sets_enforce || posture.firewall_mode() == enforce;
     if mode_unchanged && posture.firewall_policies == policies {
         return Ok(());
@@ -1143,6 +1159,39 @@ fn authorize_persistent_firewall_policy_change(
     }
     posture.firewall_policies = policies;
     persist_authorized_posture(&posture)
+}
+
+/// `requested` as far as it can be signed over `approved`: a key it loosens at
+/// `enforce` keeps its approved action unless `approved_loosenings` names it.
+/// A change that leaves the mode alone is compared at the mode it runs at, and
+/// `off`, or `monitor` for `warn` and `block`, can't tell some actions apart,
+/// so signing one of those would let a later `enforce` apply a looser action
+/// nobody approved.
+fn approved_part_of(
+    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    approved: &lpm_registry::client::NpmFirewallPolicyProfile,
+    approved_loosenings: &[crate::npm_firewall_config::LoosenedFirewallPolicy],
+) -> lpm_registry::client::NpmFirewallPolicyProfile {
+    let enforce = crate::npm_firewall_config::NpmFirewallMode::Enforce;
+    let unapproved: Vec<_> = crate::npm_firewall_config::loosened_firewall_policies(
+        enforce, requested, enforce, approved,
+    )
+    .into_iter()
+    .filter(|entry| {
+        !approved_loosenings
+            .iter()
+            .any(|approved| approved.key == entry.key)
+    })
+    .collect();
+    if unapproved.is_empty() {
+        return *requested;
+    }
+    requested.with_effective_actions(|key| {
+        unapproved
+            .iter()
+            .find(|entry| entry.key == key)
+            .map_or_else(|| requested.effective_action(key), |entry| entry.approved)
+    })
 }
 
 /// Raises the approved npm firewall profile to `config_profile` wherever that

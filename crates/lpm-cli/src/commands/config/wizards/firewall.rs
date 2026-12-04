@@ -374,7 +374,7 @@ pub(in crate::commands::config) async fn apply_firewall_policy_setting(
             }
             local_requested.clear_action(key);
         }
-        crate::security_floor::reject_firewall_policy_set(config, &requested)?;
+        crate::security_floor::reject_firewall_policy_set(config, &requested, &local_requested)?;
         let requested_mode = crate::npm_firewall_config::runtime_request_mode(config)?.map_or_else(
             || effective.posture.firewall_mode(),
             |request| request.mode(),
@@ -781,15 +781,17 @@ impl FirewallPolicyEditor {
     fn frame(&mut self, height: usize, width: usize) -> String {
         let body = self.body_lines();
         let mut frame = String::with_capacity(2_048 + body.lines.len() * 96);
-        frame.push_str(&format!(
-            "◆  {}\n",
-            FIREWALL_POLICY_EDITOR_PROMPT.cyan().bold()
-        ));
-        frame.push_str(&format!("│  {}\n", FIREWALL_POLICY_EDITOR_HELP.dimmed()));
+        let prompt = format!("◆  {}", FIREWALL_POLICY_EDITOR_PROMPT.cyan().bold());
+        let help = format!("│  {}", FIREWALL_POLICY_EDITOR_HELP.dimmed());
+        // The prompt and help as they wrap, the blank and closing lines, and
+        // the row the cursor rests on after the frame.
+        let chrome = terminal_rows(&prompt, width) + terminal_rows(&help, width) + 3;
+        let available = height.saturating_sub(chrome);
+        frame.push_str(&prompt);
+        frame.push('\n');
+        frame.push_str(&help);
+        frame.push('\n');
         frame.push_str("│\n");
-        // The prompt, help, blank and closing lines, and the row the cursor
-        // rests on after the frame.
-        let available = height.saturating_sub(5);
         let shown = visible_body_lines(
             &body.lines,
             body.cursor.clone(),
@@ -1305,6 +1307,31 @@ mod tests {
             "{wrapped}"
         );
         assert!(wrapped.contains("↓ more"), "{wrapped}");
+    }
+
+    #[test]
+    fn every_frame_fits_the_terminal_rows_it_wraps_to() {
+        for (height, width) in [(25, 80), (24, 80), (25, 60), (30, 40), (12, 120)] {
+            let mut editor = default_editor();
+            move_cursor_to(&mut editor, PolicyKey::LpmAiConfirmedMalware);
+            editor.toggle_section();
+            move_cursor_to(&mut editor, PolicyKey::LpmPolicyBlocks);
+            editor.toggle_section();
+            for _ in 0..editor.rows.len() + 1 {
+                let frame = plain_frame(&mut editor, height, width);
+                let rows: usize = frame.lines().map(|line| terminal_rows(line, width)).sum();
+                assert!(
+                    rows < height,
+                    "{rows} rows at {height}x{width} leave no row for the cursor:\n{frame}"
+                );
+                let cursor = editor.rows[editor.cursor].key;
+                assert!(
+                    frame.contains(&format!("› {}", policy_key_title(cursor))),
+                    "{cursor:?} at {height}x{width}:\n{frame}"
+                );
+                editor.move_cursor(CursorMove::Down);
+            }
+        }
     }
 
     #[test]

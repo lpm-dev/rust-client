@@ -1781,13 +1781,164 @@ fn config_delete_json(project: &TempProject, key: &str) -> std::process::Output 
         .expect("failed to run lpm config delete")
 }
 
+/// The approved posture's `firewall_policies`, or null without a posture.
 fn approved_firewall_policies(project: &TempProject) -> serde_json::Value {
-    let envelope: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(project.home().join(".lpm/security/approved-posture.json"))
-            .expect("read the approved posture"),
-    )
-    .expect("parse the approved posture");
+    let path = project.home().join(".lpm/security/approved-posture.json");
+    if !path.exists() {
+        return serde_json::Value::Null;
+    }
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read the approved posture"))
+            .expect("parse the approved posture");
     envelope["payload"]["firewall_policies"].clone()
+}
+
+fn write_managed_security_policy(project: &TempProject, policy: &str) {
+    std::fs::create_dir_all(project.home().join(".lpm")).unwrap();
+    std::fs::write(project.home().join(".lpm/security-policy.toml"), policy).unwrap();
+}
+
+fn assert_success(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn config_set_never_signs_a_looser_action_its_mode_cannot_tell_apart() {
+    for (mode, extra, action) in [
+        ("off", "", "allow"),
+        ("monitor", "force-security-floor = true\n", "warn"),
+    ] {
+        let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+        support::write_signed_firewall_posture(&project, mode, &[]);
+        seed_config(&project, &format!("{extra}[firewall]\nmode = \"{mode}\"\n"));
+        let key = "firewall.npm.policies.lpm_ai_confirmed_malware";
+
+        assert_success(&config_set_json(&project, key, action));
+        let enforce = lpm(&project)
+            .args(["--json", "config", "firewall", "--set", "enforce"])
+            .output()
+            .expect("failed to run lpm config firewall");
+
+        assert_success(&enforce);
+        let written: toml::Table =
+            toml::from_str(&std::fs::read_to_string(config_path(&project)).unwrap()).unwrap();
+        assert_eq!(
+            written["firewall"]["npm"]["policies"]["lpm_ai_confirmed_malware"].as_str(),
+            Some(action),
+            "{mode}"
+        );
+        let approved = approved_firewall_policies(&project);
+        assert!(
+            approved.get("lpm_ai_confirmed_malware").is_none(),
+            "{mode}: {approved}"
+        );
+    }
+}
+
+#[test]
+fn deleting_a_policy_category_at_off_keeps_an_approved_action_its_parent_loosens() {
+    let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(
+        &project,
+        "off",
+        &[
+            ("lpm_policy_blocks", "warn"),
+            ("lpm_policy_review_rule", "block"),
+        ],
+    );
+    seed_config(
+        &project,
+        "[firewall]\nmode = \"off\"\n\n[firewall.npm.policies]\nlpm_policy_blocks = \"warn\"\nlpm_policy_review_rule = \"block\"\n",
+    );
+
+    let output = config_delete_json(&project, "firewall.npm.policies.lpm_policy_review_rule");
+
+    assert_success(&output);
+    let written: toml::Table =
+        toml::from_str(&std::fs::read_to_string(config_path(&project)).unwrap()).unwrap();
+    assert!(
+        written["firewall"]["npm"]["policies"]
+            .get("lpm_policy_review_rule")
+            .is_none(),
+        "{written}"
+    );
+    let approved = approved_firewall_policies(&project);
+    assert_eq!(approved["lpm_policy_review_rule"], "block", "{approved}");
+    assert_eq!(approved["lpm_policy_blocks"], "warn", "{approved}");
+}
+
+#[test]
+fn config_set_holds_a_managed_policy_profile_whatever_the_managed_mode() {
+    for (mode, action) in [("monitor", "warn"), ("off", "allow")] {
+        let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+        write_managed_security_policy(
+            &project,
+            &format!(
+                "[firewall]\nmode = \"{mode}\"\n\n[firewall.npm.policies]\nlpm_ai_confirmed_malware = \"block\"\n"
+            ),
+        );
+
+        let output = config_set_json(
+            &project,
+            "firewall.npm.policies.lpm_ai_confirmed_malware",
+            action,
+        );
+
+        assert!(!output.status.success(), "{mode}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            envelope["error"]
+                .as_str()
+                .unwrap()
+                .contains("keeps `[firewall.npm.policies].lpm_ai_confirmed_malware` at `block`"),
+            "{mode}: {envelope}"
+        );
+        assert!(!config_path(&project).exists(), "{mode}");
+    }
+}
+
+#[test]
+fn config_set_under_the_forced_floor_measures_only_what_it_changes() {
+    let monitor_policy = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(&monitor_policy, "enforce", &[]);
+    write_managed_security_policy(&monitor_policy, "[firewall]\nmode = \"monitor\"\n");
+    seed_config(&monitor_policy, "force-security-floor = true\n");
+
+    let tightened = config_set_json(
+        &monitor_policy,
+        "firewall.npm.policies.lpm_ai_telemetry",
+        "block",
+    );
+
+    assert_success(&tightened);
+
+    let looser_managed = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+    support::write_signed_firewall_posture(
+        &looser_managed,
+        "enforce",
+        &[("lpm_ai_telemetry", "block")],
+    );
+    write_managed_security_policy(
+        &looser_managed,
+        "[firewall]\nmode = \"enforce\"\n\n[firewall.npm.policies]\nlpm_ai_telemetry = \"warn\"\n",
+    );
+    seed_config(&looser_managed, "force-security-floor = true\n");
+
+    let unrelated = config_set_json(
+        &looser_managed,
+        "firewall.npm.policies.lpm_policy_review_rule",
+        "block",
+    );
+
+    assert_success(&unrelated);
+    let approved = approved_firewall_policies(&looser_managed);
+    assert_eq!(approved["lpm_ai_telemetry"], "block", "{approved}");
+    assert_eq!(approved["lpm_policy_review_rule"], "block", "{approved}");
 }
 
 #[test]

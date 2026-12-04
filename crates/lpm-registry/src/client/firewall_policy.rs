@@ -357,7 +357,9 @@ impl NpmFirewallPolicyProfile {
     /// This profile, changed as little as possible so that `target(key)` is
     /// the effective action of every key. A key keeps what it sets whenever
     /// that already yields its target, so a key that follows its parent
-    /// keeps following it, and one set to its parent's action stays set.
+    /// keeps following it, and one set to its parent's action stays set. An
+    /// optional key that has to change follows its parent where that yields
+    /// its target, so retargeting never sets a category it can leave unset.
     #[must_use]
     pub fn with_effective_actions(
         mut self,
@@ -365,7 +367,15 @@ impl NpmFirewallPolicyProfile {
     ) -> Self {
         for key in NpmFirewallPolicyKey::ALL {
             let wanted = target(key);
-            if self.effective_action(key) != wanted {
+            if self.effective_action(key) == wanted {
+                continue;
+            }
+            if key
+                .parent()
+                .is_some_and(|parent| self.effective_action(parent) == wanted)
+            {
+                self.clear_action(key);
+            } else {
                 self.set_action(key, wanted);
             }
         }
@@ -576,5 +586,29 @@ mod tests {
         assert_eq!(retargeted.lpm_policy_blocks, Some(Allow));
         assert_eq!(retargeted.lpm_policy_review_rule, None);
         assert_eq!(retargeted.lpm_ai_malware_typosquat, Some(Allow));
+    }
+
+    #[test]
+    fn retargeting_leaves_a_category_to_its_parent_when_that_yields_the_target() {
+        let profile = NpmFirewallPolicyProfile {
+            lpm_policy_unreviewed_code: Some(Warn),
+            lpm_ai_malware_typosquat: Some(Allow),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let retargeted = profile.with_effective_actions(|key| match key {
+            Key::LpmAiMalwareTyposquat => Warn,
+            _ => NpmFirewallPolicyProfile::default().effective_action(key),
+        });
+
+        assert_eq!(retargeted.lpm_policy_unreviewed_code, None);
+        assert_eq!(retargeted.lpm_ai_malware_typosquat, Some(Warn));
+        assert_eq!(
+            retargeted,
+            NpmFirewallPolicyProfile {
+                lpm_ai_malware_typosquat: Some(Warn),
+                ..NpmFirewallPolicyProfile::default()
+            }
+        );
     }
 }
