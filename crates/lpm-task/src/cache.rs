@@ -633,6 +633,7 @@ pub enum StoredCacheEntry {
 pub struct PublishedCacheEntry {
     key: String,
     identity: (u64, u64),
+    stored_bytes: u64,
     // An identity is unique only while its directory exists, and Unix hands a
     // removed directory's inode to the next one, so the entry is held open
     // until the artifact is built from it. NTFS ids carry a reuse counter, and
@@ -645,6 +646,13 @@ impl PublishedCacheEntry {
     #[inline]
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The bytes the entry holds in its outputs archive and logs, about
+    /// what an artifact built from it weighs before it is built.
+    #[inline]
+    pub fn stored_bytes(&self) -> u64 {
+        self.stored_bytes
     }
 }
 
@@ -871,9 +879,15 @@ fn publish_cache_entry(
                 entry.display()
             )));
         }
+        let stored_bytes = ["outputs.tar.gz", "stdout.log", "stderr.log"]
+            .into_iter()
+            .filter_map(|name| published.symlink_metadata(name).ok())
+            .map(|metadata| metadata.len())
+            .sum();
         Ok(Some(PublishedCacheEntry {
             key: key.to_owned(),
             identity: staged,
+            stored_bytes,
             #[cfg(unix)]
             _held_open: published,
         }))
@@ -3410,6 +3424,36 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         let hit = cache.restore(&key, target.path(), &outputs).unwrap();
         assert_eq!(hit.stdout, "first\n");
+    }
+
+    #[test]
+    fn a_published_entry_reports_the_bytes_its_archive_and_logs_hold() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.txt"), "built").unwrap();
+        let key = unique_key("stored-bytes");
+        let StoredCacheEntry::Published(published) = cache
+            .store(
+                &key,
+                project.path(),
+                "build",
+                &["dist/**".into()],
+                "stdout\n",
+                "stderr\n",
+                1,
+            )
+            .unwrap()
+        else {
+            panic!("the first store of a key publishes its entry");
+        };
+
+        let held: u64 = ["outputs.tar.gz", "stdout.log", "stderr.log"]
+            .into_iter()
+            .map(|name| fs::metadata(cache.entry(&key).join(name)).unwrap().len())
+            .sum();
+        assert!(held > 0);
+        assert_eq!(published.stored_bytes(), held);
     }
 
     #[test]

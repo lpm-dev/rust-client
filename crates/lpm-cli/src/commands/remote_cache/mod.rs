@@ -121,16 +121,81 @@ struct RequestLimits {
     /// The cache's status, asked before the run's first upload where it can
     /// refuse uploads that the server would accept and drop.
     upload_status: tokio::sync::OnceCell<Option<FetchedRemoteStatus>>,
+    uploads: UploadSlots,
+}
+
+/// The uploads a run sends a cache at once. A small artifact's upload is
+/// mostly the cache storage's fixed write latency, so more of them overlap;
+/// a larger one is mostly its bytes, so it takes two slots, and at most half
+/// as many share the uplink and the temporary disk its artifact is built on.
+struct UploadSlots {
+    permits: tokio::sync::Semaphore,
+    total: u32,
+    halved: AtomicBool,
+    /// What every upload under way may still hold queued in the operating
+    /// system ([`upload::UploadProgress`]).
+    queued_bytes: Arc<AtomicU64>,
+}
+
+impl Default for UploadSlots {
+    fn default() -> Self {
+        Self::new(UPLOAD_SLOTS)
+    }
+}
+
+impl UploadSlots {
+    fn new(total: u32) -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::new(total as usize),
+            total,
+            halved: AtomicBool::new(false),
+            queued_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Takes the slots an upload of an entry holding `stored_bytes` needs.
+    async fn take(&self, stored_bytes: u64) -> tokio::sync::SemaphorePermit<'_> {
+        let weight = if stored_bytes > LARGE_UPLOAD_BYTES {
+            2
+        } else {
+            1
+        };
+        self.permits
+            .acquire_many(weight)
+            .await
+            .expect("the upload slots are never closed")
+    }
 }
 
 impl RequestLimits {
-    fn for_cache(base_url: &str, team: Option<&str>) -> Arc<Self> {
+    fn for_cache(base_url: &str, team: Option<&str>, upload_slots: u32) -> Arc<Self> {
         REQUEST_LIMITS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry((base_url.to_owned(), team.map(ToOwned::to_owned)))
-            .or_default()
+            .or_insert_with(|| {
+                Arc::new(Self {
+                    uploads: UploadSlots::new(upload_slots),
+                    ..Self::default()
+                })
+            })
             .clone()
+    }
+
+    /// Halves the run's uploads to this cache the first time it turns one
+    /// away for uploads at once: that limit is the account's, which other
+    /// runs share. The slots it takes back are those uploads give back.
+    fn halve_uploads(limits: &Arc<Self>) {
+        if limits.uploads.halved.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let limits = Arc::clone(limits);
+        REMOTE_RUNTIME.spawn(async move {
+            let half = limits.uploads.total / 2;
+            if let Ok(permits) = limits.uploads.permits.acquire_many(half).await {
+                permits.forget();
+            }
+        });
     }
 
     fn until(&self, request: LimitedRequest) -> &Mutex<Option<Instant>> {
@@ -671,10 +736,8 @@ impl RemoteCacheClient {
     ) {
         let client = self.clone();
         spawn_background(async move {
-            let _slot = UPLOAD_SLOTS
-                .acquire()
-                .await
-                .expect("the upload slots are never closed");
+            let limits = Arc::clone(&client.limits);
+            let _slots = limits.uploads.take(published.stored_bytes()).await;
             if let Err(reason) = client.upload_local_entry(published, duration_ms).await {
                 warn_once(&reason);
             }
@@ -713,6 +776,14 @@ impl RemoteCacheClient {
             .map_err(|e| format!("failed to stat remote cache artifact: {e}"))?
             .len();
         self.check_upload_size(artifact_len)?;
+        // Uploads may have stopped or paused while the artifact was built.
+        if self.limits.uploads_refused() {
+            return Ok(());
+        }
+        if self.limits.uploads_paused() {
+            self.skipping_while_busy(LimitedRequest::Upload);
+            return Ok(());
+        }
         self.upload_artifact(
             &key,
             artifact.as_file(),
@@ -748,6 +819,12 @@ impl RemoteCacheClient {
         let idle = self.idle_timeout;
         let browser_login = self.refreshes_on_vercel_rejection();
         let refused = self.token_refused("remote cache upload was not authorized");
+        let upload = ArtifactUpload {
+            file: artifact,
+            len: artifact_len,
+            digests,
+            duration_ms,
+        };
         let mut retried = false;
         loop {
             let response = self
@@ -756,10 +833,8 @@ impl RemoteCacheClient {
                         client,
                         &url,
                         bearer,
-                        artifact,
-                        artifact_len,
-                        digests,
-                        duration_ms,
+                        &upload,
+                        &self.limits.uploads.queued_bytes,
                     );
                     async move {
                         let (request, progress) = request?;
@@ -818,6 +893,7 @@ impl RemoteCacheClient {
             // unless uploads were paused meanwhile.
             if !retried && limit.wait <= MAX_RETRY_WAIT {
                 retried = true;
+                RequestLimits::halve_uploads(&self.limits);
                 tokio::time::sleep(limit.wait + retry_jitter(key, limit.wait)).await;
                 if self.limits.uploads_refused() {
                     return Ok(());
@@ -987,13 +1063,22 @@ fn build_lookup_client() -> Result<Client, String> {
 }
 
 fn build_http_client() -> Result<Client, String> {
-    lpm_http::client_builder()
+    upload_client_settings(lpm_http::client_builder())
+        .build()
+        .map_err(|e| format!("failed to initialize remote cache HTTP client: {e}"))
+}
+
+/// The settings of the client that uploads artifacts and reads the cache's
+/// status. HTTP/1.1 gives each upload running at once a connection of its
+/// own: over one HTTP/2 connection they share a single TCP connection's
+/// congestion window, and four 30 MiB uploads to lpm.dev took a fifth longer.
+fn upload_client_settings(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|e| format!("failed to initialize remote cache HTTP client: {e}"))
+        .http1_only()
 }
 
 fn lookup_client() -> Result<&'static Client, String> {
@@ -1004,8 +1089,16 @@ fn http_client() -> Result<&'static Client, String> {
     HTTP_CLIENT.as_ref().map_err(Clone::clone)
 }
 
-/// How many uploads build their artifact and send it at once.
-static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// How many small artifacts a run uploads to a cache at once
+/// ([`UploadSlots`]). LPM.dev takes eight at once from an account with one
+/// or two seats, which is why a refusal halves them.
+const UPLOAD_SLOTS: u32 = 8;
+/// Vercel limits an owner's artifact requests a minute, so more at once
+/// only reaches that limit sooner.
+const VERCEL_UPLOAD_SLOTS: u32 = 4;
+/// An entry over this size uploads two slots' worth: eight artifacts this
+/// size leave a 1.4 Mbit/s uplink within LPM.dev's transfer deadline.
+const LARGE_UPLOAD_BYTES: u64 = 256 * 1024;
 
 /// Uploads and local cache fills still running after the task they came
 /// from, until [`finish_background_work`] waits for them.

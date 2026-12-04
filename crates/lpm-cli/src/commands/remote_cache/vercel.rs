@@ -28,6 +28,7 @@ pub(super) fn resolve_vercel_client(
     let limits = RequestLimits::for_cache(
         &base_url,
         credential.team.as_ref().map(|team| team.name.as_str()),
+        VERCEL_UPLOAD_SLOTS,
     );
     Ok(RemoteCacheClient {
         provider: RemoteCacheProvider::Vercel,

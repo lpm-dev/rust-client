@@ -2543,6 +2543,87 @@ fn run_rejects_oversized_dotenv_before_spawning_script() {
 
 // ─── Task Caching ────────────────────────────────────────────────
 
+/// A workspace of `members` whose builds each write `bytes` that don't
+/// compress, with its remote cache at `cache`.
+fn workspace_uploading_to(cache: &str, members: usize, bytes: usize) -> TempProject {
+    let remote = format!(
+        r#"{{
+        "remoteCache": {{ "enabled": true, "url": "{cache}/v8" }},
+        "tasks": {{ "build": {{ "cache": true, "outputs": ["dist/**"] }} }}
+    }}"#
+    );
+    let project =
+        TempProject::empty(r#"{"name":"concurrent-uploads","workspaces":["packages/*"]}"#);
+    project.write_file("lpm.json", &remote);
+    for member in 0..members {
+        project.write_file(
+            &format!("packages/member-{member}/package.json"),
+            &serde_json::json!({
+                "name": format!("member-{member}"),
+                "scripts": { "build": format!(
+                    "node -e \"const fs=require('fs'); fs.mkdirSync('dist',{{recursive:true}}); fs.writeFileSync('dist/out.bin', require('crypto').randomBytes({bytes}))\""
+                ) }
+            })
+            .to_string(),
+        );
+        project.write_file(&format!("packages/member-{member}/lpm.json"), &remote);
+    }
+    project
+}
+
+/// Runs every member's build against a cache whose uploads `gate` holds,
+/// and checks that no more than `at_once` were in flight.
+async fn assert_uploads_at_once(bytes: usize, at_once: usize) {
+    const MEMBERS: usize = 12;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v8/artifacts/[a-fA-F0-9]+$"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/v8/artifacts/[a-fA-F0-9]+$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "urls": [] })))
+        .mount(&server)
+        .await;
+    let mut gate =
+        support::request_gate::RequestGate::start(&server.uri(), |request| request.method == "PUT");
+    let project = workspace_uploading_to(gate.url(), MEMBERS, bytes);
+    let mut command = lpm_spawnable(&project);
+    command
+        .env("LPM_REMOTE_CACHE_URL", format!("{}/v8", gate.url()))
+        .env("LPM_REMOTE_CACHE_TOKEN", "remote-token")
+        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "signing-key")
+        .args([
+            "run",
+            "build",
+            "--all",
+            "--workspace-concurrency",
+            &MEMBERS.to_string(),
+        ]);
+
+    let run =
+        support::request_gate::run_while(command, gate.hold_a_bounded_pool(at_once, MEMBERS)).await;
+
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    gate.assert_held(MEMBERS);
+}
+
+#[tokio::test]
+async fn remote_cache_uploads_eight_small_artifacts_at_once() {
+    assert_uploads_at_once(16 * 1024, 8).await;
+}
+
+#[tokio::test]
+async fn remote_cache_uploads_four_large_artifacts_at_once() {
+    assert_uploads_at_once(320 * 1024, 4).await;
+}
+
 fn populated_task_cache_entry(project: &TempProject) -> std::path::PathBuf {
     let task_cache = project.home().join(".lpm/cache/tasks");
     let entries: Vec<_> = std::fs::read_dir(&task_cache)

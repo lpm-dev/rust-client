@@ -359,10 +359,18 @@ pub(super) fn remove_open_entry_with_size(
     if metadata.is_dir() && !cap_metadata_is_link_or_reparse(&metadata) {
         let directory = parent.open_dir_nofollow(name)?;
         let bytes = clear_open_directory(&directory)?;
+        #[cfg(test)]
+        written_after_clear_for_test(&directory);
         drop(directory);
         match parent.remove_dir(name) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // What another process wrote since the directory was cleared,
+            // such as an install's cache entries, stays with its directory.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(Some(bytes))
@@ -378,6 +386,25 @@ pub(super) fn remove_open_entry_with_size(
             Err(error) => return Err(error.into()),
         }
         Ok(Some(bytes))
+    }
+}
+
+#[cfg(test)]
+static WRITE_AFTER_CLEAR: std::sync::Mutex<Option<std::ffi::OsString>> =
+    std::sync::Mutex::new(None);
+
+/// Writes the file `WRITE_AFTER_CLEAR` names into a directory just cleared,
+/// as another process could before it's removed.
+#[cfg(test)]
+fn written_after_clear_for_test(directory: &Dir) {
+    if let Some(name) = WRITE_AFTER_CLEAR
+        .lock()
+        .expect("write-after-clear lock")
+        .take()
+    {
+        directory
+            .write(name, b"written meanwhile")
+            .expect("write after clear");
     }
 }
 
@@ -645,6 +672,28 @@ fn store_has_recent_children(dir: &Path, max_age: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_keeps_a_directory_another_process_wrote_to_after_clearing_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("metadata")).unwrap();
+        std::fs::write(root.path().join("metadata/old.json"), "old").unwrap();
+        let parent = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        *WRITE_AFTER_CLEAR.lock().unwrap() = Some("new.json".into());
+
+        let removed = remove_open_entry_with_size(&parent, OsStr::new("metadata"));
+
+        assert_eq!(
+            removed.unwrap(),
+            Some(3),
+            "the old entry's bytes were cleared"
+        );
+        assert!(!root.path().join("metadata/old.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("metadata/new.json")).unwrap(),
+            "written meanwhile"
+        );
+    }
+
     use super::*;
     use tempfile::TempDir;
 

@@ -98,7 +98,7 @@ pub(super) fn resolve_lpm_client(
 
     let team =
         non_empty_env("LPM_REMOTE_CACHE_TEAM").or_else(|| config.and_then(|cfg| cfg.team.clone()));
-    let limits = RequestLimits::for_cache(&base_url, team.as_deref());
+    let limits = RequestLimits::for_cache(&base_url, team.as_deref(), UPLOAD_SLOTS);
     Ok(RemoteCacheClient {
         provider: RemoteCacheProvider::Lpm,
         base_url,
