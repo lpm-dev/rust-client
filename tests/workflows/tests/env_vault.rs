@@ -1503,6 +1503,43 @@ async fn env_pair_approval_retry_remains_bound_to_the_principal_captured_before_
     );
 }
 
+/// A pair that can't ask refuses before it reads the login, so it neither
+/// reports a login problem in place of the refusal nor refreshes a session
+/// for a pairing that won't happen.
+#[tokio::test]
+async fn json_env_pair_without_yes_refuses_before_it_reads_the_login() {
+    let project = TempProject::empty(r#"{"name":"vault-pair-no-login","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: None,
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: None,
+        }],
+    );
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["--json", "env", "pair", "nologn"])
+        .output()
+        .expect("failed to spawn lpm --json env pair without --yes");
+
+    assert_eq!(output.status.code(), Some(1));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "confirmation_required", "{json}");
+    let requests = mock.server().received_requests().await.unwrap_or_default();
+    assert!(
+        requests.is_empty(),
+        "nothing may reach the registry: {:?}",
+        requests
+            .iter()
+            .map(|request| request.url.path().to_owned())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[tokio::test]
 async fn env_pair_refuses_when_stdin_is_not_a_tty_and_yes_flag_absent() {
     use p256::elliptic_curve::{Generate, sec1::ToSec1Point};
@@ -1641,6 +1678,75 @@ async fn env_pair_with_yes_prints_browser_key_fingerprint_and_match_number_befor
         combined.contains("skipped browser-identity verification"),
         "--yes audit warning missing: {combined}"
     );
+}
+
+#[tokio::test]
+async fn json_env_pair_with_yes_prints_only_its_answer_and_shows_the_browser_on_stderr() {
+    use p256::elliptic_curve::{Generate, sec1::ToSec1Point};
+
+    let project = TempProject::empty(r#"{"name":"vault-pair-json-test","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    let browser_secret = P256SecretKey::generate();
+    let browser_public_key =
+        BASE64.encode(browser_secret.public_key().to_sec1_point(false).as_bytes());
+
+    mock.with_current_principal("session-access-token", "account-1", 1)
+        .await;
+    mock.with_pairing_session_with_metadata(
+        "JSON01",
+        "session-access-token",
+        &browser_public_key,
+        Some("Safari on iOS"),
+        Some("2026-05-20T12:34:56Z"),
+        Some("203.0.113.0/24"),
+    )
+    .await;
+    mock.with_pairing_approval("JSON01", "session-access-token")
+        .await;
+
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["--json", "env", "pair", "json01", "--yes"])
+        .output()
+        .expect("failed to run lpm --json env pair --yes");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let answer: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout must hold the JSON answer alone ({error}):\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    insta::assert_json_snapshot!(answer, @r#"
+    {
+      "success": true,
+      "status": "paired"
+    }
+    "#);
+    for shown in [
+        "Browser key fingerprint",
+        "Safari on iOS",
+        "Verify the dashboard shows the same number",
+        "skipped browser-identity verification",
+    ] {
+        assert!(
+            stderr.contains(shown),
+            "stderr must show {shown:?}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2190,7 +2296,7 @@ async fn env_pair_then_logout_revoke_revokes_pairings_and_blocks_future_pairing_
 
     let pair_after_logout = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "new123"])
+        .args(["env", "pair", "new123", "--yes"])
         .output()
         .expect("failed to run pair after logout");
 
@@ -2317,7 +2423,7 @@ async fn env_pair_refresh_only_session_then_logout_revoke_revokes_pairings_and_b
 
     let pair_after_logout = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "ABC123"])
+        .args(["env", "pair", "ABC123", "--yes"])
         .output()
         .expect("failed to run pair after logout for refresh-only session");
 
@@ -2446,7 +2552,7 @@ async fn env_pair_unpair_then_logout_revoke_on_refresh_backed_session_keeps_norm
 
     let pair_after_logout = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "NEW123"])
+        .args(["env", "pair", "NEW123", "--yes"])
         .output()
         .expect("failed to run pair after refresh-backed logout chain");
 
@@ -2579,7 +2685,7 @@ async fn env_pair_unpair_then_logout_all_revoke_on_refresh_backed_session_clears
 
     let pair_after_logout_all = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
-        .args(["env", "pair", "NEW123"])
+        .args(["env", "pair", "NEW123", "--yes"])
         .output()
         .expect("failed to run pair after refresh-backed logout-all chain");
 

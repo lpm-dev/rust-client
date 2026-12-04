@@ -102,9 +102,15 @@ fn bounded_server_field(value: &str, max_len: usize) -> String {
     }
 }
 
-fn print_pair_confirmation(view: &PairConfirmationView) {
-    println!();
-    println!(
+/// Draws the browser's identity on `out`: standard error, where the prompt
+/// asks, so that standard output keeps only the command's answer.
+fn write_pair_confirmation(
+    out: &mut impl std::io::Write,
+    view: &PairConfirmationView,
+) -> std::io::Result<()> {
+    writeln!(out)?;
+    writeln!(
+        out,
         "{}",
         install_ui::terminal_line!(
             "  {}",
@@ -114,60 +120,101 @@ fn print_pair_confirmation(view: &PairConfirmationView) {
                 "Pair this browser for personal env access?"
             })
         )
-    );
-    println!();
-    println!(
+    )?;
+    writeln!(out)?;
+    writeln!(
+        out,
         "{}",
         install_ui::terminal_line!("    {}: {}", install_ui::dim("Code"), &view.code)
-    );
+    )?;
     match &view.fingerprint {
-        Some(fp) => println!(
+        Some(fp) => writeln!(
+            out,
             "{}",
             install_ui::terminal_line!(
                 "    {}: {}",
                 install_ui::dim("Browser key fingerprint"),
                 fp
             )
-        ),
-        None => println!(
+        )?,
+        None => writeln!(
+            out,
             "{}",
             install_ui::terminal_line!(
                 "    {}: {}",
                 install_ui::dim("Browser key fingerprint"),
                 install_ui::red("unavailable (server returned an invalid key)")
             )
-        ),
+        )?,
     }
     if let Some(label) = &view.device_label
         && !label.is_empty()
     {
-        println!(
+        writeln!(
+            out,
             "{}",
             install_ui::terminal_line!("    {}: {}", install_ui::dim("Device"), label)
-        );
+        )?;
     }
     if let Some(created_at) = &view.created_at {
-        println!(
+        writeln!(
+            out,
             "{}",
             install_ui::terminal_line!("    {}: {}", install_ui::dim("Created"), created_at)
-        );
+        )?;
     }
     if let Some(ip) = &view.created_from_ip {
-        println!(
+        writeln!(
+            out,
             "{}",
             install_ui::terminal_line!("    {}: {}", install_ui::dim("From IP"), ip)
-        );
+        )?;
     }
-    println!();
-    println!(
+    writeln!(out)?;
+    writeln!(
+        out,
         "{}",
         install_ui::terminal_line!(
             "  {} {}",
             install_ui::bold("Verify the dashboard shows the same number:"),
             install_ui::section(&view.match_number)
         )
-    );
-    println!();
+    )?;
+    writeln!(out)?;
+    out.flush()
+}
+
+/// Whether `lpm env pair` may send the key: `--yes` agreed, it can ask, or
+/// it can't ask and refuses with the help for that.
+#[derive(Debug, PartialEq, Eq)]
+enum PairConsent {
+    Given,
+    Ask,
+    Required(&'static str),
+}
+
+/// The prompt shows the browser's identity on standard error and reads the
+/// answer from standard input, so it asks only when both are a terminal,
+/// and never with `--json`.
+fn pair_consent(
+    yes: bool,
+    json_output: bool,
+    stdin_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> PairConsent {
+    if yes {
+        PairConsent::Given
+    } else if json_output {
+        PairConsent::Required(
+            "With `--json` it can't ask. Run it without `--json` from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
+        )
+    } else if stdin_is_terminal && stderr_is_terminal {
+        PairConsent::Ask
+    } else {
+        PairConsent::Required(
+            "Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
+        )
+    }
 }
 
 /// Three-state decision parsed from a single line of stdin. `None` signals
@@ -196,7 +243,7 @@ fn pair_confirmation_required(help: &'static str) -> LpmError {
 }
 
 fn prompt_pair_confirmation() -> Result<(), LpmError> {
-    read_pair_confirmation(&mut std::io::stdin().lock(), &mut std::io::stdout())
+    read_pair_confirmation(&mut std::io::stdin().lock(), &mut std::io::stderr())
 }
 
 fn read_pair_confirmation(
@@ -212,7 +259,7 @@ fn read_pair_confirmation(
             "[y/N]".dimmed()
         )
         .and_then(|()| output.flush())
-        .map_err(|e| LpmError::Env(format!("stdout flush failed: {e}")))?;
+        .map_err(|e| LpmError::Env(format!("couldn't show the prompt: {e}")))?;
         line.clear();
         let bytes = input
             .read_line(&mut line)
@@ -231,7 +278,7 @@ fn read_pair_confirmation(
             }
             None => {
                 writeln!(output, "  {}", "Please answer 'y' or 'n'.".yellow())
-                    .map_err(|e| LpmError::Env(format!("stdout write failed: {e}")))?;
+                    .map_err(|e| LpmError::Env(format!("couldn't show the prompt: {e}")))?;
             }
         }
     }
@@ -244,18 +291,23 @@ pub(super) async fn env_pair(
 ) -> Result<(), LpmError> {
     let parsed = parse_pair_args(args)?;
 
-    super::auth::resolve_session_bearer(client).await?;
-
-    // Refuse a non-interactive pair without --yes before sending the
+    // Refuse a pair that can't ask before reading the login or sending the
     // social-engineered pairing code to the registry.
-    if !parsed.yes {
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
-            return Err(pair_confirmation_required(
-                "Run it from an interactive terminal to verify the browser's identity first; `--yes` skips that check and is not recommended.",
-            ));
+    let asks = {
+        use std::io::IsTerminal as _;
+        match pair_consent(
+            parsed.yes,
+            json_output,
+            std::io::stdin().is_terminal(),
+            std::io::stderr().is_terminal(),
+        ) {
+            PairConsent::Given => false,
+            PairConsent::Ask => true,
+            PairConsent::Required(help) => return Err(pair_confirmation_required(help)),
         }
-    }
+    };
+
+    super::auth::resolve_session_bearer(client).await?;
 
     output::info("fetching pairing session...");
     let (expected_principal_id, expected_origin) =
@@ -324,8 +376,19 @@ pub(super) async fn env_pair(
         exchange.short_authentication_string(&parsed.code),
         &session,
     );
-    print_pair_confirmation(&view);
-    confirm_pairing(&parsed)?;
+    write_pair_confirmation(&mut std::io::stderr().lock(), &view).map_err(|error| {
+        LpmError::Env(format!(
+            "couldn't show the browser to pair: {error}. No wrapping key was sent."
+        ))
+    })?;
+    if asks {
+        prompt_pair_confirmation()?;
+    } else {
+        output::warn(
+            "--yes: skipped browser-identity verification. \
+             Only safe when you typed this command yourself from a trusted dashboard.",
+        );
+    }
 
     let encrypted = match protocol_version {
         4 => {
@@ -407,18 +470,6 @@ fn require_pairing_origin(
         return Err("the active registry changed during browser pairing".into());
     }
     Ok(())
-}
-
-fn confirm_pairing(parsed: &PairArgs) -> Result<(), LpmError> {
-    if parsed.yes {
-        output::warn(
-            "--yes: skipped browser-identity verification. \
-             Only safe when you typed this command yourself from a trusted dashboard.",
-        );
-        Ok(())
-    } else {
-        prompt_pair_confirmation()
-    }
 }
 
 pub(super) async fn env_unpair(
@@ -512,6 +563,66 @@ mod tests {
             panic!("expected Script error");
         };
         assert!(msg.contains("unknown flag '--force'"));
+    }
+
+    #[test]
+    fn pair_asks_only_without_json_and_with_a_terminal_on_stdin_and_stderr() {
+        for (json_output, stdin, stderr) in [
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            assert_eq!(
+                pair_consent(true, json_output, stdin, stderr),
+                PairConsent::Given,
+                "--yes agrees whatever the streams are"
+            );
+            let consent = pair_consent(false, json_output, stdin, stderr);
+            if !json_output && stdin && stderr {
+                assert_eq!(consent, PairConsent::Ask);
+            } else {
+                assert!(
+                    matches!(consent, PairConsent::Required(help) if help.contains("`--yes`")),
+                    "json={json_output} stdin={stdin} stderr={stderr}: {consent:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            pair_consent(false, true, true, true),
+            PairConsent::Required(help) if help.contains("without `--json`")
+        ));
+    }
+
+    #[test]
+    fn pair_confirmation_shows_the_browser_and_the_number_to_compare() {
+        use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+        let pub_b64 = BASE64.encode([0xAAu8; 65]);
+        let session = lpm_vault::sync::PairingSession {
+            status: "pending".into(),
+            protocol_version: 5,
+            browser_public_key: Some(pub_b64.clone()),
+            device_label: Some("Safari on iOS".into()),
+            created_at: None,
+            created_from_ip: Some("203.0.113.0/24".into()),
+        };
+        let view = PairConfirmationView::new("ABC123", &pub_b64, "1234 5678".into(), &session);
+        let mut shown = Vec::new();
+        write_pair_confirmation(&mut shown, &view).expect("write to memory");
+        let shown = String::from_utf8(shown).expect("UTF-8");
+        for expected in [
+            "Pair this browser for personal env access?",
+            "ABC123",
+            "Browser key fingerprint",
+            "Safari on iOS",
+            "203.0.113.0/24",
+            "Verify the dashboard shows the same number:",
+            "1234 5678",
+        ] {
+            assert!(shown.contains(expected), "missing {expected:?}: {shown}");
+        }
+        assert!(!shown.contains("Created"), "{shown}");
     }
 
     #[test]
