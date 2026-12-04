@@ -114,6 +114,117 @@ async fn interrupt_project_install(
     (mock, tarball)
 }
 
+/// The Registry spends a refresh token once it answers a silent refresh, so
+/// an install stopped while it waits for that answer must still store the
+/// session the Registry rotated to, or the user is logged out.
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_install_ctrl_c_keeps_the_session_a_refresh_rotated_to() {
+    use support::auth_state::{SessionSeed, read_credentials, seed_sessions};
+    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let name = "@lpm.dev/acme.refreshing";
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"interrupted-refresh","version":"1.0.0","dependencies":{{"{name}":"1.0.0"}}}}"#
+    ));
+    let mock = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{name}")))
+        .and(header("authorization", "Bearer stale-access"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/cli/refresh"))
+        .and(body_string_contains("spent-refresh"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "token": "rotated-access",
+                    "refreshToken": "rotated-refresh",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                }))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("stale-access"),
+            refresh_token: Some("spent-refresh"),
+            session_access_expires_at: None,
+        }],
+    );
+
+    let mut child = lpm_spawnable_with_registry(&project, &mock.url())
+        .args(["install"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if mock
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/api/cli/refresh")
+        {
+            break;
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "install did not reach its session refresh: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = wait_with_timeout(&mut child, Duration::from_secs(20));
+    let output = read_remaining_output(child);
+
+    assert!(!status.success(), "{}", output.stderr);
+    assert!(
+        output.stderr.contains("Install interrupted"),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        output
+            .stderr
+            .contains("waiting for the login session refresh to finish, so you stay logged in"),
+        "{}",
+        output.stderr
+    );
+    let credentials = read_credentials(project.home());
+    assert_eq!(
+        credentials[format!("refresh:{}", mock.url())],
+        "rotated-refresh",
+        "{}",
+        output.stderr
+    );
+    assert_eq!(
+        credentials[mock.url()],
+        "rotated-access",
+        "{}",
+        output.stderr
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_install_ctrl_c_restores_the_manifest_before_exit() {

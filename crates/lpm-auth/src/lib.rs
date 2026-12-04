@@ -46,7 +46,11 @@ mod credential_authority;
 #[cfg(any(target_os = "macos", test))]
 mod keychain_migration;
 mod legacy_key;
+mod refresh_exchanges;
 mod session;
+pub use refresh_exchanges::{
+    SESSION_REFRESH_EXIT_WAIT, SessionRefreshesAtExit, finish_session_refreshes_before_exit,
+};
 pub use session::{
     AuthRequirement, AuthStorageAccessKind, RefreshClientSource, RefreshPolicy, SessionManager,
     TokenSource, compute_device_fingerprint,

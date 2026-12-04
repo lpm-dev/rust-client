@@ -49,6 +49,25 @@ pub(crate) fn keep_state_ignored_at_exit() {
     keep_project_state_ignored(&project_dir, active.as_ref(), user_home.as_deref());
 }
 
+/// Waits, as the command exits, for a login session refresh that is talking
+/// to the Registry: the refresh token it sent is spent once the Registry
+/// answers, so exiting first would log the user out. Called while the async
+/// runtime still runs the refresh, from a thread that isn't one of its
+/// workers.
+pub(crate) fn finish_session_refreshes_at_exit() {
+    let outcome =
+        lpm_auth::finish_session_refreshes_before_exit(lpm_auth::SESSION_REFRESH_EXIT_WAIT, || {
+            crate::output::info(
+                "waiting for the login session refresh to finish, so you stay logged in",
+            )
+        });
+    if outcome == lpm_auth::SessionRefreshesAtExit::StillRunning {
+        crate::output::warn(
+            "the login session refresh didn't finish; if a later command asks you to log in, run `lpm login`",
+        );
+    }
+}
+
 pub(super) fn run_async_main() -> Result<()> {
     crate::open_file_limit::raise();
     let cli = parse_cli_or_exit();
@@ -97,10 +116,11 @@ pub(super) fn run_async_main() -> Result<()> {
             ) {
                 runtime_builder.max_blocking_threads(max_blocking_threads);
             }
-            let result = runtime_builder
+            let runtime = runtime_builder
                 .build()
-                .expect("failed to create tokio runtime")
-                .block_on(async_main(cli));
+                .expect("failed to create tokio runtime");
+            let result = runtime.block_on(async_main(cli));
+            finish_session_refreshes_at_exit();
             keep_state_ignored_at_exit();
             result
         })

@@ -196,6 +196,7 @@ pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: boo
     } else if !json_output && !matches!(error, lpm_common::LpmError::ExitCode(_)) {
         render_slim_error(error, usage_hint.as_deref());
     }
+    super::dispatch::finish_session_refreshes_at_exit();
 
     std::process::exit(exit_status(error))
 }
