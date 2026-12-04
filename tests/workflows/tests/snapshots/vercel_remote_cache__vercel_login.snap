@@ -1,0 +1,23 @@
+---
+source: tests/workflows/tests/vercel_remote_cache.rs
+expression: report
+---
+{
+  "success": true,
+  "provider": "vercel",
+  "method": "token",
+  "user": "ada",
+  "team": {
+    "id": "team_workflow0000000000000000",
+    "slug": "acme"
+  },
+  "teams": [
+    {
+      "id": "team_workflow0000000000000000",
+      "slug": "acme"
+    }
+  ],
+  "remote_cache": "enabled",
+  "storage_backend": "[backend]",
+  "storage_degraded": "[degraded]"
+}

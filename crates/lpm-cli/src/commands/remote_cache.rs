@@ -3,6 +3,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use lpm_common::{LpmError, LpmRoot, format_bytes};
+use lpm_http::USER_AGENT;
 use lpm_runner::lpm_json::RemoteCacheProvider;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
@@ -27,11 +28,6 @@ const MAX_REMOTE_ARTIFACT_BYTES: u64 = 500 * 1024 * 1024;
 /// The largest artifact Vercel Remote Cache stores. It refuses one byte more
 /// (`size_limit_exceeded`), but only once the whole upload has arrived.
 const VERCEL_MAX_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
-/// Vercel's REST API, which serves Remote Cache under `/v8`.
-const VERCEL_API: &str = "https://api.vercel.com";
-/// Points the `vercel` provider at another API, such as a test server. Only a
-/// token from the environment is sent there.
-const VERCEL_API_OVERRIDE: &str = "LPM_VERCEL_API_URL";
 const PROVIDER_VARIABLE: &str = "LPM_REMOTE_CACHE_PROVIDER";
 const MAX_REMOTE_STATUS_BYTES: u64 = 64 * 1024;
 /// How long a 429 pauses requests when it gives no `Retry-After`: a minute,
@@ -257,6 +253,7 @@ struct LimitReached {
 enum RemoteCacheAuth {
     Static(String),
     Session(Arc<lpm_auth::SessionManager>),
+    VercelBrowserLogin(Arc<crate::vercel::oauth::OauthSession>),
 }
 
 enum RemoteCacheRequestError {
@@ -577,6 +574,7 @@ impl RemoteCacheAuth {
                 .bearer_string_for(lpm_auth::AuthRequirement::TokenRequired)
                 .await
                 .map_err(session_bearer_error),
+            Self::VercelBrowserLogin(session) => session.bearer().await,
         }
     }
 
@@ -591,6 +589,7 @@ impl RemoteCacheAuth {
                     Some(secret.expose_secret().to_string())
                 })
                 .map_err(|error| format!("remote cache session refresh failed: {error}")),
+            Self::VercelBrowserLogin(session) => session.refresh_after_rejection().await,
         }
     }
 }
@@ -1272,21 +1271,13 @@ fn resolve_vercel_client(
                 .into(),
         );
     }
-    let base_url = vercel_api_base()?;
-    let credential = vercel_credential(config.and_then(|cfg| cfg.team.as_deref())).ok_or(
-        "remote cache provider is vercel but no Vercel token is set; set TURBO_TOKEN, and TURBO_TEAM to the team's slug",
-    )?;
-    if !credential
-        .token
-        .bytes()
-        .all(|byte| byte == b'\t' || !(byte < 0x20 || byte == 0x7f))
-    {
-        return Err(format!(
-            "{} holds a character, such as a newline, that an HTTP header can't carry",
-            credential.source
-        ));
-    }
+    let api = crate::vercel::api_base()?;
+    let credential = vercel_credential(&api, config.and_then(|cfg| cfg.team.as_deref()))?
+        .ok_or(
+            "remote cache provider is vercel but no Vercel token is set; run `lpm login --vercel`, or set TURBO_TOKEN and TURBO_TEAM",
+        )?;
     let signature_key = resolve_signature_key(config)?;
+    let base_url = format!("{api}/v8");
     let limits = RequestLimits::for_cache(
         &base_url,
         credential.team.as_ref().map(|team| team.name.as_str()),
@@ -1294,7 +1285,7 @@ fn resolve_vercel_client(
     Ok(RemoteCacheClient {
         provider: RemoteCacheProvider::Vercel,
         base_url,
-        auth: RemoteCacheAuth::Static(credential.token),
+        auth: credential.auth,
         credential: credential.source,
         team_by_id: credential.team.as_ref().is_some_and(|team| team.by_id),
         team: credential.team.map(|team| team.name),
@@ -1307,30 +1298,13 @@ fn resolve_vercel_client(
     })
 }
 
-/// Vercel's API with `/v8`, or the `LPM_VERCEL_API_URL` override's.
-fn vercel_api_base() -> Result<String, String> {
-    let Some(url) = non_empty_env(VERCEL_API_OVERRIDE) else {
-        return Ok(format!("{VERCEL_API}/v8"));
-    };
-    if !crate::release_lookup::accept_override(&url) {
-        return Err(format!(
-            "{VERCEL_API_OVERRIDE} must be an HTTPS URL, or HTTP to a loopback address, without credentials"
-        ));
-    }
-    let parsed = reqwest::Url::parse(&url)
-        .map_err(|error| format!("{VERCEL_API_OVERRIDE} is not a URL: {error}"))?;
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(format!(
-            "{VERCEL_API_OVERRIDE} must not include a query string or fragment"
-        ));
-    }
-    Ok(format!("{}/v8", url.trim().trim_end_matches('/')))
-}
+/// What messages call the login `lpm login --vercel` stored.
+const STORED_VERCEL_LOGIN: &str = "your `lpm login --vercel` login";
 
-/// A Vercel token for the remote cache, the team its requests name, and
-/// the variable it came from.
+/// A Vercel credential for the remote cache, the team its requests name, and
+/// what messages call it.
 struct VercelCredential {
-    token: String,
+    auth: RemoteCacheAuth,
     team: Option<Team>,
     source: &'static str,
 }
@@ -1356,30 +1330,71 @@ impl Team {
 
 /// `TURBO_TOKEN`, with `TURBO_TEAMID` or `TURBO_TEAM`, as CI and Vercel's
 /// GitHub Action set them; else `VERCEL_ARTIFACTS_TOKEN`, with the
-/// `VERCEL_ARTIFACTS_OWNER` it belongs to, as Vercel's builds set them. Either
-/// names the team in `remoteCache.team` when it gives none, and
-/// `LPM_REMOTE_CACHE_TEAM` names it over both.
-fn vercel_credential(config_team: Option<&str>) -> Option<VercelCredential> {
+/// `VERCEL_ARTIFACTS_OWNER` it belongs to, as Vercel's builds set them; else
+/// the login `lpm login --vercel` stored, which goes only to Vercel's own
+/// API (`api`). Each names the team in `remoteCache.team` when it gives
+/// none, and `LPM_REMOTE_CACHE_TEAM` names it over all of them.
+fn vercel_credential(
+    api: &str,
+    config_team: Option<&str>,
+) -> Result<Option<VercelCredential>, String> {
     let team_override = non_empty_env("LPM_REMOTE_CACHE_TEAM").map(Team::named);
     let config_team = || config_team.map(|team| Team::named(team.to_owned()));
+    let from_env = |token: String, source: &'static str, team: Option<Team>| {
+        if token
+            .bytes()
+            .all(|byte| byte == b'\t' || !(byte < 0x20 || byte == 0x7f))
+        {
+            Ok(Some(VercelCredential {
+                auth: RemoteCacheAuth::Static(token),
+                team,
+                source,
+            }))
+        } else {
+            Err(format!(
+                "{source} holds a character, such as a newline, that an HTTP header can't carry"
+            ))
+        }
+    };
     if let Some(token) = non_empty_env("TURBO_TOKEN") {
-        return Some(VercelCredential {
-            token,
-            team: team_override
-                .or_else(|| non_empty_env("TURBO_TEAMID").map(Team::id))
-                .or_else(|| non_empty_env("TURBO_TEAM").map(Team::named))
-                .or_else(config_team),
-            source: "TURBO_TOKEN",
-        });
+        let team = team_override
+            .or_else(|| non_empty_env("TURBO_TEAMID").map(Team::id))
+            .or_else(|| non_empty_env("TURBO_TEAM").map(Team::named))
+            .or_else(config_team);
+        return from_env(token, "TURBO_TOKEN", team);
     }
-    let token = non_empty_env("VERCEL_ARTIFACTS_TOKEN")?;
-    Some(VercelCredential {
-        token,
-        team: team_override
+    if let Some(token) = non_empty_env("VERCEL_ARTIFACTS_TOKEN") {
+        let team = team_override
             .or_else(|| non_empty_env("VERCEL_ARTIFACTS_OWNER").map(Team::id))
-            .or_else(config_team),
-        source: "VERCEL_ARTIFACTS_TOKEN",
-    })
+            .or_else(config_team);
+        return from_env(token, "VERCEL_ARTIFACTS_TOKEN", team);
+    }
+    let Some((login, _)) = crate::vercel::stored_login()? else {
+        return Ok(None);
+    };
+    crate::vercel::takes_stored_login(api)?;
+    let team = team_override.or_else(config_team).or_else(|| {
+        login
+            .account()
+            .team
+            .as_ref()
+            .map(|team| Team::id(team.id.clone()))
+    });
+    let auth = match login {
+        crate::vercel::StoredLogin::Token { token, .. } => RemoteCacheAuth::Static(token),
+        crate::vercel::StoredLogin::Oauth {
+            access_token,
+            expires_at,
+            ..
+        } => RemoteCacheAuth::VercelBrowserLogin(Arc::new(
+            crate::vercel::oauth::OauthSession::new(api.to_owned(), access_token, expires_at),
+        )),
+    };
+    Ok(Some(VercelCredential {
+        auth,
+        team,
+        source: STORED_VERCEL_LOGIN,
+    }))
 }
 
 /// `LPM_REMOTE_CACHE_SIGNATURE_KEY`, which `remoteCache.signature` requires.
@@ -1486,7 +1501,7 @@ impl RemoteCacheClient {
         let url = self.status_url()?;
         let idle = self.idle_timeout;
         let rejected = match self.auth {
-            RemoteCacheAuth::Static(_) => {
+            RemoteCacheAuth::Static(_) | RemoteCacheAuth::VercelBrowserLogin(_) => {
                 "the remote cache rejected LPM_REMOTE_CACHE_TOKEN (HTTP 401); check that the token is valid and has a cache scope"
             }
             RemoteCacheAuth::Session(_) => {
@@ -1683,7 +1698,9 @@ impl RemoteCacheClient {
             .and_then(serde_json::Value::as_bool)
             == Some(true);
         let credential = self.credential;
-        let detail = if token_rejected {
+        let detail = if token_rejected && credential == STORED_VERCEL_LOGIN {
+            format!("Vercel rejected {credential}; run `lpm login --vercel` again")
+        } else if token_rejected {
             format!("Vercel rejected {credential}; check that it is valid and hasn't expired")
         } else if status == StatusCode::PAYMENT_REQUIRED {
             "Vercel Remote Cache needs a payment method for this team; update it in the team's billing settings".to_string()
@@ -2297,9 +2314,6 @@ static HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(build_http_
 /// server that compresses it again for the transfer, as Vercel's does, spends
 /// time on both ends and drops the Content-Length the size check reads first.
 const STORED_ENCODING: &str = "identity";
-
-/// Names LPM to cache servers, as Vercel's fair-use terms expect of a client.
-const USER_AGENT: &str = concat!("lpm-rs/", env!("CARGO_PKG_VERSION"));
 
 /// The client for lookups, which leaves redirects to
 /// `fetch_redirected_artifact`, so the token never follows one.
@@ -5064,15 +5078,130 @@ mod tests {
         "VERCEL_ARTIFACTS_OWNER",
     ];
 
-    /// Every variable the provider reads cleared, then `set`.
-    fn vercel_env(set: &[(&'static str, &str)]) -> crate::test_env::ScopedEnv {
-        crate::test_env::ScopedEnv::update(VERCEL_VARIABLES.iter().map(|name| {
-            let value = set
+    /// Every variable the provider reads cleared, then `set`, with logins
+    /// stored in a home of their own.
+    struct VercelEnv {
+        _env: crate::test_env::ScopedEnv,
+        _home: tempfile::TempDir,
+    }
+
+    fn vercel_env(set: &[(&'static str, &str)]) -> VercelEnv {
+        let home = tempfile::tempdir().unwrap();
+        let isolated = [
+            ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+        ];
+        let env = crate::test_env::ScopedEnv::update(
+            VERCEL_VARIABLES
                 .iter()
-                .find(|(set_name, _)| set_name == name)
-                .map(|(_, value)| std::ffi::OsString::from(value));
-            (*name, value)
-        }))
+                .map(|name| {
+                    let value = set
+                        .iter()
+                        .find(|(set_name, _)| set_name == name)
+                        .map(|(_, value)| std::ffi::OsString::from(value));
+                    (*name, value)
+                })
+                .chain(isolated),
+        );
+        VercelEnv {
+            _env: env,
+            _home: home,
+        }
+    }
+
+    fn store_vercel_login(login: &crate::vercel::StoredLogin) {
+        crate::vercel::store_login(login).unwrap();
+    }
+
+    fn vercel_account(team: Option<(&str, &str)>) -> crate::vercel::Account {
+        crate::vercel::Account {
+            username: "ada".into(),
+            team: team.map(|(id, slug)| crate::vercel::Team {
+                id: id.into(),
+                slug: slug.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_stored_vercel_login_comes_after_the_environment_and_names_its_own_team() {
+        let _env = vercel_env(&[]);
+        store_vercel_login(&crate::vercel::StoredLogin::Token {
+            token: "vcp_stored".into(),
+            account: vercel_account(Some(("team_scoped", "acme"))),
+        });
+
+        let client = resolve_client(Some(&vercel_config(None)), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bearer_of(&client), "vcp_stored");
+        assert_eq!(client.credential, STORED_VERCEL_LOGIN);
+        assert_eq!(client.team.as_deref(), Some("team_scoped"));
+        assert_eq!(client.base_url, "https://api.vercel.com/v8");
+
+        let configured = resolve_client(Some(&vercel_config(Some("other"))), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(configured.team.as_deref(), Some("other"));
+
+        drop(_env);
+        let _env = vercel_env(&[("TURBO_TOKEN", "turbo")]);
+        store_vercel_login(&crate::vercel::StoredLogin::Token {
+            token: "vcp_stored".into(),
+            account: vercel_account(None),
+        });
+        let client = resolve_client(Some(&vercel_config(None)), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bearer_of(&client), "turbo");
+    }
+
+    #[test]
+    fn a_stored_vercel_login_is_never_sent_to_an_overriding_api() {
+        let _env = vercel_env(&[("LPM_VERCEL_API_URL", "https://vercel.example")]);
+        store_vercel_login(&crate::vercel::StoredLogin::Token {
+            token: "vcp_stored".into(),
+            account: vercel_account(None),
+        });
+
+        let error = resolve_client(Some(&vercel_config(None)), None)
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            error,
+            "LPM_VERCEL_API_URL points away from Vercel's API, and LPM sends the Vercel login it stores only to Vercel; set TURBO_TOKEN for that endpoint"
+        );
+    }
+
+    #[test]
+    fn a_stored_browser_login_sends_its_access_token_until_it_needs_refreshing() {
+        let _env = vercel_env(&[]);
+        let fresh_until = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        store_vercel_login(&crate::vercel::StoredLogin::Oauth {
+            access_token: "vca_access".into(),
+            expires_at: fresh_until,
+            refresh_token: "vcr_refresh".into(),
+            client_id: "cl_test".into(),
+            account: vercel_account(None),
+        });
+
+        let client = resolve_client(Some(&vercel_config(Some("acme"))), None)
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            client.auth,
+            RemoteCacheAuth::VercelBrowserLogin(_)
+        ));
+        assert_eq!(
+            REMOTE_RUNTIME.block_on(client.auth.bearer()).as_deref(),
+            Ok("vca_access")
+        );
     }
 
     fn vercel_config(team: Option<&str>) -> lpm_runner::lpm_json::LpmJsonConfig {
@@ -5090,7 +5219,9 @@ mod tests {
     fn bearer_of(client: &RemoteCacheClient) -> &str {
         match &client.auth {
             RemoteCacheAuth::Static(token) => token,
-            RemoteCacheAuth::Session(_) => panic!("a Vercel client never holds an LPM session"),
+            RemoteCacheAuth::Session(_) | RemoteCacheAuth::VercelBrowserLogin(_) => {
+                panic!("not a token")
+            }
         }
     }
 
@@ -5247,7 +5378,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "remote cache provider is vercel but no Vercel token is set; set TURBO_TOKEN, and TURBO_TEAM to the team's slug"
+            "remote cache provider is vercel but no Vercel token is set; run `lpm login --vercel`, or set TURBO_TOKEN and TURBO_TEAM"
         );
     }
 
@@ -5323,19 +5454,19 @@ mod tests {
     }
 
     #[test]
-    fn a_vercel_api_override_must_be_https_or_loopback_and_carries_v8() {
+    fn a_vercel_api_override_must_be_https_or_loopback() {
         for (url, base) in [
-            ("http://127.0.0.1:4010/", Some("http://127.0.0.1:4010/v8")),
+            ("http://127.0.0.1:4010/", Some("http://127.0.0.1:4010")),
             (
                 "https://vercel.example/api",
-                Some("https://vercel.example/api/v8"),
+                Some("https://vercel.example/api"),
             ),
             ("http://vercel.example", None),
             ("https://user:pass@vercel.example", None),
             ("https://vercel.example?x=1", None),
         ] {
             let _env = vercel_env(&[("LPM_VERCEL_API_URL", url)]);
-            assert_eq!(vercel_api_base().ok().as_deref(), base, "{url}");
+            assert_eq!(crate::vercel::api_base().ok().as_deref(), base, "{url}");
         }
     }
 

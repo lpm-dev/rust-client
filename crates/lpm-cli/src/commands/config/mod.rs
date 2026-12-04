@@ -53,7 +53,7 @@ use wizards::{
     run_release_age_configuration_wizard, run_release_age_policy_wizard, run_release_age_wizard,
     run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard, run_sigstore_wizard,
     run_skills_wizard, run_socket_wizard, run_source_analysis_wizard, run_triage_wizard,
-    run_trust_policy_wizard, run_typosquat_wizard, validate_trust_policy_value,
+    run_trust_policy_wizard, run_typosquat_wizard, run_vercel_wizard, validate_trust_policy_value,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,6 +262,9 @@ pub async fn run(
     }
     if action == "socket" {
         return run_socket_wizard(&config_path, set, json_output).await;
+    }
+    if action == "vercel" {
+        return run_vercel_wizard(set, json_output).await;
     }
 
     match action {
@@ -725,7 +728,7 @@ fn validate_action_arguments(
             "scripts" | "triage" | "sandbox" | "sigstore" | "signatures" | "trust-policy"
             | "typosquat" | "firewall" | "integrity" | "release-age" | "release-age-policy"
             | "source-analysis" | "skills" | "lpm-dev" | "lpm-skills" | "npm-skills"
-            | "lpm-insights" | "socket",
+            | "lpm-insights" | "socket" | "vercel",
         ) => key.is_some() || value.is_some(),
         Some(_) => false,
     };

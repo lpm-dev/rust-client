@@ -10,8 +10,32 @@ pub(crate) struct LogoutTargets<'a> {
     pub github: bool,
     pub gitlab: bool,
     pub socket: bool,
+    pub vercel: bool,
     pub custom_registry: Option<&'a str>,
     pub all_custom_registries: bool,
+}
+
+/// Removes the stored Vercel login. A browser login's refresh token is
+/// revoked first, which ends its access tokens too; revoking is best effort,
+/// and the local login goes either way.
+pub(crate) async fn revoke_and_clear_vercel_login(json_output: bool) -> Result<(), String> {
+    if let Ok(Some((
+        crate::vercel::StoredLogin::Oauth {
+            refresh_token,
+            client_id,
+            ..
+        },
+        _,
+    ))) = crate::vercel::stored_login()
+        && let Err(error) =
+            crate::vercel::oauth::revoke(crate::vercel::API, &client_id, &refresh_token).await
+        && !json_output
+    {
+        install_ui::warn_untrusted(&format!(
+            "{error}; revoke LPM's access in your Vercel account settings"
+        ));
+    }
+    lpm_auth::clear_vercel_login()
 }
 
 pub async fn run(
@@ -209,6 +233,17 @@ pub async fn run(
         crate::socket_dev::credentials_changed();
         if credential_cleared && !json_output {
             output::success("Logged out from Socket.dev");
+        }
+    }
+    if targets.vercel {
+        let credential_cleared = record_local_clear(
+            revoke_and_clear_vercel_login(json_output).await,
+            "Vercel local credential clearing",
+            &mut local_cleared,
+            &mut errors,
+        );
+        if credential_cleared && !json_output {
+            output::success("Logged out from Vercel");
         }
     }
     if let Some(url) = targets.custom_registry {

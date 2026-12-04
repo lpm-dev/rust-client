@@ -65,6 +65,192 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
     Ok(())
 }
 
+/// `lpm login --vercel`: checks a Vercel access token with Vercel and stores
+/// it for the `vercel` remote cache provider. Once LPM's "Sign in with
+/// Vercel" app may use Remote Cache, a terminal without `--token` logs in in
+/// the browser instead.
+pub async fn run_vercel(token: Option<String>, json_output: bool) -> Result<(), LpmError> {
+    use crate::vercel::{self, StoredLogin};
+
+    let base = vercel::api_base().map_err(LpmError::Config)?;
+    let interactive = !json_output && std::io::stdin().is_terminal();
+    let (login, described) = match token {
+        Some(token) => vercel_token_login(&base, token).await?,
+        None if interactive => match vercel::oauth::client_id() {
+            Some(client_id) => vercel_browser_login(&base, &client_id).await?,
+            None => {
+                install_ui::detail_untrusted(&format!(
+                    "Create an access token at {}, scoped to the team whose Remote Cache to use",
+                    vercel::TOKENS_PAGE
+                ));
+                // The page needs a signed-in browser; a terminal without one
+                // still has the address above.
+                let _ = open::that_detached(vercel::TOKENS_PAGE);
+                let token = cliclack::password("Vercel access token")
+                    .validate(|value: &String| reject_blank_token(value))
+                    .interact()
+                    .map_prompt_err(|e| {
+                        LpmError::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("token prompt failed: {e}"),
+                        ))
+                    })?;
+                vercel_token_login(&base, token).await?
+            }
+        },
+        None => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "pass a Vercel access token with `--token`, or set TURBO_TOKEN instead of storing one".to_string(),
+            });
+        }
+    };
+    let backend = vercel::store_login(&login).map_err(|e| {
+        LpmError::CredentialStorage(format!("failed to store the Vercel login: {e}"))
+    })?;
+    let storage = auth::AuthStorageStatus::from_backend(backend);
+    let account = login.account();
+    let method = match login {
+        StoredLogin::Token { .. } => "token",
+        StoredLogin::Oauth { .. } => "browser",
+    };
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "success": true,
+                "provider": "vercel",
+                "method": method,
+                "user": account.username,
+                "team": account.team,
+                "teams": described.teams,
+                "remote_cache": described.remote_cache,
+                "storage_backend": storage.backend_json_value(),
+                "storage_degraded": storage.degraded,
+            }))
+            .map_err(LpmError::Json)?
+        );
+        return Ok(());
+    }
+    install_ui::done_untrusted(&format!("Vercel login stored for {}", login.describe()));
+    match (&account.team, described.remote_cache.as_deref()) {
+        (Some(team), Some("enabled")) => {
+            install_ui::detail_untrusted(&format!("Remote Cache is enabled for {}", team.slug));
+        }
+        (Some(team), Some(status)) => install_ui::warn_untrusted(&format!(
+            "Vercel Remote Cache is {} for {}; turn it on in the team's settings",
+            status.replace('_', " "),
+            team.slug
+        )),
+        _ => {}
+    }
+    install_ui::detail(
+        "Use it in a project with `lpm config vercel`, or set remoteCache.provider to \"vercel\" in lpm.json",
+    );
+    render_storage_backend(storage);
+    Ok(())
+}
+
+async fn vercel_token_login(
+    base: &str,
+    token: String,
+) -> Result<(crate::vercel::StoredLogin, crate::vercel::TokenDescription), LpmError> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(empty_token_error());
+    }
+    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "a Vercel access token is printable ASCII with no spaces".into(),
+        });
+    }
+    let described = describe_vercel_token(base, token).await?;
+    let login = crate::vercel::StoredLogin::Token {
+        token: token.to_owned(),
+        account: crate::vercel::Account {
+            username: described.username.clone(),
+            team: described.scoped_team.clone(),
+        },
+    };
+    Ok((login, described))
+}
+
+async fn describe_vercel_token(
+    base: &str,
+    token: &str,
+) -> Result<crate::vercel::TokenDescription, LpmError> {
+    crate::vercel::describe_token(base, token)
+        .await
+        .map_err(|error| match error {
+            crate::vercel::ApiError::Unreachable(message) => LpmError::Network(message),
+            crate::vercel::ApiError::Refused(reason) => {
+                LpmError::Forbidden(format!("Vercel refused the token: {reason}"))
+            }
+        })
+}
+
+/// The browser login: the user approves a code on vercel.com, and picks the
+/// team projects use when their lpm.json names none.
+async fn vercel_browser_login(
+    base: &str,
+    client_id: &str,
+) -> Result<(crate::vercel::StoredLogin, crate::vercel::TokenDescription), LpmError> {
+    use crate::vercel::oauth;
+
+    let device = oauth::start_device_login(base, client_id)
+        .await
+        .map_err(LpmError::BrowserAuth)?;
+    let page = device
+        .verification_uri_complete
+        .as_deref()
+        .unwrap_or(&device.verification_uri);
+    install_ui::detail_untrusted(&format!(
+        "Open {} and confirm the code {}",
+        device.verification_uri, device.user_code
+    ));
+    let _ = open::that_detached(page);
+    let tokens = oauth::finish_device_login(base, client_id, &device)
+        .await
+        .map_err(LpmError::BrowserAuth)?;
+    let refresh_token = tokens.refresh_token.ok_or_else(|| {
+        LpmError::BrowserAuth("Vercel's login gave no refresh token to keep the login with".into())
+    })?;
+    let described = describe_vercel_token(base, &tokens.access_token).await?;
+    let team = match described.teams.as_slice() {
+        [] => None,
+        [only] => Some(only.clone()),
+        teams => {
+            let mut select = cliclack::select(
+                "Which team's Remote Cache should projects use when their lpm.json names none?",
+            );
+            for (index, team) in teams.iter().enumerate() {
+                select = select.item(index, &team.slug, "");
+            }
+            let none = teams.len();
+            select = select.item(none, "None", "name the team in each project");
+            let chosen = select.interact().map_err(|e| {
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("team prompt failed: {e}"),
+                ))
+            })?;
+            teams.get(chosen).cloned()
+        }
+    };
+    let login = crate::vercel::StoredLogin::Oauth {
+        access_token: tokens.access_token,
+        expires_at: tokens.expires_at,
+        refresh_token,
+        client_id: client_id.to_owned(),
+        account: crate::vercel::Account {
+            username: described.username.clone(),
+            team,
+        },
+    };
+    Ok((login, described))
+}
+
 /// `client` is the registry client the web login's requests take their
 /// `.npmrc` TLS settings from; a token given outright needs no request.
 pub async fn run_npm(

@@ -5,6 +5,7 @@ expression: json
 {
   "email": "test@example.com",
   "has_pool_access": true,
+  "integrations": [],
   "limits": {
     "private_packages": 100,
     "storage_bytes": 524288000
