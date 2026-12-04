@@ -37,9 +37,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
 SERVE_PY="$SCRIPT_DIR/serve.py"
-FIXTURE_VERSION="v0.87.0"
-NIGHTLY_VERSION="v0.88.0-nightly.20261118.42.d82ceea"
-LEADING_ZERO_NIGHTLY_VERSION="v0.88.0-nightly.20261118.43.g0123456"
+FIXTURE_VERSION="v0.90.0"
+NIGHTLY_VERSION="v0.91.0-nightly.20261204.42.d82ceea"
+LEADING_ZERO_NIGHTLY_VERSION="v0.91.0-nightly.20261204.43.g0123456"
 
 if [ ! -f "$INSTALL_SH" ]; then
   echo "FAIL: install.sh not found at $INSTALL_SH" >&2
@@ -990,21 +990,21 @@ pass "LPM_INSTALL_INSECURE=1 bypasses missing-manifest gate"
 
 # ── Case 12: the security floor refuses older releases ───────
 fdir="$(mktemp -d)"
-printf '{"tag_name": "%s"}\n' "v0.86.0" > "$fdir/api.json"
-write_signed_release "$fdir" 'below-floor-binary-bytes' v0.86.0
+printf '{"tag_name": "%s"}\n' "v0.89.0" > "$fdir/api.json"
+write_signed_release "$fdir" 'below-floor-binary-bytes' v0.89.0
 trap 'stop_server' EXIT
 start_server "$fdir"
 run_install_sh
 stop_server
 trap - EXIT
 [ "$RUN_RC" -ne 0 ] || fail "a release below the floor must be refused: $RUN_OUT"
-echo "$RUN_OUT" | grep -q "detected version v0.86.0 is below the minimum supported v0.87.0" \
+echo "$RUN_OUT" | grep -q "detected version v0.89.0 is below the minimum supported v0.90.0" \
   || fail "floor refusal did not name both versions: $RUN_OUT"
 echo "$RUN_OUT" | grep -q "Fetching signed checksums manifest" \
   && fail "floor refusal must come before any release download: $RUN_OUT"
 [ ! -e "$RUN_INSTALL_DIR/lpm" ] || fail "floor refusal must not install anything"
 rm -rf "$fdir"
-pass "security floor refuses releases older than v0.87.0 before downloading"
+pass "security floor refuses releases older than v0.90.0 before downloading"
 
 # ── Case 13: LPM_INSTALL_REQUIRE_SIGSTORE=1 refuses unverifiable installs
 release_commit="1e98fb8efbcc00f620678fc8091b512ed503768f"
@@ -1140,7 +1140,7 @@ pass "a binary that reports another version is refused before install"
 
 # ── Case 15: a prerelease of the floor version is below the floor ──
 fdir="$(mktemp -d)"
-floor_nightly="0.87.0-nightly.20261111.264.1d26c11"
+floor_nightly="0.90.0-nightly.20261129.291.fde37ca"
 printf '{"version": "%s"}\n' "$floor_nightly" > "$fdir/api.json"
 write_signed_release "$fdir" 'floor-nightly-binary-bytes' "v$floor_nightly"
 trap 'stop_server' EXIT
@@ -1148,14 +1148,14 @@ start_server "$fdir"
 LPM_INSTALL_CHANNEL=nightly run_install_sh
 unset LPM_INSTALL_CHANNEL
 [ "$RUN_RC" -ne 0 ] || fail "a nightly built before the floor release must be refused: $RUN_OUT"
-echo "$RUN_OUT" | grep -q "The latest nightly, v$floor_nightly, was built before v0.87.0" \
+echo "$RUN_OUT" | grep -q "The latest nightly, v$floor_nightly, was built before v0.90.0" \
   || fail "the nightly channel must say the latest nightly predates the floor: $RUN_OUT"
 echo "$RUN_OUT" | grep -q "attack signal" \
   && fail "a nightly that predates the floor is not a tampering signal: $RUN_OUT"
 LPM_INSTALL_VERSION="v$floor_nightly" run_install_sh
 unset LPM_INSTALL_VERSION
 [ "$RUN_RC" -ne 0 ] || fail "an explicit nightly built before the floor release must be refused: $RUN_OUT"
-echo "$RUN_OUT" | grep -q "detected version v$floor_nightly is below the minimum supported v0.87.0" \
+echo "$RUN_OUT" | grep -q "detected version v$floor_nightly is below the minimum supported v0.90.0" \
   || fail "floor refusal of an explicit nightly was unclear: $RUN_OUT"
 stop_server
 trap - EXIT
@@ -1252,7 +1252,7 @@ printf '{"tag_name": "%s"}\n' "$FIXTURE_VERSION" > "$fdir/api.json"
 write_signed_release "$fdir" 'notice-binary-bytes' "$FIXTURE_VERSION"
 # This fixture prints its notice first unless asked for no update check,
 # so it installs only when the installer sets LPM_NO_UPDATE_CHECK.
-notice_executable=$(printf '#!/bin/sh\n# notice-binary-bytes\n[ -n "${LPM_NO_UPDATE_CHECK:-}" ] || echo '"'"'Update available: 0.88.0'"'"'\necho '"'"'lpm %s'"'"'\n' "${FIXTURE_VERSION#v}")
+notice_executable=$(printf '#!/bin/sh\n# notice-binary-bytes\n[ -n "${LPM_NO_UPDATE_CHECK:-}" ] || echo '"'"'Update available: 0.91.0'"'"'\necho '"'"'lpm %s'"'"'\n' "${FIXTURE_VERSION#v}")
 if [ "$HOST_OS" = "Darwin" ]; then
   fixture_app="$fdir/.bundle-fixture/LPM CLI.app"
   printf '%s\n' "$notice_executable" > "$fixture_app/Contents/MacOS/lpm-rs"
@@ -1276,7 +1276,7 @@ pass "an update notice after the version line is not a mismatch"
 fdir="$(mktemp -d)"
 printf '{"tag_name": "%s"}\n' "$FIXTURE_VERSION" > "$fdir/api.json"
 write_signed_release "$fdir" 'stubborn-notice-binary-bytes' "$FIXTURE_VERSION"
-notice_executable=$(printf '#!/bin/sh\n# stubborn-notice-binary-bytes\necho '"'"'lpm %s'"'"'\nprintf '"'"'\\nUpdate available: 0.88.0\\n'"'"'\n' "${FIXTURE_VERSION#v}")
+notice_executable=$(printf '#!/bin/sh\n# stubborn-notice-binary-bytes\necho '"'"'lpm %s'"'"'\nprintf '"'"'\\nUpdate available: 0.91.0\\n'"'"'\n' "${FIXTURE_VERSION#v}")
 if [ "$HOST_OS" = "Darwin" ]; then
   fixture_app="$fdir/.bundle-fixture/LPM CLI.app"
   printf '%s\n' "$notice_executable" > "$fixture_app/Contents/MacOS/lpm-rs"

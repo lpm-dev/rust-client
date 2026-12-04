@@ -65,10 +65,10 @@ plist_array_contains_exact() {
 #
 # Override only as documented recovery; sets the same signal as
 # LPM_INSTALL_INSECURE but scoped to the floor check.
-MIN_VERSION="v0.87.0"
+MIN_VERSION="v0.90.0"
 
 # POSIX vX.Y.Z[-prerelease] comparator. As in semver, a prerelease sorts
-# before its release, so `v0.87.0-nightly.… < v0.87.0`: a nightly of the
+# before its release, so `v0.90.0-nightly.… < v0.90.0`: a nightly of the
 # floor version was built before that release. Two prereleases of the same
 # version compare equal. Returns 0 (true) if $1 < $2, non-zero otherwise.
 version_lt() {
