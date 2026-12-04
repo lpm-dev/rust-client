@@ -5845,7 +5845,7 @@ mod tests {
         });
         let client = vercel_browser_client(&server, "vca_old");
 
-        let status = REMOTE_RUNTIME.block_on(client.clone().fetch_status_async());
+        let status = REMOTE_RUNTIME.block_on(client.fetch_status_async());
 
         assert_eq!(
             status.err().as_deref(),
