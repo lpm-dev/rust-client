@@ -12,8 +12,8 @@ use super::{
     PublishedCacheEntry, append_bytes, cache_entry_lock_path, cache_meta_json,
     check_archive_size_limits, create_private_cache_file, directory_identity, open_cache_entry,
     open_cache_entry_file, open_task_cache, publish_cache_entry, read_cache_log, read_cache_meta,
-    read_entry_to_string, validate_archive_entry_type, validate_archive_path, validate_cache_key,
-    validate_local_cache_entry, validate_text_entry_size, write_cache_meta,
+    read_entry_to_string, sync_file, validate_archive_entry_type, validate_archive_path,
+    validate_cache_key, validate_local_cache_entry, validate_text_entry_size, write_cache_meta,
     write_private_cache_file,
 };
 use lpm_common::{LpmError, LpmRoot};
@@ -258,7 +258,7 @@ fn write_local_entry_from_remote_artifact(
         let file = buffered
             .into_inner()
             .map_err(|error| LpmError::Io(error.into_error()))?;
-        file.sync_all()?;
+        sync_file(&file)?;
     }
     write_private_cache_file(staging, "stdout.log", stdout.as_bytes())?;
     write_private_cache_file(staging, "stderr.log", stderr.as_bytes())?;

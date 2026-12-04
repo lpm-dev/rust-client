@@ -1,6 +1,6 @@
 use super::*;
 
-const RESTORE_JOURNAL_NAME: &str = "transaction.bin";
+pub(super) const RESTORE_JOURNAL_NAME: &str = "transaction.bin";
 pub(super) const RESTORE_JOURNAL_MAGIC: &[u8] = b"LPMRESTORE\x02";
 pub(super) const RESTORE_OWNER_NAME: &str = "owner";
 const RESTORE_OWNER_MAGIC: &[u8] = b"LPMRESTOREOWNER\x01";
@@ -12,7 +12,7 @@ const RESTORE_REGISTRY_MAGIC: &[u8] = b"LPMRESTORERECORD\x03";
 const RESTORE_REGISTRY_DIR: &str = ".task-restores";
 const RESTORE_TOKEN_BYTES: usize = 32;
 const MAX_RESTORE_REGISTRY_BYTES: u64 = 16 * 1024;
-const MAX_RESTORE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_RESTORE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
 fn copy_with_reusable_buffer(
     reader: &mut impl Read,
@@ -239,7 +239,6 @@ impl StagedOutputs {
             })?;
         let staging = staging_parent.open_dir_nofollow(staging_name)?;
         restrict_open_directory(&staging, "task cache restore staging directory")?;
-        sync_cap_directory(&staging_parent)?;
         let mut token = [0u8; RESTORE_TOKEN_BYTES];
         getrandom::fill(&mut token).map_err(|error| {
             LpmError::Task(format!(
@@ -249,7 +248,6 @@ impl StagedOutputs {
         write_restore_owner_open(&staging, &token)?;
         staging.create_dir("outputs")?;
         staging.create_dir("backups")?;
-        sync_cap_directory(&staging)?;
         let output = staging.open_dir_nofollow("outputs")?;
         write_restore_registration(
             &registry_record,
@@ -310,12 +308,8 @@ impl StagedOutputs {
                 .as_ref()
                 .expect("restore staging directory exists")
                 .outputs;
-            let (parent, _) = open_or_create_parent_nofollow(
-                outputs_root,
-                &relative,
-                "staged output",
-                DirectoryCreationDurability::Deferred,
-            )?;
+            let (parent, _) =
+                open_or_create_parent_nofollow(outputs_root, &relative, "staged output")?;
             self.staged_parent = Some((parent_path.to_path_buf(), parent));
         }
         let parent = &self
@@ -918,10 +912,11 @@ fn restore_registry_record(
     canonical_project: &Path,
 ) -> Result<RestoreRegistryRecord, LpmError> {
     let (cache, cache_path) = open_cache_root(root, true)?.expect("created cache directory");
-    let registry_dir = open_or_create_directory(
+    let registry_dir = open_or_create_directory_with(
         &cache,
         RESTORE_REGISTRY_DIR,
         true,
+        false,
         "task cache restore registry",
     )?
     .expect("created task cache restore registry");
@@ -964,8 +959,6 @@ fn write_restore_owner_open(
     owner.write_all(RESTORE_OWNER_MAGIC)?;
     owner.write_all(token)?;
     set_open_file_permissions_restricted(&owner)?;
-    owner.sync_all()?;
-    sync_cap_directory(restore)?;
     Ok(())
 }
 
@@ -1138,7 +1131,7 @@ fn decode_restore_registration(bytes: &[u8]) -> Result<RestoreRegistration, LpmE
 
 fn remove_restore_registration(record: &RestoreRegistryRecord) -> Result<(), LpmError> {
     match record.dir.remove_file_or_symlink(&record.name) {
-        Ok(()) => sync_cap_directory(&record.dir)?,
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -1308,12 +1301,23 @@ fn recover_registered_restore(
         }
         Err(error) => return Err(error.into()),
     };
-    let journal_len = journal_file.metadata()?.len();
-    if journal_len > MAX_RESTORE_JOURNAL_BYTES {
-        return Err(LpmError::Task(format!(
-            "task cache restore journal exceeds {MAX_RESTORE_JOURNAL_BYTES} bytes: {}",
+    // A restore doesn't sync its journal, so one a crash tore is abandoned:
+    // its staging directory goes, and the outputs stay as the crash left
+    // them, as an unsynced restore's would. Failing here instead would fail
+    // every later restore of the project.
+    let abandon_torn_journal = |staging: Dir| -> Result<(), LpmError> {
+        tracing::debug!(
+            "abandoning task cache restore with a torn journal: {}",
             restore_dir.display()
-        )));
+        );
+        if cleanup_open_staging(&staging_parent, staging_name, staging, token)? {
+            remove_restore_registration(record)?;
+        }
+        Ok(())
+    };
+    if journal_file.metadata()?.len() > MAX_RESTORE_JOURNAL_BYTES {
+        drop(journal_file);
+        return abandon_torn_journal(staging);
     }
     let (journal, metadata) = lpm_common::read_file_capped_from_open_file(
         journal_file.into_std(),
@@ -1331,7 +1335,9 @@ fn recover_registered_restore(
             journal_path.display()
         )));
     }
-    let journal = decode_restore_journal(&journal)?;
+    let Ok(journal) = decode_restore_journal(&journal) else {
+        return abandon_torn_journal(staging);
+    };
     let output = staging.open_dir_nofollow("outputs").map_err(|error| {
         LpmError::Task(format!(
             "task cache recovery output root is unsafe: {error}"
@@ -1351,12 +1357,8 @@ fn recover_registered_restore(
                 &RECOVERY_BACKUP_RACE_BARRIER,
                 &restore_dir.join("backups").join(&relative),
             );
-            let (destination_parent, destination_name) = open_or_create_parent_nofollow(
-                &project,
-                &relative,
-                "recovery destination",
-                DirectoryCreationDurability::Immediate,
-            )?;
+            let (destination_parent, destination_name) =
+                open_or_create_parent_nofollow(&project, &relative, "recovery destination")?;
             match destination_parent.remove_file_or_symlink(&destination_name) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1374,7 +1376,7 @@ fn recover_registered_restore(
                 lookup_path_parent_nofollow(&project, &relative, "recovery destination")?
         {
             match destination_parent.remove_file_or_symlink(&destination_name) {
-                Ok(()) => sync_cap_directory(&destination_parent)?,
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -1386,7 +1388,7 @@ fn recover_registered_restore(
             lookup_path_parent_nofollow(&project, &relative, "recovery directory")?
         {
             match parent.remove_dir(name) {
-                Ok(()) => sync_cap_directory(&parent)?,
+                Ok(()) => {}
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -1459,10 +1461,7 @@ fn cleanup_open_staging(
     let identity = lpm_common::atomic_write::file_identity(&staging.try_clone()?.into_std_file())?;
     drop(staging);
     match project.remove_dir(staging_name) {
-        Ok(()) => {
-            sync_cap_directory(project)?;
-            Ok(true)
-        }
+        Ok(()) => Ok(true),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1540,34 +1539,92 @@ fn open_optional_regular_file(
     Ok(Some(file))
 }
 
-#[derive(Clone, Copy)]
-enum DirectoryCreationDurability {
-    Immediate,
-    Deferred,
-}
-
 /// Whether `existing` already holds what publishing `staged` over it would
 /// leave: the same bytes, permissions and modification time. Both handles
 /// are left at an unspecified offset.
-fn output_already_restored(
+/// What an output already in the project needs for the restore to leave
+/// what the archive holds there.
+enum ExistingOutput {
+    /// Nothing: it holds the archive's bytes, mode and mtime.
+    Restored,
+    /// The archived mtime, `archived`, in place of its own, `original`: it
+    /// holds the archive's bytes and mode, and its mtime is finer than the
+    /// whole second the archive keeps, as the run that stored the entry left
+    /// it.
+    ArchivedTime {
+        original: std::time::SystemTime,
+        archived: std::time::SystemTime,
+    },
+    /// Replacing.
+    Replace,
+}
+
+fn compare_existing_output(
     existing: &cap_std::fs::File,
     staged: &cap_std::fs::File,
     buffer: &mut Vec<u8>,
-) -> Result<bool, LpmError> {
+) -> Result<ExistingOutput, LpmError> {
     let existing_metadata = existing.metadata()?;
     let staged_metadata = staged.metadata()?;
     if existing_metadata.len() != staged_metadata.len()
         || !restored_permissions_match(&existing_metadata, &staged_metadata)
-        || existing_metadata.modified()? != staged_metadata.modified()?
     {
-        return Ok(false);
+        return Ok(ExistingOutput::Replace);
     }
-    Ok(same_bytes(
-        existing,
-        staged,
-        existing_metadata.len(),
-        buffer,
-    )?)
+    let original = existing_metadata.modified()?.into_std();
+    let archived = staged_metadata.modified()?.into_std();
+    let needed = if original == archived {
+        ExistingOutput::Restored
+    } else if archived_time_settable_in_place(&existing_metadata, original, archived) {
+        ExistingOutput::ArchivedTime { original, archived }
+    } else {
+        return Ok(ExistingOutput::Replace);
+    };
+    Ok(
+        if same_bytes(existing, staged, existing_metadata.len(), buffer)? {
+            needed
+        } else {
+            ExistingOutput::Replace
+        },
+    )
+}
+
+/// Whether an output's own mtime, `original`, can take the `archived` one
+/// in place (`set_open_file_modified`): when no other link shares the file
+/// and the two agree to the whole second the archive keeps. A crash leaves
+/// such an output with the same bytes and an mtime under a second from its
+/// own. Windows sets times only through a handle open to write attributes,
+/// which the restore doesn't hold, so it replaces the output instead.
+#[cfg(unix)]
+fn archived_time_settable_in_place(
+    metadata: &cap_std::fs::Metadata,
+    original: std::time::SystemTime,
+    archived: std::time::SystemTime,
+) -> bool {
+    use cap_std::fs::MetadataExt as _;
+
+    metadata.nlink() == 1
+        && original
+            .duration_since(archived)
+            .is_ok_and(|finer| finer < std::time::Duration::from_secs(1))
+}
+
+#[cfg(not(unix))]
+fn archived_time_settable_in_place(
+    _metadata: &cap_std::fs::Metadata,
+    _original: std::time::SystemTime,
+    _archived: std::time::SystemTime,
+) -> bool {
+    false
+}
+
+/// Sets an open file's mtime through a duplicate of its handle. Unix needs
+/// only ownership of the file for that, not a handle open to write.
+fn set_open_file_modified(
+    file: &cap_std::fs::File,
+    modified: std::time::SystemTime,
+) -> std::io::Result<()> {
+    file.try_clone()?.into_std().set_modified(modified)
 }
 
 /// Whether both readers hold exactly `len` bytes, the same ones. A reader
@@ -1658,14 +1715,10 @@ fn publish_verified_file(
     let mut temporary = temporary.into_std();
     let result = (|| {
         let size = metadata.len();
-        {
-            let mut limited = (&mut source).take(size);
-            std::io::copy(&mut limited, &mut temporary)?;
-            if limited.limit() != 0 {
-                return Err(LpmError::Task(format!(
-                    "{label} became shorter while it was copied"
-                )));
-            }
+        if copy_file_bytes(&mut source, &mut temporary, size)? != size {
+            return Err(LpmError::Task(format!(
+                "{label} became shorter while it was copied"
+            )));
         }
         let mut extra = [0u8; 1];
         if source.read(&mut extra)? != 0 || source.metadata()?.len() != size {
@@ -1682,14 +1735,12 @@ fn publish_verified_file(
             ))?;
         }
         temporary.flush()?;
-        sync_restore_file(&temporary)?;
         drop(temporary);
         destination_parent.rename(
             Path::new(&temporary_name),
             destination_parent,
             Path::new(destination_name),
         )?;
-        sync_cap_directory(destination_parent)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1730,7 +1781,6 @@ fn publish_staged_file(
             }
             Err(error) => return Err(error.into()),
         }
-        sync_cap_directory(destination_parent)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1740,8 +1790,30 @@ fn publish_staged_file(
 }
 
 /// Copies the verified staged output, read through its open handle, into
-/// `temporary` with its modification time and mode, durably, and closes
+/// `temporary` with its modification time and mode, and closes
 /// both, as FAT can't rename or remove a name a handle holds open.
+/// Copies up to `size` bytes from `source` and returns how many it copied.
+/// `std::io::copy` copies between files in the kernel on Linux, and
+/// elsewhere reads 8 KiB at a time, so a larger file elsewhere goes through
+/// a 64 KiB buffer.
+fn copy_file_bytes(
+    source: &mut std::fs::File,
+    destination: &mut std::fs::File,
+    size: u64,
+) -> std::io::Result<u64> {
+    use std::io::{Read as _, Write as _};
+
+    const COPY_BUFFER_BYTES: usize = 64 * 1024;
+    let mut limited = source.take(size);
+    if cfg!(target_os = "linux") || size <= 8 * 1024 {
+        return std::io::copy(&mut limited, destination);
+    }
+    let mut buffered = std::io::BufWriter::with_capacity(COPY_BUFFER_BYTES, destination);
+    let copied = std::io::copy(&mut limited, &mut buffered)?;
+    buffered.flush()?;
+    Ok(copied)
+}
+
 fn copy_staged_file(
     source: cap_std::fs::File,
     temporary: cap_std::fs::File,
@@ -1753,14 +1825,10 @@ fn copy_staged_file(
     source.rewind()?;
     let mut temporary = temporary.into_std();
     let size = metadata.len();
-    {
-        let mut limited = (&mut source).take(size);
-        std::io::copy(&mut limited, &mut temporary)?;
-        if limited.limit() != 0 {
-            return Err(LpmError::Task(
-                "staged task cache output became shorter while it was copied".into(),
-            ));
-        }
+    if copy_file_bytes(&mut source, &mut temporary, size)? != size {
+        return Err(LpmError::Task(
+            "staged task cache output became shorter while it was copied".into(),
+        ));
     }
     let mut extra = [0u8; 1];
     if source.read(&mut extra)? != 0 || source.metadata()?.len() != size {
@@ -1778,7 +1846,6 @@ fn copy_staged_file(
         ))?;
     }
     temporary.flush()?;
-    sync_restore_file(&temporary)?;
     Ok(same_file::Handle::from_file(temporary)?)
 }
 
@@ -1817,7 +1884,6 @@ fn link_publication_receipt(
         ));
     }
     source_parent.rename(Path::new(&receipt_name), source_parent, source_name)?;
-    sync_cap_directory(source_parent)?;
     Ok(())
 }
 
@@ -1975,14 +2041,12 @@ fn write_open_file_atomic_with<T>(
     let result = (|| {
         let output = write(&mut temporary)?;
         set_open_file_permissions_restricted(&temporary)?;
-        temporary.sync_all()?;
         drop(temporary);
         directory.rename(
             Path::new(&temporary_name),
             directory,
             Path::new(destination_name),
         )?;
-        sync_cap_directory(directory)?;
         Ok(output)
     })();
     if result.is_err() {
@@ -2177,7 +2241,9 @@ pub(super) struct RestoreTransaction {
     backup: Dir,
     project_parent: Option<CachedRestoreDirectory>,
     output_parent: Option<CachedRestoreDirectory>,
+    backup_parent: Option<CachedRestoreDirectory>,
     installed: Vec<AppliedOutput>,
+    retimed: Vec<RetimedOutput>,
     installed_trees: Vec<PathBuf>,
     created_dirs: Vec<PathBuf>,
     mutated_dirs: HashSet<PathBuf>,
@@ -2194,6 +2260,13 @@ struct AppliedOutput {
     relative: PathBuf,
     backed_up: bool,
     installed: bool,
+}
+
+/// An output the restore gave the archived mtime in place, with the mtime
+/// a rollback puts back.
+struct RetimedOutput {
+    relative: PathBuf,
+    original: std::time::SystemTime,
 }
 
 impl RestoreTransaction {
@@ -2229,7 +2302,9 @@ impl RestoreTransaction {
             backup,
             project_parent: None,
             output_parent: None,
+            backup_parent: None,
             installed: Vec::with_capacity(output_count),
+            retimed: Vec::new(),
             installed_trees: Vec::new(),
             created_dirs: Vec::with_capacity(output_count.min(64)),
             mutated_dirs: HashSet::with_capacity(output_count.min(64)),
@@ -2282,7 +2357,6 @@ impl RestoreTransaction {
                 Ok(destination) => destination,
                 Err(error) => {
                     let _ = self.project.remove_file_or_symlink(&root);
-                    let _ = sync_cap_directory(&self.project);
                     return Err(LpmError::Task(format!(
                         "task cache output tree changed during publication at {}: {error}",
                         self.project_dir.join(&root).display()
@@ -2296,7 +2370,6 @@ impl RestoreTransaction {
                 clean_open_cache_ephemeral(&destination)?;
                 drop(destination);
                 self.project.remove_dir(&root)?;
-                sync_cap_directory(&self.project)?;
                 return Err(LpmError::Task(format!(
                     "staged task cache output tree changed during publication at {}",
                     self.project_dir.join(&root).display()
@@ -2385,7 +2458,6 @@ impl RestoreTransaction {
                 clean_open_cache_ephemeral(&destination)?;
                 drop(destination);
                 self.project.remove_dir(&root)?;
-                sync_cap_directory(&self.project)?;
                 return Err(LpmError::Task(format!(
                     "staged task cache output tree changed during publication at {}",
                     self.project_dir.join(&root).display()
@@ -2443,62 +2515,59 @@ impl RestoreTransaction {
                 destination.display()
             )));
         }
-        // Replacing an output backs it up and removes it under several
-        // durability syncs. One that already holds what the restore would
-        // leave stays as it is: recovery and rollback never touch an
-        // existing output without a backup.
+        // Replacing an output backs it up and removes it. One that already
+        // holds what the restore would leave stays as it is, and one that
+        // differs only below the archived second gets the archived mtime in
+        // place: recovery and rollback never touch the bytes of an existing
+        // output without a backup.
+        let open_staged = || {
+            open_optional_regular_file(output_parent, destination_name, "staged task cache output")?
+                .ok_or_else(|| {
+                    LpmError::Task(format!(
+                        "staged task cache output disappeared: {}",
+                        relative.display()
+                    ))
+                })
+        };
+        let mut staged = None;
         if let Some(existing) = &existing {
-            let staged = open_optional_regular_file(
-                output_parent,
-                destination_name,
-                "staged task cache output",
-            )?
-            .ok_or_else(|| {
-                LpmError::Task(format!(
-                    "staged task cache output disappeared: {}",
-                    relative.display()
-                ))
-            })?;
-            if output_already_restored(existing, &staged, &mut self.comparison_buffer)? {
-                return Ok(());
+            let compared = staged.insert(open_staged()?);
+            match compare_existing_output(existing, compared, &mut self.comparison_buffer)? {
+                ExistingOutput::Restored => return Ok(()),
+                ExistingOutput::ArchivedTime { original, archived } => {
+                    set_open_file_modified(existing, archived)?;
+                    self.retimed.push(RetimedOutput {
+                        relative: relative.to_path_buf(),
+                        original,
+                    });
+                    return Ok(());
+                }
+                ExistingOutput::Replace => {}
             }
         }
-        self.installed.push(AppliedOutput {
-            relative: relative.to_path_buf(),
-            backed_up: false,
-            installed: false,
-        });
-        let applied = self.installed.last_mut().expect("output record was added");
+        let output_file = match staged {
+            Some(staged) => staged,
+            None => open_staged()?,
+        };
         if let Some(existing) = existing {
-            let (backup_parent, backup_name) = open_or_create_parent_nofollow(
-                &self.backup,
-                relative,
-                "restore backup",
-                DirectoryCreationDurability::Immediate,
-            )?;
-            publish_verified_file(
-                existing,
-                &backup_parent,
-                &backup_name,
-                "task cache restore backup source",
-            )?;
-            applied.backed_up = true;
-            #[cfg(test)]
-            fail_after_first_backup_sync(&self.project_dir, relative)?;
-            destination_parent.remove_file_or_symlink(destination_name)?;
-            sync_cap_directory(destination_parent)?;
+            self.back_up_and_remove(existing, relative, destination_name)?;
+        } else {
+            self.installed.push(AppliedOutput {
+                relative: relative.to_path_buf(),
+                backed_up: false,
+                installed: false,
+            });
         }
-        let output_file = open_optional_regular_file(
-            output_parent,
-            destination_name,
-            "staged task cache output",
-        )?
-        .ok_or_else(|| {
-            LpmError::Task(format!(
-                "staged task cache output disappeared: {}",
-                relative.display()
-            ))
-        })?;
+        let destination_parent = &self
+            .project_parent
+            .as_ref()
+            .expect("project restore parent was opened")
+            .dir;
+        let output_parent = &self
+            .output_parent
+            .as_ref()
+            .expect("staged output parent was opened")
+            .dir;
         #[cfg(test)]
         wait_for_cache_race_barrier(
             &STAGED_OUTPUT_RACE_BARRIER,
@@ -2516,7 +2585,10 @@ impl RestoreTransaction {
             &PUBLISHED_OUTPUT_RACE_BARRIER,
             &self.project_dir.join(relative),
         );
-        applied.installed = true;
+        self.installed
+            .last_mut()
+            .expect("output record was added")
+            .installed = true;
         self.mutated_dirs
             .insert(destination_parent_path.to_path_buf());
         Ok(())
@@ -2549,30 +2621,14 @@ impl RestoreTransaction {
                 destination.display()
             )));
         }
-        self.installed.push(AppliedOutput {
-            relative: relative.to_path_buf(),
-            backed_up: false,
-            installed: false,
-        });
-        let applied = self.installed.last_mut().expect("output record was added");
         if let Some(existing) = existing {
-            let (backup_parent, backup_name) = open_or_create_parent_nofollow(
-                &self.backup,
-                relative,
-                "restore backup",
-                DirectoryCreationDurability::Immediate,
-            )?;
-            publish_verified_file(
-                existing,
-                &backup_parent,
-                &backup_name,
-                "task cache restore backup source",
-            )?;
-            applied.backed_up = true;
-            #[cfg(test)]
-            fail_after_first_backup_sync(&self.project_dir, relative)?;
-            destination_parent.remove_file_or_symlink(destination_name)?;
-            sync_cap_directory(destination_parent)?;
+            self.back_up_and_remove(existing, relative, destination_name)?;
+        } else {
+            self.installed.push(AppliedOutput {
+                relative: relative.to_path_buf(),
+                backed_up: false,
+                installed: false,
+            });
         }
         self.mutated_dirs
             .insert(destination_parent_path.to_path_buf());
@@ -2628,6 +2684,61 @@ impl RestoreTransaction {
         Ok(())
     }
 
+    fn ensure_backup_parent(&mut self, relative: &Path) -> Result<(), LpmError> {
+        let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
+        if self
+            .backup_parent
+            .as_ref()
+            .is_some_and(|cached| cached.relative == parent_path)
+        {
+            return Ok(());
+        }
+        let (dir, _) = open_or_create_parent_nofollow(&self.backup, relative, "restore backup")?;
+        self.backup_parent = Some(CachedRestoreDirectory {
+            relative: parent_path.to_path_buf(),
+            dir,
+        });
+        Ok(())
+    }
+
+    /// Backs `existing` up and removes it from the project, recorded so a
+    /// rollback puts it back.
+    fn back_up_and_remove(
+        &mut self,
+        existing: cap_std::fs::File,
+        relative: &Path,
+        destination_name: &std::ffi::OsStr,
+    ) -> Result<(), LpmError> {
+        self.installed.push(AppliedOutput {
+            relative: relative.to_path_buf(),
+            backed_up: false,
+            installed: false,
+        });
+        self.ensure_backup_parent(relative)?;
+        publish_verified_file(
+            existing,
+            &self
+                .backup_parent
+                .as_ref()
+                .expect("restore backup parent was opened")
+                .dir,
+            destination_name,
+            "task cache restore backup source",
+        )?;
+        self.installed
+            .last_mut()
+            .expect("output record was added")
+            .backed_up = true;
+        #[cfg(test)]
+        fail_after_first_backup(&self.project_dir, relative)?;
+        self.project_parent
+            .as_ref()
+            .expect("project restore parent was opened")
+            .dir
+            .remove_file_or_symlink(destination_name)?;
+        Ok(())
+    }
+
     fn ensure_output_parent(&mut self, parent_path: &Path) -> Result<(), LpmError> {
         if self
             .output_parent
@@ -2650,10 +2761,12 @@ impl RestoreTransaction {
         Ok(())
     }
 
+    /// Reopens each project directory the restore changed by its path,
+    /// without following links, so one swapped for a link while the restore
+    /// ran fails it before it commits.
     fn prepare_commit(&self) -> Result<(), LpmError> {
         for relative in &self.mutated_dirs {
-            let directory = open_directory_nofollow(&self.project, relative, "restore output")?;
-            sync_cap_directory(&directory)?;
+            open_directory_nofollow(&self.project, relative, "restore output")?;
         }
         Ok(())
     }
@@ -2680,7 +2793,21 @@ impl RestoreTransaction {
     fn rollback(&mut self) -> Result<(), LpmError> {
         self.project_parent = None;
         self.output_parent = None;
+        self.backup_parent = None;
         let mut first_error: Option<std::io::Error> = None;
+        for retimed in self.retimed.iter().rev() {
+            let put_back = lookup_file_nofollow(&self.project, &retimed.relative, "restore output")
+                .map_err(|error| std::io::Error::other(error.to_string()))
+                .and_then(|output| match output {
+                    Some(output) => set_open_file_modified(&output, retimed.original),
+                    None => Ok(()),
+                });
+            if let Err(error) = put_back
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
         for applied in self.installed.iter().rev() {
             let destination_parent =
                 open_existing_parent_nofollow(&self.project, &applied.relative, "restore output");
@@ -2724,14 +2851,7 @@ impl RestoreTransaction {
                     Err(_) => {}
                 }
             }
-            if !applied.backed_up
-                && let Err(error) = sync_cap_directory(&destination_parent)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
         }
-        let mut removed_tree = false;
         for relative in self.installed_trees.iter().rev() {
             let tree = match self.project.open_dir_nofollow(relative) {
                 Ok(tree) => tree,
@@ -2751,28 +2871,17 @@ impl RestoreTransaction {
             }
             drop(tree);
             match self.project.remove_dir(relative) {
-                Ok(()) => removed_tree = true,
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) if first_error.is_none() => first_error = Some(error),
                 Err(_) => {}
             }
-        }
-        if removed_tree
-            && let Err(error) = sync_cap_directory(&self.project)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
         }
         for directory in self.created_dirs.iter().rev() {
             match open_existing_parent_nofollow(&self.project, directory, "restore directory") {
                 Ok((parent, name)) => {
                     if let Err(error) = parent.remove_dir(name)
                         && error.kind() != std::io::ErrorKind::NotFound
-                        && first_error.is_none()
-                    {
-                        first_error = Some(error);
-                    }
-                    if let Err(error) = sync_cap_directory(&parent)
                         && first_error.is_none()
                     {
                         first_error = Some(error);
@@ -2920,7 +3029,6 @@ fn open_or_create_parent_nofollow(
     root: &Dir,
     relative: &Path,
     label: &str,
-    durability: DirectoryCreationDurability,
 ) -> Result<(Dir, std::ffi::OsString), LpmError> {
     let mut components = relative.components().peekable();
     let mut parent = root.try_clone()?;
@@ -2938,9 +3046,6 @@ fn open_or_create_parent_nofollow(
             Ok(next) => parent = next,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 parent.create_dir(name)?;
-                if matches!(durability, DirectoryCreationDurability::Immediate) {
-                    sync_cap_directory(&parent)?;
-                }
                 parent = parent.open_dir_nofollow(name)?;
             }
             Err(error) => {
@@ -2956,26 +3061,16 @@ fn open_or_create_parent_nofollow(
     )))
 }
 
-fn sync_cap_directory(directory: &Dir) -> Result<(), std::io::Error> {
-    record_restore_durability_sync();
-    sync_directory_handle(directory)
-}
-
-fn sync_restore_file(file: &std::fs::File) -> Result<(), std::io::Error> {
-    record_restore_durability_sync();
-    file.sync_all()
-}
-
 #[cfg(test)]
-fn fail_after_first_backup_sync(project_dir: &Path, relative: &Path) -> Result<(), LpmError> {
-    let injected = BACKUP_SYNC_FAILURES
+fn fail_after_first_backup(project_dir: &Path, relative: &Path) -> Result<(), LpmError> {
+    let injected = BACKUP_FAILURES
         .lock()
-        .expect("backup sync failure lock")
+        .expect("backup failure lock")
         .iter()
         .any(|failure| failure.project == project_dir && failure.relative == relative);
     if injected {
         return Err(LpmError::Task(format!(
-            "failed to sync task cache backup {}: injected failure",
+            "failed to back up task cache output {}: injected failure",
             relative.display()
         )));
     }
@@ -3137,7 +3232,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_restore_durably_removes_its_record_and_staging_directory() {
+    fn successful_restore_removes_its_record_and_staging_directory() {
         let root_dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(root_dir.path());
         let project = tempfile::tempdir().unwrap();
