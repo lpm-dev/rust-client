@@ -4903,7 +4903,7 @@ mod tests {
         let result = restore_archive(&archive_path, target.path(), &["dist/**".into()]);
         drop(injected);
 
-        assert_injected_backup_failure(result, "dist/value-01.txt");
+        assert_injected_backup_failure(result, &Path::new("dist").join("value-01.txt"));
         assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), written);
     }
 
@@ -5000,15 +5000,18 @@ mod tests {
         assert!(same);
     }
 
+    /// `relative` is the output's path as restore builds it, joined from
+    /// its components, so it reads with the platform's separator.
     fn assert_injected_backup_failure<T: std::fmt::Debug>(
         result: Result<T, LpmError>,
-        relative: &str,
+        relative: &Path,
     ) {
         let error = result.expect_err("the injected backup failure was not observed");
         assert_eq!(
             error.to_string(),
             LpmError::Task(format!(
-                "failed to back up task cache output {relative}: injected failure"
+                "failed to back up task cache output {}: injected failure",
+                relative.display()
             ))
             .to_string()
         );
@@ -5031,7 +5034,7 @@ mod tests {
         let result = restore_archive(&archive_path, target.path(), &["dist/**".into()]);
         drop(injected);
 
-        assert_injected_backup_failure(result, "dist/value-01.txt");
+        assert_injected_backup_failure(result, &Path::new("dist").join("value-01.txt"));
         assert!(file_identity(&matching) == matching_identity);
         assert_eq!(fs::read_to_string(&matching).unwrap(), "cached-value-0");
         assert_eq!(fs::read_to_string(&changed).unwrap(), "locally edited");
@@ -5087,7 +5090,7 @@ mod tests {
         drop(injected);
         drop(transaction);
 
-        assert_injected_backup_failure(result, "value.txt");
+        assert_injected_backup_failure(result, Path::new("value.txt"));
         assert_eq!(
             fs::read_to_string(project.path().join("value.txt"))
                 .ok()
@@ -5108,7 +5111,7 @@ mod tests {
         let result = staged.apply(&["stale.txt".into()]);
         drop(injected);
 
-        assert_injected_backup_failure(result, "stale.txt");
+        assert_injected_backup_failure(result, Path::new("stale.txt"));
         assert_eq!(
             fs::read_to_string(project.path().join("stale.txt"))
                 .ok()
