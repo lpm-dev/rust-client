@@ -3,6 +3,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use lpm_common::{LpmError, LpmRoot, format_bytes};
+use lpm_runner::lpm_json::RemoteCacheProvider;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Body, Client};
@@ -23,6 +24,15 @@ type HmacSha256 = Hmac<Sha256>;
 const REGISTRY_MAX_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
 /// The largest artifact uploaded to, or restored from, any other cache server.
 const MAX_REMOTE_ARTIFACT_BYTES: u64 = 500 * 1024 * 1024;
+/// The largest artifact Vercel Remote Cache stores. It refuses one byte more
+/// (`size_limit_exceeded`), but only once the whole upload has arrived.
+const VERCEL_MAX_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
+/// Vercel's REST API, which serves Remote Cache under `/v8`.
+const VERCEL_API: &str = "https://api.vercel.com";
+/// Points the `vercel` provider at another API, such as a test server. Only a
+/// token from the environment is sent there.
+const VERCEL_API_OVERRIDE: &str = "LPM_VERCEL_API_URL";
+const PROVIDER_VARIABLE: &str = "LPM_REMOTE_CACHE_PROVIDER";
 const MAX_REMOTE_STATUS_BYTES: u64 = 64 * 1024;
 /// How long a 429 pauses requests when it gives no `Retry-After`: a minute,
 /// the Registry's shortest window.
@@ -68,8 +78,11 @@ static REQUEST_LIMITS: Mutex<BTreeMap<CacheTeam, Arc<RequestLimits>>> = Mutex::n
 
 #[derive(Clone)]
 pub struct RemoteCacheClient {
+    provider: RemoteCacheProvider,
     base_url: String,
     auth: RemoteCacheAuth,
+    /// What the token is called in messages about it, such as `TURBO_TOKEN`.
+    credential: &'static str,
     team: Option<String>,
     signature_key: Option<String>,
     read_only: bool,
@@ -100,6 +113,9 @@ struct RequestLimits {
     uploads_busy_noted: AtomicBool,
     uploads_refused: AtomicBool,
     lookups_refused: AtomicBool,
+    /// The cache's status, asked before the run's first upload where it can
+    /// refuse uploads that the server would accept and drop.
+    upload_status: tokio::sync::OnceCell<Option<FetchedRemoteStatus>>,
 }
 
 impl RequestLimits {
@@ -268,9 +284,12 @@ pub struct CacheStatus {
 
 pub struct RemoteStatus {
     pub enabled: bool,
+    pub provider: Option<RemoteCacheProvider>,
     pub url: Option<String>,
     pub team: Option<String>,
     pub status: Option<String>,
+    /// The token can read the cache but not write to it.
+    pub read_only: bool,
     pub usage_bytes: Option<u64>,
     pub limit_bytes: Option<u64>,
     pub error: Option<String>,
@@ -422,9 +441,11 @@ pub fn cache_status_json(status: &CacheStatus) -> serde_json::Value {
         },
         "remote": {
             "enabled": status.remote.enabled,
+            "provider": status.remote.provider.map(RemoteCacheProvider::as_str),
             "url": status.remote.url,
             "team": status.remote.team,
             "status": status.remote.status,
+            "read_only": status.remote.read_only,
             "usage_bytes": status.remote.usage_bytes,
             "usage": usage,
             "limit_bytes": status.remote.limit_bytes,
@@ -465,11 +486,23 @@ pub fn print_cache_status_human(status: &CacheStatus) {
         crate::install_ui::terminal_line!("  {} {}", cache_status_label("enabled"), enabled_value)
     );
     if status.remote.enabled {
-        let status_value = status
-            .remote
-            .status
-            .as_deref()
-            .map_or_else(|| install_ui::dim("unknown"), install_ui::status_ok);
+        if let Some(provider) = status.remote.provider {
+            println!(
+                "{}",
+                crate::install_ui::terminal_line!(
+                    "  {} {}",
+                    cache_status_label("provider"),
+                    provider.as_str()
+                )
+            );
+        }
+        let status_value = match status.remote.status.as_deref() {
+            Some(value) if status.remote.read_only => {
+                install_ui::status_ok(&format!("{value} (read-only)"))
+            }
+            Some(value) => install_ui::status_ok(value),
+            None => install_ui::dim("unknown"),
+        };
         println!(
             "{}",
             crate::install_ui::terminal_line!(
@@ -689,6 +722,7 @@ impl RemoteCacheClient {
         let client = lookup_client()?;
         let url = self.artifact_url(key)?;
         let idle = self.idle_timeout;
+        let provider = self.provider;
         let mut retried = false;
         let response = loop {
             let response = self
@@ -696,11 +730,13 @@ impl RemoteCacheClient {
                     Some(LimitedRequest::Lookup),
                     "remote cache authorization failed",
                     |bearer: String| {
-                        let request = client
+                        let mut request = client
                             .get(url.clone())
                             .bearer_auth(bearer)
-                            .header(ACCEPT_ENCODING, STORED_ENCODING)
-                            .header(DOWNLOAD_REDIRECT_HEADER, "1");
+                            .header(ACCEPT_ENCODING, STORED_ENCODING);
+                        if provider == RemoteCacheProvider::Lpm {
+                            request = request.header(DOWNLOAD_REDIRECT_HEADER, "1");
+                        }
                         async move {
                             let response = tokio::time::timeout(idle, request.send())
                                 .await
@@ -770,7 +806,7 @@ impl RemoteCacheClient {
             }
             StatusCode::NOT_FOUND => return Ok(None),
             StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED => {
-                let refusal = read_refusal(response, "lookup", idle).await;
+                let refusal = self.read_refusal(response, "lookup").await;
                 if self.limits.refuse_lookups() {
                     install_ui::warn_untrusted(&format!(
                         "{}; skipping the remote cache for this run",
@@ -779,7 +815,7 @@ impl RemoteCacheClient {
                 }
                 return Ok(None);
             }
-            _ => return Err(remote_cache_http_error(response, "lookup", idle).await),
+            _ => return Err(self.http_error(response, "lookup").await),
         };
 
         if let Some(length) = response.content_length()
@@ -848,6 +884,9 @@ impl RemoteCacheClient {
         }
         if self.limits.uploads_paused() {
             self.skipping_while_busy(LimitedRequest::Upload);
+            return Ok(());
+        }
+        if !self.cache_takes_uploads().await {
             return Ok(());
         }
         let key = published.key().to_owned();
@@ -945,17 +984,18 @@ impl RemoteCacheClient {
             }
             let status = response.status();
             if matches!(status, StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED) {
-                let refusal = read_refusal(response, "upload", idle).await;
+                let refusal = self.read_refusal(response, "upload").await;
                 // A cache too full for this upload may still take a later or
                 // smaller one.
                 if refusal.code.as_deref() == Some(QUOTA_EXCEEDED_CODE) {
                     return Err(format!("{}; continuing without it", refusal.detail));
                 }
-                let (stopped, skipped) = if status == StatusCode::PAYMENT_REQUIRED {
-                    (self.limits.refuse_lookups(), "the remote cache")
-                } else {
-                    (self.limits.refuse_uploads(), "remote cache uploads")
-                };
+                let (stopped, skipped) =
+                    if status == StatusCode::PAYMENT_REQUIRED || refusal.token_rejected {
+                        (self.limits.refuse_lookups(), "the remote cache")
+                    } else {
+                        (self.limits.refuse_uploads(), "remote cache uploads")
+                    };
                 if stopped {
                     install_ui::warn_untrusted(&format!(
                         "{}; skipping {skipped} for this run",
@@ -965,7 +1005,7 @@ impl RemoteCacheClient {
                 return Ok(());
             }
             if response.status() != StatusCode::TOO_MANY_REQUESTS {
-                return Err(remote_cache_http_error(response, "upload", idle).await);
+                return Err(self.http_error(response, "upload").await);
             }
             let limit = read_limit_reached(response, idle).await;
             // A wait this short is the server's room for uploads at once, not a
@@ -1028,8 +1068,8 @@ impl RemoteCacheClient {
     fn artifact_url(&self, key: &str) -> Result<reqwest::Url, String> {
         let mut url = reqwest::Url::parse(&format!("{}/artifacts/{key}", self.base_url))
             .map_err(|e| format!("invalid remote cache URL: {e}"))?;
-        if let Some(team) = &self.team {
-            url.query_pairs_mut().append_pair("slug", team);
+        if let Some((name, team)) = self.team_query() {
+            url.query_pairs_mut().append_pair(name, team);
         }
         Ok(url)
     }
@@ -1037,10 +1077,59 @@ impl RemoteCacheClient {
     fn status_url(&self) -> Result<reqwest::Url, String> {
         let mut url = reqwest::Url::parse(&format!("{}/artifacts/status", self.base_url))
             .map_err(|e| format!("invalid remote cache status URL: {e}"))?;
-        if let Some(team) = &self.team {
-            url.query_pairs_mut().append_pair("slug", team);
+        if let Some((name, team)) = self.team_query() {
+            url.query_pairs_mut().append_pair(name, team);
         }
         Ok(url)
+    }
+
+    /// The query parameter that names the team. Vercel tells a team ID from
+    /// a slug by its `team_` prefix, as turbo does.
+    fn team_query(&self) -> Option<(&'static str, &str)> {
+        let team = self.team.as_deref()?;
+        let name = if self.provider == RemoteCacheProvider::Vercel && team.starts_with("team_") {
+            "teamId"
+        } else {
+            "slug"
+        };
+        Some((name, team))
+    }
+
+    /// Whether the cache stores what this run uploads, asked once a run
+    /// before its first upload. Vercel answers an upload with a read-only
+    /// token as if it stored it and drops it, so its status says so first.
+    /// A status that can't be read leaves uploads on.
+    async fn cache_takes_uploads(&self) -> bool {
+        if self.provider != RemoteCacheProvider::Vercel {
+            return true;
+        }
+        let status = self
+            .limits
+            .upload_status
+            .get_or_init(|| async { self.clone().fetch_status_async().await.ok() })
+            .await;
+        let refusal = match status {
+            Some(status) if status.read_only => {
+                format!(
+                    "{} can read Vercel Remote Cache but not write to it; skipping remote cache uploads for this run",
+                    self.credential
+                )
+            }
+            Some(FetchedRemoteStatus {
+                status: Some(state),
+                ..
+            }) if state != "enabled" => {
+                format!(
+                    "Vercel Remote Cache is {}; skipping remote cache uploads for this run",
+                    state.replace('_', " ")
+                )
+            }
+            _ => return true,
+        };
+        if self.limits.refuse_uploads() {
+            install_ui::warn_untrusted(&refusal);
+        }
+        false
     }
 }
 
@@ -1058,16 +1147,50 @@ fn resolve_client(
     }
 
     let config = lpm_config.and_then(|cfg| cfg.remote_cache.as_ref());
+    match resolve_provider(config)? {
+        RemoteCacheProvider::Lpm => resolve_lpm_client(config, session).map(Some),
+        RemoteCacheProvider::Vercel => resolve_vercel_client(config).map(Some),
+    }
+}
+
+/// `LPM_REMOTE_CACHE_PROVIDER`, else `remoteCache.provider`.
+fn resolve_provider(
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> Result<RemoteCacheProvider, String> {
+    let Some(value) = std::env::var(PROVIDER_VARIABLE)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Ok(config.map(|cfg| cfg.provider).unwrap_or_default());
+    };
+    match value.trim() {
+        "lpm" => Ok(RemoteCacheProvider::Lpm),
+        "vercel" => Ok(RemoteCacheProvider::Vercel),
+        other => Err(format!(
+            "{PROVIDER_VARIABLE} must be \"lpm\" or \"vercel\", not \"{other}\""
+        )),
+    }
+}
+
+fn resolve_lpm_client(
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+    session: Option<Arc<lpm_auth::SessionManager>>,
+) -> Result<RemoteCacheClient, String> {
     let active_registry = session.as_ref().map(|session| session.registry_url());
     let env_url_set = std::env::var("LPM_REMOTE_CACHE_URL")
         .ok()
         .is_some_and(|url| !url.trim().is_empty());
     let base_url = resolve_base_url(config.and_then(|cfg| cfg.url.as_deref()), active_registry)?;
     let cache_matches_registry = cache_origin_matches_registry(&base_url, active_registry);
-    let auth = match std::env::var("LPM_REMOTE_CACHE_TOKEN")
+    let env_token = std::env::var("LPM_REMOTE_CACHE_TOKEN")
         .ok()
-        .filter(|token| !token.trim().is_empty())
-    {
+        .filter(|token| !token.trim().is_empty());
+    let credential = if env_token.is_some() {
+        "LPM_REMOTE_CACHE_TOKEN"
+    } else {
+        "your LPM login"
+    };
+    let auth = match env_token {
         Some(_token) if !env_url_set && !cache_matches_registry => {
             return Err(
                 "remote cache URL in project config points to a host other than the active LPM registry; set LPM_REMOTE_CACHE_URL explicitly to bind LPM_REMOTE_CACHE_TOKEN to that host"
@@ -1100,14 +1223,7 @@ fn resolve_client(
             );
         }
     };
-    let signature_key = std::env::var("LPM_REMOTE_CACHE_SIGNATURE_KEY")
-        .ok()
-        .filter(|key| !key.is_empty());
-    if config.is_some_and(|cfg| cfg.signature) && signature_key.is_none() {
-        return Err(
-            "remoteCache.signature is true but LPM_REMOTE_CACHE_SIGNATURE_KEY is not set".into(),
-        );
-    }
+    let signature_key = resolve_signature_key(config)?;
     if !cache_matches_registry && signature_key.is_none() {
         return Err(
             "remote cache is configured for a host other than the LPM registry; set LPM_REMOTE_CACHE_SIGNATURE_KEY so third-party artifacts are signed before restore"
@@ -1115,18 +1231,17 @@ fn resolve_client(
         );
     }
 
-    let team = std::env::var("LPM_REMOTE_CACHE_TEAM")
-        .ok()
-        .filter(|team| !team.trim().is_empty())
-        .or_else(|| config.and_then(|cfg| cfg.team.clone()));
+    let team =
+        non_empty_env("LPM_REMOTE_CACHE_TEAM").or_else(|| config.and_then(|cfg| cfg.team.clone()));
     let limits = RequestLimits::for_cache(&base_url, team.as_deref());
-    Ok(Some(RemoteCacheClient {
+    Ok(RemoteCacheClient {
+        provider: RemoteCacheProvider::Lpm,
         base_url,
         auth,
+        credential,
         team,
         signature_key,
-        read_only: env_flag("LPM_REMOTE_CACHE_READ_ONLY").unwrap_or(false)
-            || config.is_some_and(|cfg| cfg.read_only),
+        read_only: read_only(config),
         env_policy: config.map(|cfg| cfg.env.clone()).unwrap_or_default(),
         max_artifact_bytes: if cache_matches_registry {
             REGISTRY_MAX_ARTIFACT_BYTES
@@ -1135,78 +1250,199 @@ fn resolve_client(
         },
         idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
         limits,
-    }))
+    })
+}
+
+/// The client for Vercel Remote Cache. Its token comes only from the
+/// variables CI and Vercel builds set for it, never from LPM's own
+/// credentials, and goes only to Vercel's API, or to an
+/// `LPM_VERCEL_API_URL` set in the same environment.
+fn resolve_vercel_client(
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> Result<RemoteCacheClient, String> {
+    if config.is_some_and(|cfg| cfg.url.is_some()) {
+        return Err(
+            "remoteCache.url doesn't apply to the vercel provider; remove it, or set remoteCache.provider to \"lpm\" to use another cache server"
+                .into(),
+        );
+    }
+    let base_url = vercel_api_base()?;
+    let credential = vercel_credential(config.and_then(|cfg| cfg.team.as_deref())).ok_or(
+        "remote cache provider is vercel but no Vercel token is set; set TURBO_TOKEN, and TURBO_TEAM to the team's slug",
+    )?;
+    if !credential
+        .token
+        .bytes()
+        .all(|byte| byte == b'\t' || !(byte < 0x20 || byte == 0x7f))
+    {
+        return Err(format!(
+            "{} holds a character, such as a newline, that an HTTP header can't carry",
+            credential.source
+        ));
+    }
+    let signature_key = resolve_signature_key(config)?;
+    let limits = RequestLimits::for_cache(&base_url, credential.team.as_deref());
+    Ok(RemoteCacheClient {
+        provider: RemoteCacheProvider::Vercel,
+        base_url,
+        auth: RemoteCacheAuth::Static(credential.token),
+        credential: credential.source,
+        team: credential.team,
+        signature_key,
+        read_only: read_only(config),
+        env_policy: config.map(|cfg| cfg.env.clone()).unwrap_or_default(),
+        max_artifact_bytes: VERCEL_MAX_ARTIFACT_BYTES,
+        idle_timeout: REMOTE_CACHE_IDLE_TIMEOUT,
+        limits,
+    })
+}
+
+/// Vercel's API with `/v8`, or the `LPM_VERCEL_API_URL` override's.
+fn vercel_api_base() -> Result<String, String> {
+    let Some(url) = non_empty_env(VERCEL_API_OVERRIDE) else {
+        return Ok(format!("{VERCEL_API}/v8"));
+    };
+    if !crate::release_lookup::accept_override(&url) {
+        return Err(format!(
+            "{VERCEL_API_OVERRIDE} must be an HTTPS URL, or HTTP to a loopback address, without credentials"
+        ));
+    }
+    let parsed = reqwest::Url::parse(&url)
+        .map_err(|error| format!("{VERCEL_API_OVERRIDE} is not a URL: {error}"))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "{VERCEL_API_OVERRIDE} must not include a query string or fragment"
+        ));
+    }
+    Ok(format!("{}/v8", url.trim().trim_end_matches('/')))
+}
+
+/// A Vercel token for the remote cache, the team its requests name, and
+/// the variable it came from.
+struct VercelCredential {
+    token: String,
+    team: Option<String>,
+    source: &'static str,
+}
+
+/// `TURBO_TOKEN`, with `TURBO_TEAMID` or `TURBO_TEAM`, as CI and Vercel's
+/// GitHub Action set them; else `VERCEL_ARTIFACTS_TOKEN`, with the
+/// `VERCEL_ARTIFACTS_OWNER` it belongs to, as Vercel's builds set them. Either
+/// names the team in `remoteCache.team` when it gives none, and
+/// `LPM_REMOTE_CACHE_TEAM` names it over both.
+fn vercel_credential(config_team: Option<&str>) -> Option<VercelCredential> {
+    let team_override = non_empty_env("LPM_REMOTE_CACHE_TEAM");
+    let config_team = || config_team.map(ToOwned::to_owned);
+    if let Some(token) = non_empty_env("TURBO_TOKEN") {
+        return Some(VercelCredential {
+            token,
+            team: team_override
+                .or_else(|| non_empty_env("TURBO_TEAMID"))
+                .or_else(|| non_empty_env("TURBO_TEAM"))
+                .or_else(config_team),
+            source: "TURBO_TOKEN",
+        });
+    }
+    let token = non_empty_env("VERCEL_ARTIFACTS_TOKEN")?;
+    Some(VercelCredential {
+        token,
+        team: team_override
+            .or_else(|| non_empty_env("VERCEL_ARTIFACTS_OWNER"))
+            .or_else(config_team),
+        source: "VERCEL_ARTIFACTS_TOKEN",
+    })
+}
+
+/// `LPM_REMOTE_CACHE_SIGNATURE_KEY`, which `remoteCache.signature` requires.
+fn resolve_signature_key(
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> Result<Option<String>, String> {
+    let signature_key = std::env::var("LPM_REMOTE_CACHE_SIGNATURE_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    if config.is_some_and(|cfg| cfg.signature) && signature_key.is_none() {
+        return Err(
+            "remoteCache.signature is true but LPM_REMOTE_CACHE_SIGNATURE_KEY is not set".into(),
+        );
+    }
+    Ok(signature_key)
+}
+
+fn read_only(config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>) -> bool {
+    env_flag("LPM_REMOTE_CACHE_READ_ONLY").unwrap_or(false)
+        || config.is_some_and(|cfg| cfg.read_only)
+}
+
+/// A variable's value with surrounding whitespace removed, or `None` when it
+/// is unset or blank.
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn remote_status(
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> RemoteStatus {
-    let configured = remote_cache_requested(lpm_config);
-    if !configured {
-        return RemoteStatus {
-            enabled: false,
-            url: None,
-            team: None,
-            status: Some("disabled".into()),
-            usage_bytes: None,
-            limit_bytes: None,
-            error: None,
-        };
+    let disabled = RemoteStatus {
+        enabled: false,
+        provider: None,
+        url: None,
+        team: None,
+        status: Some("disabled".into()),
+        read_only: false,
+        usage_bytes: None,
+        limit_bytes: None,
+        error: None,
+    };
+    if !remote_cache_requested(lpm_config) {
+        return disabled;
     }
 
     let client = match resolve_client(lpm_config, session) {
         Ok(Some(client)) => client,
-        Ok(None) => {
-            return RemoteStatus {
-                enabled: false,
-                url: None,
-                team: None,
-                status: Some("disabled".into()),
-                usage_bytes: None,
-                limit_bytes: None,
-                error: None,
-            };
-        }
+        Ok(None) => return disabled,
         Err(error) => {
             return RemoteStatus {
                 enabled: true,
-                url: None,
-                team: None,
+                provider: resolve_provider(lpm_config.and_then(|cfg| cfg.remote_cache.as_ref()))
+                    .ok(),
                 status: None,
-                usage_bytes: None,
-                limit_bytes: None,
                 error: Some(error),
+                ..disabled
             };
         }
     };
 
-    let url = client.base_url.clone();
-    let team = client.team.clone();
+    let configured = RemoteStatus {
+        enabled: true,
+        provider: Some(client.provider),
+        url: Some(client.base_url.clone()),
+        team: client.team.clone(),
+        status: None,
+        ..disabled
+    };
     match client.fetch_status() {
         Ok(remote) => RemoteStatus {
-            enabled: true,
-            url: Some(url),
-            team,
             status: remote.status,
+            read_only: remote.read_only,
             usage_bytes: remote.usage_bytes,
             limit_bytes: remote.limit_bytes,
-            error: None,
+            ..configured
         },
         Err(error) => RemoteStatus {
-            enabled: true,
-            url: Some(url),
-            team,
-            status: None,
-            usage_bytes: None,
-            limit_bytes: None,
             error: Some(error),
+            ..configured
         },
     }
 }
 
+#[derive(Clone)]
 struct FetchedRemoteStatus {
     status: Option<String>,
+    read_only: bool,
     usage_bytes: Option<u64>,
     limit_bytes: Option<u64>,
 }
@@ -1251,7 +1487,7 @@ impl RemoteCacheClient {
             .await?;
 
         if !response.status().is_success() {
-            return Err(remote_cache_http_error(response, "status", idle).await);
+            return Err(self.http_error(response, "status").await);
         }
 
         let body = read_remote_status_body(response, idle).await?;
@@ -1260,6 +1496,7 @@ impl RemoteCacheClient {
                 .get("status")
                 .and_then(serde_json::Value::as_str)
                 .map(ToOwned::to_owned),
+            read_only: body.get("readOnly").and_then(serde_json::Value::as_bool) == Some(true),
             usage_bytes: body
                 .get("usageBytes")
                 .or_else(|| body.get("usage_bytes"))
@@ -1320,10 +1557,12 @@ async fn read_limit_reached(response: reqwest::Response, idle: Duration) -> Limi
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, SystemTime::now()));
     let body = read_remote_status_body(response, idle).await.ok();
+    // The LPM.dev Registry's error is a string; Vercel's an object with a
+    // message.
     let message = body
         .as_ref()
         .and_then(|body| body.get("error"))
-        .and_then(serde_json::Value::as_str)
+        .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
         .unwrap_or("remote cache limit reached")
         .to_owned();
     let wait = header_wait
@@ -1364,25 +1603,88 @@ fn format_wait(wait: Duration) -> String {
     }
 }
 
-async fn remote_cache_http_error(
-    response: reqwest::Response,
-    operation: &str,
-    idle: Duration,
-) -> String {
-    let status = response.status();
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        let limit = read_limit_reached(response, idle).await;
-        return format!(
-            "{}; try again in {}",
-            limit.message,
-            format_wait(limit.wait)
-        );
+impl RemoteCacheClient {
+    async fn http_error(&self, response: reqwest::Response, operation: &str) -> String {
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let limit = read_limit_reached(response, self.idle_timeout).await;
+            return format!(
+                "{}; try again in {}",
+                limit.message,
+                format_wait(limit.wait)
+            );
+        }
+        let refusal = self.read_refusal(response, operation).await;
+        if operation == "status" {
+            refusal.detail
+        } else {
+            format!("{}; continuing without it", refusal.detail)
+        }
     }
-    let refusal = read_refusal(response, operation, idle).await;
-    if operation == "status" {
-        refusal.detail
-    } else {
-        format!("{}; continuing without it", refusal.detail)
+
+    async fn read_refusal(&self, response: reqwest::Response, operation: &str) -> Refusal {
+        let status = response.status();
+        let body = if matches!(status, StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED) {
+            read_remote_status_body(response, self.idle_timeout)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        match self.provider {
+            RemoteCacheProvider::Lpm => lpm_refusal(status, body.as_ref(), operation),
+            RemoteCacheProvider::Vercel => self.vercel_refusal(status, body.as_ref(), operation),
+        }
+    }
+
+    /// Vercel's refusals: `{"error": {"code", "message"}}`, with
+    /// `invalidToken` set when the token itself is no good.
+    fn vercel_refusal(
+        &self,
+        status: StatusCode,
+        body: Option<&serde_json::Value>,
+        operation: &str,
+    ) -> Refusal {
+        let error = body.and_then(|body| body.get("error"));
+        let code = error
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str);
+        let token_rejected = error
+            .and_then(|error| error.get("invalidToken"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let credential = self.credential;
+        let detail = if token_rejected {
+            format!("Vercel rejected {credential}; check that it is valid and hasn't expired")
+        } else if status == StatusCode::PAYMENT_REQUIRED {
+            "Vercel Remote Cache needs a payment method for this team; update it in the team's billing settings".to_string()
+        } else {
+            match code {
+                Some("remote_caching_disabled") => {
+                    "Vercel Remote Cache is disabled for this team; turn it on in the team's settings".to_string()
+                }
+                Some("remote_caching_over_limit") => {
+                    "Vercel Remote Cache reached the team's usage limit".to_string()
+                }
+                Some("remote_caching_paused") => {
+                    "Vercel Remote Cache is paused because the team reached its spend cap".to_string()
+                }
+                _ if status == StatusCode::FORBIDDEN => match &self.team {
+                    Some(team) => format!(
+                        "Vercel refused {credential} access to team {team}'s remote cache; check the team and the token's scope"
+                    ),
+                    None => format!(
+                        "Vercel refused {credential} access to the remote cache; set remoteCache.team to the team the token belongs to"
+                    ),
+                },
+                _ => format!("remote cache {operation} returned HTTP {}", status.as_u16()),
+            }
+        };
+        Refusal {
+            detail,
+            code: code.map(ToOwned::to_owned),
+            token_rejected,
+        }
     }
 }
 
@@ -1390,26 +1692,21 @@ async fn remote_cache_http_error(
 /// a smaller or later upload may still fit.
 const QUOTA_EXCEEDED_CODE: &str = "REMOTE_CACHE_QUOTA_EXCEEDED";
 
-/// A refused remote cache request: what to tell the user, and the server's
-/// code for it, if any.
+/// A refused remote cache request: what to tell the user, the server's code
+/// for it, if any, and whether the token itself was refused, which no later
+/// request can get past.
 struct Refusal {
     detail: String,
     code: Option<String>,
+    token_rejected: bool,
 }
 
-async fn read_refusal(response: reqwest::Response, operation: &str, idle: Duration) -> Refusal {
-    let status = response.status();
-    let body = if matches!(status, StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED) {
-        read_remote_status_body(response, idle).await.ok()
-    } else {
-        None
-    };
+/// The LPM.dev Registry's refusals: `{"error", "code", "status"}`.
+fn lpm_refusal(status: StatusCode, body: Option<&serde_json::Value>, operation: &str) -> Refusal {
     let code = body
-        .as_ref()
         .and_then(|body| body.get("code"))
         .and_then(serde_json::Value::as_str);
     let cache_status = body
-        .as_ref()
         .and_then(|body| body.get("status"))
         .and_then(serde_json::Value::as_str);
     let detail = if status == StatusCode::PAYMENT_REQUIRED && code == Some("ORG_BILLING_LAPSED") {
@@ -1431,6 +1728,7 @@ async fn read_refusal(response: reqwest::Response, operation: &str, idle: Durati
     Refusal {
         detail,
         code: code.map(ToOwned::to_owned),
+        token_rejected: false,
     }
 }
 
@@ -1676,6 +1974,7 @@ fn redirect_hop_client(
     // Pin the validated addresses onto the pooled hop client so DNS cannot
     // rebind between validation and connect while still reusing TLS and TCP pools.
     let hop_client = lpm_http::client_builder()
+        .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
@@ -1970,10 +2269,14 @@ static HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(build_http_
 /// time on both ends and drops the Content-Length the size check reads first.
 const STORED_ENCODING: &str = "identity";
 
+/// Names LPM to cache servers, as Vercel's fair-use terms expect of a client.
+const USER_AGENT: &str = concat!("lpm-rs/", env!("CARGO_PKG_VERSION"));
+
 /// The client for lookups, which leaves redirects to
 /// `fetch_redirected_artifact`, so the token never follows one.
 fn build_lookup_client() -> Result<Client, String> {
     lpm_http::client_builder()
+        .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
         .build()
@@ -1982,6 +2285,7 @@ fn build_lookup_client() -> Result<Client, String> {
 
 fn build_http_client() -> Result<Client, String> {
     lpm_http::client_builder()
+        .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(REMOTE_CACHE_CONNECT_TIMEOUT)
@@ -2994,8 +3298,10 @@ mod tests {
 
     fn test_client(base_url: &str, max_artifact_bytes: u64) -> RemoteCacheClient {
         RemoteCacheClient {
+            provider: RemoteCacheProvider::Lpm,
             base_url: base_url.to_owned(),
             auth: RemoteCacheAuth::Static("remote-token".into()),
+            credential: "LPM_REMOTE_CACHE_TOKEN",
             team: None,
             signature_key: None,
             read_only: false,
@@ -4711,5 +5017,441 @@ mod tests {
             .unwrap_or_else(|err| panic!("unexpected error: {}", err.into_message("auth")));
         // Both calls succeed and share the validated pinned client entry.
         let _ = (first, second);
+    }
+
+    const VERCEL_VARIABLES: [&str; 12] = [
+        "LPM_REMOTE_CACHE",
+        "LPM_REMOTE_CACHE_PROVIDER",
+        "LPM_REMOTE_CACHE_URL",
+        "LPM_REMOTE_CACHE_TOKEN",
+        "LPM_REMOTE_CACHE_TEAM",
+        "LPM_REMOTE_CACHE_SIGNATURE_KEY",
+        "LPM_VERCEL_API_URL",
+        "TURBO_TOKEN",
+        "TURBO_TEAM",
+        "TURBO_TEAMID",
+        "VERCEL_ARTIFACTS_TOKEN",
+        "VERCEL_ARTIFACTS_OWNER",
+    ];
+
+    /// Every variable the provider reads cleared, then `set`.
+    fn vercel_env(set: &[(&'static str, &str)]) -> crate::test_env::ScopedEnv {
+        crate::test_env::ScopedEnv::update(VERCEL_VARIABLES.iter().map(|name| {
+            let value = set
+                .iter()
+                .find(|(set_name, _)| set_name == name)
+                .map(|(_, value)| std::ffi::OsString::from(value));
+            (*name, value)
+        }))
+    }
+
+    fn vercel_config(team: Option<&str>) -> lpm_runner::lpm_json::LpmJsonConfig {
+        lpm_runner::lpm_json::LpmJsonConfig {
+            remote_cache: Some(lpm_runner::lpm_json::RemoteCacheConfig {
+                enabled: true,
+                provider: RemoteCacheProvider::Vercel,
+                team: team.map(ToOwned::to_owned),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn bearer_of(client: &RemoteCacheClient) -> &str {
+        match &client.auth {
+            RemoteCacheAuth::Static(token) => token,
+            RemoteCacheAuth::Session(_) => panic!("a Vercel client never holds an LPM session"),
+        }
+    }
+
+    #[test]
+    fn the_vercel_provider_sends_turbo_token_only_to_vercel_naming_its_team() {
+        let _env = vercel_env(&[
+            ("TURBO_TOKEN", " vercel-token\n"),
+            ("TURBO_TEAM", "acme"),
+            ("LPM_REMOTE_CACHE_TOKEN", "lpm-token"),
+            ("LPM_REMOTE_CACHE_URL", "https://cache.example"),
+        ]);
+
+        let client = resolve_client(Some(&vercel_config(None)), None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(client.provider, RemoteCacheProvider::Vercel);
+        assert_eq!(client.base_url, "https://api.vercel.com/v8");
+        assert_eq!(bearer_of(&client), "vercel-token");
+        assert_eq!(client.credential, "TURBO_TOKEN");
+        assert_eq!(client.max_artifact_bytes, 100 * MIB);
+        assert_eq!(
+            client.artifact_url(&"a".repeat(64)).unwrap().as_str(),
+            format!(
+                "https://api.vercel.com/v8/artifacts/{}?slug=acme",
+                "a".repeat(64)
+            )
+        );
+    }
+
+    #[test]
+    fn a_vercel_team_id_is_sent_as_team_id_and_a_slug_as_slug() {
+        let mut client = test_client("https://api.vercel.com/v8", MIB);
+        client.provider = RemoteCacheProvider::Vercel;
+        client.team = Some("team_tw7zZQRJeq2PTJ5bkMUXUDQX".into());
+        assert_eq!(
+            client.status_url().unwrap().query(),
+            Some("teamId=team_tw7zZQRJeq2PTJ5bkMUXUDQX")
+        );
+        client.team = Some("acme".into());
+        assert_eq!(client.status_url().unwrap().query(), Some("slug=acme"));
+        client.team = None;
+        assert_eq!(client.status_url().unwrap().query(), None);
+
+        // The LPM.dev Registry takes either as a slug.
+        let mut lpm = test_client("https://lpm.dev/v8", MIB);
+        lpm.team = Some("team_acme".into());
+        assert_eq!(lpm.status_url().unwrap().query(), Some("slug=team_acme"));
+    }
+
+    #[test]
+    fn each_vercel_token_names_the_team_it_comes_with() {
+        let team_of = |set: &[(&'static str, &str)], config_team: Option<&str>| {
+            let _env = vercel_env(set);
+            let client = resolve_client(Some(&vercel_config(config_team)), None)
+                .unwrap()
+                .unwrap();
+            (
+                bearer_of(&client).to_owned(),
+                client.credential,
+                client.team,
+            )
+        };
+
+        assert_eq!(
+            team_of(
+                &[
+                    ("TURBO_TOKEN", "turbo"),
+                    ("TURBO_TEAM", "slug"),
+                    ("TURBO_TEAMID", "team_id"),
+                    ("VERCEL_ARTIFACTS_TOKEN", "artifacts"),
+                    ("VERCEL_ARTIFACTS_OWNER", "team_owner"),
+                ],
+                Some("configured"),
+            ),
+            ("turbo".into(), "TURBO_TOKEN", Some("team_id".into()))
+        );
+        assert_eq!(
+            team_of(
+                &[
+                    ("TURBO_TOKEN", "turbo"),
+                    ("VERCEL_ARTIFACTS_OWNER", "team_owner"),
+                ],
+                Some("configured"),
+            ),
+            ("turbo".into(), "TURBO_TOKEN", Some("configured".into())),
+            "the Vercel build's owner names only its own token's team"
+        );
+        assert_eq!(
+            team_of(
+                &[
+                    ("VERCEL_ARTIFACTS_TOKEN", "artifacts"),
+                    ("VERCEL_ARTIFACTS_OWNER", "team_owner"),
+                ],
+                Some("configured"),
+            ),
+            (
+                "artifacts".into(),
+                "VERCEL_ARTIFACTS_TOKEN",
+                Some("team_owner".into())
+            )
+        );
+        assert_eq!(
+            team_of(
+                &[
+                    ("TURBO_TOKEN", "turbo"),
+                    ("TURBO_TEAM", "slug"),
+                    ("LPM_REMOTE_CACHE_TEAM", "override"),
+                ],
+                None,
+            ),
+            ("turbo".into(), "TURBO_TOKEN", Some("override".into()))
+        );
+        assert_eq!(
+            team_of(&[("TURBO_TOKEN", "turbo")], None),
+            ("turbo".into(), "TURBO_TOKEN", None)
+        );
+    }
+
+    #[test]
+    fn the_vercel_provider_never_sends_lpm_credentials() {
+        let _env = vercel_env(&[("LPM_REMOTE_CACHE_TOKEN", "lpm-token")]);
+
+        let error = resolve_client(Some(&vercel_config(Some("acme"))), None)
+            .err()
+            .expect("an LPM token is not a Vercel token");
+
+        assert_eq!(
+            error,
+            "remote cache provider is vercel but no Vercel token is set; set TURBO_TOKEN, and TURBO_TEAM to the team's slug"
+        );
+    }
+
+    #[test]
+    fn turbo_variables_never_move_a_cache_on_the_lpm_provider() {
+        let _env = vercel_env(&[
+            ("TURBO_TOKEN", "turbo"),
+            ("TURBO_TEAM", "acme"),
+            ("LPM_REMOTE_CACHE_TOKEN", "lpm-token"),
+            ("LPM_REMOTE_CACHE_URL", "https://cache.example"),
+            ("LPM_REMOTE_CACHE_SIGNATURE_KEY", "key"),
+        ]);
+        let config = lpm_runner::lpm_json::LpmJsonConfig {
+            remote_cache: Some(lpm_runner::lpm_json::RemoteCacheConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let client = resolve_client(Some(&config), None).unwrap().unwrap();
+
+        assert_eq!(client.provider, RemoteCacheProvider::Lpm);
+        assert_eq!(client.base_url, "https://cache.example/v8");
+        assert_eq!(bearer_of(&client), "lpm-token");
+        assert_eq!(client.team, None);
+    }
+
+    #[test]
+    fn the_vercel_provider_takes_no_cache_url_and_needs_no_signature_key() {
+        let _env = vercel_env(&[("TURBO_TOKEN", "turbo")]);
+        let mut config = vercel_config(None);
+        assert!(resolve_client(Some(&config), None).unwrap().is_some());
+
+        config.remote_cache.as_mut().unwrap().url = Some("https://cache.example".into());
+        let error = resolve_client(Some(&config), None).err().unwrap();
+        assert!(
+            error.starts_with("remoteCache.url doesn't apply to the vercel provider"),
+            "{error}"
+        );
+
+        config.remote_cache.as_mut().unwrap().url = None;
+        config.remote_cache.as_mut().unwrap().signature = true;
+        let error = resolve_client(Some(&config), None).err().unwrap();
+        assert_eq!(
+            error,
+            "remoteCache.signature is true but LPM_REMOTE_CACHE_SIGNATURE_KEY is not set"
+        );
+    }
+
+    #[test]
+    fn lpm_remote_cache_provider_overrides_the_project_and_names_only_known_providers() {
+        let lpm_project = lpm_runner::lpm_json::LpmJsonConfig {
+            remote_cache: Some(lpm_runner::lpm_json::RemoteCacheConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        {
+            let _env = vercel_env(&[
+                ("LPM_REMOTE_CACHE_PROVIDER", "vercel"),
+                ("TURBO_TOKEN", "turbo"),
+            ]);
+            let client = resolve_client(Some(&lpm_project), None).unwrap().unwrap();
+            assert_eq!(client.provider, RemoteCacheProvider::Vercel);
+        }
+        let _env = vercel_env(&[("LPM_REMOTE_CACHE_PROVIDER", "turbo")]);
+        assert_eq!(
+            resolve_client(Some(&lpm_project), None).err().as_deref(),
+            Some("LPM_REMOTE_CACHE_PROVIDER must be \"lpm\" or \"vercel\", not \"turbo\"")
+        );
+    }
+
+    #[test]
+    fn a_vercel_api_override_must_be_https_or_loopback_and_carries_v8() {
+        for (url, base) in [
+            ("http://127.0.0.1:4010/", Some("http://127.0.0.1:4010/v8")),
+            (
+                "https://vercel.example/api",
+                Some("https://vercel.example/api/v8"),
+            ),
+            ("http://vercel.example", None),
+            ("https://user:pass@vercel.example", None),
+            ("https://vercel.example?x=1", None),
+        ] {
+            let _env = vercel_env(&[("LPM_VERCEL_API_URL", url)]);
+            assert_eq!(vercel_api_base().ok().as_deref(), base, "{url}");
+        }
+    }
+
+    fn vercel_test_client(server: &wiremock::MockServer, team: Option<&str>) -> RemoteCacheClient {
+        RemoteCacheClient {
+            provider: RemoteCacheProvider::Vercel,
+            credential: "TURBO_TOKEN",
+            team: team.map(ToOwned::to_owned),
+            ..test_client(&format!("{}/v8", server.uri()), MIB)
+        }
+    }
+
+    fn vercel_refusal_body(code: &str, invalid_token: bool) -> wiremock::ResponseTemplate {
+        let mut error = serde_json::json!({ "code": code, "message": "Not authorized" });
+        if invalid_token {
+            error["invalidToken"] = serde_json::json!(true);
+        }
+        wiremock::ResponseTemplate::new(403).set_body_json(serde_json::json!({ "error": error }))
+    }
+
+    #[tokio::test]
+    async fn a_token_vercel_rejects_stops_the_cache_for_the_run_from_an_upload_too() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(vercel_refusal_body("forbidden", true))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = vercel_test_client(&server, Some("acme"));
+        let artifact = artifact_of(8);
+
+        let uploaded = client
+            .upload_artifact(&"a".repeat(64), &artifact, 8, &test_digests(), 10)
+            .await;
+
+        assert_eq!(uploaded, Ok(()));
+        assert!(client.limits.lookups_refused() && client.limits.uploads_refused());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn vercel_refusals_say_what_vercel_refused() {
+        for (response, team, expected) in [
+            (
+                vercel_refusal_body("forbidden", true),
+                Some("acme"),
+                "Vercel rejected TURBO_TOKEN; check that it is valid and hasn't expired",
+            ),
+            (
+                vercel_refusal_body("forbidden", false),
+                Some("acme"),
+                "Vercel refused TURBO_TOKEN access to team acme's remote cache; check the team and the token's scope",
+            ),
+            (
+                vercel_refusal_body("forbidden", false),
+                None,
+                "Vercel refused TURBO_TOKEN access to the remote cache; set remoteCache.team to the team the token belongs to",
+            ),
+            (
+                vercel_refusal_body("remote_caching_disabled", false),
+                None,
+                "Vercel Remote Cache is disabled for this team; turn it on in the team's settings",
+            ),
+            (
+                vercel_refusal_body("remote_caching_paused", false),
+                None,
+                "Vercel Remote Cache is paused because the team reached its spend cap",
+            ),
+            (
+                wiremock::ResponseTemplate::new(402),
+                None,
+                "Vercel Remote Cache needs a payment method for this team; update it in the team's billing settings",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let client = vercel_test_client(&server, team);
+
+            let status = client.clone().fetch_status_async().await;
+
+            assert_eq!(status.err().as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vercel_lookup_names_lpm_and_asks_for_no_lpm_redirect() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(
+                serde_json::json!({ "error": { "message": "Artifact not found", "code": "not_found" } }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = vercel_test_client(&server, None);
+
+        let restored = client.clone().fetch_verified_artifact("a".repeat(64)).await;
+
+        assert!(matches!(restored, Ok(None)));
+        let request = &server.received_requests().await.unwrap()[0];
+        assert!(!request.headers.contains_key(DOWNLOAD_REDIRECT_HEADER));
+        assert_eq!(
+            request
+                .headers
+                .get("user-agent")
+                .and_then(|value| value.to_str().ok()),
+            Some(USER_AGENT)
+        );
+        assert!(USER_AGENT.starts_with("lpm-rs/"));
+    }
+
+    fn vercel_status(body: serde_json::Value) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v8/artifacts/status"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+    }
+
+    #[test]
+    fn a_read_only_vercel_token_skips_uploads_vercel_would_drop() {
+        let (lpm_home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _env = scoped_lpm_home(lpm_home.path());
+        let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+        REMOTE_RUNTIME.block_on(
+            vercel_status(serde_json::json!({ "status": "enabled", "readOnly": true }))
+                .expect(1)
+                .mount(&server),
+        );
+        REMOTE_RUNTIME.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .respond_with(wiremock::ResponseTemplate::new(202))
+                .expect(0)
+                .mount(&server),
+        );
+        let client = vercel_test_client(&server, None);
+
+        for key in ["e", "f"] {
+            let entry = published(publish_entry(project.path(), &key.repeat(64), "output"));
+            try_store(&client, entry, "", "", 1, &HashMap::new(), &HashMap::new());
+            REMOTE_RUNTIME.block_on(finish_background_work(true));
+        }
+
+        assert!(client.limits.uploads_refused() && !client.limits.lookups_refused());
+        REMOTE_RUNTIME.block_on(server.verify());
+    }
+
+    #[test]
+    fn a_vercel_cache_that_takes_uploads_is_asked_once_a_run() {
+        let (lpm_home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _env = scoped_lpm_home(lpm_home.path());
+        let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+        REMOTE_RUNTIME.block_on(
+            vercel_status(serde_json::json!({ "status": "enabled" }))
+                .expect(1)
+                .mount(&server),
+        );
+        REMOTE_RUNTIME.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .respond_with(wiremock::ResponseTemplate::new(202))
+                .expect(2)
+                .mount(&server),
+        );
+        let client = vercel_test_client(&server, None);
+
+        for key in ["e", "f"] {
+            let entry = published(publish_entry(project.path(), &key.repeat(64), "output"));
+            try_store(&client, entry, "", "", 1, &HashMap::new(), &HashMap::new());
+            REMOTE_RUNTIME.block_on(finish_background_work(true));
+        }
+
+        assert!(!client.limits.uploads_refused());
+        REMOTE_RUNTIME.block_on(server.verify());
     }
 }

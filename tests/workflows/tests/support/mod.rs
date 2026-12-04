@@ -981,6 +981,13 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("LPM_REMOTE_CACHE_TEAM");
     cmd.remove_env("LPM_REMOTE_CACHE_SIGNATURE_KEY");
     cmd.remove_env("LPM_REMOTE_CACHE_READ_ONLY");
+    cmd.remove_env("LPM_REMOTE_CACHE_PROVIDER");
+    cmd.remove_env("LPM_VERCEL_API_URL");
+    cmd.remove_env("TURBO_TOKEN");
+    cmd.remove_env("TURBO_TEAM");
+    cmd.remove_env("TURBO_TEAMID");
+    cmd.remove_env("VERCEL_ARTIFACTS_TOKEN");
+    cmd.remove_env("VERCEL_ARTIFACTS_OWNER");
     cmd.remove_env("NPM_TOKEN");
     cmd.remove_env("GITHUB_TOKEN");
     cmd.remove_env("GITLAB_TOKEN");

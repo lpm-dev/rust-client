@@ -269,11 +269,19 @@ pub struct RemoteCacheConfig {
     #[serde(default)]
     pub enabled: bool,
 
+    /// The service that holds the cache: `lpm` (the default) for the LPM
+    /// registry or the server at `url`, or `vercel` for Vercel Remote Cache.
+    #[serde(default)]
+    pub provider: RemoteCacheProvider,
+
     /// Organization slug/team namespace. Omit for the authenticated personal namespace.
+    /// With the `vercel` provider, the Vercel team's slug or ID (`team_…`); omit it
+    /// for a token scoped to one team.
     #[serde(default)]
     pub team: Option<String>,
 
     /// Remote cache service URL. Defaults to the configured LPM registry plus `/v8`.
+    /// Not used with the `vercel` provider.
     #[serde(default)]
     pub url: Option<String>,
 
@@ -288,6 +296,27 @@ pub struct RemoteCacheConfig {
     /// Controls which loaded environment variables may be used with remote uploads.
     #[serde(default)]
     pub env: RemoteCacheEnvConfig,
+}
+
+/// The service that holds a project's remote task cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteCacheProvider {
+    /// The LPM registry's cache, or the cache server at `remoteCache.url`.
+    #[default]
+    Lpm,
+    /// Vercel Remote Cache, the cache Turborepo uses, without Turborepo.
+    Vercel,
+}
+
+impl RemoteCacheProvider {
+    /// The name `lpm.json` and `LPM_REMOTE_CACHE_PROVIDER` give it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lpm => "lpm",
+            Self::Vercel => "vercel",
+        }
+    }
 }
 
 /// Env safety controls for hosted task cache uploads.
@@ -1676,6 +1705,23 @@ mod tests {
         assert_eq!(remote.env.include, vec!["CI"]);
         assert_eq!(remote.env.exclude, vec!["*_TOKEN"]);
         assert!(remote.env.allow_secrets);
+        assert_eq!(remote.provider, RemoteCacheProvider::Lpm);
+    }
+
+    #[test]
+    fn a_remote_cache_names_vercel_as_its_provider_and_nothing_else() {
+        let parse = |provider: &str| {
+            serde_json::from_str::<LpmJsonConfig>(&format!(
+                r#"{{ "remoteCache": {{ "enabled": true, "provider": {provider} }} }}"#
+            ))
+            .map(|config| config.remote_cache.unwrap().provider)
+        };
+
+        assert_eq!(parse(r#""vercel""#).unwrap(), RemoteCacheProvider::Vercel);
+        assert_eq!(parse(r#""lpm""#).unwrap(), RemoteCacheProvider::Lpm);
+        for unknown in [r#""Vercel""#, r#""turbo""#, "null"] {
+            assert!(parse(unknown).is_err(), "{unknown}");
+        }
     }
 
     #[test]
