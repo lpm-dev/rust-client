@@ -1291,6 +1291,103 @@ fn run_build_with_remote_token(project: &TempProject) -> std::process::Output {
         .expect("failed to run lpm run build")
 }
 
+/// Accepts each upload after `hold`, recording when each arrived.
+struct HeldUploadResponder {
+    arrivals: Arc<Mutex<Vec<std::time::Instant>>>,
+    hold: std::time::Duration,
+}
+
+impl Respond for HeldUploadResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        self.arrivals
+            .lock()
+            .expect("upload arrivals mutex poisoned")
+            .push(std::time::Instant::now());
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "urls": [] }))
+            .set_delay(self.hold)
+    }
+}
+
+#[tokio::test]
+async fn remote_cache_uploads_run_eight_at_once() {
+    const MEMBERS: usize = 12;
+    let hold = std::time::Duration::from_secs(3);
+    let server = MockServer::start().await;
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/v8/artifacts/[a-fA-F0-9]+$"))
+        .respond_with(HeldUploadResponder {
+            arrivals: Arc::clone(&arrivals),
+            hold,
+        })
+        .mount(&server)
+        .await;
+    let remote = format!(
+        r#"{{
+        "remoteCache": {{ "enabled": true, "url": "{}/v8" }},
+        "tasks": {{ "build": {{ "cache": true, "outputs": ["dist/**"] }} }}
+    }}"#,
+        server.uri()
+    );
+    let project =
+        TempProject::empty(r#"{"name":"concurrent-uploads","workspaces":["packages/*"]}"#);
+    project.write_file("lpm.json", &remote);
+    for member in 0..MEMBERS {
+        project.write_file(
+            &format!("packages/member-{member}/package.json"),
+            &serde_json::json!({
+                "name": format!("member-{member}"),
+                "scripts": { "build": format!(
+                    "node -e \"require('fs').mkdirSync('dist',{{recursive:true}}); require('fs').writeFileSync('dist/out.txt','{member}')\""
+                ) }
+            })
+            .to_string(),
+        );
+        project.write_file(&format!("packages/member-{member}/lpm.json"), &remote);
+    }
+
+    let run = lpm(&project)
+        .env("LPM_REMOTE_CACHE_URL", format!("{}/v8", server.uri()))
+        .env("LPM_REMOTE_CACHE_TOKEN", "remote-token")
+        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "signing-key")
+        .args([
+            "run",
+            "build",
+            "--all",
+            "--workspace-concurrency",
+            &MEMBERS.to_string(),
+        ])
+        .output()
+        .expect("failed to run lpm run build");
+
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let arrivals = arrivals.lock().expect("upload arrivals mutex poisoned");
+    assert_eq!(
+        arrivals.len(),
+        MEMBERS,
+        "every member's outputs are uploaded\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let most_at_once = arrivals
+        .iter()
+        .map(|arrived| {
+            arrivals
+                .iter()
+                .filter(|earlier| *earlier <= arrived && *arrived < **earlier + hold)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert_eq!(most_at_once, 8, "uploads in flight at once");
+}
+
 fn remove_local_task_cache(project: &TempProject) {
     let _ = std::fs::remove_dir_all(project.cache_dir().join("tasks"));
 }

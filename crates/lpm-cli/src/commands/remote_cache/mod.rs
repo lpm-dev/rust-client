@@ -1004,8 +1004,11 @@ fn http_client() -> Result<&'static Client, String> {
     HTTP_CLIENT.as_ref().map_err(Clone::clone)
 }
 
-/// How many uploads build their artifact and send it at once.
-static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// How many uploads build their artifact and send it at once. A small
+/// artifact's upload is mostly the cache storage's fixed write latency, so
+/// more of them overlapping finishes a run's uploads sooner; LPM.dev takes
+/// at least eight at once from an account.
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 /// Uploads and local cache fills still running after the task they came
 /// from, until [`finish_background_work`] waits for them.
