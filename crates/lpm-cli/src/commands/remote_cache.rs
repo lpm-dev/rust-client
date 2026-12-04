@@ -3280,14 +3280,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_slower_than_the_idle_timeout_overall_still_finishes() {
-        let idle = Duration::from_millis(250);
+        // Ten times each pause, so a busy machine's scheduling can't stall it.
+        let idle = Duration::from_millis(600);
         let url = slow_reading_upload_server(MIB as usize, Duration::from_millis(60));
         let client = idle_after(test_client(&format!("{url}/v8"), 64 * MIB), idle);
-        let artifact = artifact_of(16 * MIB);
+        let artifact = artifact_of(48 * MIB);
         let started = Instant::now();
 
         let uploaded = client
-            .upload_artifact(&"a".repeat(64), &artifact, 16 * MIB, &test_digests(), 10)
+            .upload_artifact(&"a".repeat(64), &artifact, 48 * MIB, &test_digests(), 10)
             .await;
 
         assert_eq!(uploaded, Ok(()));
@@ -3328,8 +3329,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_slower_than_the_idle_timeout_overall_still_restores() {
-        let idle = Duration::from_millis(250);
-        let url = paced_artifact_server(20, Duration::from_millis(50), None);
+        let idle = Duration::from_millis(500);
+        let url = paced_artifact_server(40, Duration::from_millis(50), None);
         let client = idle_after(test_client(&format!("{url}/v8"), MIB * 4), idle);
         let started = Instant::now();
 
