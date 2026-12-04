@@ -23,7 +23,8 @@ struct StoredArtifact {
 
 /// Vercel's Remote Cache API for one team: `TOKEN` reaches only `TEAM_ID`,
 /// an upload without `Content-Type: application/octet-stream` is refused
-/// with 415, and an upload's headers come back with the artifact.
+/// with 415, or with an `x-artifact-client-ci` that reads as a number with
+/// 400, and an upload's headers come back with the artifact.
 #[derive(Clone, Default)]
 struct VercelCache {
     artifacts: Arc<Mutex<HashMap<String, StoredArtifact>>>,
@@ -53,6 +54,14 @@ impl Respond for VercelCache {
                 .and_then(|value| value.to_str().ok())
                 .map(ToOwned::to_owned)
         };
+        if request.method.as_str() == "PUT"
+            && header("x-artifact-client-ci").is_some_and(|ci| ci.parse::<f64>().is_ok())
+        {
+            return vercel_error(
+                400,
+                serde_json::json!({ "code": "bad_request", "message": "Invalid request: `x-artifact-client-ci` should be string." }),
+            );
+        }
         if request.method.as_str() == "PUT"
             && header("content-type").as_deref() != Some("application/octet-stream")
         {
@@ -154,9 +163,12 @@ fn vercel_project() -> TempProject {
     project
 }
 
+/// `lpm` against the mock, as in CI, so uploads carry `x-artifact-client-ci`.
 fn on_vercel(project: &TempProject, server: &MockServer) -> assert_cmd::Command {
     let mut command = lpm(project);
-    command.env("LPM_VERCEL_API_URL", server.uri());
+    command
+        .env("LPM_VERCEL_API_URL", server.uri())
+        .env("CI", "true");
     command
 }
 
