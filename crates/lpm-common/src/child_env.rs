@@ -33,6 +33,9 @@ const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     // secret, so a task that saw it would keep its outputs from the remote
     // cache in every OIDC job.
     "ACTIONS_ID_TOKEN_REQUEST_URL",
+    // Names the file holding a Vercel OIDC token, which LPM exchanges as
+    // VERCEL_OIDC_TOKEN, itself stripped by its suffix.
+    "VERCEL_OIDC_TOKEN_FILE",
 ];
 
 const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
@@ -142,6 +145,12 @@ mod tests {
     fn the_oidc_request_url_goes_with_its_token() {
         assert!(inherited_env_is_stripped("ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
         assert!(inherited_env_is_stripped("ACTIONS_ID_TOKEN_REQUEST_URL"));
+    }
+
+    #[test]
+    fn a_vercel_oidc_token_and_the_file_holding_it_are_stripped() {
+        assert!(inherited_env_is_stripped("VERCEL_OIDC_TOKEN"));
+        assert!(inherited_env_is_stripped("VERCEL_OIDC_TOKEN_FILE"));
     }
 
     #[test]

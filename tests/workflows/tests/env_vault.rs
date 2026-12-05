@@ -2940,6 +2940,33 @@ async fn env_pull_oidc_in_a_vercel_build_sends_the_token_vercel_reissued_for_lpm
     assert!(!String::from_utf8_lossy(&output.stderr).contains("vercel-build-token"));
 }
 
+#[test]
+fn env_pull_oidc_in_a_vercel_build_sends_its_token_nowhere_but_lpm() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-vercel-origin","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", "https://registry.example.com")
+        .env("LPM_VAULT_ID", "vault-from-environment")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-token")
+        // Refused before Vercel is asked: a request there would fail here.
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            "http://127.0.0.1:1/~token",
+        )
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["--json", "env", "pull", "--oidc", "--env=production"])
+        .output()
+        .expect("failed to run a Vercel OIDC pull");
+
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    let message = json["error"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        message.contains("only to https://lpm.dev"),
+        "unexpected error: {json}"
+    );
+}
+
 #[tokio::test]
 async fn env_pull_oidc_environment_vault_id_overrides_local_vault() {
     let project =
