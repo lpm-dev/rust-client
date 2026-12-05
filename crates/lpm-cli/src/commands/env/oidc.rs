@@ -1126,8 +1126,8 @@ fn resolve_oidc_pull_vault_id(project_dir: &std::path::Path) -> Result<String, L
 ///
 /// Audience is `https://lpm.dev` (the vault verifier rejects anything else),
 /// so this routes through the shared registry-exchange resolver. Honors
-/// `LPM_OIDC_TOKEN` (canonical), GitHub Actions runtime, and the legacy
-/// `LPM_GITLAB_OIDC_TOKEN` alias.
+/// `LPM_OIDC_TOKEN` (canonical), GitHub Actions runtime, a Vercel build's
+/// token re-issued for LPM, and the legacy `LPM_GITLAB_OIDC_TOKEN` alias.
 async fn get_ci_oidc_token() -> Result<String, LpmError> {
     crate::oidc::resolve_registry_exchange_jwt()
         .await
