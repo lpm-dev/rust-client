@@ -1325,7 +1325,9 @@ fn is_ci_token_env() -> bool {
         .is_some_and(|v| v == "true" || v == "1");
     let has_oidc = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_ok()
         || std::env::var("CI_JOB_JWT_V2").is_ok()
-        || std::env::var("BITBUCKET_STEP_OIDC_TOKEN").is_ok();
+        || std::env::var("BITBUCKET_STEP_OIDC_TOKEN").is_ok()
+        || std::env::var("VERCEL_OIDC_TOKEN").is_ok()
+        || std::env::var("VERCEL_OIDC_TOKEN_FILE").is_ok();
     ci && has_oidc
 }
 
@@ -1959,6 +1961,7 @@ mod tests {
     enum CiTokenTestEnv {
         Cleared,
         GitHubOidc,
+        VercelOidc,
     }
 
     fn token_classify_isolate_with_lpm_token(
@@ -1966,13 +1969,22 @@ mod tests {
         ci_env: CiTokenTestEnv,
     ) -> (tempfile::TempDir, crate::test_env::ScopedEnv) {
         let tempdir = tempfile::tempdir().expect("create test home tempdir");
-        let (ci, github_oidc, gitlab_oidc, bitbucket_oidc) = match ci_env {
-            CiTokenTestEnv::Cleared => (None, None, None, None),
+        let (ci, github_oidc, gitlab_oidc, bitbucket_oidc, vercel_oidc) = match ci_env {
+            CiTokenTestEnv::Cleared => (None, None, None, None, None),
             CiTokenTestEnv::GitHubOidc => (
                 Some("true".into()),
                 Some("github-oidc-token".into()),
                 None,
                 None,
+                None,
+            ),
+            // Vercel sets CI=1 in builds.
+            CiTokenTestEnv::VercelOidc => (
+                Some("1".into()),
+                None,
+                None,
+                None,
+                Some("vercel-oidc-token".into()),
             ),
         };
         let scoped = crate::test_env::ScopedEnv::update([
@@ -1987,6 +1999,8 @@ mod tests {
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", github_oidc),
             ("CI_JOB_JWT_V2", gitlab_oidc),
             ("BITBUCKET_STEP_OIDC_TOKEN", bitbucket_oidc),
+            ("VERCEL_OIDC_TOKEN", vercel_oidc),
+            ("VERCEL_OIDC_TOKEN_FILE", None),
         ]);
         (tempdir, scoped)
     }
@@ -2386,6 +2400,16 @@ mod tests {
             mgr.state.classified.load(Ordering::Acquire),
             "CI-issued LPM_TOKEN must produce eager-classified state"
         );
+        assert_eq!(mgr.current_source_peek(), Some(TokenSource::CiToken));
+    }
+
+    #[test]
+    fn env_token_in_a_vercel_build_classifies_as_a_ci_token() {
+        let _env = token_classify_isolate_with_lpm_token(
+            Some("ci-token-value"),
+            CiTokenTestEnv::VercelOidc,
+        );
+        let mgr = SessionManager::new("https://example.invalid", None);
         assert_eq!(mgr.current_source_peek(), Some(TokenSource::CiToken));
     }
 

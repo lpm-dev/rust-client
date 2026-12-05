@@ -6,7 +6,9 @@
 //!   `lpm setup ci npmrc --oidc`, npm firewall checks in CI, the `lpm publish`
 //!   auto-exchange path, and `lpm env pull --oidc`. Honors `LPM_OIDC_TOKEN` as
 //!   the canonical pre-supplied bypass; `LPM_GITLAB_OIDC_TOKEN` is kept as a
-//!   legacy alias.
+//!   legacy alias. A Vercel build's token (`VERCEL_OIDC_TOKEN_FILE`, then
+//!   `VERCEL_OIDC_TOKEN`) is re-issued for LPM's audience by Vercel first,
+//!   and serves reads only: publishing never uses it.
 //! - **Sigstore provenance** (audience `sigstore`) — used by
 //!   `lpm publish --provenance`. Accepts `SIGSTORE_ID_TOKEN` (canonical) and
 //!   `LPM_GITLAB_OIDC_TOKEN` (legacy alias) on GitLab. `LPM_OIDC_TOKEN` is
@@ -25,6 +27,9 @@ use lpm_common::LpmError;
 
 const REGISTRY_OIDC_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const REGISTRY_OIDC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The audience LPM's exchanges verify.
+const LPM_OIDC_AUDIENCE: &str = "https://lpm.dev";
 
 /// Result of an OIDC token exchange against the LPM registry.
 #[derive(Debug, Clone)]
@@ -320,6 +325,12 @@ pub async fn resolve_npm_trusted_publish_jwt() -> Result<NpmTrustedPublishJwt, L
 /// `LPM_GITLAB_OIDC_TOKEN` is nonblank. Lets callers skip the exchange entirely
 /// when there is nothing to try.
 pub fn registry_exchange_jwt_available() -> bool {
+    registry_publish_jwt_available() || vercel_oidc_signal_present()
+}
+
+/// [`registry_exchange_jwt_available`] for publishing: the same signals
+/// without a Vercel build's token, which LPM accepts for reading only.
+pub fn registry_publish_jwt_available() -> bool {
     nonblank_env("LPM_OIDC_TOKEN").is_some()
         || github_runtime_signal_present()
         || nonblank_env("LPM_GITLAB_OIDC_TOKEN").is_some()
@@ -331,28 +342,204 @@ pub fn registry_exchange_jwt_available() -> bool {
 /// 1. `LPM_OIDC_TOKEN` — canonical pre-supplied bypass. Matches the
 ///    `id_tokens.LPM_OIDC_TOKEN` snippet emitted by `lpm setup ci gitlab`.
 /// 2. GitHub Actions runtime — fetched fresh with audience `https://lpm.dev`.
-/// 3. `LPM_GITLAB_OIDC_TOKEN` — legacy alias kept for back-compat.
+/// 3. A Vercel build's token, re-issued by Vercel for `https://lpm.dev`.
+/// 4. `LPM_GITLAB_OIDC_TOKEN` — legacy alias kept for back-compat.
 ///
 /// The bypass wins over the GitHub runtime so self-hosted runners that mirror
 /// GitHub's env vars but supply their own JWT can opt out of the runtime fetch
 /// by setting `LPM_OIDC_TOKEN` explicitly.
 pub async fn resolve_registry_exchange_jwt() -> Result<String, LpmError> {
+    resolve_registry_jwt(RegistryJwtUse::Read).await
+}
+
+/// [`resolve_registry_exchange_jwt`] for publishing, which never uses a
+/// Vercel build's token: LPM refuses to publish with one.
+pub async fn resolve_registry_publish_jwt() -> Result<String, LpmError> {
+    resolve_registry_jwt(RegistryJwtUse::Publish).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryJwtUse {
+    Read,
+    Publish,
+}
+
+async fn resolve_registry_jwt(purpose: RegistryJwtUse) -> Result<String, LpmError> {
     if let Some(token) = nonblank_env("LPM_OIDC_TOKEN") {
         return Ok(token);
     }
     if github_runtime_signal_present() {
-        return fetch_github_runtime_jwt("https://lpm.dev").await;
+        return fetch_github_runtime_jwt(LPM_OIDC_AUDIENCE).await;
+    }
+    if purpose == RegistryJwtUse::Read && vercel_oidc_signal_present() {
+        return fetch_vercel_lpm_jwt().await;
     }
     if let Some(token) = nonblank_env("LPM_GITLAB_OIDC_TOKEN") {
         return Ok(token);
     }
-    let base = "no OIDC signal found for registry exchange. Set LPM_OIDC_TOKEN \
-                (canonical) or run inside GitHub Actions with `permissions: id-token: write`. \
-                GitLab CI: mint LPM_OIDC_TOKEN via `id_tokens` with `aud: https://lpm.dev`.";
+    let base = match purpose {
+        RegistryJwtUse::Read => {
+            "no OIDC signal found for registry exchange. Set LPM_OIDC_TOKEN \
+             (canonical) or run inside GitHub Actions with `permissions: id-token: write`. \
+             GitLab CI: mint LPM_OIDC_TOKEN via `id_tokens` with `aud: https://lpm.dev`. \
+             Vercel builds: LPM reads VERCEL_OIDC_TOKEN, which Vercel sets in every build."
+        }
+        RegistryJwtUse::Publish => {
+            "no OIDC signal found for publishing. Set LPM_OIDC_TOKEN \
+             (canonical) or run inside GitHub Actions with `permissions: id-token: write`. \
+             GitLab CI: mint LPM_OIDC_TOKEN via `id_tokens` with `aud: https://lpm.dev`. \
+             A Vercel build's token can't publish."
+        }
+    };
     Err(LpmError::Oidc(match github_partial_runtime_hint() {
         Some(hint) => format!("{base} {hint}"),
         None => base.to_string(),
     }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Vercel builds (re-issued for audience https://lpm.dev)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Vercel's endpoint that re-issues a build's OIDC token for another
+/// audience. It takes only the token itself as a credential.
+const VERCEL_OIDC_EXCHANGE_URL: &str = "https://oidc.vercel.com/~token";
+/// Cap on a Vercel OIDC token file and on Vercel's response; a token is a
+/// few kilobytes.
+const VERCEL_OIDC_MAX_BYTES: usize = 64 * 1024;
+const VERCEL_OIDC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(any(test, debug_assertions, feature = "acceptance-test-hooks"))]
+const VERCEL_OIDC_TEST_URL_ENV: &str = "LPM_INTERNAL_TEST_VERCEL_OIDC_URL";
+
+fn vercel_oidc_signal_present() -> bool {
+    nonblank_env("VERCEL_OIDC_TOKEN_FILE").is_some() || nonblank_env("VERCEL_OIDC_TOKEN").is_some()
+}
+
+/// The build's Vercel OIDC token: from the file `VERCEL_OIDC_TOKEN_FILE`
+/// names, which Vercel keeps current, before `VERCEL_OIDC_TOKEN`. A named
+/// file that can't be read or is empty is an error rather than a reason to
+/// use the variable, as in Vercel's own helper.
+fn read_vercel_oidc_token() -> Result<String, LpmError> {
+    use std::io::Read as _;
+
+    if let Some(path) = nonblank_env("VERCEL_OIDC_TOKEN_FILE") {
+        let unreadable = |error: std::io::Error| {
+            LpmError::Oidc(format!(
+                "VERCEL_OIDC_TOKEN_FILE ({path}) could not be read: {error}"
+            ))
+        };
+        let file = std::fs::File::open(&path).map_err(unreadable)?;
+        let mut contents = String::with_capacity(4 * 1024);
+        file.take(VERCEL_OIDC_MAX_BYTES as u64 + 1)
+            .read_to_string(&mut contents)
+            .map_err(unreadable)?;
+        if contents.len() > VERCEL_OIDC_MAX_BYTES {
+            return Err(LpmError::Oidc(format!(
+                "VERCEL_OIDC_TOKEN_FILE ({path}) is over {VERCEL_OIDC_MAX_BYTES} bytes, \
+                 which no Vercel OIDC token is"
+            )));
+        }
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(LpmError::Oidc(format!(
+                "VERCEL_OIDC_TOKEN_FILE ({path}) is empty"
+            )));
+        }
+        return Ok(token.to_owned());
+    }
+    nonblank_env("VERCEL_OIDC_TOKEN")
+        .map(|token| token.trim().to_owned())
+        .ok_or_else(|| LpmError::Oidc("VERCEL_OIDC_TOKEN is not set".into()))
+}
+
+/// Vercel's exchange endpoint, or in a test build the loopback URL
+/// `LPM_INTERNAL_TEST_VERCEL_OIDC_URL` names. Nothing but loopback can stand
+/// in, so a build's token goes to Vercel or stays on the machine.
+fn vercel_oidc_exchange_url() -> Result<reqwest::Url, LpmError> {
+    #[cfg(any(test, debug_assertions, feature = "acceptance-test-hooks"))]
+    if let Some(candidate) = nonblank_env(VERCEL_OIDC_TEST_URL_ENV) {
+        let url = reqwest::Url::parse(candidate.trim()).map_err(|error| {
+            LpmError::Oidc(format!("{VERCEL_OIDC_TEST_URL_ENV} is not a URL: {error}"))
+        })?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !url.host_str().is_some_and(lpm_common::is_loopback_host)
+        {
+            return Err(LpmError::Oidc(format!(
+                "{VERCEL_OIDC_TEST_URL_ENV} must be a loopback http(s) URL without credentials"
+            )));
+        }
+        return Ok(url);
+    }
+    reqwest::Url::parse(VERCEL_OIDC_EXCHANGE_URL)
+        .map_err(|error| LpmError::Internal(format!("Vercel OIDC URL is invalid: {error}")))
+}
+
+/// Exchanges the build's Vercel OIDC token for one with LPM's audience.
+///
+/// Every exchange sends a fresh `jti`, so two exchanges in the same second
+/// still yield different tokens: LPM refuses a token it has exchanged once.
+async fn fetch_vercel_lpm_jwt() -> Result<String, LpmError> {
+    use rand::RngExt as _;
+
+    let source = read_vercel_oidc_token()?;
+    let url = vercel_oidc_exchange_url()?;
+    let jti = hex::encode(rand::rng().random::<[u8; 16]>());
+    let client = lpm_http::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(VERCEL_OIDC_TIMEOUT)
+        .build()
+        .map_err(|error| LpmError::Network(format!("Vercel OIDC client build failed: {error}")))?;
+    let response = client
+        .post(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&serde_json::json!({
+            "token": source,
+            "aud": LPM_OIDC_AUDIENCE,
+            "jti": jti,
+        }))
+        .send()
+        .await
+        .map_err(|error| {
+            LpmError::Network(format!(
+                "Vercel OIDC exchange failed: {}",
+                lpm_http::display_error(&error)
+            ))
+        })?;
+    let status = response.status();
+    let body = lpm_http::read_body_capped(response, VERCEL_OIDC_MAX_BYTES)
+        .await
+        .map_err(|error| {
+            crate::outbound_http::body_error("Vercel OIDC exchange response ", &error)
+        })?;
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+    if !status.is_success() {
+        let reason = parsed
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .map(|error| {
+                let printable: String = error
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(200)
+                    .collect();
+                format!(": {printable}")
+            })
+            .unwrap_or_default();
+        return Err(LpmError::Oidc(format!(
+            "Vercel OIDC exchange failed ({status}){reason}"
+        )));
+    }
+    parsed
+        .as_ref()
+        .and_then(|value| value.get("token"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| LpmError::Oidc("Vercel OIDC exchange response has no token".into()))
 }
 
 /// Exchange a CI OIDC token for an LPM session token, over a client with
@@ -466,7 +653,11 @@ async fn exchange_oidc_token_request_with_client(
     publication_wait_timeout: Option<std::time::Duration>,
 ) -> Result<OidcToken, LpmError> {
     validate_registry_exchange_url(registry_url)?;
-    let jwt = resolve_registry_exchange_jwt().await?;
+    let jwt = if scope == "publish" {
+        resolve_registry_publish_jwt().await?
+    } else {
+        resolve_registry_exchange_jwt().await?
+    };
 
     exchange_oidc_token_request_with_resolved_jwt(
         client,
@@ -641,6 +832,9 @@ mod tests {
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
         "GITLAB_CI",
         "CI_JOB_JWT_V2",
+        "VERCEL_OIDC_TOKEN",
+        "VERCEL_OIDC_TOKEN_FILE",
+        VERCEL_OIDC_TEST_URL_ENV,
     ];
 
     fn scoped(set: &[(&'static str, &str)]) -> ScopedEnv {
@@ -1279,5 +1473,203 @@ mod tests {
         ]);
         assert!(!registry_exchange_jwt_available());
         assert!(!npm_trusted_publish_jwt_available());
+    }
+
+    // ─── Vercel builds ───────────────────────────────────────────────────
+
+    async fn vercel_exchange_server(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/~token"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn vercel_reissued(token: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "token": token, "expiry": 1_900_000_000 }))
+    }
+
+    async fn sent_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn resolve_registry_exchanges_a_vercel_build_token_for_lpm_audience() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        assert!(registry_exchange_jwt_available());
+        assert_eq!(
+            resolve_registry_exchange_jwt().await.unwrap(),
+            "lpm-audience-jwt"
+        );
+        let [body] = sent_bodies(&server).await.try_into().unwrap();
+        assert_eq!(body["token"], "vercel-build-jwt");
+        assert_eq!(body["aud"], "https://lpm.dev");
+        let jti = body["jti"].as_str().unwrap();
+        assert_eq!(jti.len(), 32);
+        assert!(jti.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn each_vercel_exchange_sends_a_fresh_jti() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        resolve_registry_exchange_jwt().await.unwrap();
+        resolve_registry_exchange_jwt().await.unwrap();
+
+        let [first, second] = sent_bodies(&server).await.try_into().unwrap();
+        assert_ne!(first["jti"], second["jti"]);
+    }
+
+    #[tokio::test]
+    async fn the_vercel_token_file_wins_over_the_variable() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "rotated-build-jwt\n").unwrap();
+        let token_file = file.path().to_str().unwrap().to_owned();
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "stale-build-jwt"),
+            ("VERCEL_OIDC_TOKEN_FILE", &token_file),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        resolve_registry_exchange_jwt().await.unwrap();
+
+        let [body] = sent_bodies(&server).await.try_into().unwrap();
+        assert_eq!(body["token"], "rotated-build-jwt");
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_missing_vercel_token_file_is_an_error_not_a_fallback() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        let missing = empty.path().with_extension("missing");
+        for (token_file, expected) in [
+            (empty.path().to_str().unwrap().to_owned(), "is empty"),
+            (missing.to_str().unwrap().to_owned(), "could not be read"),
+        ] {
+            let _env = scoped(&[
+                ("VERCEL_OIDC_TOKEN", "build-jwt"),
+                ("VERCEL_OIDC_TOKEN_FILE", &token_file),
+                (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            ]);
+            let error = resolve_registry_exchange_jwt().await.unwrap_err();
+            assert!(format!("{error}").contains(expected), "{error}");
+        }
+        assert!(sent_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn publishing_never_uses_a_vercel_build_token() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        assert!(registry_exchange_jwt_available());
+        assert!(!registry_publish_jwt_available());
+        let error = resolve_registry_publish_jwt().await.unwrap_err();
+        assert!(format!("{error}").contains("can't publish"), "{error}");
+        assert!(sent_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_lpm_oidc_token_wins_over_a_vercel_build_token() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let _env = scoped(&[
+            ("LPM_OIDC_TOKEN", "supplied-jwt"),
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        assert_eq!(
+            resolve_registry_exchange_jwt().await.unwrap(),
+            "supplied-jwt"
+        );
+        assert!(sent_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_vercel_exchange_reports_vercels_reason_without_the_token() {
+        let server = vercel_exchange_server(
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({ "error": "Invalid token format" })),
+        )
+        .await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "secret-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        let message = format!("{}", resolve_registry_exchange_jwt().await.unwrap_err());
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("Invalid token format"), "{message}");
+        assert!(!message.contains("secret-build-jwt"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_vercel_response_without_a_token_or_over_the_cap_is_refused() {
+        for response in [
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "expiry": 1 })),
+            ResponseTemplate::new(200).set_body_string("x".repeat(VERCEL_OIDC_MAX_BYTES + 1)),
+        ] {
+            let server = vercel_exchange_server(response).await;
+            let exchange_url = format!("{}/~token", server.uri());
+            let _env = scoped(&[
+                ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+                (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            ]);
+            assert!(resolve_registry_exchange_jwt().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_loopback_url_can_stand_in_for_vercel() {
+        for candidate in [
+            "https://oidc.example.com/~token",
+            "http://user:pass@127.0.0.1:1/~token",
+            "ftp://127.0.0.1/~token",
+        ] {
+            let _env = scoped(&[
+                ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+                (VERCEL_OIDC_TEST_URL_ENV, candidate),
+            ]);
+            let message = format!("{}", resolve_registry_exchange_jwt().await.unwrap_err());
+            assert!(message.contains("loopback"), "{candidate}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_vercel_exchange_goes_to_vercel_without_a_test_override() {
+        let _env = scoped(&[("VERCEL_OIDC_TOKEN", "vercel-build-jwt")]);
+        assert_eq!(
+            vercel_oidc_exchange_url().unwrap().as_str(),
+            "https://oidc.vercel.com/~token"
+        );
     }
 }
