@@ -56,7 +56,7 @@ struct ExchangesState {
 pub struct ExchangeInFlight<'a> {
     exchanges: &'a RefreshExchanges,
     stored: bool,
-    _deferred: DeferredTermination,
+    deferred: Option<DeferredTermination>,
 }
 
 impl ExchangeInFlight<'_> {
@@ -91,7 +91,7 @@ impl RefreshExchanges {
         Ok(ExchangeInFlight {
             exchanges: self,
             stored: false,
-            _deferred: DeferredTermination::begin(),
+            deferred: Some(DeferredTermination::begin()),
         })
     }
 
@@ -161,6 +161,9 @@ fn outside_the_runtime_workers<T>(wait: impl FnOnce() -> T) -> T {
 
 impl Drop for ExchangeInFlight<'_> {
     fn drop(&mut self) {
+        // A signal that waited for this exchange ends the process before the
+        // exit wait hears that it finished and ends it its own way.
+        drop(self.deferred.take());
         let mut state = self
             .exchanges
             .state

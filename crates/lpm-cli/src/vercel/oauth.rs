@@ -320,9 +320,17 @@ pub(crate) struct OauthSession {
 struct CurrentLogin {
     access_token: SecretString,
     expires_at: u64,
-    /// The login a refresh got but couldn't store: the stored refresh token
-    /// is spent, so the next refresh spends this one instead.
-    unsaved: Option<StoredLogin>,
+    unsaved: Option<UnsavedLogin>,
+}
+
+/// A login a refresh got but couldn't store. The refresh token stored with
+/// it is spent, so the next refresh spends this one instead, while the
+/// store still holds what it replaced: a login stored since, such as a new
+/// `lpm login --vercel` in another terminal, takes its place.
+#[derive(Clone)]
+struct UnsavedLogin {
+    login: StoredLogin,
+    replaced_refresh_token: String,
 }
 
 impl OauthSession {
@@ -412,20 +420,30 @@ impl OauthSession {
 /// lock. An access token Vercel `rejected` is refreshed however long it has
 /// left. A refresh spends the refresh token, so its new tokens are this
 /// run's even when `store` fails to save them for the next run: they are
-/// kept in `unsaved`, which the next refresh spends ahead of the stored
-/// login.
+/// kept in `unsaved`, which the next refresh spends while the store still
+/// holds the login they replaced.
 async fn refresh_stored_locked_with(
     base: &str,
     rejected: Option<&str>,
-    unsaved: &mut Option<StoredLogin>,
+    unsaved: &mut Option<UnsavedLogin>,
     refresh_exchanges: &'static lpm_auth::RefreshExchanges,
     store: impl FnOnce(&StoredLogin) -> Result<lpm_auth::AuthStorageBackend, String>,
 ) -> Result<(String, u64), String> {
-    let login = match unsaved.clone() {
-        Some(login) => login,
-        None => super::stored_login()?
-            .map(|(login, _)| login)
-            .ok_or("the Vercel browser login was removed; run `lpm login --vercel`")?,
+    let stored = super::stored_login()?.map(|(login, _)| login);
+    let stored_refresh_token = match &stored {
+        Some(StoredLogin::Oauth { refresh_token, .. }) => Some(refresh_token.clone()),
+        _ => None,
+    };
+    let kept = unsaved.take().filter(|kept| {
+        stored_refresh_token.as_deref() == Some(kept.replaced_refresh_token.as_str())
+    });
+    let replaced_refresh_token = match &kept {
+        Some(kept) => kept.replaced_refresh_token.clone(),
+        None => stored_refresh_token.unwrap_or_default(),
+    };
+    let login = match kept {
+        Some(kept) => kept.login,
+        None => stored.ok_or("the Vercel browser login was removed; run `lpm login --vercel`")?,
     };
     let StoredLogin::Oauth {
         access_token,
@@ -460,15 +478,15 @@ async fn refresh_stored_locked_with(
         account,
     };
     match store(&refreshed) {
-        Ok(_) => {
-            *unsaved = None;
-            exchange.stored();
-        }
+        Ok(_) => exchange.stored(),
         Err(error) => {
             crate::install_ui::warn_untrusted(&format!(
                 "the refreshed Vercel login couldn't be saved ({error}); this run goes on with it, and the next needs `lpm login --vercel` again"
             ));
-            *unsaved = Some(refreshed);
+            *unsaved = Some(UnsavedLogin {
+                login: refreshed,
+                replaced_refresh_token,
+            });
         }
     }
     Ok((tokens.access_token, tokens.expires_at))
@@ -942,6 +960,42 @@ mod tests {
         assert!(String::from_utf8_lossy(&requests[1].body).contains("refresh_token=vcr_new"));
         assert!(unsaved.is_none(), "a stored login is no longer kept aside");
         assert_eq!(stored_tokens(), ("vca_newer".into(), "vcr_newer".into()));
+    }
+
+    #[test]
+    fn a_kept_login_gives_way_to_a_newer_one_stored_meanwhile() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, _) = runtime.block_on(token_endpoint(vec![
+            granted("vca_a2", "vcr_a2"),
+            granted("vca_b2", "vcr_b2"),
+        ]));
+        store_oauth("vca_a", now(), "vcr_a");
+        let mut unsaved = None;
+        let first = runtime.block_on(refresh_stored_locked_with(
+            &server.uri(),
+            None,
+            &mut unsaved,
+            &lpm_auth::VERCEL_LOGIN_REFRESHES,
+            |_| Err("the keychain is locked".to_string()),
+        ));
+        assert_eq!(first.unwrap().0, "vca_a2");
+
+        // Another terminal logs in again meanwhile.
+        store_oauth("vca_b", now(), "vcr_b");
+        let second = runtime.block_on(refresh_stored_locked_with(
+            &server.uri(),
+            None,
+            &mut unsaved,
+            &lpm_auth::VERCEL_LOGIN_REFRESHES,
+            super::super::store_login,
+        ));
+
+        assert_eq!(second.unwrap().0, "vca_b2");
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        assert!(String::from_utf8_lossy(&requests[1].body).contains("refresh_token=vcr_b"));
+        assert!(unsaved.is_none());
+        assert_eq!(stored_tokens(), ("vca_b2".into(), "vcr_b2".into()));
     }
 
     #[tokio::test]

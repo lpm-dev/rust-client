@@ -61,9 +61,10 @@ pub async fn run_rotate(
         command: COMMAND,
         approval: "rotate this token",
     };
-    // The Registry invalidates the old token once it answers, so a signal
-    // that would end lpm waits until the new one is stored. A second
-    // approval or prompt between attempts stays interruptible.
+    // The Registry invalidates the old token once it answers, so from the
+    // request that rotates it, a signal that would end lpm waits until the
+    // new one is stored. The session's own recovery and a second approval or
+    // prompt between attempts stay interruptible.
     let sent = send_with_second_factor(
         client,
         &change,
@@ -71,8 +72,7 @@ pub async fn run_rotate(
         otp.as_ref(),
         json_output,
         async |proof| {
-            let rotating = lpm_common::termination::DeferredTermination::begin();
-            let (body, submitted_bearer) = rotate_once(client, &url, proof).await?;
+            let (body, submitted_bearer, rotating) = rotate_once(client, &url, proof).await?;
             let rotated = TokenRotationResponse::parse(body)?;
             let storage_status = lpm_auth::store_rotated_access_token_if_current(
                 registry_url,
@@ -162,9 +162,16 @@ async fn rotate_once(
     client: &RegistryClient,
     url: &str,
     proof: Option<SecondFactorProof<'_>>,
-) -> Result<(serde_json::Value, SecretString), LpmError> {
+) -> Result<
+    (
+        serde_json::Value,
+        SecretString,
+        lpm_common::termination::DeferredTermination,
+    ),
+    LpmError,
+> {
     client
-        .post_json_with_second_factor_and_bearer(
+        .post_json_with_second_factor_and_bearer_deferring(
             url,
             &serde_json::json!({}),
             proof,

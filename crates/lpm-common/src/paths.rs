@@ -3199,9 +3199,16 @@ mod tests {
     /// waits for it, until the other holder lets go.
     #[test]
     fn an_abandoned_async_lock_wait_does_not_hold_up_the_runtime_shutdown() {
+        let _guard = env_lock();
         for wait_shared in [false, true] {
             let tmp = TempDir::new().unwrap();
             let lock_path = tmp.path().join("held.lock");
+            let contended = tmp.path().join("contended");
+            // SAFETY: the crate's tests that change the environment hold
+            // `env_lock`.
+            unsafe {
+                std::env::set_var(TEST_LOCK_CONTENTION_MARKER_ENV, &contended);
+            }
             let held = acquire_exclusive_with_hint(&lock_path, || {}).unwrap();
             let release = std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
@@ -3223,17 +3230,28 @@ mod tests {
                         with_exclusive_lock_async(path, body).await
                     }
                 });
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // Abandoned only once it is waiting for the held lock.
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while !contended.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the async wait never met the held lock");
                 wait.abort();
             });
             let shutdown = std::time::Instant::now();
             drop(runtime);
-            assert!(
-                shutdown.elapsed() < std::time::Duration::from_secs(1),
-                "shared={wait_shared}: the runtime waited {:?} for an abandoned lock wait",
-                shutdown.elapsed()
-            );
+            let waited = shutdown.elapsed();
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var(TEST_LOCK_CONTENTION_MARKER_ENV);
+            }
             release.join().unwrap();
+            assert!(
+                waited < std::time::Duration::from_secs(1),
+                "shared={wait_shared}: the runtime waited {waited:?} for an abandoned lock wait"
+            );
         }
     }
 

@@ -254,12 +254,14 @@ impl CommandBridge {
                 match receiver.recv_timeout(Duration::from_millis(25)) {
                     Ok(command) => {
                         if matches!(command, OrchestratorCommand::StopAll) {
+                            lpm_common::termination::hold_for_shutdown();
                             shutdown_state.store(1, Ordering::Release);
                         }
                         bridge_controller.send(command);
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
+                        lpm_common::termination::hold_for_shutdown();
                         shutdown_state.store(1, Ordering::Relaxed);
                         break;
                     }
@@ -1850,6 +1852,7 @@ pub fn run_services_with_config(
                     Err(_) => {
                         ui_service_status(RESET, &name, RED, "✗", "readiness check panicked");
                         if shutdown_state.load(Ordering::Relaxed) == 0 {
+                            lpm_common::termination::hold_for_shutdown();
                             shutdown_state.store(1, Ordering::Relaxed);
                             return Err(LpmError::Internal(format!(
                                 "service '{name}' readiness check panicked"
@@ -1868,6 +1871,7 @@ pub fn run_services_with_config(
                     .get(&name)
                     .is_some_and(|config| config.restart)
                 {
+                    lpm_common::termination::hold_for_shutdown();
                     shutdown_state.store(1, Ordering::Relaxed);
                     return Err(LpmError::Script(format!(
                         "service '{name}' failed readiness: {error}"
@@ -2223,12 +2227,12 @@ fn ctrlc_handler(
         #[cfg(test)]
         thread_running.store(true, Ordering::Release);
         for signal in signals.forever() {
+            // The services stop, and lpm then releases what the session
+            // holds: a later signal mustn't cut that short once these
+            // handlers are gone, however the shutdown began.
+            lpm_common::termination::hold_for_shutdown();
             let prev = state.fetch_add(1, Ordering::Relaxed);
             if prev == 0 {
-                // The services stop, and lpm then releases what the session
-                // holds: a later signal mustn't cut that short once these
-                // handlers are gone.
-                lpm_common::termination::hold_for_shutdown();
                 // After SIGHUP the terminal is gone, and writing to it fails.
                 if signal != SIGHUP {
                     terminal_eprintln!();
@@ -5459,6 +5463,27 @@ require('http').createServer((_request, response) => response.end('ok'))
         let command = bridge.controller().drain().into_iter().next().unwrap();
 
         assert!(matches!(command, OrchestratorCommand::StopAll));
+    }
+
+    /// A shutdown the dashboard asks for releases what the session holds
+    /// once the services stop, which a later signal mustn't cut short.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_the_dashboard_asks_for_holds_the_signals_for_the_shutdown() {
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        command_tx.send(OrchestratorCommand::StopAll).unwrap();
+        let shutdown_state = Arc::new(AtomicU8::new(0));
+        let _bridge = CommandBridge::start(Some(command_rx), None, Arc::clone(&shutdown_state), 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while shutdown_state.load(Ordering::Acquire) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stop never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(lpm_common::termination::shutdown_held());
     }
 
     #[test]

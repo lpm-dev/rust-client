@@ -188,7 +188,7 @@ pub(super) async fn run(
     let handled = lpm_common::termination::HandledSignals::enter(&[
         lpm_common::termination::Signal::Interrupt,
     ]);
-    let signal_result = tokio::signal::ctrl_c().await;
+    let signal_result = lpm_common::termination::interrupt_listener().await;
     drop(handled);
     handle.shutdown();
     signal_result.map_err(|error| {

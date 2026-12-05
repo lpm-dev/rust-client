@@ -3049,3 +3049,101 @@ async fn a_profile_lookup_deadline_gives_up_on_an_answer_whose_body_never_finish
         "{error:?}"
     );
 }
+
+/// A token rotation holds off signals from the request that rotates, not
+/// while the session's own recovery runs first, so Ctrl+C still ends a
+/// command that has sent nothing yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_post_holds_from_the_request_it_sends_not_during_the_session_s_recovery() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    slow_session_refresh().mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/rotate"))
+        .and(header("authorization", "Bearer rotated-access"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(500))
+                .set_body_json(serde_json::json!({ "token": "new", "expiresAt": null })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_session(Arc::new(lpm_auth::SessionManager::new(server.uri(), None))),
+    );
+    let holds = Arc::new(AtomicUsize::new(0));
+    let url = format!("{}/api/registry/-/token/rotate", server.uri());
+
+    let rotation = {
+        let (client, holds, url) = (Arc::clone(&client), Arc::clone(&holds), url.clone());
+        tokio::spawn(async move {
+            client
+                .post_json_with_second_factor_holding(
+                    &url,
+                    &serde_json::json!({}),
+                    None,
+                    "lpm token-rotate",
+                    "token rotation",
+                    || holds.fetch_add(1, Ordering::SeqCst),
+                )
+                .await
+        })
+    };
+    let reached = |route: &'static str| {
+        let server = &server;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !server
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|request| request.url.path() == route)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{route} was never asked"));
+        }
+    };
+
+    reached("/api/cli/refresh").await;
+    assert_eq!(
+        holds.load(Ordering::SeqCst),
+        0,
+        "nothing is held while the session recovers"
+    );
+    reached("/api/registry/-/token/rotate").await;
+    assert_eq!(
+        holds.load(Ordering::SeqCst),
+        1,
+        "the rotating request holds"
+    );
+    let (answer, bearer, held) = rotation.await.unwrap().expect("the rotation succeeds");
+    assert_eq!(answer["token"], "new");
+    assert_eq!(
+        secrecy::ExposeSecret::expose_secret(&bearer),
+        "rotated-access"
+    );
+    assert_eq!(held, 0, "the answer comes with what its attempt held");
+}
