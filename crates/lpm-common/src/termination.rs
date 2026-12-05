@@ -264,17 +264,22 @@ pub fn hold_for_shutdown() {
 /// [`HandledSignals`]: registered at once, it leaves no gap for a Ctrl+C
 /// that neither it nor LPM's handler acts on, as tokio's `ctrl_c()` does
 /// until it is first polled.
+#[cfg(unix)]
 pub fn interrupt_listener() -> impl std::future::Future<Output = std::io::Result<()>> {
-    #[cfg(unix)]
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     async move {
-        #[cfg(unix)]
         if let Ok(mut interrupt) = interrupt {
             interrupt.recv().await;
             return Ok(());
         }
         tokio::signal::ctrl_c().await
     }
+}
+
+/// On Windows, Ctrl+C keeps its own handling, so tokio's listener does.
+#[cfg(not(unix))]
+pub async fn interrupt_listener() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
 }
 
 /// A part of LPM that handles some of the signals itself while this lives,
