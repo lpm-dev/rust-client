@@ -2178,6 +2178,8 @@ struct SignalHandler {
     thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     running: Arc<AtomicBool>,
+    /// Last, so it outlives the handlers `Drop` removes.
+    _handled: lpm_common::termination::HandledSignals,
 }
 
 #[cfg(unix)]
@@ -2203,6 +2205,12 @@ fn ctrlc_handler(
     // Services run in their own process groups, so a closed terminal's
     // SIGHUP reaches only LPM CLI: without a handler it would exit and leave
     // every service running.
+    let handled = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+        lpm_common::termination::Signal::Terminate,
+        lpm_common::termination::Signal::HangUp,
+        lpm_common::termination::Signal::Quit,
+    ]);
     let Ok(mut signals) = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT]) else {
         return None;
     };
@@ -2217,6 +2225,10 @@ fn ctrlc_handler(
         for signal in signals.forever() {
             let prev = state.fetch_add(1, Ordering::Relaxed);
             if prev == 0 {
+                // The services stop, and lpm then releases what the session
+                // holds: a later signal mustn't cut that short once these
+                // handlers are gone.
+                lpm_common::termination::hold_for_shutdown();
                 // After SIGHUP the terminal is gone, and writing to it fails.
                 if signal != SIGHUP {
                     terminal_eprintln!();
@@ -2235,6 +2247,7 @@ fn ctrlc_handler(
         thread: Some(thread),
         #[cfg(test)]
         running,
+        _handled: handled,
     })
 }
 

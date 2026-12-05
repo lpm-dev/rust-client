@@ -75,6 +75,8 @@ pub struct ExecutionSignals {
     presses: Arc<AtomicUsize>,
     #[cfg(windows)]
     listener: u64,
+    /// Last, so it outlives the handlers `Drop` removes.
+    _handled: lpm_common::termination::HandledSignals,
 }
 
 impl ExecutionSignals {
@@ -87,6 +89,10 @@ impl ExecutionSignals {
             presses: Arc::new(AtomicUsize::new(0)),
             #[cfg(windows)]
             listener: 0,
+            _handled: lpm_common::termination::HandledSignals::enter(&[
+                lpm_common::termination::Signal::Interrupt,
+                lpm_common::termination::Signal::Terminate,
+            ]),
         };
         #[cfg(unix)]
         let signals = {
@@ -340,6 +346,8 @@ const WAKE_BACKSTOP_MS: libc::c_int = 1_000;
 struct ChildOrStopWake {
     read: std::os::unix::net::UnixStream,
     registrations: Vec<signal_hook::SigId>,
+    /// Last, so it outlives the handlers `Drop` removes.
+    _handled: lpm_common::termination::HandledSignals,
 }
 
 #[cfg(unix)]
@@ -350,6 +358,10 @@ impl ChildOrStopWake {
         let mut wake = Self {
             read,
             registrations: Vec::with_capacity(3),
+            _handled: lpm_common::termination::HandledSignals::enter(&[
+                lpm_common::termination::Signal::Interrupt,
+                lpm_common::termination::Signal::Terminate,
+            ]),
         };
         for signal in [
             signal_hook::consts::SIGCHLD,

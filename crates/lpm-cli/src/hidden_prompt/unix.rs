@@ -915,14 +915,15 @@ impl Drop for PromptSignals {
     }
 }
 
-/// Gives `signal` `action` when its action is the default one, returning
-/// that default.
+/// Gives `signal` `action` when its action is the default one, or LPM's
+/// handler would run the default action, returning the action it had.
 fn take_default(signal: libc::c_int, action: &libc::sigaction) -> Option<libc::sigaction> {
     let previous = current_action(signal)?;
+    let ends_lpm = previous.sa_sigaction == libc::SIG_DFL
+        || lpm_common::termination::runs_default_action(signal);
     // SAFETY: `action` is a valid action whose handler makes only
     // async-signal-safe calls.
-    (previous.sa_sigaction == libc::SIG_DFL
-        && unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) } == 0)
+    (ends_lpm && unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) } == 0)
         .then_some(previous)
 }
 

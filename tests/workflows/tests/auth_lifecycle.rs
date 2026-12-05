@@ -2523,3 +2523,96 @@ fn login_custom_registry_does_not_import_lpm_environment_token() {
     assert!(!output.status.success());
     assert!(!credentials_path(project.home()).exists());
 }
+
+/// The Registry spends the refresh token once it answers, so Ctrl+C during
+/// a silent refresh, in a command that doesn't handle Ctrl+C itself, waits
+/// for the rotated session to be stored before it ends the command.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_during_a_silent_refresh_ends_the_command_once_the_session_is_stored() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::body_string_contains;
+
+    let project = TempProject::empty(r#"{"name":"auth-refresh-signal","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/cli/refresh"))
+        .and(body_string_contains("refresh-seed-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "token": "access-from-refresh",
+                    "refreshToken": "refresh-rotated-token",
+                    "expiresAt": "2030-01-01T00:00:00Z",
+                }))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    mock.with_authenticated_whoami("access-from-refresh", "testuser", "test@example.com")
+        .await;
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: None,
+            refresh_token: Some("refresh-seed-token"),
+            session_access_expires_at: None,
+        }],
+    );
+
+    let mut child = lpm_spawnable(&project)
+        .args(["--registry", &mock.url(), "--insecure", "whoami", "--json"])
+        .spawn()
+        .expect("failed to spawn lpm whoami");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if mock
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|request| request.url.path() == "/api/cli/refresh")
+        {
+            break;
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "whoami never reached its refresh: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let interrupted = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            interrupted.elapsed() < Duration::from_secs(15),
+            "whoami didn't end after the refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    let credentials = read_credentials(project.home());
+    assert_eq!(
+        credentials[format!("refresh:{}", mock.url())],
+        "refresh-rotated-token"
+    );
+    assert_eq!(credentials[mock.url()], "access-from-refresh");
+}

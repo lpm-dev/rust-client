@@ -50,6 +50,7 @@ pub mod secret_read;
 pub mod stored_env;
 pub mod symlink;
 pub mod terminal;
+pub mod termination;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub mod test_disk_image;
 #[cfg(all(windows, any(test, feature = "test-support")))]

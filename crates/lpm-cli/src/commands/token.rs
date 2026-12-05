@@ -61,16 +61,32 @@ pub async fn run_rotate(
         command: COMMAND,
         approval: "rotate this token",
     };
+    // The Registry invalidates the old token once it answers, so a signal
+    // that would end lpm waits until the new one is stored. A second
+    // approval or prompt between attempts stays interruptible.
     let sent = send_with_second_factor(
         client,
         &change,
         registry_url,
         otp.as_ref(),
         json_output,
-        async |proof| rotate_once(client, &url, proof).await,
+        async |proof| {
+            let rotating = lpm_common::termination::DeferredTermination::begin();
+            let (body, submitted_bearer) = rotate_once(client, &url, proof).await?;
+            let rotated = TokenRotationResponse::parse(body)?;
+            let storage_status = lpm_auth::store_rotated_access_token_if_current(
+                registry_url,
+                submitted_bearer.expose_secret(),
+                &rotated.token,
+                rotated.expires_at.as_deref(),
+            )
+            .await?;
+            drop(rotating);
+            Ok((rotated, storage_status))
+        },
     )
     .await;
-    let (body, submitted_bearer) = match sent {
+    let (rotated, storage_status) = match sent {
         Err(LpmError::AuthRequired) => {
             clear_rejected_local_session_if_current(registry_url, &rejected_access_token)?;
             return Err(LpmError::AuthRequired);
@@ -86,15 +102,6 @@ pub async fn run_rotate(
         }
         result => result?,
     };
-    let rotated = TokenRotationResponse::parse(body)?;
-
-    let storage_status = lpm_auth::store_rotated_access_token_if_current(
-        registry_url,
-        submitted_bearer.expose_secret(),
-        &rotated.token,
-        rotated.expires_at.as_deref(),
-    )
-    .await?;
 
     if json_output {
         let json = serde_json::json!({

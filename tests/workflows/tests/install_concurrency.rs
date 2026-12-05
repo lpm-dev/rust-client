@@ -206,7 +206,7 @@ async fn interrupted_install_ctrl_c_keeps_the_session_a_refresh_rotated_to() {
     assert!(
         output
             .stderr
-            .contains("waiting for the login session refresh to finish, so you stay logged in"),
+            .contains("waiting for the login refresh to finish, so you stay logged in"),
         "{}",
         output.stderr
     );

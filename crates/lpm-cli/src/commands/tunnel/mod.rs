@@ -738,9 +738,14 @@ pub(crate) async fn run_start(
                 }
             }
         } else {
+            let handled = lpm_common::termination::HandledSignals::enter(&[
+                lpm_common::termination::Signal::Interrupt,
+            ]);
             tokio::select! {
                 result = &mut connect => result,
                 control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), tokio::signal::ctrl_c()) => {
+                    // A second Ctrl+C while the tunnel closes ends lpm.
+                    drop(handled);
                     tunnel_cancel.cancel();
                     compose_tunnel_control_and_connect(control_result, connect.await)
                 },
@@ -1580,6 +1585,10 @@ fn untrack_prefix(repository: CaptureRepository) -> &'static str {
 
 /// Resolves on Ctrl+C or, on Unix, SIGTERM.
 async fn wait_for_stop_signal() {
+    let _handled = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+        lpm_common::termination::Signal::Terminate,
+    ]);
     #[cfg(unix)]
     {
         let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
@@ -1797,9 +1806,13 @@ async fn run_inspect_ui(project_dir: &Path, inspect_port: Option<u16>) -> Result
     ));
 
     // Block until Ctrl+C
+    let handled = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+    ]);
     tokio::signal::ctrl_c()
         .await
         .map_err(|e| LpmError::Tunnel(format!("signal error: {e}")))?;
+    drop(handled);
 
     handle.shutdown().await
 }

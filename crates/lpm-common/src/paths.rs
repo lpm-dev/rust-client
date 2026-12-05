@@ -928,6 +928,61 @@ fn try_acquire(rw: &mut fd_lock::RwLock<std::fs::File>, mode: LockMode) -> Resul
     }
 }
 
+thread_local! {
+    /// Set on a blocking-pool thread while an async lock wrapper waits there:
+    /// it reads `true` once the wrapper's caller has gone away.
+    static LOCK_WAIT_ABANDONED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A lock wait run on the blocking pool for an async wrapper, which stops
+/// once the wrapper's future is dropped. Without that, the wait polls on
+/// until the other holder lets go, and dropping the runtime waits for it.
+async fn acquire_on_blocking_pool<H: Send + 'static>(
+    join_context: &'static str,
+    acquire: impl FnOnce() -> Result<H, LpmError> + Send + 'static,
+) -> Result<H, LpmError> {
+    struct AbandonOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for AbandonOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    struct WaitScope;
+    impl Drop for WaitScope {
+        fn drop(&mut self) {
+            LOCK_WAIT_ABANDONED.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _abandon_on_drop = AbandonOnDrop(std::sync::Arc::clone(&abandoned));
+    tokio::task::spawn_blocking(move || {
+        LOCK_WAIT_ABANDONED.with(|slot| *slot.borrow_mut() = Some(abandoned));
+        let _scope = WaitScope;
+        acquire()
+    })
+    .await
+    .map_err(|error| LpmError::Io(std::io::Error::other(format!("{join_context}: {error}"))))?
+}
+
+/// Stops a lock wait whose async caller has gone away.
+fn check_lock_wait_wanted() -> Result<(), LpmError> {
+    let abandoned = LOCK_WAIT_ABANDONED.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    });
+    if abandoned {
+        Err(LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the lock wait stopped: nothing waits for it any more",
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// Poll `rw` to acquire `mode`, calling `on_first_wait` exactly once
 /// the first time `LOCK_WAIT_HINT_AFTER` of contention has elapsed.
 /// Returns when the acquisition succeeds.
@@ -946,6 +1001,7 @@ fn poll_until_acquired(
         if let Some(callback) = on_first_contention.as_deref_mut().and_then(Option::take) {
             callback();
         }
+        check_lock_wait_wanted()?;
         if on_first_wait.is_some()
             && start.elapsed() >= LOCK_WAIT_HINT_AFTER
             && let Some(cb) = on_first_wait.take()
@@ -1104,6 +1160,7 @@ fn acquire_shared_from_source(
             callback();
         }
         // queue_rw drops here, closing the fd — no carry between iterations.
+        check_lock_wait_wanted()?;
         if on_first_wait.is_some()
             && start.elapsed() >= LOCK_WAIT_HINT_AFTER
             && let Some(cb) = on_first_wait.take()
@@ -1340,11 +1397,10 @@ pub async fn with_shared_lock_async<R>(
         return body.await;
     }
     let acquire_path = lock_path.clone();
-    let _h = tokio::task::spawn_blocking(move || -> Result<SharedLockHandle, LpmError> {
+    let _h = acquire_on_blocking_pool("lock task join", move || {
         acquire_shared_with_hint(&acquire_path, default_wait_hint)
     })
-    .await
-    .map_err(|e| LpmError::Io(std::io::Error::other(format!("lock task join: {e}"))))??;
+    .await?;
     let mut held = TASK_SHARED_LOCKS.try_with(Clone::clone).unwrap_or_default();
     held.push(lock_path);
     TASK_SHARED_LOCKS.scope(held, body).await
@@ -1358,14 +1414,10 @@ pub async fn with_project_shared_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle =
-        tokio::task::spawn_blocking(move || acquire_shared_from_source(&source, default_wait_hint))
-            .await
-            .map_err(|error| {
-                LpmError::Io(std::io::Error::other(format!(
-                    "project lock task join: {error}"
-                )))
-            })??;
+    let _handle = acquire_on_blocking_pool("project lock task join", move || {
+        acquire_shared_from_source(&source, default_wait_hint)
+    })
+    .await?;
     body.await
 }
 
@@ -1835,11 +1887,10 @@ pub async fn with_exclusive_lock_async<R>(
     lock_path: PathBuf,
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
-    let _h = tokio::task::spawn_blocking(move || -> Result<ExclusiveLockHandle, LpmError> {
+    let _h = acquire_on_blocking_pool("lock task join", move || {
         acquire_exclusive_with_hint(&lock_path, default_wait_hint)
     })
-    .await
-    .map_err(|e| LpmError::Io(std::io::Error::other(format!("lock task join: {e}"))))??;
+    .await?;
     body.await
 }
 
@@ -1851,15 +1902,10 @@ pub async fn with_project_exclusive_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = tokio::task::spawn_blocking(move || {
+    let _handle = acquire_on_blocking_pool("project lock task join", move || {
         acquire_exclusive_from_source(&source, default_wait_hint)
     })
-    .await
-    .map_err(|error| {
-        LpmError::Io(std::io::Error::other(format!(
-            "project lock task join: {error}"
-        )))
-    })??;
+    .await?;
     body.await
 }
 
@@ -3147,6 +3193,48 @@ mod tests {
             attempt2.is_some(),
             "exclusive must succeed after async release"
         );
+    }
+
+    /// A lock wait whose caller went away must stop, or dropping the runtime
+    /// waits for it, until the other holder lets go.
+    #[test]
+    fn an_abandoned_async_lock_wait_does_not_hold_up_the_runtime_shutdown() {
+        for wait_shared in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let lock_path = tmp.path().join("held.lock");
+            let held = acquire_exclusive_with_hint(&lock_path, || {}).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                drop(held);
+            });
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let path = lock_path.clone();
+                let wait = tokio::spawn(async move {
+                    let body = async { Ok::<_, LpmError>(()) };
+                    if wait_shared {
+                        with_shared_lock_async(path, body).await
+                    } else {
+                        with_exclusive_lock_async(path, body).await
+                    }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                wait.abort();
+            });
+            let shutdown = std::time::Instant::now();
+            drop(runtime);
+            assert!(
+                shutdown.elapsed() < std::time::Duration::from_secs(1),
+                "shared={wait_shared}: the runtime waited {:?} for an abandoned lock wait",
+                shutdown.elapsed()
+            );
+            release.join().unwrap();
+        }
     }
 
     /// Async helper holds the exclusive lock across `.await` points so a

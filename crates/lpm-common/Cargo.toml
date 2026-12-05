@@ -36,6 +36,7 @@ zeroize = { version = "1", features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [

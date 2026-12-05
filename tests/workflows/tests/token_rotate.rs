@@ -1254,3 +1254,96 @@ async fn token_rotate_refuses_a_code_from_an_account_with_only_a_passkey() {
         "{stderr}"
     );
 }
+
+/// The Registry invalidates the old token once it answers, so Ctrl+C while
+/// the rotation is under way must still store the new token before it ends
+/// the command, or a login without a refresh token is lost.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_during_a_token_rotation_ends_the_command_once_the_new_token_is_stored() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+
+    let project = TempProject::empty(r#"{"name":"token-rotate-signal","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url();
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &registry_url,
+            access_token: Some("old-session-token"),
+            ..Default::default()
+        }],
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/rotate"))
+        .and(header("authorization", "Bearer old-session-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "token": "new-session-token",
+                    "expiresAt": "2032-01-03T04:05:06Z",
+                }))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .expect(1)
+        .mount(mock.server())
+        .await;
+
+    let mut child = support::lpm_spawnable(&project)
+        .args([
+            "--registry",
+            &registry_url,
+            "--insecure",
+            "token-rotate",
+            "--json",
+        ])
+        .spawn()
+        .expect("failed to spawn lpm token-rotate");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if mock
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|request| request.url.path() == "/api/registry/-/token/rotate")
+        {
+            break;
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "token-rotate never sent its rotation: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let interrupted = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            interrupted.elapsed() < Duration::from_secs(15),
+            "token-rotate didn't end after the rotation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    assert_eq!(
+        read_credentials(project.home())[&registry_url],
+        "new-session-token"
+    );
+}

@@ -160,15 +160,26 @@ enum TokenAnswer {
 }
 
 async fn token_request(base: &str, form: &[(&str, &str)]) -> Result<TokenAnswer, String> {
-    let response = post_form(format!("{base}/login/oauth/token"), form)?
-        .send()
-        .await
-        .map_err(|error| {
-            format!(
-                "Vercel can't be reached: {}",
-                lpm_http::display_error(&error)
-            )
-        })?;
+    token_request_within(base, form, None).await
+}
+
+/// [`token_request`] that gives up after `timeout` in place of the Vercel
+/// client's own limit.
+async fn token_request_within(
+    base: &str,
+    form: &[(&str, &str)],
+    timeout: Option<Duration>,
+) -> Result<TokenAnswer, String> {
+    let mut request = post_form(format!("{base}/login/oauth/token"), form)?;
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let response = request.send().await.map_err(|error| {
+        format!(
+            "Vercel can't be reached: {}",
+            lpm_http::display_error(&error)
+        )
+    })?;
     let status = response.status();
     let body: serde_json::Value =
         serde_json::from_slice(&read_capped(response).await?).unwrap_or_default();
@@ -200,14 +211,31 @@ pub(crate) enum RefreshError {
     Failed(String),
 }
 
+/// Refreshes within the exchange limit the process waits out as it exits.
 async fn refresh(base: &str, client_id: &str, refresh_token: &str) -> Result<Tokens, RefreshError> {
-    match token_request(
+    refresh_within(
+        base,
+        client_id,
+        refresh_token,
+        lpm_auth::REFRESH_EXCHANGE_TIMEOUT,
+    )
+    .await
+}
+
+async fn refresh_within(
+    base: &str,
+    client_id: &str,
+    refresh_token: &str,
+    timeout: Duration,
+) -> Result<Tokens, RefreshError> {
+    match token_request_within(
         base,
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", client_id),
         ],
+        Some(timeout),
     )
     .await
     {
@@ -285,25 +313,48 @@ fn expires_soon(expires_at: u64) -> bool {
 /// processes never both spend the one refresh token.
 pub(crate) struct OauthSession {
     base: String,
-    current: tokio::sync::Mutex<(SecretString, u64)>,
+    current: std::sync::Arc<tokio::sync::Mutex<CurrentLogin>>,
+    refresh_exchanges: &'static lpm_auth::RefreshExchanges,
+}
+
+struct CurrentLogin {
+    access_token: SecretString,
+    expires_at: u64,
+    /// The login a refresh got but couldn't store: the stored refresh token
+    /// is spent, so the next refresh spends this one instead.
+    unsaved: Option<StoredLogin>,
 }
 
 impl OauthSession {
     pub(crate) fn new(base: String, access_token: String, expires_at: u64) -> Self {
         Self {
             base,
-            current: tokio::sync::Mutex::new((SecretString::from(access_token), expires_at)),
+            current: std::sync::Arc::new(tokio::sync::Mutex::new(CurrentLogin {
+                access_token: SecretString::from(access_token),
+                expires_at,
+                unsaved: None,
+            })),
+            refresh_exchanges: &lpm_auth::VERCEL_LOGIN_REFRESHES,
         }
     }
 
+    /// Counts this session's refreshes on `refresh_exchanges` in place of
+    /// the process's own tracker.
+    #[cfg(test)]
+    pub(crate) fn counting_refreshes_on(
+        mut self,
+        refresh_exchanges: &'static lpm_auth::RefreshExchanges,
+    ) -> Self {
+        self.refresh_exchanges = refresh_exchanges;
+        self
+    }
+
     pub(crate) async fn bearer(&self) -> Result<String, String> {
-        let mut current = self.current.lock().await;
-        if !expires_soon(current.1) {
-            return Ok(current.0.expose_secret().to_owned());
+        let current = std::sync::Arc::clone(&self.current).lock_owned().await;
+        if !expires_soon(current.expires_at) {
+            return Ok(current.access_token.expose_secret().to_owned());
         }
-        let (token, expires_at) = refresh_stored(&self.base, None).await?;
-        *current = (SecretString::from(token.clone()), expires_at);
-        Ok(token)
+        self.refresh_on_its_own_task(current, None).await
     }
 
     /// A new access token after Vercel refused `rejected`, the one a request
@@ -313,53 +364,85 @@ impl OauthSession {
         &self,
         rejected: &str,
     ) -> Result<Option<String>, String> {
-        let mut current = self.current.lock().await;
-        if current.0.expose_secret() != rejected {
-            return Ok(Some(current.0.expose_secret().to_owned()));
+        let current = std::sync::Arc::clone(&self.current).lock_owned().await;
+        if current.access_token.expose_secret() != rejected {
+            return Ok(Some(current.access_token.expose_secret().to_owned()));
         }
-        let (token, expires_at) = refresh_stored(&self.base, Some(rejected)).await?;
-        *current = (SecretString::from(token.clone()), expires_at);
-        Ok(Some(token))
+        self.refresh_on_its_own_task(current, Some(rejected.to_owned()))
+            .await
+            .map(Some)
+    }
+
+    /// Vercel spends the refresh token once it answers, so the refresh runs
+    /// on its own task, holding `current` until it's done: a caller that
+    /// stops waiting doesn't cut it short, the next caller reuses what it
+    /// got, and the process waits for it as it exits.
+    async fn refresh_on_its_own_task(
+        &self,
+        mut current: tokio::sync::OwnedMutexGuard<CurrentLogin>,
+        rejected: Option<String>,
+    ) -> Result<String, String> {
+        let base = self.base.clone();
+        let refresh_exchanges = self.refresh_exchanges;
+        let refreshing = tokio::spawn(async move {
+            let (token, expires_at) = super::with_login_lock(refresh_stored_locked_with(
+                &base,
+                rejected.as_deref(),
+                &mut current.unsaved,
+                refresh_exchanges,
+                super::store_login,
+            ))
+            .await?;
+            current.access_token = SecretString::from(token.clone());
+            current.expires_at = expires_at;
+            Ok(token)
+        });
+        match refreshing.await {
+            Ok(refreshed) => refreshed,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(format!(
+                "the Vercel login refresh stopped before it finished: {error}"
+            )),
+        }
     }
 }
 
-/// The stored browser login's access token, refreshed and stored again
-/// under the login lock unless another process already did so meanwhile.
-/// An access token Vercel `rejected` is refreshed however long it has left.
-async fn refresh_stored(base: &str, rejected: Option<&str>) -> Result<(String, u64), String> {
-    super::with_login_lock(refresh_stored_locked(base, rejected)).await
-}
-
-async fn refresh_stored_locked(
-    base: &str,
-    rejected: Option<&str>,
-) -> Result<(String, u64), String> {
-    refresh_stored_locked_with(base, rejected, super::store_login).await
-}
-
-/// A refresh spends the stored refresh token, so its new tokens are this
-/// run's even when `store` fails to save them for the next run.
+/// The browser login's access token, refreshed and stored again unless
+/// another process already did so meanwhile; the caller holds the login
+/// lock. An access token Vercel `rejected` is refreshed however long it has
+/// left. A refresh spends the refresh token, so its new tokens are this
+/// run's even when `store` fails to save them for the next run: they are
+/// kept in `unsaved`, which the next refresh spends ahead of the stored
+/// login.
 async fn refresh_stored_locked_with(
     base: &str,
     rejected: Option<&str>,
+    unsaved: &mut Option<StoredLogin>,
+    refresh_exchanges: &'static lpm_auth::RefreshExchanges,
     store: impl FnOnce(&StoredLogin) -> Result<lpm_auth::AuthStorageBackend, String>,
 ) -> Result<(String, u64), String> {
-    let Some((
-        StoredLogin::Oauth {
-            access_token,
-            expires_at,
-            refresh_token,
-            client_id,
-            account,
-        },
-        _,
-    )) = super::stored_login()?
+    let login = match unsaved.clone() {
+        Some(login) => login,
+        None => super::stored_login()?
+            .map(|(login, _)| login)
+            .ok_or("the Vercel browser login was removed; run `lpm login --vercel`")?,
+    };
+    let StoredLogin::Oauth {
+        access_token,
+        expires_at,
+        refresh_token,
+        client_id,
+        account,
+    } = login
     else {
         return Err("the Vercel browser login was removed; run `lpm login --vercel`".into());
     };
     if !expires_soon(expires_at) && rejected != Some(access_token.as_str()) {
         return Ok((access_token, expires_at));
     }
+    let exchange = refresh_exchanges
+        .begin()
+        .map_err(|error| error.to_string())?;
     let tokens = refresh(base, &client_id, &refresh_token)
         .await
         .map_err(|error| match error {
@@ -376,10 +459,17 @@ async fn refresh_stored_locked_with(
         client_id,
         account,
     };
-    if let Err(error) = store(&refreshed) {
-        crate::install_ui::warn_untrusted(&format!(
-            "the refreshed Vercel login couldn't be saved ({error}); this run goes on with it, and the next needs `lpm login --vercel` again"
-        ));
+    match store(&refreshed) {
+        Ok(_) => {
+            *unsaved = None;
+            exchange.stored();
+        }
+        Err(error) => {
+            crate::install_ui::warn_untrusted(&format!(
+                "the refreshed Vercel login couldn't be saved ({error}); this run goes on with it, and the next needs `lpm login --vercel` again"
+            ));
+            *unsaved = Some(refreshed);
+        }
     }
     Ok((tokens.access_token, tokens.expires_at))
 }
@@ -742,11 +832,140 @@ mod tests {
         let (server, _) = runtime.block_on(token_endpoint(vec![granted("vca_new", "vcr_new")]));
         store_oauth("vca_old", now(), "vcr_old");
 
-        let refreshed = runtime.block_on(refresh_stored_locked_with(&server.uri(), None, |_| {
-            Err("the keychain is locked".into())
-        }));
+        let refreshed = runtime.block_on(refresh_stored_locked_with(
+            &server.uri(),
+            None,
+            &mut None,
+            &lpm_auth::VERCEL_LOGIN_REFRESHES,
+            |_| Err("the keychain is locked".into()),
+        ));
 
         assert_eq!(refreshed.unwrap().0, "vca_new");
+    }
+
+    #[test]
+    fn a_refresh_whose_caller_stops_waiting_still_stores_the_rotated_login() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, asked) = runtime.block_on(token_endpoint(vec![
+            granted("vca_new", "vcr_new").set_delay(Duration::from_millis(300)),
+        ]));
+        store_oauth("vca_old", now() + 30, "vcr_old");
+        let session = OauthSession::new(server.uri(), "vca_old".into(), now() + 30);
+
+        let gave_up = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), session.bearer()).await
+        });
+        assert!(gave_up.is_err(), "the caller stops waiting mid-refresh");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while stored_tokens().1 != "vcr_new" {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the refresh must store the rotated login");
+        });
+
+        assert_eq!(stored_tokens(), ("vca_new".into(), "vcr_new".into()));
+        assert_eq!(runtime.block_on(session.bearer()).unwrap(), "vca_new");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_exit_waits_for_a_refresh_storing_the_vercel_login() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, _) = runtime.block_on(token_endpoint(vec![
+            granted("vca_new", "vcr_new").set_delay(Duration::from_millis(300)),
+        ]));
+        store_oauth("vca_old", now() + 30, "vcr_old");
+        let exchanges: &'static lpm_auth::RefreshExchanges =
+            Box::leak(Box::new(lpm_auth::RefreshExchanges::new()));
+        let session = Arc::new(
+            OauthSession::new(server.uri(), "vca_old".into(), now() + 30)
+                .counting_refreshes_on(exchanges),
+        );
+        let refreshing = {
+            let session = Arc::clone(&session);
+            runtime.spawn(async move { session.bearer().await })
+        };
+        runtime.block_on(async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let outcome =
+            lpm_auth::finish_refreshes_before_exit(&[exchanges], Duration::from_secs(5), || {});
+
+        assert_eq!(outcome, [lpm_auth::RefreshesAtExit::Finished]);
+        assert_eq!(stored_tokens(), ("vca_new".into(), "vcr_new".into()));
+        assert_eq!(runtime.block_on(refreshing).unwrap().unwrap(), "vca_new");
+    }
+
+    #[test]
+    fn a_login_that_couldnt_be_stored_is_the_one_the_next_refresh_spends() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (server, _) = runtime.block_on(token_endpoint(vec![
+            granted("vca_new", "vcr_new"),
+            granted("vca_newer", "vcr_newer"),
+        ]));
+        store_oauth("vca_old", now(), "vcr_old");
+        let mut unsaved = None;
+
+        let unsaveable = |_: &StoredLogin| Err("the keychain is locked".to_string());
+        let first = runtime.block_on(refresh_stored_locked_with(
+            &server.uri(),
+            None,
+            &mut unsaved,
+            &lpm_auth::VERCEL_LOGIN_REFRESHES,
+            unsaveable,
+        ));
+        assert_eq!(first.unwrap().0, "vca_new");
+        let second = runtime.block_on(refresh_stored_locked_with(
+            &server.uri(),
+            Some("vca_new"),
+            &mut unsaved,
+            &lpm_auth::VERCEL_LOGIN_REFRESHES,
+            super::super::store_login,
+        ));
+
+        assert_eq!(second.unwrap().0, "vca_newer");
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        assert!(String::from_utf8_lossy(&requests[1].body).contains("refresh_token=vcr_new"));
+        assert!(unsaved.is_none(), "a stored login is no longer kept aside");
+        assert_eq!(stored_tokens(), ("vca_newer".into(), "vcr_newer".into()));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_gives_up_at_its_own_time_limit() {
+        let (server, _) = token_endpoint(vec![
+            granted("vca_new", "vcr_new").set_delay(Duration::from_secs(5)),
+        ])
+        .await;
+        let started = std::time::Instant::now();
+
+        let refreshed = refresh_within(
+            &server.uri(),
+            "cl_test",
+            "vcr_old",
+            Duration::from_millis(200),
+        )
+        .await;
+
+        assert!(matches!(refreshed, Err(RefreshError::Failed(_))));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -821,6 +821,11 @@ where
         finished: false,
     };
     recovery.recover()?;
+    // Declared first so that it outlives the handlers below.
+    let _handled = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+        lpm_common::termination::Signal::Terminate,
+    ]);
     let cancellation = cancellation::SignalCancellation::new()?;
     #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;

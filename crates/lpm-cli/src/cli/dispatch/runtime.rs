@@ -49,32 +49,42 @@ pub(crate) fn keep_state_ignored_at_exit() {
     keep_project_state_ignored(&project_dir, active.as_ref(), user_home.as_deref());
 }
 
-/// Waits, as the command exits, for a login session refresh that is talking
-/// to the Registry: the refresh token it sent is spent once the Registry
+/// Waits, as the command exits, for login refreshes that are talking to
+/// their server: the refresh token each sent is spent once the server
 /// answers, so exiting first would log the user out. Called while the async
-/// runtime still runs the refresh, from a thread that isn't one of its
+/// runtime still runs the refreshes, from a thread that isn't one of its
 /// workers.
 pub(crate) fn finish_session_refreshes_at_exit() {
-    let outcome =
-        lpm_auth::finish_session_refreshes_before_exit(lpm_auth::SESSION_REFRESH_EXIT_WAIT, || {
+    let logins = [
+        (
+            &lpm_auth::SESSION_REFRESHES,
+            "the LPM.dev login refresh didn't finish; if a later command asks you to log in, run `lpm login`",
+        ),
+        (
+            &lpm_auth::VERCEL_LOGIN_REFRESHES,
+            "the Vercel login refresh didn't finish; if the remote cache asks you to log in again, run `lpm login --vercel`",
+        ),
+    ];
+    let trackers = logins.map(|(tracker, _)| tracker);
+    let outcomes =
+        lpm_auth::finish_refreshes_before_exit(&trackers, lpm_auth::REFRESH_EXIT_WAIT, || {
             write_exit_notice(
                 &mut std::io::stderr().lock(),
                 &crate::install_ui::phase_row(&crate::install_ui::TerminalLine::new(
-                    "waiting for the login session refresh to finish, so you stay logged in",
+                    "waiting for the login refresh to finish, so you stay logged in",
                 )),
             );
         });
-    if matches!(
-        outcome,
-        lpm_auth::SessionRefreshesAtExit::NotStored
-            | lpm_auth::SessionRefreshesAtExit::StillRunning
-    ) {
-        write_exit_notice(
-            &mut std::io::stderr().lock(),
-            &crate::install_ui::warn_row(&crate::install_ui::TerminalLine::new(
-                "the login session refresh didn't finish; if a later command asks you to log in, run `lpm login`",
-            )),
-        );
+    for ((_, warning), outcome) in logins.iter().zip(outcomes) {
+        if matches!(
+            outcome,
+            lpm_auth::RefreshesAtExit::NotStored | lpm_auth::RefreshesAtExit::StillRunning
+        ) {
+            write_exit_notice(
+                &mut std::io::stderr().lock(),
+                &crate::install_ui::warn_row(&crate::install_ui::TerminalLine::new(warning)),
+            );
+        }
     }
 }
 
