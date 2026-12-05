@@ -1962,6 +1962,7 @@ mod tests {
         Cleared,
         GitHubOidc,
         VercelOidc,
+        VercelOidcFile,
     }
 
     fn token_classify_isolate_with_lpm_token(
@@ -1969,8 +1970,13 @@ mod tests {
         ci_env: CiTokenTestEnv,
     ) -> (tempfile::TempDir, crate::test_env::ScopedEnv) {
         let tempdir = tempfile::tempdir().expect("create test home tempdir");
+        let mut vercel_oidc_file = None;
         let (ci, github_oidc, gitlab_oidc, bitbucket_oidc, vercel_oidc) = match ci_env {
             CiTokenTestEnv::Cleared => (None, None, None, None, None),
+            CiTokenTestEnv::VercelOidcFile => {
+                vercel_oidc_file = Some(tempdir.path().join("vercel-oidc-token").into_os_string());
+                (Some("1".into()), None, None, None, None)
+            }
             CiTokenTestEnv::GitHubOidc => (
                 Some("true".into()),
                 Some("github-oidc-token".into()),
@@ -2000,7 +2006,7 @@ mod tests {
             ("CI_JOB_JWT_V2", gitlab_oidc),
             ("BITBUCKET_STEP_OIDC_TOKEN", bitbucket_oidc),
             ("VERCEL_OIDC_TOKEN", vercel_oidc),
-            ("VERCEL_OIDC_TOKEN_FILE", None),
+            ("VERCEL_OIDC_TOKEN_FILE", vercel_oidc_file),
         ]);
         (tempdir, scoped)
     }
@@ -2405,12 +2411,11 @@ mod tests {
 
     #[test]
     fn env_token_in_a_vercel_build_classifies_as_a_ci_token() {
-        let _env = token_classify_isolate_with_lpm_token(
-            Some("ci-token-value"),
-            CiTokenTestEnv::VercelOidc,
-        );
-        let mgr = SessionManager::new("https://example.invalid", None);
-        assert_eq!(mgr.current_source_peek(), Some(TokenSource::CiToken));
+        for ci_env in [CiTokenTestEnv::VercelOidc, CiTokenTestEnv::VercelOidcFile] {
+            let _env = token_classify_isolate_with_lpm_token(Some("ci-token-value"), ci_env);
+            let mgr = SessionManager::new("https://example.invalid", None);
+            assert_eq!(mgr.current_source_peek(), Some(TokenSource::CiToken));
+        }
     }
 
     #[tokio::test]

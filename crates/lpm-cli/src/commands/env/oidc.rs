@@ -967,6 +967,17 @@ pub(super) async fn vars_oidc_pull(
     }
     let policy_id = resolve_oidc_policy_id(explicit_policy_id)?;
 
+    // Checked before Vercel re-issues the token, which it then needn't.
+    if crate::oidc::vault_exchange_uses_vercel()
+        && !crate::oidc::vercel_jwt_may_go_to(&registry_url)
+    {
+        return Err(LpmError::Env(format!(
+            "LPM sends a Vercel build's OIDC token only to https://lpm.dev, and the registry \
+             here is {}. Unset LPM_REGISTRY_URL, or set LPM_OIDC_TOKEN to a token for this registry.",
+            lpm_common::safe_url_origin(&registry_url)
+        )));
+    }
+
     // Get OIDC token from CI environment
     let oidc_token = get_ci_oidc_token().await?;
 
@@ -1011,11 +1022,19 @@ pub(super) async fn vars_oidc_pull(
     if !exchange_response.status().is_success() {
         let body: serde_json::Value =
             super::response::parse_capped_platform_json_or_unknown(exchange_response).await;
-        let error = body["error"].as_str().unwrap_or("OIDC exchange failed");
-        let hint = body["hint"].as_str().unwrap_or("");
+        // The answer is the server's own text; it must not repeat the token.
+        let server_text = |field: &str| {
+            body[field]
+                .as_str()
+                .map(|text| crate::outbound_http::server_text(text, &[&oidc_token]))
+        };
+        let error = server_text("error")
+            .filter(|error| !error.is_empty())
+            .unwrap_or_else(|| "OIDC exchange failed".into());
+        let hint = server_text("hint").unwrap_or_default();
         let code = body["code"].as_str().unwrap_or("");
         return Err(LpmError::Env(build_oidc_pull_error_message(
-            error, hint, code,
+            &error, &hint, code,
         )));
     }
 
@@ -1124,14 +1143,17 @@ fn resolve_oidc_pull_vault_id(project_dir: &std::path::Path) -> Result<String, L
 
 /// Get the OIDC token from the CI environment for the env-vault flow.
 ///
-/// Audience is `https://lpm.dev` (the vault verifier rejects anything else),
-/// so this routes through the shared registry-exchange resolver. Honors
-/// `LPM_OIDC_TOKEN` (canonical), GitHub Actions runtime, a Vercel build's
-/// token re-issued for LPM, and the legacy `LPM_GITLAB_OIDC_TOKEN` alias.
+/// Audience is `https://lpm.dev` (the vault verifier rejects anything else).
+/// Honors `LPM_OIDC_TOKEN` (canonical), GitHub Actions runtime, the legacy
+/// `LPM_GITLAB_OIDC_TOKEN` alias, and a Vercel build's token re-issued for
+/// LPM. A connection that fails stays a network error.
 async fn get_ci_oidc_token() -> Result<String, LpmError> {
-    crate::oidc::resolve_registry_exchange_jwt()
+    crate::oidc::resolve_vault_exchange_jwt()
         .await
-        .map_err(|e| LpmError::Env(format!("{e}")))
+        .map_err(|error| match error {
+            LpmError::Network(_) => error,
+            other => LpmError::Env(format!("{other}")),
+        })
 }
 
 /// Map a server-side error response from `POST /api/vault/oidc` to a

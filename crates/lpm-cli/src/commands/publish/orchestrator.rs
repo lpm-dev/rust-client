@@ -115,7 +115,7 @@ impl ReleasePublishClients {
         has_npm_target: bool,
         prepare_upload_clients: bool,
     ) -> Result<Self, LpmError> {
-        let registry_oidc = if has_lpm_target && oidc::registry_publish_jwt_available() {
+        let registry_oidc = if has_lpm_target && oidc::registry_exchange_jwt_available() {
             Some(oidc::build_registry_oidc_exchange_client(
                 tls.tls_client_builder_for(tls.base_url()).await?,
             )?)
@@ -158,7 +158,7 @@ impl ReleasePublishClients {
             oidc::validate_registry_exchange_url(registry_url)?;
             let provider_jwt = self
                 .registry_provider_jwt
-                .get_or_try_init(oidc::resolve_registry_publish_jwt)
+                .get_or_try_init(oidc::resolve_registry_exchange_jwt)
                 .await?;
             oidc::exchange_publish_oidc_token_with_client_and_jwt(
                 client,
@@ -1588,7 +1588,7 @@ async fn execute_prepared_inner(
     // can't live in main.rs.
     //
     let mut oidc_token_for_wait = None;
-    let using_registry_oidc = targets_lpm && !check_only && oidc::registry_publish_jwt_available();
+    let using_registry_oidc = targets_lpm && !check_only && oidc::registry_exchange_jwt_available();
     let oidc_swapped_client;
     let client: &RegistryClient = if using_registry_oidc {
         let resolved_lpm_name = target_names.get("lpm").ok_or_else(|| {
