@@ -904,7 +904,7 @@ impl SessionManager {
     ///
     /// A caller may stop waiting for it: once it holds the session lock,
     /// the refresh runs on its own task and stores what the Registry
-    /// answers, and [`crate::finish_session_refreshes_before_exit`] waits
+    /// answers, and [`crate::finish_refreshes_before_exit`] waits
     /// for that as the process exits.
     pub async fn refresh_now(&self) -> Result<SecretString, LpmError> {
         // Source must be refresh-eligible.
@@ -2709,10 +2709,7 @@ mod refresh_http_tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            outcome,
-            crate::refresh_exchanges::SessionRefreshesAtExit::Finished
-        );
+        assert_eq!(outcome, crate::refresh_exchanges::RefreshesAtExit::Finished);
         assert_eq!(
             crate::get_refresh_token(&server.uri()).as_deref(),
             Some("rt-rotated")
@@ -2739,7 +2736,7 @@ mod refresh_http_tests {
             exchanges.finish_before_exit(std::time::Duration::from_millis(200), || {
                 panic!("a revocation's refresh stores nothing to wait for")
             }),
-            crate::refresh_exchanges::SessionRefreshesAtExit::Idle
+            crate::refresh_exchanges::RefreshesAtExit::Idle
         );
         refresh
             .await

@@ -174,12 +174,16 @@ pub type EndpointResultCallback =
     Box<dyn FnOnce(Result<Option<DevEndpoint>, String>) + Send + 'static>;
 
 #[cfg(unix)]
-pub(crate) struct StopSignalRegistrations(Vec<signal_hook::SigId>);
+pub(crate) struct StopSignalRegistrations {
+    registrations: Vec<signal_hook::SigId>,
+    /// Last, so it outlives the handlers `Drop` removes.
+    _handled: lpm_common::termination::HandledSignals,
+}
 
 #[cfg(unix)]
 impl Drop for StopSignalRegistrations {
     fn drop(&mut self) {
-        for registration in self.0.drain(..) {
+        for registration in self.registrations.drain(..) {
             signal_hook::low_level::unregister(registration);
         }
     }
@@ -193,13 +197,30 @@ pub(crate) fn register_stop_signals(
 
     // The server runs in its own process group, so a closed terminal's SIGHUP
     // reaches only LPM CLI, which must stop the server rather than exit.
-    let mut registrations = StopSignalRegistrations(Vec::with_capacity(4));
+    let mut registrations = StopSignalRegistrations {
+        registrations: Vec::with_capacity(4),
+        _handled: lpm_common::termination::HandledSignals::enter(&[
+            lpm_common::termination::Signal::Interrupt,
+            lpm_common::termination::Signal::Terminate,
+            lpm_common::termination::Signal::HangUp,
+            lpm_common::termination::Signal::Quit,
+        ]),
+    };
     for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
-        let registration =
-            signal_hook::flag::register(signal, std::sync::Arc::clone(stop_requested)).map_err(
-                |error| LpmError::Dev(format!("failed to install dev signal handlers: {error}")),
-            )?;
-        registrations.0.push(registration);
+        let stop_requested = std::sync::Arc::clone(stop_requested);
+        // The server stops, and lpm then releases what the session holds: a
+        // later signal mustn't cut that short once these handlers are gone.
+        // SAFETY: the action only stores to atomics.
+        let registration = unsafe {
+            signal_hook::low_level::register(signal, move || {
+                lpm_common::termination::hold_for_shutdown();
+                stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+        .map_err(|error| {
+            LpmError::Dev(format!("failed to install dev signal handlers: {error}"))
+        })?;
+        registrations.registrations.push(registration);
     }
     Ok(registrations)
 }

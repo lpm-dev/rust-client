@@ -738,9 +738,17 @@ pub(crate) async fn run_start(
                 }
             }
         } else {
+            let handled = lpm_common::termination::HandledSignals::enter(&[
+                lpm_common::termination::Signal::Interrupt,
+            ]);
+            // Listening before the terminal setup, so a Ctrl+C meanwhile
+            // reaches the tunnel rather than neither it nor LPM's handler.
+            let interrupted = lpm_common::termination::interrupt_listener();
             tokio::select! {
                 result = &mut connect => result,
-                control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), tokio::signal::ctrl_c()) => {
+                control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), interrupted) => {
+                    // A second Ctrl+C while the tunnel closes ends lpm.
+                    drop(handled);
                     tunnel_cancel.cancel();
                     compose_tunnel_control_and_connect(control_result, connect.await)
                 },
@@ -1580,24 +1588,33 @@ fn untrack_prefix(repository: CaptureRepository) -> &'static str {
 
 /// Resolves on Ctrl+C or, on Unix, SIGTERM.
 async fn wait_for_stop_signal() {
+    let _interrupt = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+    ]);
+    let interrupted = lpm_common::termination::interrupt_listener();
     #[cfg(unix)]
     {
+        let terminate_handled = lpm_common::termination::HandledSignals::enter(&[
+            lpm_common::termination::Signal::Terminate,
+        ]);
         let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
         match terminate {
             Ok(mut terminate) => {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
+                    _ = interrupted => {}
                     _ = terminate.recv() => {}
                 }
             }
             Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+                // Nothing listens for SIGTERM, so it keeps its default action.
+                drop(terminate_handled);
+                let _ = interrupted.await;
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        let _ = interrupted.await;
     }
 }
 
@@ -1797,9 +1814,13 @@ async fn run_inspect_ui(project_dir: &Path, inspect_port: Option<u16>) -> Result
     ));
 
     // Block until Ctrl+C
-    tokio::signal::ctrl_c()
+    let handled = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+    ]);
+    lpm_common::termination::interrupt_listener()
         .await
         .map_err(|e| LpmError::Tunnel(format!("signal error: {e}")))?;
+    drop(handled);
 
     handle.shutdown().await
 }

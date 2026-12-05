@@ -915,14 +915,15 @@ impl Drop for PromptSignals {
     }
 }
 
-/// Gives `signal` `action` when its action is the default one, returning
-/// that default.
+/// Gives `signal` `action` when its action is the default one, or LPM's
+/// handler would run the default action, returning the action it had.
 fn take_default(signal: libc::c_int, action: &libc::sigaction) -> Option<libc::sigaction> {
     let previous = current_action(signal)?;
+    let ends_lpm = previous.sa_sigaction == libc::SIG_DFL
+        || lpm_common::termination::runs_default_action(signal, previous.sa_sigaction);
     // SAFETY: `action` is a valid action whose handler makes only
     // async-signal-safe calls.
-    (previous.sa_sigaction == libc::SIG_DFL
-        && unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) } == 0)
+    (ends_lpm && unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) } == 0)
         .then_some(previous)
 }
 
@@ -963,10 +964,20 @@ fn current_action(signal: libc::c_int) -> Option<libc::sigaction> {
 extern "C" fn put_back_and_end(signal: libc::c_int) {
     // Ours while the prompt has the signal, or the default action once a
     // handler ending the process gave it back.
-    if current_action(signal).is_none_or(|current| {
-        current.sa_sigaction != HANDLER as libc::sighandler_t
-            && current.sa_sigaction != libc::SIG_DFL
-    }) {
+    let Some(current) = current_action(signal) else {
+        return;
+    };
+    if current.sa_sigaction != HANDLER as libc::sighandler_t
+        && current.sa_sigaction != libc::SIG_DFL
+    {
+        // The prompt gave the signal back to LPM's handler meanwhile, which
+        // decides what it does: raised again, it arrives there once this
+        // handler returns.
+        if lpm_common::termination::runs_default_action(signal, current.sa_sigaction) {
+            // SAFETY: raising a signal takes no pointers and is
+            // async-signal-safe.
+            unsafe { libc::raise(signal) };
+        }
         return;
     }
     match HANDLER_STATE.swap(ENDING, Ordering::SeqCst) {

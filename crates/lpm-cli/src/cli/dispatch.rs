@@ -46,6 +46,10 @@ pub(crate) fn run() -> Result<()> {
         commands::cert::change_windows_root_store_through_helper,
     );
 
+    // Before any part of LPM handles Ctrl+C itself: once one is done with
+    // it, Ctrl+C must end the process again.
+    lpm_common::termination::install();
+
     lpm_runner::node_gyp::offer_to_scripts();
 
     // Color policy must initialize BEFORE any styled output, including

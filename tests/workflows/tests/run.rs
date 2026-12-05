@@ -10635,3 +10635,71 @@ fs.writeFileSync(pause + '.go', '');
         "gen's outputs as stored are shared; build used what a late lpm wrote after"
     );
 }
+
+/// signal-hook and tokio never give Ctrl+C its default action back once a
+/// script run has handled it, so a run waiting on its uploads afterwards
+/// must still end on Ctrl+C rather than wait for them.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_a_run_waiting_on_its_uploads_after_the_script_finished() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v8/artifacts/[a-fA-F0-9]+$"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/v8/artifacts/[a-fA-F0-9]+$"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .mount(&server)
+        .await;
+    let project = remote_cache_project(&server, "");
+
+    let mut child = lpm_spawnable(&project)
+        .env("LPM_REMOTE_CACHE_URL", project_remote_cache_url(&project))
+        .env("LPM_REMOTE_CACHE_TOKEN", "remote-token")
+        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "signing-key")
+        .args(["run", "build"])
+        .spawn()
+        .expect("failed to spawn lpm run build");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while artifact_requests(&server, "PUT").await == 0 {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the run never started its upload: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(project.path().join("executed-marker").exists());
+
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let interrupted = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if interrupted.elapsed() >= Duration::from_secs(5) {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "Ctrl+C didn't end the run within 5 seconds: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+}

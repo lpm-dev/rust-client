@@ -95,6 +95,58 @@ impl RegistryClient {
         command: &'static str,
         operation: &'static str,
     ) -> Result<(serde_json::Value, SecretString), LpmError> {
+        let (answer, bearer, ()) = self
+            .post_json_with_second_factor_holding(url, body, proof, command, operation, || ())
+            .await?;
+        Ok((answer, bearer))
+    }
+
+    /// [`Self::post_json_with_second_factor_and_bearer`] for a request whose
+    /// answer changes a credential the caller then stores, such as a token
+    /// rotation. From just before each attempt is sent, after the session's
+    /// own recovery, a signal that would end the process waits; the answer
+    /// comes with the [`DeferredTermination`] that holds it, for the caller
+    /// to drop once it has stored what the answer gave.
+    ///
+    /// [`DeferredTermination`]: lpm_common::termination::DeferredTermination
+    pub async fn post_json_with_second_factor_and_bearer_deferring(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        proof: Option<SecondFactorProof<'_>>,
+        command: &'static str,
+        operation: &'static str,
+    ) -> Result<
+        (
+            serde_json::Value,
+            SecretString,
+            lpm_common::termination::DeferredTermination,
+        ),
+        LpmError,
+    > {
+        self.post_json_with_second_factor_holding(
+            url,
+            body,
+            proof,
+            command,
+            operation,
+            lpm_common::termination::DeferredTermination::begin,
+        )
+        .await
+    }
+
+    /// The POST of [`Self::post_json_with_second_factor_and_bearer`], calling
+    /// `hold` just before each attempt is sent and handing back what the
+    /// successful one's call gave.
+    pub(crate) async fn post_json_with_second_factor_holding<H>(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        proof: Option<SecondFactorProof<'_>>,
+        command: &'static str,
+        operation: &'static str,
+        hold: impl Fn() -> H,
+    ) -> Result<(serde_json::Value, SecretString, H), LpmError> {
         self.ensure_base_url_scope(url)?;
         self.execute_with_recovery(AuthPosture::AuthRequired, || async {
             let mut request = self
@@ -115,6 +167,7 @@ impl RegistryClient {
             }
             let request = build_request(request)?;
             let credentials = SentCredentials::of(request.headers());
+            let held = hold();
             let response = self.send_built_once_preserving_status(request).await?;
             let status = response.status();
             // A refusal keeps its status and code, and a proxy's HTML page
@@ -142,7 +195,7 @@ impl RegistryClient {
                 &format!("{operation} response"),
             )
             .await?;
-            Ok((parsed, bearer))
+            Ok((parsed, bearer, held))
         })
         .await
     }

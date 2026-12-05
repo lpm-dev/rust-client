@@ -185,7 +185,11 @@ pub(super) async fn run(
         ));
     }
 
-    let signal_result = tokio::signal::ctrl_c().await;
+    let handled = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Interrupt,
+    ]);
+    let signal_result = lpm_common::termination::interrupt_listener().await;
+    drop(handled);
     handle.shutdown();
     signal_result.map_err(|error| {
         LpmError::Io(std::io::Error::new(
