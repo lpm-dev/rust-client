@@ -27,7 +27,7 @@ pub fn hardened_git_command(project_dir: &Path, args: &[&str]) -> std::process::
             command.env_remove(name);
         }
     }
-    crate::child_env::strip_inherited_env_hooks(&mut command);
+    crate::child_env::strip_inherited_credentials(&mut command);
     command
 }
 
@@ -1424,7 +1424,6 @@ pub fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_hardened_git_command_gets_no_credential_lpm_strips_from_children() {
         let command = hardened_git_command(Path::new("."), &["status"]);
@@ -1439,8 +1438,16 @@ mod tests {
                 "{name} reaches git"
             );
         }
+        // A git built against libraries off the system path still starts.
+        for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+            assert!(
+                !removed.iter().any(|removed| removed == name),
+                "{name} is kept from git"
+            );
+        }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_s_git_stub_counts_as_missing_git_until_developer_tools_are_selected() {
         let first = tempfile::tempdir().unwrap();

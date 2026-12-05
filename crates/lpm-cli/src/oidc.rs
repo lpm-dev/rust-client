@@ -345,18 +345,24 @@ pub async fn resolve_registry_exchange_jwt() -> Result<String, LpmError> {
     resolve_lpm_jwt(None).await
 }
 
-/// [`resolve_registry_exchange_jwt`] for the vault's exchange at
-/// `registry_url`, which also takes a Vercel build's token, re-issued by
+/// The path of the vault's OIDC exchange on a registry.
+pub(crate) const VAULT_OIDC_EXCHANGE_PATH: &str = "/api/vault/oidc";
+
+/// [`resolve_registry_exchange_jwt`] for the vault's exchange, the request
+/// to `exchange_url`, which also takes a Vercel build's token, re-issued by
 /// Vercel for `https://lpm.dev`, after every explicit or CI-provider signal.
-/// A Vercel token is refused before Vercel is asked unless `registry_url`
-/// is LPM's own origin ([`vercel_jwt_may_go_to`]).
-pub(crate) async fn resolve_vault_exchange_jwt(registry_url: &str) -> Result<String, LpmError> {
-    resolve_lpm_jwt(Some(registry_url)).await
+/// A Vercel token is refused before Vercel is asked unless `exchange_url`
+/// is exactly LPM's vault exchange ([`vercel_jwt_may_go_to`]); the caller
+/// sends the request to that same URL.
+pub(crate) async fn resolve_vault_exchange_jwt(
+    exchange_url: &reqwest::Url,
+) -> Result<String, LpmError> {
+    resolve_lpm_jwt(Some(exchange_url)).await
 }
 
-/// `vercel_destination` is where a Vercel build's token would go; none
-/// leaves Vercel out.
-async fn resolve_lpm_jwt(vercel_destination: Option<&str>) -> Result<String, LpmError> {
+/// `vercel_destination` is the request a Vercel build's token would be sent
+/// in; none leaves Vercel out.
+async fn resolve_lpm_jwt(vercel_destination: Option<&reqwest::Url>) -> Result<String, LpmError> {
     if let Some(token) = nonblank_env("LPM_OIDC_TOKEN") {
         return Ok(token);
     }
@@ -370,11 +376,21 @@ async fn resolve_lpm_jwt(vercel_destination: Option<&str>) -> Result<String, Lpm
         && vercel_oidc_signal_present()
     {
         if !vercel_jwt_may_go_to(destination) {
+            let registry = if destination
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("lpm.dev"))
+            {
+                "this registry URL adds a path, a port, a query or credentials to it".to_owned()
+            } else {
+                format!(
+                    "the registry here is {}",
+                    lpm_common::safe_url_origin(destination.as_str())
+                )
+            };
             return Err(LpmError::Oidc(format!(
-                "LPM sends a Vercel build's OIDC token only to https://lpm.dev, and the \
-                 registry here is {}. Drop --registry or unset LPM_REGISTRY_URL, or set \
-                 LPM_OIDC_TOKEN to a token for this registry.",
-                lpm_common::safe_url_origin(destination)
+                "LPM sends a Vercel build's OIDC token only to https://lpm.dev itself, and \
+                 {registry}. Drop --registry or unset LPM_REGISTRY_URL, or set \
+                 LPM_OIDC_TOKEN to a token for this registry."
             )));
         }
         return fetch_vercel_lpm_jwt().await;
@@ -492,32 +508,32 @@ fn vercel_oidc_exchange_url() -> Result<(reqwest::Url, bool), LpmError> {
         .map_err(|error| LpmError::Internal(format!("Vercel OIDC URL is invalid: {error}")))
 }
 
-/// Whether `registry_url` may receive a Vercel build's re-issued token:
-/// exactly `https://lpm.dev`, with no path the vault endpoint would be
-/// appended to, or in a test build given a Vercel stand-in, a loopback IP.
-/// A project's configuration can name the registry, and a preview of a
+/// Whether the request to `exchange_url` may carry a Vercel build's
+/// re-issued token: exactly `https://lpm.dev/api/vault/oidc`, or in a test
+/// build given a Vercel stand-in, that path on a loopback IP. The check is
+/// on the URL the request is sent to, not the registry it was built from: a
+/// project's configuration can name the registry, and a preview of a
 /// fork's pull request must not be able to send the token anywhere it
-/// could be replayed from, including another route of LPM's own host.
-pub(crate) fn vercel_jwt_may_go_to(registry_url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(registry_url) else {
-        return false;
-    };
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
+/// could be replayed from, including another route on LPM's own host.
+pub(crate) fn vercel_jwt_may_go_to(exchange_url: &reqwest::Url) -> bool {
+    if !exchange_url.username().is_empty()
+        || exchange_url.password().is_some()
+        || exchange_url.path() != VAULT_OIDC_EXCHANGE_PATH
+        || exchange_url.query().is_some()
+        || exchange_url.fragment().is_some()
     {
         return false;
     }
     #[cfg(any(test, debug_assertions, feature = "acceptance-test-hooks"))]
     if nonblank_env(VERCEL_OIDC_TEST_URL_ENV).is_some()
-        && matches!(url.scheme(), "http" | "https")
-        && is_loopback_ip(&url)
+        && matches!(exchange_url.scheme(), "http" | "https")
+        && is_loopback_ip(exchange_url)
     {
         return true;
     }
-    url.scheme() == "https" && url.port().is_none() && url.host_str() == Some("lpm.dev")
+    exchange_url.scheme() == "https"
+        && exchange_url.port().is_none()
+        && exchange_url.host_str() == Some("lpm.dev")
 }
 
 /// Exchanges the build's Vercel OIDC token for one with LPM's audience.
@@ -584,9 +600,16 @@ async fn fetch_vercel_lpm_jwt() -> Result<String, LpmError> {
             .filter(|reason| !reason.is_empty())
             .map(|reason| format!(": {reason}"))
             .unwrap_or_default();
-        return Err(LpmError::Oidc(format!(
-            "Vercel OIDC exchange failed ({status}){reason}"
-        )));
+        let message = format!("Vercel OIDC exchange failed ({status}){reason}");
+        // Vercel being down or busy is a network failure a CI job may retry,
+        // not a configuration to fix.
+        return Err(
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                LpmError::Network(message)
+            } else {
+                LpmError::Oidc(message)
+            },
+        );
     }
     parsed
         .as_ref()
@@ -1554,11 +1577,16 @@ mod tests {
             .collect()
     }
 
+    /// The vault exchange a registry at `base` answers, as env pull builds it.
+    fn exchange_at(base: &str) -> reqwest::Url {
+        reqwest::Url::parse(&format!("{base}{VAULT_OIDC_EXCHANGE_PATH}")).unwrap()
+    }
+
     /// Where a test build's vault exchange may send a Vercel token.
     const LOOPBACK_REGISTRY: &str = "http://127.0.0.1:4873";
 
     async fn vault_jwt() -> Result<String, LpmError> {
-        resolve_vault_exchange_jwt(LOOPBACK_REGISTRY).await
+        resolve_vault_exchange_jwt(&exchange_at(LOOPBACK_REGISTRY)).await
     }
 
     #[tokio::test]
@@ -1680,8 +1708,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_vercel_token_file_that_is_a_fifo_is_refused_without_blocking() {
+    #[test]
+    fn a_vercel_token_file_that_is_a_fifo_is_refused_without_blocking() {
         let directory = tempfile::tempdir().unwrap();
         let fifo = directory.path().join("fifo");
         assert!(
@@ -1696,16 +1724,16 @@ mod tests {
             ("VERCEL_OIDC_TOKEN", "build-jwt"),
             ("VERCEL_OIDC_TOKEN_FILE", &token_file),
         ]);
-        // On a blocking thread, so a regression that blocks on the open
-        // fails here instead of hanging the test.
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::task::spawn_blocking(read_vercel_oidc_token),
-        )
-        .await
-        .expect("reading the token file must not block")
-        .unwrap();
-        let message = format!("{}", read.unwrap_err());
+        // On a thread nothing waits for, so a regression that blocks on the
+        // open fails here instead of hanging the run.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_vercel_oidc_token().map_err(|error| error.to_string()));
+        });
+        let read = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reading the token file must not block");
+        let message = read.unwrap_err();
         assert!(message.contains("not a regular file"), "{message}");
     }
 
@@ -1774,7 +1802,7 @@ mod tests {
             set.push((VERCEL_OIDC_TEST_URL_ENV, &exchange_url));
             let _env = scoped(&set);
             assert_eq!(
-                resolve_vault_exchange_jwt("https://registry.example.com")
+                resolve_vault_exchange_jwt(&exchange_at("https://registry.example.com"))
                     .await
                     .unwrap(),
                 expected
@@ -1802,6 +1830,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vercel_being_down_or_busy_is_a_network_error() {
+        for status in [503, 429] {
+            let server = vercel_exchange_server(ResponseTemplate::new(status)).await;
+            let exchange_url = format!("{}/~token", server.uri());
+            let _env = scoped(&[
+                ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+                (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            ]);
+            let error = vault_jwt().await.unwrap_err();
+            assert!(matches!(error, LpmError::Network(_)), "{status}: {error:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_refusal_in_vercels_rest_shape_still_reports_the_reason() {
         let server = vercel_exchange_server(ResponseTemplate::new(403).set_body_json(
             serde_json::json!({ "error": { "code": "forbidden", "message": "OIDC is turned off" } }),
@@ -1826,12 +1868,29 @@ mod tests {
             (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
         ]);
 
-        for destination in ["https://registry.example.com", "https://lpm.dev/ingest"] {
+        // A trailing space after the root vanishes when the registry is
+        // parsed alone, and becomes a path segment of the request.
+        for (registry, says) in [
+            (
+                "https://registry.example.com",
+                "the registry here is https://registry.example.com",
+            ),
+            ("https://lpm.dev/ingest", "adds a path, a port, a query"),
+            ("https://lpm.dev/ ", "adds a path, a port, a query"),
+            ("https://lpm.dev\\", "adds a path, a port, a query"),
+            ("https://lpm.dev/\t", "adds a path, a port, a query"),
+        ] {
             let message = format!(
                 "{}",
-                resolve_vault_exchange_jwt(destination).await.unwrap_err()
+                resolve_vault_exchange_jwt(&exchange_at(registry))
+                    .await
+                    .unwrap_err()
             );
-            assert!(message.contains("only to https://lpm.dev"), "{message}");
+            assert!(
+                message.contains("only to https://lpm.dev itself"),
+                "{message}"
+            );
+            assert!(message.contains(says), "{registry}: {message}");
             assert!(message.contains("--registry"), "{message}");
         }
         assert!(sent_bodies(&server).await.is_empty());
@@ -1919,39 +1978,46 @@ mod tests {
     }
 
     #[test]
-    fn a_vercel_token_goes_only_to_lpm_s_origin() {
+    fn a_vercel_token_goes_only_to_lpm_s_vault_exchange() {
         let _env = scoped(&[]);
-        for allowed in ["https://lpm.dev", "https://lpm.dev/"] {
-            assert!(vercel_jwt_may_go_to(allowed), "{allowed}");
+        let check = |url: &str| vercel_jwt_may_go_to(&reqwest::Url::parse(url).unwrap());
+        for allowed in [
+            "https://lpm.dev/api/vault/oidc",
+            "https://LPM.dev/api/vault/oidc",
+        ] {
+            assert!(check(allowed), "{allowed}");
         }
         for refused in [
-            "http://lpm.dev",
-            "https://staging.lpm.dev",
-            "https://x.t.lpm.dev",
-            "https://lpm.dev.",
-            "https://lpm.dev.example.com",
-            "https://evil-lpm.dev",
-            "https://lpm.dev:8443",
-            "https://user@lpm.dev",
-            "https://lpm.dev@evil.example",
-            "https://evil.example/.lpm.dev",
-            "https://lpm.dev/ingest",
-            "https://lpm.dev/?next=/api",
-            "https://registry.example.com",
+            "http://lpm.dev/api/vault/oidc",
+            "https://staging.lpm.dev/api/vault/oidc",
+            "https://x.t.lpm.dev/api/vault/oidc",
+            "https://lpm.dev./api/vault/oidc",
+            "https://lpm.dev.example.com/api/vault/oidc",
+            "https://evil-lpm.dev/api/vault/oidc",
+            "https://lpm.dev:8443/api/vault/oidc",
+            "https://user@lpm.dev/api/vault/oidc",
+            "https://lpm.dev@evil.example/api/vault/oidc",
+            "https://lpm.dev/ingest/api/vault/oidc",
+            "https://lpm.dev/%20/api/vault/oidc",
+            "https://lpm.dev/api/vault/oidc/",
+            "https://lpm.dev/api/vault/oidc?next=/x",
+            "https://lpm.dev/api/vault/oidc#x",
+            "https://lpm.dev/",
+            "https://registry.example.com/api/vault/oidc",
             // Loopback only with a Vercel stand-in.
-            "http://127.0.0.1:4873",
-            "not a url",
+            "http://127.0.0.1:4873/api/vault/oidc",
         ] {
-            assert!(!vercel_jwt_may_go_to(refused), "{refused}");
+            assert!(!check(refused), "{refused}");
         }
     }
 
     #[test]
     fn a_test_build_with_a_vercel_stand_in_also_sends_to_a_loopback_ip() {
         let _env = scoped(&[(VERCEL_OIDC_TEST_URL_ENV, "http://127.0.0.1:1/~token")]);
-        assert!(vercel_jwt_may_go_to("http://127.0.0.1:4873"));
-        assert!(vercel_jwt_may_go_to("http://[::1]:4873"));
-        assert!(!vercel_jwt_may_go_to("http://localhost:4873"));
-        assert!(!vercel_jwt_may_go_to("http://127.0.0.1:4873/prefix"));
+        let check = |url: &str| vercel_jwt_may_go_to(&reqwest::Url::parse(url).unwrap());
+        assert!(check("http://127.0.0.1:4873/api/vault/oidc"));
+        assert!(check("http://[::1]:4873/api/vault/oidc"));
+        assert!(!check("http://localhost:4873/api/vault/oidc"));
+        assert!(!check("http://127.0.0.1:4873/prefix/api/vault/oidc"));
     }
 }
