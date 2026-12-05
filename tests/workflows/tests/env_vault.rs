@@ -2979,20 +2979,19 @@ async fn env_pull_oidc_in_a_vercel_build_redacts_the_token_a_refusal_repeats() {
     }
 }
 
-#[test]
-fn env_pull_oidc_in_a_vercel_build_reports_an_unreachable_vercel_as_a_network_error() {
+#[tokio::test]
+async fn env_pull_oidc_in_a_vercel_build_reports_an_unreachable_vercel_as_a_network_error() {
     let project = TempProject::empty(r#"{"name":"vault-oidc-vercel-offline","version":"1.0.0"}"#);
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
-    let port = closed.local_addr().expect("reserved port").port();
-    drop(closed);
+    let mock = MockRegistry::start().await;
 
     let output = lpm(&project)
-        .env("LPM_REGISTRY_URL", "http://127.0.0.1:9")
+        .env("LPM_REGISTRY_URL", mock.url())
         .env("LPM_VAULT_ID", "vault-from-environment")
         .env("VERCEL_OIDC_TOKEN", "vercel-build-token")
+        // Nothing listens on port 1.
         .env(
             "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
-            format!("http://127.0.0.1:{port}/~token"),
+            "http://127.0.0.1:1/~token",
         )
         .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
         .args(["--json", "env", "pull", "--oidc", "--env=production"])
@@ -3002,6 +3001,20 @@ fn env_pull_oidc_in_a_vercel_build_reports_an_unreachable_vercel_as_a_network_er
     assert!(!output.status.success());
     let json = parse_json_output(&output.stdout);
     assert_eq!(json["error_code"], "network", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Vercel OIDC exchange failed"),
+        "{json}"
+    );
+    let requests = mock.server().received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/api/vault/oidc"),
+        "the registry must not be asked when Vercel can't be reached"
+    );
 }
 
 #[test]

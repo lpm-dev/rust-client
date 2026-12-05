@@ -967,16 +967,23 @@ pub(super) async fn vars_oidc_pull(
     }
     let policy_id = resolve_oidc_policy_id(explicit_policy_id)?;
 
+    // The exchange is parsed once: the URL a Vercel token is checked against
+    // is the one the request goes to.
+    let exchange_url = reqwest::Url::parse(&format!(
+        "{registry_url}{}",
+        crate::oidc::VAULT_OIDC_EXCHANGE_PATH
+    ))
+    .map_err(|error| LpmError::Env(format!("invalid registry URL: {error}")))?;
+
     // Get OIDC token from CI environment
-    let oidc_token = get_ci_oidc_token(&registry_url).await?;
+    let oidc_token = get_ci_oidc_token(&exchange_url).await?;
 
     // Exchange OIDC token for short-lived LPM token. A loopback registry is
     // reached directly: a proxy has no business seeing the assertion.
     let mut builder = lpm_http::client_builder().redirect(reqwest::redirect::Policy::none());
-    if reqwest::Url::parse(&registry_url)
-        .ok()
-        .and_then(|url| url.host_str().map(lpm_common::is_loopback_host))
-        .unwrap_or(false)
+    if exchange_url
+        .host_str()
+        .is_some_and(lpm_common::is_loopback_host)
     {
         builder = builder.no_proxy();
     }
@@ -984,7 +991,7 @@ pub(super) async fn vars_oidc_pull(
         .build()
         .map_err(|error| LpmError::Network(format!("failed to build HTTP client: {error}")))?;
     let exchange_response = client
-        .post(format!("{registry_url}/api/vault/oidc"))
+        .post(exchange_url.clone())
         .json(&build_oidc_exchange_body(
             &oidc_token,
             &vault_id,
@@ -1143,13 +1150,13 @@ fn resolve_oidc_pull_vault_id(project_dir: &std::path::Path) -> Result<String, L
 /// Audience is `https://lpm.dev` (the vault verifier rejects anything else).
 /// Honors `LPM_OIDC_TOKEN` (canonical), GitHub Actions runtime, the legacy
 /// `LPM_GITLAB_OIDC_TOKEN` alias, and a Vercel build's token re-issued for
-/// LPM, which goes only to LPM's origin. A connection that fails stays a
-/// network error.
-async fn get_ci_oidc_token(registry_url: &str) -> Result<String, LpmError> {
-    crate::oidc::resolve_vault_exchange_jwt(registry_url)
+/// LPM, which goes only to LPM's own exchange. A connection that fails stays
+/// a network error, and a token that can't be had an OIDC one.
+async fn get_ci_oidc_token(exchange_url: &reqwest::Url) -> Result<String, LpmError> {
+    crate::oidc::resolve_vault_exchange_jwt(exchange_url)
         .await
         .map_err(|error| match error {
-            LpmError::Network(_) => error,
+            LpmError::Network(_) | LpmError::Oidc(_) => error,
             other => LpmError::Env(format!("{other}")),
         })
 }
