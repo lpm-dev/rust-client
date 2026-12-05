@@ -2898,6 +2898,153 @@ async fn env_pull_oidc_uses_lpm_vault_id_without_local_vault() {
 }
 
 #[tokio::test]
+async fn env_pull_oidc_in_a_vercel_build_sends_the_token_vercel_reissued_for_lpm() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-vercel-test","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    mock.with_vercel_oidc_exchange("vercel-build-token", "lpm-audience-token")
+        .await;
+    mock.with_oidc_exchange(
+        "lpm-audience-token",
+        "vault-from-environment",
+        Some("production"),
+        "lpm-ci-token",
+    )
+    .await;
+    mock.with_ci_pull(
+        "vault-from-environment",
+        "lpm-ci-token",
+        Some("production"),
+        serde_json::json!({"FROM_VERCEL": "true"}),
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("LPM_VAULT_ID", "vault-from-environment")
+        .env("VERCEL", "1")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-token")
+        .env("LPM_INTERNAL_TEST_VERCEL_OIDC_URL", mock.vercel_oidc_url())
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["--json", "env", "pull", "--oidc", "--env=production"])
+        .output()
+        .expect("failed to run a Vercel OIDC pull");
+
+    assert!(
+        output.status.success(),
+        "Vercel OIDC pull failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["vars"]["FROM_VERCEL"], "true");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("vercel-build-token"));
+}
+
+#[tokio::test]
+async fn env_pull_oidc_in_a_vercel_build_redacts_the_token_a_refusal_repeats() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-vercel-refusal","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    let reissued = "lpm-audience-token-5f0c2e9a7b1d4c3e8f6a";
+    mock.with_vercel_oidc_exchange("vercel-build-token", reissued)
+        .await;
+    mock.with_oidc_exchange_failure(
+        reissued,
+        "vault-from-environment",
+        Some("production"),
+        403,
+        &format!("Assertion {reissued} is not allowed for this vault"),
+        Some(&format!(
+            "Check the policy for {reissued} with `lpm env oidc list`."
+        )),
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("LPM_VAULT_ID", "vault-from-environment")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-token")
+        .env("LPM_INTERNAL_TEST_VERCEL_OIDC_URL", mock.vercel_oidc_url())
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["--json", "env", "pull", "--oidc", "--env=production"])
+        .output()
+        .expect("failed to run a refused Vercel OIDC pull");
+
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    let error = json["error"].as_str().unwrap_or_default();
+    assert!(error.contains("is not allowed for this vault"), "{json}");
+    assert!(error.contains("lpm env oidc list"), "{json}");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(reissued));
+    }
+}
+
+#[tokio::test]
+async fn env_pull_oidc_in_a_vercel_build_reports_an_unreachable_vercel_as_a_network_error() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-vercel-offline","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("LPM_VAULT_ID", "vault-from-environment")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-token")
+        // Nothing listens on port 1.
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            "http://127.0.0.1:1/~token",
+        )
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["--json", "env", "pull", "--oidc", "--env=production"])
+        .output()
+        .expect("failed to run an offline Vercel OIDC pull");
+
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "network", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Vercel OIDC exchange failed"),
+        "{json}"
+    );
+    let requests = mock.server().received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/api/vault/oidc"),
+        "the registry must not be asked when Vercel can't be reached"
+    );
+}
+
+#[test]
+fn env_pull_oidc_in_a_vercel_build_sends_its_token_nowhere_but_lpm() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-vercel-origin","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", "https://registry.example.com")
+        .env("LPM_VAULT_ID", "vault-from-environment")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-token")
+        // Refused before Vercel is asked: a request there would fail here.
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            "http://127.0.0.1:1/~token",
+        )
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["--json", "env", "pull", "--oidc", "--env=production"])
+        .output()
+        .expect("failed to run a Vercel OIDC pull");
+
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    let message = json["error"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        message.contains("only to https://lpm.dev"),
+        "unexpected error: {json}"
+    );
+}
+
+#[tokio::test]
 async fn env_pull_oidc_environment_vault_id_overrides_local_vault() {
     let project =
         TempProject::empty(r#"{"name":"vault-oidc-env-precedence-test","version":"1.0.0"}"#);

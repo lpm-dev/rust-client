@@ -1142,6 +1142,7 @@ fn is_vercel_managed_variable(key: &str) -> bool {
             | "VERCEL_GIT_PULL_REQUEST_ID"
             | "VERCEL_BRANCH_URL"
             | "VERCEL_PROJECT_PRODUCTION_URL"
+            | "VERCEL_OIDC_TOKEN"
     )
 }
 
@@ -3269,6 +3270,12 @@ mod tests {
             principal_id: "user-1".into(),
             organization_slug: None,
         }
+    }
+
+    #[test]
+    fn a_vercel_build_s_oidc_token_is_never_synced() {
+        assert!(is_vercel_managed_variable("VERCEL_OIDC_TOKEN"));
+        assert!(!is_vercel_managed_variable("VERCEL_OIDC_TOKEN_EXTRA"));
     }
 
     #[test]

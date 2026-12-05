@@ -20,7 +20,22 @@ pub async fn ci_pull(
     vault_id: &str,
     env: Option<&str>,
 ) -> Result<(HashMap<String, String>, String), String> {
-    let client = sync_http_client().map_err(|error| error.to_string())?;
+    // A loopback registry is reached directly, as the exchange that minted
+    // `oidc_token` was: a proxy has no business seeing the bearer.
+    let direct;
+    let client = if reqwest::Url::parse(registry_url)
+        .ok()
+        .and_then(|url| url.host_str().map(lpm_common::is_loopback_host))
+        .unwrap_or(false)
+    {
+        direct = super::http::sync_http_client_builder()
+            .no_proxy()
+            .build()
+            .map_err(|error| format!("failed to build http client: {error}"))?;
+        &direct
+    } else {
+        sync_http_client().map_err(|error| error.to_string())?
+    };
     let mut url = format!(
         "{registry_url}/api/vaults/{}/ci-pull",
         url_path_segment(vault_id)
