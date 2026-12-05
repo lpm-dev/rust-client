@@ -1326,8 +1326,9 @@ fn is_ci_token_env() -> bool {
     let has_oidc = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_ok()
         || std::env::var("CI_JOB_JWT_V2").is_ok()
         || std::env::var("BITBUCKET_STEP_OIDC_TOKEN").is_ok()
-        || std::env::var("VERCEL_OIDC_TOKEN").is_ok()
-        || std::env::var("VERCEL_OIDC_TOKEN_FILE").is_ok();
+        || ["VERCEL_OIDC_TOKEN", "VERCEL_OIDC_TOKEN_FILE"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     ci && has_oidc
 }
 
