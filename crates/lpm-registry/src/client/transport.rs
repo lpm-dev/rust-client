@@ -457,20 +457,6 @@ impl RegistryClient {
         parse_capped_api_json(response, &format!("response from {url}")).await
     }
 
-    /// Resolve the bearer to attach for a given posture.
-    ///
-    /// - `AnonymousOnly` / `AnonymousPreferred`: returns `None` even if a
-    ///   token is stored. Anonymous endpoints stay anonymous.
-    /// - `AuthRequired` / `SessionRequired`: returns the live bearer from
-    ///   `SessionManager` if one is attached, otherwise the legacy
-    ///   `self.token` (kept for tests and callers that build the client
-    ///   without a session). `SessionManager` is the source of truth —
-    ///   after a silent refresh rotation, this method returns the
-    ///   rotated value automatically.
-    ///
-    /// **Never returns `Some("")`.** Empty tokens are filtered so
-    /// downstream `bearer_auth(empty)` calls cannot produce
-    /// `Authorization: Bearer ` (empty value) headers.
     /// Whether a request with `posture` would refresh the session before it
     /// is sent, because the stored token is missing or known to be expired.
     pub(super) fn session_refreshes_before_use(
@@ -491,6 +477,20 @@ impl RegistryClient {
                 || lpm_auth::session_needs_proactive_refresh(session.registry_url())))
     }
 
+    /// Resolve the bearer to attach for a given posture.
+    ///
+    /// - `AnonymousOnly` / `AnonymousPreferred`: returns `None` even if a
+    ///   token is stored. Anonymous endpoints stay anonymous.
+    /// - `AuthRequired` / `SessionRequired`: returns the live bearer from
+    ///   `SessionManager` if one is attached, otherwise the legacy
+    ///   `self.token` (kept for tests and callers that build the client
+    ///   without a session). `SessionManager` is the source of truth —
+    ///   after a silent refresh rotation, this method returns the
+    ///   rotated value automatically.
+    ///
+    /// **Never returns `Some("")`.** Empty tokens are filtered so
+    /// downstream `bearer_auth(empty)` calls cannot produce
+    /// `Authorization: Bearer ` (empty value) headers.
     pub(super) fn current_bearer(&self, posture: AuthPosture) -> Result<Option<String>, LpmError> {
         if !posture.attaches_bearer() {
             return Ok(None);

@@ -2039,13 +2039,10 @@ fn merge_monitor_verdict_cache(
     now_secs: u64,
 ) {
     let dir = opened.dir;
-    // If the directory failed the trust check before being healed to 0700, discard
-    // any pre-existing file instead of laundering potentially planted entries.
-    let mut entries = if opened.was_previously_untrusted {
-        HashMap::new()
-    } else {
-        read_monitor_verdict_cache_from_dir(&dir, &target.filename, now_secs)
-    };
+    // Opening a directory that failed the trust check purged what others could
+    // have planted before sealing it, so what it holds now was written under
+    // this lock, by this flush or another, and is kept.
+    let mut entries = read_monitor_verdict_cache_from_dir(&dir, &target.filename, now_secs);
     let mut changed = opened.was_previously_untrusted;
     for key in removals {
         if entries.remove(&key).is_some() {
@@ -4418,6 +4415,61 @@ mod tests {
             !cached.contains_key("second@1.0.0"),
             "a best-effort write skipped while the cache was locked"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flush_that_sealed_an_untrusted_cache_keeps_what_another_flush_wrote_before_it_locked() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        };
+        let now_secs = 1_700_000_000;
+        let entry = |key: &str| {
+            (
+                key.to_string(),
+                MonitorVerdictCacheEntry {
+                    expires_at: now_secs + 120,
+                    unknown: true,
+                    matched: false,
+                },
+            )
+        };
+        update_monitor_verdict_cache(&target, vec![entry("planted@1.0.0")], Vec::new(), now_secs);
+        let dir = target.cache_root.join(MONITOR_VERDICT_SUBDIR);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        // Flush A seals the untrusted directory, then waits for the lock while
+        // flush B writes.
+        let sealed = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, true).unwrap();
+        assert!(sealed.was_previously_untrusted);
+        update_monitor_verdict_cache(&target, vec![entry("second@1.0.0")], Vec::new(), now_secs);
+        let lock = lock_monitor_verdict_cache(
+            &sealed.root,
+            &target.cache_root,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        merge_monitor_verdict_cache(
+            &target,
+            sealed,
+            vec![entry("first@1.0.0")],
+            Vec::new(),
+            now_secs,
+        );
+        drop(lock);
+
+        let cached = read_monitor_verdict_cache(&target, now_secs);
+        assert!(cached.contains_key("first@1.0.0"));
+        assert!(
+            cached.contains_key("second@1.0.0"),
+            "the other flush's verdicts survive: {:?}",
+            cached.keys().collect::<Vec<_>>()
+        );
+        assert!(!cached.contains_key("planted@1.0.0"));
     }
 
     #[test]
