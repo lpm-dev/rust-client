@@ -10,10 +10,12 @@ const TRUST_METADATA_COMPLETE: u8 = 1;
 const VERSIONS_COMPLETE: u8 = 1 << 1;
 const PLATFORM_METADATA_COMPLETE: u8 = 1 << 2;
 const RELEASE_METADATA_COMPLETE: u8 = 1 << 3;
+const RELEASE_TIMES_PREDATE_PACKUMENT: u8 = 1 << 4;
 const KNOWN_FLAGS: u8 = TRUST_METADATA_COMPLETE
     | VERSIONS_COMPLETE
     | PLATFORM_METADATA_COMPLETE
-    | RELEASE_METADATA_COMPLETE;
+    | RELEASE_METADATA_COMPLETE
+    | RELEASE_TIMES_PREDATE_PACKUMENT;
 
 const TRUSTED_PUBLISHER: u8 = 0;
 const STAGED_PUBLISH: u8 = 1;
@@ -52,7 +54,7 @@ impl ManifestProjection {
 impl lpm_registry::MetadataProjection for ManifestProjection {
     /// Includes the crate version, so a release that changes how metadata is
     /// parsed never reads projections an older parser derived.
-    const FORMAT: &'static str = concat!("lpm-resolver-manifest/", env!("CARGO_PKG_VERSION"), "/5");
+    const FORMAT: &'static str = concat!("lpm-resolver-manifest/", env!("CARGO_PKG_VERSION"), "/6");
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader(bytes);
@@ -80,6 +82,10 @@ impl CachedPackageInfo {
             (self.versions_complete, VERSIONS_COMPLETE),
             (self.platform_metadata_complete, PLATFORM_METADATA_COMPLETE),
             (self.release_metadata_complete, RELEASE_METADATA_COMPLETE),
+            (
+                self.release_times_predate_packument,
+                RELEASE_TIMES_PREDATE_PACKUMENT,
+            ),
         ] {
             if set {
                 flags |= flag;
@@ -392,6 +398,7 @@ impl CachedPackageInfo {
             modified_unix,
             trust_metadata_complete: flags & TRUST_METADATA_COMPLETE != 0,
             release_metadata_complete: flags & RELEASE_METADATA_COMPLETE != 0,
+            release_times_predate_packument: flags & RELEASE_TIMES_PREDATE_PACKUMENT != 0,
             versions_complete: flags & VERSIONS_COMPLETE != 0,
             covered_ranges,
             workspace_versions,
@@ -675,6 +682,15 @@ mod tests {
             round_trip(&CachedPackageInfo::empty()).as_ref(),
             Some(&CachedPackageInfo::empty())
         );
+    }
+
+    #[test]
+    fn snapshots_keep_a_release_time_map_older_than_the_packument() {
+        let mut info = rich_info();
+        info.release_times_predate_packument = true;
+        let decoded = round_trip(&info).expect("the snapshot decodes");
+        assert!(decoded.release_times_predate_packument);
+        assert_eq!(decoded, info);
     }
 
     #[test]

@@ -188,6 +188,7 @@ pub(crate) fn merge_cached_package_info(
             merged.platform_hydrated_versions = platform_hydrated_versions;
             merged.release_metadata_complete =
                 release_metadata_complete || merged.has_complete_release_records();
+            merged.release_times_predate_packument |= incoming.release_times_predate_packument;
             merged.latest_version_hint = latest_version_hint;
             merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
             merged.expired_within_release_age_window =
@@ -266,6 +267,8 @@ pub(crate) fn merge_cached_package_info(
     let mut merged = builder.finish();
     merged.platform_hydrated_versions = platform_hydrated_versions;
     merged.release_metadata_complete |= release_metadata_complete;
+    merged.release_times_predate_packument |=
+        existing.release_times_predate_packument || incoming.release_times_predate_packument;
     merged.latest_version_hint = latest_version_hint;
     merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
     merged.expired_within_release_age_window =

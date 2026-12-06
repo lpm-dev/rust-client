@@ -9084,6 +9084,16 @@ fn single_version_packument(name: &str, deps: &[(&str, &str)]) -> serde_json::Va
     })
 }
 
+/// A packument with one version, 1.0.0, depending on `deps`, without the
+/// `time` map some registries leave out.
+fn single_version_packument_without_times(name: &str, deps: &[(&str, &str)]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": version_document_json(name, "1.0.0", deps) }
+    })
+}
+
 async fn mount_packument(
     server: &wiremock::MockServer,
     name: &str,
@@ -9608,6 +9618,78 @@ async fn release_age_resolves_from_a_cache_the_registry_validated_within_its_win
     );
 }
 
+/// Resolve `root@range` from `server` under a one-day release age with the
+/// given cutoff, failing the test if resolution doesn't end.
+async fn resolve_under_release_age_with_deadline(
+    server: &wiremock::MockServer,
+    root: &str,
+    range: &str,
+    cutoff_unix: i64,
+) -> Result<Vec<String>, ResolveError> {
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let resolution = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([(root.to_string(), range.to_string())]),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(RouteMode::Direct),
+            8,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, TrustPolicyMode::Off),
+        ),
+    )
+    .await
+    .expect("resolution ends");
+    resolution.map(|result| {
+        let mut resolved: Vec<String> = result
+            .packages
+            .iter()
+            .map(|package| format!("{}@{}", package.package, package.version))
+            .collect();
+        resolved.sort();
+        resolved
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_resolution_ends_when_the_registry_lists_no_release_times() {
+    let server = wiremock::MockServer::start().await;
+    mount_packument(
+        &server,
+        "timeless-root",
+        &single_version_packument_without_times("timeless-root", &[("timeless-child", "^1.0.0")]),
+        "\"r\"",
+    )
+    .await;
+    mount_packument(
+        &server,
+        "timeless-child",
+        &single_version_packument_without_times("timeless-child", &[]),
+        "\"c\"",
+    )
+    .await;
+
+    let resolved =
+        resolve_under_release_age_with_deadline(&server, "timeless-root", "^1.0.0", 1_900_000_000)
+            .await
+            .expect("versions without publish times follow the missing-time rule");
+
+    assert_eq!(resolved, ["timeless-child@1.0.0", "timeless-root@1.0.0"]);
+    let requests = server.received_requests().await.unwrap().len();
+    assert!(
+        requests <= 8,
+        "each package's release times are asked for once, not in a loop ({requests} requests)"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn release_age_revalidates_a_cache_the_registry_validated_before_its_window() {
     let server = wiremock::MockServer::start().await;
@@ -10003,5 +10085,56 @@ async fn stale_cache_wave_leaves_overridden_packages_to_demand() {
     assert!(
         after_root >= std::time::Duration::from_millis(600),
         "an override decides what demand asks for, so the wave leaves it alone (after {after_root:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_blocks_a_version_missing_from_a_time_map_older_than_its_packument() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    // The packument lists 2.0.0, published after the copy of the full
+    // document that answers the release-time read.
+    Mock::given(method("GET"))
+        .and(path("/racing-pkg"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "racing-pkg",
+            "modified": "2025-06-30T00:00:00.000Z",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": version_document_json("racing-pkg", "1.0.0", &[]),
+                "2.0.0": version_document_json("racing-pkg", "2.0.0", &[])
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/racing-pkg"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "racing-pkg",
+            "versions": {
+                "1.0.0": version_document_json("racing-pkg", "1.0.0", &[])
+            },
+            "time": {
+                "modified": "2025-01-01T00:00:00.000Z",
+                "1.0.0": "2025-01-01T00:00:00.000Z"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Cutoff 2025-03-01: after the time map, before the packument changed.
+    let resolved =
+        resolve_under_release_age_with_deadline(&server, "racing-pkg", ">=1.0.0", 1_740_787_200)
+            .await
+            .expect("the older version resolves");
+
+    assert_eq!(
+        resolved,
+        ["racing-pkg@1.0.0"],
+        "a version the older time map can't date is too new, not merely undated"
     );
 }

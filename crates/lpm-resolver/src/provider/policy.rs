@@ -86,6 +86,13 @@ pub(crate) fn release_age_status_for_version_unprofiled(
     {
         return ReleaseTimeStatus::Allowed;
     }
+    // Published after the registry's time map was made: treat it as just
+    // published.
+    if published_unix.is_none() && info.release_times_predate_packument {
+        return ReleaseTimeStatus::TooNew {
+            remaining_secs: policy.minimum_release_age_secs(),
+        };
+    }
     policy.release_time_status_unix_for_package_version(package, version, published_unix)
 }
 

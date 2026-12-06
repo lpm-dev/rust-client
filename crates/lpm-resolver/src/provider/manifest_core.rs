@@ -62,6 +62,9 @@ pub struct CachedPackageInfo {
     pub modified_unix: Option<i64>,
     pub trust_metadata_complete: bool,
     pub release_metadata_complete: bool,
+    /// The registry's release-time map predates this packument, so a version
+    /// it doesn't date was published after the map and can't be proven old.
+    pub(crate) release_times_predate_packument: bool,
     pub versions_complete: bool,
     pub covered_ranges: HashSet<String>,
     pub workspace_versions: HashSet<NpmVersion>,
@@ -508,6 +511,7 @@ impl CachedPackageInfo {
             modified_unix: None,
             trust_metadata_complete: false,
             release_metadata_complete: false,
+            release_times_predate_packument: false,
             versions_complete: true,
             covered_ranges: HashSet::new(),
             workspace_versions: HashSet::new(),
@@ -872,7 +876,27 @@ impl CachedPackageInfo {
         });
         let all_versions_covered = self.core.versions.is_empty()
             || (0..self.core.versions.len()).all(|idx| known_release_versions.contains(&idx));
-        if !release_times.time.is_empty() && (all_versions_covered || modified_matches) {
+        // A full document's time map is every date the registry has, so asking
+        // again can't fill a gap; the release-age policy decides undated
+        // versions. When that map is older than the packument, an undated
+        // version was published after it.
+        let full_time_map = release_times.versions.is_some();
+        if full_time_map
+            && !all_versions_covered
+            && !modified_matches
+            && let Some(map_modified) = release_times
+                .time
+                .get("modified")
+                .and_then(|modified| parse_npm_time_unix(modified))
+            && self
+                .modified_unix
+                .is_some_and(|packument_modified| map_modified < packument_modified)
+        {
+            self.release_times_predate_packument = true;
+        }
+        if full_time_map
+            || (!release_times.time.is_empty() && (all_versions_covered || modified_matches))
+        {
             self.release_metadata_complete = true;
         }
 
@@ -1651,6 +1675,7 @@ impl ManifestCacheBuilder {
             trust_metadata_complete: self.trust_metadata_complete,
             release_metadata_complete: !version_records.is_empty()
                 && release.records.len() >= version_records.len(),
+            release_times_predate_packument: false,
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges,
             workspace_versions: self.workspace_versions,
