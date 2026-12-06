@@ -252,6 +252,17 @@ impl Lockfile {
         Some(hex::encode(&hasher.finalize()[..16]))
     }
 
+    /// Whether `package`, a row of this lockfile, is a Linux native row an
+    /// older release may have locked without its `libc` restriction, with no
+    /// answer in this process to fill it in. An install that knew the answer
+    /// may have left the row out, so readers of the installed tree treat such
+    /// a row as one the platform may skip.
+    pub fn libc_may_be_missing(&self, package: &LockedPackage) -> bool {
+        self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+            && row_needs_verification(package)
+            && !ledger().verified.contains_key(&row_key(package))
+    }
+
     /// Whether every row an older lockfile needs verified has an answer in this
     /// process, so writing it now records version 14.
     pub fn libc_verification_complete(&self) -> bool {
@@ -492,6 +503,23 @@ mod tests {
             }
         }
         lockfile
+    }
+
+    #[test]
+    fn a_native_row_may_be_missing_libc_only_in_an_older_lockfile_until_an_answer_covers_it() {
+        let (native, pure) = ("libc-maybe-native", "libc-maybe-pure");
+        let older = older_lockfile(native, pure);
+        assert!(older.libc_may_be_missing(row(&older, native)));
+        assert!(!older.libc_may_be_missing(row(&older, pure)));
+
+        let mut current = older.clone();
+        current.metadata.lockfile_version = LOCKFILE_VERSION;
+        assert!(!current.libc_may_be_missing(row(&current, native)));
+
+        // An answer that the package has no libc restriction leaves the row
+        // unchanged, but it is no longer unknown.
+        verify(native, &[]);
+        assert!(!older.libc_may_be_missing(row(&older, native)));
     }
 
     #[test]

@@ -10,8 +10,9 @@ mod support;
 mod audit_contract;
 
 use support::libc_native::{
-    LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
-    locked_workspace_native, mount_parent_with_native_build_for_another_libc, walk_store_for,
+    LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    locked_workspace_native, mount_parent_with_native_build_for_another_libc,
+    native_tarball_requests, project_frozen_installed_from_a_version_13_lockfile_missing_libc,
 };
 use support::lpm_dependency_advisory::{
     ADVISORY, ANCHOR, DEPENDENCY, STALE_REGISTRY_ADVISORY, WRAPPER, WrapperManifest,
@@ -2094,8 +2095,9 @@ async fn workspace_member_audit_fix_recovers_libc_missing_from_a_version_13_work
         "the fix still lands"
     );
     assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
-    assert!(
-        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
         "a build for another libc must not install"
     );
 }
@@ -3442,6 +3444,29 @@ fn audit_and_audit_fix_report_an_unreadable_lpm_lock_as_a_lockfile_error() {
             "lpm {args:?} reads the retained view and must say so: {json}"
         );
     }
+}
+
+#[tokio::test]
+async fn audit_counts_a_native_build_a_frozen_install_left_out_of_a_version_13_lockfile_as_not_installed()
+ {
+    let (project, mock) = project_frozen_installed_from_a_version_13_lockfile_missing_libc().await;
+    mock.with_osv_querybatch(vec![vec![], vec![]]).await;
+
+    let output = run_audit_json(&project, &mock, &[]);
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "audit --json must emit JSON ({error}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert!(output.status.success(), "{json:#}");
+    assert_eq!(json["behavioral_coverage"]["complete"], true, "{json:#}");
+    assert_eq!(
+        json["behavioral_coverage"]["not_installed_packages"], 1,
+        "{json:#}"
+    );
 }
 
 #[tokio::test]

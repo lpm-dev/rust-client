@@ -1248,18 +1248,18 @@ pub(crate) fn attach_lockfile_libc_report(report: &mut serde_json::Value) {
     lockfile_libc::attach_to_report(report);
 }
 
-/// Verify the libc rows of `lockfile`, already read, for a command that picks
-/// packages by platform without installing. Starts the command's report
-/// counts from zero; returns how many rows gained a restriction, which a
-/// re-read of the lockfile carries.
+/// Verify the libc rows of `lockfile`, already read, for `lpm fetch`, so a
+/// later install can apply the saved answers. Starts the command's report
+/// counts from zero and words its messages for a fetch.
 pub(crate) async fn verify_read_lockfile_libc(
     lockfile: &lpm_lockfile::Lockfile,
     project_dir: &std::path::Path,
     client: &RegistryClient,
     route_table: &lpm_registry::RouteTable,
     json_output: bool,
-) -> usize {
+) {
     lockfile_libc::reset_report();
+    lockfile_libc::report_for_fetch();
     lockfile_libc::verify_candidates(
         lockfile.libc_verification_candidates(),
         project_dir,
@@ -1268,7 +1268,7 @@ pub(crate) async fn verify_read_lockfile_libc(
         false,
         json_output,
     )
-    .await
+    .await;
 }
 
 /// Run a workspace mutation that installs, so its transaction verifies the

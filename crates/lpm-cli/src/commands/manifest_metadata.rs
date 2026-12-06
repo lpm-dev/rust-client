@@ -835,10 +835,12 @@ fn mismatched_installed_manifest(
     ))
 }
 
-/// Which of `lockfile`'s packages install leaves off the current platform,
+/// Which of `lockfile`'s packages install may leave off the current platform,
 /// aligned with `lockfile.packages`: each optional package whose `os`,
-/// `cpu` or `libc` excludes this platform, and each optional package
-/// reachable only through one. A root dependency keeps a package reachable:
+/// `cpu` or `libc` excludes this platform or whose `libc` an older lockfile
+/// may have lost ([`Lockfile::libc_may_be_missing`]), and each optional
+/// package reachable only through one. Callers consult this only for a
+/// package they can't find installed. A root dependency keeps a package reachable:
 /// the lockfile's exact root resolutions name them, and a lockfile without
 /// them falls back to `root_json`, the importer's `package.json`, read only
 /// when some package is excluded. Without either, only packages whose own
@@ -907,7 +909,11 @@ fn platform_blocked_packages(lockfile: &Lockfile) -> Vec<bool> {
     lockfile
         .packages
         .iter()
-        .map(|package| package.optional && !locked_package_matches_current_platform(package))
+        .map(|package| {
+            package.optional
+                && (!locked_package_matches_current_platform(package)
+                    || lockfile.libc_may_be_missing(package))
+        })
         .collect()
 }
 
@@ -1401,6 +1407,40 @@ mod tests {
         let metadata = extract_manifest_metadata(&value);
 
         assert_eq!(metadata.licenses, vec!["Apache-2.0", "BSD-3-Clause", "MIT"]);
+    }
+
+    #[test]
+    fn platform_skip_includes_an_optional_native_row_whose_libc_an_older_lockfile_may_have_lost() {
+        let host_cpu = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            other => other,
+        };
+        let mut native = locked_package("libc-flag-native", true);
+        native.source = Some("registry+https://registry.npmjs.org".to_string());
+        native.cpu = vec![host_cpu.to_string()];
+        let mut required = native.clone();
+        required.name = "libc-flag-required".to_string();
+        required.optional = false;
+        let flags = |lockfile_version| {
+            let mut lockfile = Lockfile {
+                packages: vec![native.clone(), required.clone()],
+                ..Lockfile::new()
+            };
+            lockfile.metadata.lockfile_version = lockfile_version;
+            platform_skipped_package_flags(&lockfile, || Some(serde_json::json!({})))
+        };
+
+        assert_eq!(
+            flags(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC - 1),
+            [true, false],
+            "an install that knew the restriction may have left the optional row out"
+        );
+        assert_eq!(
+            flags(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC),
+            [false, false],
+            "a current lockfile records the restriction"
+        );
     }
 
     #[test]

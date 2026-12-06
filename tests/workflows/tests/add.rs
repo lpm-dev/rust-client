@@ -28,8 +28,9 @@ mod support;
 
 use serde_json::json;
 use support::libc_native::{
-    LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
-    locked_workspace_native, mount_parent_with_native_build_for_another_libc, walk_store_for,
+    LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    locked_workspace_native, mount_parent_with_native_build_for_another_libc,
+    native_tarball_requests,
 };
 use support::mock_registry::{
     MockRegistry, compute_integrity, make_tarball_from_pkg_json, make_tarball_with_files,
@@ -7447,8 +7448,9 @@ async fn workspace_source_add_recovers_libc_missing_from_a_version_13_workspace_
             .contains("lockfile-version = 14")
     );
     assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
-    assert!(
-        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
         "a build for another libc must not install"
     );
 }

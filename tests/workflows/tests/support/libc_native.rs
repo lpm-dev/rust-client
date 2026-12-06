@@ -155,16 +155,18 @@ pub fn locked_workspace_native(project: &TempProject) -> lpm_lockfile::LockedPac
         .expect("the native build stays locked")
 }
 
-/// Whether any entry under the store is named after `package`.
-pub fn walk_store_for(dir: &std::path::Path, package: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        entry.file_name().to_string_lossy().contains(package)
-            || (path.is_dir() && !path.is_symlink() && walk_store_for(&path, package))
-    })
+/// How many times the registry served the native build's tarball. The store
+/// names objects by content, so this, not the store, tells whether a command
+/// fetched the build.
+pub async fn native_tarball_requests(mock: &MockRegistry) -> usize {
+    let wanted = MockRegistry::tarball_path(LIBC_NATIVE, LIBC_VERSION);
+    mock.server()
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == wanted)
+        .count()
 }
 
 pub fn native_linked_beside_parent_in(node_modules: &std::path::Path) -> bool {
@@ -217,5 +219,39 @@ pub async fn project_with_a_version_13_lockfile_missing_libc(
     // Answer again with the requested version-document status.
     mock.server().reset().await;
     mount_parent_with_native_build_for_another_libc(&mock, version_document_status).await;
+    (project, mock)
+}
+
+/// [`project_with_a_version_13_lockfile_missing_libc`] after a frozen install,
+/// which applies the recovered `libc` in memory: the native build stays out of
+/// `node_modules` and the lockfile stays at version 13.
+pub async fn project_frozen_installed_from_a_version_13_lockfile_missing_libc()
+-> (TempProject, MockRegistry) {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let install = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn frozen install");
+    assert!(
+        install.status.success(),
+        "frozen install failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 13")
+    );
+    assert!(!native_linked_beside_parent_in(
+        &project.path().join("node_modules")
+    ));
     (project, mock)
 }

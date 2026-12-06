@@ -141,19 +141,20 @@ pub async fn run(
 ) -> Result<(), LpmError> {
     let started = Instant::now();
     let target_platform = platform.unwrap_or_else(FetchPlatform::current);
-    let read_lockfile = || {
-        lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
-            LpmError::NotFound(format!(
-                "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
-            ))
-        })
-    };
-    let mut lockfile = read_lockfile()?;
+    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
+        LpmError::NotFound(format!(
+            "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
+        ))
+    })?;
     let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
     emit_route_warnings(&route_table, json_output);
     // A lockfile an older release wrote may have lost the libc restriction of
-    // Linux native rows, which decides what the platform needs.
-    let libc_recovered = crate::commands::install::verify_read_lockfile_libc(
+    // Linux native rows. Ask while online, so the offline install that usually
+    // follows can apply the saved answers. Fetch still chooses from the rows
+    // as written: that install may run without the answers (another machine,
+    // only the store carried over, settings that keep answers from being
+    // saved) and then needs every build they can select.
+    crate::commands::install::verify_read_lockfile_libc(
         &lockfile,
         project_dir,
         client,
@@ -161,9 +162,6 @@ pub async fn run(
         json_output,
     )
     .await;
-    if libc_recovered > 0 {
-        lockfile = read_lockfile()?;
-    }
 
     let all_packages: Vec<&LockedPackage> = lockfile
         .packages
@@ -298,7 +296,7 @@ pub async fn run(
             firewall: firewall_json,
             socket_firewall: socket_firewall_json,
         };
-        let mut report = serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null);
+        let mut report = serde_json::to_value(&summary).expect("the fetch summary serializes");
         crate::commands::install::attach_lockfile_libc_report(&mut report);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {

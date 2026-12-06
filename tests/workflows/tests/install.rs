@@ -10,8 +10,8 @@ use support::assertions;
 use support::libc_native::{
     LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
     host_npm_cpu, locked_workspace_native, mount_parent_with_native_build_for_another_libc,
-    native_linked_beside_parent_in, project_with_a_version_13_lockfile_missing_libc,
-    walk_store_for,
+    native_linked_beside_parent_in, native_tarball_requests,
+    project_with_a_version_13_lockfile_missing_libc,
 };
 use support::lpm_dependency_advisory::{
     STALE_REGISTRY_ADVISORY, WrapperRelease, answer_osv_for_dependency, dependency_advisory,
@@ -18344,8 +18344,9 @@ async fn install_recovers_libc_missing_from_a_version_13_lockfile_and_upgrades_i
             .contains("lockfile-version = 14")
     );
     assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
-    assert!(
-        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
         "a build for another libc must not install"
     );
 }
@@ -18382,8 +18383,9 @@ async fn frozen_install_uses_recovered_libc_without_writing_the_version_13_lockf
         before,
         "a frozen install never writes lpm.lock"
     );
-    assert!(
-        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
         "a build for another libc must not install"
     );
 }
@@ -18789,8 +18791,9 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
             "the build for another libc must leave the installed tree"
         );
     } else {
-        assert!(
-            !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+        assert_eq!(
+            native_tarball_requests(&mock).await,
+            0,
             "a build for another libc must not install"
         );
     }
@@ -18894,8 +18897,9 @@ async fn member_install_recovers_libc_missing_from_a_legacy_member_lockfile() {
         stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
         "{stderr}"
     );
-    assert!(
-        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
         "a build for another libc must not install"
     );
 }

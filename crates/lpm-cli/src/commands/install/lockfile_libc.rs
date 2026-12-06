@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::StreamExt;
 use lpm_lockfile::{LibcVerification, LibcVerificationCandidate};
@@ -39,6 +39,8 @@ static RECOVERED: AtomicUsize = AtomicUsize::new(0);
 static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
 /// Of the unconfirmed rows, those an offline install found no cached answer for.
 static OFFLINE_MISSES: AtomicUsize = AtomicUsize::new(0);
+/// The command is `lpm fetch`, which never writes the lockfile.
+static FETCH_REPORT: AtomicBool = AtomicBool::new(false);
 
 /// How a transaction reaches the registry to verify lockfiles before loading
 /// them.
@@ -113,7 +115,14 @@ pub(crate) fn reset_report() {
     RECOVERED.store(0, Ordering::Relaxed);
     UNCONFIRMED.store(0, Ordering::Relaxed);
     OFFLINE_MISSES.store(0, Ordering::Relaxed);
+    FETCH_REPORT.store(false, Ordering::Relaxed);
     lpm_lockfile::forget_libc_verification_attempts();
+}
+
+/// Word this command's report for `lpm fetch`, which records nothing in the
+/// lockfile: the next install does.
+pub(crate) fn report_for_fetch() {
+    FETCH_REPORT.store(true, Ordering::Relaxed);
 }
 
 /// Adds `lockfile_libc` counts to a command's JSON `report` when a pass
@@ -147,7 +156,30 @@ pub(crate) fn attach_to_report(report: &mut serde_json::Value) {
     }
 }
 
+fn recovered_message(count: usize) -> String {
+    if FETCH_REPORT.load(Ordering::Relaxed) {
+        return format!(
+            "lpm.lock, from an older release, leaves out the libc restriction of {count} Linux \
+             native package{}; saved it for the install that follows. Run `lpm install` and \
+             commit lpm.lock to record it.",
+            plural(count)
+        );
+    }
+    format!(
+        "Recovered the libc restriction of {count} Linux native package{} in lpm.lock",
+        plural(count)
+    )
+}
+
 fn unconfirmed_message(count: usize) -> String {
+    if FETCH_REPORT.load(Ordering::Relaxed) {
+        return format!(
+            "Couldn't confirm the libc restriction of {count} Linux native package{} in lpm.lock \
+             from the registry. An offline install may install them for both glibc and musl; an \
+             online install confirms them.",
+            plural(count)
+        );
+    }
     format!(
         "Couldn't confirm the libc restriction of {count} Linux native package{} in lpm.lock \
          from the registry. Unless this install resolves them again, they may install for both \
@@ -309,11 +341,7 @@ impl VerificationOutcome {
             return self.recovered;
         }
         if self.recovered > 0 {
-            output::info(&format!(
-                "Recovered the libc restriction of {} Linux native package{} in lpm.lock",
-                self.recovered,
-                plural(self.recovered)
-            ));
+            output::info(&recovered_message(self.recovered));
         }
         if unverified > 0 {
             output::warn(&if self.offline {
