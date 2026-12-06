@@ -3,6 +3,9 @@ use super::prelude::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OverrideTargetRejection {
     NotPublished,
+    /// Missing from a document the release-age window kept; anything
+    /// published since it was validated is still inside the release age.
+    NewerThanKeptDocument,
     ReleaseAge {
         remaining_secs: u64,
         minimum_secs: u64,
@@ -16,6 +19,9 @@ impl std::fmt::Display for OverrideTargetRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotPublished => formatter.write_str("no published version matches the target"),
+            Self::NewerThanKeptDocument => formatter.write_str(
+                "no version in the cached package document matches the target, and one published since is still within minimumReleaseAge",
+            ),
             Self::ReleaseAge {
                 remaining_secs,
                 minimum_secs,
@@ -181,10 +187,15 @@ pub(crate) fn select_override_target(
         None
     };
 
+    let unmatched = if info.expired_within_release_age_window {
+        OverrideTargetRejection::NewerThanKeptDocument
+    } else {
+        OverrideTargetRejection::NotPublished
+    };
     match target {
         OverrideTarget::PinnedVersion { version, .. } => {
             if !info.versions.contains(version) {
-                return Err(OverrideTargetRejection::NotPublished);
+                return Err(unmatched);
             }
             if let Some(rejection) = candidate_rejection(version) {
                 return Err(rejection);
@@ -206,7 +217,7 @@ pub(crate) fn select_override_target(
                 }
                 return Ok(version.clone());
             }
-            Err(first_rejection.unwrap_or(OverrideTargetRejection::NotPublished))
+            Err(first_rejection.unwrap_or(unmatched))
         }
     }
 }

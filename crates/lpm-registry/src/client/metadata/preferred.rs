@@ -1694,6 +1694,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_never_answers_from_a_document_the_registry_says_to_revalidate() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        for cache_control in ["no-cache", "max-age=300, must-revalidate"] {
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/pkg"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(history())
+                        .insert_header("etag", "\"pkg-1\"")
+                        .insert_header("Cache-Control", cache_control),
+                )
+                .mount(&server)
+                .await;
+            let cache = tempfile::tempdir().unwrap();
+            let client = cache_direct_document_validated(&server, cache.path(), 2 * 3600).await;
+
+            let resolved = client
+                .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                    "pkg",
+                    PublicNpmAccess::ANONYMOUS,
+                    MetadataFreshness::ValidatedWithin(std::time::Duration::from_secs(24 * 3600)),
+                )
+                .await
+                .unwrap();
+
+            assert!(!resolved.expired_within_window, "{cache_control}");
+            assert_eq!(requests_for_pkg(&server).await, 2, "{cache_control}");
+        }
+    }
+
+    #[tokio::test]
     async fn registry_freshness_never_answers_from_an_expired_direct_document() {
         let server = wiremock::MockServer::start().await;
         mount_cacheable_history(&server).await;

@@ -1148,7 +1148,7 @@ impl RegistryClient {
                     value,
                     entry.header.etag,
                     entry.header.fresh_for,
-                    entry.header.validated_at.is_some(),
+                    entry.header.records_validation,
                 ))
             })
             .await
@@ -1166,7 +1166,8 @@ impl RegistryClient {
             }
             return None;
         }
-        let directive = match Self::metadata_cache_directive(response.headers()) {
+        let response_directive = Self::metadata_cache_directive(response.headers());
+        let directive = match response_directive {
             MetadataCacheDirective::Unspecified => MetadataCacheDirective::Store {
                 fresh_for: cached_fresh_for,
             },
@@ -1178,6 +1179,7 @@ impl RegistryClient {
             && matches!(
                 directive,
                 MetadataCacheDirective::Store { fresh_for }
+                    | MetadataCacheDirective::StoreUntilStale { fresh_for }
                     if fresh_for == cached_fresh_for
                         && etags_weak_match(effective_etag, cached_etag.as_deref())
             );
@@ -1187,7 +1189,7 @@ impl RegistryClient {
                     cache_key,
                     cached_fresh_for,
                     generation,
-                    super::cache::CacheRefresh::RegistryValidated,
+                    super::cache::CacheRefresh::RegistryValidated(response_directive.stale_reuse()),
                 )
                 .unwrap_or_default();
             (value, remaining)
@@ -1268,10 +1270,11 @@ impl RegistryClient {
                 directive => directive,
             };
             let effective_etag = response_etag_for_task.as_deref().or(cached_etag.as_deref());
-            let can_refresh_in_place = entry.header.validated_at.is_some()
+            let can_refresh_in_place = entry.header.records_validation
                 && matches!(
                     directive,
                     MetadataCacheDirective::Store { fresh_for }
+                        | MetadataCacheDirective::StoreUntilStale { fresh_for }
                         if fresh_for == cached_fresh_for
                             && etags_weak_match(effective_etag, cached_etag.as_deref())
                 );
@@ -1329,7 +1332,7 @@ impl RegistryClient {
                 let remaining_freshness = self.refresh_metadata_cache_freshness_async(
                     cache_key,
                     cached_fresh_for,
-                    super::cache::CacheRefresh::RegistryValidated,
+                    super::cache::CacheRefresh::RegistryValidated(response_directive.stale_reuse()),
                 );
                 Some(MetadataCacheEntry {
                     value,

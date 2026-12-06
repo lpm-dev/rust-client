@@ -1952,6 +1952,30 @@ fn release_age_package_scope_skips_unlisted_transitive_metadata_hydration() {
 }
 
 #[test]
+fn an_override_target_missing_from_a_kept_document_is_reported_as_inside_the_release_age() {
+    let package = CanonicalKey::npm("kept");
+    let mut info = make_info(&["1.0.0"], vec![], vec![], vec![]);
+    let target = crate::overrides::OverrideTarget::PinnedVersion {
+        raw: "2.0.0".to_string(),
+        version: NpmVersion::parse("2.0.0").unwrap(),
+    };
+    let policy = ResolverPolicy::default();
+
+    let current = select_override_target(&package, &info, &target, &policy).unwrap_err();
+    info.expired_within_release_age_window = true;
+    let kept = select_override_target(&package, &info, &target, &policy).unwrap_err();
+
+    assert_eq!(
+        current.to_string(),
+        "no published version matches the target"
+    );
+    assert!(
+        kept.to_string().contains("still within minimumReleaseAge"),
+        "{kept}"
+    );
+}
+
+#[test]
 fn release_age_package_scope_allows_unlisted_transitive_version() {
     let transitive = CanonicalKey::npm("transitive");
     let direct = CanonicalKey::npm("direct");

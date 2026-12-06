@@ -490,7 +490,8 @@ impl RegistryClient {
                     NpmFirewallCacheDirective::Unspecified
                 }
             }
-            MetadataCacheDirective::Store { fresh_for } => {
+            MetadataCacheDirective::Store { fresh_for }
+            | MetadataCacheDirective::StoreUntilStale { fresh_for } => {
                 let remaining = fresh_for.as_secs().saturating_sub(age_secs);
                 if remaining == 0 {
                     NpmFirewallCacheDirective::NoStore
