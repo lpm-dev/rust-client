@@ -4740,20 +4740,23 @@ impl RegistryClient {
                         continue;
                     }
                 }
+                // A sidecar is derived from the source packument it names, so it
+                // stays current for as long as that fresh packument does, whatever
+                // its own expiry.
                 if let (Some(content_id), Some(path)) =
                     (source_content_id, vp.blocked_sidecar.as_deref())
-                    && let Some(entry) = Self::read_metadata_cache_path_entry_as::<
+                    && let Some((sidecar, _, _)) = Self::read_stale_metadata_cache_path_as::<
                         CachedBlockedSetVersionEntry,
                     >(path)
-                    && entry.value.source_content_id == content_id
+                    && sidecar.source_content_id == content_id
                 {
                     cache_hit_count += 1;
-                    if let Some(time) = entry.value.time {
+                    if let Some(time) = sidecar.time {
                         result.time.insert(version.clone(), time);
-                    } else if entry.value.version_meta.is_some() {
+                    } else if sidecar.version_meta.is_some() {
                         missing_times.push(version.clone());
                     }
-                    if let Some(version_meta) = entry.value.version_meta {
+                    if let Some(version_meta) = sidecar.version_meta {
                         result.versions.insert(version, version_meta);
                     }
                     continue;

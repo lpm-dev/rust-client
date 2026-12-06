@@ -4738,6 +4738,123 @@ async fn blocked_set_meta_hydrates_missing_publish_time_via_suffix_range_and_cac
 }
 
 #[tokio::test]
+async fn blocked_set_meta_reuses_expired_sidecars_bound_to_a_fresh_source_packument() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let suffix_body = br#","time":{"created":"2020-01-01T00:00:00.000Z","modified":"2026-12-01T08:35:13.677Z","5.22.0":"2024-11-05T15:33:34.738Z"}}"#;
+    let total_len: u64 = 68_698_557;
+    let start = total_len - suffix_body.len() as u64;
+    Mock::given(method("GET"))
+        .and(path("/scripted-stale"))
+        .and(header("range", "bytes=-1048576"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-type", "application/json")
+                .insert_header(
+                    "content-range",
+                    format!("bytes {start}-{}/{total_len}", total_len - 1),
+                )
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_bytes(suffix_body.as_slice()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+    let abbreviated: PackageMetadata = serde_json::from_value(serde_json::json!({
+        "name": "scripted-stale",
+        "modified": "2026-12-01T08:35:13.677Z",
+        "versions": {
+            "5.22.0": {
+                "name": "scripted-stale",
+                "version": "5.22.0",
+                "dist": {
+                    "tarball": format!("{}/scripted-stale/-/scripted-stale-5.22.0.tgz", server.uri()),
+                    "integrity": "sha512-scripted"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let source_key =
+        client.npm_direct_metadata_cache_key("scripted-stale", PublicNpmAccess::ANONYMOUS);
+    client.write_metadata_cache_entry(
+        &source_key,
+        &abbreviated,
+        Some("\"source-etag\""),
+        MetadataCacheDirective::Unspecified,
+    );
+    client
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-stale",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the first lookup reads the publish time");
+
+    // Hours later every entry has expired; the install has just revalidated
+    // the source packument (304), which keeps its content.
+    let source_path = client.cache_path(&source_key).unwrap();
+    let expired = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+    for entry in walkdir_files(tmp.path()) {
+        if entry != source_path {
+            std::fs::File::options()
+                .write(true)
+                .open(&entry)
+                .and_then(|file| file.set_times(expired))
+                .unwrap();
+        }
+    }
+
+    let mut later = RegistryClient::new().with_npm_registry_url(server.uri());
+    later.cache_dir = Some(tmp.path().to_path_buf());
+    let meta = later
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-stale",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the sidecar derived from the unchanged packument still answers");
+    assert_eq!(
+        meta.time.get("5.22.0").map(String::as_str),
+        Some("2024-11-05T15:33:34.738Z")
+    );
+    assert_eq!(
+        meta.versions["5.22.0"]
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.integrity.as_deref()),
+        Some("sha512-scripted")
+    );
+    server.verify().await;
+}
+
+fn walkdir_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
 async fn direct_version_document_hits_in_memory_command_cache_without_re_reading_disk() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
