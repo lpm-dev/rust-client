@@ -57,7 +57,7 @@ for (const target of ['node_modules/next', path.join(process.env.LPM_HOME, 'cach
   fs.mkdirSync(target, { recursive: true });
   fs.writeFileSync(path.join(target, 'entry'), 'fixture');
 }
-fs.writeFileSync(metadataFile, 'LPM-MD-V9\\n300\\n\\n' + '0'.repeat(32) + '\\n');
+fs.writeFileSync(metadataFile, 'LPM-MD-V9\\n300\\n\\n' + '0'.repeat(32) + '\\n{}');
 const expiresAt = Date.now() / 1000 + 300;
 fs.utimesSync(metadataFile, expiresAt, expiresAt);
 if (monitor && !rpcFailed) {
@@ -236,6 +236,44 @@ process.exit(23);
   assert.ok(staleHours.metadata_remaining < -6000 && staleHours.verdict_remaining < -6000,
     `a cache written two hours ago has expired: ${JSON.stringify(staleHours)}`);
 
+  // The load guard waits only for a run that passed its other checks. On any
+  // machine with a load at all, these runs would otherwise wait 30 s first.
+  const busyGuard = ['--max-load', '0.0001', '--load-wait-secs', '30'];
+  const guardBase = args.filter((arg) => arg !== '--allow-loaded');
+  const missingFixture = spawnSync(process.execPath, [...guardBase, ...busyGuard, '--fixture', path.join(root, 'no-fixture'),
+    '--output', path.join(root, 'no-fixture-results')], { encoding: 'utf8', timeout: 20_000, env: { PATH: process.env.PATH } });
+  assert.equal(missingFixture.error, undefined, 'a missing fixture is reported before the load guard waits');
+  assert.match(missingFixture.stderr, /fixture package\.json missing/);
+  fs.rmSync(path.join(combinedOutput, 'summary.json'));
+  const changedResume = spawnSync(process.execPath, [...guardBase, ...combinedArgs, ...busyGuard, '--resume', '--samples', '2'],
+    { encoding: 'utf8', timeout: 20_000, env: { PATH: process.env.PATH } });
+  assert.equal(changedResume.error, undefined, 'a refused resume is reported before the load guard waits');
+  assert.match(changedResume.stderr, /resume changed samples/);
+
+  // A filesystem sync that fails blocks the sample instead of measuring it.
+  if (process.platform !== 'win32') {
+    const failingSyncBin = path.join(root, 'failing-sync-bin');
+    fs.mkdirSync(failingSyncBin);
+    fs.writeFileSync(path.join(failingSyncBin, 'sync'), '#!/bin/sh\necho "sync: I/O error" >&2\nexit 1\n', { mode: 0o755 });
+    const failedSync = spawnSync(process.execPath, [...args, '--managers', 'lpm', '--scenarios', 'first-install',
+      '--lpm-firewall', 'off', '--timing-samples', '0', '--output', path.join(root, 'failed-sync-results'),
+      '--work-dir', path.join(root, 'failed-sync-work')],
+    { encoding: 'utf8', timeout: 30_000, env: { PATH: `${failingSyncBin}${path.delimiter}${process.env.PATH}` } });
+    assert.equal(failedSync.status, 1, `${failedSync.stdout}\n${failedSync.stderr}`);
+    const [syncRow] = JSON.parse(fs.readFileSync(path.join(root, 'failed-sync-results', 'rows.json'), 'utf8'));
+    assert.equal(syncRow.phase, 'preparation');
+    assert.match(syncRow.error, /filesystem sync before measuring failed: sync exited with 1: sync: I\/O error/);
+    assert.equal(syncRow.wall_ms, null);
+  }
+
+  // A manager with no cell to measure doesn't need release-age support.
+  const cacheOnly = spawnSync(process.execPath, [...args, '--scenarios', 'stale-cache-warm', '--min-release-age', '7d',
+    '--lpm-firewall', 'off', '--timing-samples', '0', '--output', path.join(root, 'cache-only-results'),
+    '--work-dir', path.join(root, 'cache-only-work')], { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH } });
+  assert.equal(cacheOnly.status, 0, `${cacheOnly.stdout}\n${cacheOnly.stderr}`);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'cache-only-results', 'rows.json'), 'utf8'))
+    .map((row) => [row.manager, row.phase ?? 'measured']).sort(), [['aube', 'unsupported'], ['lpm', 'measured']]);
+
   // End-to-end integration test for workspace/monorepo staging, --min-release-age,
   // stale-cache-warm, fixture-agnostic verification, and node_modules entry counting.
   const monoFixture = path.join(root, 'mono-fixture');
@@ -290,7 +328,7 @@ for (const target of [path.join(process.env.LPM_HOME, 'cache', 'metadata'), path
   fs.writeFileSync(path.join(target, 'entry'), 'fixture');
 }
 const metadataFile = path.join(process.env.LPM_HOME, 'cache', 'metadata', '0123456789abcdef');
-fs.writeFileSync(metadataFile, 'LPM-MD-V9\\n300\\n\\n' + '0'.repeat(32) + '\\n');
+fs.writeFileSync(metadataFile, 'LPM-MD-V9\\n300\\n\\n' + '0'.repeat(32) + '\\n{}');
 fs.utimesSync(metadataFile, Date.now() / 1000 + 300, Date.now() / 1000 + 300);
 fs.writeFileSync('lpm.lock', 'fixture lock');
 console.log(JSON.stringify({ duration_ms: 2, count: 2, up_to_date: upToDate, timing: { resolve_ms: 1, fetch_ms: 0, link_ms: 1 } }));
@@ -313,7 +351,7 @@ if (fs.existsSync(manifest)) {
     manifest_remaining: fs.readFileSync(manifest).readUInt32LE(96) - Date.now() / 1000 }) + '\\n');
 }
 fs.mkdirSync(process.env.BUN_INSTALL_CACHE_DIR, { recursive: true });
-const head = Buffer.concat([Buffer.from(${JSON.stringify(REAL_BUN_MANIFEST_HEAD)}, 'hex'), Buffer.alloc(64)]);
+const head = Buffer.concat([Buffer.from(${JSON.stringify(REAL_BUN_MANIFEST_HEAD)}, 'hex'), Buffer.alloc(256)]);
 head.writeUInt32LE(Math.floor(Date.now() / 1000) + 300, 96);
 fs.writeFileSync(manifest, head);
 fs.writeFileSync('bun.lock', 'fixture lock');

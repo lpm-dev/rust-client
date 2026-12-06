@@ -266,10 +266,14 @@ removes `LPM_HOME/cache` but keeps `LPM_HOME/store`.
 (default 2 hours), as if the cache had been written that long ago. That covers
 file times and the clocks managers keep inside their files:
 
-- LPM: metadata file times (the expiry instant) and monitor verdict expiries.
+- LPM: metadata file times (the expiry instant), monitor verdict expiries, and
+  the use time of each store link entry (`.lpm-link-meta.json`), which LPM
+  re-dates once it is ten minutes old. The rest of its store holds no clock and
+  keeps its times.
 - Bun: the expiry field inside each manifest.
 - pnpm: the times of its metadata mirrors.
-- npm: the response time in each cacache index entry, and the response's `Date`.
+- npm: the response time in each cacache index entry, with the response's
+  `Date` and `Expires`, so its freshness lifetime stays the same.
 
 Each manager then applies its own freshness rules, so the row shows what users
 get after that long. A cache a minute old (`--stale-age-secs 60`) is still fresh
@@ -286,22 +290,29 @@ tarballs and the store stay warm.
   as fresh under a release age.
 - Bun: the expiry field inside each manifest, for the cache formats whose layout
   the harness knows (v0.0.7 and v0.0.8); another format stops preparation.
-- pnpm: the times of its metadata mirrors (`metadata`, `metadata-full`,
-  `metadata-full-filtered`), dated 2001. pnpm reuses a mirror written after its
-  release-age cutoff, which the fixture's own `minimumReleaseAge` or
-  `referenceTime` can move; a mirror that old is behind any of them. Release
-  records (`metadata-pnpr-records`) have no expiry and keep their times. pnpm
-  can still pick an exact version from a mirror that holds it; a real expired
-  cache allows the same, so the row keeps it.
-- npm: the response time of each cached packument, past its `max-age`.
+- pnpm: the times of its metadata mirrors (`metadata`, `metadata-pnpr`,
+  `metadata-full`, `metadata-full-filtered`), dated 1970. pnpm reuses a mirror
+  written after its release-age cutoff, which the fixture's own
+  `minimumReleaseAge` or `referenceTime` can move; a mirror that old is behind
+  any of them. Release records (`metadata-pnpr-records`) have no expiry and keep
+  their times.
+- npm: the response time of each cached registry document, past its freshness
+  lifetime as npm computes it (`max-age`, else `Expires`, else a tenth of the
+  time since `Last-Modified`, plus any `stale-while-revalidate`).
 
-Only registry metadata counts: LPM files with a metadata header it knows
-(`LPM-MD-V9`), Bun manifests, pnpm mirrors, and npm packument entries.
+pnpm and Bun can still take an exact version from expired metadata that holds
+it; a real expired cache allows the same, so the row keeps it.
+
+Only registry metadata the manager can read counts: LPM files with a complete
+header in a format it knows (`LPM-MD-V9`) and a payload, Bun manifests at least
+as long as their fixed part, pnpm `.jsonl` mirrors that start with its format
+id (not the `.tmp` files it writes them through), and npm JSON responses whose
+content cacache still holds.
 
 The harness doesn't model the other managers' clocks, so both rows record them
 as `unsupported` without seeding them; unsupported cells don't fail the run. A
-state whose preparation finds nothing to age or expire is recorded as blocked
-instead of measuring a warm cache. After each install (outside the timed
+state whose preparation finds nothing to age or expire, or a cache file it
+can't retime, is recorded as blocked instead of measuring a warm cache. After each install (outside the timed
 interval), the harness verifies direct dependencies across root and workspace members, runs a
 Node `createRequire` resolution check (configurable via `--verify-module`),
 and walks root + member `node_modules` with `lstat` (without following symlinks)
@@ -315,9 +326,10 @@ Release-age and security settings retain their product defaults unless an explic
   `bun`, `pnpm`, `npm`, `nub`, `deno`, `upm`, `yarn`). pnpm, Yarn, and Deno take
   whole minutes and UPM whole days; npm gets fractional days and Nub seconds.
   The harness refuses to start when the selected npm doesn't know
-  `min-release-age`, since npm would warn and install without the cooldown. It
-  asks npm from an empty project with empty user and global configs, so a
-  config file that sets the key can't stand in for npm knowing it.
+  `min-release-age`, since npm would warn and install without the cooldown
+  (newer releases refuse the flag instead). It passes the flag to an offline
+  dry run in an empty project with empty user and global configs; a config
+  file can't make a flag npm doesn't know acceptable.
   By default `--lpm-release-age-policy` is set to
   `strict` (written to `$LPM_HOME/config.toml`) whenever `--min-release-age`
   is active so LPM matches Bun/pnpm's direct+transitive scope; pass
@@ -333,8 +345,9 @@ Release-age and security settings retain their product defaults unless an explic
 - pnpm runs with `manage-package-manager-versions=false`, so the selected pnpm
   binary is the one measured even when a fixture's `packageManager` names
   another version.
-- Every manager gets an isolated user and global npmrc, so the host's
-  configuration doesn't reach npm alone.
+- Every manager gets an empty user and global npmrc in its isolated home, so
+  the host's npm configuration reaches none of them (npm, LPM and pnpm read
+  one). npm still reads the npmrc shipped inside its own installation.
 Yarn uses the `node-modules` linker. Deno creates local `node_modules`.
 vlt uses the public npm registry. npm retains its default audit behavior.
 Different defaults can produce different dependency graphs, even with the same fixture.
@@ -360,7 +373,8 @@ out blocks that sample. Windows has no `sync` command, so there the harness
 only pauses. `plan.json` records this as `staging`. Results from harness
 versions that staged every manager first aren't directly comparable.
 
-After its other start-up checks, the harness waits up to `--load-wait-secs`
+After its other start-up checks, including whether `--resume` can continue
+the run, the harness waits up to `--load-wait-secs`
 (default 180) for the 1-minute load average to fall to `--max-load` (default
 15% of logical CPUs, at least 1), and refuses to start if it doesn't.
 `--allow-loaded` skips the wait. Windows has no load average, so the guard records it as unavailable

@@ -131,24 +131,41 @@ const HOST_SHARED_LINUX_FS_RE = /^(virtiofs|fuse\.virtiofs|osxfs|fuse\.osxfs|9p|
 
 class PreparationError extends Error {}
 const BUN_MANIFEST_HEADER_PREFIX = '#!/usr/bin/env bun\nbun-npm-manifest-cache-v';
-// Where each Bun manifest cache format keeps the manifest's absolute expiry
-// (u32 seconds, little endian): the 49-byte header and 16 bytes of registry
-// fields, padded to 72, then offset 24 of the package record.
-const BUN_MANIFEST_EXPIRY_OFFSETS = new Map([['0.0.7', 96], ['0.0.8', 96]]);
-// LPM metadata cache formats whose file mtime is the entry's expiry instant.
+// Bun manifest cache formats whose layout the harness knows. The 49-byte
+// header and 16 bytes of registry fields are padded to 72; the 120-byte
+// package record follows, holding the manifest's absolute expiry (u32 seconds,
+// little endian) at its offset 24; then seven arrays, each after a u64 length.
+// A file shorter than that fixed part can't be read.
+const BUN_MANIFEST_FORMATS = new Map([
+  ['0.0.7', { expiryOffset: 96, minBytes: 72 + 120 + 7 * 8 }],
+  ['0.0.8', { expiryOffset: 96, minBytes: 72 + 120 + 7 * 8 }],
+]);
+// LPM metadata cache formats whose file mtime is the entry's expiry instant:
+// the format line, then the freshness in seconds, the ETag, a 32-digit hex
+// content id, and the payload.
 const LPM_METADATA_HEADER_PREFIX = 'LPM-MD-V';
 const LPM_METADATA_CACHE_HEADERS = new Set(['LPM-MD-V9']);
+const LPM_METADATA_ETAG_LINE_CAP = 8 * 1024;
 // A safety margin for the expired row under a minimum release age: metadata
 // younger than both the cooldown and a day may count as fresh there, so the
 // row goes past the earlier of the two whether or not this LPM build does that.
 const LPM_RELEASE_AGE_FRESHNESS_CAP_SECS = 86_400;
 const LPM_VERDICT_CACHE_VERSION = 3;
+const LPM_LINK_META_FILENAME = '.lpm-link-meta.json';
 // pnpm reuses a metadata mirror written after its release-age cutoff, which
 // the fixture's own pnpm config can move (`minimumReleaseAge`, `referenceTime`).
 // A mirror dated this early is behind any cutoff.
-const PNPM_EXPIRED_MIRROR_SECS = 1_000_000_000;
-const PNPM_METADATA_MIRROR_DIR = /^metadata(-full(-filtered)?)?(-v[\d.]+)?$/;
+const PNPM_EXPIRED_MIRROR_SECS = 1;
+// pnpm 12's mirror directories (`metadata`, `metadata-pnpr`, `metadata-full`,
+// `metadata-full-filtered`, also under `metadata-private/<id>/`); release
+// records (`metadata-pnpr-records`) have no expiry. Each mirror is a
+// `<name>.jsonl` file that starts with the format id; pnpm writes it through a
+// `.tmp` file first.
+const PNPM_METADATA_MIRROR_DIR = /^metadata(-pnpr|-full(-filtered)?)?$/;
+const PNPM_MIRROR_FORMAT_ID = 'pnpm-meta-v1 ';
 const NPM_HTTP_CACHE_KEY_PREFIX = 'make-fetch-happen:request-cache:';
+const NPM_RELEASE_AGE_PROBE_ARGS = ['install', '--dry-run', '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
+  '--min-release-age', '1'];
 // Managers whose metadata freshness clocks the harness can move.
 const CACHE_CLOCK_MANAGERS = new Set(['lpm', 'bun', 'pnpm', 'npm']);
 const CACHE_AGE_SCENARIOS = new Set(['stale-cache-warm', 'expired-metadata-warm']);
@@ -183,7 +200,9 @@ if (argv.selfTest) {
 }
 
 const managers = parseManagerList(argv.managers ?? DEFAULT_MANAGERS.join(','));
-validateMinReleaseAgeManagers(managers, minReleaseAge);
+// A manager with no supported cell runs no install, so its release-age support doesn't matter.
+const measuredManagers = managers.filter((manager) => hasSupportedCell(manager));
+validateMinReleaseAgeManagers(measuredManagers, minReleaseAge);
 const timingManagers = managers.filter(isLpmManager);
 if (!managers.includes('lpm')) {
   throw new Error('--managers must include lpm because the harness records LPM timing diagnostics');
@@ -200,7 +219,7 @@ const resume = Boolean(argv.resume);
 const timeoutMs = positiveInteger(argv.timeoutMs ?? '600000', '--timeout-ms');
 
 requireFile(lpmBin, 'LPM binary');
-assertManagersHonorMinReleaseAge(managers.filter((manager) => hasSupportedCell(manager)), minReleaseAge);
+assertManagersHonorMinReleaseAge(measuredManagers, minReleaseAge);
 const filesystemSync = process.platform === 'win32' ? 'none' : 'sync';
 if (filesystemSync === 'sync') commandPath('sync');
 requireFile(packageJsonPath, 'fixture package.json');
@@ -232,7 +251,6 @@ const managerInfo = Object.fromEntries(
 );
 
 const isDefaultT3Fixture = path.resolve(fixtureDir) === path.resolve(DEFAULT_FIXTURE_DIR);
-const loadGuard = awaitQuietMachine(argv);
 const metadata = {
   created_at: new Date().toISOString(),
   samples,
@@ -260,8 +278,9 @@ const metadata = {
   min_release_age: minReleaseAge ?? undefined,
   lpm_release_age_policy: lpmReleaseAgePolicy ?? undefined,
   stale_age_secs: SCENARIOS.some((scenario) => CACHE_AGE_SCENARIOS.has(scenario.id)) ? staleAgeSecs : undefined,
-  load_average_at_start: currentLoadAverage(),
-  load_guard: loadGuard,
+  // Set once the run passes its other checks; see the load guard below.
+  load_average_at_start: null,
+  load_guard: null,
   staging: filesystemSync === 'sync'
     ? `per manager: stage, sync, settle ${settleMs} ms, measure, remove`
     : `per manager: stage, settle ${settleMs} ms, measure, remove (no filesystem sync on Windows)`,
@@ -318,12 +337,14 @@ const metadata = {
     installed_cache_gone:
       'clear each manager dependency cache; preserve LPM_HOME/store because V2 node_modules links target it',
     stale_cache_warm:
-      'preserve warm cache/store, remove lockfiles and all node_modules, and move every cache timestamp back by --stale-age-secs, as if the cache had been written that long ago: file times, LPM metadata expiry mtimes and monitor verdict expiries, Bun manifest expiry fields, pnpm metadata mirror mtimes, npm cache entry times; each manager then applies its own freshness rules; managers whose clocks the harness does not model are recorded as unsupported without being seeded',
+      'preserve warm cache/store, remove lockfiles and all node_modules, and move every cache timestamp back by --stale-age-secs, as if the cache had been written that long ago: file times, LPM metadata expiry mtimes, monitor verdict expiries and store link use times, Bun manifest expiry fields, pnpm metadata mirror mtimes, npm cache entry times with Date and Expires; each manager then applies its own freshness rules; managers whose clocks the harness does not model are recorded as unsupported without being seeded',
     expired_metadata_warm:
-      'preserve warm cache/store, remove lockfiles and all node_modules, and expire registry metadata by each manager\u2019s own clock: LPM metadata file mtimes (its expiry instant, with a release-age safety margin) and monitor verdict expiries, Bun manifest expiry fields, pnpm metadata mirror mtimes (dated before any release-age cutoff), npm packument entry times past their max-age; package tarballs keep their times; managers whose clocks the harness does not model are recorded as unsupported without being seeded',
+      'preserve warm cache/store, remove lockfiles and all node_modules, and expire registry metadata by each manager\u2019s own clock: LPM metadata file mtimes (its expiry instant, with a release-age safety margin) and monitor verdict expiries, Bun manifest expiry fields, pnpm metadata mirror mtimes (dated 1970, before any release-age cutoff), npm registry document times past the freshness lifetime npm computes; package tarballs keep their times; managers whose clocks the harness does not model are recorded as unsupported without being seeded',
   },
 };
 if (resume) assertResumeCompatible(previousPlan, metadata);
+metadata.load_guard = awaitQuietMachine(argv);
+metadata.load_average_at_start = currentLoadAverage();
 if (resume) for (const manager of managers) drainManagerWorkers(manager);
 fs.mkdirSync(workspaceDir, { recursive: true });
 fs.mkdirSync(artifactDir, { recursive: true });
@@ -551,11 +572,11 @@ function prepareScenario({ manager, scenario, root }) {
     case 'stale-cache-warm':
       removeInstallState(root);
       removeLockfiles(manager, projectDir(root));
-      return ageDependencyCache(manager, root, staleAgeSecs);
+      return blockOnFileError(manager, scenario, () => ageDependencyCache(manager, root, staleAgeSecs));
     case 'expired-metadata-warm':
       removeInstallState(root);
       removeLockfiles(manager, projectDir(root));
-      return expireDependencyMetadata(manager, root, staleAgeSecs);
+      return blockOnFileError(manager, scenario, () => expireDependencyMetadata(manager, root, staleAgeSecs));
     case 'ci-cold-cache':
       removeInstallState(root);
       clearAllDependencyState(manager, root);
@@ -570,6 +591,16 @@ function prepareScenario({ manager, scenario, root }) {
       return {};
     default:
       throw new Error(`unknown scenario: ${scenario}`);
+  }
+}
+
+/** Runs a step that rewrites cache files, blocking the cell rather than ending the run when one can't be read or retimed. */
+function blockOnFileError(manager, scenario, step) {
+  try {
+    return step();
+  } catch (error) {
+    if (error instanceof PreparationError || typeof error?.code !== 'string') throw error;
+    throw new PreparationError(`${manager} ${scenario} couldn't move its cache clocks: ${error.message}`);
   }
 }
 
@@ -865,15 +896,21 @@ function removeInstallState(root) {
 // the clocks managers keep inside their files alike, as if the cache had been
 // written that long ago. Each manager then applies its own freshness rules.
 function ageDependencyCache(manager, root, ageSecs) {
-  const metadata = moveMetadataClocks(manager, root, { ageSecs, expire: false });
-  const verdicts = moveLpmVerdictClocks(manager, root, { ageSecs, expire: false });
-  // After the clocks: rewriting a file in place resets its times.
-  const otherFiles = shiftFileTimes(cacheDirsToAge(manager, root), ageSecs, metadata.retimedFiles);
+  const clocks = { ageSecs, expire: false };
+  const metadata = moveMetadataClocks(manager, root, clocks);
+  const verdicts = moveLpmVerdictClocks(manager, root, clocks);
+  const moved = new Set([...metadata.retimedFiles, ...(verdicts?.retimedFiles ?? [])]);
+  let otherFiles = shiftFileTimes(cacheDirsToAge(manager, root), ageSecs, moved);
+  if (isLpmManager(manager)) {
+    for (const sidecar of lpmStoreLinkSidecars(root)) {
+      if (shiftTimes(sidecar, fs.statSync(sidecar, { throwIfNoEntry: false }), -ageSecs)) otherFiles += 1;
+    }
+  }
   return {
-    cache_aged_files: metadata.retimedFiles.size + otherFiles,
+    cache_aged_files: moved.size + otherFiles,
     metadata_entries_aged: metadata.aged,
     metadata_entries_skipped: metadata.skipped,
-    ...verdicts,
+    ...(verdicts && { verdict_entries_aged: verdicts.aged }),
   };
 }
 
@@ -881,11 +918,20 @@ function ageDependencyCache(manager, root, ageSecs) {
 // manager reads, and the package store stays warm.
 function expireDependencyMetadata(manager, root, ageSecs, releaseAge = minReleaseAge) {
   const metadata = moveMetadataClocks(manager, root, { ageSecs, expire: true, releaseAge });
+  const verdicts = moveLpmVerdictClocks(manager, root, { ageSecs, expire: true });
   return {
     metadata_entries_aged: metadata.aged,
     metadata_entries_skipped: metadata.skipped,
-    ...moveLpmVerdictClocks(manager, root, { ageSecs, expire: true }),
+    ...(verdicts && { verdict_entries_aged: verdicts.aged }),
   };
+}
+
+// LPM re-dates a reused store link's sidecar once it is ten minutes old, so a
+// store used that long ago pays that touch. Nothing else in its store is a clock.
+function lpmStoreLinkSidecars(root) {
+  const links = path.join(lpmHomeDir(root), 'store', 'v2', 'links');
+  if (!fs.existsSync(links)) return [];
+  return fs.readdirSync(links).map((name) => path.join(links, name, LPM_LINK_META_FILENAME));
 }
 
 function cacheDirsToAge(manager, root) {
@@ -897,8 +943,9 @@ function cacheDirsToAge(manager, root) {
 /**
  * Moves the clock `manager` reads to decide whether cached registry metadata
  * is fresh: back by `ageSecs`, or with `expire`, past expiry. Returns how many
- * metadata entries moved, how many were in a format the harness doesn't know,
- * and the files whose mtime was the clock.
+ * readable metadata entries moved, how many were in a format the harness
+ * doesn't know, and the files whose times it set. A file rewritten to move a
+ * clock inside it keeps its own times, moved back by `ageSecs` in the stale row.
  */
 function moveMetadataClocks(manager, root, {
   ageSecs,
@@ -908,6 +955,7 @@ function moveMetadataClocks(manager, root, {
 }) {
   const shiftBack = (secs) => secs - ageSecs;
   const pastExpiry = (secs) => Math.min(secs, nowSecs) - ageSecs;
+  const fileShiftSecs = expire ? 0 : -ageSecs;
   let base;
   let result;
   switch (baseManager(manager)) {
@@ -919,16 +967,16 @@ function moveMetadataClocks(manager, root, {
     }
     case 'pnpm':
       base = path.join(homeDir(root), '.cache', 'pnpm');
-      result = retimeFiles(base, (file) => (isPnpmMetadataPath(path.relative(base, file)) ? 'clock' : 'other'),
+      result = retimeFiles(base, (file) => classifyPnpmMirror(base, file),
         expire ? () => PNPM_EXPIRED_MIRROR_SECS : shiftBack);
       break;
     case 'bun':
       base = dependencyCacheDir(manager, root);
-      result = retimeBunManifests(base, expire ? pastExpiry : shiftBack, nowSecs);
+      result = retimeBunManifests(base, expire ? pastExpiry : shiftBack, { nowSecs, fileShiftSecs });
       break;
     case 'npm':
       base = path.join(dependencyCacheDir(manager, root), 'index-v5');
-      result = retimeNpmIndex(base, { ageSecs, expire, nowSecs });
+      result = retimeNpmIndex(base, { ageSecs, expire, nowSecs, fileShiftSecs });
       break;
     default:
       throw new Error(`${manager}: ${scenarioUnsupportedReason(manager, 'stale-cache-warm')}`);
@@ -943,19 +991,39 @@ function moveMetadataClocks(manager, root, {
   return result;
 }
 
-/** Whether `relative`, a path inside pnpm's cache, is in one of its metadata mirrors (metadata, metadata-full, ...). */
+/** Whether `relative`, a path inside pnpm's cache, is in one of its metadata mirror directories. */
 function isPnpmMetadataPath(relative) {
-  return relative.split(path.sep).some((segment) => PNPM_METADATA_MIRROR_DIR.test(segment));
+  return relative.split(path.sep).slice(0, -1).some((segment) => PNPM_METADATA_MIRROR_DIR.test(segment));
 }
 
-/** 'clock' for an LPM metadata file in a known format, 'skip' for another format, 'other' for files that aren't metadata. */
+/** 'clock' for a pnpm mirror it can read, 'skip' for a mirror in another format, 'other' for anything else. */
+function classifyPnpmMirror(base, file) {
+  if (!isPnpmMetadataPath(path.relative(base, file)) || !file.endsWith('.jsonl')) return 'other';
+  return readHead(file, PNPM_MIRROR_FORMAT_ID.length).toString('latin1') === PNPM_MIRROR_FORMAT_ID ? 'clock' : 'skip';
+}
+
+/**
+ * 'clock' for an LPM metadata file in a known format with a complete header
+ * and a payload, 'skip' for any other file with an LPM metadata header,
+ * 'other' for files that aren't metadata.
+ */
 function classifyLpmMetadataFile(file) {
-  const head = readHead(file, 32);
+  const head = readHead(file, 64 + LPM_METADATA_ETAG_LINE_CAP);
   if (!head.subarray(0, LPM_METADATA_HEADER_PREFIX.length).equals(Buffer.from(LPM_METADATA_HEADER_PREFIX))) {
     return 'other';
   }
-  const end = head.indexOf(0x0a);
-  return end !== -1 && LPM_METADATA_CACHE_HEADERS.has(head.subarray(0, end).toString('latin1')) ? 'clock' : 'skip';
+  const lines = [];
+  let start = 0;
+  for (let index = 0; index < 4; index += 1) {
+    const end = head.indexOf(0x0a, start);
+    if (end === -1) return 'skip';
+    lines.push(head.subarray(start, end).toString('latin1'));
+    start = end + 1;
+  }
+  const [format, freshness, etag, contentId] = lines;
+  const readable = LPM_METADATA_CACHE_HEADERS.has(format) && /^\d{1,20}$/.test(freshness)
+    && etag.length <= LPM_METADATA_ETAG_LINE_CAP && /^[0-9a-fA-F]{32}$/.test(contentId) && head.length > start;
+  return readable ? 'clock' : 'skip';
 }
 
 function readHead(file, length) {
@@ -998,17 +1066,18 @@ function cacheTree(base) {
   return tree;
 }
 
-/** Sets the mtime of each file `classify` calls 'clock' to `retime(mtime)`, in seconds. */
+/** Sets the mtime of each file `classify` calls 'clock' to `retime(mtime)`, in seconds, moving its atime as far. */
 function retimeFiles(base, classify, retime) {
   const result = { aged: 0, skipped: 0, retimedFiles: new Set() };
   for (const file of cacheTree(base).files) {
+    // Before `classify` reads the file, which can update its access time.
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (!stat) continue;
     const kind = classify(file);
     if (kind === 'skip') result.skipped += 1;
     if (kind !== 'clock') continue;
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    if (!stat) continue;
-    const secs = Math.max(0, retime(stat.mtimeMs / 1000));
-    fs.utimesSync(file, secs, secs);
+    const mtime = Math.max(0, retime(stat.mtimeMs / 1000));
+    fs.utimesSync(file, Math.max(0, stat.atimeMs / 1000 + mtime - stat.mtimeMs / 1000), mtime);
     result.aged += 1;
     result.retimedFiles.add(file);
   }
@@ -1021,30 +1090,32 @@ function shiftFileTimes(bases, ageSecs, skip = new Set()) {
   for (const base of bases) {
     const { files, dirs } = cacheTree(base);
     for (const file of files) {
-      if (!skip.has(file) && shiftTimes(file, ageSecs)) shifted += 1;
+      if (!skip.has(file) && shiftTimes(file, fs.statSync(file, { throwIfNoEntry: false }), -ageSecs)) shifted += 1;
     }
-    for (const dir of dirs) shiftTimes(dir, ageSecs);
+    for (const dir of dirs) shiftTimes(dir, fs.statSync(dir, { throwIfNoEntry: false }), -ageSecs);
   }
   return shifted;
 }
 
-function shiftTimes(target, ageSecs) {
-  const stat = fs.statSync(target, { throwIfNoEntry: false });
+/** Sets `target`'s times to those in `stat` moved by `shiftSecs`. */
+function shiftTimes(target, stat, shiftSecs) {
   if (!stat) return false;
-  fs.utimesSync(target, Math.max(0, stat.atimeMs / 1000 - ageSecs), Math.max(0, stat.mtimeMs / 1000 - ageSecs));
+  fs.utimesSync(target, Math.max(0, stat.atimeMs / 1000 + shiftSecs), Math.max(0, stat.mtimeMs / 1000 + shiftSecs));
   return true;
 }
 
 // Bun keeps an absolute expiry inside each manifest file; file times don't
 // move it. Patch only manifests in a cache format whose layout is known.
-function retimeBunManifests(cacheDir, retime, nowSecs) {
+function retimeBunManifests(cacheDir, retime, { nowSecs, fileShiftSecs }) {
   const result = { aged: 0, skipped: 0, retimedFiles: new Set() };
   if (!fs.existsSync(cacheDir)) return result;
   const prefix = Buffer.from(BUN_MANIFEST_HEADER_PREFIX);
   for (const name of fs.readdirSync(cacheDir)) {
     if (!name.endsWith('.npm')) continue;
     const file = path.join(cacheDir, name);
+    const before = fs.statSync(file);
     const fd = fs.openSync(file, 'r+');
+    let rewritten = false;
     try {
       const head = Buffer.alloc(128);
       const read = fs.readSync(fd, head, 0, head.length, 0);
@@ -1055,17 +1126,17 @@ function retimeBunManifests(cacheDir, retime, nowSecs) {
         continue;
       }
       const version = head.subarray(prefix.length, versionEnd).toString('latin1');
-      const offset = BUN_MANIFEST_EXPIRY_OFFSETS.get(version);
-      if (offset === undefined) {
+      const format = BUN_MANIFEST_FORMATS.get(version);
+      if (format === undefined) {
         throw new PreparationError(
           `bun manifest ${name} uses cache format v${version}, whose layout the harness doesn't know; add its expiry offset`,
         );
       }
-      if (read < offset + 4) {
+      if (before.size < format.minBytes) {
         result.skipped += 1;
         continue;
       }
-      const current = head.readUInt32LE(offset);
+      const current = head.readUInt32LE(format.expiryOffset);
       if (current < nowSecs - 365 * 86_400 || current > nowSecs + 31 * 86_400) {
         throw new PreparationError(
           `bun manifest ${name} (format v${version}) holds ${current} where its expiry should be; the layout has changed`,
@@ -1073,10 +1144,15 @@ function retimeBunManifests(cacheDir, retime, nowSecs) {
       }
       const expiry = Buffer.alloc(4);
       expiry.writeUInt32LE(Math.max(0, Math.floor(retime(current))));
-      fs.writeSync(fd, expiry, 0, 4, offset);
+      fs.writeSync(fd, expiry, 0, 4, format.expiryOffset);
+      rewritten = true;
       result.aged += 1;
     } finally {
       fs.closeSync(fd);
+    }
+    if (rewritten) {
+      shiftTimes(file, before, fileShiftSecs);
+      result.retimedFiles.add(file);
     }
   }
   return result;
@@ -1084,13 +1160,15 @@ function retimeBunManifests(cacheDir, retime, nowSecs) {
 
 // npm (make-fetch-happen) dates each cached response by the `metadata.time`
 // in its cacache index entry, or the entry's own `time` when an older version
-// wrote none, and compares that with the response's max-age. Every index line
-// is `<sha1 of the JSON>\t<JSON>`; cacache ignores a line whose hash doesn't
-// match, so a rewritten entry gets a new hash. Other entries, such as audit's
-// advisory cache, have no freshness clock.
-function retimeNpmIndex(indexDir, { ageSecs, expire, nowSecs }) {
+// wrote none, and reuses it while that age is within the response's freshness
+// lifetime. Every index line is `<sha1 of the JSON>\t<JSON>`; cacache ignores a
+// line whose hash doesn't match, so a rewritten entry gets a new hash. Other
+// entries, such as audit's advisory cache, have no freshness clock.
+function retimeNpmIndex(indexDir, { ageSecs, expire, nowSecs, fileShiftSecs }) {
   const result = { aged: 0, skipped: 0, retimedFiles: new Set() };
+  const cacheDir = path.dirname(indexDir);
   for (const file of cacheTree(indexDir).files) {
+    const before = fs.statSync(file);
     const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
     let changed = false;
     const rewritten = lines.map((line) => {
@@ -1111,49 +1189,94 @@ function retimeNpmIndex(indexDir, { ageSecs, expire, nowSecs }) {
       const meta = entry.metadata;
       const clock = Number.isFinite(meta?.time) ? meta.time : entry.time;
       if (!entry.key?.startsWith(NPM_HTTP_CACHE_KEY_PREFIX) || !meta || !Number.isFinite(clock)) return line;
-      const packument = isNpmPackumentUrl(meta.url);
+      const resHeaders = meta.resHeaders ?? {};
+      const metadataResponse = isNpmMetadataResponse(resHeaders);
       let shiftMs = ageSecs * 1000;
       if (expire) {
-        if (!packument) return line;
-        const maxAge = /(?:^|,)\s*max-age=(\d+)/i.exec(meta.resHeaders?.['cache-control'] ?? '');
-        if (!maxAge) {
-          throw new PreparationError(`npm cache entry for ${meta.url} has no max-age, so the harness can't tell when it expires`);
-        }
-        shiftMs = clock - (Math.min(clock, nowSecs * 1000) - (Number(maxAge[1]) + ageSecs) * 1000);
+        if (!metadataResponse) return line;
+        const pastLifetimeMs = (npmFreshnessLifetimeSecs(resHeaders, clock) + ageSecs) * 1000;
+        shiftMs = clock - (Math.min(clock, nowSecs * 1000) - pastLifetimeMs);
       }
       if (Number.isFinite(meta.time)) meta.time -= shiftMs;
       if (Number.isFinite(entry.time)) entry.time -= shiftMs;
-      const date = Date.parse(meta.resHeaders?.date ?? '');
-      if (Number.isFinite(date)) meta.resHeaders.date = new Date(date - shiftMs).toUTCString();
-      if (packument) result.aged += 1;
+      // The server's clock moves with the response; Last-Modified describes the
+      // document, and npm sends it back when it revalidates.
+      for (const header of ['date', 'expires']) {
+        const value = Date.parse(resHeaders[header] ?? '');
+        if (Number.isFinite(value)) resHeaders[header] = new Date(value - shiftMs).toUTCString();
+      }
+      if (metadataResponse && cacacheContentExists(cacheDir, entry.integrity)) result.aged += 1;
       changed = true;
       const updated = JSON.stringify(entry);
       return `${sha1(updated)}\t${updated}`;
     });
-    if (changed) fs.writeFileSync(file, rewritten.map((line) => `\n${line}`).join(''));
+    if (!changed) continue;
+    fs.writeFileSync(file, rewritten.map((line) => `\n${line}`).join(''));
+    shiftTimes(file, before, fileShiftSecs);
+    result.retimedFiles.add(file);
   }
   return result;
 }
 
-/** Whether `url` names a packument rather than a tarball (`/<name>/-/<file>`). */
-function isNpmPackumentUrl(url) {
-  try {
-    return !new URL(url).pathname.includes('/-/');
-  } catch {
-    return false;
+/** Whether a cached npm response is registry metadata (a JSON document) rather than a tarball. */
+function isNpmMetadataResponse(resHeaders) {
+  return /\bjson\b/i.test(String(resHeaders['content-type'] ?? ''));
+}
+
+/**
+ * How long npm treats a cached response as fresh, in seconds, plus the
+ * stale-while-revalidate window in which it still serves it, matching
+ * http-cache-semantics as make-fetch-happen configures it (a private cache).
+ */
+function npmFreshnessLifetimeSecs(resHeaders, responseTimeMs) {
+  const cacheControl = {};
+  for (const part of String(resHeaders['cache-control'] ?? '').trim().split(',')) {
+    const [key, value] = part.split('=', 2);
+    if (key.trim()) cacheControl[key.trim()] = value === undefined ? true : value.trim().replace(/^"|"$/g, '');
   }
+  const seconds = (value) => {
+    const parsed = parseInt(value, 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const staleWhileRevalidate = seconds(cacheControl['stale-while-revalidate'] ?? 0);
+  if (cacheControl['no-cache'] || cacheControl['no-store'] || resHeaders.vary === '*') return staleWhileRevalidate;
+  if (cacheControl['max-age']) return seconds(cacheControl['max-age']) + staleWhileRevalidate;
+  const minimum = cacheControl.immutable ? 86_400 : 0;
+  const parsedDate = Date.parse(resHeaders.date ?? '');
+  const serverDate = Number.isFinite(parsedDate) ? parsedDate : responseTimeMs;
+  let lifetime = minimum;
+  if (resHeaders.expires) {
+    const expires = Date.parse(resHeaders.expires);
+    lifetime = Number.isNaN(expires) || expires < serverDate ? 0 : Math.max(minimum, (expires - serverDate) / 1000);
+  } else if (resHeaders['last-modified']) {
+    const lastModified = Date.parse(resHeaders['last-modified']);
+    if (Number.isFinite(lastModified) && serverDate > lastModified) {
+      lifetime = Math.max(minimum, ((serverDate - lastModified) / 1000) * 0.1);
+    }
+  }
+  return lifetime + staleWhileRevalidate;
+}
+
+/** Whether cacache holds the content an index entry points at. */
+function cacacheContentExists(cacheDir, integrity) {
+  const match = /^([a-z0-9]+)-([A-Za-z0-9+/]+=*)/.exec(String(integrity ?? '').trim());
+  if (!match) return false;
+  const hex = Buffer.from(match[2], 'base64').toString('hex');
+  return fs.existsSync(path.join(cacheDir, 'content-v2', match[1], hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)));
 }
 
 // LPM's monitor verdicts carry their own expiry, a few minutes after they were
 // fetched, and file times don't move it. The stale row shifts each one back by
 // `ageSecs`; the expired row puts each one at least `ageSecs` in the past.
+// Returns null for managers other than LPM.
 function moveLpmVerdictClocks(manager, root, { ageSecs, expire, nowSecs = Math.floor(Date.now() / 1000) }) {
-  if (!isLpmManager(manager)) return {};
+  if (!isLpmManager(manager)) return null;
   const dir = path.join(lpmHomeDir(root), 'cache', 'metadata', 'firewall-verdicts');
-  let moved = 0;
+  const result = { aged: 0, retimedFiles: new Set() };
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(dir, name);
+    const before = fs.statSync(file);
     let cache = null;
     try {
       cache = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1171,12 +1294,14 @@ function moveLpmVerdictClocks(manager, root, { ageSecs, expire, nowSecs = Math.f
       }
       const from = expire ? Math.min(entry.expires_at, nowSecs) : entry.expires_at;
       entry.expires_at = Math.max(0, from - ageSecs);
-      moved += 1;
+      result.aged += 1;
     }
     // Rewriting in place keeps the owner-only mode LPM requires of the file.
     fs.writeFileSync(file, JSON.stringify(cache));
+    shiftTimes(file, before, expire ? 0 : -ageSecs);
+    result.retimedFiles.add(file);
   }
-  return { verdict_entries_aged: moved };
+  return result;
 }
 
 function removeLockfiles(manager, project) {
@@ -1726,7 +1851,7 @@ function managerEnv(
   }
   env.NPM_CONFIG_USERCONFIG = path.join(homeDir(root), '.npmrc');
   env.npm_config_userconfig = env.NPM_CONFIG_USERCONFIG;
-  // The host's global npmrc would otherwise configure npm alone.
+  // Keeps the host's global npmrc away from every manager that reads one.
   env.NPM_CONFIG_GLOBALCONFIG = path.join(homeDir(root), '.npm-globalrc');
   env.npm_config_globalconfig = env.NPM_CONFIG_GLOBALCONFIG;
   env.NPM_CONFIG_CACHE = path.join(homeDir(root), '.npm');
@@ -2526,9 +2651,9 @@ function validateMinReleaseAgeManagers(selectedManagers, releaseAge) {
 }
 
 // An npm that doesn't know `min-release-age` warns about an unknown setting and
-// installs without the cooldown. `config ls -l` lists every setting npm knows,
-// plus whatever a config file sets, so the probe reads no config files: an
-// empty project, and empty user and global configs.
+// installs without the cooldown (newer releases refuse the flag instead). A
+// config file can't make a flag known, so the probe passes the flag to a dry
+// run in an empty project, offline, with empty user and global configs.
 function assertManagersHonorMinReleaseAge(selectedManagers, releaseAge, run = spawnSync) {
   if (!releaseAge || !selectedManagers.some((manager) => baseManager(manager) === 'npm')) return;
   const npm = managerBinary('npm');
@@ -2537,7 +2662,7 @@ function assertManagersHonorMinReleaseAge(selectedManagers, releaseAge, run = sp
     const project = path.join(home, 'project');
     fs.mkdirSync(project);
     fs.writeFileSync(path.join(project, 'package.json'), '{}\n');
-    const result = run(npm, ['config', 'ls', '-l', '--json'], {
+    const result = run(npm, NPM_RELEASE_AGE_PROBE_ARGS, {
       cwd: project,
       encoding: 'utf8',
       timeout: 30_000,
@@ -2547,29 +2672,25 @@ function assertManagersHonorMinReleaseAge(selectedManagers, releaseAge, run = sp
         USERPROFILE: home,
         npm_config_userconfig: path.join(home, '.npmrc'),
         npm_config_globalconfig: path.join(home, '.npm-globalrc'),
+        npm_config_cache: path.join(home, '.npm'),
       },
     });
     if (result.error) {
       throw new Error(`couldn't run ${npm} to check that it knows min-release-age: ${result.error.message}`);
     }
+    // Older npm warns `Unknown cli config "--min-release-age"`; npm 12 lists the
+    // flag under `Unknown cli flag:`. The probe passes no other unusual flag.
+    const output = `${result.stderr ?? ''}\n${result.stdout ?? ''}`;
+    if (/\bunknown\b/i.test(output) && output.includes('min-release-age')) {
+      throw new Error(`${npm} doesn't know the min-release-age setting, so it would install without the cooldown`);
+    }
     if (result.status !== 0) {
       throw new Error(
-        `${npm} config ls exited with ${result.status ?? result.signal} while checking min-release-age: ${tail(result.stderr ?? '')}`,
+        `${npm} install --dry-run exited with ${result.status ?? result.signal} while checking min-release-age: ${tail(result.stderr ?? '')}`,
       );
-    }
-    if (!npmConfigKnows(result.stdout, 'min-release-age')) {
-      throw new Error(`${npm} doesn't know the min-release-age setting, so it would install without the cooldown`);
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
-  }
-}
-
-function npmConfigKnows(configListJson, key) {
-  try {
-    return Object.hasOwn(JSON.parse(configListJson), key);
-  } catch {
-    return false;
   }
 }
 
@@ -2847,9 +2968,10 @@ function selfTest() {
     }
     let childPid;
     try {
+      // Long enough for Node to start and print its pid on a loaded machine.
       const { result } = runOwnedCommand(['/usr/bin/time', process.execPath, '-e',
         'process.on("SIGTERM", () => {}); console.log(process.pid); setInterval(() => {}, 1000);'],
-      { encoding: 'utf8', timeout: 500 });
+      { encoding: 'utf8', timeout: 2_000 });
       childPid = Number(result.stdout.trim());
       assert.ok(Number.isInteger(childPid) && childPid > 0, 'timeout fixture started its child');
       assert.equal(result.error?.code, 'ETIMEDOUT');
@@ -3213,30 +3335,33 @@ function selfTest() {
     installCommand('nub', '/tmp/lpm-bench-self-test', false, { releaseAge: parseMinReleaseAge('90s') }).slice(-2),
     ['--minimum-release-age', '90s'],
   );
-  assert.equal(npmConfigKnows('{"min-release-age":null,"cache":"/x"}', 'min-release-age'), true);
-  assert.equal(npmConfigKnows('{"cache":"/x"}', 'min-release-age'), false);
-  assert.equal(npmConfigKnows('npm warn not json', 'min-release-age'), false);
-  // The npm probe reads no config file and tells a broken npm from one without the setting.
+  // The npm probe passes the flag to a dry run that reads no config file.
   const probeCalls = [];
   const fakeNpm = (result) => (command, args, options) => {
-    probeCalls.push({ options, project: fs.readFileSync(path.join(options.cwd, 'package.json'), 'utf8') });
+    probeCalls.push({ args, options, project: fs.readFileSync(path.join(options.cwd, 'package.json'), 'utf8') });
     return result;
   };
   assertManagersHonorMinReleaseAge(['lpm', 'npm'], parseMinReleaseAge('7d'),
-    fakeNpm({ status: 0, stdout: '{"min-release-age":null}', stderr: '' }));
+    fakeNpm({ status: 0, stdout: 'up to date in 214ms', stderr: '' }));
   const [probe] = probeCalls;
+  assert.deepEqual(probe.args.slice(0, 3), ['install', '--dry-run', '--offline']);
+  assert.deepEqual(probe.args.slice(-2), ['--min-release-age', '1']);
   assert.equal(probe.project, '{}\n', 'the probe runs in an empty project, so no project .npmrc applies');
   assert.ok(probe.options.cwd.startsWith(probe.options.env.HOME));
-  for (const key of ['npm_config_userconfig', 'npm_config_globalconfig']) {
+  for (const key of ['npm_config_userconfig', 'npm_config_globalconfig', 'npm_config_cache']) {
     assert.ok(probe.options.env[key].startsWith(probe.options.env.HOME), `${key} must point into the empty home`);
   }
   assert.equal(fs.existsSync(probe.options.env.HOME), false, 'the probe removes its home');
   assert.throws(() => assertManagersHonorMinReleaseAge(['npm'], parseMinReleaseAge('7d'),
     fakeNpm({ error: new Error('spawn npm ENOENT'), status: null, stdout: undefined })), /couldn't run npm .*ENOENT/);
   assert.throws(() => assertManagersHonorMinReleaseAge(['npm'], parseMinReleaseAge('7d'),
-    fakeNpm({ status: 1, stdout: '', stderr: 'npm error config broken' })), /exited with 1 .*config broken/);
-  assert.throws(() => assertManagersHonorMinReleaseAge(['npm'], parseMinReleaseAge('7d'),
-    fakeNpm({ status: 0, stdout: '{"cache":"/x"}', stderr: '' })), /doesn't know the min-release-age setting/);
+    fakeNpm({ status: 1, stdout: '', stderr: 'npm error code ENOSPC' })), /exited with 1 .*ENOSPC/);
+  assert.throws(() => assertManagersHonorMinReleaseAge(['npm'], parseMinReleaseAge('7d'), fakeNpm({ status: 1, stdout: '',
+    stderr: 'npm error code EUNKNOWNCONFIG\nnpm error Unknown cli flag:\nnpm error   - --min-release-age\n' })),
+  /doesn't know the min-release-age setting/, 'a newer npm refuses a flag it doesn\u2019t know');
+  assert.throws(() => assertManagersHonorMinReleaseAge(['npm'], parseMinReleaseAge('7d'), fakeNpm({ status: 0, stdout: 'up to date',
+    stderr: 'npm warn Unknown cli config "--min-release-age". This will stop working in the next major version of npm.\n' })),
+  /doesn't know the min-release-age setting/, 'an older npm warns and carries on without the cooldown');
   probeCalls.length = 0;
   assertManagersHonorMinReleaseAge(['lpm', 'bun'], parseMinReleaseAge('7d'), fakeNpm({ status: 1 }));
   assertManagersHonorMinReleaseAge(['npm'], null, fakeNpm({ status: 1 }));
@@ -3363,8 +3488,9 @@ function selfTest() {
     // REAL_BUN_MANIFEST_WRITTEN_AT, with the registry's 300 s max-age.
     const REAL_BUN_MANIFEST_HEAD = '23212f7573722f62696e2f656e762062756e0a62756e2d6e706d2d6d616e69666573742d63616368652d76302e302e380acd5fff1e1f4d1e9c1a00000000000000000000000000006f0300001d0000808c03000024000080b003000018000080cb05156b00000000';
     const REAL_BUN_MANIFEST_WRITTEN_AT = 1_796_539_551;
-    const realManifest = Buffer.concat([Buffer.from(REAL_BUN_MANIFEST_HEAD, 'hex'), Buffer.alloc(64)]);
-    const v008Offset = BUN_MANIFEST_EXPIRY_OFFSETS.get('0.0.8');
+    const v008 = BUN_MANIFEST_FORMATS.get('0.0.8');
+    const v008Offset = v008.expiryOffset;
+    const realManifest = Buffer.concat([Buffer.from(REAL_BUN_MANIFEST_HEAD, 'hex'), Buffer.alloc(v008.minBytes)]);
     assert.equal(realManifest.readUInt32LE(v008Offset), REAL_BUN_MANIFEST_WRITTEN_AT + 300,
       'the v0.0.8 expiry offset must hold the expiry of a real manifest');
     const bunManifest = path.join(bunCache, 'react.npm');
@@ -3377,17 +3503,21 @@ function selfTest() {
       (error) => error instanceof PreparationError && /bun stale-cache-warm found no registry metadata/.test(error.message),
       'a stale row with nothing to age must block the cell rather than measure a cold cache');
     writeBunManifest(nowSecs + 300);
+    setMtime(bunManifest, nowSecs - 50);
     writeFile(path.join(bunCache, 'not-a-manifest.npm'), 'other');
     writeFile(path.join(bunCache, 'cut-off.npm'), `${BUN_MANIFEST_HEADER_PREFIX}0.0`);
-    assert.deepEqual(expireDependencyMetadata('bun', expiryRoot, 7200), { metadata_entries_aged: 1, metadata_entries_skipped: 2 },
-      'another header and a file cut off inside the format line are both skipped');
+    writeFile(path.join(bunCache, 'short.npm'), realManifest.subarray(0, v008Offset + 4));
+    assert.deepEqual(expireDependencyMetadata('bun', expiryRoot, 7200), { metadata_entries_aged: 1, metadata_entries_skipped: 3 },
+      'another header, a file cut off inside the format line and one cut off after the expiry are all skipped');
     near(bunExpiry(), nowSecs - 7200, 'bun expired');
+    near(mtimeOf(bunManifest), nowSecs - 50, 'the expired row moves only the clock inside the file');
     writeBunManifest(nowSecs + 300);
+    setMtime(bunManifest, nowSecs - 50);
     const bunStale = ageDependencyCache('bun', expiryRoot, 7200);
     assert.equal(bunStale.metadata_entries_aged, 1);
-    assert.equal(bunStale.cache_aged_files, 3, 'every file in the cache moves back too');
+    assert.equal(bunStale.cache_aged_files, 4, 'every file in the cache moves back too');
     near(bunExpiry(), nowSecs + 300 - 7200, 'bun stale');
-    near(mtimeOf(bunManifest), nowSecs - 7200, 'the rewritten manifest is dated back as well');
+    near(mtimeOf(bunManifest), nowSecs - 50 - 7200, 'the rewritten manifest keeps its own time, moved back');
     writeBunManifest(nowSecs + 300);
     ageDependencyCache('bun', expiryRoot, 60);
     near(bunExpiry(), nowSecs + 240, 'a manifest a minute old is still fresh for Bun');
@@ -3410,32 +3540,42 @@ function selfTest() {
 
     // pnpm: the mtime of each metadata mirror.
     const pnpmCache = path.join(homeDir(expiryRoot), '.cache', 'pnpm');
-    const pnpmMirrors = ['v12/metadata', 'v12/metadata-full', 'v12/metadata-full-filtered', 'metadata-v1.3', 'metadata-full-v1.3']
-      .map((dir) => path.join(pnpmCache, ...dir.split('/'), 'registry', 'react.jsonl'));
-    const pnpmOthers = ['v12/files/metadata.json', 'v12/metadata-pnpr-records/react.jsonl', 'lockfile-verified.jsonl']
+    const pnpmMirrorDirs = ['v12/metadata', 'v12/metadata-pnpr', 'v12/metadata-full', 'v12/metadata-full-filtered',
+      'v12/metadata-private/descriptor/metadata'];
+    const pnpmMirrors = pnpmMirrorDirs.map((dir) => path.join(pnpmCache, ...dir.split('/'), 'registry', 'react.jsonl'));
+    const pnpmOthers = ['v12/files/metadata.json', 'v12/metadata-pnpr-records/react.jsonl', 'lockfile-verified.jsonl',
+      'v12/metadata/registry/react.jsonl.4242.7.tmp', 'metadata-v1.3/registry/react.json']
       .map((file) => path.join(pnpmCache, ...file.split('/')));
-    for (const file of [...pnpmMirrors, ...pnpmOthers]) writeFile(file, '{}');
+    const pnpmOtherFormat = path.join(pnpmCache, 'v12', 'metadata', 'registry', 'vue.jsonl');
+    for (const file of pnpmMirrors) writeFile(file, `${PNPM_MIRROR_FORMAT_ID}2 2\n{}{}`);
+    for (const file of pnpmOthers) writeFile(file, `${PNPM_MIRROR_FORMAT_ID}2 2\n{}{}`);
+    writeFile(pnpmOtherFormat, 'pnpm-meta-v2 2 2\n{}{}');
     assert.deepEqual(expireDependencyMetadata('pnpm', expiryRoot, 7200),
-      { metadata_entries_aged: pnpmMirrors.length, metadata_entries_skipped: 0 });
+      { metadata_entries_aged: pnpmMirrors.length, metadata_entries_skipped: 1 },
+      'temporary files, release records and older layouts are not mirrors; another format is skipped');
     for (const mirror of pnpmMirrors) {
       assert.equal(mtimeOf(mirror), PNPM_EXPIRED_MIRROR_SECS, `${mirror} is dated before any release-age cutoff`);
     }
-    for (const other of pnpmOthers) near(mtimeOf(other), nowSecs, `${other} keeps its time`);
-    for (const file of [...pnpmMirrors, ...pnpmOthers]) setMtime(file, nowSecs - 100);
+    for (const other of [...pnpmOthers, pnpmOtherFormat]) near(mtimeOf(other), nowSecs, `${other} keeps its time`);
+    for (const file of [...pnpmMirrors, ...pnpmOthers]) fs.utimesSync(file, nowSecs - 30, nowSecs - 100);
     const pnpmStale = ageDependencyCache('pnpm', expiryRoot, 7200);
     assert.equal(pnpmStale.metadata_entries_aged, pnpmMirrors.length);
     for (const file of [...pnpmMirrors, ...pnpmOthers]) near(mtimeOf(file), nowSecs - 7300, `${file} moves back once`);
+    near(fs.statSync(pnpmMirrors[0]).atimeMs / 1000, nowSecs - 7230, 'a mirror keeps its own access time, moved back');
     // A `metadata` directory above pnpm's cache must not make every file a mirror.
     const nestedRoot = path.join(expiryRoot, 'metadata', 'run');
     const nestedOther = path.join(homeDir(nestedRoot), '.cache', 'pnpm', 'v12', 'files', 'x');
     const nestedMirror = path.join(homeDir(nestedRoot), '.cache', 'pnpm', 'v12', 'metadata', 'x.jsonl');
-    for (const file of [nestedOther, nestedMirror]) writeFile(file, '{}');
+    for (const file of [nestedOther, nestedMirror]) writeFile(file, `${PNPM_MIRROR_FORMAT_ID}2 2\n{}{}`);
     assert.equal(expireDependencyMetadata('pnpm', nestedRoot, 7200).metadata_entries_aged, 1);
     near(mtimeOf(nestedOther), nowSecs, 'files outside the mirrors keep their times');
     const recordsRoot = path.join(expiryRoot, 'records-only');
-    writeFile(path.join(homeDir(recordsRoot), '.cache', 'pnpm', 'v12', 'metadata-pnpr-records', 'react.jsonl'), '{}');
+    writeFile(path.join(homeDir(recordsRoot), '.cache', 'pnpm', 'v12', 'metadata-pnpr-records', 'react.jsonl'),
+      `${PNPM_MIRROR_FORMAT_ID}2 2\n{}{}`);
+    writeFile(path.join(homeDir(recordsRoot), '.cache', 'pnpm', 'v12', 'metadata', 'registry', 'react.jsonl.1.1.tmp'),
+      `${PNPM_MIRROR_FORMAT_ID}2 2\n{}{}`);
     assert.throws(() => expireDependencyMetadata('pnpm', recordsRoot, 7200), PreparationError,
-      'release records have no expiry, so they alone must not pass for expired metadata');
+      'release records and leftover temporary files alone must not pass for expired metadata');
 
     // LPM: the mtime of each metadata file is its expiry instant.
     const lpmCacheDir = path.join(lpmHomeDir(expiryRoot), 'cache');
@@ -3447,16 +3587,23 @@ function selfTest() {
       writeFile(lpmMetadata, `LPM-MD-V9\n300\n\n${'0'.repeat(32)}\n\u0081`);
       setMtime(lpmMetadata, expirySecs);
     };
+    const lpmLinkSidecar = path.join(lpmHomeDir(expiryRoot), 'store', 'v2', 'links', 'react-key', LPM_LINK_META_FILENAME);
     writeFile(lpmNodeVersions, '{}');
     writeFile(lpmStoreFile, '{}');
+    writeFile(lpmLinkSidecar, '{}');
     assert.throws(() => expireDependencyMetadata('lpm', expiryRoot, 7200), PreparationError,
       'records that are not registry metadata must not pass for expired metadata');
+    writeFile(path.join(lpmCacheDir, 'metadata', 'header-only'), 'LPM-MD-V9\n');
+    writeFile(path.join(lpmCacheDir, 'metadata', 'no-payload'), `LPM-MD-V9\n300\n\n${'0'.repeat(32)}\n`);
+    assert.throws(() => expireDependencyMetadata('lpm', expiryRoot, 7200), /2 in a format/,
+      'a metadata header without the rest of the entry must not pass for expired metadata');
     writeLpmMetadata(nowSecs + 300);
     writeFile(lpmFutureFormat, 'LPM-MD-V10\nwhatever');
     assert.deepEqual(expireDependencyMetadata('lpm', expiryRoot, 7200),
-      { metadata_entries_aged: 1, metadata_entries_skipped: 1, verdict_entries_aged: 0 });
+      { metadata_entries_aged: 1, metadata_entries_skipped: 3, verdict_entries_aged: 0 });
     near(mtimeOf(lpmMetadata), nowSecs - 7200, 'lpm expired');
     near(mtimeOf(lpmNodeVersions), nowSecs, 'other LPM records keep their times');
+    near(mtimeOf(lpmLinkSidecar), nowSecs, 'the expired row leaves the store alone');
     writeLpmMetadata(nowSecs + 300);
     expireDependencyMetadata('lpm-monitor', expiryRoot, 7200, parseMinReleaseAge('7d'));
     near(mtimeOf(lpmMetadata), nowSecs - 7200 - 86_400, 'under a release age, the safety margin is at most a day');
@@ -3464,11 +3611,14 @@ function selfTest() {
     expireDependencyMetadata('lpm', expiryRoot, 7200, parseMinReleaseAge('2h'));
     near(mtimeOf(lpmMetadata), nowSecs - 7200 - 7200, 'a cooldown shorter than a day ends the margin first');
     writeLpmMetadata(nowSecs + 300);
+    fs.utimesSync(lpmMetadata, nowSecs - 30, nowSecs + 300);
     const lpmStale = ageDependencyCache('lpm', expiryRoot, 7200);
     assert.equal(lpmStale.metadata_entries_aged, 1);
     near(mtimeOf(lpmMetadata), nowSecs + 300 - 7200, 'the stale row moves the expiry back once, not twice');
+    near(fs.statSync(lpmMetadata).atimeMs / 1000, nowSecs - 30 - 7200, 'and keeps the access time apart from it');
     near(mtimeOf(lpmNodeVersions), nowSecs - 7200, 'the rest of the cache moves back too');
     near(mtimeOf(lpmStoreFile), nowSecs, 'the package store keeps its times');
+    near(mtimeOf(lpmLinkSidecar), nowSecs - 7200, 'a store link\u2019s use time moves back, so LPM re-dates it');
     writeLpmMetadata(nowSecs + 300);
     ageDependencyCache('lpm', expiryRoot, 60);
     near(mtimeOf(lpmMetadata), nowSecs + 240, 'metadata a minute old is still fresh for LPM');
@@ -3481,9 +3631,11 @@ function selfTest() {
     } }), { mode: 0o600 });
     const verdictExpiries = () => Object.values(JSON.parse(fs.readFileSync(verdictFile, 'utf8')).entries).map((entry) => entry.expires_at);
     writeVerdicts();
+    setMtime(verdictFile, nowSecs - 50);
     writeLpmMetadata(nowSecs + 300);
     assert.equal(ageDependencyCache('lpm-monitor', expiryRoot, 7200).verdict_entries_aged, 2);
     assert.deepEqual(verdictExpiries(), [nowSecs + 300 - 7200, nowSecs + 120 - 7200]);
+    near(mtimeOf(verdictFile), nowSecs - 50 - 7200, 'the verdict file keeps its own time, moved back');
     assert.equal(JSON.parse(fs.readFileSync(verdictFile, 'utf8')).entries['next@16.0.0'].unknown, true,
       'verdicts keep their other fields');
     if (process.platform !== 'win32') {
@@ -3494,73 +3646,123 @@ function selfTest() {
     ageDependencyCache('lpm-monitor', expiryRoot, 60);
     assert.deepEqual(verdictExpiries(), [nowSecs + 240, nowSecs + 60], 'verdicts a minute old are still fresh');
     writeVerdicts();
+    setMtime(verdictFile, nowSecs - 50);
     writeLpmMetadata(nowSecs + 300);
     assert.equal(expireDependencyMetadata('lpm-monitor', expiryRoot, 60).verdict_entries_aged, 2);
+    near(mtimeOf(verdictFile), nowSecs - 50, 'the expired row moves only the expiries inside the file');
     assert.ok(verdictExpiries().every((expiry) => expiry <= Math.floor(Date.now() / 1000) - 60),
       `the expired row puts every verdict past expiry, even with a short age: ${verdictExpiries()}`);
-    assert.deepEqual(moveLpmVerdictClocks('bun', expiryRoot, { ageSecs: 7200, expire: true }), {});
+    assert.equal(moveLpmVerdictClocks('bun', expiryRoot, { ageSecs: 7200, expire: true }), null);
     writeFile(verdictFile, JSON.stringify({ version: 99, entries: {} }));
     assert.throws(() => expireDependencyMetadata('lpm', expiryRoot, 7200), PreparationError);
     fs.rmSync(lpmCacheDir, { recursive: true });
     assert.throws(() => expireDependencyMetadata('lpm', expiryRoot, 7200), PreparationError);
 
-    // npm: `metadata.time` in each cacache index entry, against the response's max-age.
-    const npmBucket = path.join(dependencyCacheDir('npm', expiryRoot), 'index-v5', '98', '20', 'bucket');
-    const npmEntry = (url, cacheControl, timeMs) => ({
-      key: `make-fetch-happen:request-cache:${url}`, integrity: 'sha512-x', time: timeMs + 3, size: 10,
-      metadata: { time: timeMs, url, reqHeaders: {}, resHeaders: { 'cache-control': cacheControl,
-        date: new Date(timeMs).toUTCString(), etag: 'W/"1"' }, options: { compress: true } },
+    // npm: `metadata.time` in each cacache index entry, against the response's freshness lifetime.
+    const npmCacheDir = dependencyCacheDir('npm', expiryRoot);
+    const npmBucket = path.join(npmCacheDir, 'index-v5', '98', '20', 'bucket');
+    const npmContent = (body, store = true) => {
+      const digest = crypto.createHash('sha512').update(body).digest();
+      const hex = digest.toString('hex');
+      if (store) writeFile(path.join(npmCacheDir, 'content-v2', 'sha512', hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)), body);
+      return `sha512-${digest.toString('base64')}`;
+    };
+    const npmEntry = (url, resHeaders, timeMs, { body = url, stored = true } = {}) => ({
+      key: `make-fetch-happen:request-cache:${url}`, integrity: npmContent(body, stored), time: timeMs + 3, size: 10,
+      metadata: { time: timeMs, url, reqHeaders: {}, resHeaders: { date: new Date(timeMs).toUTCString(), etag: 'W/"1"',
+        'last-modified': 'Fri, 26 May 2023 16:12:34 GMT', ...resHeaders }, options: { compress: true } },
     });
     const indexLine = (entry) => {
       const json = JSON.stringify(entry);
       return `\n${sha1(json)}\t${json}`;
     };
     const nowMs = nowSecs * 1000;
-    const tarballLine = indexLine(npmEntry('https://registry.npmjs.org/react/-/react-19.0.0.tgz',
-      'public, immutable, max-age=31557600', nowMs));
-    const corruptLine = `\n${'0'.repeat(40)}\t${JSON.stringify(npmEntry('https://registry.npmjs.org/vue', 'max-age=300', nowMs))}`;
+    const json = { 'content-type': 'application/json' };
+    const tarball = { 'content-type': 'application/octet-stream', 'cache-control': 'public, immutable, max-age=31557600' };
+    const tarballLine = indexLine(npmEntry('https://registry.npmjs.org/react/-/react-19.0.0.tgz', tarball, nowMs));
+    // A direct URL dependency has no `/-/` segment; it is a tarball all the same.
+    const urlTarballLine = indexLine(npmEntry('https://cdn.example/react.tgz', tarball, nowMs));
+    const corruptLine = `\n${'0'.repeat(40)}\t${JSON.stringify(npmEntry('https://registry.npmjs.org/vue', json, nowMs))}`;
     const removedLine = indexLine({ key: 'make-fetch-happen:request-cache:https://registry.npmjs.org/old', integrity: null,
       time: nowMs, size: 0, metadata: null });
     // audit's advisory cache: derived data with no freshness clock.
     const advisoryLine = indexLine({ key: 'security-advisory:next-auth:abc', integrity: 'sha512-y', time: nowMs, size: 9 });
     // An entry from a make-fetch-happen that wrote no `metadata.time` is dated by the entry's own time.
-    const legacyEntry = npmEntry('https://registry.npmjs.org/@scope%2fvue', 'max-age=300', nowMs - 1003);
+    const legacyEntry = npmEntry('https://registry.npmjs.org/@scope%2fvue', { ...json, 'cache-control': 'max-age=300' },
+      nowMs - 1003);
     delete legacyEntry.metadata.time;
-    const writeNpmIndex = (packumentCacheControl = 'public, max-age=300') => writeFile(npmBucket,
-      indexLine(npmEntry('https://registry.npmjs.org/react', packumentCacheControl, nowMs)) + tarballLine + corruptLine
-        + removedLine + advisoryLine + indexLine(legacyEntry));
-    const npmLines = () => fs.readFileSync(npmBucket, 'utf8').split('\n').filter(Boolean);
-    const npmEntries = () => npmLines().map((line) => {
-      const [hash, json] = line.split('\t');
-      return { valid: sha1(json) === hash, entry: JSON.parse(json) };
+    const packumentEntries = {
+      maxAge: npmEntry('https://registry.npmjs.org/react', { ...json, 'cache-control': 'public, max-age=300' }, nowMs),
+      quoted: npmEntry('https://registry.npmjs.org/next', { ...json, 'cache-control': 'max-age="600"' }, nowMs),
+      expires: npmEntry('https://registry.npmjs.org/zod', { ...json, expires: new Date(nowMs + 300_000).toUTCString() }, nowMs),
+      heuristic: npmEntry('https://registry.npmjs.org/ms', { ...json, 'last-modified': new Date(nowMs - 10_000_000).toUTCString() },
+        nowMs),
+      // Behind a registry whose path happens to contain `/-/`.
+      prefixed: npmEntry('https://mirror.example/-/npm/@scope%2fpkg', { ...json, 'cache-control': 'max-age=300' }, nowMs),
+      // Written by a clock running ahead: the expired row still puts it in the past.
+      future: npmEntry('https://registry.npmjs.org/ahead', { ...json, 'cache-control': 'max-age=300' }, nowMs + 3_600_000),
+      // Index entry whose content is gone: cacache reads it as a miss.
+      missing: npmEntry('https://registry.npmjs.org/gone', { ...json, 'cache-control': 'max-age=300' }, nowMs, { stored: false }),
+    };
+    const writeNpmIndex = () => writeFile(npmBucket, Object.values(packumentEntries).map(indexLine).join('') + tarballLine
+      + urlTarballLine + corruptLine + removedLine + advisoryLine + indexLine(legacyEntry));
+    const npmEntries = () => fs.readFileSync(npmBucket, 'utf8').split('\n').filter(Boolean).map((line) => {
+      const [hash, body] = line.split('\t');
+      return { line: `\n${line}`, valid: sha1(body) === hash, entry: JSON.parse(body) };
     });
+    const npmByUrl = () => new Map(npmEntries().map((item) => [item.entry.metadata?.url ?? item.entry.key, item]));
     writeNpmIndex();
-    assert.deepEqual(expireDependencyMetadata('npm', expiryRoot, 7200), { metadata_entries_aged: 2, metadata_entries_skipped: 1 },
-      'only the line cacache would ignore counts as unrecognized');
-    const [expiredPackument] = npmEntries();
-    const expiredLegacy = npmEntries().at(-1);
-    assert.equal(expiredLegacy.valid, true);
-    assert.equal(expiredLegacy.entry.time, nowMs - 1000 - (300 + 7200) * 1000, 'a legacy entry expires by its own time');
-    assert.equal(expiredLegacy.entry.metadata.time, undefined);
-    assert.equal(expiredPackument.valid, true, 'a rewritten entry carries the hash cacache checks');
-    assert.equal(expiredPackument.entry.metadata.time, nowMs - (300 + 7200) * 1000, 'past max-age by the age');
-    assert.equal(expiredPackument.entry.time, nowMs + 3 - (300 + 7200) * 1000);
-    assert.equal(expiredPackument.entry.metadata.resHeaders.date, new Date(nowMs - (300 + 7200) * 1000).toUTCString());
-    assert.deepEqual(npmLines().slice(1, -1).map((line) => `\n${line}`), [tarballLine, corruptLine, removedLine, advisoryLine],
-      'tarballs, lines cacache ignores, removals and advisories stay as they were');
+    setMtime(npmBucket, nowSecs - 50);
+    assert.deepEqual(expireDependencyMetadata('npm', expiryRoot, 7200), { metadata_entries_aged: 7, metadata_entries_skipped: 1 },
+      'every packument with content counts; tarballs, a missing body and advisories do not; the corrupt line is unrecognized');
+    near(mtimeOf(npmBucket), nowSecs - 50, 'the expired row moves only the times inside the index');
+    const expired = npmByUrl();
+    const pastLifetime = (lifetimeSecs) => nowMs - (lifetimeSecs + 7200) * 1000;
+    for (const [name, lifetime] of [['react', 300], ['next', 600], ['zod', 300], ['ms', 1000]]) {
+      const { valid, entry } = expired.get(`https://registry.npmjs.org/${name}`);
+      assert.equal(valid, true, 'a rewritten entry carries the hash cacache checks');
+      assert.equal(entry.metadata.time, pastLifetime(lifetime), `${name} goes past its ${lifetime} s lifetime by the age`);
+    }
+    const zod = expired.get('https://registry.npmjs.org/zod').entry.metadata.resHeaders;
+    assert.equal(Date.parse(zod.expires) - Date.parse(zod.date), 300_000, 'Expires moves with Date, keeping the lifetime');
+    assert.equal(expired.get('https://registry.npmjs.org/ms').entry.metadata.resHeaders['last-modified'],
+      new Date(nowMs - 10_000_000).toUTCString(), 'Last-Modified stays, since npm sends it back to revalidate');
+    assert.equal(expired.get('https://mirror.example/-/npm/@scope%2fpkg').entry.metadata.time, pastLifetime(300));
+    near(expired.get('https://registry.npmjs.org/ahead').entry.metadata.time / 1000, pastLifetime(300) / 1000,
+      'a response dated ahead of now expires from now');
+    assert.equal(expired.get('https://registry.npmjs.org/@scope%2fvue').entry.time, nowMs - 1000 - (300 + 7200) * 1000,
+      'a legacy entry expires by its own time');
+    for (const line of [tarballLine, urlTarballLine, corruptLine, removedLine, advisoryLine]) {
+      assert.ok(npmEntries().some((item) => item.line === line), 'tarballs, ignored lines, removals and advisories stay as they were');
+    }
     writeNpmIndex();
+    setMtime(npmBucket, nowSecs - 50);
     const npmStale = ageDependencyCache('npm', expiryRoot, 7200);
-    assert.equal(npmStale.metadata_entries_aged, 2);
-    assert.equal(npmStale.metadata_entries_skipped, 1);
-    assert.equal(npmEntries()[4].entry.time, nowMs, 'advisories keep their time');
-    const staleEntries = npmEntries();
-    assert.deepEqual(staleEntries.slice(0, 2).map(({ valid, entry }) => [valid, entry.metadata.time]),
-      [[true, nowMs - 7_200_000], [true, nowMs - 7_200_000]], 'the stale row moves every response back, tarballs too');
-    writeNpmIndex('public');
-    assert.throws(() => expireDependencyMetadata('npm', expiryRoot, 7200), /no max-age/);
-    writeFile(npmBucket, tarballLine);
+    assert.equal(npmStale.metadata_entries_aged, 7);
+    near(mtimeOf(npmBucket), nowSecs - 50 - 7200, 'the rewritten bucket keeps its own time, moved back');
+    const stale = npmByUrl();
+    assert.equal(stale.get('https://registry.npmjs.org/react').entry.metadata.time, nowMs - 7_200_000);
+    assert.equal(stale.get('https://cdn.example/react.tgz').entry.metadata.time, nowMs - 7_200_000,
+      'the stale row moves every response back, tarballs too');
+    const staleZod = stale.get('https://registry.npmjs.org/zod').entry.metadata.resHeaders;
+    assert.equal(Date.parse(staleZod.expires) - Date.parse(staleZod.date), 300_000,
+      'a two-hour-old response keeps its five-minute lifetime, so npm sees it as expired');
+    assert.equal(stale.get('security-advisory:next-auth:abc').entry.time, nowMs, 'advisories keep their time');
+    writeFile(npmBucket, tarballLine + urlTarballLine);
     assert.throws(() => expireDependencyMetadata('npm', expiryRoot, 7200), PreparationError,
       'tarballs alone must not pass for expired metadata');
+    assert.equal(npmFreshnessLifetimeSecs({ 'cache-control': 'no-cache, max-age=300' }, nowMs), 0);
+    assert.equal(npmFreshnessLifetimeSecs({ 'cache-control': 'max-age=60, stale-while-revalidate=30' }, nowMs), 90);
+    assert.equal(npmFreshnessLifetimeSecs({ expires: '0', date: new Date(nowMs).toUTCString() }, nowMs), 0);
+    assert.equal(npmFreshnessLifetimeSecs({ 'cache-control': 'immutable' }, nowMs), 86_400);
+
+    const fileError = Object.assign(new Error("EPERM: operation not permitted, utime 'x'"), { code: 'EPERM' });
+    assert.throws(() => blockOnFileError('bun', 'stale-cache-warm', () => { throw fileError; }),
+      (error) => error instanceof PreparationError && /bun stale-cache-warm couldn't move its cache clocks: EPERM/.test(error.message),
+      'a file the harness can\u2019t retime blocks the cell instead of ending the run');
+    assert.throws(() => blockOnFileError('bun', 'stale-cache-warm', () => { throw new TypeError('bug'); }),
+      (error) => error instanceof TypeError, 'a harness bug still ends the run');
+    assert.deepEqual(blockOnFileError('bun', 'stale-cache-warm', () => ({ ok: true })), { ok: true });
 
     for (const scenario of CACHE_AGE_SCENARIOS) {
       for (const manager of ['lpm', 'lpm-monitor', 'bun', 'pnpm', 'npm']) {
