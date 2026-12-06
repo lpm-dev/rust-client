@@ -2509,7 +2509,7 @@ mod tests {
         .expect("read upgraded workspace union");
         assert_eq!(
             committed.as_lockfile().metadata.lockfile_version,
-            lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+            lpm_lockfile::LOCKFILE_VERSION,
         );
         for importer in importers {
             let projection = committed.project_importer(importer).unwrap();
