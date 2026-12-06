@@ -77,7 +77,7 @@ pub use self::public_npm::PublicNpmAccess;
 pub use self::second_factor::SecondFactorProof;
 pub use self::state::{
     AdaptiveDownloadedTarball, BufferedTarball, CompressedTarballSpoolReservation,
-    DownloadedTarball, FanOutStats, HttpClients, PackageMetadataFetchError,
+    DownloadedTarball, FanOutStats, HttpClients, MetadataFreshness, PackageMetadataFetchError,
     PackageMetadataFetchTimings, RegistryClient, TimedDirectResolution, TimedPackageMetadata,
     TimedPreferredMetadata, TimedPreferredResolution, TimedReleaseTimeMetadata,
 };

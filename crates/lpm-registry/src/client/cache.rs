@@ -344,6 +344,21 @@ impl OpenedMetadataCacheEntry {
             .filter(|remaining| *remaining <= self.header.fresh_for)
     }
 
+    /// Whether the registry last validated this entry no longer than
+    /// `window` ago. The entry's mtime is its expiry, so it was validated
+    /// `fresh_for` before that; an expiry further out than `fresh_for` from
+    /// now validates nothing.
+    pub(super) fn validated_within(&self, window: std::time::Duration) -> bool {
+        self.modified
+            .checked_sub(self.header.fresh_for)
+            .and_then(|validated_at| {
+                std::time::SystemTime::now()
+                    .duration_since(validated_at)
+                    .ok()
+            })
+            .is_some_and(|age| age <= window)
+    }
+
     /// The stored projection of this document, or else the decoded document.
     pub(super) fn resolve<T: serde::de::DeserializeOwned, P: MetadataProjection>(
         mut self,
@@ -1476,6 +1491,32 @@ impl RegistryClient {
         .await;
         tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
         result.ok().flatten()
+    }
+
+    /// [`Self::read_metadata_cache_resolution_async`] for an expired entry the
+    /// registry last validated no longer than `window` ago.
+    pub(super) async fn read_expired_metadata_cache_resolution_within_async<
+        T: serde::de::DeserializeOwned + Send + 'static,
+        P: MetadataProjection,
+    >(
+        &self,
+        key: &str,
+        window: std::time::Duration,
+    ) -> Option<CachedResolution<T, P>> {
+        let path = self.cache_path(key)?;
+        let mutation = self.metadata_cache_mutation(&path);
+        tokio::task::spawn_blocking(move || {
+            let content_revision = mutation
+                .content_revision
+                .load(std::sync::atomic::Ordering::Acquire);
+            let entry = open_metadata_cache_entry(&path)?;
+            (entry.remaining_freshness().is_none() && entry.validated_within(window))
+                .then(|| entry.resolve(&path, Arc::clone(&mutation), content_revision))
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Read the ETag and raw data bytes from a cached entry without

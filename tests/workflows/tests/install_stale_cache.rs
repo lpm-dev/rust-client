@@ -175,3 +175,49 @@ async fn stale_cache_install_revalidates_each_packument_once_and_a_fresh_cache_s
         "a fresh cache starts no wave"
     );
 }
+
+#[tokio::test]
+async fn release_age_install_reuses_its_direct_dependency_from_a_cache_validated_within_the_window()
+{
+    let mock = MockRegistry::start().await;
+    mount_chain(&mock).await;
+    let project = TempProject::empty(
+        r#"{"name":"release-age-cache","version":"1.0.0","dependencies":{"stale-wave-parent":"^1.0.0"},"lpm":{"minimumReleaseAge":86400}}"#,
+    );
+    install(&project, &mock);
+    let cold_lockfile = project.read_file("lpm.lock");
+
+    std::fs::remove_file(project.path().join("lpm.lock")).expect("remove the lockfile");
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+    expire_cache(&project.cache_dir());
+    mock.server().reset().await;
+    mount_chain(&mock).await;
+    let envelope = install(&project, &mock);
+
+    assert_eq!(project.read_file("lpm.lock"), cold_lockfile);
+    let requests = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("wiremock request log must be available");
+    let packument_requests = |name: &str| {
+        requests
+            .iter()
+            .filter(|request| request.url.path() == format!("/{name}"))
+            .count()
+    };
+    assert_eq!(
+        packument_requests("stale-wave-parent"),
+        0,
+        "a version missing from a document validated two hours ago is inside the one-day release age"
+    );
+    assert_eq!(
+        packument_requests("stale-wave-child"),
+        1,
+        "the default direct scope leaves transitive packages on the registry's lifetime"
+    );
+    assert_eq!(
+        envelope["timing"]["detail"]["resolve"]["metadata_fetch"]["release_age_cache_window"]["hit_count"],
+        1,
+    );
+}

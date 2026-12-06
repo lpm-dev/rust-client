@@ -466,6 +466,17 @@ impl From<TimedPreferredResolution<super::NoProjection>> for TimedPreferredMetad
     }
 }
 
+/// How old a cached metadata entry may be and still answer a lookup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetadataFreshness {
+    /// Only while the cache lifetime the registry granted lasts.
+    #[default]
+    Registry,
+    /// Also once that lifetime has passed, while the registry last validated
+    /// the entry no longer ago than this.
+    ValidatedWithin(std::time::Duration),
+}
+
 /// Direct npm package history answered by a document or by its stored projection.
 #[derive(Debug)]
 pub struct TimedDirectResolution<P> {
@@ -473,6 +484,10 @@ pub struct TimedDirectResolution<P> {
     /// Slot for writing or upgrading the cached projection bound to this document.
     pub projection_slot: Option<super::ProjectionSlot>,
     pub timings: PackageMetadataFetchTimings,
+    /// The answer is an expired cache entry accepted under
+    /// [`MetadataFreshness::ValidatedWithin`], not one the registry vouches
+    /// for now.
+    pub expired_within_window: bool,
 }
 
 #[derive(Debug)]

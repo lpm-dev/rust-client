@@ -774,6 +774,7 @@ impl RegistryClient {
         &self,
         name: &str,
         access: PublicNpmAccess<'_>,
+        freshness: MetadataFreshness,
     ) -> Result<TimedDirectResolution<P>, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_direct_metadata_cache_key(name, access);
@@ -792,6 +793,7 @@ impl RegistryClient {
                 metadata: hit.0,
                 projection_slot: hit.1,
                 timings,
+                expired_within_window: false,
             });
         }
         if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
@@ -807,6 +809,23 @@ impl RegistryClient {
                 },
                 projection_slot: None,
                 timings,
+                expired_within_window: false,
+            });
+        }
+        if let MetadataFreshness::ValidatedWithin(window) = freshness
+            && let Some(hit) = self
+                .read_expired_direct_complete_resolution::<P>(name, &cache_key, window)
+                .await
+        {
+            timings.cache_read_ms = cache_read_start.elapsed().as_millis();
+            timings.cache_hit = true;
+            crate::timing::record_metadata_cache_hit();
+            crate::timing::record_metadata_expired_within_window_hit();
+            return Ok(TimedDirectResolution {
+                metadata: hit.0,
+                projection_slot: hit.1,
+                timings,
+                expired_within_window: true,
             });
         }
         timings.cache_read_ms = cache_read_start.elapsed().as_millis();
@@ -826,6 +845,7 @@ impl RegistryClient {
                 metadata: hit.0,
                 projection_slot: hit.1,
                 timings,
+                expired_within_window: false,
             });
         }
         if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
@@ -842,6 +862,7 @@ impl RegistryClient {
                 },
                 projection_slot: None,
                 timings,
+                expired_within_window: false,
             });
         }
         timings.cache_read_ms = timings
@@ -925,6 +946,7 @@ impl RegistryClient {
                     metadata,
                     projection_slot,
                     timings,
+                    expired_within_window: false,
                 }));
             }
             timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
@@ -1002,6 +1024,7 @@ impl RegistryClient {
             },
             projection_slot,
             timings,
+            expired_within_window: false,
         }))
     }
 
@@ -1010,11 +1033,34 @@ impl RegistryClient {
         name: &str,
         key: &str,
     ) -> Option<(ResolutionMetadata<P>, Option<ProjectionSlot>)> {
-        match self
+        let cached = self
             .read_metadata_cache_resolution_async::<resolver_cache::ResolverMetadata, P>(key)
-            .await?
-            .value
-        {
+            .await?;
+        Self::direct_complete_resolution(name, cached.value)
+    }
+
+    /// [`Self::read_direct_complete_resolution`] for an expired entry the
+    /// registry last validated no longer than `window` ago.
+    async fn read_expired_direct_complete_resolution<P: MetadataProjection>(
+        &self,
+        name: &str,
+        key: &str,
+        window: std::time::Duration,
+    ) -> Option<(ResolutionMetadata<P>, Option<ProjectionSlot>)> {
+        let cached = self
+            .read_expired_metadata_cache_resolution_within_async::<
+                resolver_cache::ResolverMetadata,
+                P,
+            >(key, window)
+            .await?;
+        Self::direct_complete_resolution(name, cached)
+    }
+
+    fn direct_complete_resolution<P: MetadataProjection>(
+        name: &str,
+        cached: CachedResolution<resolver_cache::ResolverMetadata, P>,
+    ) -> Option<(ResolutionMetadata<P>, Option<ProjectionSlot>)> {
+        match cached {
             CachedResolution::Projected {
                 value,
                 facts,
@@ -1322,6 +1368,161 @@ mod tests {
         assert!(parsed.versions_complete);
         assert!(parsed.metadata.versions.is_empty());
     }
+    /// Fetch `pkg`'s abbreviated document once so it is cached with a
+    /// five-minute lifetime, then move its last validation `validated_ago`
+    /// into the past (negative means into the future). Returns a client with
+    /// empty in-memory caches.
+    async fn cache_direct_document_validated(
+        server: &wiremock::MockServer,
+        cache: &std::path::Path,
+        validated_ago: i64,
+    ) -> RegistryClient {
+        preferred_test_client(server, cache)
+            .await
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .expect("the first fetch caches the document");
+        let now = std::time::SystemTime::now();
+        let lifetime = std::time::Duration::from_secs(300);
+        let expiry = if validated_ago >= 0 {
+            now - std::time::Duration::from_secs(validated_ago.unsigned_abs()) + lifetime
+        } else {
+            now + std::time::Duration::from_secs(validated_ago.unsigned_abs()) + lifetime
+        };
+        let mut dirs = vec![cache.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| {
+                            file.set_times(std::fs::FileTimes::new().set_modified(expiry))
+                        })
+                        .unwrap();
+                }
+            }
+        }
+        preferred_test_client(server, cache).await
+    }
+
+    async fn mount_cacheable_history(server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(history())
+                    .insert_header("etag", "\"pkg-1\"")
+                    .insert_header("Cache-Control", "max-age=300"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn requests_for_pkg(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/pkg")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn an_expired_direct_document_validated_within_the_window_answers_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 2 * 3600).await;
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::ValidatedWithin(std::time::Duration::from_secs(24 * 3600)),
+            )
+            .await
+            .unwrap();
+
+        assert!(resolved.expired_within_window);
+        assert!(resolved.timings.cache_hit);
+        assert_eq!(
+            requests_for_pkg(&server).await,
+            1,
+            "only the first fetch reached the registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_direct_document_validated_before_the_window_goes_back_to_the_registry() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 2 * 3600).await;
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::ValidatedWithin(std::time::Duration::from_secs(3600)),
+            )
+            .await
+            .unwrap();
+
+        assert!(!resolved.expired_within_window);
+        assert_eq!(requests_for_pkg(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn registry_freshness_never_answers_from_an_expired_direct_document() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 2 * 3600).await;
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .unwrap();
+
+        assert!(!resolved.expired_within_window);
+        assert_eq!(requests_for_pkg(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_direct_document_whose_expiry_lies_beyond_its_lifetime_validates_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), -2 * 24 * 3600).await;
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::ValidatedWithin(std::time::Duration::from_secs(24 * 3600)),
+            )
+            .await
+            .unwrap();
+
+        assert!(!resolved.expired_within_window);
+        assert_eq!(requests_for_pkg(&server).await, 2);
+    }
+
     pub(super) async fn preferred_test_client(
         server: &wiremock::MockServer,
         cache: &std::path::Path,

@@ -55,6 +55,20 @@ pub(crate) fn activate_workspace_fallback(
     Some(fallback)
 }
 
+/// A merge can still lack recently published versions unless one side is a
+/// complete version list the registry vouches for now.
+fn merged_expired_within_release_age_window(
+    existing: &CachedPackageInfo,
+    incoming: &CachedPackageInfo,
+) -> bool {
+    let current_and_complete = |info: &CachedPackageInfo| {
+        !info.expired_within_release_age_window && info.versions_complete
+    };
+    (existing.expired_within_release_age_window || incoming.expired_within_release_age_window)
+        && !current_and_complete(existing)
+        && !current_and_complete(incoming)
+}
+
 pub(crate) fn merge_cached_package_info(
     existing: &CachedPackageInfo,
     incoming: &CachedPackageInfo,
@@ -137,6 +151,8 @@ pub(crate) fn merge_cached_package_info(
                 release_metadata_complete || merged.has_complete_release_records();
             merged.latest_version_hint = latest_version_hint;
             merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
+            merged.expired_within_release_age_window =
+                merged_expired_within_release_age_window(existing, incoming);
             return merged;
         }
     }
@@ -213,6 +229,8 @@ pub(crate) fn merge_cached_package_info(
     merged.release_metadata_complete |= release_metadata_complete;
     merged.latest_version_hint = latest_version_hint;
     merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
+    merged.expired_within_release_age_window =
+        merged_expired_within_release_age_window(existing, incoming);
     merged
 }
 
@@ -772,6 +790,40 @@ mod preferred_provenance_tests {
         }))
         .unwrap();
         super::super::parse::parse_owned_partial_metadata_to_cache_info(metadata)
+    }
+
+    fn complete_history(versions: &[&str]) -> CachedPackageInfo {
+        let versions: serde_json::Map<_, _> = versions
+            .iter()
+            .map(|version| {
+                (
+                    (*version).to_string(),
+                    serde_json::json!({ "name": "pkg", "version": version }),
+                )
+            })
+            .collect();
+        let metadata = serde_json::from_value(serde_json::json!({
+            "name": "pkg", "dist-tags": { "latest": "1.0.0" }, "versions": versions
+        }))
+        .unwrap();
+        super::super::parse::parse_owned_metadata_to_cache_info(metadata)
+    }
+
+    #[test]
+    fn a_merge_keeps_the_release_age_window_mark_until_a_current_complete_list_joins() {
+        let mut kept = complete_history(&["1.0.0"]);
+        kept.expired_within_release_age_window = true;
+        let current = complete_history(&["1.0.0", "2.0.0"]);
+        let mut current_partial = partial("2.0.0");
+        current_partial.versions_complete = false;
+
+        assert!(!merge_cached_package_info(&kept, &current).expired_within_release_age_window);
+        assert!(!merge_cached_package_info(&current, &kept).expired_within_release_age_window);
+        assert!(
+            merge_cached_package_info(&kept, &current_partial).expired_within_release_age_window,
+            "a partial list can't vouch for versions outside what it covers"
+        );
+        assert!(merge_cached_package_info(&kept, &kept.clone()).expired_within_release_age_window);
     }
 
     #[test]

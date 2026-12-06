@@ -77,6 +77,10 @@ pub struct CachedPackageInfo {
     platform: Arc<PlatformOverlay>,
     trust: Arc<[TrustRecord]>,
     trust_timeline: TrustTimeline,
+    /// Read from an expired cache entry that a release-age window accepted,
+    /// so its version list can lack versions published since the registry
+    /// last validated it. Only consumers granting the same window may use it.
+    pub(crate) expired_within_release_age_window: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -519,6 +523,7 @@ impl CachedPackageInfo {
             platform: Arc::new(PlatformOverlay::default()),
             trust: Arc::from([]),
             trust_timeline: TrustTimeline::default(),
+            expired_within_release_age_window: false,
         }
     }
 
@@ -1668,6 +1673,7 @@ impl ManifestCacheBuilder {
             platform,
             trust,
             trust_timeline,
+            expired_within_release_age_window: false,
         }
     }
 }

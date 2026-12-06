@@ -386,6 +386,14 @@ pub fn record_stale_revalidation_prefetch() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// An expired cache entry answered a lookup because the registry validated
+/// it within the caller's window.
+pub fn record_metadata_expired_within_window_hit() {
+    metadata_fetch_detail()
+        .expired_within_window_hit_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn record_exact_document_policy_bypass() {
     metadata_fetch_detail()
         .exact_document_policy_bypass_count
@@ -618,6 +626,7 @@ struct MetadataFetchDetailCounters {
     route_unknown_count: AtomicU64,
     stale_revalidation_expired_view_count: AtomicU64,
     stale_revalidation_prefetch_count: AtomicU64,
+    expired_within_window_hit_count: AtomicU64,
     total_sum_ms: AtomicU64,
     total_max_ms: AtomicU64,
     raw_fetch_sum_ms: AtomicU64,
@@ -693,6 +702,8 @@ impl MetadataFetchDetailCounters {
         self.stale_revalidation_expired_view_count
             .store(0, Ordering::Relaxed);
         self.stale_revalidation_prefetch_count
+            .store(0, Ordering::Relaxed);
+        self.expired_within_window_hit_count
             .store(0, Ordering::Relaxed);
         self.total_sum_ms.store(0, Ordering::Relaxed);
         self.total_max_ms.store(0, Ordering::Relaxed);
@@ -1012,6 +1023,9 @@ impl MetadataFetchDetailCounters {
             stale_revalidation_prefetch_count: self
                 .stale_revalidation_prefetch_count
                 .load(Ordering::Relaxed),
+            expired_within_window_hit_count: self
+                .expired_within_window_hit_count
+                .load(Ordering::Relaxed),
             attribution: MetadataFetchAttributionSnapshot {
                 total_sum_ms: self.total_sum_ms.load(Ordering::Relaxed),
                 total_max_ms: self.total_max_ms.load(Ordering::Relaxed),
@@ -1160,6 +1174,9 @@ pub struct MetadataFetchDetailSnapshot {
     pub stale_revalidation_expired_view_count: u64,
     /// Revalidations the stale-cache wave started ahead of demand.
     pub stale_revalidation_prefetch_count: u64,
+    /// Expired cache entries that answered because the registry validated
+    /// them within the caller's window.
+    pub expired_within_window_hit_count: u64,
     pub attribution: MetadataFetchAttributionSnapshot,
     pub exact_documents: ExactDocumentSnapshot,
     pub top_slow_packages: MetadataFetchSlowSnapshot,

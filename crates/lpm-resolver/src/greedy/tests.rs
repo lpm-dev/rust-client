@@ -9508,6 +9508,162 @@ async fn stale_cache_wave_failure_leaves_demand_to_fetch_on_its_own() {
     drop(arrivals);
 }
 
+/// Resolve `root` (depending on `child` with `range`) under `policy` so the
+/// cache holds what that policy reads, expire the cache two hours ago, and
+/// leave the registry serving both packages again.
+async fn cache_pair_under_policy_then_expire(
+    server: &wiremock::MockServer,
+    cache: &std::path::Path,
+    (root, child, range): (&str, &str, &str),
+    policy: &ResolverPolicy,
+) {
+    let root_document = single_version_packument(root, &[(child, range)]);
+    let child_document = single_version_packument(child, &[]);
+    mount_packument(server, root, &root_document, "\"root-1\"").await;
+    mount_packument(server, child, &child_document, "\"child-1\"").await;
+    resolve_with_cache_options(server, cache, root, 8, OverrideSet::empty(), policy.clone()).await;
+    expire_metadata_cache(cache);
+    server.reset().await;
+    mount_packument(server, root, &root_document, "\"root-1\"").await;
+    mount_packument(server, child, &child_document, "\"child-1\"").await;
+}
+
+async fn packument_requests(server: &wiremock::MockServer, name: &str) -> usize {
+    let path = format!("/{name}");
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == path)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_resolves_from_a_cache_the_registry_validated_within_its_window_without_requests()
+ {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_900_000_000, TrustPolicyMode::Off);
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("window-root", "window-child", "^1.0.0"),
+        &policy,
+    )
+    .await;
+
+    let resolved = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "window-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(resolved, ["window-child@1.0.0", "window-root@1.0.0"]);
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "a version missing from documents validated two hours ago would be inside a one-day release age"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_revalidates_a_cache_the_registry_validated_before_its_window() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = ResolverPolicy::with_cutoff_unix(3_600, 1_900_000_000, TrustPolicyMode::Off);
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("hour-root", "hour-child", "^1.0.0"),
+        &policy,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "hour-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(packument_requests(&server, "hour-root").await, 1);
+    assert_eq!(packument_requests(&server, "hour-child").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_release_age_keeps_transitive_packages_on_the_registry_lifetime() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = ResolverPolicy::with_cutoff_unix_and_release_age_packages(
+        86_400,
+        1_900_000_000,
+        TrustPolicyMode::Off,
+        [CanonicalKey::npm("scoped-root")],
+    );
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("scoped-root", "scoped-child", "^1.0.0"),
+        &policy,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "scoped-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(packument_requests(&server, "scoped-root").await, 0);
+    assert_eq!(
+        packument_requests(&server, "scoped-child").await,
+        1,
+        "the release age doesn't cover a transitive package, so neither does its window"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dist_tag_never_resolves_against_a_document_the_release_age_window_kept() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_900_000_000, TrustPolicyMode::Off);
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("tagging-root", "tagged-child", "latest"),
+        &policy,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "tagging-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(packument_requests(&server, "tagging-root").await, 0);
+    assert_eq!(
+        packument_requests(&server, "tagged-child").await,
+        1,
+        "dist-tags move without any version aging, so a tag asks the registry"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_cache_wave_leaves_release_age_packages_to_demand() {
     let server = wiremock::MockServer::start().await;
