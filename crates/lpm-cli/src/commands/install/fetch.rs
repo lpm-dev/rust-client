@@ -20,13 +20,15 @@ pub(super) struct FetchExtractCapacity {
 }
 
 /// Ordinary extracts waiting for a permit. A large stream's supplemental
-/// permits only reserve capacity while the stream mostly waits on the
-/// network, so it takes none while an ordinary extract waits and gives back
-/// the ones it holds as soon as one starts waiting.
+/// permits reserve capacity for its own decoder and writers, which mostly wait
+/// on the network, so the stream takes none while an ordinary extract waits,
+/// gives back the ones it holds as soon as one starts waiting, and takes them
+/// again once none does.
 #[derive(Default)]
 pub(super) struct ExtractContention {
     waiting: std::sync::atomic::AtomicUsize,
     started: tokio::sync::Notify,
+    cleared: tokio::sync::Notify,
 }
 
 /// Registers one ordinary extract as waiting until dropped.
@@ -34,9 +36,13 @@ pub(super) struct WaitingExtract(Arc<ExtractContention>);
 
 impl ExtractContention {
     pub(super) fn waiting(self: &Arc<Self>) -> WaitingExtract {
-        self.waiting
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.started.notify_waiters();
+        if self
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            == 0
+        {
+            self.started.notify_waiters();
+        }
         WaitingExtract(Arc::clone(self))
     }
 
@@ -53,13 +59,28 @@ impl ExtractContention {
             started.await;
         }
     }
+
+    /// Resolves once no ordinary extract is waiting, at once if none is.
+    async fn cleared(&self) {
+        let cleared = self.cleared.notified();
+        tokio::pin!(cleared);
+        cleared.as_mut().enable();
+        if self.is_contended() {
+            cleared.await;
+        }
+    }
 }
 
 impl Drop for WaitingExtract {
     fn drop(&mut self) {
-        self.0
+        if self
+            .0
             .waiting
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.cleared.notify_waiters();
+        }
     }
 }
 
@@ -85,6 +106,18 @@ impl FetchExtractCapacity {
             #[cfg(test)]
             worker_gate: None,
         }
+    }
+
+    /// Capacity whose ready files always queue through the admission queue,
+    /// whatever `LPM_INTERNAL_READY_FILE_ADMISSION` says.
+    #[cfg(test)]
+    fn with_ready_file_admission(permits: usize) -> Self {
+        let mut capacity = Self::new(permits);
+        capacity.ready_files = Some(Arc::new(ReadyFileAdmission::new(
+            Arc::clone(&capacity.semaphore),
+            Arc::clone(&capacity.contention),
+        )));
+        capacity
     }
 
     #[cfg(test)]
@@ -395,10 +428,11 @@ async fn acquire_v2_streaming_extract_admission(
         .map_err(|_| LpmError::Internal("fetch extract limiter closed unexpectedly".into()))?;
     let wait_ms = wait_start.elapsed().as_millis();
     let lease_started_at = std::time::Instant::now();
+    let supplemental_wanted = requested_weight.min(limiter.permits).saturating_sub(1);
     let supplemental_requested = if limiter.contention.is_contended() {
         0
     } else {
-        requested_weight.min(limiter.permits).saturating_sub(1)
+        supplemental_wanted
     };
     let supplemental_permit = if supplemental_requested == 0 {
         None
@@ -424,7 +458,7 @@ async fn acquire_v2_streaming_extract_admission(
         .as_ref()
         .map_or(0, |supplemental| supplemental.permit.num_permits());
     let acquired_weight = 1 + initial_supplemental;
-    let missing_supplemental = supplemental_requested.saturating_sub(initial_supplemental);
+    let missing_supplemental = supplemental_wanted.saturating_sub(initial_supplemental);
     Ok(V2StreamingExtractAdmission {
         base_permit: Some(base_permit),
         supplemental_permit,
@@ -436,103 +470,116 @@ async fn acquire_v2_streaming_extract_admission(
     })
 }
 
+/// What a large stream's supplemental extract permits did while it ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SupplementalLease {
+    /// The lease ran out while the stream held supplemental permits.
+    expired: bool,
+    /// How long the stream held at least one supplemental permit, in total.
+    hold_ms: u128,
+    /// The most supplemental permits gained after admission at any one time.
+    upgraded: usize,
+    /// How often it gave its permits back to waiting extracts.
+    yields: usize,
+}
+
+/// Await a large stream's extract task while it holds supplemental permits:
+/// it takes free ones up to its weight, gives them all back whenever an
+/// ordinary extract waits, takes them again once none does, and drops them
+/// for good when the lease ends.
 async fn await_v2_streaming_extract_task<T>(
     mut task: tokio::task::JoinHandle<T>,
     supplemental_permit: Option<LeasedExtractPermit>,
     limiter: FetchExtractLimiter,
-    mut missing_supplemental: usize,
+    missing_supplemental: usize,
     lease_started_at: std::time::Instant,
     lease: std::time::Duration,
-) -> (Result<T, tokio::task::JoinError>, bool, u128, usize) {
-    let mut held_permits: Vec<tokio::sync::OwnedSemaphorePermit> =
-        Vec::with_capacity(missing_supplemental.saturating_add(1));
-    let mut hold_started_at = supplemental_permit.as_ref().map(|p| p.acquired_at);
-    if let Some(initial) = supplemental_permit {
-        held_permits.push(initial.permit);
-    }
-    let semaphore = limiter
+) -> (Result<T, tokio::task::JoinError>, SupplementalLease) {
+    let mut outcome = SupplementalLease::default();
+    let initial = supplemental_permit
         .as_ref()
-        .map(|limiter| Arc::clone(&limiter.semaphore));
-    if held_permits.is_empty() && (missing_supplemental == 0 || semaphore.is_none()) {
-        return (task.await, false, 0, 0);
-    }
-    let contention = limiter
-        .as_ref()
-        .map(|limiter| Arc::clone(&limiter.contention));
-    let contended = async {
-        match &contention {
-            Some(contention) => contention.contended().await,
-            None => std::future::pending().await,
-        }
+        .map_or(0, |supplemental| supplemental.permit.num_permits());
+    let wanted = initial.saturating_add(missing_supplemental);
+    let Some(limiter) = limiter.filter(|_| wanted > 0) else {
+        return (task.await, outcome);
     };
-    tokio::pin!(contended);
+    let mut held: Vec<tokio::sync::OwnedSemaphorePermit> =
+        Vec::with_capacity(missing_supplemental.saturating_add(1));
+    let mut held_count = 0usize;
+    let mut hold_started_at = None;
+    if let Some(supplemental) = supplemental_permit {
+        hold_started_at = Some(supplemental.acquired_at);
+        held_count = initial;
+        held.push(supplemental.permit);
+    }
     let deadline =
         tokio::time::sleep_until(tokio::time::Instant::from_std(lease_started_at + lease));
     tokio::pin!(deadline);
-    let mut upgraded_count = 0usize;
-    let mut lease_expired = false;
-    let mut yielded = false;
+    let release = |held: &mut Vec<tokio::sync::OwnedSemaphorePermit>,
+                   held_count: &mut usize,
+                   hold_started_at: &mut Option<std::time::Instant>,
+                   outcome: &mut SupplementalLease| {
+        held.clear();
+        *held_count = 0;
+        if let Some(started) = hold_started_at.take() {
+            outcome.hold_ms = outcome
+                .hold_ms
+                .saturating_add(started.elapsed().as_millis());
+        }
+    };
 
-    if let Some(semaphore) = semaphore {
-        while missing_supplemental > 0 {
-            let acquire = Arc::clone(&semaphore).acquire_owned();
+    enum Step<T> {
+        Finished(Result<T, tokio::task::JoinError>),
+        Yielded,
+        LeaseOver,
+    }
+    loop {
+        // Every exit leaves this block first, so a queued upgrade is dropped
+        // before the task is awaited and never swallows a permit freed later.
+        let step = loop {
+            let wants_more = held_count < wanted;
+            let acquire = Arc::clone(&limiter.semaphore).acquire_owned();
             tokio::pin!(acquire);
             tokio::select! {
                 biased;
-                result = &mut task => {
-                    let hold_ms = hold_started_at.map_or(0, |started| started.elapsed().as_millis());
-                    drop(held_permits);
-                    return (result, false, hold_ms, upgraded_count);
-                }
-                () = &mut contended => {
-                    yielded = true;
-                    break;
+                result = &mut task => break Step::Finished(result),
+                () = limiter.contention.contended() => {
+                    if held_count > 0 {
+                        outcome.yields += 1;
+                    }
+                    break Step::Yielded;
                 }
                 () = &mut deadline => {
-                    lease_expired = !held_permits.is_empty();
-                    break;
+                    outcome.expired = held_count > 0;
+                    break Step::LeaseOver;
                 }
-                acquired = &mut acquire => {
-                    match acquired {
-                        Ok(extra) => {
-                            hold_started_at.get_or_insert_with(std::time::Instant::now);
-                            held_permits.push(extra);
-                            missing_supplemental -= 1;
-                            upgraded_count += 1;
-                        }
-                        Err(_) => break,
-                    }
+                acquired = &mut acquire, if wants_more => {
+                    let Ok(extra) = acquired else {
+                        break Step::LeaseOver;
+                    };
+                    hold_started_at.get_or_insert_with(std::time::Instant::now);
+                    held.push(extra);
+                    held_count += 1;
+                    outcome.upgraded = outcome.upgraded.max(held_count.saturating_sub(initial));
                 }
             }
+        };
+        release(
+            &mut held,
+            &mut held_count,
+            &mut hold_started_at,
+            &mut outcome,
+        );
+        match step {
+            Step::Finished(result) => return (result, outcome),
+            Step::LeaseOver => return (task.await, outcome),
+            Step::Yielded => {}
         }
-    }
-
-    if lease_expired || yielded {
-        let hold_ms = hold_started_at.map_or(0, |started| started.elapsed().as_millis());
-        drop(held_permits);
-        return (task.await, lease_expired, hold_ms, upgraded_count);
-    }
-
-    if held_permits.is_empty() {
-        return (task.await, false, 0, upgraded_count);
-    }
-
-    tokio::select! {
-        biased;
-        result = &mut task => {
-            let hold_ms = hold_started_at.map_or(0, |started| started.elapsed().as_millis());
-            drop(held_permits);
-            (result, false, hold_ms, upgraded_count)
-        }
-        () = &mut contended => {
-            let hold_ms = hold_started_at.map_or(0, |started| started.elapsed().as_millis());
-            drop(held_permits);
-            (task.await, false, hold_ms, upgraded_count)
-        }
-        () = &mut deadline => {
-            let hold_ms = hold_started_at.map_or(0, |started| started.elapsed().as_millis());
-            drop(held_permits);
-            (task.await, true, hold_ms, upgraded_count)
+        tokio::select! {
+            biased;
+            result = &mut task => return (result, outcome),
+            () = &mut deadline => return (task.await, outcome),
+            () = limiter.contention.cleared() => {}
         }
     }
 }
@@ -3210,7 +3257,7 @@ mod tests {
         let mut capacity = FetchExtractCapacity::with_semaphore(semaphore.clone(), 1);
         capacity.ready_files = Some(Arc::new(ReadyFileAdmission::new(
             semaphore.clone(),
-            Arc::default(),
+            Arc::clone(&capacity.contention),
         )));
         let limiter = Some(Arc::new(capacity));
         let downloads = Arc::new(Semaphore::new(2));
@@ -3476,7 +3523,7 @@ mod tests {
         weight: usize,
     ) -> (
         Arc<tokio::sync::Notify>,
-        tokio::task::JoinHandle<(Result<usize, tokio::task::JoinError>, bool, u128, usize)>,
+        tokio::task::JoinHandle<(Result<usize, tokio::task::JoinError>, SupplementalLease)>,
     ) {
         let admission = acquire_v2_streaming_extract_admission(limiter, weight)
             .await
@@ -3502,7 +3549,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_large_streams_leave_ready_file_extracts_admissible_on_a_four_permit_pool() {
-        let limiter = Some(fetch_extract_limiter_with_permits(4));
+        let limiter = Some(Arc::new(FetchExtractCapacity::with_ready_file_admission(4)));
         let (finish_first, first) = pending_stream(&limiter, 2).await;
         let (finish_second, second) = pending_stream(&limiter, 2).await;
 
@@ -3557,9 +3604,158 @@ mod tests {
             .unwrap();
 
         assert_eq!(admission.acquired_weight, 1);
-        assert_eq!(admission.missing_supplemental, 0);
+        assert_eq!(
+            admission.missing_supplemental, 1,
+            "the stream takes it once no ordinary extract waits"
+        );
         drop(waiting_extract);
         drop(admission);
+        assert_eq!(semaphore.available_permits(), 4);
+    }
+
+    /// Wait until `semaphore` has `permits` free.
+    async fn until_available(semaphore: &tokio::sync::Semaphore, permits: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while semaphore.available_permits() != permits {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {permits} free permits, found {}",
+                semaphore.available_permits()
+            )
+        });
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_extract_takes_the_permit_a_stream_holds_while_still_upgrading() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let peers = Arc::clone(&semaphore).acquire_many_owned(2).await.unwrap();
+        let limiter = Some(fetch_extract_limiter_with_semaphore(
+            Arc::clone(&semaphore),
+            4,
+        ));
+        let (finish, stream) = pending_stream(&limiter, 3).await;
+        until_available(&semaphore, 0).await;
+
+        let ordinary = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            acquire_fetch_extract_permit(&limiter),
+        )
+        .await
+        .expect("a stream that still wants permits must give back the one it holds")
+        .unwrap();
+
+        drop(ordinary);
+        drop(peers);
+        finish.notify_one();
+        let (result, lease) = stream.await.unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert!(!lease.expired);
+        assert_eq!(lease.yields, 1);
+        assert_eq!(semaphore.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_stream_takes_its_permits_again_once_no_ordinary_extract_waits() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let peers = Arc::clone(&semaphore).acquire_many_owned(3).await.unwrap();
+        let limiter = Some(fetch_extract_limiter_with_semaphore(
+            Arc::clone(&semaphore),
+            4,
+        ));
+        let (finish, stream) = pending_stream(&limiter, 3).await;
+        until_available(&semaphore, 0).await;
+
+        let ordinary = tokio::spawn({
+            let limiter = limiter.clone();
+            async move { acquire_fetch_extract_permit(&limiter).await }
+        });
+        let contention = Arc::clone(&limiter.as_ref().unwrap().contention);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !contention.is_contended() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the ordinary extract waits on the full pool");
+        drop(peers);
+        let ordinary = tokio::time::timeout(std::time::Duration::from_secs(5), ordinary)
+            .await
+            .expect("the waiting extract gets a freed permit before the stream")
+            .unwrap()
+            .unwrap();
+        drop(ordinary);
+        // Base + 2 supplemental: the stream has its full weight again.
+        until_available(&semaphore, 1).await;
+
+        finish.notify_one();
+        let (result, lease) = stream.await.unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(lease.upgraded, 2);
+        assert_eq!(semaphore.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_extract_stops_counting_as_waiting() {
+        let limiter = Some(Arc::new(FetchExtractCapacity::with_ready_file_admission(1)));
+        let capacity = limiter.as_ref().unwrap();
+        let full = Arc::clone(&capacity.semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let patience = std::time::Duration::from_millis(20);
+
+        let ordinary = tokio::time::timeout(patience, acquire_fetch_extract_permit(&limiter)).await;
+        assert!(ordinary.is_err(), "the pool is full, so the extract waits");
+        assert!(
+            !capacity.contention.is_contended(),
+            "a cancelled extract must not keep streams yielding"
+        );
+
+        let ready_file = tokio::time::timeout(
+            patience,
+            acquire_ready_file_extract_permit(&limiter, None, true),
+        )
+        .await;
+        assert!(
+            ready_file.is_err(),
+            "the pool is full, so the ready file waits"
+        );
+        assert!(
+            !capacity.contention.is_contended(),
+            "a cancelled ready file must not keep streams yielding"
+        );
+        drop(full);
+    }
+
+    #[tokio::test]
+    async fn a_large_ready_file_makes_streams_yield_like_any_waiting_extract() {
+        let limiter = Some(Arc::new(FetchExtractCapacity::with_ready_file_admission(4)));
+        let semaphore = Arc::clone(&limiter.as_ref().unwrap().semaphore);
+        let (finish_first, first) = pending_stream(&limiter, 2).await;
+        let (finish_second, second) = pending_stream(&limiter, 2).await;
+        until_available(&semaphore, 0).await;
+
+        let large = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            acquire_ready_file_extract_permit(
+                &limiter,
+                std::num::NonZeroU64::new(LARGE_V2_STREAMING_OBJECT_BYTES),
+                true,
+            ),
+        )
+        .await
+        .expect("a large ready file must not wait for network-bound streams")
+        .unwrap();
+
+        drop(large);
+        finish_first.notify_one();
+        finish_second.notify_one();
+        let yields = first.await.unwrap().1.yields + second.await.unwrap().1.yields;
+        assert!(yields >= 1);
         assert_eq!(semaphore.available_permits(), 4);
     }
 
@@ -3632,7 +3828,12 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         assert_eq!(semaphore.available_permits(), 3);
         release_task.notify_one();
-        let (_, expired, hold_ms, _) = leased.await.unwrap();
+        let (
+            _,
+            SupplementalLease {
+                expired, hold_ms, ..
+            },
+        ) = leased.await.unwrap();
         assert!(expired);
         assert!(hold_ms >= 20);
         drop(base_permit);
@@ -3652,7 +3853,7 @@ mod tests {
         let base_permit = admission.base_permit;
         let task = tokio::spawn(async { 7 });
 
-        let (result, expired, _, _) = await_v2_streaming_extract_task(
+        let (result, SupplementalLease { expired, .. }) = await_v2_streaming_extract_task(
             task,
             admission.supplemental_permit,
             limiter.clone(),
@@ -3682,7 +3883,7 @@ mod tests {
         let base_permit = admission.base_permit;
         let task = tokio::spawn(async { panic!("streaming task panic fixture") });
 
-        let (result, expired, _, _) = await_v2_streaming_extract_task(
+        let (result, SupplementalLease { expired, .. }) = await_v2_streaming_extract_task(
             task,
             admission.supplemental_permit,
             limiter.clone(),
@@ -3726,7 +3927,12 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         assert_eq!(semaphore.available_permits(), 3);
         release_task.notify_one();
-        let (_, expired, hold_ms, _) = leased.await.unwrap();
+        let (
+            _,
+            SupplementalLease {
+                expired, hold_ms, ..
+            },
+        ) = leased.await.unwrap();
 
         assert!(expired);
         assert!(hold_ms >= 40);
@@ -3781,7 +3987,14 @@ mod tests {
             observed_zero
         });
 
-        let (result, lease_expired, _, upgraded) = await_v2_streaming_extract_task(
+        let (
+            result,
+            SupplementalLease {
+                expired: lease_expired,
+                upgraded,
+                ..
+            },
+        ) = await_v2_streaming_extract_task(
             task,
             admission.supplemental_permit,
             limiter.clone(),
@@ -3852,7 +4065,14 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 2);
 
         finish_task.notify_one();
-        let (result, lease_expired, _, upgraded) = leased.await.unwrap();
+        let (
+            result,
+            SupplementalLease {
+                expired: lease_expired,
+                upgraded,
+                ..
+            },
+        ) = leased.await.unwrap();
         assert_eq!(result.unwrap(), 7);
         assert!(lease_expired);
         assert_eq!(upgraded, 0);
@@ -3890,7 +4110,15 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(semaphore.available_permits(), 1);
         finish_task.notify_one();
-        let (result, lease_expired, hold_ms, upgraded) = leased.await.unwrap();
+        let (
+            result,
+            SupplementalLease {
+                expired: lease_expired,
+                hold_ms,
+                upgraded,
+                ..
+            },
+        ) = leased.await.unwrap();
         assert_eq!(result.unwrap(), 9);
         assert!(!lease_expired);
         assert_eq!(hold_ms, 0);
@@ -6046,17 +6274,16 @@ async fn extract_v2_registry_response(
         let retained_key_guard = if result.is_err() { key_guard } else { None };
         (result, retained_key_guard)
     });
-    let (joined, supplemental_lease_expired, supplemental_hold_ms, upgraded_supplemental) =
-        await_v2_streaming_extract_task(
-            joined,
-            supplemental_permit.take(),
-            fetch_extract_limiter.clone(),
-            missing_supplemental,
-            lease_started_at,
-            V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
-        )
-        .await;
-    let final_acquired_weight = acquired_weight.saturating_add(upgraded_supplemental);
+    let (joined, supplemental) = await_v2_streaming_extract_task(
+        joined,
+        supplemental_permit.take(),
+        fetch_extract_limiter.clone(),
+        missing_supplemental,
+        lease_started_at,
+        V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
+    )
+    .await;
+    let final_acquired_weight = acquired_weight.saturating_add(supplemental.upgraded);
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::TRACE, success = joined.is_ok());
     let joined = joined.map_err(|error| {
         fatal(LpmError::Internal(format!(
@@ -6089,8 +6316,9 @@ async fn extract_v2_registry_response(
         u64::try_from(requested_weight).unwrap_or(u64::MAX),
         u64::try_from(final_acquired_weight).unwrap_or(u64::MAX),
         unpacked_size,
-        supplemental_hold_ms,
-        supplemental_lease_expired,
+        supplemental.hold_ms,
+        supplemental.expired,
+        supplemental.yields,
     );
     Ok((computed_sri, timings, object))
 }

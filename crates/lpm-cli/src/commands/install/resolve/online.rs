@@ -1017,8 +1017,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         // engine-constrained ancestor download while Node is probed.
         let unconstrained =
             engine_independent_registry_packages(&packages, &ambient_peer_installs_for_lockfile);
-        let stream_unconstrained =
-            streaming_fetch && streaming_candidate_is_unconstrained(&packages, &unconstrained);
         fetch_overlap_join = Some(spawn_fetch_overlap_for_packages(
             unconstrained,
             arc_client.clone(),
@@ -1033,7 +1031,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             install_accounting,
             streaming_fetch,
             ArtifactSelection::from_used_lockfile(used_lockfile),
-            stream_unconstrained.then(|| v2_streaming_lane.clone()),
+            streaming_fetch.then(|| v2_streaming_lane.clone()),
+            Some(&packages),
         ));
     }
     let deferred_engine_check = filter_or_defer_dependency_engine_packages_for_install(

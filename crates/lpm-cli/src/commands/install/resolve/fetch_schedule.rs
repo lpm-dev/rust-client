@@ -47,7 +47,11 @@ fn fetch_schedule_order(a: &InstallPackage, b: &InstallPackage) -> std::cmp::Ord
         .then_with(|| a.source.cmp(&b.source))
 }
 
-fn streaming_candidate_order(a: &InstallPackage, b: &InstallPackage) -> std::cmp::Ordering {
+/// Largest download first; ties broken by name, version and source.
+pub(in crate::commands::install) fn streaming_candidate_order(
+    a: &InstallPackage,
+    b: &InstallPackage,
+) -> std::cmp::Ordering {
     b.unpacked_size
         .cmp(&a.unpacked_size)
         .then_with(|| a.name.cmp(&b.name))
@@ -66,6 +70,7 @@ pub(in crate::commands::install) fn is_streaming_candidate(package: &InstallPack
 
 /// The package a fetch streams into the virtual store: its largest registry
 /// tarball with a known size and integrity.
+#[cfg(test)]
 pub(in crate::commands::install) fn streaming_candidate<'a>(
     packages: impl IntoIterator<Item = &'a InstallPackage>,
 ) -> Option<&'a InstallPackage> {

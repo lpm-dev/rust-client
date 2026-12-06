@@ -689,29 +689,40 @@ fn object_already_stored(
         .is_ok_and(|object_dir| object_dir.exists())
 }
 
-/// Whether the install's streamed package, its largest download, belongs to the
-/// engine-independent overlap slice; otherwise the fetch phase keeps the
-/// streaming lane for it.
-pub(super) fn streaming_candidate_is_unconstrained(
+/// The packages a prefetch streams, and whether others past the rolling floor
+/// may stream too. With `ranking`, every package the install downloads, the
+/// prefetch carries only some of them: then only the install's largest
+/// downloads stream, and only those it carries, so it never takes a streaming
+/// slot one of the largest outside it needs after the Node probe. Without, it
+/// ranks its own packages.
+fn prefetch_streamed_keys(
     packages: &[InstallPackage],
-    unconstrained: &[InstallPackage],
-) -> bool {
-    let Some(overall) = super::resolve::streaming_candidate(
-        packages
+    ranking: Option<&[InstallPackage]>,
+) -> (Vec<String>, bool) {
+    let largest = |candidates: &[InstallPackage]| {
+        let mut ranked: Vec<&InstallPackage> = candidates
             .iter()
-            .filter(|package| package_platform_compatible(package)),
-    ) else {
-        return false;
+            .filter(|package| {
+                package_platform_compatible(package)
+                    && super::resolve::is_streaming_candidate(package)
+            })
+            .collect();
+        ranked.sort_by(|a, b| super::resolve::streaming_candidate_order(a, b));
+        ranked
+            .into_iter()
+            .map(install_pkg_key)
+            .take(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY)
+            .collect::<Vec<_>>()
     };
-    unconstrained.iter().any(|candidate| {
-        if let (Some(left), Some(right)) = (candidate.instance_id, overall.instance_id) {
-            left == right
-        } else {
-            candidate.name == overall.name
-                && candidate.version == overall.version
-                && candidate.source == overall.source
+    match ranking {
+        None => (largest(packages), true),
+        Some(ranking) => {
+            let carried: HashSet<String> = packages.iter().map(install_pkg_key).collect();
+            let mut keys = largest(ranking);
+            keys.retain(|key| carried.contains(key));
+            (keys, false)
         }
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -730,35 +741,18 @@ pub(super) fn spawn_fetch_overlap_for_packages(
     streaming_fetch: bool,
     artifact_selection: ArtifactSelection,
     streaming_lane: Option<Arc<super::fetch::V2StreamingLane>>,
+    streaming_ranking: Option<&[InstallPackage]>,
 ) -> FetchOverlapJoin {
     let mut packages = packages;
     super::resolve::prioritize_fetch_schedule(&mut packages);
-    let streamed_keys: HashSet<String> = if streaming_lane.is_some() {
-        let mut ranked: Vec<&InstallPackage> = packages
-            .iter()
-            .filter(|package| {
-                package_platform_compatible(package)
-                    && super::resolve::is_streaming_candidate(package)
-            })
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.unpacked_size
-                .cmp(&a.unpacked_size)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.version.cmp(&b.version))
-                .then_with(|| a.source.cmp(&b.source))
-        });
-        let top_keys: Vec<String> = ranked
-            .into_iter()
-            .map(install_pkg_key)
-            .take(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY)
-            .collect();
+    let (streamed_keys, rolling_streams): (HashSet<String>, bool) = if streaming_lane.is_some() {
+        let (top_keys, rolling) = prefetch_streamed_keys(&packages, streaming_ranking);
         for key in top_keys.iter().rev() {
             super::resolve::promote_fetch_candidate(&mut packages, key);
         }
-        top_keys.into_iter().collect()
+        (top_keys.into_iter().collect(), rolling)
     } else {
-        HashSet::new()
+        (HashSet::new(), false)
     };
     let task = async move {
         let mut seen = HashSet::with_capacity(packages.len());
@@ -784,7 +778,8 @@ pub(super) fn spawn_fetch_overlap_for_packages(
                 continue;
             }
             let qualifies_for_streaming = streamed_keys.contains(&install_pkg_key(&package))
-                || (super::resolve::is_streaming_candidate(&package)
+                || (rolling_streams
+                    && super::resolve::is_streaming_candidate(&package)
                     && package.unpacked_size.is_some_and(|size| {
                         size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES
                     }));
@@ -1293,6 +1288,7 @@ mod tests {
                         true,
                         ArtifactSelection::FreshResolution,
                         None,
+                        None,
                     )
                     .drain()
                     .await
@@ -1380,6 +1376,7 @@ mod tests {
             true,
             ArtifactSelection::FreshResolution,
             Some(Arc::clone(&lane)),
+            None,
         )
         .drain()
         .await
@@ -1437,6 +1434,7 @@ mod tests {
             ManagedInstallAccounting,
             true,
             ArtifactSelection::FreshResolution,
+            None,
             None,
         )
         .drain()
@@ -1500,6 +1498,7 @@ mod tests {
             true,
             ArtifactSelection::FreshResolution,
             None,
+            None,
         )
         .drain()
         .await
@@ -1511,56 +1510,44 @@ mod tests {
     }
 
     #[test]
-    fn the_streamed_package_decides_whether_an_unconstrained_overlap_streams() {
-        let sized = |name: &str, size: u64, engine: Option<&str>| {
+    fn a_prefetch_of_part_of_an_install_streams_only_the_installs_largest_downloads_it_carries() {
+        let sized = |name: &str, size: u64| {
             let mut package = workspace_fetch_package("sha512-test", "https://example.invalid");
             package.name = name.to_string();
             package.unpacked_size = std::num::NonZeroU64::new(size);
-            package.node_engine = engine.map(str::to_string);
             package
         };
-        let mut foreign = sized("foreign-binary", 1 << 30, None);
+        let mut foreign = sized("foreign-binary", 1 << 34);
         foreign.platform = Some(lpm_resolver::PlatformMeta {
             os: vec!["aix".to_string()],
             ..Default::default()
         });
+        let next = sized("next", 198 << 20);
+        let swc = sized("swc-binary", 94 << 20);
+        let library = sized("library", 1 << 20);
+        let all = vec![next.clone(), swc.clone(), library.clone(), foreign];
 
-        let keep_pkgs = vec![
-            sized("library", 1 << 20, None),
-            sized("small-engine", 16, Some(">=18")),
-            foreign.clone(),
-        ];
-        assert!(streaming_candidate_is_unconstrained(
-            &keep_pkgs,
-            &[keep_pkgs[0].clone()],
-        ));
-        let engine_largest = vec![
-            sized("library", 1 << 20, None),
-            sized("engine-binary", 1 << 24, Some(">=18")),
-            foreign.clone(),
-        ];
-        // A required package that declares an engine belongs to the overlap
-        // slice, so the overlap streams it rather than leaving it for later.
-        assert!(streaming_candidate_is_unconstrained(
-            &engine_largest,
-            &engine_largest[..2],
-        ));
-        assert!(!streaming_candidate_is_unconstrained(
-            &engine_largest,
-            &[engine_largest[0].clone()],
-        ));
-        // A large unconstrained descendant reachable only through an optional
-        // engine-constrained ancestor is absent from `unconstrained` and must
-        // keep the streaming lane for the post-probe fetch phase.
-        let orphan_largest = vec![
-            sized("small-direct", 1 << 10, None),
-            sized("huge-orphan-child", 1 << 24, None),
-            foreign,
-        ];
-        assert!(!streaming_candidate_is_unconstrained(
-            &orphan_largest,
-            &[orphan_largest[0].clone()],
-        ));
+        // The optional binary outside the prefetch keeps its slot: the
+        // prefetch streams only `next`, never the small library beside it.
+        let carried = vec![next.clone(), library.clone()];
+        assert_eq!(
+            prefetch_streamed_keys(&carried, Some(&all)),
+            (vec![install_pkg_key(&next)], false)
+        );
+        // With the largest outside it, the prefetch streams the runner-up.
+        let without_next = vec![swc.clone(), library.clone()];
+        assert_eq!(
+            prefetch_streamed_keys(&without_next, Some(&all)),
+            (vec![install_pkg_key(&swc)], false)
+        );
+        // A prefetch of the whole install ranks its own packages.
+        assert_eq!(
+            prefetch_streamed_keys(&carried, None),
+            (
+                vec![install_pkg_key(&next), install_pkg_key(&library)],
+                true
+            )
+        );
     }
 
     #[test]

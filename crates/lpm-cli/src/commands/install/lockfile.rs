@@ -2870,7 +2870,10 @@ pub(super) fn filter_platform_packages_for_install(
 ///
 /// A required package stays in the slice even when it declares `engines.node`:
 /// a mismatch either fails the install or only warns, never prunes it, so its
-/// download is wasted at most on an install that fails anyway.
+/// download is wasted at most on an install that fails anyway. The fresh
+/// resolution and workspace replay prefetches skip such a package when its
+/// engine doesn't match; this one starts before Node's version is known, and
+/// its writes go only to the store, so it keeps it deliberately.
 pub(super) fn engine_independent_registry_packages(
     packages: &[InstallPackage],
     ambient_peer_installs: &[String],
@@ -2885,11 +2888,14 @@ pub(super) fn engine_independent_registry_packages(
         .iter()
         .any(|package| package.optional && package.node_engine.is_some())
     {
-        return packages
-            .iter()
-            .filter(|package| is_registry(package))
-            .cloned()
-            .collect();
+        let mut slice = Vec::with_capacity(packages.len());
+        slice.extend(
+            packages
+                .iter()
+                .filter(|package| is_registry(package))
+                .cloned(),
+        );
+        return slice;
     }
 
     let traversal = PackageTraversalIndex::new(packages);
@@ -2935,12 +2941,15 @@ pub(super) fn engine_independent_registry_packages(
         }
     }
 
-    packages
-        .iter()
-        .enumerate()
-        .filter(|(idx, package)| retained[*idx] && is_registry(package))
-        .map(|(_, package)| package.clone())
-        .collect()
+    let mut slice = Vec::with_capacity(retained.iter().filter(|kept| **kept).count());
+    slice.extend(
+        packages
+            .iter()
+            .enumerate()
+            .filter(|(idx, package)| retained[*idx] && is_registry(package))
+            .map(|(_, package)| package.clone()),
+    );
+    slice
 }
 
 /// Dependency engine checks running while the install downloads.
