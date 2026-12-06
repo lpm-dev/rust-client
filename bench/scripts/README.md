@@ -246,7 +246,7 @@ select a subset):
 | --- | --- | --- | --- |
 | `first-install` | No | Cold | No |
 | `fresh-checkout-warm-cache` | No | Warm | No |
-| `stale-cache-warm` *(opt-in)* | No | Warm, file times two hours old (`--stale-age-secs`) | No |
+| `stale-cache-warm` *(opt-in)* | No | Warm, written two hours ago by each manager's own clocks (`--stale-age-secs`) | No |
 | `expired-metadata-warm` *(opt-in)* | No | Warm store, registry metadata expired by each manager's own clock | No |
 | `ci-cold-cache` | Yes | Cold | No |
 | `ci-warm-cache` | Yes | Warm | No |
@@ -262,30 +262,47 @@ has the required files before the install starts.
 LPM V2 project links point into `LPM_HOME/store`. Thus, `installed-cache-gone`
 removes `LPM_HOME/cache` but keeps `LPM_HOME/store`.
 
-`stale-cache-warm` ages every dependency cache file's times by
-`--stale-age-secs` (default 2 hours) and shifts LPM's monitor verdict expiries
-back by the same age, since those live inside the file. Each manager then
-applies its own freshness rules, so the row shows what users get after that
-long: Bun, for example, keeps a manifest's expiry inside the file and may still
-treat it as fresh.
+`stale-cache-warm` moves every cache timestamp back by `--stale-age-secs`
+(default 2 hours), as if the cache had been written that long ago. That covers
+file times and the clocks managers keep inside their files:
+
+- LPM: metadata file times (the expiry instant) and monitor verdict expiries.
+- Bun: the expiry field inside each manifest.
+- pnpm: the times of its metadata mirrors.
+- npm: the response time in each cacache index entry, and the response's `Date`.
+
+Each manager then applies its own freshness rules, so the row shows what users
+get after that long. A cache a minute old (`--stale-age-secs 60`) is still fresh
+where a manager's metadata lasts five minutes.
 
 `expired-metadata-warm` expires registry metadata by the clock each manager
-reads, so the row compares revalidation rather than cache policy:
+reads, so the row compares revalidation rather than cache policy. Package
+tarballs and the store stay warm.
 
-- LPM: metadata file times (the expiry instant), past any release-age freshness
-  window (the earlier of the cooldown and 24 hours), and monitor verdict expiries.
+- LPM: metadata file times (the expiry instant) and monitor verdict expiries,
+  each at least `--stale-age-secs` in the past. Under `--min-release-age`,
+  metadata goes back a further safety margin (the earlier of the cooldown and
+  24 hours), so the row stays expired if LPM counts metadata younger than both
+  as fresh under a release age.
 - Bun: the expiry field inside each manifest, for the cache formats whose layout
   the harness knows (v0.0.7 and v0.0.8); another format stops preparation.
 - pnpm: the times of its metadata mirrors (`metadata`, `metadata-full`,
-  `metadata-full-filtered`), past its release-age cutoff (one day by default).
-  pnpm can still pick an exact version from a mirror that holds it; a real
-  expired cache allows the same, so the row keeps it.
+  `metadata-full-filtered`), dated 2001. pnpm reuses a mirror written after its
+  release-age cutoff, which the fixture's own `minimumReleaseAge` or
+  `referenceTime` can move; a mirror that old is behind any of them. Release
+  records (`metadata-pnpr-records`) have no expiry and keep their times. pnpm
+  can still pick an exact version from a mirror that holds it; a real expired
+  cache allows the same, so the row keeps it.
+- npm: the response time of each cached packument, past its `max-age`.
 
-Other managers are recorded as `unsupported` for this row without being
-seeded; unsupported cells don't fail the run. A state whose preparation finds
-nothing to age or expire is recorded as blocked instead of measuring a warm
-cache. After each install (outside the timed interval), the
-harness verifies direct dependencies across root and workspace members, runs a
+Only registry metadata counts: LPM files with a metadata header it knows
+(`LPM-MD-V9`), Bun manifests, pnpm mirrors, and npm packument entries.
+
+The harness doesn't model the other managers' clocks, so both rows record them
+as `unsupported` without seeding them; unsupported cells don't fail the run. A
+state whose preparation finds nothing to age or expire is recorded as blocked
+instead of measuring a warm cache. After each install (outside the timed
+interval), the harness verifies direct dependencies across root and workspace members, runs a
 Node `createRequire` resolution check (configurable via `--verify-module`),
 and walks root + member `node_modules` with `lstat` (without following symlinks)
 to record `node_modules` entry and symlink counts.
@@ -298,7 +315,9 @@ Release-age and security settings retain their product defaults unless an explic
   `bun`, `pnpm`, `npm`, `nub`, `deno`, `upm`, `yarn`). pnpm, Yarn, and Deno take
   whole minutes and UPM whole days; npm gets fractional days and Nub seconds.
   The harness refuses to start when the selected npm doesn't know
-  `min-release-age`, since npm would warn and install without the cooldown.
+  `min-release-age`, since npm would warn and install without the cooldown. It
+  asks npm from an empty project with empty user and global configs, so a
+  config file that sets the key can't stand in for npm knowing it.
   By default `--lpm-release-age-policy` is set to
   `strict` (written to `$LPM_HOME/config.toml`) whenever `--min-release-age`
   is active so LPM matches Bun/pnpm's direct+transitive scope; pass
@@ -314,6 +333,8 @@ Release-age and security settings retain their product defaults unless an explic
 - pnpm runs with `manage-package-manager-versions=false`, so the selected pnpm
   binary is the one measured even when a fixture's `packageManager` names
   another version.
+- Every manager gets an isolated user and global npmrc, so the host's
+  configuration doesn't reach npm alone.
 Yarn uses the `node-modules` linker. Deno creates local `node_modules`.
 vlt uses the public npm registry. npm retains its default audit behavior.
 Different defaults can produce different dependency graphs, even with the same fixture.
@@ -334,14 +355,15 @@ count.
 Each manager's state is staged right before its measured install and removed
 after it. Between preparation and the install, the harness syncs the filesystem
 and pauses for `--settle-ms` (default 500), so the seed's writeback and the
-previous removal stay out of the measured window. `plan.json` records this as
-`staging`. Results from harness versions that staged every manager first aren't
-directly comparable.
+previous removal stay out of the measured window. A sync that fails or times
+out blocks that sample. Windows has no `sync` command, so there the harness
+only pauses. `plan.json` records this as `staging`. Results from harness
+versions that staged every manager first aren't directly comparable.
 
-Before starting, the harness waits up to `--load-wait-secs` (default 180) for
-the 1-minute load average to fall to `--max-load` (default 15% of logical CPUs,
-at least 1), and refuses to start if it doesn't. `--allow-loaded` skips the
-wait. Windows has no load average, so the guard records it as unavailable
+After its other start-up checks, the harness waits up to `--load-wait-secs`
+(default 180) for the 1-minute load average to fall to `--max-load` (default
+15% of logical CPUs, at least 1), and refuses to start if it doesn't.
+`--allow-loaded` skips the wait. Windows has no load average, so the guard records it as unavailable
 there. `plan.json` records the guard's result, and each scored row records the
 load average just before its install.
 

@@ -16,6 +16,13 @@ const aube = path.join(root, 'fake-aube.cjs');
 const bins = path.join(root, 'bins.json');
 const versionProbeLog = path.join(root, 'version-probes.jsonl');
 const aubeInstallLog = path.join(root, 'aube-installs.log');
+// What each install found in its cache when it started, keyed by its home.
+const clockLog = path.join(root, 'cache-clocks.jsonl');
+// The first bytes of a manifest Bun 1.4.5 wrote (cache format v0.0.8); the
+// expiry is the u32 at offset 96.
+const REAL_BUN_MANIFEST_HEAD = '23212f7573722f62696e2f656e762062756e0a62756e2d6e706d2d6d616e69666573742d63616368652d76302e302e380acd5fff1e1f4d1e9c1a00000000000000000000000000006f0300001d0000808c03000024000080b003000018000080cb05156b00000000';
+const readClocks = () => fs.readFileSync(clockLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+const clocksFor = (cell) => readClocks().filter((entry) => path.basename(path.dirname(entry.home)) === cell);
 // CI runners are busy right after a build; these runs measure nothing.
 const quietMachineArgs = ['--allow-loaded', '--settle-ms', '0'];
 const writeJson = (name, value) => fs.writeFileSync(name, JSON.stringify(value));
@@ -37,9 +44,26 @@ if (monitor && process.env.LPM_TOKEN !== 'fixture-token-not-secret') throw new E
 if (!monitor && process.env.LPM_TOKEN !== undefined) throw new Error('token leaked to baseline');
 const upToDate = fs.existsSync('node_modules/next/package.json');
 const rpcFailed = fs.existsSync(${JSON.stringify(path.join(root, 'fail-firewall'))});
-for (const target of ['node_modules/next', path.join(process.env.LPM_HOME, 'cache'), path.join(process.env.LPM_HOME, 'cache', 'metadata'), path.join(process.env.LPM_HOME, 'store')]) {
+const metadataFile = path.join(process.env.LPM_HOME, 'cache', 'metadata', '0123456789abcdef');
+const verdictFile = path.join(process.env.LPM_HOME, 'cache', 'metadata', 'firewall-verdicts', 'fixture.json');
+if (fs.existsSync(metadataFile)) {
+  const now = Date.now() / 1000;
+  const verdicts = fs.existsSync(verdictFile) ? Object.values(JSON.parse(fs.readFileSync(verdictFile, 'utf8')).entries) : [];
+  fs.appendFileSync(${JSON.stringify(clockLog)}, JSON.stringify({ home: process.env.LPM_HOME,
+    metadata_remaining: fs.statSync(metadataFile).mtimeMs / 1000 - now,
+    verdict_remaining: verdicts.length > 0 ? Math.max(...verdicts.map((entry) => entry.expires_at)) - now : null }) + '\\n');
+}
+for (const target of ['node_modules/next', path.join(process.env.LPM_HOME, 'cache', 'metadata', 'node-versions'), path.join(process.env.LPM_HOME, 'store')]) {
   fs.mkdirSync(target, { recursive: true });
   fs.writeFileSync(path.join(target, 'entry'), 'fixture');
+}
+fs.writeFileSync(metadataFile, 'LPM-MD-V9\\n300\\n\\n' + '0'.repeat(32) + '\\n');
+const expiresAt = Date.now() / 1000 + 300;
+fs.utimesSync(metadataFile, expiresAt, expiresAt);
+if (monitor && !rpcFailed) {
+  fs.mkdirSync(path.dirname(verdictFile), { recursive: true });
+  fs.writeFileSync(verdictFile, JSON.stringify({ version: 3, entries: {
+    'next@1.0.0': { expires_at: Math.floor(expiresAt), unknown: false, matched: false } } }), { mode: 0o600 });
 }
 fs.writeFileSync('node_modules/next/package.json', JSON.stringify({ name: 'next', version: '1.0.0' }));
 fs.writeFileSync('lpm.lock', 'fixture lock');
@@ -70,7 +94,7 @@ process.exit(23);
     });
     assert.equal(result.error, undefined);
     assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
-    assert.match(result.stdout, /results:/, 'failures must not prevent final summaries');
+    assert.match(result.stdout, /results:/, `failures must not prevent final summaries\n${result.stderr}`);
   };
   run();
   const versionProbes = fs.readFileSync(versionProbeLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -180,8 +204,37 @@ process.exit(23);
   const expiredRows = JSON.parse(fs.readFileSync(path.join(expiredOutput, 'rows.json'), 'utf8'));
   assert.deepEqual(expiredRows.map((row) => [row.manager, row.phase ?? 'measured']).sort(),
     [['aube', 'unsupported'], ['lpm', 'measured']]);
-  assert.ok(expiredRows.find((row) => row.manager === 'lpm').setup.cache_aged_files >= 1);
+  assert.equal(expiredRows.find((row) => row.manager === 'lpm').setup.metadata_entries_aged, 1,
+    'only the registry metadata file counts, not the node-versions record beside it');
   assert.match(fs.readFileSync(path.join(expiredOutput, 'summary.md'), 'utf8'), /\| aube \| unsupported \|/);
+
+  // What the measured install finds: the stale row moves LPM's metadata expiry
+  // and monitor verdicts back by the age, so a minute-old cache is still fresh;
+  // the expired row puts both past expiry whatever the age.
+  const clockRun = (name, extra) => {
+    const result = spawnSync(process.execPath, [...args, '--managers', 'lpm,lpm-monitor', '--lpm-firewall', 'off',
+      '--timing-samples', '0', '--output', path.join(root, `${name}-results`), '--work-dir', path.join(root, `${name}-work`),
+      ...extra], { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH, LPM_TOKEN: 'fixture-token-not-secret' } });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    return JSON.parse(fs.readFileSync(path.join(root, `${name}-results`, 'rows.json'), 'utf8'));
+  };
+  fs.rmSync(clockLog, { force: true });
+  const minuteRows = clockRun('minute-old', ['--scenarios', 'stale-cache-warm,expired-metadata-warm', '--stale-age-secs', '60']);
+  for (const row of minuteRows) {
+    assert.equal(row.setup.metadata_entries_aged, 1, `${row.scenario} ${row.manager}`);
+    assert.equal(row.setup.verdict_entries_aged, row.manager === 'lpm-monitor' ? 1 : 0, `${row.scenario} ${row.manager}`);
+  }
+  const [staleMinute] = clocksFor('sample-1-stale-cache-warm-lpm-monitor');
+  assert.ok(staleMinute.metadata_remaining > 200 && staleMinute.verdict_remaining > 200,
+    `a cache written a minute ago keeps its last four minutes: ${JSON.stringify(staleMinute)}`);
+  const [expiredMinute] = clocksFor('sample-1-expired-metadata-warm-lpm-monitor');
+  assert.ok(expiredMinute.metadata_remaining <= -60 && expiredMinute.verdict_remaining <= -60,
+    `the expired row expires metadata and verdicts even with a short age: ${JSON.stringify(expiredMinute)}`);
+  fs.rmSync(clockLog);
+  clockRun('two-hours-old', ['--scenarios', 'stale-cache-warm']);
+  const [staleHours] = clocksFor('sample-1-stale-cache-warm-lpm-monitor');
+  assert.ok(staleHours.metadata_remaining < -6000 && staleHours.verdict_remaining < -6000,
+    `a cache written two hours ago has expired: ${JSON.stringify(staleHours)}`);
 
   // End-to-end integration test for workspace/monorepo staging, --min-release-age,
   // stale-cache-warm, fixture-agnostic verification, and node_modules entry counting.
@@ -232,10 +285,13 @@ if (!fs.existsSync('node_modules/storybook')) {
 fs.mkdirSync('apps/web/node_modules/react', { recursive: true });
 fs.writeFileSync('apps/web/node_modules/react/package.json', JSON.stringify({ name: 'react', version: '19.1.0', main: 'index.js' }));
 fs.writeFileSync('apps/web/node_modules/react/index.js', 'module.exports = {};\\n');
-for (const target of [path.join(process.env.LPM_HOME, 'cache'), path.join(process.env.LPM_HOME, 'store')]) {
+for (const target of [path.join(process.env.LPM_HOME, 'cache', 'metadata'), path.join(process.env.LPM_HOME, 'store')]) {
   fs.mkdirSync(target, { recursive: true });
   fs.writeFileSync(path.join(target, 'entry'), 'fixture');
 }
+const metadataFile = path.join(process.env.LPM_HOME, 'cache', 'metadata', '0123456789abcdef');
+fs.writeFileSync(metadataFile, 'LPM-MD-V9\\n300\\n\\n' + '0'.repeat(32) + '\\n');
+fs.utimesSync(metadataFile, Date.now() / 1000 + 300, Date.now() / 1000 + 300);
 fs.writeFileSync('lpm.lock', 'fixture lock');
 console.log(JSON.stringify({ duration_ms: 2, count: 2, up_to_date: upToDate, timing: { resolve_ms: 1, fetch_ms: 0, link_ms: 1 } }));
 `, { mode: 0o755 });
@@ -251,8 +307,15 @@ fs.writeFileSync('node_modules/storybook/index.js', 'module.exports = {};\\n');
 fs.mkdirSync('node_modules/react', { recursive: true });
 fs.writeFileSync('node_modules/react/package.json', JSON.stringify({ name: 'react', version: '19.1.0', main: 'index.js' }));
 fs.writeFileSync('node_modules/react/index.js', 'module.exports = {};\\n');
+const manifest = path.join(process.env.BUN_INSTALL_CACHE_DIR, 'react.npm');
+if (fs.existsSync(manifest)) {
+  fs.appendFileSync(${JSON.stringify(clockLog)}, JSON.stringify({ home: process.env.HOME,
+    manifest_remaining: fs.readFileSync(manifest).readUInt32LE(96) - Date.now() / 1000 }) + '\\n');
+}
 fs.mkdirSync(process.env.BUN_INSTALL_CACHE_DIR, { recursive: true });
-fs.writeFileSync(path.join(process.env.BUN_INSTALL_CACHE_DIR, 'meta'), 'cached');
+const head = Buffer.concat([Buffer.from(${JSON.stringify(REAL_BUN_MANIFEST_HEAD)}, 'hex'), Buffer.alloc(64)]);
+head.writeUInt32LE(Math.floor(Date.now() / 1000) + 300, 96);
+fs.writeFileSync(manifest, head);
 fs.writeFileSync('bun.lock', 'fixture lock');
 `, { mode: 0o755 });
 
@@ -265,6 +328,9 @@ const storeIdx = process.argv.indexOf('--store-dir');
 const storeDir = process.argv[storeIdx + 1];
 fs.mkdirSync(storeDir, { recursive: true });
 fs.writeFileSync(path.join(storeDir, 'meta'), 'cached');
+const mirror = path.join(process.env.XDG_CACHE_HOME, 'pnpm', 'v12', 'metadata', 'https%3A+registry.npmjs.org', 'react.jsonl');
+fs.mkdirSync(path.dirname(mirror), { recursive: true });
+fs.writeFileSync(mirror, 'pnpm-meta-v1 2 2\\n{}{}');
 fs.mkdirSync('node_modules/storybook', { recursive: true });
 fs.writeFileSync('node_modules/storybook/package.json', JSON.stringify({ name: 'storybook', version: '8.2.0', main: 'index.js' }));
 fs.writeFileSync('node_modules/storybook/index.js', 'module.exports = {};\\n');
@@ -304,7 +370,10 @@ fs.writeFileSync('pnpm-lock.yaml', 'fixture lock');
   const monoRows = JSON.parse(fs.readFileSync(path.join(monoOutput, 'rows.json'), 'utf8'));
   assert.equal(monoRows.length, 9);
   assert.ok(monoRows.every((row) => row.ok && row.verification.ok));
-  assert.ok(monoRows.filter((row) => row.scenario === 'stale-cache-warm').every((row) => row.setup.cache_aged_files >= 1));
+  assert.ok(monoRows.filter((row) => row.scenario === 'stale-cache-warm').every((row) => row.setup.metadata_entries_aged === 1));
+  const [staleBun] = clocksFor('sample-1-stale-cache-warm-bun');
+  assert.ok(staleBun.manifest_remaining < -6000,
+    `the stale row moves the expiry inside Bun's manifests back too: ${JSON.stringify(staleBun)}`);
   const lpmMonoRow = monoRows.find((row) => row.manager === 'lpm' && row.scenario === 'first-install');
   assert.equal(lpmMonoRow.node_modules_stats.symlinks, 1);
   assert.equal(lpmMonoRow.node_modules_stats.total_entries, 4);
