@@ -14,7 +14,10 @@ const ENV_NPM_FIREWALL_CACHE: &str = "LPM_NPM_FIREWALL_CACHE";
 const DEFAULT_MONITOR_VERDICT_CACHE_TTL_SECS: u64 = 300;
 const MAX_MONITOR_VERDICT_CACHE_ENTRIES: usize = 10_000;
 const MAX_MONITOR_VERDICT_CACHE_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_FIREWALL_BATCH_PACKAGES: usize = 512;
+/// Each verdict chunk is one request, and parallel chunks can reach separate
+/// cold server isolates. The server takes at most 1 MiB of body, which this
+/// many worst-case package coordinates stay well under.
+pub(super) const MAX_FIREWALL_BATCH_PACKAGES: usize = 1024;
 const MAX_FIREWALL_INFLIGHT_CHUNKS: usize = 4;
 const STREAM_CHUNK_IDLE_FLUSH: std::time::Duration = std::time::Duration::from_millis(20);
 pub(super) const DEFAULT_NPM_FIREWALL_CHUNK_SIZE: usize = 64;
@@ -1969,6 +1972,27 @@ fn update_monitor_verdict_cache(
     if additions.is_empty() && removals.is_empty() {
         return;
     }
+    // Workspace targets and concurrent commands flush the same file, so the
+    // read-merge-write runs under one lock beside the directory: opening the
+    // directory can purge it of untrusted files, so the lock can't live inside.
+    let lock_path = target
+        .cache_root
+        .join(format!("{MONITOR_VERDICT_SUBDIR}.lock"));
+    let merged = lpm_common::with_exclusive_lock(lock_path, || {
+        merge_monitor_verdict_cache(target, additions, removals, now_secs);
+        Ok(())
+    });
+    if let Err(error) = merged {
+        tracing::debug!(%error, "failed to lock firewall monitor verdict cache");
+    }
+}
+
+fn merge_monitor_verdict_cache(
+    target: &MonitorVerdictCacheTarget,
+    additions: Vec<(String, MonitorVerdictCacheEntry)>,
+    removals: Vec<String>,
+    now_secs: u64,
+) {
     let create = !additions.is_empty();
     let Some(opened) = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, create) else {
         return;
@@ -2198,6 +2222,24 @@ enum LiveFirewallEntry {
         done_rx: tokio::sync::watch::Receiver<bool>,
     },
     Settled(SettledLiveVerdict),
+}
+
+tokio::task_local! {
+    /// Verdicts shared by every install a recursive command runs, so workspace
+    /// targets never ask for a package another target already asked about.
+    static COMMAND_LIVE_VERDICTS: Arc<WorkspaceFirewallVerdictCache>;
+}
+
+/// Run `future` with `verdicts` as its command's shared live verdicts.
+pub(super) async fn scope_command_live_verdicts<F: std::future::Future>(
+    verdicts: Arc<WorkspaceFirewallVerdictCache>,
+    future: F,
+) -> F::Output {
+    COMMAND_LIVE_VERDICTS.scope(verdicts, future).await
+}
+
+fn command_live_verdicts() -> Option<Arc<WorkspaceFirewallVerdictCache>> {
+    COMMAND_LIVE_VERDICTS.try_with(Arc::clone).ok()
 }
 
 /// Command-scoped live verdict coalescer shared across workspace importers.
@@ -2939,6 +2981,28 @@ impl NpmFirewallOutcome {
     }
 }
 
+/// Open LPM Firewall's connection on a background task while resolution
+/// runs, so the verdict request that follows reaches a server isolate that
+/// has already loaded its index. The warm-up decides nothing.
+pub(super) fn warm_npm_firewall_connection(
+    client: &Arc<RegistryClient>,
+    mode: NpmFirewallMode,
+    offline: bool,
+) {
+    if !mode.is_enabled() || offline {
+        return;
+    }
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        if let Err(error) = client
+            .warm_npm_firewall_connection(mode.auth_posture())
+            .await
+        {
+            tracing::debug!("LPM Firewall warm-up failed: {error}");
+        }
+    });
+}
+
 /// Requests verdicts for `request.packages` on a background task.
 pub(super) fn spawn_npm_firewall_preflight(
     request: NpmFirewallPreflightRequest<'_>,
@@ -2960,7 +3024,7 @@ pub(super) fn spawn_npm_firewall_preflight(
     let verdict_packages =
         npm_firewall_packages(packages, route_table, client.as_ref(), lookup_mode);
     let client = Arc::clone(client);
-    let live_verdict_cache = super::workspace_resolution::firewall_live_verdicts();
+    let live_verdict_cache = command_live_verdicts();
     NpmFirewallPreflightJoin {
         handle: Some(tokio::spawn(
             request_npm_firewall_preflight_with_bypass_and_live_cache(
@@ -3284,7 +3348,7 @@ pub(super) async fn run_npm_firewall_preflight(
     } = request;
     let verdict_packages =
         npm_firewall_packages(packages, route_table, client.as_ref(), lookup_mode);
-    let live_verdict_cache = super::workspace_resolution::firewall_live_verdicts();
+    let live_verdict_cache = command_live_verdicts();
     let result = request_npm_firewall_preflight_with_bypass_and_live_cache(
         PreflightSettings {
             mode,
@@ -3508,7 +3572,7 @@ pub(super) async fn precheck_npm_tarball_urls(
         },
         Arc::clone(settings.client),
         verdict_packages,
-        super::workspace_resolution::firewall_live_verdicts(),
+        command_live_verdicts(),
     )
     .await?;
     if npm_firewall_preflight_lets_through(&result) {
@@ -3911,6 +3975,29 @@ fn firewall_policy_group_label(group: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_full_verdict_chunk_of_the_longest_package_coordinates_fits_the_servers_body_limit() {
+        const SERVER_BODY_LIMIT: usize = 1024 * 1024;
+        let package = NpmFirewallBatchPackage {
+            name: format!("@{}/{}", "s".repeat(106), "n".repeat(106)),
+            version: format!("1.0.0-{}", "p".repeat(250)),
+            integrity: Some(format!("sha512-{} sha1-{}", "A".repeat(88), "B".repeat(28))),
+            published_at: Some("2026-12-06T00:00:00.000Z".to_string()),
+        };
+        let body = serde_json::json!({
+            "packages": vec![package; MAX_FIREWALL_BATCH_PACKAGES],
+            "decisionDetail": "actionable",
+            "policyProfile": { "policies": NpmFirewallPolicyProfile::default() },
+        });
+
+        let bytes = serde_json::to_vec(&body).unwrap().len();
+
+        assert!(
+            bytes < SERVER_BODY_LIMIT,
+            "{bytes} bytes for {MAX_FIREWALL_BATCH_PACKAGES} packages"
+        );
+    }
+
     #[tokio::test]
     async fn cancelling_firewall_preflight_drain_aborts_its_pending_task() {
         let cancelled = tokio_util::sync::CancellationToken::new();
@@ -4244,6 +4331,51 @@ mod tests {
         assert!(
             open_monitor_verdict_cache_dir_nofollow(&cache_root, false).is_none(),
             "read-only verdict cache open must reject group-writable cache root"
+        );
+    }
+
+    #[test]
+    fn concurrent_monitor_cache_flushes_keep_every_targets_verdicts() {
+        const TARGETS: usize = 12;
+        const VERDICTS_PER_TARGET: usize = 40;
+        let root = tempfile::tempdir().unwrap();
+        let target = Arc::new(MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        });
+        let now_secs = 1_700_000_000;
+        let start = Arc::new(std::sync::Barrier::new(TARGETS));
+        let flushes: Vec<_> = (0..TARGETS)
+            .map(|index| {
+                let target = Arc::clone(&target);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let additions = (0..VERDICTS_PER_TARGET)
+                        .map(|package| {
+                            (
+                                format!("target-{index}-package-{package}@1.0.0"),
+                                MonitorVerdictCacheEntry {
+                                    expires_at: now_secs + 120,
+                                    unknown: true,
+                                    matched: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    start.wait();
+                    update_monitor_verdict_cache(&target, additions, Vec::new(), now_secs);
+                })
+            })
+            .collect();
+        for flush in flushes {
+            flush.join().unwrap();
+        }
+
+        let cached = read_monitor_verdict_cache(&target, now_secs);
+        assert_eq!(
+            cached.len(),
+            TARGETS * VERDICTS_PER_TARGET,
+            "concurrent workspace targets must not drop each other's verdicts"
         );
     }
 

@@ -1,6 +1,11 @@
 use super::transport::ExchangeDeadline;
 use super::*;
 
+/// How long a warm-up may hold back the verdict requests waiting for the
+/// connection it opens. A cold server isolate loads its index in about a
+/// second.
+const FIREWALL_WARM_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NpmFirewallBatchPackage {
@@ -282,6 +287,47 @@ impl RegistryClient {
         Ok(Some(hex::encode(&hasher.finalize()[..16])))
     }
 
+    /// Open the connection later verdict requests share, and have the server
+    /// load its flagged-package index, with an empty batch that decides
+    /// nothing. Sends nothing without a bearer for `posture`, after a verdict
+    /// request or after an earlier warm-up. Verdict requests sent meanwhile
+    /// wait for its answer, at most five seconds.
+    pub async fn warm_npm_firewall_connection(&self, posture: AuthPosture) -> Result<(), LpmError> {
+        let Some(_warming) = self.http.firewall_connection.try_warm() else {
+            return Ok(());
+        };
+        let Some(bearer) = self.current_bearer(posture)? else {
+            return Ok(());
+        };
+        self.validate_base_url()?;
+        let url = format!("{}/api/registry/-/npm-firewall/verdicts", self.base_url);
+        let response = self
+            .http
+            .for_firewall_url(&url)
+            .await?
+            .post(&url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .bearer_auth(bearer)
+            .body(r#"{"packages":[],"decisionDetail":"actionable"}"#)
+            .timeout(FIREWALL_WARM_UP_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?;
+        let status = response.status();
+        response
+            .bytes()
+            .await
+            .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(LpmError::Network(format!(
+                "LPM Firewall warm-up answered {status}"
+            )))
+        }
+    }
+
     pub async fn npm_firewall_batch_verdicts(
         &self,
         packages: &[NpmFirewallBatchPackage],
@@ -365,7 +411,7 @@ impl RegistryClient {
                 ExchangeDeadline::bound(deadline, async move {
                     let mut req = self
                         .http
-                        .for_manual_redirect_url(&url)
+                        .for_firewall_url(&url)
                         .await?
                         .post(&url)
                         .header("Accept", "application/json")
@@ -374,7 +420,21 @@ impl RegistryClient {
                     if let Some(bearer) = self.current_bearer(posture)? {
                         req = req.bearer_auth(bearer);
                     }
-                    self.send_with_retry(req).await
+                    let request = req.build().map_err(|error| {
+                        LpmError::Network(format!("failed to build request: {error}"))
+                    })?;
+                    let provider = super::http::FirewallClientProvider(self.http.as_ref());
+                    self.http
+                        .firewall_connection
+                        .send(self.send_request_with_retry_and_client_provider(
+                            request,
+                            None,
+                            None,
+                            &provider,
+                            super::transport::FailedAnswer::Error,
+                        ))
+                        .await
+                        .and_then(super::transport::Answered::into_response)
                 })
             })
             .await?;

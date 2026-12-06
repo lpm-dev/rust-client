@@ -82,6 +82,7 @@ use firewall::{
     npm_firewall_chunk_size_from_env, npm_firewall_has_packages, npm_firewall_packages,
     npm_firewall_preflight_lets_through, run_npm_firewall_preflight,
     spawn_chunked_npm_firewall_preflight, spawn_npm_firewall_preflight,
+    warm_npm_firewall_connection,
 };
 pub(crate) use firewall::{
     NpmFirewallMaterializationPackage, begin_prepared_npm_firewall_materialization_preflight,

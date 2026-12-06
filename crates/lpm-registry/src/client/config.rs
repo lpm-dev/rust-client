@@ -194,6 +194,7 @@ impl RegistryClient {
             policy_metadata_lanes: std::sync::OnceLock::new(),
             request_lanes: std::sync::OnceLock::new(),
             transfer_client: std::sync::OnceLock::new(),
+            firewall_client: std::sync::OnceLock::new(),
         };
         if set.identity.is_some() {
             // Validate client identity credentials eagerly by building the first
@@ -225,7 +226,7 @@ impl RegistryClient {
             super::http::ClientPool::PolicyMetadata(_) => {
                 (Some(set.read_timeout), HttpRedirectMode::Manual, true)
             }
-            super::http::ClientPool::ManualRedirect(_) => {
+            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall => {
                 (Some(set.read_timeout), HttpRedirectMode::Manual, false)
             }
             super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),
@@ -447,7 +448,7 @@ impl RegistryClient {
             super::http::ClientPool::PolicyMetadata(_) => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Manual, true)
             }
-            super::http::ClientPool::ManualRedirect(_) => {
+            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Manual, false)
             }
             super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),
@@ -879,6 +880,7 @@ impl RegistryClient {
             per_origin_identity_certs,
             next_request_lane: std::sync::atomic::AtomicUsize::new(0),
             next_policy_metadata_lane: std::sync::atomic::AtomicUsize::new(0),
+            firewall_connection: super::http::FirewallConnection::default(),
         });
         self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
         self.http = http;

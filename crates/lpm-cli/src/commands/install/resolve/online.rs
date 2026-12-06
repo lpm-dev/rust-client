@@ -172,6 +172,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         dependency_engine_policy,
     } = input;
 
+    if lockfile_result.is_none() {
+        warm_npm_firewall_connection(&arc_client, npm_firewall_mode, offline);
+    }
+
     let NonRegistryPreResolveResult {
         install_pkgs: tarball_url_install_pkgs,
         source_deps: non_registry_source_deps,

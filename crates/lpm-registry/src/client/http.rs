@@ -6,6 +6,40 @@ pub(super) enum ClientPool {
     PolicyMetadata(usize),
     ManualRedirect(usize),
     Transfer,
+    /// One connection per origin for LPM Firewall verdicts. The server caches
+    /// its flagged-package index per isolate and a connection keeps reaching
+    /// the same isolate, so verdicts on one connection pay one cold index load
+    /// per command, and no tarball stream holds back their small responses.
+    Firewall,
+}
+
+/// Lets an LPM Firewall warm-up open the connection verdict requests share.
+///
+/// A request sent while the warm-up is still connecting would open a
+/// connection of its own and reach an isolate whose index is cold, so it waits
+/// for the warm-up's answer. Without a warm-up in flight nothing waits.
+#[derive(Default)]
+pub(super) struct FirewallConnection {
+    used: std::sync::atomic::AtomicBool,
+    warming: tokio::sync::Mutex<()>,
+}
+
+impl FirewallConnection {
+    /// Run `send` once a warm-up in flight has been answered.
+    pub(super) async fn send<T>(&self, send: impl std::future::Future<Output = T>) -> T {
+        self.used.store(true, std::sync::atomic::Ordering::Release);
+        drop(self.warming.lock().await);
+        send.await
+    }
+
+    /// The right to warm the connection up: once, and only before any
+    /// verdict request. Requests wait while the guard is held.
+    pub(super) fn try_warm(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        self.warming.try_lock().ok()
+    }
 }
 
 /// Connections per origin that carry registry requests in turn.
@@ -178,6 +212,7 @@ impl HttpClients {
             per_origin_identity_certs: HashMap::new(),
             next_request_lane: std::sync::atomic::AtomicUsize::new(0),
             next_policy_metadata_lane: std::sync::atomic::AtomicUsize::new(0),
+            firewall_connection: FirewallConnection::default(),
         })
     }
 
@@ -388,6 +423,12 @@ impl HttpClients {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.for_url_pool(url, ClientPool::ManualRedirect(lane))
             .await
+    }
+
+    /// Resolve the redirect-disabled client that carries every LPM Firewall
+    /// verdict request to `url`'s origin over one connection.
+    pub(super) async fn for_firewall_url(&self, url: &str) -> Result<reqwest::Client, LpmError> {
+        self.for_url_pool(url, ClientPool::Firewall).await
     }
 
     async fn for_url_pool(&self, url: &str, pool: ClientPool) -> Result<reqwest::Client, LpmError> {
@@ -712,6 +753,19 @@ impl lpm_http::ReplayableHttpClientProvider for PolicyMetadataClientProvider<'_>
     ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
         self.http
             .for_policy_metadata_url_lane(url.as_str(), self.lane)
+    }
+}
+
+pub(super) struct FirewallClientProvider<'a>(pub(super) &'a HttpClients);
+
+impl lpm_http::ReplayableHttpClientProvider for FirewallClientProvider<'_> {
+    type Error = LpmError;
+
+    fn client_for_url(
+        &self,
+        url: &reqwest::Url,
+    ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
+        self.0.for_firewall_url(url.as_str())
     }
 }
 
