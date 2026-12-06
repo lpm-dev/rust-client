@@ -2664,12 +2664,10 @@ impl RegistryClient {
                             }
                         }
                     }
-                    // A stale version document is immutable and complete, so
-                    // it outranks an entry cut from the abbreviated packument.
-                    if stale_version_hit.is_none()
-                        && let Some(abbreviated_path) = abbreviated_packument_path
+                    if let Some(abbreviated_path) = abbreviated_packument_path
                         && let Some(mut entry) =
                             super::cache::open_metadata_cache_entry(&abbreviated_path)
+                        && (entry.remaining_freshness().is_some() || stale_version_hit.is_none())
                     {
                         let remaining = entry.remaining_freshness();
                         let is_fresh = remaining.is_some();

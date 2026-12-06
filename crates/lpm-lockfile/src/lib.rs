@@ -18,7 +18,8 @@ mod toml_writer;
 pub use error::LockfileError;
 pub use io::{ProjectLockfile, ProjectLockfileView, remove_obsolete_binary_lockfile};
 pub use libc_verification::{
-    LibcVerification, LibcVerificationCandidate, record_libc_verifications,
+    LibcVerification, LibcVerificationCandidate, record_libc_verification_attempts,
+    record_libc_verifications,
 };
 pub use model::{
     CatalogSnapshotEntry, CatalogSnapshots, DEFAULT_RESOLVED_WITH, ImporterSnapshot,

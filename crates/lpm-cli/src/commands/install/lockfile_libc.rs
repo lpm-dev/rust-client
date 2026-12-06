@@ -1,5 +1,5 @@
 //! Verify the `libc` restriction of Linux native rows that lockfiles older
-//! than version 14 may have lost, before the install relies on the lockfile.
+//! than version 14 may have lost, before the install reads the lockfile.
 //!
 //! Earlier releases could lock a Linux native build from npm's abbreviated
 //! packument, which drops `libc`, so the row installed on glibc and musl hosts
@@ -8,7 +8,9 @@
 //! every later read of the lockfile and into the next write. Frozen installs
 //! use the answers without writing.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
 use lpm_lockfile::{LibcVerification, LibcVerificationCandidate};
@@ -22,21 +24,115 @@ use crate::output;
 /// handful of native rows in about one round trip.
 const CONCURRENT_VERIFICATIONS: usize = 16;
 
-pub(super) async fn verify_lockfile_libc(
-    lockfile_path: &Path,
+/// What this command's verification passes found, for the `--json` report.
+static RECOVERED: AtomicUsize = AtomicUsize::new(0);
+static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
+
+/// Adds `lockfile_libc` counts to a command's JSON `report` when a pass
+/// verified anything, and the unconfirmed warning to its `warnings`.
+pub(crate) fn attach_to_report(report: &mut serde_json::Value) {
+    let recovered = RECOVERED.load(Ordering::Relaxed);
+    let unconfirmed = UNCONFIRMED.load(Ordering::Relaxed);
+    if recovered == 0 && unconfirmed == 0 {
+        return;
+    }
+    report["lockfile_libc"] = serde_json::json!({
+        "recovered": recovered,
+        "unconfirmed": unconfirmed,
+    });
+    if unconfirmed == 0 {
+        return;
+    }
+    let warning = serde_json::Value::String(unconfirmed_message(unconfirmed));
+    match report
+        .get_mut("warnings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(existing) => existing.push(warning),
+        None => report["warnings"] = serde_json::Value::Array(vec![warning]),
+    }
+}
+
+fn unconfirmed_message(count: usize) -> String {
+    format!(
+        "Couldn't confirm the libc restriction of {count} Linux native package{} in lpm.lock \
+         from the registry. Unless this install resolves them again, they may install for both \
+         glibc and musl, and a later install retries.",
+        plural(count)
+    )
+}
+
+/// Verify the rows of the lockfile owning `project_root`, and of `extra`
+/// lockfiles the install will read, before anything loads them for the
+/// install. Must run before a workspace coordinator snapshots the lockfile.
+pub(super) async fn verify_lockfile_libc_before_install(
+    project_root: &Path,
+    extra: &[PathBuf],
+    client: &RegistryClient,
+    preloaded_route_table: Option<&RouteTable>,
+    json_output: bool,
+) {
+    let mut lockfiles = Vec::with_capacity(extra.len() + 1);
+    lockfiles.push(project_root.join(lpm_lockfile::LOCKFILE_NAME));
+    lockfiles.extend_from_slice(extra);
+    let candidates = libc_candidates(&lockfiles);
+    if candidates.is_empty() {
+        return;
+    }
+    let loaded_route_table;
+    let route_table = match preloaded_route_table {
+        Some(route_table) => route_table,
+        None => match super::load_install_route_table(project_root, client) {
+            Ok(route_table) => {
+                loaded_route_table = route_table;
+                &loaded_route_table
+            }
+            Err(error) => {
+                tracing::debug!("lockfile libc check skipped: routes unavailable: {error}");
+                return;
+            }
+        },
+    };
+    let client = match client
+        .clone_with_config()
+        .with_tls_overrides_for(route_table.tls_overrides(), &[])
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::debug!("lockfile libc check skipped: TLS configuration failed: {error}");
+            return;
+        }
+    };
+    verify_candidates(candidates, &client, route_table, json_output).await;
+}
+
+/// Rows of the given lockfiles that no answer in this process covers yet.
+fn libc_candidates(lockfiles: &[PathBuf]) -> Vec<LibcVerificationCandidate> {
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for path in lockfiles {
+        let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(path) else {
+            continue;
+        };
+        for candidate in lockfile.libc_verification_candidates() {
+            if seen.insert((
+                candidate.source.clone(),
+                candidate.name.clone(),
+                candidate.version.clone(),
+            )) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+}
+
+async fn verify_candidates(
+    candidates: Vec<LibcVerificationCandidate>,
     client: &RegistryClient,
     route_table: &RouteTable,
     json_output: bool,
 ) {
-    let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(lockfile_path) else {
-        return;
-    };
-    let candidates = lockfile.libc_verification_candidates();
-    drop(lockfile);
-    if candidates.is_empty() {
-        return;
-    }
-
     let answers: Vec<(LibcVerificationCandidate, Option<Vec<String>>)> =
         futures::stream::iter(candidates)
             .map(|candidate| async move {
@@ -48,7 +144,7 @@ pub(super) async fn verify_lockfile_libc(
             .await;
 
     let mut recovered = 0usize;
-    let mut unverified = 0usize;
+    let mut unanswered = Vec::new();
     let mut verifications = Vec::with_capacity(answers.len());
     for (candidate, libc) in answers {
         match libc {
@@ -57,13 +153,18 @@ pub(super) async fn verify_lockfile_libc(
                 verifications.push(LibcVerification {
                     name: candidate.name,
                     version: candidate.version,
+                    source: candidate.source,
                     libc,
                 });
             }
-            None => unverified += 1,
+            None => unanswered.push(candidate),
         }
     }
     lpm_lockfile::record_libc_verifications(verifications);
+    lpm_lockfile::record_libc_verification_attempts(&unanswered);
+    let unverified = unanswered.len();
+    RECOVERED.fetch_add(recovered, Ordering::Relaxed);
+    UNCONFIRMED.fetch_add(unverified, Ordering::Relaxed);
 
     if json_output {
         return;
@@ -75,12 +176,7 @@ pub(super) async fn verify_lockfile_libc(
         ));
     }
     if unverified > 0 {
-        output::warn(&format!(
-            "Couldn't confirm the libc restriction of {unverified} Linux native package{} in lpm.lock. \
-             Until an install can, lpm.lock keeps its older format and those packages may install \
-             for both glibc and musl.",
-            plural(unverified)
-        ));
+        output::warn(&unconfirmed_message(unverified));
     }
 }
 
@@ -88,8 +184,9 @@ fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
-/// The `libc` restriction the version's registry document declares, or
-/// `None` when it can't be read from the registry the row was locked from.
+/// The `libc` restriction the registry declares for the locked artifact, or
+/// `None` when its document can't be read from the registry the row was locked
+/// from or describes a different artifact.
 async fn registry_libc(
     client: &RegistryClient,
     route_table: &RouteTable,
@@ -99,6 +196,8 @@ async fn registry_libc(
         name,
         version,
         registry,
+        integrity,
+        ..
     } = candidate;
     if let Some(registry) = registry.as_deref()
         && !registry_base_urls_match(
@@ -112,44 +211,47 @@ async fn registry_libc(
         return None;
     }
     let route = route_table.route_for_package(name);
-    let libc = lpm_registry::timing::with_metadata_purpose(
+    let manifest = lpm_registry::timing::with_metadata_purpose(
         lpm_registry::timing::MetadataPurpose::PlatformHydration,
         async {
-            if let Some(access) = client.public_npm_access(&route) {
-                let document: Result<_, lpm_common::LpmError> = client
-                    .get_npm_version_metadata_direct_attempt(name, version, access)
-                    .await
-                    .map_err(|failure| failure.error);
-                return document.map(|document| {
-                    document
+            let metadata = match client.public_npm_access(&route) {
+                Some(access) => {
+                    client
+                        .get_npm_version_metadata_direct_attempt(name, version, access)
+                        .await
+                        .map_err(|failure| failure.error)?
                         .metadata
-                        .versions
-                        .get(version)
-                        .map(|manifest| manifest.libc.clone())
-                });
-            }
-            let metadata = client
-                .get_npm_platform_metadata_routed_full(name, route.clone(), None)
-                .await?;
-            Ok(metadata
-                .versions
-                .as_ref()
-                .and_then(|versions| versions.get(version))
-                .map(|manifest| manifest.libc.clone()))
+                }
+                None => {
+                    client
+                        .get_npm_metadata_routed_full(name, route.clone())
+                        .await?
+                }
+            };
+            Ok::<_, lpm_common::LpmError>(metadata.versions.get(version).cloned())
         },
     )
     .await;
-    match libc {
-        Ok(Some(libc)) => Some(libc),
+    let manifest = match manifest {
+        Ok(Some(manifest)) => manifest,
         Ok(None) => {
             tracing::debug!(
                 "lockfile libc check: {name}@{version} missing from its registry document"
             );
-            None
+            return None;
         }
         Err(error) => {
             tracing::debug!("lockfile libc check failed for {name}@{version}: {error}");
-            None
+            return None;
         }
+    };
+    if let Some(locked) = integrity.as_deref()
+        && manifest.integrity_or_shasum().as_deref() != Some(locked)
+    {
+        tracing::debug!(
+            "lockfile libc check: {name}@{version} registry document describes another artifact"
+        );
+        return None;
     }
+    Some(manifest.libc)
 }

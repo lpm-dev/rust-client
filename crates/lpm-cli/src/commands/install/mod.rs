@@ -986,13 +986,15 @@ pub(crate) async fn run_with_options_with_lpm_root(
             match report {
                 Some(mut report) => {
                     attach_dependency_skills(&mut report, &reconciled);
+                    lockfile_libc::attach_to_report(&mut report);
                     report_capture::emit_install_json(&report);
                 }
                 None if !json_output => crate::dependency_skills::print_report(&reconciled),
                 None => {}
             }
         }
-    } else if let Some(report) = report {
+    } else if let Some(mut report) = report {
+        lockfile_libc::attach_to_report(&mut report);
         report_capture::emit_install_json(&report);
     }
     result
@@ -1175,6 +1177,14 @@ async fn run_install_pipeline(
     // Acquired via the async helper so a contended lock doesn't block
     // the tokio reactor; the held handle lives for the lifetime of
     // the inner future and releases when the future returns.
+    verify_lockfile_libc_for_install(
+        &transaction_root,
+        client,
+        preloaded_route_table.as_ref(),
+        offline,
+        json_output,
+    )
+    .await;
     let store_lock_path = lpm_root.store_lock();
     let released_firewall_bypasses = OPEN_RELEASES.open();
     // Declared before the install so it reports after the install, and the
@@ -1232,6 +1242,28 @@ async fn run_install_pipeline(
         install,
     ))
     .await
+}
+
+/// Runs before the install takes its workspace transaction, whose coordinator
+/// snapshots the lockfile, so every read of an older lockfile already sees the
+/// verified `libc` of its Linux native rows.
+async fn verify_lockfile_libc_for_install(
+    transaction_root: &Path,
+    client: &RegistryClient,
+    route_table: Option<&RouteTable>,
+    offline: bool,
+    json_output: bool,
+) {
+    if !offline {
+        lockfile_libc::verify_lockfile_libc_before_install(
+            transaction_root,
+            &[],
+            client,
+            route_table,
+            json_output,
+        )
+        .await;
+    }
 }
 
 /// The versions past a block that an install's streaming firewall check has
@@ -1838,10 +1870,6 @@ async fn run_with_options_under_store_lock(
     let owned_client =
         configure_install_client_for_routing(client, &route_table, &eager_origins, json_output)?;
     let client = &owned_client;
-    if !offline {
-        lockfile_libc::verify_lockfile_libc(&lockfile_path, client, &route_table, json_output)
-            .await;
-    }
 
     let arc_client = Arc::new(client.clone_with_config());
 

@@ -741,9 +741,14 @@ impl WorkspaceLockfileCoordinator {
             )?;
             return Ok(false);
         }
+        let schema_upgrade = self.schema_upgrade_pending
+            && self
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.as_lockfile().libc_verification_complete());
         if staged.is_empty()
             && !self.migration_pending
-            && !self.schema_upgrade_pending
+            && !schema_upgrade
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
@@ -859,7 +864,7 @@ impl WorkspaceLockfileCoordinator {
         };
 
         let mut union = union;
-        if self.schema_upgrade_pending
+        if schema_upgrade
             && union.metadata.lockfile_version
                 >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         {

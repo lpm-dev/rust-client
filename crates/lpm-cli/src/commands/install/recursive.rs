@@ -240,13 +240,16 @@ pub(crate) async fn run_recursive_workspace_install(
         }
         let validation_ms = duration_ms(validation_started.elapsed());
 
-        if !options.offline
-            && let Ok(route_table) = super::load_install_route_table(&workspace.root, client)
-        {
-            super::lockfile_libc::verify_lockfile_libc(
-                &workspace.root.join(lpm_lockfile::LOCKFILE_NAME),
+        if !options.offline {
+            let member_lockfiles: Vec<PathBuf> = legacy_importers
+                .iter()
+                .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))
+                .collect();
+            super::lockfile_libc::verify_lockfile_libc_before_install(
+                &workspace.root,
+                &member_lockfiles,
                 client,
-                &route_table,
+                None,
                 options.json_output,
             )
             .await;
@@ -1953,6 +1956,7 @@ fn emit_workspace_install_report(
         if !dependency_skills.warnings.is_empty() {
             report["warnings"] = serde_json::json!(dependency_skills.warnings);
         }
+        super::lockfile_libc::attach_to_report(&mut report);
         attach_aggregate_telemetry(
             &mut report,
             duration_ms,

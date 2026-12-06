@@ -479,7 +479,13 @@ pub(super) async fn run_install_freshness_phase(
             input.project_dir,
             input.compatibility_bin_names,
         );
-    let fast_path_base_eligible = install_state.up_to_date && compatibility_bins_ready;
+    // A tree installed from an older lockfile's unverified Linux native rows
+    // is reconciled, and the lockfile upgraded, by a full install.
+    let libc_upgrade_pending = install_state.up_to_date
+        && super::workspace_lockfile::read_full_shared(input.lockfile_path)
+            .is_ok_and(|lockfile| lockfile.libc_upgrade_pending());
+    let fast_path_base_eligible =
+        install_state.up_to_date && compatibility_bins_ready && !libc_upgrade_pending;
     let route_table = fast_path_base_eligible
         .then(|| RouteTable::from_env_and_filesystem(input.project_dir).ok())
         .flatten();

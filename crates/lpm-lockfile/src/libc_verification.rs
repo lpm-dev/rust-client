@@ -25,25 +25,33 @@ use crate::source::SourceRef;
 pub struct LibcVerificationCandidate {
     pub name: String,
     pub version: String,
+    /// The row's `source`, which also identifies the answer.
+    pub source: Option<String>,
     /// The registry recorded in the row's `source`, if it names one.
     pub registry: Option<String>,
+    /// The locked artifact's integrity; an answer must describe this artifact.
+    pub integrity: Option<String>,
 }
 
-/// The `libc` restriction a registry document gives a version; empty when the
-/// version has none.
+/// The `libc` restriction a registry document gives a locked artifact; empty
+/// when the version has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibcVerification {
     pub name: String,
     pub version: String,
+    /// The `source` of the rows this answer is for.
+    pub source: Option<String>,
     pub libc: Vec<String>,
 }
 
 #[derive(Default)]
 struct Ledger {
-    /// Registry answers by `name@version`.
+    /// Registry answers by source and `name@version`.
     verified: HashMap<String, Vec<String>>,
     /// Rows parsed from an older lockfile that no answer covers yet.
     unverified: HashSet<String>,
+    /// Rows this process asked the registry about without an answer.
+    attempted: HashSet<String>,
 }
 
 static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(Mutex::default);
@@ -60,23 +68,39 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-fn row_key(package: &LockedPackage) -> String {
-    let mut key = String::with_capacity(package.name.len() + package.version.len() + 1);
-    key.push_str(&package.name);
+fn answer_key(source: Option<&str>, name: &str, version: &str) -> String {
+    let source = source.unwrap_or_default();
+    let mut key = String::with_capacity(source.len() + name.len() + version.len() + 2);
+    key.push_str(source);
+    key.push('\n');
+    key.push_str(name);
     key.push('@');
-    key.push_str(&package.version);
+    key.push_str(version);
     key
 }
 
+fn row_key(package: &LockedPackage) -> String {
+    answer_key(package.source.as_deref(), &package.name, &package.version)
+}
+
+/// Only rows resolved from npm's registry could have come from its abbreviated
+/// packument; other registries were read through paths that keep `libc`.
 fn row_needs_verification(package: &LockedPackage) -> bool {
-    matches!(
-        package.source_ref(),
-        None | Some(Ok(SourceRef::Registry(_)))
-    ) && lpm_common::platform::libc_restriction_may_be_missing(
+    lpm_common::platform::libc_restriction_may_be_missing(
         package.os.iter().map(String::as_str),
         !package.cpu.is_empty(),
         !package.libc.is_empty(),
-    )
+    ) && is_npm_registry_row(package)
+}
+
+fn is_npm_registry_row(package: &LockedPackage) -> bool {
+    match package.source_ref() {
+        None => true,
+        Some(Ok(SourceRef::Registry(url))) => {
+            url.trim_end_matches('/') == lpm_common::NPM_REGISTRY_URL
+        }
+        Some(_) => false,
+    }
 }
 
 /// Record registry answers for rows of older lockfiles. Later parses and
@@ -85,20 +109,77 @@ pub fn record_libc_verifications(verifications: impl IntoIterator<Item = LibcVer
     let mut ledger = ledger();
     let mut recorded = false;
     for verification in verifications {
-        let mut key = verification.name;
-        key.push('@');
-        key.push_str(&verification.version);
+        let key = answer_key(
+            verification.source.as_deref(),
+            &verification.name,
+            &verification.version,
+        );
         ledger.unverified.remove(&key);
+        ledger.attempted.remove(&key);
         ledger.verified.insert(key, verification.libc);
         recorded = true;
     }
-    drop(ledger);
     if recorded {
         GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
 
+/// Note rows the registry was asked about without an answer, so this process
+/// doesn't ask again; they stay unverified.
+pub fn record_libc_verification_attempts(candidates: &[LibcVerificationCandidate]) {
+    let mut ledger = ledger();
+    for candidate in candidates {
+        let key = answer_key(
+            candidate.source.as_deref(),
+            &candidate.name,
+            &candidate.version,
+        );
+        if !ledger.verified.contains_key(&key) {
+            ledger.attempted.insert(key);
+        }
+    }
+}
+
 impl Lockfile {
+    /// Whether this is an older lockfile with rows whose `libc` a version-14
+    /// write still has to record: rows still unverified, and rows this process
+    /// filled in when parsing. An install from it can't be treated as already
+    /// up to date, since its tree may have been built from the unfilled rows.
+    pub fn libc_upgrade_pending(&self) -> bool {
+        if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_VERIFIED_LIBC {
+            return false;
+        }
+        let ledger = ledger();
+        self.packages
+            .iter()
+            .chain(self.workspace_packages.values())
+            .any(|package| {
+                row_needs_verification(package)
+                    || (is_npm_registry_row(package)
+                        && ledger.verified.contains_key(&row_key(package)))
+            })
+    }
+
+    /// Whether every row an older lockfile needs verified has an answer in this
+    /// process, so writing it now records version 14.
+    pub fn libc_verification_complete(&self) -> bool {
+        self.libc_verification_candidates().is_empty() && self.libc_unanswered_attempts().is_empty()
+    }
+
+    fn libc_unanswered_attempts(&self) -> Vec<String> {
+        if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_VERIFIED_LIBC {
+            return Vec::new();
+        }
+        let ledger = ledger();
+        self.packages
+            .iter()
+            .chain(self.workspace_packages.values())
+            .filter(|package| row_needs_verification(package))
+            .map(row_key)
+            .filter(|key| ledger.attempted.contains(key))
+            .collect()
+    }
+
     /// Rows of an older lockfile whose `libc` restriction the registry has not
     /// confirmed in this process. Empty for version 14 and later.
     pub fn libc_verification_candidates(&self) -> Vec<LibcVerificationCandidate> {
@@ -113,15 +194,18 @@ impl Lockfile {
             .filter(|package| row_needs_verification(package))
             .filter_map(|package| {
                 let key = row_key(package);
-                (!ledger.verified.contains_key(&key) && seen.insert(key)).then(|| {
-                    LibcVerificationCandidate {
-                        name: package.name.clone(),
-                        version: package.version.clone(),
-                        registry: match package.source_ref() {
-                            Some(Ok(SourceRef::Registry(url))) => Some(url.to_owned()),
-                            _ => None,
-                        },
-                    }
+                (!ledger.verified.contains_key(&key)
+                    && !ledger.attempted.contains(&key)
+                    && seen.insert(key))
+                .then(|| LibcVerificationCandidate {
+                    name: package.name.clone(),
+                    version: package.version.clone(),
+                    source: package.source.clone(),
+                    registry: match package.source_ref() {
+                        Some(Ok(SourceRef::Registry(url))) => Some(url.to_owned()),
+                        _ => None,
+                    },
+                    integrity: package.integrity.clone(),
                 })
             })
             .collect()
@@ -166,11 +250,11 @@ pub(crate) fn lockfile_for_write(lockfile: &Lockfile) -> Cow<'_, Lockfile> {
         return Cow::Borrowed(lockfile);
     }
     let mut lockfile = lockfile.clone();
-    if fillable {
-        fill_rows(&mut lockfile, &mut ledger, false);
-    }
     if withhold_version {
         lockfile.metadata.lockfile_version = LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+    }
+    if fillable {
+        fill_rows(&mut lockfile, &mut ledger, false);
     }
     Cow::Owned(lockfile)
 }
@@ -299,6 +383,7 @@ mod tests {
         record_libc_verifications([LibcVerification {
             name: name.to_string(),
             version: "1.0.0".to_string(),
+            source: Some(NPM.to_string()),
             libc: libc.iter().map(|value| (*value).to_string()).collect(),
         }]);
     }
@@ -315,9 +400,69 @@ mod tests {
             vec![LibcVerificationCandidate {
                 name: "libc-list-native".to_string(),
                 version: "1.0.0".to_string(),
+                source: Some(NPM.to_string()),
                 registry: Some("https://registry.npmjs.org".to_string()),
+                integrity: None,
             }]
         );
+    }
+
+    #[test]
+    fn an_npm_answer_leaves_the_same_version_from_another_registry_unchanged() {
+        let mut lockfile = older_lockfile("libc-mirror-native", "libc-mirror-pure");
+        let mut mirrored = lockfile
+            .packages
+            .iter()
+            .find(|package| package.name == "libc-mirror-native")
+            .unwrap()
+            .clone();
+        mirrored.name = "libc-mirror-native".to_string();
+        mirrored.source = Some("registry+https://mirror.example".to_string());
+        mirrored.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "libc-mirror-native",
+            "1.0.0",
+            "registry+https://mirror.example",
+            "root/mirror",
+        ));
+        lockfile.root_resolutions.insert(
+            "mirrored".to_string(),
+            LockedRootResolution {
+                instance_id: mirrored.instance_id,
+                package: mirrored.name.clone(),
+                version: mirrored.version.clone(),
+                source: mirrored.source.clone(),
+            },
+        );
+        lockfile.add_package(mirrored);
+        lockfile
+            .importers
+            .get_mut(".")
+            .unwrap()
+            .dependencies
+            .insert(
+                "mirrored".to_string(),
+                "npm:libc-mirror-native@1.0.0".to_string(),
+            );
+        let text = lockfile.to_toml().unwrap();
+        verify("libc-mirror-native", &["musl"]);
+
+        let parsed = Lockfile::from_toml(&text).unwrap();
+
+        // Only npm's abbreviated packument drops libc, so the mirror's row is
+        // never a candidate and keeps exactly what it recorded.
+        assert!(parsed.libc_verification_candidates().is_empty());
+        for package in parsed
+            .packages
+            .iter()
+            .filter(|p| p.name == "libc-mirror-native")
+        {
+            let expected: &[&str] = if package.source.as_deref() == Some(NPM) {
+                &["musl"]
+            } else {
+                &[]
+            };
+            assert_eq!(package.libc, expected);
+        }
     }
 
     #[test]
@@ -387,6 +532,40 @@ mod tests {
 
         assert_eq!(written.metadata.lockfile_version, LOCKFILE_VERSION);
         assert!(row(&written, "libc-none-native").libc.is_empty());
+    }
+
+    #[test]
+    fn writing_a_union_parsed_before_the_answer_moves_the_filled_row_with_its_importers() {
+        let mut union = Lockfile::new();
+        union
+            .absorb_importer(
+                "packages/app",
+                older_lockfile("libc-late-union-native", "libc-late-union-pure"),
+            )
+            .unwrap();
+        let mut parsed = Lockfile::from_toml(&union.to_toml().unwrap()).unwrap();
+        verify("libc-late-union-native", &["musl"]);
+        parsed.metadata.lockfile_version = LOCKFILE_VERSION;
+
+        let written = Lockfile::from_toml(&parsed.to_toml().unwrap()).unwrap();
+
+        assert_eq!(written.metadata.lockfile_version, LOCKFILE_VERSION);
+        let native = row(&written, "libc-late-union-native");
+        assert_eq!(native.libc, ["musl"]);
+        let id = workspace_package_id_for_version(native, written.metadata.lockfile_version);
+        assert!(
+            written.importers["packages/app"]
+                .locked_packages
+                .contains(&id)
+        );
+        assert_eq!(
+            row(
+                &written.project_importer("packages/app").unwrap(),
+                "libc-late-union-native"
+            )
+            .libc,
+            ["musl"]
+        );
     }
 
     #[test]

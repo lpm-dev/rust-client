@@ -1,0 +1,8 @@
+---
+source: tests/workflows/tests/install.rs
+expression: "unconfirmed[\"lockfile_libc\"]"
+---
+{
+  "recovered": 0,
+  "unconfirmed": 1
+}
