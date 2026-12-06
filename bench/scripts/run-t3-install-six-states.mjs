@@ -47,8 +47,13 @@ const ALL_SCENARIOS = [
   },
   {
     id: 'stale-cache-warm',
-    title: 'Stale cache, unlocked',
-    state: 'no lockfile · dependency cache aged past TTL · no node_modules',
+    title: 'Cache two hours old',
+    state: 'no lockfile · warm cache with file times aged --stale-age-secs (each manager decides freshness) · no node_modules',
+  },
+  {
+    id: 'expired-metadata-warm',
+    title: 'Expired metadata, warm store',
+    state: 'no lockfile · registry metadata expired by each manager\u2019s own clock · warm package store · no node_modules',
   },
   {
     id: 'ci-cold-cache',
@@ -85,7 +90,17 @@ const SCENARIOS_BY_ID = new Map(ALL_SCENARIOS.map((scenario) => [scenario.id, sc
 const DEFAULT_SCENARIOS = DEFAULT_SCENARIO_IDS.map((id) => SCENARIOS_BY_ID.get(id));
 
 const SUPPORTED_MANAGERS = ['lpm', 'lpm-monitor', 'bun', 'pnpm', 'npm', 'aube', 'nub', 'deno', 'vlt', 'upm', 'yarn'];
-const MIN_RELEASE_AGE_MANAGERS = new Set(['lpm', 'lpm-monitor', 'bun', 'pnpm', 'yarn']);
+const MIN_RELEASE_AGE_MANAGERS = new Set([
+  'lpm',
+  'lpm-monitor',
+  'bun',
+  'pnpm',
+  'npm',
+  'nub',
+  'deno',
+  'upm',
+  'yarn',
+]);
 const DEFAULT_MANAGERS = ['lpm', 'bun'];
 const PROJECT_INSTALL_LIFECYCLE_SCRIPTS = [
   'pnpm:devPreinstall',
@@ -115,6 +130,12 @@ const ALL_LOCKFILE_NAMES = new Set([
 const HOST_SHARED_LINUX_FS_RE = /^(virtiofs|fuse\.virtiofs|osxfs|fuse\.osxfs|9p|vboxsf|vmhgfs|prl_fs)$/i;
 
 class PreparationError extends Error {}
+// Bun's manifest cache keeps each manifest's absolute expiry at this offset
+// (Bun 1.4, header `bun-npm-manifest-cache-v`); pnpm's release-age default.
+const BUN_MANIFEST_HEADER = '#!/usr/bin/env bun\nbun-npm-manifest-cache-v';
+const BUN_MANIFEST_EXPIRY_OFFSET = 96;
+const PNPM_DEFAULT_RELEASE_AGE_SECS = 86_400;
+
 const SCENARIO_POSITIONS = new Map(ALL_SCENARIOS.map(({ id }, index) => [id, index]));
 const argv = parseArgs(process.argv.slice(2));
 const lpmFirewallMode = parseFirewallMode(argv.lpmFirewall);
@@ -158,6 +179,7 @@ const resume = Boolean(argv.resume);
 const timeoutMs = positiveInteger(argv.timeoutMs ?? '600000', '--timeout-ms');
 
 requireFile(lpmBin, 'LPM binary');
+refuseLoadedMachine(os.loadavg()[0], argv);
 requireFile(packageJsonPath, 'fixture package.json');
 if (fs.existsSync(outputDir) && !resume) {
   throw new Error(`output already exists: ${outputDir}`);
@@ -210,7 +232,10 @@ const metadata = {
   lpm_no_engine_strict: lpmNoEngineStrict || undefined,
   min_release_age: minReleaseAge ?? undefined,
   lpm_release_age_policy: lpmReleaseAgePolicy ?? undefined,
-  stale_age_secs: SCENARIOS.some((scenario) => scenario.id === 'stale-cache-warm') ? staleAgeSecs : undefined,
+  stale_age_secs: SCENARIOS.some((scenario) => ['stale-cache-warm', 'expired-metadata-warm'].includes(scenario.id))
+    ? staleAgeSecs
+    : undefined,
+  load_average_at_start: os.loadavg(),
   verify_modules: verifyModules.length > 0 ? verifyModules : undefined,
   manager_order: MANAGER_ORDER_SCHEME,
   order_seed: orderSeed,
@@ -264,7 +289,9 @@ const metadata = {
     installed_cache_gone:
       'clear each manager dependency cache; preserve LPM_HOME/store because V2 node_modules links target it',
     stale_cache_warm:
-      'preserve warm cache/store, remove lockfiles and all node_modules, and age dependency cache file mtimes past TTL',
+      'preserve warm cache/store, remove lockfiles and all node_modules, and age dependency cache file mtimes by --stale-age-secs; each manager applies its own freshness rules, so this is what users get after that long',
+    expired_metadata_warm:
+      'preserve warm cache/store, remove lockfiles and all node_modules, and expire registry metadata by each manager\u2019s own clock: LPM metadata file mtimes (its expiry instant), Bun manifest expiry fields, pnpm mirror mtimes past its release-age cutoff; other managers are reported as unsupported',
   },
 };
 if (resume) assertResumeCompatible(previousPlan, metadata);
@@ -290,9 +317,14 @@ for (let sample = 1; sample <= samples; sample += 1) {
   for (const scenario of scenarioOrder) {
     const managerOrder = managerOrderFor(orderSeed, 'scored', sample, scenario.id, managers);
     const comparisonId = `${scenario.id}:sample-${sample}`;
-    const pendingManagers = managers.filter((manager) => !completed.has(cellKey(sample, scenario.id, manager)));
-    const prepared = new Map();
-    for (const manager of pendingManagers) {
+    const pendingManagers = new Set(
+      managers.filter((manager) => !completed.has(cellKey(sample, scenario.id, manager))),
+    );
+    // Stage each manager right before its run and remove it after. Staging all
+    // of them first leaves hundreds of thousands of files live, which on macOS
+    // overflows the fixed vnode table and evicts the binaries staged earliest.
+    for (const manager of managerOrder) {
+      if (!pendingManagers.has(manager)) continue;
       const root = path.join(workspaceDir, `sample-${sample}-${scenario.id}-${manager}`);
       resetInterruptedRoot(root);
       let prepInfo;
@@ -312,11 +344,6 @@ for (let sample = 1; sample <= samples; sample += 1) {
       }
       const setup = captureState(manager, root, prepInfo);
       assertScenarioState(manager, scenario.id, setup);
-      prepared.set(manager, { root, setup });
-    }
-    for (const manager of managerOrder) {
-      if (!prepared.has(manager)) continue;
-      const { root, setup } = prepared.get(manager);
       const output = path.join(artifactDir, scenario.id, manager, `sample-${sample}`);
       const result = runInstall({ manager, root, output, measured: true,
         allowUpToDate: ['installed-cache-gone', 'up-to-date'].includes(scenario.id) });
@@ -446,6 +473,11 @@ function prepareScenario({ manager, scenario, root }) {
       const agedFiles = ageDependencyCache(manager, root, staleAgeSecs);
       return { cache_aged_files: agedFiles };
     }
+    case 'expired-metadata-warm': {
+      removeInstallState(root);
+      removeLockfiles(manager, projectDir(root));
+      return { cache_aged_files: expireDependencyMetadata(manager, root, staleAgeSecs) };
+    }
     case 'ci-cold-cache':
       removeInstallState(root);
       clearAllDependencyState(manager, root);
@@ -523,8 +555,12 @@ function seedInPlace(manager, scenario, root) {
       measured: false,
     });
     if (lastResult.ok && verifyInstalledProject(root).ok) {
-      assert.equal(lockfilePresent(manager, projectDir(root)), true, `${manager} seed lockfile`);
-      return;
+      if (lockfilePresent(manager, projectDir(root))) {
+        return;
+      }
+      throw new PreparationError(
+        `${manager} ${scenario} preparation failed: succeeded without writing expected lockfile (${managerLockfileNames(manager).join(', ')})`,
+      );
     }
     archivePreparationLogs(root);
     if (attempt < attempts) {
@@ -792,6 +828,87 @@ function ageDependencyCache(manager, root, ageSecs) {
   return agedFiles;
 }
 
+// Expire each manager's registry metadata by the clock that manager reads, so
+// the row compares revalidation rather than one manager's cache policy.
+function expireDependencyMetadata(manager, root, ageSecs) {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  switch (baseManager(manager)) {
+    case 'lpm':
+      // LPM stores a metadata file's expiry instant as its mtime.
+      return ageFilesUnder(path.join(lpmHomeDir(root), 'cache', 'metadata'), nowSecs - ageSecs);
+    case 'bun':
+      return expireBunManifests(dependencyCacheDir(manager, root), nowSecs - ageSecs, nowSecs);
+    case 'pnpm': {
+      // pnpm reuses a mirror written after its release-age cutoff, one day by default.
+      const cutoffSecs = minReleaseAge?.seconds ?? PNPM_DEFAULT_RELEASE_AGE_SECS;
+      return ageFilesUnder(path.join(homeDir(root), '.cache', 'pnpm'), nowSecs - cutoffSecs - ageSecs, (file) =>
+        file.split(path.sep).includes('metadata'),
+      );
+    }
+    default:
+      throw new PreparationError(
+        `${manager} expired-metadata-warm is not modelled: the harness can't expire its metadata by its own clock`,
+      );
+  }
+}
+
+function ageFilesUnder(base, targetSecs, include = () => true) {
+  if (!fs.existsSync(base)) return 0;
+  let aged = 0;
+  const stack = [base];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let dirents;
+    try {
+      dirents = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dirent of dirents) {
+      const fullPath = path.join(current, dirent.name);
+      if (dirent.isSymbolicLink()) continue;
+      if (dirent.isDirectory()) {
+        stack.push(fullPath);
+      } else if (dirent.isFile() && include(fullPath)) {
+        fs.utimesSync(fullPath, targetSecs, targetSecs);
+        aged += 1;
+      }
+    }
+  }
+  return aged;
+}
+
+// Bun keeps an absolute expiry (u32 seconds, little endian) inside each
+// manifest file; file times don't expire it. Patch only files whose header and
+// current expiry look like the layout this offset was read from.
+function expireBunManifests(cacheDir, expirySecs, nowSecs) {
+  if (!fs.existsSync(cacheDir)) return 0;
+  let patched = 0;
+  for (const name of fs.readdirSync(cacheDir)) {
+    if (!name.endsWith('.npm')) continue;
+    const file = path.join(cacheDir, name);
+    const fd = fs.openSync(file, 'r+');
+    try {
+      const head = Buffer.alloc(BUN_MANIFEST_EXPIRY_OFFSET + 4);
+      if (fs.readSync(fd, head, 0, head.length, 0) < head.length) continue;
+      if (!head.subarray(0, BUN_MANIFEST_HEADER.length).equals(Buffer.from(BUN_MANIFEST_HEADER))) continue;
+      const current = head.readUInt32LE(BUN_MANIFEST_EXPIRY_OFFSET);
+      if (current < nowSecs - 365 * 86_400 || current > nowSecs + 86_400) {
+        throw new PreparationError(
+          `bun manifest ${name} has an unrecognized layout (expiry field ${current}); update the harness for this Bun version`,
+        );
+      }
+      const expiry = Buffer.alloc(4);
+      expiry.writeUInt32LE(expirySecs);
+      fs.writeSync(fd, expiry, 0, 4, BUN_MANIFEST_EXPIRY_OFFSET);
+      patched += 1;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return patched;
+}
+
 function removeLockfiles(manager, project) {
   for (const name of managerLockfileNames(manager)) {
     fs.rmSync(path.join(project, name), { force: true });
@@ -834,6 +951,7 @@ function assertScenarioState(manager, scenario, state) {
     'first-install': { lockfile: false, node_modules: false, cache: false },
     'fresh-checkout-warm-cache': { lockfile: false, node_modules: false, cache: true },
     'stale-cache-warm': { lockfile: false, node_modules: false, cache: true },
+    'expired-metadata-warm': { lockfile: false, node_modules: false, cache: true },
     'ci-cold-cache': { lockfile: true, node_modules: false, cache: false },
     'ci-warm-cache': { lockfile: true, node_modules: false, cache: true },
     'installed-cache-gone': { lockfile: true, node_modules: true, cache: false },
@@ -849,10 +967,10 @@ function assertScenarioState(manager, scenario, state) {
     expected.node_modules,
     `${manager} ${scenario} installed graph validity`,
   );
-  if (scenario === 'stale-cache-warm') {
+  if (scenario === 'stale-cache-warm' || scenario === 'expired-metadata-warm') {
     assert.ok(
       Number.isSafeInteger(state.cache_aged_files) && state.cache_aged_files > 0,
-      `${manager} stale-cache-warm must age at least one dependency cache file`,
+      `${manager} ${scenario} must age at least one dependency cache file`,
     );
   }
   if (isLpmManager(manager)) {
@@ -969,6 +1087,7 @@ function runInstall({ manager, root, output, measured, timing = false, allowUpTo
   if (parsed) {
     writeJson(path.join(output, 'stdout.json'), parsed);
   }
+  const firewallReport = extractFirewallReport(parsed);
   const firewallValidation = verifyFirewall(parsed, manager, firewallModeFor(manager), allowUpToDate);
   return {
     ok: result.status === 0 && !result.error && (!isLpmManager(manager) || parsed !== null) && firewallValidation.ok,
@@ -988,7 +1107,7 @@ function runInstall({ manager, root, output, measured, timing = false, allowUpTo
     package_count: numberAt(parsed, ['count']),
     downloaded: numberAt(parsed, ['downloaded']),
     cached: numberAt(parsed, ['cached']),
-    firewall: parsed?.security?.firewall ?? parsed?.firewall,
+    firewall: firewallReport,
     firewall_validation: firewallValidation,
     linked: numberAt(parsed, ['linked']),
     resolve_ms: numberAt(parsed, ['timing', 'resolve_ms']),
@@ -1012,12 +1131,65 @@ function runInstall({ manager, root, output, measured, timing = false, allowUpTo
   };
 }
 
+function extractFirewallReport(parsed) {
+  const direct = parsed?.security?.firewall ?? parsed?.firewall;
+  if (direct) return direct;
+  if (parsed?.recursive !== true || !Array.isArray(parsed.targets)) return undefined;
+  const reports = parsed.targets
+    .map((target) => target?.security?.firewall ?? target?.firewall)
+    .filter(Boolean);
+  if (reports.length === 0) return undefined;
+  const sumInt = (key) => {
+    const vals = reports.map((report) => report[key]);
+    return vals.every((val) => Number.isSafeInteger(val))
+      ? vals.reduce((acc, val) => acc + val, 0)
+      : undefined;
+  };
+  const sumNum = (selector) => {
+    const vals = reports.map(selector).filter(Number.isFinite);
+    return vals.length > 0 ? vals.reduce((acc, val) => acc + val, 0) : undefined;
+  };
+  const maxNum = (selector) => {
+    const vals = reports.map(selector).filter(Number.isFinite);
+    return vals.length > 0 ? Math.max(...vals) : undefined;
+  };
+  const modes = new Set(reports.map((report) => report.mode));
+  return {
+    enabled: reports.every((report) => report.enabled === true),
+    mode: modes.size === 1 ? [...modes][0] : 'mixed',
+    rpc_failed: reports.some((report) => report.rpc_failed !== false),
+    offline_skipped: reports.some((report) => report.offline_skipped !== false),
+    checked_count: sumInt('checked_count'),
+    allow_count: sumInt('allow_count'),
+    warn_count: sumInt('warn_count'),
+    block_count: sumInt('block_count'),
+    unknown_count: sumInt('unknown_count'),
+    batch_ms: maxNum((report) => report.batch_ms),
+    chunk_count: sumInt('chunk_count'),
+    cache_hit_count: sumInt('cache_hit_count'),
+    join_wait_ms: maxNum((report) => report.join_wait_ms),
+    chunk_sum_ms: sumNum((report) => report.chunk_sum_ms),
+    chunk_max_ms: maxNum((report) => report.chunk_max_ms),
+    client: { requestMs: sumNum((report) => report.client?.requestMs) },
+    worker: { entitlementMs: sumNum((report) => report.worker?.entitlementMs) },
+    target_reports: reports.length,
+  };
+}
+
+function isUpToDateReport(parsed) {
+  if (parsed?.up_to_date === true) return true;
+  if (parsed?.recursive === true && Array.isArray(parsed.targets) && parsed.targets.length > 0) {
+    return parsed.targets.every((target) => target?.up_to_date === true || target?.no_dependencies === true);
+  }
+  return false;
+}
+
 function verifyFirewall(parsed, manager, mode, allowUpToDate = false) {
   if (!isLpmManager(manager) || !['monitor', 'enforce'].includes(mode)) {
     return { ok: true, status: 'not-requested' };
   }
-  const firewall = parsed?.security?.firewall ?? parsed?.firewall;
-  if (!firewall && allowUpToDate && parsed?.up_to_date === true) {
+  const firewall = extractFirewallReport(parsed);
+  if (!firewall && allowUpToDate && isUpToDateReport(parsed)) {
     return { ok: true, status: 'up-to-date-after-validated-preparation' };
   }
   if (!firewall || firewall.enabled !== true || firewall.mode !== mode) {
@@ -1161,23 +1333,47 @@ function installCommand(
         '--store-dir',
         dependencyCacheDir(manager, root),
       ];
+      if (noEngineStrict) {
+        command.push('--config.engine-strict=false');
+      }
       if (releaseAge) {
         command.push(`--config.minimum-release-age=${releaseAge.minutes}`);
       }
       return command;
     }
-    case 'npm':
-      return [managerBinary(manager), 'install', '--ignore-scripts', '--no-fund', '--loglevel', 'silent'];
+    case 'npm': {
+      const command = [managerBinary(manager), 'install', '--ignore-scripts', '--no-fund', '--loglevel', 'silent'];
+      if (releaseAge) {
+        command.push('--min-release-age', String(releaseAge.days));
+      }
+      return command;
+    }
     case 'aube':
-    case 'nub':
       return [managerBinary(manager), 'install', '--ignore-scripts', '--prefer-frozen-lockfile'];
-    case 'deno':
-      return [managerBinary(manager), 'install', '--node-modules-dir=auto'];
+    case 'nub': {
+      const command = [managerBinary(manager), 'install', '--ignore-scripts', '--prefer-frozen-lockfile'];
+      if (releaseAge) {
+        command.push('--minimum-release-age', String(releaseAge.minutes));
+      }
+      return command;
+    }
+    case 'deno': {
+      const command = [managerBinary(manager), 'install', '--node-modules-dir=auto'];
+      if (releaseAge) {
+        command.push(`--minimum-dependency-age=${releaseAge.minutes}`);
+      }
+      return command;
+    }
     case 'vlt':
       return [managerBinary(manager), 'install', '--cache', dependencyCacheDir(manager, root),
         '--registry', 'https://registry.npmjs.org/', '--registries', 'npm=https://registry.npmjs.org/'];
-    case 'upm':
-      return [managerBinary(manager), 'install', '--store', dependencyCacheDir(manager, root)];
+    case 'upm': {
+      const command = [managerBinary(manager), 'install', '--store', dependencyCacheDir(manager, root)];
+      if (releaseAge) {
+        command.push('--min-release-age', String(releaseAge.days));
+      }
+      return command;
+    }
     case 'yarn':
       return [managerBinary(manager), 'install'];
     default:
@@ -1226,6 +1422,12 @@ function managerEnv(
   env.BUN_INSTALL = path.join(homeDir(root), '.bun');
   env.BUN_INSTALL_CACHE_DIR = path.join(homeDir(root), '.bun', 'install', 'cache');
   env.PNPM_HOME = path.join(homeDir(root), '.pnpm-home');
+  env.PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS = 'false';
+  env.pnpm_config_manage_package_manager_versions = 'false';
+  if (lpmNoEngineStrict) {
+    env.npm_config_engine_strict = 'false';
+    env.pnpm_config_engine_strict = 'false';
+  }
   env.NPM_CONFIG_USERCONFIG = path.join(homeDir(root), '.npmrc');
   env.npm_config_userconfig = env.NPM_CONFIG_USERCONFIG;
   env.NPM_CONFIG_CACHE = path.join(homeDir(root), '.npm');
@@ -1974,6 +2176,7 @@ function parseMinReleaseAge(raw) {
     raw: trimmed,
     seconds,
     minutes: seconds % 60 === 0 ? seconds / 60 : null,
+    days: seconds % 86_400 === 0 ? seconds / 86_400 : null,
     lpm_arg: unit === 's' ? String(seconds) : `${amount}${unit}`,
   };
 }
@@ -1999,10 +2202,18 @@ function validateMinReleaseAgeManagers(selectedManagers, releaseAge) {
   }
   if (
     releaseAge.minutes === null &&
-    selectedManagers.some((manager) => ['pnpm', 'yarn'].includes(baseManager(manager)))
+    selectedManagers.some((manager) => ['pnpm', 'yarn', 'nub', 'deno'].includes(baseManager(manager)))
   ) {
     throw new Error(
-      `--min-release-age=${releaseAge.raw} must be a whole number of minutes when pnpm or yarn is included`,
+      `--min-release-age=${releaseAge.raw} must be a whole number of minutes when pnpm, yarn, nub, or deno is included`,
+    );
+  }
+  if (
+    releaseAge.days === null &&
+    selectedManagers.some((manager) => ['npm', 'upm'].includes(baseManager(manager)))
+  ) {
+    throw new Error(
+      `--min-release-age=${releaseAge.raw} must be a whole number of days when npm or upm is included`,
     );
   }
 }
@@ -2113,6 +2324,21 @@ function parseManagerList(raw) {
   return requested;
 }
 
+// Scored samples compare a few hundred milliseconds; other work on the machine
+// moves them by more than that.
+function refuseLoadedMachine(load1, args) {
+  if (args.allowLoaded) return;
+  const maxLoad = Number(args.maxLoad ?? '2');
+  if (!Number.isFinite(maxLoad) || maxLoad <= 0) {
+    throw new Error(`--max-load must be a positive number, got ${args.maxLoad}`);
+  }
+  if (load1 > maxLoad) {
+    throw new Error(
+      `the machine is busy (1-minute load ${load1.toFixed(2)} > ${maxLoad}); let it settle, raise --max-load, or pass --allow-loaded`,
+    );
+  }
+}
+
 function parseArgs(values) {
   const out = {};
   for (let index = 0; index < values.length; index += 1) {
@@ -2123,6 +2349,10 @@ function parseArgs(values) {
     }
     if (argument === '--self-test') {
       out.selfTest = true;
+      continue;
+    }
+    if (argument === '--allow-loaded') {
+      out.allowLoaded = true;
       continue;
     }
     if (argument === '--keep-work') {
@@ -2162,6 +2392,7 @@ function parseArgs(values) {
       '--lpm-release-age-policy': 'lpmReleaseAgePolicy',
       '--scenarios': 'scenarios',
       '--stale-age-secs': 'staleAgeSecs',
+      '--max-load': 'maxLoad',
       '--fixture': 'fixture',
       '--output': 'output',
       '--work-dir': 'workDir',
@@ -2521,6 +2752,7 @@ function selfTest() {
     'first-install': { lockfile: false, node_modules: false, cache: false },
     'fresh-checkout-warm-cache': { lockfile: false, node_modules: false, cache: true },
     'stale-cache-warm': { lockfile: false, node_modules: false, cache: true },
+    'expired-metadata-warm': { lockfile: false, node_modules: false, cache: true },
     'ci-cold-cache': { lockfile: true, node_modules: false, cache: false },
     'ci-warm-cache': { lockfile: true, node_modules: false, cache: true },
     'installed-cache-gone': { lockfile: true, node_modules: true, cache: false },
@@ -2531,7 +2763,7 @@ function selfTest() {
       const expected = expectedStates[scenario.id];
       assertScenarioState(manager, scenario.id, {
         ...expected,
-        cache_aged_files: scenario.id === 'stale-cache-warm' ? 1 : undefined,
+        cache_aged_files: ['stale-cache-warm', 'expired-metadata-warm'].includes(scenario.id) ? 1 : undefined,
         installed_resolves: expected.node_modules,
         package_store:
           isLpmManager(manager) && !['first-install', 'ci-cold-cache'].includes(scenario.id),
@@ -2562,18 +2794,21 @@ function selfTest() {
   assert.equal(parseMinReleaseAge(undefined), null);
   assert.equal(parseMinReleaseAge('off'), null);
   assert.equal(parseMinReleaseAge('0'), null);
-  assert.deepEqual(parseMinReleaseAge('7d'), { raw: '7d', seconds: 604_800, minutes: 10_080, lpm_arg: '7d' });
-  assert.deepEqual(parseMinReleaseAge('1d'), { raw: '1d', seconds: 86_400, minutes: 1_440, lpm_arg: '1d' });
-  assert.deepEqual(parseMinReleaseAge('12h'), { raw: '12h', seconds: 43_200, minutes: 720, lpm_arg: '12h' });
-  assert.deepEqual(parseMinReleaseAge('90s'), { raw: '90s', seconds: 90, minutes: null, lpm_arg: '90' });
+  assert.deepEqual(parseMinReleaseAge('7d'), { raw: '7d', seconds: 604_800, minutes: 10_080, days: 7, lpm_arg: '7d' });
+  assert.deepEqual(parseMinReleaseAge('1d'), { raw: '1d', seconds: 86_400, minutes: 1_440, days: 1, lpm_arg: '1d' });
+  assert.deepEqual(parseMinReleaseAge('12h'), { raw: '12h', seconds: 43_200, minutes: 720, days: null, lpm_arg: '12h' });
+  assert.deepEqual(parseMinReleaseAge('90s'), { raw: '90s', seconds: 90, minutes: null, days: null, lpm_arg: '90' });
   assert.throws(() => parseMinReleaseAge('7w'), /--min-release-age/);
   assert.equal(parseReleaseAgePolicy(undefined, parseMinReleaseAge('7d')), 'strict');
   assert.equal(parseReleaseAgePolicy('direct', parseMinReleaseAge('7d')), 'direct');
   assert.equal(parseReleaseAgePolicy(undefined, null), undefined);
   assert.throws(() => parseReleaseAgePolicy('transitive', null), /--lpm-release-age-policy/);
-  assert.doesNotThrow(() => validateMinReleaseAgeManagers(['lpm', 'lpm-monitor', 'bun', 'pnpm', 'yarn'], parseMinReleaseAge('7d')));
-  assert.throws(() => validateMinReleaseAgeManagers(['lpm', 'npm'], parseMinReleaseAge('7d')), /not supported for: npm/);
+  assert.doesNotThrow(() =>
+    validateMinReleaseAgeManagers(['lpm', 'lpm-monitor', 'bun', 'pnpm', 'npm', 'nub', 'deno', 'upm', 'yarn'], parseMinReleaseAge('7d')),
+  );
+  assert.throws(() => validateMinReleaseAgeManagers(['lpm', 'vlt'], parseMinReleaseAge('7d')), /not supported for: vlt/);
   assert.throws(() => validateMinReleaseAgeManagers(['lpm', 'pnpm'], parseMinReleaseAge('90s')), /whole number of minutes/);
+  assert.throws(() => validateMinReleaseAgeManagers(['lpm', 'npm'], parseMinReleaseAge('12h')), /whole number of days/);
 
   const sevenDays = parseMinReleaseAge('7d');
   const lpmMraCmd = installCommand('lpm', '/tmp/lpm-bench-self-test', false, {
@@ -2594,15 +2829,127 @@ function selfTest() {
       '--config.minimum-release-age=10080',
     ),
   );
+  assert.deepEqual(
+    installCommand('npm', '/tmp/lpm-bench-self-test', false, { releaseAge: sevenDays }).slice(-2),
+    ['--min-release-age', '7'],
+  );
+  assert.deepEqual(
+    installCommand('upm', '/tmp/lpm-bench-self-test', false, { releaseAge: sevenDays }).slice(-2),
+    ['--min-release-age', '7'],
+  );
+  assert.deepEqual(
+    installCommand('nub', '/tmp/lpm-bench-self-test', false, { releaseAge: sevenDays }).slice(-2),
+    ['--minimum-release-age', '10080'],
+  );
+  assert.ok(
+    installCommand('deno', '/tmp/lpm-bench-self-test', false, { releaseAge: sevenDays }).includes(
+      '--minimum-dependency-age=10080',
+    ),
+  );
   assert.equal(
     managerEnv('yarn', '/tmp/lpm-bench-self-test', false, undefined, sevenDays).YARN_NPM_MINIMAL_AGE_GATE,
     '10080',
   );
+  assert.equal(
+    managerEnv('pnpm', '/tmp/lpm-bench-self-test').PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS,
+    'false',
+  );
+  // Recursive workspace firewall aggregation.
+  assert.equal(
+    verifyFirewall(
+      {
+        recursive: true,
+        targets: [
+          { security: { firewall: { ...healthyFirewall, checked_count: 3, allow_count: 2, warn_count: 1, block_count: 0, unknown_count: 1 } } },
+          { security: { firewall: { ...healthyFirewall, checked_count: 2, allow_count: 2, warn_count: 0, block_count: 0, unknown_count: 0 } } },
+        ],
+      },
+      'lpm',
+      'monitor',
+    ).ok,
+    true,
+  );
+  assert.equal(
+    verifyFirewall(
+      {
+        recursive: true,
+        targets: [
+          { security: { firewall: healthyFirewall } },
+          { security: { firewall: { ...healthyFirewall, rpc_failed: true } } },
+        ],
+      },
+      'lpm',
+      'monitor',
+    ).ok,
+    false,
+  );
+  assert.equal(
+    verifyFirewall(
+      { recursive: true, targets: [{ up_to_date: true }, { no_dependencies: true }] },
+      'lpm',
+      'monitor',
+      true,
+    ).ok,
+    true,
+  );
+
+  // Metadata expiry by each manager's own clock.
+  const expiryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lpm-six-state-expiry-test-'));
+  try {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const bunCache = dependencyCacheDir('bun', expiryRoot);
+    fs.mkdirSync(bunCache, { recursive: true });
+    const manifest = Buffer.alloc(BUN_MANIFEST_EXPIRY_OFFSET + 64);
+    manifest.write(BUN_MANIFEST_HEADER);
+    manifest.writeUInt32LE(nowSecs + 300, BUN_MANIFEST_EXPIRY_OFFSET);
+    fs.writeFileSync(path.join(bunCache, 'react.npm'), manifest);
+    fs.writeFileSync(path.join(bunCache, 'not-a-manifest.npm'), 'other');
+    assert.equal(expireDependencyMetadata('bun', expiryRoot, 7200), 1);
+    const expired = fs.readFileSync(path.join(bunCache, 'react.npm')).readUInt32LE(BUN_MANIFEST_EXPIRY_OFFSET);
+    assert.ok(Math.abs(expired - (nowSecs - 7200)) <= 2, `bun expiry ${expired}`);
+    manifest.writeUInt32LE(7, BUN_MANIFEST_EXPIRY_OFFSET);
+    fs.writeFileSync(path.join(bunCache, 'odd.npm'), manifest);
+    assert.throws(() => expireDependencyMetadata('bun', expiryRoot, 7200), /unrecognized layout/);
+
+    const pnpmMirror = path.join(homeDir(expiryRoot), '.cache', 'pnpm', 'v12', 'metadata', 'registry', 'react.jsonl');
+    fs.mkdirSync(path.dirname(pnpmMirror), { recursive: true });
+    fs.writeFileSync(pnpmMirror, '{}');
+    assert.equal(expireDependencyMetadata('pnpm', expiryRoot, 7200), 1);
+    const pnpmAge = nowSecs - fs.statSync(pnpmMirror).mtimeMs / 1000;
+    assert.ok(pnpmAge >= PNPM_DEFAULT_RELEASE_AGE_SECS + 7100, `pnpm mirror aged ${pnpmAge}s`);
+
+    const lpmMetadata = path.join(lpmHomeDir(expiryRoot), 'cache', 'metadata', 'react.msgpack');
+    fs.mkdirSync(path.dirname(lpmMetadata), { recursive: true });
+    fs.writeFileSync(lpmMetadata, 'x');
+    assert.equal(expireDependencyMetadata('lpm', expiryRoot, 7200), 1);
+    assert.ok(nowSecs - fs.statSync(lpmMetadata).mtimeMs / 1000 >= 7100);
+
+    assert.throws(() => expireDependencyMetadata('npm', expiryRoot, 7200), PreparationError);
+  } finally {
+    fs.rmSync(expiryRoot, { recursive: true, force: true });
+  }
+
+  // A busy machine refuses to start unless told otherwise.
+  assert.throws(() => refuseLoadedMachine(3.5, {}), /machine is busy/);
+  assert.doesNotThrow(() => refuseLoadedMachine(3.5, { allowLoaded: true }));
+  assert.doesNotThrow(() => refuseLoadedMachine(3.5, { maxLoad: '8' }));
+  assert.doesNotThrow(() => refuseLoadedMachine(0.4, {}));
+
+  // Workspace firewall reports keep the cache and join fields.
+  const workspaceFirewall = extractFirewallReport({
+    recursive: true,
+    targets: [
+      { security: { firewall: { ...healthyFirewall, cache_hit_count: 3, join_wait_ms: 40 } } },
+      { security: { firewall: { ...healthyFirewall, cache_hit_count: 2, join_wait_ms: 90 } } },
+    ],
+  });
+  assert.equal(workspaceFirewall.cache_hit_count, 5);
+  assert.equal(workspaceFirewall.join_wait_ms, 90);
 
   // Scenario list parsing.
   assert.equal(parseScenarioList(undefined).length, 6);
   assert.equal(parseScenarioList('default').length, 6);
-  assert.equal(parseScenarioList('all').length, 7);
+  assert.equal(parseScenarioList('all').length, 8);
   assert.deepEqual(
     parseScenarioList('first-install,stale-cache-warm,up-to-date').map((item) => item.id),
     ['first-install', 'stale-cache-warm', 'up-to-date'],
@@ -2748,13 +3095,15 @@ Options:
       --lpm-firewall MODE  Explicit LPM firewall mode: off, monitor, or enforce
       --lpm-no-engine-strict  Pass --no-engine-strict to LPM (for fixtures with strict engines)
       --min-release-age DUR  Apply minimum release-age cooldown across supported managers
-                             (lpm, lpm-monitor, bun, pnpm, yarn), e.g. 1d, 3d, 7d, 12h
+                             (lpm, lpm-monitor, bun, pnpm, npm, nub, deno, upm, yarn), e.g. 1d, 3d, 7d
       --lpm-release-age-policy MODE  LPM release-age policy: strict or direct
                              (defaults to strict when --min-release-age is set for parity)
       --scenarios LIST Comma-separated scenario IDs, "default" (6 states), or "all" (7 states)
                        Supported: first-install, fresh-checkout-warm-cache, stale-cache-warm,
-                       ci-cold-cache, ci-warm-cache, installed-cache-gone, up-to-date
-      --stale-age-secs N  Seconds to age cache mtimes for stale-cache-warm (default: 7200)
+                       expired-metadata-warm, ci-cold-cache, ci-warm-cache, installed-cache-gone,
+                       up-to-date
+      --stale-age-secs N  Seconds to age cache mtimes for stale-cache-warm, and how far past
+                       expiry expired-metadata-warm sets each manager's metadata (default: 7200)
       --verify-module SPEC  Explicit module specifier to resolve via Node createRequire
                             (repeatable; supports "<workspace-rel-dir>:<specifier>")
       --keep-project-scripts  Keep root/member install lifecycle scripts in staged manifests
@@ -2767,6 +3116,8 @@ Options:
                        recorded in plan.json and reused by --resume)
       --resume         Continue an incomplete run without replacing completed attempts
       --keep-work      Preserve prepared projects in the work directory
+      --max-load N     Refuse to start while the 1-minute load average exceeds N (default: 2)
+      --allow-loaded   Start even on a busy machine
       --self-test      Run harness unit checks without installing packages
   -h, --help           Show this help
 
