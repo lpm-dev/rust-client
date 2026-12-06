@@ -1283,7 +1283,10 @@ impl MetadataFetchScheduler {
                 continue;
             }
             match Arc::clone(&self.revalidation_semaphore).try_acquire_owned() {
-                Ok(permit) => self.spawn_prefetch(pending, permit),
+                Ok(permit) => {
+                    lpm_registry::timing::record_stale_revalidation_prefetch();
+                    self.spawn_prefetch(pending, permit);
+                }
                 Err(_) => {
                     self.prefetch_queued.insert(pending.canonical.clone());
                     self.stale_prefetch_pending.push_front(pending);

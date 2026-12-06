@@ -814,6 +814,7 @@ pub(super) async fn stale_cache_dependencies(
     else {
         return Vec::new();
     };
+    lpm_registry::timing::record_stale_revalidation_expired_view();
     let mut dependencies = Vec::new();
     match view {
         lpm_registry::StaleResolverView::History {
