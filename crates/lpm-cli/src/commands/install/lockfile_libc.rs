@@ -8,9 +8,13 @@
 //! every later read of the lockfile and into the next write. Frozen installs
 //! use the answers without writing.
 //!
-//! A command that can reach the registry runs its install transaction inside
-//! [`scope_verification`]; the transaction then verifies the lockfiles it is
-//! about to load under its lock, with [`verify_in_transaction`].
+//! A command runs its install transaction inside [`scope_verification`]; the
+//! transaction then verifies the lockfiles it is about to load under its lock,
+//! with [`verify_in_transaction`].
+//!
+//! An answer describes a locked artifact, which never changes, so answers
+//! persist in a private cache beside the registry metadata: later installs
+//! reuse them without asking again, and offline installs apply them.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -39,17 +43,31 @@ static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
 struct VerificationContext {
     client: RegistryClient,
     route_table: Option<RouteTable>,
+    offline: bool,
     json_output: bool,
 }
 
 tokio::task_local! {
     static CONTEXT: Arc<VerificationContext>;
+    static COMMAND_REPORT: ();
+}
+
+/// Run `future` on a task its command spawned, whose report already counts
+/// what the command's verification found, so the install it runs starts no
+/// counts of its own.
+pub(crate) async fn within_command_report<F: Future>(future: F) -> F::Output {
+    COMMAND_REPORT.scope((), future).await
+}
+
+fn command_report_in_scope() -> bool {
+    CONTEXT.try_with(|_| ()).is_ok() || COMMAND_REPORT.try_with(|_| ()).is_ok()
 }
 
 /// Run `future`, a command's install or mutation, so that the workspace or
 /// project transaction it opens verifies the lockfiles it loads. Offline
-/// commands verify nothing. The outermost scope starts the command's report
-/// counts from zero.
+/// commands apply only cached answers. The outermost scope starts the command's report
+/// counts from zero; so does every command that spawns installs, before it
+/// runs them inside [`within_command_report`].
 pub(crate) async fn scope_verification<F: Future>(
     client: &RegistryClient,
     route_table: Option<&RouteTable>,
@@ -57,15 +75,13 @@ pub(crate) async fn scope_verification<F: Future>(
     json_output: bool,
     future: F,
 ) -> F::Output {
-    if offline {
-        return future.await;
-    }
-    if CONTEXT.try_with(|_| ()).is_err() {
+    if !command_report_in_scope() {
         reset_report();
     }
     let context = Arc::new(VerificationContext {
         client: client.clone_with_config(),
         route_table: route_table.cloned(),
+        offline,
         json_output,
     });
     CONTEXT.scope(context, future).await
@@ -83,14 +99,10 @@ pub(crate) async fn verify_in_transaction(project_root: &Path, extra: &[PathBuf]
         extra,
         &context.client,
         context.route_table.as_ref(),
+        context.offline,
         context.json_output,
     )
     .await;
-}
-
-/// Whether the command runs inside [`scope_verification`].
-pub(crate) fn verification_in_scope() -> bool {
-    CONTEXT.try_with(|_| ()).is_ok()
 }
 
 /// Start a command's report counts from zero; a long-lived process runs
@@ -137,12 +149,14 @@ fn unconfirmed_message(count: usize) -> String {
 
 /// Verify the rows of the lockfile owning `project_root`, and of `extra`
 /// lockfiles the install will read, before anything loads them for the
-/// install. Must run before a workspace coordinator snapshots the lockfile.
+/// install: from cached answers first, then, online, from the registry. Must
+/// run before a workspace coordinator snapshots the lockfile.
 pub(super) async fn verify_lockfile_libc_before_install(
     project_root: &Path,
     extra: &[PathBuf],
     client: &RegistryClient,
     preloaded_route_table: Option<&RouteTable>,
+    offline: bool,
     json_output: bool,
 ) {
     let mut lockfiles = Vec::with_capacity(extra.len() + 1);
@@ -150,6 +164,20 @@ pub(super) async fn verify_lockfile_libc_before_install(
     lockfiles.extend_from_slice(extra);
     let candidates = libc_candidates(&lockfiles);
     if candidates.is_empty() {
+        return;
+    }
+    let cache_root = client.cache_dir().map(Path::to_path_buf);
+    let (cached, remaining) = {
+        let cache_root = cache_root.clone();
+        tokio::task::spawn_blocking(move || cached_answers(cache_root.as_deref(), candidates))
+            .await
+            .unwrap_or_else(|_| (Vec::new(), Vec::new()))
+    };
+    let mut outcome = VerificationOutcome::default();
+    outcome.record(cached);
+    if remaining.is_empty() || offline {
+        outcome.unanswered = remaining;
+        outcome.finish(json_output);
         return;
     }
     let loaded_route_table;
@@ -162,6 +190,7 @@ pub(super) async fn verify_lockfile_libc_before_install(
             }
             Err(error) => {
                 tracing::debug!("lockfile libc check skipped: routes unavailable: {error}");
+                outcome.finish(json_output);
                 return;
             }
         },
@@ -173,10 +202,58 @@ pub(super) async fn verify_lockfile_libc_before_install(
         Ok(client) => client,
         Err(error) => {
             tracing::debug!("lockfile libc check skipped: TLS configuration failed: {error}");
+            outcome.finish(json_output);
             return;
         }
     };
-    verify_candidates(candidates, &client, route_table, json_output).await;
+    let (answered, unanswered) = ask_registry(remaining, &client, route_table).await;
+    if !answered.is_empty() {
+        let persisted = answered.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            persist_answers(cache_root.as_deref(), &persisted);
+        })
+        .await;
+    }
+    outcome.record(answered);
+    outcome.unanswered = unanswered;
+    outcome.finish(json_output);
+}
+
+/// What one verification pass found.
+#[derive(Default)]
+struct VerificationOutcome {
+    recovered: usize,
+    unanswered: Vec<LibcVerificationCandidate>,
+}
+
+impl VerificationOutcome {
+    fn record(&mut self, answers: Vec<LibcVerification>) {
+        self.recovered += answers
+            .iter()
+            .filter(|answer| !answer.libc.is_empty())
+            .count();
+        lpm_lockfile::record_libc_verifications(answers);
+    }
+
+    fn finish(self, json_output: bool) {
+        lpm_lockfile::record_libc_verification_attempts(&self.unanswered);
+        let unverified = self.unanswered.len();
+        RECOVERED.fetch_add(self.recovered, Ordering::Relaxed);
+        UNCONFIRMED.fetch_add(unverified, Ordering::Relaxed);
+        if json_output {
+            return;
+        }
+        if self.recovered > 0 {
+            output::info(&format!(
+                "Recovered the libc restriction of {} Linux native package{} in lpm.lock",
+                self.recovered,
+                plural(self.recovered)
+            ));
+        }
+        if unverified > 0 {
+            output::warn(&unconfirmed_message(unverified));
+        }
+    }
 }
 
 /// Rows of the given lockfiles that no answer in this process covers yet. A
@@ -207,12 +284,13 @@ fn libc_candidates(lockfiles: &[PathBuf]) -> Vec<LibcVerificationCandidate> {
     candidates
 }
 
-async fn verify_candidates(
+/// The registry's answers for `candidates`, and the candidates it couldn't
+/// answer for their locked artifact.
+async fn ask_registry(
     candidates: Vec<LibcVerificationCandidate>,
     client: &RegistryClient,
     route_table: &RouteTable,
-    json_output: bool,
-) {
+) -> (Vec<LibcVerification>, Vec<LibcVerificationCandidate>) {
     let answers: Vec<(LibcVerificationCandidate, Option<Vec<String>>)> =
         futures::stream::iter(candidates)
             .map(|candidate| async move {
@@ -222,42 +300,164 @@ async fn verify_candidates(
             .buffer_unordered(CONCURRENT_VERIFICATIONS)
             .collect()
             .await;
-
-    let mut recovered = 0usize;
+    let mut answered = Vec::with_capacity(answers.len());
     let mut unanswered = Vec::new();
-    let mut verifications = Vec::with_capacity(answers.len());
     for (candidate, libc) in answers {
         match libc {
-            Some(libc) => {
-                recovered += usize::from(!libc.is_empty());
-                verifications.push(LibcVerification {
-                    name: candidate.name,
-                    version: candidate.version,
-                    source: candidate.source,
-                    integrity: candidate.integrity,
-                    libc,
-                });
-            }
+            Some(libc) => answered.push(LibcVerification {
+                name: candidate.name,
+                version: candidate.version,
+                source: candidate.source,
+                integrity: candidate.integrity,
+                libc,
+            }),
             None => unanswered.push(candidate),
         }
     }
-    lpm_lockfile::record_libc_verifications(verifications);
-    lpm_lockfile::record_libc_verification_attempts(&unanswered);
-    let unverified = unanswered.len();
-    RECOVERED.fetch_add(recovered, Ordering::Relaxed);
-    UNCONFIRMED.fetch_add(unverified, Ordering::Relaxed);
+    (answered, unanswered)
+}
 
-    if json_output {
+const ANSWER_CACHE_SUBDIR: &str = "libc-answers";
+const ANSWER_CACHE_FILE: &str = "answers-v1.json";
+const ANSWER_CACHE_LOCK: &str = "libc-answers.lock";
+const MAX_ANSWER_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CACHED_ANSWERS: usize = 20_000;
+/// How long a write waits for another to finish before giving up; the cache
+/// is best-effort.
+const ANSWER_CACHE_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AnswerCacheFile {
+    answers: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn answer_cache_key(
+    source: Option<&str>,
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+) -> String {
+    let source = source.unwrap_or_default();
+    let integrity = integrity.unwrap_or_default();
+    let mut key =
+        String::with_capacity(source.len() + name.len() + version.len() + integrity.len() + 3);
+    key.push_str(source);
+    key.push('\n');
+    key.push_str(name);
+    key.push('@');
+    key.push_str(version);
+    key.push('\n');
+    key.push_str(integrity);
+    key
+}
+
+fn read_answer_cache(dir: &cap_std::fs::Dir) -> AnswerCacheFile {
+    crate::private_cache_dir::read_trusted_file(dir, ANSWER_CACHE_FILE, MAX_ANSWER_CACHE_BYTES)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Answers the cache under `cache_root` holds for `candidates`, and the
+/// candidates it holds none for.
+fn cached_answers(
+    cache_root: Option<&Path>,
+    candidates: Vec<LibcVerificationCandidate>,
+) -> (Vec<LibcVerification>, Vec<LibcVerificationCandidate>) {
+    let Some(opened) = cache_root
+        .and_then(|root| crate::private_cache_dir::open_nofollow(root, ANSWER_CACHE_SUBDIR, false))
+    else {
+        return (Vec::new(), candidates);
+    };
+    let mut cache = read_answer_cache(&opened.dir);
+    if cache.answers.is_empty() {
+        return (Vec::new(), candidates);
+    }
+    let mut answered = Vec::new();
+    let mut remaining = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let key = answer_cache_key(
+            candidate.source.as_deref(),
+            &candidate.name,
+            &candidate.version,
+            candidate.integrity.as_deref(),
+        );
+        match cache.answers.remove(&key) {
+            Some(libc) => answered.push(LibcVerification {
+                name: candidate.name,
+                version: candidate.version,
+                source: candidate.source,
+                integrity: candidate.integrity,
+                libc,
+            }),
+            None => remaining.push(candidate),
+        }
+    }
+    (answered, remaining)
+}
+
+/// Add `answers` to the cache under `cache_root`, under its lock.
+fn persist_answers(cache_root: Option<&Path>, answers: &[LibcVerification]) {
+    let Some(cache_root) = cache_root else {
         return;
+    };
+    let Some(opened) =
+        crate::private_cache_dir::open_nofollow(cache_root, ANSWER_CACHE_SUBDIR, true)
+    else {
+        return;
+    };
+    let Some(_lock) = lock_answer_cache(&opened.root, cache_root) else {
+        tracing::debug!("lockfile libc answer cache stayed locked; skipped its update");
+        return;
+    };
+    // Opening it with `create` purged whatever an untrusted mode let others
+    // plant, so what it holds now was written under this lock.
+    let mut cache = read_answer_cache(&opened.dir);
+    for answer in answers {
+        if cache.answers.len() >= MAX_CACHED_ANSWERS {
+            break;
+        }
+        cache.answers.insert(
+            answer_cache_key(
+                answer.source.as_deref(),
+                &answer.name,
+                &answer.version,
+                answer.integrity.as_deref(),
+            ),
+            answer.libc.clone(),
+        );
     }
-    if recovered > 0 {
-        output::info(&format!(
-            "Recovered the libc restriction of {recovered} Linux native package{} in lpm.lock",
-            plural(recovered)
-        ));
+    match serde_json::to_vec(&cache) {
+        Ok(bytes) => {
+            if let Err(error) =
+                crate::private_cache_dir::write_owner_only(&opened.dir, ANSWER_CACHE_FILE, &bytes)
+            {
+                tracing::debug!(%error, "failed to persist lockfile libc answers");
+            }
+        }
+        Err(error) => tracing::debug!(%error, "failed to encode lockfile libc answers"),
     }
-    if unverified > 0 {
-        output::warn(&unconfirmed_message(unverified));
+}
+
+fn lock_answer_cache(
+    root: &cap_std::fs::Dir,
+    cache_root: &Path,
+) -> Option<lpm_common::ExclusiveLockHandle> {
+    let name = std::ffi::OsStr::new(ANSWER_CACHE_LOCK);
+    let started = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(1);
+    loop {
+        match lpm_common::try_acquire_capability_exclusive_lock(root, cache_root, name) {
+            Ok(Some(handle)) => return Some(handle),
+            Ok(None) if started.elapsed() < ANSWER_CACHE_LOCK_PATIENCE => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::debug!(%error, "failed to lock the lockfile libc answer cache");
+                return None;
+            }
+        }
     }
 }
 
@@ -335,4 +535,86 @@ async fn registry_libc(
         return None;
     }
     Some(manifest.libc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(integrity: &str) -> LibcVerificationCandidate {
+        LibcVerificationCandidate {
+            name: "native".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            registry: Some("https://registry.npmjs.org".to_string()),
+            integrity: Some(integrity.to_string()),
+        }
+    }
+
+    fn answer(integrity: &str, libc: &[&str]) -> LibcVerification {
+        let candidate = candidate(integrity);
+        LibcVerification {
+            name: candidate.name,
+            version: candidate.version,
+            source: candidate.source,
+            integrity: candidate.integrity,
+            libc: libc.iter().map(|value| (*value).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn cached_answers_cover_only_the_artifact_they_were_given_for() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("metadata");
+        persist_answers(Some(&cache_root), &[answer("sha512-a", &["musl"])]);
+
+        let (answered, remaining) = cached_answers(
+            Some(&cache_root),
+            vec![candidate("sha512-a"), candidate("sha512-b")],
+        );
+
+        assert_eq!(answered, [answer("sha512-a", &["musl"])]);
+        assert_eq!(remaining, [candidate("sha512-b")]);
+    }
+
+    #[test]
+    fn answers_written_by_separate_installs_accumulate() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("metadata");
+        persist_answers(Some(&cache_root), &[answer("sha512-a", &["musl"])]);
+        persist_answers(Some(&cache_root), &[answer("sha512-b", &[])]);
+
+        let (answered, remaining) = cached_answers(
+            Some(&cache_root),
+            vec![candidate("sha512-a"), candidate("sha512-b")],
+        );
+
+        assert_eq!(answered.len(), 2);
+        assert!(remaining.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answers_planted_while_the_cache_was_writable_by_others_are_ignored() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("metadata");
+        persist_answers(Some(&cache_root), &[answer("sha512-a", &["musl"])]);
+        let dir = cache_root.join(ANSWER_CACHE_SUBDIR);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let (answered, _) = cached_answers(Some(&cache_root), vec![candidate("sha512-a")]);
+        assert!(
+            answered.is_empty(),
+            "a directory others can write is not trusted"
+        );
+
+        persist_answers(Some(&cache_root), &[answer("sha512-b", &[])]);
+        let (answered, _) = cached_answers(
+            Some(&cache_root),
+            vec![candidate("sha512-a"), candidate("sha512-b")],
+        );
+        assert_eq!(answered, [answer("sha512-b", &[])]);
+    }
 }

@@ -18527,6 +18527,18 @@ async fn frozen_install_uses_recovered_libc_without_writing_the_version_13_lockf
     );
 }
 
+/// How many times the registry was asked for the native build's version document.
+async fn native_version_document_requests(mock: &MockRegistry) -> usize {
+    let wanted = format!("/{LIBC_NATIVE}/{LIBC_VERSION}");
+    mock.server()
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == wanted)
+        .count()
+}
+
 fn frozen_install(project: &TempProject, mock: &MockRegistry) -> std::process::Output {
     lpm_with_registry(project, &mock.url())
         .args([
@@ -18551,6 +18563,8 @@ async fn frozen_install_from_a_version_13_lockfile_is_up_to_date_once_its_tree_u
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
+    let asked_before = native_version_document_requests(&mock).await;
+    assert!(asked_before > 0, "the first run asks the registry");
 
     let second = frozen_install(&project, &mock);
 
@@ -18560,11 +18574,47 @@ async fn frozen_install_from_a_version_13_lockfile_is_up_to_date_once_its_tree_u
         stderr.contains("Up to date"),
         "a tree built from the same recovered answers is current: {stderr}"
     );
+    assert_eq!(
+        native_version_document_requests(&mock).await,
+        asked_before,
+        "the answer the first run cached is reused instead of asked for again"
+    );
     assert!(
         project
             .read_file("lpm.lock")
             .contains("lockfile-version = 13")
     );
+}
+
+#[tokio::test]
+async fn offline_frozen_install_applies_the_libc_answers_an_online_install_cached() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let online = frozen_install(&project, &mock);
+    assert!(
+        online.status.success(),
+        "{}",
+        String::from_utf8_lossy(&online.stderr)
+    );
+
+    let offline = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--offline",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn offline frozen lpm install");
+
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        offline.status.success(),
+        "the answers the online run cached keep the offline run from wanting the build it skipped: {stderr}"
+    );
+    assert!(!native_linked_beside_parent(&project));
 }
 
 #[tokio::test]
@@ -18645,6 +18695,9 @@ enum WorkspaceRepairRun {
     /// `lpm install <pkg>` in a member, which opens its workspace transaction
     /// before the install runs.
     AddInMember,
+    /// A recursive `--json` install, whose report must carry what the
+    /// workspace pass recovered.
+    RecursiveJson,
 }
 
 const LIBC_PURE_ADDITION: &str = "libc-pure-addition";
@@ -18759,6 +18812,18 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
         member.output().expect("spawn member lpm install")
     } else if run == WorkspaceRepairRun::RetryAfterUnconfirmed {
         bare_install(&project)
+    } else if run == WorkspaceRepairRun::RecursiveJson {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "--json",
+                "install",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn recursive lpm install --json")
     } else if frozen {
         lpm_with_registry(&project, &mock.url())
             .args([
@@ -18781,10 +18846,20 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
         "recursive install failed\nstdout:\n{}\nstderr:\n{stderr}",
         String::from_utf8_lossy(&repaired.stdout),
     );
-    assert!(
-        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
-        "{stderr}"
-    );
+    if run == WorkspaceRepairRun::RecursiveJson {
+        let report: serde_json::Value =
+            serde_json::from_slice(&repaired.stdout).expect("recursive install --json emits JSON");
+        assert_eq!(
+            report["lockfile_libc"],
+            serde_json::json!({ "recovered": 1, "unconfirmed": 0 }),
+            "{report:#}"
+        );
+    } else {
+        assert!(
+            stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+            "{stderr}"
+        );
+    }
     if frozen {
         assert_eq!(
             project.read_file("lpm.lock"),
@@ -18867,6 +18942,14 @@ async fn frozen_recursive_install_uses_recovered_libc_without_writing_the_worksp
 async fn recursive_install_retries_libc_verification_after_an_install_that_could_not_confirm_it() {
     assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
         WorkspaceRepairRun::RetryAfterUnconfirmed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recursive_install_json_reports_the_libc_rows_its_workspace_pass_recovered() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::RecursiveJson,
     )
     .await;
 }

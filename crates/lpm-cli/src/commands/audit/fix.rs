@@ -334,7 +334,9 @@ async fn run_fix_inner(
     }
 
     let project_dirs = [project_dir.to_path_buf()];
-    let fix_result =
+    let fix_result = crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
         crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
             project_dir,
             &project_dirs,
@@ -404,8 +406,9 @@ async fn run_fix_inner(
                 );
                 Ok((firewall_bypassed, completion))
             },
-        )
-        .await;
+        ),
+    )
+    .await;
 
     let (firewall_bypassed, completion) = fix_result?;
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;

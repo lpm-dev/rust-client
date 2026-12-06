@@ -241,20 +241,19 @@ pub(crate) async fn run_recursive_workspace_install(
         let validation_ms = duration_ms(validation_started.elapsed());
 
         super::lockfile_libc::reset_report();
-        if !options.offline {
-            let member_lockfiles: Vec<PathBuf> = legacy_importers
-                .iter()
-                .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))
-                .collect();
-            super::lockfile_libc::verify_lockfile_libc_before_install(
-                &workspace.root,
-                &member_lockfiles,
-                client,
-                None,
-                options.json_output,
-            )
-            .await;
-        }
+        let member_lockfiles: Vec<PathBuf> = legacy_importers
+            .iter()
+            .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))
+            .collect();
+        super::lockfile_libc::verify_lockfile_libc_before_install(
+            &workspace.root,
+            &member_lockfiles,
+            client,
+            None,
+            options.offline,
+            options.json_output,
+        )
+        .await;
         let lockfile_coordinator_started = Instant::now();
         let workspace_lockfile_coordinator =
             Arc::new(workspace_lockfile::WorkspaceLockfileCoordinator::new(
@@ -1022,7 +1021,10 @@ fn spawn_workspace_target_install(
                     shared_node_versions,
                     crate::security_approval::scope_managed_policy_cache(
                         shared_managed_policy,
-                        super::socket_firewall::SocketScope::run(socket_scope, install),
+                        super::socket_firewall::SocketScope::run(
+                            socket_scope,
+                            super::lockfile_libc::within_command_report(install),
+                        ),
                     ),
                 ),
             );

@@ -5523,4 +5523,11 @@ fn header_version_is_unknown_unless_metadata_leads() {
         None
     );
     assert_eq!(lockfile_version_from_header(""), None);
+    assert_eq!(
+        lockfile_version_from_header(
+            "[metadata]\nresolved-with = \"\"\"\nlockfile-version = 14\n\"\"\"\nlockfile-version = 13\n"
+        ),
+        None,
+        "a version line inside a multi-line string is not the version"
+    );
 }

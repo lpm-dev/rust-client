@@ -722,9 +722,13 @@ pub async fn run(
             .await?
             .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
     } else {
-        crate::commands::install::workspace_lockfile::scope_member_source_delivery(
-            project_dir,
-            operation,
+        crate::commands::install::scope_lockfile_libc_verification(
+            client,
+            json_output,
+            crate::commands::install::workspace_lockfile::scope_member_source_delivery(
+                project_dir,
+                operation,
+            ),
         )
         .await?
         .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)

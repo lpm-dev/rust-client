@@ -2479,7 +2479,11 @@ pub async fn run_install_filtered_add(
                                                             resolution_shared,
                                                             idx,
                                                             {
-                                                                let install = Box::pin(install);
+                                                                let install = Box::pin(
+                                                                    super::lockfile_libc::within_command_report(
+                                                                        install,
+                                                                    ),
+                                                                );
                                                                 async {
                                                                     if let Some(capture) =
                                                                         capture.as_ref()

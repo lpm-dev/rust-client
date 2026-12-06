@@ -1005,11 +1005,6 @@ struct WorkspaceLockfileTransaction {
     root: PathBuf,
     coordinator: Arc<WorkspaceLockfileCoordinator>,
     manifest_transactions: Mutex<Vec<crate::manifest_tx::ManifestTransaction>>,
-    /// The member lockfiles the coordinator loaded without verifying their
-    /// libc rows first, because the command opened the transaction outside
-    /// [`super::lockfile_libc::scope_verification`]; the first install inside
-    /// it verifies them late, so at least its writes record the answers.
-    unverified_lockfiles: Mutex<Option<Vec<PathBuf>>>,
 }
 
 fn legacy_lockfile_paths(legacy_importers: &[(String, PathBuf)]) -> Vec<PathBuf> {
@@ -1209,27 +1204,17 @@ where
     if active() {
         return future.await;
     }
-    if let Ok((root, coordinator, unverified_lockfiles)) =
-        ACTIVE_TRANSACTION.try_with(|transaction| {
-            let unverified_lockfiles = if super::lockfile_libc::verification_in_scope() {
-                transaction
-                    .unverified_lockfiles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-            } else {
-                None
-            };
-            (
-                transaction.root.clone(),
-                Arc::clone(&transaction.coordinator),
-                unverified_lockfiles,
-            )
-        })
-    {
-        if let Some(lockfiles) = unverified_lockfiles {
-            super::lockfile_libc::verify_in_transaction(&root, &lockfiles).await;
-        }
+    // The command that opened this transaction verified what it loaded, if it
+    // runs inside `scope_verification`. Verifying now would fill rows the
+    // coordinator already snapshotted unfilled, so the install would build its
+    // tree from those while its write recorded the answers; unverified rows
+    // keep the older lockfile version instead, and the next install repairs.
+    if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        (
+            transaction.root.clone(),
+            Arc::clone(&transaction.coordinator),
+        )
+    }) {
         let importer = importer_key(&root, project_dir)?;
         return scope(coordinator, Arc::<str>::from(importer), future).await;
     }
@@ -1284,7 +1269,6 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
-        let verified = super::lockfile_libc::verification_in_scope();
         super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
         let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
             &workspace.root,
@@ -1297,7 +1281,6 @@ where
                     root: transaction_root,
                     coordinator: Arc::clone(&coordinator),
                     manifest_transactions: Mutex::new(Vec::new()),
-                    unverified_lockfiles: Mutex::new((!verified).then_some(legacy_lockfiles)),
                 },
                 async {
                     let result = scope(
@@ -1438,7 +1421,6 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
-        let verified = super::lockfile_libc::verification_in_scope();
         super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
         let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
             &workspace.root,
@@ -1450,7 +1432,6 @@ where
                     root: workspace.root.clone(),
                     coordinator: Arc::clone(&coordinator),
                     manifest_transactions: Mutex::new(Vec::new()),
-                    unverified_lockfiles: Mutex::new((!verified).then_some(legacy_lockfiles)),
                 },
                 async {
                     let result = future.await?;
@@ -2120,7 +2101,6 @@ mod tests {
                     root: transaction_root.path().to_path_buf(),
                     coordinator: Arc::new(coordinator),
                     manifest_transactions: Mutex::new(Vec::new()),
-                    unverified_lockfiles: Mutex::new(None),
                 },
                 async { active_lockfile_snapshot(directory.path()) },
             )
@@ -2142,7 +2122,6 @@ mod tests {
                     root: transaction_root.path().to_path_buf(),
                     coordinator: Arc::new(transaction),
                     manifest_transactions: Mutex::new(Vec::new()),
-                    unverified_lockfiles: Mutex::new(None),
                 },
                 scope(Arc::new(target), Arc::from("."), async {
                     active_lockfile_snapshot(transaction_root.path())
