@@ -4802,3 +4802,107 @@ async fn direct_version_document_hits_in_memory_command_cache_without_re_reading
     assert!(second.metadata.versions.contains_key("1.2.3"));
     server.verify().await;
 }
+
+/// A 206 answer to the 128-byte suffix probe, ending with `tail`.
+fn packument_suffix_response(tail: &str, content_range_total: u64) -> wiremock::ResponseTemplate {
+    let body = format!("{}{tail}", "x".repeat(128 - tail.len()));
+    wiremock::ResponseTemplate::new(206)
+        .insert_header(
+            "content-range",
+            format!(
+                "bytes {}-{}/{content_range_total}",
+                content_range_total - 128,
+                content_range_total - 1
+            ),
+        )
+        .insert_header("cache-control", "public, max-age=300")
+        .set_body_string(body)
+}
+
+#[tokio::test]
+async fn npm_packument_modified_reads_the_last_128_bytes_of_the_abbreviated_document() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    Mock::given(method("GET"))
+        .and(path("/probed"))
+        .and(header("range", "bytes=-128"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .and(header("accept-encoding", "identity"))
+        .respond_with(packument_suffix_response(
+            r#","modified":"2025-01-01T00:00:00.000Z"}"#,
+            4096,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()));
+
+    assert_eq!(
+        client.npm_packument_modified("probed").await.as_deref(),
+        Some("2025-01-01T00:00:00.000Z")
+    );
+    client.flush_pending_cache_writes().await;
+    let warm = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()));
+    assert_eq!(
+        warm.npm_packument_modified("probed").await.as_deref(),
+        Some("2025-01-01T00:00:00.000Z"),
+        "a fresh proof is served from the cache without a request"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn npm_packument_modified_proves_nothing_without_a_valid_partial_answer() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let modified = r#","modified":"2025-01-01T00:00:00.000Z"}"#;
+    let cases = [
+        (
+            "ignores-range",
+            ResponseTemplate::new(200).set_body_string(format!("{{\"name\":\"x\"{modified}")),
+        ),
+        ("refuses-range", ResponseTemplate::new(416)),
+        (
+            "wrong-content-range",
+            packument_suffix_response(modified, 4096)
+                .insert_header("content-range", "bytes 0-127/4096"),
+        ),
+        (
+            "not-modified-last",
+            packument_suffix_response(r#","modified":"2025-01-01T00:00:00.000Z"},"x":1}"#, 4096),
+        ),
+        (
+            "nested-modified",
+            packument_suffix_response(r#""time":{"modified":"2025-01-01T00:00:00.000Z"}}"#, 4096),
+        ),
+    ];
+    for (name, response) in cases {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    for name in [
+        "ignores-range",
+        "refuses-range",
+        "wrong-content-range",
+        "not-modified-last",
+        "nested-modified",
+    ] {
+        assert_eq!(client.npm_packument_modified(name).await, None, "{name}");
+    }
+}

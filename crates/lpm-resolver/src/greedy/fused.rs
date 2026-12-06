@@ -2,8 +2,9 @@ use super::edge::process_edge_with_preferred;
 use super::manifest::{
     ExactMetadataFetchOutcome, FetchResult, FetchedMetadata, MetadataFetchCompletion,
     MetadataFetchKey, cached_manifest_from_importer_or_facts, complete_metadata_fetch,
-    ensure_policy_metadata_for_cached_manifest, exact_metadata_fast_path_eligible,
-    fetch_metadata_for_resolver_with_permit, fetch_metadata_for_resolver_with_permit_and_exact,
+    ensure_policy_metadata_for_cached_manifest, exact_document_lane_eligible,
+    exact_metadata_fast_path_eligible, fetch_metadata_for_resolver_with_permit,
+    fetch_metadata_for_resolver_with_permit_and_exact,
     fetch_metadata_for_resolver_with_trace_detail, fetch_preferred_metadata_for_resolver,
     fetch_preferred_prefetch_metadata_for_resolver, hydrate_cached_manifest_for_edge,
     parse_borrowed_fetched_metadata, parse_cached_metadata_for_resolver, parse_fetched_metadata,
@@ -1021,7 +1022,7 @@ impl MetadataFetchScheduler {
         self.prefetch_inflight.insert(pending.canonical.clone());
         let policy_semaphore = Arc::clone(&self.policy_semaphore);
         let exact_document_lane = pending.exact_version.is_some()
-            && exact_metadata_fast_path_eligible(
+            && exact_document_lane_eligible(
                 &pending.client,
                 &pending.route_table,
                 &pending.canonical,
@@ -1055,7 +1056,11 @@ impl MetadataFetchScheduler {
                         drop(permit);
                         Err(error)
                     }
-                    ExactMetadataFetchOutcome::Fallback => {
+                    outcome @ (ExactMetadataFetchOutcome::Fallback
+                    | ExactMetadataFetchOutcome::ReleaseAgeUnproven) => {
+                        if matches!(outcome, ExactMetadataFetchOutcome::ReleaseAgeUnproven) {
+                            lpm_registry::timing::record_exact_document_policy_bypass();
+                        }
                         fetch_metadata_for_resolver_with_permit_and_exact(
                             &pending.client,
                             &pending.route_table,
@@ -1391,7 +1396,7 @@ impl MetadataFetchScheduler {
 
     fn enqueue_pending_demand(&mut self, pending: PendingMetadataFetch) {
         let exact_document_lane = pending.exact_version.is_some()
-            && exact_metadata_fast_path_eligible(
+            && exact_document_lane_eligible(
                 &pending.client,
                 &pending.route_table,
                 &pending.canonical,
@@ -1436,7 +1441,7 @@ impl MetadataFetchScheduler {
                 .record_wait_duration(pending.queued_at.elapsed());
         }
         let exact_document_lane = pending.exact_version.is_some()
-            && exact_metadata_fast_path_eligible(
+            && exact_document_lane_eligible(
                 &pending.client,
                 &pending.route_table,
                 &pending.canonical,
@@ -1473,35 +1478,48 @@ impl MetadataFetchScheduler {
                         drop(permit);
                         Err(error)
                     }
+                    // Like a package without the version-document lane: one history
+                    // fetch per package, hinted with the first pinned version, under
+                    // the metadata and policy permits.
+                    ExactMetadataFetchOutcome::ReleaseAgeUnproven => {
+                        lpm_registry::timing::record_exact_document_policy_bypass();
+                        drop(active_fetch);
+                        let mut exact_permit = Some(permit);
+                        let fallback = fallback_metadata.package(&pending.canonical);
+                        let result = fallback
+                            .get_or_try_init(|| async {
+                                let metadata_permit =
+                                    acquire_metadata_permit(&metadata_semaphore, &pending.telemetry)
+                                        .await;
+                                drop(exact_permit.take());
+                                let _active_fetch = pending.telemetry.enter();
+                                fetch_metadata_for_resolver_with_permit_and_exact(
+                                    &pending.client,
+                                    &pending.route_table,
+                                    &pending.canonical,
+                                    &pending.policy,
+                                    pending.include_speculation,
+                                    pending.trace_metadata_fetches,
+                                    metadata_permit,
+                                    &policy_semaphore,
+                                    pending.exact_version.as_deref(),
+                                )
+                                .await
+                            })
+                            .await
+                            .cloned();
+                        drop(exact_permit);
+                        result
+                    }
                     ExactMetadataFetchOutcome::Fallback => {
                         drop(active_fetch);
                         let mut exact_permit = Some(permit);
                         let fallback = fallback_metadata.package(&pending.canonical);
                         let result = fallback
                             .get_or_try_init(|| async {
-                                let fallback_permit = match Arc::clone(&metadata_semaphore)
-                                    .try_acquire_owned()
-                                {
-                                    Ok(permit) => permit,
-                                    Err(tokio::sync::TryAcquireError::NoPermits) => {
-                                        pending
-                                            .telemetry
-                                            .semaphore_wait_count
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        let wait_start = Instant::now();
-                                        let permit = Arc::clone(&metadata_semaphore)
-                                            .acquire_owned()
-                                            .await
-                                            .expect("metadata semaphore must outlive the resolver");
-                                        pending
-                                            .telemetry
-                                            .record_wait_duration(wait_start.elapsed());
-                                        permit
-                                    }
-                                    Err(tokio::sync::TryAcquireError::Closed) => {
-                                        panic!("metadata semaphore must outlive the resolver")
-                                    }
-                                };
+                                let fallback_permit =
+                                    acquire_metadata_permit(&metadata_semaphore, &pending.telemetry)
+                                        .await;
                                 drop(exact_permit.take());
                                 let _fallback_permit = fallback_permit;
                                 let _active_fetch = pending.telemetry.enter();
@@ -1535,11 +1553,8 @@ impl MetadataFetchScheduler {
                 .await
             } else {
                 if pending.exact_version.is_some()
+                    && pending.policy.requires_trust_history()
                     && reads_public_npm(&pending.client, &pending.route_table, &pending.canonical)
-                    && (pending.policy.requires_trust_history()
-                        || pending
-                            .policy
-                            .release_age_applies_to_package(&pending.canonical))
                 {
                     lpm_registry::timing::record_exact_document_policy_bypass();
                 }
@@ -5078,5 +5093,30 @@ mod metadata_timeline_bound_tests {
             "promoted plain demand must fall back to full packument instead of inheriting /latest prefetch failure",
         );
         assert!(fetched.info.version_view("1.0.0").is_some());
+    }
+}
+
+/// A metadata permit, counting the wait in `telemetry` when none is free.
+async fn acquire_metadata_permit(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    telemetry: &MetadataFetchTelemetry,
+) -> tokio::sync::OwnedSemaphorePermit {
+    match Arc::clone(semaphore).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(tokio::sync::TryAcquireError::NoPermits) => {
+            telemetry
+                .semaphore_wait_count
+                .fetch_add(1, Ordering::Relaxed);
+            let wait_start = Instant::now();
+            let permit = Arc::clone(semaphore)
+                .acquire_owned()
+                .await
+                .expect("metadata semaphore must outlive the resolver");
+            telemetry.record_wait_duration(wait_start.elapsed());
+            permit
+        }
+        Err(tokio::sync::TryAcquireError::Closed) => {
+            panic!("metadata semaphore must outlive the resolver")
+        }
     }
 }

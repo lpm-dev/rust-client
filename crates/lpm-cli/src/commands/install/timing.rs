@@ -1509,6 +1509,11 @@ pub(super) fn metadata_fetch_detail_json_from_snapshot(
             "attempt_count": snapshot.exact_documents.attempt_count,
             "hit_count": snapshot.exact_documents.hit_count,
             "policy_bypass_count": snapshot.exact_documents.policy_bypass_count,
+            "packument_modified": {
+                "probe_count": snapshot.exact_documents.packument_modified_probe_count,
+                "unproven_count": snapshot.exact_documents.packument_modified_unproven_count,
+                "cached_count": snapshot.exact_documents.packument_modified_cached_count,
+            },
             "oversized_history_count": snapshot.exact_documents.oversized_history_count,
             "oversized_history_skip_count": snapshot.exact_documents.oversized_history_skip_count,
             "fallback_count": snapshot
@@ -2326,6 +2331,9 @@ mod tests {
                 attempt_count: 2,
                 hit_count: 1,
                 policy_bypass_count: 3,
+                packument_modified_probe_count: 6,
+                packument_modified_unproven_count: 7,
+                packument_modified_cached_count: 8,
                 oversized_history_count: 4,
                 oversized_history_skip_count: 5,
                 fetch_error_fallback_count: 1,
@@ -2371,6 +2379,10 @@ mod tests {
         assert_eq!(
             json["npm_direct_version_documents"]["policy_bypass_count"],
             3
+        );
+        assert_eq!(
+            json["npm_direct_version_documents"]["packument_modified"],
+            serde_json::json!({ "probe_count": 6, "unproven_count": 7, "cached_count": 8 })
         );
         assert_eq!(json["npm_direct_version_documents"]["fallback_count"], 2);
         assert_eq!(

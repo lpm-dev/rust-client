@@ -36,6 +36,7 @@ mod install_accounting;
 mod manifest;
 mod mcp;
 mod metadata;
+mod modified_probe;
 mod projection;
 mod public_npm;
 mod release_time_stream;

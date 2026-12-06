@@ -556,7 +556,7 @@ fn version_doc_has_immutable_dist(name: &str, version: &str, metadata: &PackageM
 }
 
 impl RegistryClient {
-    fn metadata_cache_key_for_origin(
+    pub(super) fn metadata_cache_key_for_origin(
         &self,
         namespace: &str,
         registry_url: &str,
@@ -940,7 +940,7 @@ impl RegistryClient {
         name = "metadata_request",
         skip_all
     )]
-    async fn send_policy_metadata_request_on_lane(
+    pub(super) async fn send_policy_metadata_request_on_lane(
         &self,
         request_builder: reqwest::RequestBuilder,
         lane: usize,

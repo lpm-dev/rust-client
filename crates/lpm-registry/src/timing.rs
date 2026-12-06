@@ -378,6 +378,27 @@ pub fn record_exact_document_policy_bypass() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// How a release-age proof found a packument's `modified` time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackumentModifiedLookup {
+    /// A suffix read proved it.
+    Probed,
+    /// A suffix read couldn't prove it.
+    Unproven,
+    /// A fresh cached answer had it.
+    Cached,
+}
+
+pub fn record_packument_modified_lookup(lookup: PackumentModifiedLookup) {
+    let detail = metadata_fetch_detail();
+    let counter = match lookup {
+        PackumentModifiedLookup::Probed => &detail.packument_modified_probe_count,
+        PackumentModifiedLookup::Unproven => &detail.packument_modified_unproven_count,
+        PackumentModifiedLookup::Cached => &detail.packument_modified_cached_count,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn record_exact_document_fallback(reason: ExactDocumentFallbackReason) {
     let counter = match reason {
         ExactDocumentFallbackReason::FetchError => {
@@ -619,6 +640,9 @@ struct MetadataFetchDetailCounters {
     exact_document_attempt_count: AtomicU64,
     exact_document_hit_count: AtomicU64,
     exact_document_policy_bypass_count: AtomicU64,
+    packument_modified_probe_count: AtomicU64,
+    packument_modified_unproven_count: AtomicU64,
+    packument_modified_cached_count: AtomicU64,
     exact_document_oversized_history_count: AtomicU64,
     exact_document_oversized_history_skip_count: AtomicU64,
     exact_document_fetch_error_count: AtomicU64,
@@ -702,6 +726,12 @@ impl MetadataFetchDetailCounters {
             .store(0, Ordering::Relaxed);
         self.exact_document_hit_count.store(0, Ordering::Relaxed);
         self.exact_document_policy_bypass_count
+            .store(0, Ordering::Relaxed);
+        self.packument_modified_probe_count
+            .store(0, Ordering::Relaxed);
+        self.packument_modified_unproven_count
+            .store(0, Ordering::Relaxed);
+        self.packument_modified_cached_count
             .store(0, Ordering::Relaxed);
         self.exact_document_oversized_history_count
             .store(0, Ordering::Relaxed);
@@ -1030,6 +1060,15 @@ impl MetadataFetchDetailCounters {
                 policy_bypass_count: self
                     .exact_document_policy_bypass_count
                     .load(Ordering::Relaxed),
+                packument_modified_probe_count: self
+                    .packument_modified_probe_count
+                    .load(Ordering::Relaxed),
+                packument_modified_unproven_count: self
+                    .packument_modified_unproven_count
+                    .load(Ordering::Relaxed),
+                packument_modified_cached_count: self
+                    .packument_modified_cached_count
+                    .load(Ordering::Relaxed),
                 oversized_history_count: self
                     .exact_document_oversized_history_count
                     .load(Ordering::Relaxed),
@@ -1117,6 +1156,13 @@ pub struct ExactDocumentSnapshot {
     pub attempt_count: u64,
     pub hit_count: u64,
     pub policy_bypass_count: u64,
+    /// Suffix reads that proved when a packument last changed, for the
+    /// release-age policy.
+    pub packument_modified_probe_count: u64,
+    /// Suffix reads that couldn't prove it.
+    pub packument_modified_unproven_count: u64,
+    /// Proofs answered from a fresh cached probe.
+    pub packument_modified_cached_count: u64,
     /// Full histories found over the size cap for selecting one version.
     pub oversized_history_count: u64,
     /// Lookups that skipped a history already known to be over that cap.

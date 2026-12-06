@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use wiremock::matchers::{
-    body_json, body_partial_json, body_string_contains, header, method, path, path_regex,
-    query_param, query_param_is_missing,
+    body_json, body_partial_json, body_string_contains, header, header_exists, method, path,
+    path_regex, query_param, query_param_is_missing,
 };
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -567,6 +567,49 @@ impl Respond for NoPublishedSkillsResponder {
             "available": false,
             "skills": [],
         }))
+    }
+}
+
+/// Whether a mocked registry answers `Range: bytes=-N` on a packument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackumentRanges {
+    /// As registry.npmjs.org does: `206` with the last N bytes.
+    Suffix,
+    /// The whole document with `200`, as a proxy that drops the header does.
+    Ignored,
+}
+
+/// registry.npmjs.org's answer to `Range: bytes=-N` on an abbreviated
+/// packument: `206` with the document's last N bytes, un-encoded, and `416`
+/// for any range that isn't a non-empty suffix.
+struct PackumentSuffixRangeResponder {
+    document: Vec<u8>,
+}
+
+impl Respond for PackumentSuffixRangeResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let total = self.document.len();
+        let suffix_len = request
+            .headers
+            .get("range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("bytes=-"))
+            .and_then(|len| len.parse::<usize>().ok())
+            .filter(|len| *len > 0);
+        let Some(suffix_len) = suffix_len else {
+            return ResponseTemplate::new(416)
+                .insert_header("content-range", format!("bytes */{total}"));
+        };
+        let start = total.saturating_sub(suffix_len);
+        ResponseTemplate::new(206)
+            .insert_header(
+                "content-range",
+                format!("bytes {start}-{}/{total}", total - 1),
+            )
+            .set_body_raw(
+                self.document[start..].to_vec(),
+                "application/vnd.npm.install-v1+json",
+            )
     }
 }
 
@@ -3361,6 +3404,72 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
             .mount(self.server())
             .await;
+        self
+    }
+
+    /// Serve every npm document of `metadata`'s package the way
+    /// registry.npmjs.org does: the abbreviated packument without `time` and
+    /// ending with the top-level `modified`, the full packument with both,
+    /// and one version document per version. `ranges` decides how the
+    /// abbreviated packument answers a suffix range.
+    pub async fn with_npm_package_documents(
+        &self,
+        metadata: &serde_json::Value,
+        modified: &str,
+        ranges: PackumentRanges,
+    ) -> &Self {
+        const ABBREVIATED: &str = "application/vnd.npm.install-v1+json";
+        let name = metadata["name"]
+            .as_str()
+            .expect("with_npm_package_documents: metadata must name the package");
+        let mut abbreviated = metadata.clone();
+        let fields = abbreviated
+            .as_object_mut()
+            .expect("with_npm_package_documents: metadata must be an object");
+        fields.remove("time");
+        fields.remove("modified");
+        let mut abbreviated = serde_json::to_vec(&abbreviated).expect("serialize packument");
+        assert_eq!(abbreviated.pop(), Some(b'}'));
+        abbreviated.extend_from_slice(b",\"modified\":");
+        abbreviated.extend_from_slice(&serde_json::to_vec(modified).expect("serialize modified"));
+        abbreviated.push(b'}');
+
+        if ranges == PackumentRanges::Suffix {
+            Mock::given(method("GET"))
+                .and(path(format!("/{name}")))
+                .and(header("accept", ABBREVIATED))
+                .and(header_exists("range"))
+                .respond_with(PackumentSuffixRangeResponder {
+                    document: abbreviated.clone(),
+                })
+                .with_priority(1)
+                .mount(self.server())
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .and(header("accept", ABBREVIATED))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(abbreviated, ABBREVIATED))
+            .mount(self.server())
+            .await;
+        let mut full = metadata.clone();
+        full["modified"] = serde_json::Value::from(modified);
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(full))
+            .mount(self.server())
+            .await;
+        for (version, document) in metadata["versions"]
+            .as_object()
+            .expect("with_npm_package_documents: metadata must list versions")
+        {
+            Mock::given(method("GET"))
+                .and(path(format!("/{name}/{version}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(document))
+                .mount(self.server())
+                .await;
+        }
         self
     }
 
