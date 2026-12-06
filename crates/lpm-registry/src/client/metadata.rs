@@ -4718,9 +4718,11 @@ impl RegistryClient {
 
             for vp in version_paths {
                 let version = vp.version;
+                // A published version's manifest and publish time never change,
+                // so expired entries that hold them still answer.
                 if let Some(path) = vp.selected_history.as_deref()
                     && let Some(entry) =
-                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
+                        Self::read_metadata_cache_path_entry_of_any_age_as::<PackageMetadata>(path)
                     && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
                     && entry.value.time.contains_key(&version)
                 {
@@ -4763,7 +4765,7 @@ impl RegistryClient {
                 }
                 if let Some(path) = vp.direct_version.as_deref()
                     && let Some(entry) =
-                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
+                        Self::read_metadata_cache_path_entry_of_any_age_as::<PackageMetadata>(path)
                     && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
                 {
                     let mut metadata = entry.value;
@@ -4800,25 +4802,28 @@ impl RegistryClient {
                         }
                     });
                 } else {
-                    let disk_rt = release_times_cache_path
-                        .as_deref()
-                        .and_then(|path| {
-                            Self::read_metadata_cache_path_entry_as::<ReleaseTimeMetadata>(path)
-                        })
-                        .filter(|entry| entry.value.matches_package(&pkg_name_owned))
-                        .or_else(|| {
-                            full_cache_path
-                                .as_deref()
-                                .and_then(|path| {
-                                    Self::read_metadata_cache_path_entry_as::<ReleaseTimeMetadata>(
-                                        path,
-                                    )
-                                })
-                                .filter(|entry| {
-                                    entry.value.matches_package(&pkg_name_owned)
-                                        && !entry.value.time.is_empty()
-                                })
-                        });
+                    let disk_rt =
+                        release_times_cache_path
+                            .as_deref()
+                            .and_then(|path| {
+                                Self::read_metadata_cache_path_entry_of_any_age_as::<
+                                    ReleaseTimeMetadata,
+                                >(path)
+                            })
+                            .filter(|entry| entry.value.matches_package(&pkg_name_owned))
+                            .or_else(|| {
+                                full_cache_path
+                                    .as_deref()
+                                    .and_then(|path| {
+                                        Self::read_metadata_cache_path_entry_of_any_age_as::<
+                                            ReleaseTimeMetadata,
+                                        >(path)
+                                    })
+                                    .filter(|entry| {
+                                        entry.value.matches_package(&pkg_name_owned)
+                                            && !entry.value.time.is_empty()
+                                    })
+                            });
                     if let Some(entry) = disk_rt {
                         missing_times.retain(|version| {
                             if let Some(time) = entry.value.time.get(version) {

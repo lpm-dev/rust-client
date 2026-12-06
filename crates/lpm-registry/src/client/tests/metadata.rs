@@ -4838,6 +4838,89 @@ async fn blocked_set_meta_reuses_expired_sidecars_bound_to_a_fresh_source_packum
     server.verify().await;
 }
 
+#[tokio::test]
+async fn blocked_set_meta_reads_published_facts_from_expired_entries_that_list_the_version() {
+    use wiremock::MockServer;
+
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+    // A cold install resolved the version through its version document and
+    // read its publish time from the release-time map.
+    let version_document: PackageMetadata = serde_json::from_value(serde_json::json!({
+        "name": "published-facts",
+        "versions": {
+            "3.1.0": {
+                "name": "published-facts",
+                "version": "3.1.0",
+                "dist": {
+                    "tarball": format!("{}/published-facts/-/published-facts-3.1.0.tgz", server.uri()),
+                    "integrity": "sha512-published"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    client.write_metadata_cache_entry(
+        &client.npm_direct_version_metadata_cache_key(
+            "published-facts",
+            "3.1.0",
+            PublicNpmAccess::ANONYMOUS,
+        ),
+        &version_document,
+        None,
+        MetadataCacheDirective::Unspecified,
+    );
+    client.write_metadata_cache_entry(
+        &client.npm_direct_release_times_cache_key("published-facts"),
+        &ReleaseTimeMetadata {
+            name: Some("published-facts".to_owned()),
+            time: HashMap::from([
+                ("modified".to_owned(), "2025-03-01T00:00:00.000Z".to_owned()),
+                ("3.1.0".to_owned(), "2025-02-01T00:00:00.000Z".to_owned()),
+            ]),
+            versions: None,
+        },
+        None,
+        MetadataCacheDirective::Unspecified,
+    );
+    let hours_ago = std::fs::FileTimes::new()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600));
+    for entry in walkdir_files(tmp.path()) {
+        std::fs::File::options()
+            .write(true)
+            .open(&entry)
+            .and_then(|file| file.set_times(hours_ago))
+            .unwrap();
+    }
+
+    let mut later = RegistryClient::new().with_npm_registry_url(server.uri());
+    later.cache_dir = Some(tmp.path().to_path_buf());
+    let meta = later
+        .get_npm_blocked_set_meta_for_versions(
+            "published-facts",
+            &["3.1.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("a published version's facts never change");
+
+    assert_eq!(
+        meta.time.get("3.1.0").map(String::as_str),
+        Some("2025-02-01T00:00:00.000Z")
+    );
+    assert_eq!(
+        meta.versions["3.1.0"]
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.integrity.as_deref()),
+        Some("sha512-published")
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 fn walkdir_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut dirs = vec![root.to_path_buf()];

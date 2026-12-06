@@ -1388,6 +1388,22 @@ impl RegistryClient {
         })
     }
 
+    /// [`Self::read_metadata_cache_path_entry_as`] whatever the entry's age,
+    /// for facts that never change once published. An expired entry reports
+    /// no remaining freshness.
+    pub(super) fn read_metadata_cache_path_entry_of_any_age_as<T: serde::de::DeserializeOwned>(
+        path: &std::path::Path,
+    ) -> Option<MetadataCacheEntry<T>> {
+        let mut entry = open_metadata_cache_entry(path)?;
+        let remaining_freshness = entry.remaining_freshness().unwrap_or_default();
+        let value = decode_metadata_cache_payload(&mut entry.reader)?;
+        Some(MetadataCacheEntry {
+            value,
+            etag: entry.header.etag,
+            remaining_freshness,
+        })
+    }
+
     pub(super) async fn read_stale_metadata_cache_entry_as_async<
         T: serde::de::DeserializeOwned + Send + 'static,
     >(
