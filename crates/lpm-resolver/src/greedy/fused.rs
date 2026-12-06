@@ -24,6 +24,18 @@ use tracing::Instrument as _;
 
 const EXACT_DOCUMENT_CONCURRENCY_MULTIPLIER: usize = 4;
 const MAX_EXACT_DOCUMENT_CONCURRENCY: usize = 96;
+const REVALIDATION_CONCURRENCY_MULTIPLIER: usize = 4;
+const MAX_REVALIDATION_CONCURRENCY: usize = 128;
+
+/// Concurrent revalidations of expired cache entries for a packument limit.
+/// Most are answered 304 or with a small `/latest` document, and the
+/// registry client bounds the memory of any large body itself.
+fn revalidation_limit(limit: usize) -> usize {
+    limit
+        .saturating_mul(REVALIDATION_CONCURRENCY_MULTIPLIER)
+        .min(MAX_REVALIDATION_CONCURRENCY)
+        .max(limit)
+}
 
 /// Command-scoped permit pool shared by importer-local resolver passes.
 #[derive(Clone)]
@@ -31,6 +43,7 @@ pub struct SharedMetadataConcurrency {
     semaphore: Arc<tokio::sync::Semaphore>,
     exact_document_semaphore: Arc<tokio::sync::Semaphore>,
     policy_semaphore: Arc<tokio::sync::Semaphore>,
+    revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     limit: usize,
     exact_document_limit: usize,
 }
@@ -46,6 +59,9 @@ impl SharedMetadataConcurrency {
             semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
             exact_document_semaphore: Arc::new(tokio::sync::Semaphore::new(exact_document_limit)),
             policy_semaphore: Arc::new(tokio::sync::Semaphore::new(24)),
+            revalidation_semaphore: Arc::new(tokio::sync::Semaphore::new(revalidation_limit(
+                limit,
+            ))),
             limit,
             exact_document_limit,
         }
@@ -72,6 +88,7 @@ impl SharedMetadataConcurrency {
                 &other.exact_document_semaphore,
             )
             && Arc::ptr_eq(&self.policy_semaphore, &other.policy_semaphore)
+            && Arc::ptr_eq(&self.revalidation_semaphore, &other.revalidation_semaphore)
     }
 
     fn semaphore(&self) -> Arc<tokio::sync::Semaphore> {
@@ -84,6 +101,10 @@ impl SharedMetadataConcurrency {
 
     fn policy_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(&self.policy_semaphore)
+    }
+
+    fn revalidation_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.revalidation_semaphore)
     }
 }
 
@@ -951,6 +972,9 @@ struct MetadataFetchScheduler {
     semaphore: Arc<tokio::sync::Semaphore>,
     exact_document_semaphore: Arc<tokio::sync::Semaphore>,
     policy_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounds the stale-cache wave instead of the packument permits demand
+    /// needs.
+    revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     jobs: tokio::task::JoinSet<(MetadataFetchKey, FetchResult)>,
     prefetch_jobs: tokio::task::JoinSet<(CanonicalKey, FetchResult, bool)>,
     prefetch_inflight: AHashSet<CanonicalKey>,
@@ -972,9 +996,6 @@ struct MetadataFetchScheduler {
     stale_seeded: AHashSet<(CanonicalKey, String)>,
     stale_seed_context: Option<Arc<StaleSeedContext>>,
     stale_prefetch_pending: VecDeque<PendingPrefetch>,
-    /// Revalidating an expired entry is a 304 or a small `/latest`
-    /// document, so the wave may use every packument permit demand leaves.
-    stale_prefetch_cap: usize,
 }
 
 /// What every stale-cache seed and the prefetches it starts share.
@@ -1010,10 +1031,14 @@ impl MetadataFetchScheduler {
         semaphore: Arc<tokio::sync::Semaphore>,
         exact_document_semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Self {
+        let revalidation_semaphore = Arc::new(tokio::sync::Semaphore::new(revalidation_limit(
+            semaphore.available_permits(),
+        )));
         Self::with_policy_semaphore(
             semaphore,
             exact_document_semaphore,
             Arc::new(tokio::sync::Semaphore::new(24)),
+            revalidation_semaphore,
         )
     }
 
@@ -1021,13 +1046,14 @@ impl MetadataFetchScheduler {
         semaphore: Arc<tokio::sync::Semaphore>,
         exact_document_semaphore: Arc<tokio::sync::Semaphore>,
         policy_semaphore: Arc<tokio::sync::Semaphore>,
+        revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let prefetch_cap = (semaphore.available_permits() / 2).clamp(1, 12);
-        let stale_prefetch_cap = semaphore.available_permits().saturating_sub(1).max(1);
         Self {
             semaphore,
             exact_document_semaphore,
             policy_semaphore,
+            revalidation_semaphore,
             jobs: tokio::task::JoinSet::new(),
             prefetch_jobs: tokio::task::JoinSet::new(),
             prefetch_inflight: AHashSet::with_capacity(prefetch_cap),
@@ -1045,7 +1071,6 @@ impl MetadataFetchScheduler {
             stale_seeded: AHashSet::new(),
             stale_seed_context: None,
             stale_prefetch_pending: VecDeque::new(),
-            stale_prefetch_cap,
         }
     }
 
@@ -1246,11 +1271,7 @@ impl MetadataFetchScheduler {
     }
 
     fn drain_stale_prefetch_pending(&mut self) {
-        while self.pending.is_empty()
-            && self.prefetch_inflight.len() < self.stale_prefetch_cap
-            && self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE
-            && self.semaphore.available_permits() > 1
-        {
+        while self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE {
             let Some(pending) = self.stale_prefetch_pending.pop_front() else {
                 break;
             };
@@ -1261,7 +1282,7 @@ impl MetadataFetchScheduler {
             {
                 continue;
             }
-            match Arc::clone(&self.semaphore).try_acquire_owned() {
+            match Arc::clone(&self.revalidation_semaphore).try_acquire_owned() {
                 Ok(permit) => self.spawn_prefetch(pending, permit),
                 Err(_) => {
                     self.prefetch_queued.insert(pending.canonical.clone());
@@ -3378,6 +3399,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
         Arc::clone(&metadata_sem),
         exact_document_sem,
         Arc::clone(&policy_sem),
+        metadata_concurrency.revalidation_semaphore(),
     );
     let mut worker_batch_stream = None;
     let mut worker_batch_stream_package_specs: Vec<(String, String)> = Vec::new();

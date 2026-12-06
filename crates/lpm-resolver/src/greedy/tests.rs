@@ -9131,6 +9131,15 @@ async fn resolve_with_cache(
     cache: &std::path::Path,
     root: &str,
 ) -> Vec<String> {
+    resolve_with_cache_and_fanout(server, cache, root, 8).await
+}
+
+async fn resolve_with_cache_and_fanout(
+    server: &wiremock::MockServer,
+    cache: &std::path::Path,
+    root: &str,
+    npm_fanout: usize,
+) -> Vec<String> {
     let client = Arc::new(
         RegistryClient::new()
             .with_npm_registry_url(server.uri())
@@ -9141,7 +9150,7 @@ async fn resolve_with_cache(
         HashMap::from([(root.to_string(), "^1.0.0".to_string())]),
         OverrideSet::empty(),
         RouteTable::from_mode_only(RouteMode::Direct),
-        8,
+        npm_fanout,
         None,
         Arc::new(dashmap::DashMap::new()),
         true,
@@ -9287,4 +9296,72 @@ async fn stale_cache_resolution_follows_a_changed_packument_not_its_expired_copy
         ["changing-root@1.0.0", "new-child@1.0.0"],
         "only answers that arrived decide the tree"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cache_wave_runs_beside_demand_without_taking_its_packument_permits() {
+    const LEAVES: [&str; 4] = ["wave-leaf-a", "wave-leaf-b", "wave-leaf-c", "wave-leaf-d"];
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let root_deps: Vec<(&str, &str)> = LEAVES.iter().map(|leaf| (*leaf, "^1.0.0")).collect();
+    mount_packument(
+        &server,
+        "wave-root",
+        &single_version_packument("wave-root", &root_deps),
+        "\"root-1\"",
+    )
+    .await;
+    for leaf in LEAVES {
+        mount_packument(
+            &server,
+            leaf,
+            &single_version_packument(leaf, &[]),
+            "\"leaf-1\"",
+        )
+        .await;
+    }
+    let cold = resolve_with_cache_and_fanout(&server, cache.path(), "wave-root", 1).await;
+    expire_metadata_cache(cache.path());
+
+    // One packument permit, held by the root's revalidation for 400 ms.
+    server.reset().await;
+    let arrivals = Arc::default();
+    mount_not_modified(
+        &server,
+        "wave-root",
+        "\"root-1\"",
+        std::time::Duration::from_millis(400),
+        &arrivals,
+    )
+    .await;
+    for leaf in LEAVES {
+        mount_not_modified(
+            &server,
+            leaf,
+            "\"leaf-1\"",
+            std::time::Duration::ZERO,
+            &arrivals,
+        )
+        .await;
+    }
+    let stale = resolve_with_cache_and_fanout(&server, cache.path(), "wave-root", 1).await;
+
+    assert_eq!(stale, cold);
+    let arrivals = arrivals.lock().unwrap().clone();
+    let root_arrival = arrivals
+        .iter()
+        .find(|(name, _)| *name == "wave-root")
+        .map(|(_, at)| *at)
+        .expect("the root is revalidated");
+    for leaf in LEAVES {
+        let leaf_arrival = arrivals.iter().find(|(name, _)| *name == leaf).map_or_else(
+            || panic!("{leaf} was revalidated: {arrivals:?}"),
+            |(_, at)| *at,
+        );
+        let after_root = leaf_arrival.saturating_duration_since(root_arrival);
+        assert!(
+            after_root < std::time::Duration::from_millis(300),
+            "{leaf} is revalidated while the root holds the only packument permit (after {after_root:?})"
+        );
+    }
 }
