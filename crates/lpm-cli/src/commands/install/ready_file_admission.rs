@@ -46,14 +46,19 @@ impl State {
 
 pub(super) struct ReadyFileAdmission {
     semaphore: Arc<Semaphore>,
+    contention: Arc<super::fetch::ExtractContention>,
     state: Mutex<State>,
     changed: Notify,
 }
 
 impl ReadyFileAdmission {
-    pub(super) fn new(semaphore: Arc<Semaphore>) -> Self {
+    pub(super) fn new(
+        semaphore: Arc<Semaphore>,
+        contention: Arc<super::fetch::ExtractContention>,
+    ) -> Self {
         Self {
             semaphore,
+            contention,
             state: Mutex::new(State {
                 queues: std::array::from_fn(|_| BTreeMap::new()),
                 next_ticket: 0,
@@ -113,6 +118,7 @@ impl ReadyFileAdmission {
         if let Some(dispatcher) = dispatcher {
             tokio::spawn(dispatcher.run());
         }
+        let _waiting = self.contention.waiting();
         self.changed.notify_one();
         let permit = receiver.await.map_err(|_| admission_closed())?;
         ticket.id = None;
@@ -259,7 +265,7 @@ mod tests {
     async fn ready_large_file_overtakes_ordinary_work_queued_while_capacity_is_busy() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut dispatcher = Box::pin(manual_dispatcher(&admission).run());
         let ordinary = admission.acquire(ReadyClass::Ordinary);
         tokio::pin!(ordinary);
@@ -281,7 +287,7 @@ mod tests {
     async fn both_classes_alternate_and_preserve_fifo_within_each_class() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore, Arc::default()));
         let mut futures = [
             ReadyClass::Ordinary,
             ReadyClass::Large,
@@ -303,7 +309,7 @@ mod tests {
     async fn cancelling_every_ticket_retires_dispatcher_while_capacity_stays_held() {
         let semaphore = Arc::new(Semaphore::new(1));
         let _held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore, Arc::default()));
         let mut dispatcher = Box::pin(manual_dispatcher(&admission).run());
         let mut waiting = Box::pin(admission.acquire(ReadyClass::Large));
         assert!(poll!(&mut waiting).is_pending());
@@ -321,7 +327,7 @@ mod tests {
     #[tokio::test]
     async fn closed_semaphore_wakes_all_queued_and_future_requests() {
         let semaphore = Arc::new(Semaphore::new(0));
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut one = Box::pin(admission.acquire(ReadyClass::Large));
         let mut two = Box::pin(admission.acquire(ReadyClass::Ordinary));
         assert!(poll!(&mut one).is_pending());
@@ -337,7 +343,7 @@ mod tests {
     async fn queue_changes_preserve_semaphore_position_ahead_of_later_streaming_work() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut dispatcher = Box::pin(manual_dispatcher(&admission).run());
         let mut first = Box::pin(admission.acquire(ReadyClass::Ordinary));
         assert!(poll!(&mut first).is_pending());
@@ -359,7 +365,7 @@ mod tests {
     async fn cancelled_receiver_releases_an_already_delivered_permit() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut waiting = Box::pin(admission.acquire(ReadyClass::Large));
         assert!(poll!(&mut waiting).is_pending());
         drop(held);
@@ -373,7 +379,7 @@ mod tests {
     async fn failed_delivery_reuses_capacity_without_consuming_a_class_turn() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let (sender, receiver) = oneshot::channel();
         drop(receiver);
         {
@@ -395,7 +401,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_an_unstarted_dispatcher_drains_waiters_and_allows_replacement() {
         let semaphore = Arc::new(Semaphore::new(0));
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let (sender, receiver) = oneshot::channel();
         {
             let mut state = admission.state();
@@ -423,7 +429,7 @@ mod tests {
     async fn delivered_ticket_guard_cannot_remove_a_successor_after_dispatcher_retires() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut old = Box::pin(admission.acquire(ReadyClass::Large));
         assert!(poll!(&mut old).is_pending());
         drop(held);
@@ -439,7 +445,7 @@ mod tests {
     async fn dropping_a_pending_dispatcher_releases_its_position_and_wakes_both_classes() {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut dispatcher = Box::pin(manual_dispatcher(&admission).run());
         let mut ordinary = Box::pin(admission.acquire(ReadyClass::Ordinary));
         let mut large = Box::pin(admission.acquire(ReadyClass::Large));
@@ -462,7 +468,7 @@ mod tests {
         let one = held.split(1).unwrap();
         let mut stream = Box::pin(semaphore.clone().acquire_many_owned(2));
         assert!(poll!(&mut stream).is_pending());
-        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone()));
+        let admission = Arc::new(ReadyFileAdmission::new(semaphore.clone(), Arc::default()));
         let mut dispatcher = Box::pin(manual_dispatcher(&admission).run());
         let mut file = Box::pin(admission.acquire(ReadyClass::Large));
         assert!(poll!(&mut file).is_pending());

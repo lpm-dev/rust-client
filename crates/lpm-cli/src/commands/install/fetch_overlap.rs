@@ -703,9 +703,6 @@ pub(super) fn streaming_candidate_is_unconstrained(
     ) else {
         return false;
     };
-    if overall.node_engine.is_some() {
-        return false;
-    }
     unconstrained.iter().any(|candidate| {
         if let (Some(left), Some(right)) = (candidate.instance_id, overall.instance_id) {
             left == right
@@ -1542,6 +1539,12 @@ mod tests {
             sized("engine-binary", 1 << 24, Some(">=18")),
             foreign.clone(),
         ];
+        // A required package that declares an engine belongs to the overlap
+        // slice, so the overlap streams it rather than leaving it for later.
+        assert!(streaming_candidate_is_unconstrained(
+            &engine_largest,
+            &engine_largest[..2],
+        ));
         assert!(!streaming_candidate_is_unconstrained(
             &engine_largest,
             &[engine_largest[0].clone()],
