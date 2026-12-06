@@ -1312,6 +1312,100 @@ async fn stale_latest_with_etag_revalidates_before_fetching_packument() {
     server.verify().await;
 }
 
+/// Cache `version`'s latest document for `pkg` without a validator, expired,
+/// the way a cold install leaves a package whose `/latest` answered first:
+/// npm sends no ETag for `/<pkg>/latest`.
+fn cache_expired_latest_without_validator(
+    client: &RegistryClient,
+    server: &MockServer,
+    version: &str,
+) {
+    let key = client.npm_latest_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let manifest: VersionMetadata =
+        serde_json::from_value(downloadable_history(server)["versions"][version].clone()).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &manifest,
+        None,
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    std::fs::set_times(
+        client.cache_path(&key).unwrap(),
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expired_latest_without_validator_asks_only_for_latest_while_it_satisfies_the_range() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    cache_expired_latest_without_validator(&client, &server, "2.0.0");
+    // A real round trip: long enough for a raced history request to go out.
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "max-age=300")
+                .set_body_json(&downloadable_history(&server)["versions"]["2.0.0"])
+                .set_delay(Duration::from_millis(200)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(downloadable_history(&server)))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let result = within_deadline(client.get_npm_preferred_resolution_metadata_with_timings(
+        "pkg",
+        PublicNpmAccess::ANONYMOUS,
+        |version| version.starts_with("2."),
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(result.fetched.metadata.dist_tags["latest"], "2.0.0");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn expired_latest_without_validator_reads_history_once_latest_leaves_the_range() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    cache_expired_latest_without_validator(&client, &server, "1.0.0");
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(&downloadable_history(&server)["versions"]["2.0.0"]),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_history(&server, &downloadable_history(&server)).await;
+
+    let result = within_deadline(client.get_npm_preferred_resolution_metadata_with_timings(
+        "pkg",
+        PublicNpmAccess::ANONYMOUS,
+        |version| version.starts_with("1."),
+    ))
+    .await
+    .unwrap();
+
+    assert!(result.fetched.metadata.versions.contains_key("1.0.0"));
+    assert_eq!(request_counts(&server).await, (1, 1));
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn stale_partial_preferred_entry_skips_doomed_304_when_range_is_uncovered() {
     let server = MockServer::start().await;
