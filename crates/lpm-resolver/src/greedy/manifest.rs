@@ -1543,13 +1543,25 @@ pub(super) async fn refresh_missing_range(
     {
         return Ok(info);
     }
-    let metadata = crate::provider::revalidate_metadata(client, route_table, &edge.canonical)
+    revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await
+}
+
+/// Fetch `canonical` from the registry again, past any release-age window,
+/// and replace the importer's copy with the answer.
+async fn revalidate_manifest(
+    canonical: &CanonicalKey,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    shared_cache: &SharedCache,
+    policy: &ResolverPolicy,
+) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    let metadata = crate::provider::revalidate_metadata(client, route_table, canonical)
         .await
-        .map_err(|error| metadata_fetch_error(&edge.canonical, error))?;
+        .map_err(|error| metadata_fetch_error(canonical, error))?;
     let fresh = Arc::new(parse_owned_metadata_to_cache_info(metadata));
-    shared_cache.insert(edge.canonical.clone(), fresh.clone());
+    shared_cache.insert(canonical.clone(), fresh.clone());
     ensure_policy_metadata_for_cached_manifest(
-        &edge.canonical,
+        canonical,
         fresh,
         client,
         route_table,
@@ -1558,6 +1570,26 @@ pub(super) async fn refresh_missing_range(
         lpm_registry::timing::metadata_fetch_detail_enabled(),
     )
     .await
+}
+
+/// `fetched` as peer requirements on `canonical` can use it: a document the
+/// release-age window kept is fetched again when one of them names a
+/// dist-tag, since tags move without any version aging.
+pub(super) async fn peer_manifest_with_current_tags(
+    canonical: &CanonicalKey,
+    fetched: Result<Arc<CachedPackageInfo>, ResolveError>,
+    requirements_name_a_tag: bool,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    shared_cache: &SharedCache,
+    policy: &ResolverPolicy,
+) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    match fetched {
+        Ok(info) if requirements_name_a_tag && info.expired_within_release_age_window => {
+            revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
+        }
+        other => other,
+    }
 }
 
 pub(super) async fn ensure_policy_metadata_for_cached_manifest(

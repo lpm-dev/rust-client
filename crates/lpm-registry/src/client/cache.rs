@@ -56,6 +56,15 @@ enum CacheWriteAnswer {
     OnDisk,
 }
 
+/// Why an entry's freshness is restarted without rewriting it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CacheRefresh {
+    /// The registry just answered for it with a 304.
+    RegistryValidated,
+    /// Its content was found current without asking the registry.
+    Unvalidated,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MetadataCacheDirective {
     Unspecified,
@@ -160,19 +169,160 @@ fn read_bounded_cache_line<R: std::io::BufRead>(reader: &mut R, cap: u64) -> Opt
 #[derive(Clone)]
 pub(super) struct MetadataCacheHeader {
     pub(super) fresh_for: std::time::Duration,
+    /// When the registry last answered for this entry, with a 200 or a 304.
+    /// Entries written before this was recorded have none.
+    pub(super) validated_at: Option<std::time::SystemTime>,
     pub(super) etag: Option<String>,
     pub(super) content_id: u128,
 }
 
+/// Digits of the validation time on the freshness line, fixed so a 304 can
+/// rewrite it in place.
+const METADATA_CACHE_VALIDATED_AT_DIGITS: usize = 10;
+
+/// The freshness line: the lifetime in seconds, then optionally a space and
+/// the Unix second the registry last validated the entry.
+fn parse_metadata_cache_freshness_line(line: &[u8]) -> Option<(u64, Option<u64>)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let (fresh_for, validated_at) = match line.split_once(' ') {
+        Some((fresh_for, validated_at)) => {
+            if validated_at.len() != METADATA_CACHE_VALIDATED_AT_DIGITS
+                || !validated_at.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            (fresh_for, Some(validated_at.parse::<u64>().ok()?))
+        }
+        None => (line, None),
+    };
+    let fresh_for = fresh_for.parse::<u64>().ok()?;
+    (fresh_for <= METADATA_CACHE_TTL.as_secs()).then_some((fresh_for, validated_at))
+}
+
+fn metadata_cache_freshness_line(fresh_for: std::time::Duration) -> String {
+    let validated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since_epoch| since_epoch.as_secs());
+    format!(
+        "{} {validated_at:0width$}",
+        fresh_for.as_secs(),
+        width = METADATA_CACHE_VALIDATED_AT_DIGITS
+    )
+}
+
+/// Record in place that the registry just validated the entry at `path`.
+/// Returns false when the entry predates recorded validation times or isn't
+/// a metadata cache entry, so the caller must rewrite it instead.
+fn record_metadata_cache_validation(path: &std::path::Path) -> bool {
+    use std::io::{Read as _, Seek as _, Write as _};
+
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut head =
+        [0u8; METADATA_CACHE_MAGIC.len() + METADATA_CACHE_FRESHNESS_LINE_CAP as usize + 1];
+    let Ok(read) = file.read(&mut head) else {
+        return false;
+    };
+    let Some(after_magic) = head[..read].strip_prefix(METADATA_CACHE_MAGIC) else {
+        return false;
+    };
+    let Some(line_end) = after_magic.iter().position(|&byte| byte == b'\n') else {
+        return false;
+    };
+    let line = &after_magic[..line_end];
+    if !matches!(
+        parse_metadata_cache_freshness_line(line),
+        Some((_, Some(_)))
+    ) {
+        return false;
+    }
+    let offset = METADATA_CACHE_MAGIC.len() + line_end - METADATA_CACHE_VALIDATED_AT_DIGITS;
+    let validated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since_epoch| since_epoch.as_secs());
+    let digits = format!(
+        "{validated_at:0width$}",
+        width = METADATA_CACHE_VALIDATED_AT_DIGITS
+    );
+    file.seek(std::io::SeekFrom::Start(offset as u64)).is_ok()
+        && file.write_all(digits.as_bytes()).is_ok()
+}
+
+/// Make every metadata cache entry under `dir` look as if the registry last
+/// validated it at `validated_at`: its recorded validation time and its
+/// expiry move together. Files without a recorded validation only get the
+/// expiry. For tests that age a cache.
+#[doc(hidden)]
+pub fn set_metadata_cache_validation_time(
+    dir: &std::path::Path,
+    validated_at: std::time::SystemTime,
+) {
+    use std::io::{Read as _, Seek as _, Write as _};
+
+    let seconds = validated_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since_epoch| since_epoch.as_secs());
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let Ok(mut file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            else {
+                continue;
+            };
+            let mut head =
+                [0u8; METADATA_CACHE_MAGIC.len() + METADATA_CACHE_FRESHNESS_LINE_CAP as usize + 1];
+            let read = file.read(&mut head).unwrap_or(0);
+            let freshness =
+                head[..read]
+                    .strip_prefix(METADATA_CACHE_MAGIC)
+                    .and_then(|after_magic| {
+                        let line_end = after_magic.iter().position(|&byte| byte == b'\n')?;
+                        Some((
+                            line_end,
+                            parse_metadata_cache_freshness_line(&after_magic[..line_end])?,
+                        ))
+                    });
+            let expiry = match freshness {
+                Some((line_end, (fresh_for, Some(_)))) => {
+                    let offset =
+                        METADATA_CACHE_MAGIC.len() + line_end - METADATA_CACHE_VALIDATED_AT_DIGITS;
+                    let digits = format!(
+                        "{seconds:0width$}",
+                        width = METADATA_CACHE_VALIDATED_AT_DIGITS
+                    );
+                    if file.seek(std::io::SeekFrom::Start(offset as u64)).is_err()
+                        || file.write_all(digits.as_bytes()).is_err()
+                    {
+                        continue;
+                    }
+                    validated_at + std::time::Duration::from_secs(fresh_for)
+                }
+                _ => validated_at,
+            };
+            let _ = file.set_times(std::fs::FileTimes::new().set_modified(expiry));
+        }
+    }
+}
+
 fn read_metadata_cache_header<R: std::io::BufRead>(reader: &mut R) -> Option<MetadataCacheHeader> {
     let freshness_line = read_bounded_cache_line(reader, METADATA_CACHE_FRESHNESS_LINE_CAP)?;
-    let fresh_for_secs = std::str::from_utf8(&freshness_line)
-        .ok()?
-        .parse::<u64>()
-        .ok()?;
-    if fresh_for_secs > METADATA_CACHE_TTL.as_secs() {
-        return None;
-    }
+    let (fresh_for_secs, validated_at) = parse_metadata_cache_freshness_line(&freshness_line)?;
     let etag_line = read_bounded_cache_line(reader, METADATA_CACHE_ETAG_LINE_CAP)?;
     let etag = std::str::from_utf8(&etag_line)
         .ok()
@@ -188,6 +338,8 @@ fn read_metadata_cache_header<R: std::io::BufRead>(reader: &mut R) -> Option<Met
     )?)?;
     Some(MetadataCacheHeader {
         fresh_for: std::time::Duration::from_secs(fresh_for_secs),
+        validated_at: validated_at
+            .map(|seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
         etag,
         content_id,
     })
@@ -344,18 +496,18 @@ impl OpenedMetadataCacheEntry {
             .filter(|remaining| *remaining <= self.header.fresh_for)
     }
 
-    /// Whether the registry last validated this entry no longer than
-    /// `window` ago. The entry's mtime is its expiry, so it was validated
-    /// `fresh_for` before that; an expiry further out than `fresh_for` from
-    /// now validates nothing.
-    pub(super) fn validated_within(&self, window: std::time::Duration) -> bool {
-        self.modified
-            .checked_sub(self.header.fresh_for)
-            .and_then(|validated_at| {
-                std::time::SystemTime::now()
-                    .duration_since(validated_at)
-                    .ok()
-            })
+    /// Whether this entry shows the registry as it stood no longer than
+    /// `window` ago: it records when the registry last validated it, and a
+    /// shared cache in front of the registry may have held that answer for
+    /// up to `fresh_for` before. An entry without a recorded validation, or
+    /// with one in the future, shows nothing.
+    pub(super) fn reflects_registry_within(&self, window: std::time::Duration) -> bool {
+        let now = std::time::SystemTime::now();
+        self.header
+            .validated_at
+            .filter(|validated_at| *validated_at <= now)
+            .and_then(|validated_at| validated_at.checked_sub(self.header.fresh_for))
+            .and_then(|reflected_at| now.duration_since(reflected_at).ok())
             .is_some_and(|age| age <= window)
     }
 
@@ -1493,30 +1645,45 @@ impl RegistryClient {
         result.ok().flatten()
     }
 
-    /// [`Self::read_metadata_cache_resolution_async`] for an expired entry the
-    /// registry last validated no longer than `window` ago.
-    pub(super) async fn read_expired_metadata_cache_resolution_within_async<
+    /// [`Self::read_metadata_cache_resolution_async`] under `freshness`, in
+    /// one read: a fresh entry, or under
+    /// [`MetadataFreshness::ValidatedWithin`] an expired one that still shows
+    /// the registry within the window. The flag tells which.
+    pub(super) async fn read_metadata_cache_resolution_under_async<
         T: serde::de::DeserializeOwned + Send + 'static,
         P: MetadataProjection,
     >(
         &self,
         key: &str,
-        window: std::time::Duration,
-    ) -> Option<CachedResolution<T, P>> {
+        freshness: MetadataFreshness,
+    ) -> Option<(CachedResolution<T, P>, bool)> {
         let path = self.cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
-        tokio::task::spawn_blocking(move || {
+        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let worker_span = span.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _entered = worker_span.enter();
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
             let content_revision = mutation
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
-            let entry = open_metadata_cache_entry(&path)?;
-            (entry.remaining_freshness().is_none() && entry.validated_within(window))
-                .then(|| entry.resolve(&path, Arc::clone(&mutation), content_revision))
-                .flatten()
+            let result = open_metadata_cache_entry(&path).and_then(|entry| {
+                let expired = entry.remaining_freshness().is_none();
+                let usable = !expired
+                    || matches!(freshness, MetadataFreshness::ValidatedWithin(window)
+                        if entry.reflects_registry_within(window));
+                if !usable {
+                    return None;
+                }
+                Some((entry.resolve(&path, Arc::clone(&mutation), content_revision)?, expired))
+            });
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
+            result
         })
-        .await
-        .ok()
-        .flatten()
+        .await;
+        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+        result.ok().flatten()
     }
 
     /// Read the ETag and raw data bytes from a cached entry without
@@ -1576,7 +1743,10 @@ impl RegistryClient {
 
     pub(super) fn read_cache_validator_path(path: &std::path::Path) -> Option<CacheValidator> {
         let entry = open_metadata_cache_entry(path)?;
-        let validated_at = entry.modified.checked_sub(entry.header.fresh_for)?;
+        let validated_at = entry
+            .header
+            .validated_at
+            .or_else(|| entry.modified.checked_sub(entry.header.fresh_for))?;
         let age_seconds = std::time::SystemTime::now()
             .duration_since(validated_at)
             .ok()
@@ -1774,7 +1944,7 @@ impl RegistryClient {
         let content_revision = mutation.content_revision.fetch_add(1, Ordering::AcqRel) + 1;
 
         let etag_str = sanitize_cache_etag(etag).to_owned();
-        let freshness = fresh_for.as_secs().to_string();
+        let freshness = metadata_cache_freshness_line(fresh_for);
         let content_id = rand::random::<u128>();
         let content_id_line = format!("{content_id:032x}\n");
         let written = MetadataCacheWrite {
@@ -2181,8 +2351,9 @@ impl RegistryClient {
         &self,
         key: &str,
         fresh_for: std::time::Duration,
+        validation: CacheRefresh,
     ) -> std::time::Duration {
-        self.refresh_metadata_cache_freshness_at_generation_async(key, fresh_for, None)
+        self.refresh_metadata_cache_freshness_at_generation_async(key, fresh_for, None, validation)
             .unwrap_or(std::time::Duration::ZERO)
     }
 
@@ -2191,6 +2362,7 @@ impl RegistryClient {
         key: &str,
         fresh_for: std::time::Duration,
         history_generation: Option<u64>,
+        validation: CacheRefresh,
     ) -> Option<std::time::Duration> {
         use std::sync::atomic::Ordering;
 
@@ -2200,7 +2372,7 @@ impl RegistryClient {
             return None;
         }
         let fresh_for = fresh_for.min(METADATA_CACHE_TTL);
-        if fresh_for.is_zero() {
+        if fresh_for.is_zero() && validation == CacheRefresh::Unvalidated {
             return Some(fresh_for);
         }
         let record_policy = || {
@@ -2237,6 +2409,9 @@ impl RegistryClient {
                     .is_some_and(|(hc, generation)| !hc.is_generation(*generation))
             {
                 return;
+            }
+            if validation == CacheRefresh::RegistryValidated {
+                record_metadata_cache_validation(&path);
             }
             let now = std::time::SystemTime::now();
             let expires_at = now.checked_add(fresh_for).unwrap_or(now);
@@ -4073,13 +4248,7 @@ pub(super) fn parse_cached_metadata_blob(
     if freshness_end as u64 > METADATA_CACHE_FRESHNESS_LINE_CAP {
         return None;
     }
-    let fresh_for_secs = std::str::from_utf8(&after_magic[..freshness_end])
-        .ok()?
-        .parse::<u64>()
-        .ok()?;
-    if fresh_for_secs > METADATA_CACHE_TTL.as_secs() {
-        return None;
-    }
+    let (fresh_for_secs, _) = parse_metadata_cache_freshness_line(&after_magic[..freshness_end])?;
     let after_freshness = &after_magic[freshness_end + 1..];
     let etag_end = after_freshness.iter().position(|&b| b == b'\n')?;
     if etag_end as u64 > METADATA_CACHE_ETAG_LINE_CAP {
@@ -4331,6 +4500,7 @@ mod timeline_tests {
         let _ = client.refresh_metadata_cache_freshness_async(
             "stale-pkg",
             std::time::Duration::from_secs(60),
+            CacheRefresh::RegistryValidated,
         );
         let _unpublished_rev = mutation.revision.fetch_add(1, Ordering::AcqRel) + 1;
 

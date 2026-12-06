@@ -189,7 +189,10 @@ async fn release_age_install_reuses_its_direct_dependency_from_a_cache_validated
 
     std::fs::remove_file(project.path().join("lpm.lock")).expect("remove the lockfile");
     std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
-    expire_cache(&project.cache_dir());
+    lpm_registry::set_metadata_cache_validation_time(
+        &project.cache_dir(),
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+    );
     mock.server().reset().await;
     mount_chain(&mock).await;
     let envelope = install(&project, &mock);

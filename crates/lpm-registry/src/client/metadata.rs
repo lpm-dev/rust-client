@@ -1140,12 +1140,20 @@ impl RegistryClient {
     {
         let validator_etag = validator?.etag.as_deref()?;
         let path = self.cache_path(cache_key)?;
-        let (value, cached_etag, cached_fresh_for) = tokio::task::spawn_blocking(move || {
-            Self::read_stale_metadata_cache_path_as::<T>(&path)
-        })
-        .await
-        .ok()
-        .flatten()?;
+        let (value, cached_etag, cached_fresh_for, records_validation) =
+            tokio::task::spawn_blocking(move || {
+                let mut entry = super::cache::open_metadata_cache_entry(&path)?;
+                let value = super::cache::decode_metadata_cache_payload::<T>(&mut entry.reader)?;
+                Some((
+                    value,
+                    entry.header.etag,
+                    entry.header.fresh_for,
+                    entry.header.validated_at.is_some(),
+                ))
+            })
+            .await
+            .ok()
+            .flatten()?;
         if cached_etag.as_deref() != Some(validator_etag) {
             return None;
         }
@@ -1166,18 +1174,20 @@ impl RegistryClient {
         };
         let response_etag = Self::response_etag(response);
         let effective_etag = response_etag.as_deref().or(cached_etag.as_deref());
-        let can_refresh_in_place = matches!(
-            directive,
-            MetadataCacheDirective::Store { fresh_for }
-                if fresh_for == cached_fresh_for
-                    && etags_weak_match(effective_etag, cached_etag.as_deref())
-        );
+        let can_refresh_in_place = records_validation
+            && matches!(
+                directive,
+                MetadataCacheDirective::Store { fresh_for }
+                    if fresh_for == cached_fresh_for
+                        && etags_weak_match(effective_etag, cached_etag.as_deref())
+            );
         let (value, remaining_freshness) = if can_refresh_in_place {
             let remaining = self
                 .refresh_metadata_cache_freshness_at_generation_async(
                     cache_key,
                     cached_fresh_for,
                     generation,
+                    super::cache::CacheRefresh::RegistryValidated,
                 )
                 .unwrap_or_default();
             (value, remaining)
@@ -1258,12 +1268,13 @@ impl RegistryClient {
                 directive => directive,
             };
             let effective_etag = response_etag_for_task.as_deref().or(cached_etag.as_deref());
-            let can_refresh_in_place = matches!(
-                directive,
-                MetadataCacheDirective::Store { fresh_for }
-                    if fresh_for == cached_fresh_for
-                        && etags_weak_match(effective_etag, cached_etag.as_deref())
-            );
+            let can_refresh_in_place = entry.header.validated_at.is_some()
+                && matches!(
+                    directive,
+                    MetadataCacheDirective::Store { fresh_for }
+                        if fresh_for == cached_fresh_for
+                            && etags_weak_match(effective_etag, cached_etag.as_deref())
+                );
             if can_refresh_in_place {
                 let value =
                     match entry.resolve::<R, P>(&path, Arc::clone(&mutation), content_revision)? {
@@ -1315,8 +1326,11 @@ impl RegistryClient {
                     self.invalidate_metadata_cache_key(cache_key);
                     return None;
                 }
-                let remaining_freshness =
-                    self.refresh_metadata_cache_freshness_async(cache_key, cached_fresh_for);
+                let remaining_freshness = self.refresh_metadata_cache_freshness_async(
+                    cache_key,
+                    cached_fresh_for,
+                    super::cache::CacheRefresh::RegistryValidated,
+                );
                 Some(MetadataCacheEntry {
                     value,
                     etag: cached_etag.or(response_etag),
@@ -4008,8 +4022,11 @@ impl RegistryClient {
                 let allowed_ttl = stale
                     .remaining_freshness
                     .min(super::cache::METADATA_CACHE_TTL);
-                let fresh_for =
-                    self.refresh_metadata_cache_freshness_async(&cache_key, allowed_ttl);
+                let fresh_for = self.refresh_metadata_cache_freshness_async(
+                    &cache_key,
+                    allowed_ttl,
+                    super::cache::CacheRefresh::Unvalidated,
+                );
                 let metadata = Arc::new(stale.value);
                 self.remember_release_times_for_command(
                     &memory_cache_key,

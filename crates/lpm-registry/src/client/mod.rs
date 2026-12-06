@@ -52,7 +52,7 @@ pub use self::auth::AuthPosture;
 pub use self::body::parse_capped_api_json;
 pub use self::cache::{
     CachedPlatformMetadata, CachedPlatformVersion, CachedVersionManifestSummary,
-    ensure_private_metadata_cache_dir,
+    ensure_private_metadata_cache_dir, set_metadata_cache_validation_time,
 };
 pub use self::firewall::{
     NpmFirewallAction, NpmFirewallBatchPackage, NpmFirewallBatchResponse,
