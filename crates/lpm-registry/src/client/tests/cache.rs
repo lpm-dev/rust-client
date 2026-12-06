@@ -3247,6 +3247,41 @@ fn invalidate_npm_version_metadata_cache_removes_exact_doc_entry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_on_disk_cache_write_answers_only_once_the_entry_is_readable() {
+    let (client, _cache) = client_with_temp_cache();
+    let path = client.cache_path("entry").unwrap();
+    let mutation = client.metadata_cache_mutation(&path);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _write_lock = mutation.operation.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    locked_rx.recv().unwrap();
+
+    client
+        .write_metadata_cache_entry_on_disk_async(
+            "entry",
+            test_metadata("pkg"),
+            None,
+            MetadataCacheDirective::Store {
+                fresh_for: std::time::Duration::from_secs(300),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        client
+            .read_metadata_cache_entry_as_async::<PackageMetadata>("entry")
+            .await
+            .is_some(),
+        "the next read finds the entry as soon as the write answers"
+    );
+    holder.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_cache_write_keeps_the_expiry_of_its_response() {
     let (client, _cache) = client_with_temp_cache();
     let path = client.cache_path("entry").unwrap();

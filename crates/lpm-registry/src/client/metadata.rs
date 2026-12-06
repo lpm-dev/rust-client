@@ -4198,12 +4198,11 @@ impl RegistryClient {
                                             let metadata =
                                                 if strategy.writes_answer_before_returning() {
                                                     match self
-                                                        .write_metadata_cache_entry_async(
+                                                        .write_metadata_cache_entry_on_disk_async(
                                                             &cache_key,
                                                             metadata,
                                                             etag.as_deref(),
                                                             cache_directive,
-                                                            None,
                                                         )
                                                         .await
                                                     {
