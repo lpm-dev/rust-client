@@ -172,6 +172,19 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         dependency_engine_policy,
     } = input;
 
+    // Workspace and `link:` dependencies install nothing from a registry, so
+    // an install of only those asks for no verdicts.
+    if lockfile_result.is_none()
+        && deps.values().any(|raw| {
+            !matches!(
+                lpm_resolver::Specifier::parse(raw),
+                Ok(lpm_resolver::Specifier::Workspace(_) | lpm_resolver::Specifier::Link { .. })
+            )
+        })
+    {
+        warm_npm_firewall_connection(&arc_client, npm_firewall_mode, offline);
+    }
+
     let NonRegistryPreResolveResult {
         install_pkgs: tarball_url_install_pkgs,
         source_deps: non_registry_source_deps,

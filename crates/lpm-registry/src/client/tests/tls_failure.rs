@@ -281,6 +281,7 @@ async fn hold_client_build_open(
         per_origin_identity_certs: HashMap::new(),
         next_request_lane: AtomicUsize::new(0),
         next_policy_metadata_lane: AtomicUsize::new(0),
+        firewall_connection: Default::default(),
     });
     let (building_tx, building_rx) = tokio::sync::oneshot::channel();
     let http = Arc::clone(&client.http);

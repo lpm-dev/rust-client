@@ -746,6 +746,7 @@ pub(super) struct LazyTlsClientSet {
         std::sync::OnceLock<Arc<[std::sync::OnceLock<reqwest::Client>]>>,
     pub(super) request_lanes: std::sync::OnceLock<Arc<[std::sync::OnceLock<reqwest::Client>]>>,
     pub(super) transfer_client: std::sync::OnceLock<reqwest::Client>,
+    pub(super) firewall_client: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl LazyTlsClientSet {
@@ -801,6 +802,10 @@ impl LazyTlsClientSet {
                 .transfer_client
                 .get_or_init(|| self.build(super::http::ClientPool::Transfer))
                 .clone(),
+            super::http::ClientPool::Firewall => self
+                .firewall_client
+                .get_or_init(|| self.build(super::http::ClientPool::Firewall))
+                .clone(),
         }
     }
 
@@ -812,7 +817,8 @@ impl LazyTlsClientSet {
     #[cfg(test)]
     pub(super) fn built_pool_count(&self) -> usize {
         let mut count = usize::from(self.client.get().is_some())
-            + usize::from(self.transfer_client.get().is_some());
+            + usize::from(self.transfer_client.get().is_some())
+            + usize::from(self.firewall_client.get().is_some());
         if let Some(lanes) = self.policy_metadata_lanes.get() {
             count += lanes.iter().filter(|slot| slot.get().is_some()).count();
         }
@@ -883,6 +889,7 @@ impl CachedClient {
                     set.request_lanes[lane % set.request_lanes.len()].clone()
                 }
                 super::http::ClientPool::Transfer => set.transfer_client.clone(),
+                super::http::ClientPool::Firewall => set.request_lanes[0].clone(),
             },
             CachedClientKind::Lazy(lazy) => lazy.select(pool),
         }
@@ -917,6 +924,7 @@ pub(super) struct LazyDefaultClient {
     policy_metadata_lanes: std::sync::OnceLock<Arc<[std::sync::OnceLock<reqwest::Client>]>>,
     request_lanes: std::sync::OnceLock<Arc<[std::sync::OnceLock<reqwest::Client>]>>,
     transfer_client: std::sync::OnceLock<reqwest::Client>,
+    firewall_client: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl LazyDefaultClient {
@@ -927,6 +935,7 @@ impl LazyDefaultClient {
             policy_metadata_lanes: std::sync::OnceLock::new(),
             request_lanes: std::sync::OnceLock::new(),
             transfer_client: std::sync::OnceLock::new(),
+            firewall_client: std::sync::OnceLock::new(),
         }
     }
 
@@ -975,6 +984,10 @@ impl LazyDefaultClient {
                 .transfer_client
                 .get_or_init(|| self.build(super::http::ClientPool::Transfer))
                 .clone(),
+            super::http::ClientPool::Firewall => self
+                .firewall_client
+                .get_or_init(|| self.build(super::http::ClientPool::Firewall))
+                .clone(),
         }
     }
 
@@ -986,6 +999,7 @@ impl LazyDefaultClient {
                 .get()
                 .is_some_and(|lanes| lanes.iter().any(|slot| slot.get().is_some()))
             || self.transfer_client.get().is_some()
+            || self.firewall_client.get().is_some()
             || self
                 .request_lanes
                 .get()
@@ -1185,4 +1199,5 @@ pub struct HttpClients {
     pub(super) per_origin_identity_certs: HashMap<OriginKey, LazyIdentityCert>,
     pub(super) next_request_lane: std::sync::atomic::AtomicUsize,
     pub(super) next_policy_metadata_lane: std::sync::atomic::AtomicUsize,
+    pub(super) firewall_connection: super::http::FirewallConnection,
 }

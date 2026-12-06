@@ -1,12 +1,13 @@
 use super::*;
 use crate::commands::install::firewall::BypassedVerdict;
 use crate::commands::install::firewall::{
-    DEFAULT_NPM_FIREWALL_CHUNK_SIZE, NpmFirewallChunkedPreflightConfig, NpmFirewallLookupMode,
-    NpmFirewallPreflightResult, NpmFirewallPreflightStats, PreflightSettings,
-    finish_npm_firewall_preflight, npm_firewall_chunk_size, npm_firewall_package,
-    npm_firewall_package_from_selected_event, npm_firewall_packages,
-    request_npm_firewall_preflight, request_npm_firewall_preflight_with_bypass,
-    request_npm_firewall_preflight_with_force, spawn_chunked_npm_firewall_preflight,
+    DEFAULT_NPM_FIREWALL_CHUNK_SIZE, MAX_FIREWALL_BATCH_PACKAGES,
+    NpmFirewallChunkedPreflightConfig, NpmFirewallLookupMode, NpmFirewallPreflightResult,
+    NpmFirewallPreflightStats, PreflightSettings, finish_npm_firewall_preflight,
+    npm_firewall_chunk_size, npm_firewall_package, npm_firewall_package_from_selected_event,
+    npm_firewall_packages, request_npm_firewall_preflight,
+    request_npm_firewall_preflight_with_bypass, request_npm_firewall_preflight_with_force,
+    spawn_chunked_npm_firewall_preflight,
 };
 use crate::commands::install::firewall::{
     NpmFirewallMaterializationPackage, materialization_verdict_packages,
@@ -561,6 +562,40 @@ async fn chunked_enforce_firewall_holds_packages_until_the_verdict() {
 }
 
 #[test]
+fn npm_firewall_stats_sum_client_timing_across_responses() {
+    let mut stats = NpmFirewallPreflightStats {
+        mode: NpmFirewallMode::Monitor,
+        ..NpmFirewallPreflightStats::default()
+    };
+    for (request_ms, connection_wait_ms) in [(10, 4), (20, 6)] {
+        stats.record_response(
+            &lpm_registry::client::NpmFirewallBatchResponse {
+                request_id: String::new(),
+                policy_mode: "monitor".to_string(),
+                summary: lpm_registry::client::NpmFirewallSummary::default(),
+                diagnostics: None,
+                decisions: Vec::new(),
+                client_timing: Some(lpm_registry::client::NpmFirewallClientTiming {
+                    request_ms,
+                    connection_wait_ms,
+                    ..lpm_registry::client::NpmFirewallClientTiming::default()
+                }),
+                cache_directive: lpm_registry::client::NpmFirewallCacheDirective::default(),
+            },
+            1,
+        );
+    }
+
+    let json = stats.to_json();
+
+    assert_eq!(json["client"]["requestMs"], 30);
+    assert_eq!(
+        json["client"]["connectionWaitMs"], 10,
+        "connection waits add up like every other client timing"
+    );
+}
+
+#[test]
 fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
     let mut stats = NpmFirewallPreflightStats {
         mode: NpmFirewallMode::Monitor,
@@ -627,6 +662,7 @@ fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
         total_ms: 28,
         request_body_bytes: 2048,
         response_body_bytes: 4096,
+        connection_wait_ms: 6,
     }));
 
     let json = stats.to_json();
@@ -664,6 +700,7 @@ fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
     assert_eq!(json["client"]["jsonParseMs"], 4);
     assert_eq!(json["client"]["totalMs"], 28);
     assert_eq!(json["client"]["requestBodyBytes"], 2048);
+    assert_eq!(json["client"]["connectionWaitMs"], 6);
     assert_eq!(json["client"]["responseBodyBytes"], 4096);
 }
 
@@ -2253,7 +2290,9 @@ async fn batch_enforce_keeps_a_found_block_when_a_later_batch_request_fails() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/registry/-/npm-firewall/verdicts"))
-        .and(body_string_contains("\"name\":\"p-512\""))
+        .and(body_string_contains(format!(
+            "\"name\":\"p-{MAX_FIREWALL_BATCH_PACKAGES}\""
+        )))
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
@@ -2262,7 +2301,7 @@ async fn batch_enforce_keeps_a_found_block_when_a_later_batch_request_fails() {
             .with_base_url(server.uri())
             .with_token("firewall-token"),
     );
-    let packages = (0..=512)
+    let packages = (0..=MAX_FIREWALL_BATCH_PACKAGES)
         .map(|index| lpm_registry::client::NpmFirewallBatchPackage {
             name: format!("p-{index}"),
             version: "1.0.0".into(),
@@ -2637,10 +2676,15 @@ async fn batch_enforce_checks_the_batches_after_a_failed_one() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/registry/-/npm-firewall/verdicts"))
-        .and(body_string_contains("\"name\":\"p-512\""))
+        .and(body_string_contains(format!(
+            "\"name\":\"p-{MAX_FIREWALL_BATCH_PACKAGES}\""
+        )))
         .respond_with(ResponseTemplate::new(200).set_body_json(verdict_response(
             1,
-            vec![verdict_decision("p-512", "block")],
+            vec![verdict_decision(
+                &format!("p-{MAX_FIREWALL_BATCH_PACKAGES}"),
+                "block",
+            )],
         )))
         .mount(&server)
         .await;
@@ -2649,7 +2693,7 @@ async fn batch_enforce_checks_the_batches_after_a_failed_one() {
             .with_base_url(server.uri())
             .with_token("firewall-token"),
     );
-    let packages = (0..=512)
+    let packages = (0..=MAX_FIREWALL_BATCH_PACKAGES)
         .map(|index| lpm_registry::client::NpmFirewallBatchPackage {
             name: format!("p-{index}"),
             version: "1.0.0".into(),
@@ -2674,7 +2718,10 @@ async fn batch_enforce_checks_the_batches_after_a_failed_one() {
     else {
         panic!("expected the firewall block");
     };
-    assert_eq!(blocked.packages[0].name, "p-512");
+    assert_eq!(
+        blocked.packages[0].name,
+        format!("p-{MAX_FIREWALL_BATCH_PACKAGES}")
+    );
     assert!(blocked.unchecked_reason.is_some());
 }
 
@@ -2917,13 +2964,19 @@ async fn a_block_after_a_request_failure_lists_every_version_a_rule_lifted() {
 
 #[tokio::test]
 async fn a_failed_batch_reports_no_lifted_version_since_nothing_downloaded() {
-    let server = ordered_failure_server("p-512", 0, &[("p-0", 0)], None).await;
+    let server = ordered_failure_server(
+        &format!("p-{MAX_FIREWALL_BATCH_PACKAGES}"),
+        0,
+        &[("p-0", 0)],
+        None,
+    )
+    .await;
     let client = std::sync::Arc::new(
         lpm_registry::RegistryClient::new()
             .with_base_url(server.uri())
             .with_token("firewall-token"),
     );
-    let packages = (0..=512)
+    let packages = (0..=MAX_FIREWALL_BATCH_PACKAGES)
         .map(|index| lpm_registry::client::NpmFirewallBatchPackage {
             name: format!("p-{index}"),
             version: "1.0.0".into(),
@@ -3768,7 +3821,7 @@ async fn chunked_monitor_consults_and_populates_monitor_verdict_cache() {
 }
 
 #[tokio::test]
-async fn batch_enforce_executes_512_package_chunks_concurrently() {
+async fn batch_enforce_executes_full_chunks_concurrently() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use wiremock::matchers::{method, path};
@@ -3799,7 +3852,8 @@ async fn batch_enforce_executes_512_package_chunks_concurrently() {
             .with_base_url(server.uri())
             .with_token("firewall-token"),
     );
-    let packages: Vec<_> = (0..1_200)
+    let package_count = 2 * MAX_FIREWALL_BATCH_PACKAGES + 1;
+    let packages: Vec<_> = (0..package_count)
         .map(|i| lpm_registry::client::NpmFirewallBatchPackage {
             name: format!("pkg-{i}"),
             version: "1.0.0".to_string(),
@@ -3821,8 +3875,8 @@ async fn batch_enforce_executes_512_package_chunks_concurrently() {
     .expect("concurrent enforce preflight succeeds");
     let elapsed = started.elapsed();
 
-    assert_eq!(result.stats.checked_count, 1_200);
-    assert_eq!(result.stats.allow_count, 1_200);
+    assert_eq!(result.stats.checked_count, package_count as u64);
+    assert_eq!(result.stats.allow_count, package_count as u64);
     assert_eq!(result.stats.chunk_count, 3);
     assert!(
         elapsed < Duration::from_millis(750),
@@ -4039,12 +4093,12 @@ async fn monitor_rpc_failure_preserves_settled_workspace_verdicts_and_later_succ
     .unwrap();
     assert_eq!(seeded.decisions.len(), 1);
 
-    // Second importer has `settled-warn` (from live cache), plus MAX_FIREWALL_BATCH_PACKAGES (512)
+    // Second importer has `settled-warn` (from live cache), plus MAX_FIREWALL_BATCH_PACKAGES
     // packages in chunk 0 (failing with HTTP 500) and `later-chunk-warn` in chunk 1 (succeeding).
-    let mut second_pkgs = Vec::with_capacity(514);
+    let mut second_pkgs = Vec::with_capacity(MAX_FIREWALL_BATCH_PACKAGES + 2);
     second_pkgs.push(make_pkg("settled-warn"));
     second_pkgs.push(make_pkg("chunk-0-fail"));
-    for idx in 1..512 {
+    for idx in 1..MAX_FIREWALL_BATCH_PACKAGES {
         second_pkgs.push(make_pkg(&format!("filler-{idx}")));
     }
     second_pkgs.push(make_pkg("later-chunk-warn"));

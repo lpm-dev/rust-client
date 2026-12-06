@@ -14,7 +14,11 @@ const ENV_NPM_FIREWALL_CACHE: &str = "LPM_NPM_FIREWALL_CACHE";
 const DEFAULT_MONITOR_VERDICT_CACHE_TTL_SECS: u64 = 300;
 const MAX_MONITOR_VERDICT_CACHE_ENTRIES: usize = 10_000;
 const MAX_MONITOR_VERDICT_CACHE_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_FIREWALL_BATCH_PACKAGES: usize = 512;
+/// Packages per verdict request. Two server limits bound it: a 1 MiB body,
+/// which this many of the longest coordinates the server accepts stay under,
+/// and Cloudflare's 1000 KV reads per request, which the server spends one per
+/// package when its flagged-package index can't answer.
+pub(super) const MAX_FIREWALL_BATCH_PACKAGES: usize = 512;
 const MAX_FIREWALL_INFLIGHT_CHUNKS: usize = 4;
 const STREAM_CHUNK_IDLE_FLUSH: std::time::Duration = std::time::Duration::from_millis(20);
 pub(super) const DEFAULT_NPM_FIREWALL_CHUNK_SIZE: usize = 64;
@@ -301,7 +305,11 @@ impl NpmFirewallPreflightStats {
         self.client_timing = timing;
     }
 
-    fn record_response(&mut self, response: &NpmFirewallBatchResponse, elapsed_ms: u128) {
+    pub(super) fn record_response(
+        &mut self,
+        response: &NpmFirewallBatchResponse,
+        elapsed_ms: u128,
+    ) {
         self.chunk_count = self.chunk_count.saturating_add(1);
         self.chunk_sum_ms = self.chunk_sum_ms.saturating_add(elapsed_ms);
         self.chunk_max_ms = self.chunk_max_ms.max(elapsed_ms);
@@ -523,6 +531,9 @@ fn add_client_timing(
     total.body_read_ms = total.body_read_ms.saturating_add(timing.body_read_ms);
     total.json_parse_ms = total.json_parse_ms.saturating_add(timing.json_parse_ms);
     total.total_ms = total.total_ms.saturating_add(timing.total_ms);
+    total.connection_wait_ms = total
+        .connection_wait_ms
+        .saturating_add(timing.connection_wait_ms);
     total.request_body_bytes = total
         .request_body_bytes
         .saturating_add(timing.request_body_bytes);
@@ -1960,11 +1971,31 @@ fn serialize_bounded_monitor_verdict_cache(
     }
 }
 
+/// How long a flush waits for another one to finish with the cache before
+/// giving up on its best-effort write.
+const MONITOR_VERDICT_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn update_monitor_verdict_cache(
     target: &MonitorVerdictCacheTarget,
     additions: Vec<(String, MonitorVerdictCacheEntry)>,
     removals: Vec<String>,
     now_secs: u64,
+) {
+    update_monitor_verdict_cache_within(
+        target,
+        additions,
+        removals,
+        now_secs,
+        MONITOR_VERDICT_LOCK_PATIENCE,
+    );
+}
+
+fn update_monitor_verdict_cache_within(
+    target: &MonitorVerdictCacheTarget,
+    additions: Vec<(String, MonitorVerdictCacheEntry)>,
+    removals: Vec<String>,
+    now_secs: u64,
+    patience: std::time::Duration,
 ) {
     if additions.is_empty() && removals.is_empty() {
         return;
@@ -1973,14 +2004,52 @@ fn update_monitor_verdict_cache(
     let Some(opened) = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, create) else {
         return;
     };
-    let dir = opened.dir;
-    // If the directory failed the trust check before being healed to 0700, discard
-    // any pre-existing file instead of laundering potentially planted entries.
-    let mut entries = if opened.was_previously_untrusted {
-        HashMap::new()
-    } else {
-        read_monitor_verdict_cache_from_dir(&dir, &target.filename, now_secs)
+    // Workspace targets and concurrent commands flush the same file, so the
+    // read-merge-write runs under one lock. It lives in the validated cache
+    // root beside the directory, since opening the directory can purge it.
+    let Some(_lock) = lock_monitor_verdict_cache(&opened.root, &target.cache_root, patience) else {
+        tracing::debug!("firewall monitor verdict cache stayed locked; skipped its update");
+        return;
     };
+    merge_monitor_verdict_cache(target, opened, additions, removals, now_secs);
+}
+
+fn lock_monitor_verdict_cache(
+    root: &cap_std::fs::Dir,
+    cache_root: &Path,
+    patience: std::time::Duration,
+) -> Option<lpm_common::ExclusiveLockHandle> {
+    let name = std::ffi::OsString::from(format!("{MONITOR_VERDICT_SUBDIR}.lock"));
+    let started = Instant::now();
+    let mut delay = std::time::Duration::from_millis(1);
+    loop {
+        match lpm_common::try_acquire_capability_exclusive_lock(root, cache_root, &name) {
+            Ok(Some(handle)) => return Some(handle),
+            Ok(None) if started.elapsed() < patience => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::debug!(%error, "failed to lock firewall monitor verdict cache");
+                return None;
+            }
+        }
+    }
+}
+
+fn merge_monitor_verdict_cache(
+    target: &MonitorVerdictCacheTarget,
+    opened: crate::private_cache_dir::OpenedPrivateCacheDir,
+    additions: Vec<(String, MonitorVerdictCacheEntry)>,
+    removals: Vec<String>,
+    now_secs: u64,
+) {
+    let dir = opened.dir;
+    // Opening a directory that failed the trust check purged what others could
+    // have planted before sealing it, so what it holds now was written under
+    // this lock, by this flush or another, and is kept.
+    let mut entries = read_monitor_verdict_cache_from_dir(&dir, &target.filename, now_secs);
     let mut changed = opened.was_previously_untrusted;
     for key in removals {
         if entries.remove(&key).is_some() {
@@ -2198,6 +2267,24 @@ enum LiveFirewallEntry {
         done_rx: tokio::sync::watch::Receiver<bool>,
     },
     Settled(SettledLiveVerdict),
+}
+
+tokio::task_local! {
+    /// Verdicts shared by every install a recursive command runs, so workspace
+    /// targets never ask for a package another target already asked about.
+    static COMMAND_LIVE_VERDICTS: Arc<WorkspaceFirewallVerdictCache>;
+}
+
+/// Run `future` with `verdicts` as its command's shared live verdicts.
+pub(super) async fn scope_command_live_verdicts<F: std::future::Future>(
+    verdicts: Arc<WorkspaceFirewallVerdictCache>,
+    future: F,
+) -> F::Output {
+    COMMAND_LIVE_VERDICTS.scope(verdicts, future).await
+}
+
+fn command_live_verdicts() -> Option<Arc<WorkspaceFirewallVerdictCache>> {
+    COMMAND_LIVE_VERDICTS.try_with(Arc::clone).ok()
 }
 
 /// Command-scoped live verdict coalescer shared across workspace importers.
@@ -2939,6 +3026,28 @@ impl NpmFirewallOutcome {
     }
 }
 
+/// Open LPM Firewall's connection on a background task while resolution
+/// runs, so the verdict request that follows reaches a server isolate that
+/// has already loaded its index. The warm-up decides nothing.
+pub(super) fn warm_npm_firewall_connection(
+    client: &Arc<RegistryClient>,
+    mode: NpmFirewallMode,
+    offline: bool,
+) {
+    if !mode.is_enabled() || offline {
+        return;
+    }
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        if let Err(error) = client
+            .warm_npm_firewall_connection(mode.auth_posture())
+            .await
+        {
+            tracing::debug!("LPM Firewall warm-up failed: {error}");
+        }
+    });
+}
+
 /// Requests verdicts for `request.packages` on a background task.
 pub(super) fn spawn_npm_firewall_preflight(
     request: NpmFirewallPreflightRequest<'_>,
@@ -2960,7 +3069,7 @@ pub(super) fn spawn_npm_firewall_preflight(
     let verdict_packages =
         npm_firewall_packages(packages, route_table, client.as_ref(), lookup_mode);
     let client = Arc::clone(client);
-    let live_verdict_cache = super::workspace_resolution::firewall_live_verdicts();
+    let live_verdict_cache = command_live_verdicts();
     NpmFirewallPreflightJoin {
         handle: Some(tokio::spawn(
             request_npm_firewall_preflight_with_bypass_and_live_cache(
@@ -3284,7 +3393,7 @@ pub(super) async fn run_npm_firewall_preflight(
     } = request;
     let verdict_packages =
         npm_firewall_packages(packages, route_table, client.as_ref(), lookup_mode);
-    let live_verdict_cache = super::workspace_resolution::firewall_live_verdicts();
+    let live_verdict_cache = command_live_verdicts();
     let result = request_npm_firewall_preflight_with_bypass_and_live_cache(
         PreflightSettings {
             mode,
@@ -3508,7 +3617,7 @@ pub(super) async fn precheck_npm_tarball_urls(
         },
         Arc::clone(settings.client),
         verdict_packages,
-        super::workspace_resolution::firewall_live_verdicts(),
+        command_live_verdicts(),
     )
     .await?;
     if npm_firewall_preflight_lets_through(&result) {
@@ -3911,6 +4020,31 @@ fn firewall_policy_group_label(group: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_full_verdict_chunk_of_the_longest_package_coordinates_fits_the_servers_body_limit() {
+        // The verdict endpoint's limits: 1 MiB of body, names of 214
+        // characters, versions of 128 and integrity strings of 1000.
+        const SERVER_BODY_LIMIT: usize = 1024 * 1024;
+        let package = NpmFirewallBatchPackage {
+            name: format!("@{}/{}", "s".repeat(106), "n".repeat(106)),
+            version: format!("1.0.0-{}", "p".repeat(122)),
+            integrity: Some(format!("sha512-{}", "A".repeat(993))),
+            published_at: Some("2026-12-06T00:00:00.000Z".to_string()),
+        };
+        let body = serde_json::json!({
+            "packages": vec![package; MAX_FIREWALL_BATCH_PACKAGES],
+            "decisionDetail": "actionable",
+            "policyProfile": { "policies": NpmFirewallPolicyProfile::default() },
+        });
+
+        let bytes = serde_json::to_vec(&body).unwrap().len();
+
+        assert!(
+            bytes < SERVER_BODY_LIMIT,
+            "{bytes} bytes for {MAX_FIREWALL_BATCH_PACKAGES} packages"
+        );
+    }
+
     #[tokio::test]
     async fn cancelling_firewall_preflight_drain_aborts_its_pending_task() {
         let cancelled = tokio_util::sync::CancellationToken::new();
@@ -4244,6 +4378,167 @@ mod tests {
         assert!(
             open_monitor_verdict_cache_dir_nofollow(&cache_root, false).is_none(),
             "read-only verdict cache open must reject group-writable cache root"
+        );
+    }
+
+    #[test]
+    fn a_monitor_cache_flush_gives_up_while_another_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let target = MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        };
+        let now_secs = 1_700_000_000;
+        let entry = |key: &str| {
+            (
+                key.to_string(),
+                MonitorVerdictCacheEntry {
+                    expires_at: now_secs + 120,
+                    unknown: true,
+                    matched: false,
+                },
+            )
+        };
+        update_monitor_verdict_cache(&target, vec![entry("first@1.0.0")], Vec::new(), now_secs);
+        let opened = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, false).unwrap();
+        let held =
+            lock_monitor_verdict_cache(&opened.root, &target.cache_root, std::time::Duration::ZERO)
+                .expect("the cache is unlocked");
+
+        let started = Instant::now();
+        update_monitor_verdict_cache_within(
+            &target,
+            vec![entry("second@1.0.0")],
+            Vec::new(),
+            now_secs,
+            std::time::Duration::from_millis(50),
+        );
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        let cached = read_monitor_verdict_cache(&target, now_secs);
+        assert!(cached.contains_key("first@1.0.0"));
+        assert!(
+            !cached.contains_key("second@1.0.0"),
+            "a best-effort write skipped while the cache was locked"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flush_that_sealed_an_untrusted_cache_keeps_what_another_flush_wrote_before_it_locked() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        };
+        let now_secs = 1_700_000_000;
+        let entry = |key: &str| {
+            (
+                key.to_string(),
+                MonitorVerdictCacheEntry {
+                    expires_at: now_secs + 120,
+                    unknown: true,
+                    matched: false,
+                },
+            )
+        };
+        update_monitor_verdict_cache(&target, vec![entry("planted@1.0.0")], Vec::new(), now_secs);
+        let dir = target.cache_root.join(MONITOR_VERDICT_SUBDIR);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        // Flush A seals the untrusted directory, then waits for the lock while
+        // flush B writes.
+        let sealed = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, true).unwrap();
+        assert!(sealed.was_previously_untrusted);
+        update_monitor_verdict_cache(&target, vec![entry("second@1.0.0")], Vec::new(), now_secs);
+        let lock = lock_monitor_verdict_cache(
+            &sealed.root,
+            &target.cache_root,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        merge_monitor_verdict_cache(
+            &target,
+            sealed,
+            vec![entry("first@1.0.0")],
+            Vec::new(),
+            now_secs,
+        );
+        drop(lock);
+
+        let cached = read_monitor_verdict_cache(&target, now_secs);
+        assert!(cached.contains_key("first@1.0.0"));
+        assert!(
+            cached.contains_key("second@1.0.0"),
+            "the other flush's verdicts survive: {:?}",
+            cached.keys().collect::<Vec<_>>()
+        );
+        assert!(!cached.contains_key("planted@1.0.0"));
+    }
+
+    #[test]
+    fn a_monitor_cache_flush_of_removals_alone_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let target = MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        };
+
+        update_monitor_verdict_cache(
+            &target,
+            Vec::new(),
+            vec!["gone@1.0.0".to_string()],
+            1_700_000_000,
+        );
+
+        assert!(!target.cache_root.exists());
+    }
+
+    #[test]
+    fn concurrent_monitor_cache_flushes_keep_every_targets_verdicts() {
+        const TARGETS: usize = 12;
+        const VERDICTS_PER_TARGET: usize = 40;
+        let root = tempfile::tempdir().unwrap();
+        let target = Arc::new(MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        });
+        let now_secs = 1_700_000_000;
+        let start = Arc::new(std::sync::Barrier::new(TARGETS));
+        let flushes: Vec<_> = (0..TARGETS)
+            .map(|index| {
+                let target = Arc::clone(&target);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let additions = (0..VERDICTS_PER_TARGET)
+                        .map(|package| {
+                            (
+                                format!("target-{index}-package-{package}@1.0.0"),
+                                MonitorVerdictCacheEntry {
+                                    expires_at: now_secs + 120,
+                                    unknown: true,
+                                    matched: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    start.wait();
+                    update_monitor_verdict_cache(&target, additions, Vec::new(), now_secs);
+                })
+            })
+            .collect();
+        for flush in flushes {
+            flush.join().unwrap();
+        }
+
+        let cached = read_monitor_verdict_cache(&target, now_secs);
+        assert_eq!(
+            cached.len(),
+            TARGETS * VERDICTS_PER_TARGET,
+            "concurrent workspace targets must not drop each other's verdicts"
         );
     }
 

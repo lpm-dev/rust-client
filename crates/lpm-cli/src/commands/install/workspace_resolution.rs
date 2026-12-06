@@ -161,7 +161,6 @@ pub(super) struct WorkspaceResolutionCoordinator {
         Arc<lpm_resolver::ResolveResult>,
         (),
     >,
-    firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
     root_index: Option<usize>,
     root_provider_state: RootProviderState,
     union: Option<WorkspaceUnionState>,
@@ -196,9 +195,6 @@ impl WorkspaceResolutionCoordinator {
             fetch_overlap_hubs: std::sync::Mutex::new(HashMap::new()),
             caches: PartitionedWorkspaceCaches::default(),
             delta_resolve_flight: super::workspace_materialization::SingleFlight::default(),
-            firewall_live_verdicts: Arc::new(
-                super::firewall::WorkspaceFirewallVerdictCache::default(),
-            ),
             root_index: None,
             root_provider_state: RootProviderState::new(),
             union: None,
@@ -811,13 +807,6 @@ pub(super) fn shared_route_client_for(
     client
         .clone_with_config()
         .with_tls_overrides_for(tls, eager_origins)
-}
-
-pub(super) fn firewall_live_verdicts() -> Option<Arc<super::firewall::WorkspaceFirewallVerdictCache>>
-{
-    ACTIVE_TASK
-        .try_with(|task| Arc::clone(&task.coordinator.firewall_live_verdicts))
-        .ok()
 }
 
 pub(super) fn resolver_fact_cache_for_importer(

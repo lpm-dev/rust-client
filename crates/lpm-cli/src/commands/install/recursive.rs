@@ -151,6 +151,8 @@ pub(crate) async fn run_recursive_workspace_install(
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
     let shared_managed_policy = crate::security_approval::new_managed_policy_cache();
     let socket_scope = super::socket_firewall::SocketScope::new();
+    let firewall_live_verdicts =
+        Arc::new(super::firewall::WorkspaceFirewallVerdictCache::default());
     let workspace_root = find_recursive_workspace_root(cwd)?;
     let timing_detail_mode = TimingDetailMode::from_env();
     let _registry_timing_scope = if options.timing {
@@ -642,6 +644,7 @@ pub(crate) async fn run_recursive_workspace_install(
                             Arc::clone(&shared_node_versions),
                             Arc::clone(&shared_managed_policy),
                             Arc::clone(&socket_scope),
+                            Arc::clone(&firewall_live_verdicts),
                             &mut outcomes,
                         );
                     }
@@ -978,6 +981,7 @@ fn spawn_workspace_target_install(
     shared_node_versions: Arc<lpm_runtime::effective::PathNodeVersionCache>,
     shared_managed_policy: Arc<crate::security_approval::ManagedPolicyCache>,
     socket_scope: Arc<super::socket_firewall::SocketScope>,
+    firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
     outcomes: &mut [Option<WorkspaceInstallOutcome>],
 ) {
     outcomes[index] = Some(WorkspaceInstallOutcome {
@@ -1023,7 +1027,12 @@ fn spawn_workspace_target_install(
                         shared_managed_policy,
                         super::socket_firewall::SocketScope::run(
                             socket_scope,
-                            super::lockfile_libc::within_command_report(install),
+                            super::lockfile_libc::within_command_report(
+                                super::firewall::scope_command_live_verdicts(
+                                    firewall_live_verdicts,
+                                    install,
+                                ),
+                            ),
                         ),
                     ),
                 ),

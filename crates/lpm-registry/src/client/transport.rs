@@ -457,6 +457,26 @@ impl RegistryClient {
         parse_capped_api_json(response, &format!("response from {url}")).await
     }
 
+    /// Whether a request with `posture` would refresh the session before it
+    /// is sent, because the stored token is missing or known to be expired.
+    pub(super) fn session_refreshes_before_use(
+        &self,
+        posture: AuthPosture,
+    ) -> Result<bool, LpmError> {
+        if posture == AuthPosture::PackageRead || !posture.allows_recovery() {
+            return Ok(false);
+        }
+        let Some(session) = &self.session else {
+            return Ok(false);
+        };
+        let Some(source) = session.current_source()? else {
+            return Ok(false);
+        };
+        Ok(source.refresh_policy() == RefreshPolicy::IfRefreshable
+            && (!session.has_token()?
+                || lpm_auth::session_needs_proactive_refresh(session.registry_url())))
+    }
+
     /// Resolve the bearer to attach for a given posture.
     ///
     /// - `AnonymousOnly` / `AnonymousPreferred`: returns `None` even if a

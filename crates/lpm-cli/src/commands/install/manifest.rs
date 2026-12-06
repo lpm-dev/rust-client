@@ -2356,6 +2356,10 @@ pub async fn run_install_filtered_add(
 
             let mut member_direct_versions: Vec<HashMap<String, lpm_semver::Version>> =
                 vec![HashMap::new(); staged_manifests.len()];
+            // Members share most packages, so they share the command's live
+            // firewall verdicts instead of each asking about them.
+            let firewall_live_verdicts =
+                Arc::new(super::firewall::WorkspaceFirewallVerdictCache::default());
             if concurrency > 1 {
                 let materialization = Arc::new(
                     super::workspace_materialization::WorkspaceMaterializationCoordinator::default(
@@ -2412,6 +2416,7 @@ pub async fn run_install_filtered_add(
                         let verify_cloned = verify_policy.clone();
                         let materialization_shared = Arc::clone(&materialization);
                         let resolution_shared = Arc::clone(&resolution);
+                        let firewall_live_verdicts_shared = Arc::clone(&firewall_live_verdicts);
 
                         in_flight.spawn(idx, Some((Arc::clone(&resolution), idx)), async move {
                             let mut direct_versions: HashMap<String, lpm_semver::Version> =
@@ -2481,7 +2486,10 @@ pub async fn run_install_filtered_add(
                                                             {
                                                                 let install = Box::pin(
                                                                     super::lockfile_libc::within_command_report(
-                                                                        install,
+                                                                        super::firewall::scope_command_live_verdicts(
+                                                                            firewall_live_verdicts_shared,
+                                                                            install,
+                                                                        ),
                                                                     ),
                                                                 );
                                                                 async {
@@ -2596,6 +2604,10 @@ pub async fn run_install_filtered_add(
                         false,
                         Some(caller_context),
                         lpm_root.clone(),
+                    );
+                    let install = super::firewall::scope_command_live_verdicts(
+                        Arc::clone(&firewall_live_verdicts),
+                        install,
                     );
                     let result = if let Some(capture) = capture.as_ref() {
                         report_capture::scope(Arc::clone(capture), install).await

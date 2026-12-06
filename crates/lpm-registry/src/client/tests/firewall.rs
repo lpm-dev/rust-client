@@ -138,6 +138,312 @@ async fn npm_firewall_batch_verdicts_sends_bearer_auth_header_when_token_is_pres
     assert!(client_timing.response_body_bytes > 0);
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum FirewallEvent {
+    Request(serde_json::Value),
+    Answer,
+}
+
+/// A raw HTTP/1.1 verdict endpoint that counts the connections it accepts and
+/// records, in order, each request as it arrives and each answer as it leaves.
+struct FirewallTestServer {
+    url: String,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    events: Arc<std::sync::Mutex<Vec<FirewallEvent>>>,
+}
+
+impl FirewallTestServer {
+    /// `first_answer_delay` holds back the answer to the first request.
+    async fn start(first_answer_delay: Duration) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_answered = Arc::new(AtomicBool::new(false));
+        let (accepted, recorded) = (Arc::clone(&connections), Arc::clone(&events));
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let events = Arc::clone(&recorded);
+                let first_answered = Arc::clone(&first_answered);
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    loop {
+                        let mut content_length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if socket.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = value.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; content_length];
+                        socket.read_exact(&mut body).await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let total = body["packages"].as_array().map_or(0, Vec::len);
+                        events.lock().unwrap().push(FirewallEvent::Request(body));
+                        if !first_answered.swap(true, Ordering::SeqCst) {
+                            tokio::time::sleep(first_answer_delay).await;
+                        }
+                        let response = serde_json::json!({
+                            "requestId": "r",
+                            "policyMode": "monitor",
+                            "summary": {
+                                "total": total, "allow": total, "warn": 0, "block": 0,
+                                "unknown": 0, "matched": total
+                            },
+                            "decisions": []
+                        })
+                        .to_string();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                            response.len()
+                        );
+                        events.lock().unwrap().push(FirewallEvent::Answer);
+                        let socket = socket.get_mut();
+                        if socket.write_all(head.as_bytes()).await.is_err()
+                            || socket.write_all(response.as_bytes()).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            connections,
+            events,
+        }
+    }
+
+    fn client(&self) -> RegistryClient {
+        RegistryClient::new()
+            .with_base_url(self.url.clone())
+            .with_token("firewall-token")
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn events(&self) -> Vec<FirewallEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// Wait, at most five seconds, until `count` requests have arrived.
+    async fn until_requests(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.requested_package_counts().len() < count {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} requests: {:?}", self.events()));
+    }
+
+    fn requested_package_counts(&self) -> Vec<usize> {
+        self.events()
+            .iter()
+            .filter_map(|event| match event {
+                FirewallEvent::Request(body) => {
+                    Some(body["packages"].as_array().map_or(0, Vec::len))
+                }
+                FirewallEvent::Answer => None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn successive_firewall_verdict_requests_reuse_one_connection() {
+    let server = FirewallTestServer::start(Duration::ZERO).await;
+    let client = server.client();
+
+    for _ in 0..2 * request_lane_count(None) {
+        let response = client
+            .npm_firewall_batch_verdicts(&kleur())
+            .await
+            .expect("verdict request");
+        assert_eq!(response.summary.allow, 1);
+    }
+
+    assert_eq!(
+        server.connections(),
+        1,
+        "a server isolate caches the flagged-package index, and a connection keeps reaching one isolate"
+    );
+}
+
+#[tokio::test]
+async fn firewall_warm_up_opens_the_connection_later_verdict_requests_reuse() {
+    let server = FirewallTestServer::start(Duration::ZERO).await;
+    let client = server.client();
+
+    client
+        .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+        .await
+        .expect("warm-up");
+    for _ in 0..2 {
+        client
+            .npm_firewall_batch_verdicts(&kleur())
+            .await
+            .expect("verdict request");
+    }
+
+    assert_eq!(server.requested_package_counts(), [0, 1, 1]);
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn verdict_requests_sent_during_a_firewall_warm_up_wait_for_its_answer() {
+    let server = FirewallTestServer::start(Duration::from_millis(200)).await;
+    let client = Arc::new(server.client());
+    let warming = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+                .await
+        }
+    });
+    server.until_requests(1).await;
+
+    client
+        .npm_firewall_batch_verdicts(&kleur())
+        .await
+        .expect("verdict request");
+
+    warming.await.unwrap().expect("warm-up");
+    let events = server.events();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                FirewallEvent::Request(warm_up),
+                FirewallEvent::Answer,
+                FirewallEvent::Request(_),
+                FirewallEvent::Answer,
+            ] if warm_up["packages"] == serde_json::json!([])
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_firewall_warm_up_holds_verdict_requests_back_only_until_its_timeout() {
+    let server = FirewallTestServer::start(Duration::from_secs(30)).await;
+    let client = Arc::new(server.client());
+    let warming = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .warm_npm_firewall_connection_within(
+                    AuthPosture::AuthRequired,
+                    Duration::from_millis(200),
+                )
+                .await
+        }
+    });
+    server.until_requests(1).await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.npm_firewall_batch_verdicts(&kleur()),
+    )
+    .await
+    .expect("a warm-up the server never answers must not hold verdicts past its timeout")
+    .expect("verdict request");
+
+    assert_eq!(response.summary.allow, 1);
+    let timing = response.client_timing.expect("client timing");
+    assert!(
+        timing.connection_wait_ms < 2_000,
+        "the verdict waited for the warm-up and no longer: {timing:?}"
+    );
+    assert!(warming.await.unwrap().is_err(), "the warm-up timed out");
+}
+
+#[tokio::test]
+async fn firewall_warm_up_sends_nothing_while_the_session_must_refresh_first() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    client
+        .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+        .await
+        .expect("warm-up");
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn firewall_warm_up_sends_nothing_without_a_bearer() {
+    let server = FirewallTestServer::start(Duration::ZERO).await;
+    let client = RegistryClient::new().with_base_url(server.url.clone());
+
+    client
+        .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+        .await
+        .expect("warm-up");
+
+    assert_eq!(server.connections(), 0);
+}
+
+#[tokio::test]
+async fn firewall_warm_up_sends_nothing_after_a_verdict_request() {
+    let server = FirewallTestServer::start(Duration::ZERO).await;
+    let client = server.client();
+
+    client
+        .npm_firewall_batch_verdicts(&kleur())
+        .await
+        .expect("verdict request");
+    client
+        .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+        .await
+        .expect("warm-up");
+
+    assert_eq!(server.requested_package_counts(), [1]);
+}
+
 #[tokio::test]
 async fn npm_firewall_batch_verdicts_maps_firewall_entitlement_denial() {
     use wiremock::matchers::{method, path};
