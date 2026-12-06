@@ -169,6 +169,18 @@ pub async fn native_tarball_requests(mock: &MockRegistry) -> usize {
         .count()
 }
 
+/// How many times the registry was asked for the native build's version document.
+pub async fn native_version_document_requests(mock: &MockRegistry) -> usize {
+    let wanted = format!("/{LIBC_NATIVE}/{LIBC_VERSION}");
+    mock.server()
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == wanted)
+        .count()
+}
+
 pub fn native_linked_beside_parent_in(node_modules: &std::path::Path) -> bool {
     let parent =
         std::fs::canonicalize(node_modules.join(LIBC_PARENT)).expect("the parent is installed");

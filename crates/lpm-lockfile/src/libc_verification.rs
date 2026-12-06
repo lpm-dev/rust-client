@@ -118,7 +118,9 @@ fn row_needs_verification(package: &LockedPackage) -> bool {
 
 fn is_npm_registry_row(package: &LockedPackage) -> bool {
     match package.source_ref() {
-        None => true,
+        // Lockfiles from before sources were recorded; `@lpm.dev` packages
+        // come from the LPM registry and their names never go to npm.
+        None => !package.name.starts_with("@lpm.dev/"),
         Some(Ok(SourceRef::Registry(url))) => {
             url.trim_end_matches('/') == lpm_common::NPM_REGISTRY_URL
         }
@@ -286,6 +288,14 @@ impl Lockfile {
     /// Rows of an older lockfile whose `libc` restriction the registry has not
     /// confirmed in this process. Empty for version 14 and later.
     pub fn libc_verification_candidates(&self) -> Vec<LibcVerificationCandidate> {
+        self.libc_verification_candidates_where(|_| true)
+    }
+
+    /// [`Self::libc_verification_candidates`] among the rows `include` accepts.
+    pub fn libc_verification_candidates_where(
+        &self,
+        include: impl Fn(&LockedPackage) -> bool,
+    ) -> Vec<LibcVerificationCandidate> {
         if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_VERIFIED_LIBC {
             return Vec::new();
         }
@@ -294,7 +304,7 @@ impl Lockfile {
         self.packages
             .iter()
             .chain(self.workspace_packages.values())
-            .filter(|package| row_needs_verification(package))
+            .filter(|package| row_needs_verification(package) && include(package))
             .filter_map(|package| {
                 let key = row_key(package);
                 (!ledger.verified.contains_key(&key)
@@ -503,6 +513,21 @@ mod tests {
             }
         }
         lockfile
+    }
+
+    #[test]
+    fn a_source_less_lpm_dev_row_is_never_checked_against_npm() {
+        let native = "@lpm.dev/acme.libc-native";
+        let mut lockfile = older_lockfile(native, "libc-lpm-dev-pure");
+        for package in &mut lockfile.packages {
+            package.source = None;
+        }
+
+        assert!(
+            lockfile.libc_verification_candidates().is_empty(),
+            "a private package name must not reach the public registry"
+        );
+        assert!(!lockfile.libc_may_be_missing(row(&lockfile, native)));
     }
 
     #[test]

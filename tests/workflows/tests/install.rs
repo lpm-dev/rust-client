@@ -10,7 +10,7 @@ use support::assertions;
 use support::libc_native::{
     LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
     host_npm_cpu, locked_workspace_native, mount_parent_with_native_build_for_another_libc,
-    native_linked_beside_parent_in, native_tarball_requests,
+    native_linked_beside_parent_in, native_tarball_requests, native_version_document_requests,
     project_with_a_version_13_lockfile_missing_libc,
 };
 use support::lpm_dependency_advisory::{
@@ -18388,18 +18388,6 @@ async fn frozen_install_uses_recovered_libc_without_writing_the_version_13_lockf
         0,
         "a build for another libc must not install"
     );
-}
-
-/// How many times the registry was asked for the native build's version document.
-async fn native_version_document_requests(mock: &MockRegistry) -> usize {
-    let wanted = format!("/{LIBC_NATIVE}/{LIBC_VERSION}");
-    mock.server()
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter(|request| request.url.path() == wanted)
-        .count()
 }
 
 /// Remove every registry document and projection earlier runs cached under

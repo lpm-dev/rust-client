@@ -280,20 +280,9 @@ pub(super) async fn verify_candidates(
         }
     };
     let (answered, unanswered) = ask_registry(remaining, &client, route_table).await;
-    // The cache serves every project of this user, so it keeps only answers
-    // for a named artifact that came over default certificate checks.
-    let default_trust = route_table.tls_overrides().uses_default_trust();
     let persisted: Vec<LibcVerification> = answered
         .iter()
-        .filter(|answer| {
-            default_trust
-                && is_cacheable(answer.source.as_deref(), answer.integrity.as_deref())
-                && reached_over_checked_transport(&registry_source_url_for(
-                    &answer.name,
-                    route_table,
-                    &client,
-                ))
-        })
+        .filter(|answer| answer_may_be_saved(answer, route_table, &client))
         .cloned()
         .collect();
     if !persisted.is_empty() {
@@ -439,6 +428,33 @@ struct CachedAnswer {
 
 /// Whether `url` was reached over TLS, or over loopback, which nothing on the
 /// network can answer for.
+/// The cache serves every project of this user, so it keeps only answers for
+/// a named artifact that came over default certificate checks, from a
+/// registry reached over TLS or loopback.
+fn answer_may_be_saved(
+    answer: &LibcVerification,
+    route_table: &RouteTable,
+    client: &RegistryClient,
+) -> bool {
+    route_table.tls_overrides().uses_default_trust()
+        && is_cacheable(answer.source.as_deref(), answer.integrity.as_deref())
+        && reached_over_checked_transport(&metadata_transport_url(
+            &answer.name,
+            route_table,
+            client,
+        ))
+}
+
+/// Where `name`'s registry documents come from: in proxy mode the LPM Worker
+/// serves npm packages too, whatever registry the lockfile names.
+fn metadata_transport_url(name: &str, route_table: &RouteTable, client: &RegistryClient) -> String {
+    match route_table.route_for_package(name) {
+        lpm_registry::UpstreamRoute::LpmWorker => client.base_url().to_string(),
+        lpm_registry::UpstreamRoute::NpmDirect => client.npm_registry_url().to_string(),
+        lpm_registry::UpstreamRoute::Custom { target, .. } => target.base_url.as_ref().to_string(),
+    }
+}
+
 fn reached_over_checked_transport(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| match parsed.scheme() {
         "https" => true,
@@ -763,6 +779,22 @@ mod tests {
             remaining,
             [candidate("sha512-planted")],
             "the planted answer is gone"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_saved_only_when_the_transport_that_served_it_was_checked() {
+        let client = RegistryClient::new()
+            .with_base_url("http://worker.example")
+            .with_npm_registry_url("https://registry.npmjs.org");
+        let direct = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let proxy = RouteTable::from_mode_only(lpm_registry::RouteMode::Proxy);
+        let saved = answer("sha512-a", &["musl"]);
+
+        assert!(answer_may_be_saved(&saved, &direct, &client));
+        assert!(
+            !answer_may_be_saved(&saved, &proxy, &client),
+            "the Worker served it over plain HTTP, whatever npm's own URL says"
         );
     }
 

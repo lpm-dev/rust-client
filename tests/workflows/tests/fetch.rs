@@ -4,7 +4,8 @@ mod fetch_contract;
 mod support;
 
 use support::libc_native::{
-    LIBC_NATIVE, native_linked_beside_parent_in, native_tarball_requests,
+    LIBC_NATIVE, LIBC_PARENT, LIBC_VERSION, host_npm_cpu, native_linked_beside_parent_in,
+    native_tarball_requests, native_version_document_requests,
     project_with_a_version_13_lockfile_missing_libc,
 };
 use support::mock_registry::{
@@ -308,6 +309,68 @@ async fn fetch_stores_the_builds_an_offline_install_needs_when_only_the_store_is
         offline.status.success(),
         "the offline install finds every build it may need: {}",
         String::from_utf8_lossy(&offline.stderr)
+    );
+}
+
+#[tokio::test]
+async fn fetch_asks_about_libc_only_for_builds_its_target_can_use() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let other_cpu = if host_npm_cpu() == "arm64" {
+        "x64"
+    } else {
+        "arm64"
+    };
+
+    let fetch = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "fetch",
+            "--platform",
+            &format!("linux/{other_cpu}/glibc"),
+        ])
+        .output()
+        .expect("failed to run lpm fetch for another CPU");
+
+    assert!(
+        fetch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fetch.stdout).expect("lpm fetch --json emits JSON");
+    assert_eq!(
+        fetched_status(&report, LIBC_NATIVE),
+        "skipped",
+        "{report:#}"
+    );
+    assert!(report.get("lockfile_libc").is_none(), "{report:#}");
+    assert_eq!(
+        native_version_document_requests(&mock).await,
+        0,
+        "a build for another CPU never installs, so its libc is not worth a request"
+    );
+}
+
+#[tokio::test]
+async fn failed_fetch_json_keeps_the_libc_report() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    write_npm_firewall_global_config(&project, "enforce");
+    mock.with_npm_firewall_block(LIBC_PARENT, LIBC_VERSION)
+        .await;
+
+    let fetch = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "fetch"])
+        .output()
+        .expect("failed to run lpm fetch");
+
+    assert!(!fetch.status.success(), "the firewall blocks the fetch");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&fetch.stdout).expect("a failed fetch --json emits JSON");
+    assert_eq!(envelope["success"], false, "{envelope:#}");
+    assert_eq!(
+        envelope["lockfile_libc"],
+        serde_json::json!({ "recovered": 1, "unconfirmed": 0 }),
+        "{envelope:#}"
     );
 }
 

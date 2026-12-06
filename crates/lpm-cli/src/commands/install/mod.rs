@@ -1248,11 +1248,11 @@ pub(crate) fn attach_lockfile_libc_report(report: &mut serde_json::Value) {
     lockfile_libc::attach_to_report(report);
 }
 
-/// Verify the libc rows of `lockfile`, already read, for `lpm fetch`, so a
-/// later install can apply the saved answers. Starts the command's report
-/// counts from zero and words its messages for a fetch.
+/// Verify `candidates`, libc rows of a lockfile already read, for `lpm
+/// fetch`, so a later install can apply the saved answers. Starts the
+/// command's report counts from zero and words its messages for a fetch.
 pub(crate) async fn verify_read_lockfile_libc(
-    lockfile: &lpm_lockfile::Lockfile,
+    candidates: Vec<lpm_lockfile::LibcVerificationCandidate>,
     project_dir: &std::path::Path,
     client: &RegistryClient,
     route_table: &lpm_registry::RouteTable,
@@ -1261,7 +1261,7 @@ pub(crate) async fn verify_read_lockfile_libc(
     lockfile_libc::reset_report();
     lockfile_libc::report_for_fetch();
     lockfile_libc::verify_candidates(
-        lockfile.libc_verification_candidates(),
+        candidates,
         project_dir,
         client,
         Some(route_table),
