@@ -21,8 +21,8 @@ pub use io::{
     read_lockfile_version_from_header, remove_obsolete_binary_lockfile,
 };
 pub use libc_verification::{
-    LibcVerification, LibcVerificationCandidate, record_libc_verification_attempts,
-    record_libc_verifications,
+    LibcVerification, LibcVerificationCandidate, forget_libc_verification_attempts,
+    record_libc_verification_attempts, record_libc_verifications,
 };
 pub use model::{
     CatalogSnapshotEntry, CatalogSnapshots, DEFAULT_RESOLVED_WITH, ImporterSnapshot,

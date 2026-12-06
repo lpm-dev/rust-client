@@ -146,6 +146,7 @@ pub(crate) async fn run_recursive_workspace_install(
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
 ) -> Result<InstallCompletion, LpmError> {
+    super::lockfile_libc::reset_report();
     let command_started = Instant::now();
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
     let shared_managed_policy = crate::security_approval::new_managed_policy_cache();
@@ -240,7 +241,6 @@ pub(crate) async fn run_recursive_workspace_install(
         }
         let validation_ms = duration_ms(validation_started.elapsed());
 
-        super::lockfile_libc::reset_report();
         let member_lockfiles: Vec<PathBuf> = legacy_importers
             .iter()
             .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))

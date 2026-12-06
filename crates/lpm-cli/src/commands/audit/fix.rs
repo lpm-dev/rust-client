@@ -1297,6 +1297,7 @@ fn emit_audit_fix_report(
         if let Some(security) = firewall_bypassed.security_json() {
             report["security"] = security;
         }
+        crate::commands::install::attach_lockfile_libc_report(&mut report);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         return;
     }

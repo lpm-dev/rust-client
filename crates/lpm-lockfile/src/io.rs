@@ -350,8 +350,13 @@ pub fn lockfile_version_from_header(text: &str) -> Option<u32> {
         return None;
     }
     for line in lines {
-        // A table or a multi-line string ends what a plain scan can trust.
-        if line.starts_with('[') || line.contains("\"\"\"") || line.contains("'''") {
+        // A table, a multi-line string or an inline table, which may span
+        // lines, ends what a plain scan can trust.
+        if line.starts_with('[')
+            || line.contains("\"\"\"")
+            || line.contains("'''")
+            || line.contains('{')
+        {
             return None;
         }
         if let Some(value) = line.strip_prefix("lockfile-version") {

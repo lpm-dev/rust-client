@@ -148,7 +148,32 @@ pub fn record_libc_verifications(verifications: impl IntoIterator<Item = LibcVer
     }
 }
 
-/// Note rows the registry was asked about without an answer, so this process
+impl LibcVerificationCandidate {
+    /// Identifies the locked artifact this row's answer is for.
+    pub fn answer_key(&self) -> String {
+        candidate_key(self)
+    }
+}
+
+impl LibcVerification {
+    /// Identifies the locked artifact this answer is for.
+    pub fn answer_key(&self) -> String {
+        answer_key(
+            self.source.as_deref(),
+            &self.name,
+            &self.version,
+            self.integrity.as_deref(),
+        )
+    }
+}
+
+/// Forget which rows a command asked about without an answer, so the next
+/// command in a long-lived process asks again.
+pub fn forget_libc_verification_attempts() {
+    ledger().attempted.clear();
+}
+
+/// Note rows the registry was asked about without an answer, so this command
 /// doesn't ask again; they stay unverified.
 pub fn record_libc_verification_attempts(candidates: &[LibcVerificationCandidate]) {
     let mut ledger = ledger();

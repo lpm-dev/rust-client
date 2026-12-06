@@ -7,6 +7,11 @@ mod install_save_policy;
 mod support;
 
 use support::assertions;
+use support::libc_native::{
+    LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    host_npm_cpu, locked_workspace_native, mount_parent_with_native_build_for_another_libc,
+    native_linked_beside_parent_in, walk_store_for,
+};
 use support::lpm_dependency_advisory::{
     STALE_REGISTRY_ADVISORY, WrapperRelease, answer_osv_for_dependency, dependency_advisory,
     mount_wrapper_with_npm_dependency, wrapper_project,
@@ -18172,15 +18177,6 @@ async fn install_strict_release_age_hydrates_platform_metadata_for_mature_option
     );
 }
 
-/// npm's name for the host CPU, so a native fixture is skipped by `libc` alone.
-fn host_npm_cpu() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        other => other,
-    }
-}
-
 /// Remove the resolver's derived projections and keep the documents they came
 /// from: the cache every LPM upgrade leaves, since projections are versioned
 /// with the CLI.
@@ -18198,99 +18194,6 @@ fn drop_cached_resolver_projections(dir: &std::path::Path) {
         {
             std::fs::remove_file(&path).expect("remove cached resolver projection");
         }
-    }
-}
-
-const LIBC_PARENT: &str = "libc-exact-pin-parent";
-const LIBC_NATIVE: &str = "libc-exact-pin-native";
-/// A libc no test host has, so the version document decides on every platform.
-const LIBC_VALUE: &str = "uclibc";
-const LIBC_VERSION: &str = "1.0.0";
-
-/// Mount `LIBC_PARENT`, which optionally depends on `LIBC_NATIVE`, a native
-/// build for the host CPU restricted to `LIBC_VALUE`. Like npm, the abbreviated
-/// packument drops the native build's `libc` and the version document and full
-/// packument keep it.
-/// `version_document_status` lets a test make the version documents fail.
-async fn mount_parent_with_native_build_for_another_libc(
-    mock: &MockRegistry,
-    version_document_status: u16,
-) {
-    const PARENT: &str = LIBC_PARENT;
-    const NATIVE: &str = LIBC_NATIVE;
-    const VERSION: &str = LIBC_VERSION;
-
-    let parent_tarball = make_tarball(PARENT, VERSION);
-    let native_tarball = make_tarball(NATIVE, VERSION);
-    let parent_version = serde_json::json!({
-        "name": PARENT,
-        "version": VERSION,
-        "dist": {
-            "tarball": mock.tarball_url(PARENT, VERSION),
-            "integrity": compute_integrity(&parent_tarball),
-        },
-        "optionalDependencies": { NATIVE: VERSION }
-    });
-    let native_abbreviated_version = serde_json::json!({
-        "name": NATIVE,
-        "version": VERSION,
-        "cpu": [host_npm_cpu()],
-        "dist": {
-            "tarball": mock.tarball_url(NATIVE, VERSION),
-            "integrity": compute_integrity(&native_tarball),
-        }
-    });
-    let mut native_version = native_abbreviated_version.clone();
-    native_version["libc"] = serde_json::json!([LIBC_VALUE]);
-    let documents = [
-        (PARENT, parent_version.clone(), parent_version),
-        (NATIVE, native_abbreviated_version, native_version),
-    ];
-    for (name, abbreviated_version, version_document) in documents {
-        let mut full_version = version_document.clone();
-        full_version["_npmUser"] = serde_json::json!({ "name": "publisher" });
-        Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
-            .and(header("Accept", "application/vnd.npm.install-v1+json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "name": name,
-                "modified": "2025-01-01T00:00:00.000Z",
-                "dist-tags": { "latest": VERSION },
-                "versions": { VERSION: abbreviated_version }
-            })))
-            .mount(mock.server())
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
-            .and(header("Accept", "application/json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "name": name,
-                "modified": "2025-01-01T00:00:00.000Z",
-                "dist-tags": { "latest": VERSION },
-                "time": { VERSION: "2025-01-01T00:00:00.000Z" },
-                "versions": { VERSION: full_version }
-            })))
-            .mount(mock.server())
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/{name}/{VERSION}")))
-            .respond_with(
-                ResponseTemplate::new(version_document_status).set_body_json(version_document),
-            )
-            .mount(mock.server())
-            .await;
-    }
-    for (name, tarball) in [(PARENT, parent_tarball), (NATIVE, native_tarball)] {
-        mock.register_tarball_bytes(name, VERSION, &tarball);
-        Mock::given(method("GET"))
-            .and(path(MockRegistry::tarball_path(name, VERSION)))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_bytes(tarball)
-                    .insert_header("content-type", "application/octet-stream"),
-            )
-            .mount(mock.server())
-            .await;
     }
 }
 
@@ -18539,6 +18442,35 @@ async fn native_version_document_requests(mock: &MockRegistry) -> usize {
         .count()
 }
 
+/// Remove every registry document and projection earlier runs cached under
+/// `cache_dir`, keeping only the libc answers cache.
+fn drop_cached_metadata_except_libc_answers(cache_dir: &std::path::Path) {
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            if entry.file_name() == "libc-answers" {
+                Some(path)
+            } else {
+                find(&path)
+            }
+        })
+    }
+    let answers = find(cache_dir);
+    let kept = cache_dir.with_file_name("libc-answers-kept");
+    if let Some(answers) = &answers {
+        std::fs::rename(answers, &kept).expect("set the answers cache aside");
+    }
+    std::fs::remove_dir_all(cache_dir).expect("drop cached registry metadata");
+    if let Some(answers) = &answers {
+        std::fs::create_dir_all(answers.parent().expect("the answers cache has a parent"))
+            .expect("recreate the answers cache's parent");
+        std::fs::rename(&kept, answers).expect("restore the answers cache");
+    }
+}
+
 fn frozen_install(project: &TempProject, mock: &MockRegistry) -> std::process::Output {
     lpm_with_registry(project, &mock.url())
         .args([
@@ -18565,6 +18497,7 @@ async fn frozen_install_from_a_version_13_lockfile_is_up_to_date_once_its_tree_u
     );
     let asked_before = native_version_document_requests(&mock).await;
     assert!(asked_before > 0, "the first run asks the registry");
+    drop_cached_metadata_except_libc_answers(&project.cache_dir());
 
     let second = frozen_install(&project, &mock);
 
@@ -18574,11 +18507,18 @@ async fn frozen_install_from_a_version_13_lockfile_is_up_to_date_once_its_tree_u
         stderr.contains("Up to date"),
         "a tree built from the same recovered answers is current: {stderr}"
     );
-    assert_eq!(
-        native_version_document_requests(&mock).await,
-        asked_before,
-        "the answer the first run cached is reused instead of asked for again"
-    );
+    let asked_after = native_version_document_requests(&mock).await;
+    if cfg!(unix) {
+        assert_eq!(
+            asked_after, asked_before,
+            "the answer the first run cached is reused instead of asked for again"
+        );
+    } else {
+        assert!(
+            asked_after > asked_before,
+            "answers persist only where the cache's owner and mode are checked"
+        );
+    }
     assert!(
         project
             .read_file("lpm.lock")
@@ -18586,6 +18526,8 @@ async fn frozen_install_from_a_version_13_lockfile_is_up_to_date_once_its_tree_u
     );
 }
 
+/// Answers persist only where the cache's owner and mode are checked.
+#[cfg(unix)]
 #[tokio::test]
 async fn offline_frozen_install_applies_the_libc_answers_an_online_install_cached() {
     let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
@@ -18743,28 +18685,8 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
         String::from_utf8_lossy(&seed.stderr),
     );
 
-    // Rebuild the union the way an older writer did: version 13, the native
-    // row without libc, and every row keyed by its content as written.
     let lockfile_path = project.path().join("lpm.lock");
-    let current = lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("union parses");
-    assert_eq!(current.metadata.lockfile_version, 14);
-    let mut aged = lpm_lockfile::Lockfile::new();
-    for importer in current.importers.keys() {
-        let mut projection = current
-            .project_importer(importer)
-            .expect("project importer");
-        projection.metadata.lockfile_version = 13;
-        for package in &mut projection.packages {
-            if package.name == LIBC_NATIVE {
-                assert_eq!(package.libc, [LIBC_VALUE]);
-                package.libc.clear();
-            }
-        }
-        aged.absorb_importer(importer, projection)
-            .expect("absorb importer");
-    }
-    assert_eq!(aged.metadata.lockfile_version, 13);
-    project.write_file("lpm.lock", &aged.to_toml().expect("serialize aged union"));
+    age_lockfile_to_version_13_without_libc(&project);
     let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
     let _ = std::fs::remove_dir_all(project.path().join("packages/app/node_modules"));
     std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
@@ -18899,13 +18821,7 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
         let written =
             lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("repaired union parses");
         assert_eq!(written.metadata.lockfile_version, 14);
-        let native = written
-            .workspace_packages
-            .values()
-            .chain(written.packages.iter())
-            .find(|package| package.name == LIBC_NATIVE)
-            .expect("the native build stays locked");
-        assert_eq!(native.libc, [LIBC_VALUE]);
+        assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
     }
     // An earlier unconfirmed run fetched the build into the shared store,
     // which installs never prune, so the retry checks the installed tree.
@@ -19114,16 +19030,6 @@ fn native_linked_beside_parent(project: &TempProject) -> bool {
     native_linked_beside_parent_in(&project.path().join("node_modules"))
 }
 
-fn native_linked_beside_parent_in(node_modules: &std::path::Path) -> bool {
-    let parent =
-        std::fs::canonicalize(node_modules.join(LIBC_PARENT)).expect("the parent is installed");
-    parent
-        .parent()
-        .expect("the parent sits in a node_modules directory")
-        .join(LIBC_NATIVE)
-        .exists()
-}
-
 #[tokio::test]
 async fn install_rejects_a_registry_answer_for_a_different_artifact_of_the_same_version() {
     let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
@@ -19247,18 +19153,6 @@ async fn install_json_reports_libc_rows_it_recovered_and_could_not_confirm() {
         recovered["lockfile_libc"],
         serde_json::json!({ "recovered": 1, "unconfirmed": 0 })
     );
-}
-
-/// Whether any entry under the store is named after `package`.
-fn walk_store_for(dir: &std::path::Path, package: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        entry.file_name().to_string_lossy().contains(package)
-            || (path.is_dir() && !path.is_symlink() && walk_store_for(&path, package))
-    })
 }
 
 #[tokio::test]

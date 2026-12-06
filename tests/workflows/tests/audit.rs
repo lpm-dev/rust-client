@@ -9,6 +9,10 @@ mod support;
 
 mod audit_contract;
 
+use support::libc_native::{
+    LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    locked_workspace_native, mount_parent_with_native_build_for_another_libc, walk_store_for,
+};
 use support::lpm_dependency_advisory::{
     ADVISORY, ANCHOR, DEPENDENCY, STALE_REGISTRY_ADVISORY, WRAPPER, WrapperManifest,
     WrapperRelease, answer_osv_for_dependency, answer_osv_for_tree, dependency_advisory,
@@ -1982,6 +1986,118 @@ async fn workspace_member_audit_fix_preserves_the_sibling_root_lockfile_projecti
     );
     assert!(!app_dir.join("lpm.lock").exists());
     assert!(!app_dir.join("lpm.lockb").exists());
+}
+
+/// `audit fix` in a member opens the workspace transaction before its install
+/// runs, so it must recover what a version 13 workspace lockfile lost first.
+#[tokio::test]
+async fn workspace_member_audit_fix_recovers_libc_missing_from_a_version_13_workspace_lockfile() {
+    let project = TempProject::empty(
+        r#"{"name":"audit-fix-libc","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{"name":"audit-libc-app","version":"1.0.0","private":true,"dependencies":{{"{LIBC_PARENT}":"{LIBC_VERSION}","vuln-pkg":"1.0.0"}}}}"#
+        ),
+    );
+    let mock = MockRegistry::start().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    let release = |version: &str| {
+        make_tarball_from_pkg_json(
+            serde_json::json!({
+                "name": "vuln-pkg",
+                "version": version,
+                "license": "MIT",
+                "main": "index.js"
+            }),
+            &[],
+        )
+    };
+    mock.with_full_package_metadata(
+        "vuln-pkg",
+        "1.0.1",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(release("1.0.0"))),
+            ("1.0.1", serde_json::json!({}), Some(release("1.0.1"))),
+        ],
+    )
+    .await;
+    let app_dir = project.path().join("packages/app");
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(&app_dir)
+        .args([
+            "install",
+            "--no-recursive",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    mark_lockfile_package_as_public_npm(&project, "vuln-pkg");
+    age_lockfile_to_version_13_without_libc(&project);
+    std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let results = body["queries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|query| {
+                    let vulnerable =
+                        query["package"]["name"] == "vuln-pkg" && query["version"] == "1.0.0";
+                    serde_json::json!({
+                        "vulns": if vulnerable {
+                            vec![osv_fixed_vuln("GHSA-libc-fix", "vuln-pkg", "1.0.1")]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results }))
+        })
+        .mount(mock.server())
+        .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .current_dir(&app_dir)
+        .env("LPM_OSV_URL", format!("{}/v1/querybatch", mock.url()))
+        .args(["audit", "fix"])
+        .output()
+        .expect("spawn member lpm audit fix");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "member audit fix failed\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    let lockfile_path = project.path().join("lpm.lock");
+    let updated = lpm_lockfile::Lockfile::read_fast(&lockfile_path).unwrap();
+    assert_eq!(updated.metadata.lockfile_version, 14);
+    assert_eq!(
+        updated
+            .project_importer("packages/app")
+            .unwrap()
+            .find_package("vuln-pkg")
+            .map(|package| package.version.as_str()),
+        Some("1.0.1"),
+        "the fix still lands"
+    );
+    assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
+    assert!(
+        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+        "a build for another libc must not install"
+    );
 }
 
 #[tokio::test]

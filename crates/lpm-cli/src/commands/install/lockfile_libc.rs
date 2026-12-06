@@ -37,6 +37,8 @@ const CONCURRENT_VERIFICATIONS: usize = 16;
 /// What this command's verification passes found, for the `--json` report.
 static RECOVERED: AtomicUsize = AtomicUsize::new(0);
 static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
+/// Of the unconfirmed rows, those an offline install found no cached answer for.
+static OFFLINE_MISSES: AtomicUsize = AtomicUsize::new(0);
 
 /// How a transaction reaches the registry to verify lockfiles before loading
 /// them.
@@ -110,6 +112,8 @@ pub(crate) async fn verify_in_transaction(project_root: &Path, extra: &[PathBuf]
 pub(crate) fn reset_report() {
     RECOVERED.store(0, Ordering::Relaxed);
     UNCONFIRMED.store(0, Ordering::Relaxed);
+    OFFLINE_MISSES.store(0, Ordering::Relaxed);
+    lpm_lockfile::forget_libc_verification_attempts();
 }
 
 /// Adds `lockfile_libc` counts to a command's JSON `report` when a pass
@@ -125,16 +129,21 @@ pub(crate) fn attach_to_report(report: &mut serde_json::Value) {
         "recovered": recovered,
         "unconfirmed": unconfirmed,
     });
-    if unconfirmed == 0 {
-        return;
-    }
-    let warning = serde_json::Value::String(unconfirmed_message(unconfirmed));
-    match report
-        .get_mut("warnings")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        Some(existing) => existing.push(warning),
-        None => report["warnings"] = serde_json::Value::Array(vec![warning]),
+    let offline_misses = OFFLINE_MISSES.load(Ordering::Relaxed).min(unconfirmed);
+    let asked_unconfirmed = unconfirmed - offline_misses;
+    let warnings = [
+        (asked_unconfirmed > 0).then(|| unconfirmed_message(asked_unconfirmed)),
+        (offline_misses > 0).then(|| offline_miss_message(offline_misses)),
+    ];
+    for warning in warnings.into_iter().flatten() {
+        let warning = serde_json::Value::String(warning);
+        match report
+            .get_mut("warnings")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            Some(existing) => existing.push(warning),
+            None => report["warnings"] = serde_json::Value::Array(vec![warning]),
+        }
     }
 }
 
@@ -143,6 +152,14 @@ fn unconfirmed_message(count: usize) -> String {
         "Couldn't confirm the libc restriction of {count} Linux native package{} in lpm.lock \
          from the registry. Unless this install resolves them again, they may install for both \
          glibc and musl, and a later install retries.",
+        plural(count)
+    )
+}
+
+fn offline_miss_message(count: usize) -> String {
+    format!(
+        "No cached libc restriction for {count} Linux native package{} in lpm.lock. Offline, they \
+         may install for both glibc and musl; an online install confirms them.",
         plural(count)
     )
 }
@@ -169,11 +186,15 @@ pub(super) async fn verify_lockfile_libc_before_install(
     let cache_root = client.cache_dir().map(Path::to_path_buf);
     let (cached, remaining) = {
         let cache_root = cache_root.clone();
+        let fallback = candidates.clone();
         tokio::task::spawn_blocking(move || cached_answers(cache_root.as_deref(), candidates))
             .await
-            .unwrap_or_else(|_| (Vec::new(), Vec::new()))
+            .unwrap_or_else(|_| (Vec::new(), fallback))
     };
-    let mut outcome = VerificationOutcome::default();
+    let mut outcome = VerificationOutcome {
+        offline,
+        ..VerificationOutcome::default()
+    };
     outcome.record(cached);
     if remaining.is_empty() || offline {
         outcome.unanswered = remaining;
@@ -190,6 +211,7 @@ pub(super) async fn verify_lockfile_libc_before_install(
             }
             Err(error) => {
                 tracing::debug!("lockfile libc check skipped: routes unavailable: {error}");
+                outcome.unanswered = remaining;
                 outcome.finish(json_output);
                 return;
             }
@@ -202,17 +224,34 @@ pub(super) async fn verify_lockfile_libc_before_install(
         Ok(client) => client,
         Err(error) => {
             tracing::debug!("lockfile libc check skipped: TLS configuration failed: {error}");
+            outcome.unanswered = remaining;
             outcome.finish(json_output);
             return;
         }
     };
     let (answered, unanswered) = ask_registry(remaining, &client, route_table).await;
-    if !answered.is_empty() {
-        let persisted = answered.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            persist_answers(cache_root.as_deref(), &persisted);
+    // The cache serves every project of this user, so it keeps only answers
+    // for a named artifact that came over default certificate checks.
+    let default_trust = route_table.tls_overrides().uses_default_trust();
+    let persisted: Vec<LibcVerification> = answered
+        .iter()
+        .filter(|answer| {
+            default_trust
+                && is_cacheable(answer.source.as_deref(), answer.integrity.as_deref())
+                && reached_over_checked_transport(&registry_source_url_for(
+                    &answer.name,
+                    route_table,
+                    &client,
+                ))
         })
-        .await;
+        .cloned()
+        .collect();
+    if !persisted.is_empty() {
+        // Nothing in this command reads the cache back, and the runtime
+        // finishes blocking tasks before the process exits.
+        drop(tokio::task::spawn_blocking(move || {
+            persist_answers(cache_root.as_deref(), &persisted);
+        }));
     }
     outcome.record(answered);
     outcome.unanswered = unanswered;
@@ -224,6 +263,8 @@ pub(super) async fn verify_lockfile_libc_before_install(
 struct VerificationOutcome {
     recovered: usize,
     unanswered: Vec<LibcVerificationCandidate>,
+    /// The pass couldn't ask the registry, so unanswered rows were never asked.
+    offline: bool,
 }
 
 impl VerificationOutcome {
@@ -236,8 +277,12 @@ impl VerificationOutcome {
     }
 
     fn finish(self, json_output: bool) {
-        lpm_lockfile::record_libc_verification_attempts(&self.unanswered);
         let unverified = self.unanswered.len();
+        if self.offline {
+            OFFLINE_MISSES.fetch_add(unverified, Ordering::Relaxed);
+        } else {
+            lpm_lockfile::record_libc_verification_attempts(&self.unanswered);
+        }
         RECOVERED.fetch_add(self.recovered, Ordering::Relaxed);
         UNCONFIRMED.fetch_add(unverified, Ordering::Relaxed);
         if json_output {
@@ -251,7 +296,11 @@ impl VerificationOutcome {
             ));
         }
         if unverified > 0 {
-            output::warn(&unconfirmed_message(unverified));
+            output::warn(&if self.offline {
+                offline_miss_message(unverified)
+            } else {
+                unconfirmed_message(unverified)
+            });
         }
     }
 }
@@ -321,34 +370,39 @@ const ANSWER_CACHE_SUBDIR: &str = "libc-answers";
 const ANSWER_CACHE_FILE: &str = "answers-v1.json";
 const ANSWER_CACHE_LOCK: &str = "libc-answers.lock";
 const MAX_ANSWER_CACHE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_CACHED_ANSWERS: usize = 20_000;
+/// Writes stay this far under the read cap, so a file written is a file read.
+const ANSWER_CACHE_WRITE_BUDGET: usize = 3 * 1024 * 1024;
 /// How long a write waits for another to finish before giving up; the cache
 /// is best-effort.
 const ANSWER_CACHE_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct AnswerCacheFile {
-    answers: std::collections::BTreeMap<String, Vec<String>>,
+    answers: std::collections::BTreeMap<String, CachedAnswer>,
 }
 
-fn answer_cache_key(
-    source: Option<&str>,
-    name: &str,
-    version: &str,
-    integrity: Option<&str>,
-) -> String {
-    let source = source.unwrap_or_default();
-    let integrity = integrity.unwrap_or_default();
-    let mut key =
-        String::with_capacity(source.len() + name.len() + version.len() + integrity.len() + 3);
-    key.push_str(source);
-    key.push('\n');
-    key.push_str(name);
-    key.push('@');
-    key.push_str(version);
-    key.push('\n');
-    key.push_str(integrity);
-    key
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CachedAnswer {
+    libc: Vec<String>,
+    /// Unix seconds the answer was stored; the oldest go first when full.
+    stored_at: u64,
+}
+
+/// Whether `url` was reached over TLS, or over loopback, which nothing on the
+/// network can answer for.
+fn reached_over_checked_transport(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| match parsed.scheme() {
+        "https" => true,
+        "http" => parsed.host_str().is_some_and(lpm_common::is_loopback_host),
+        _ => false,
+    })
+}
+
+/// Whether an answer can be shared with other projects: it names the
+/// registry it came from and the exact artifact it describes.
+fn is_cacheable(source: Option<&str>, integrity: Option<&str>) -> bool {
+    source.is_some_and(|source| source.starts_with("registry+"))
+        && integrity.is_some_and(|integrity| !integrity.is_empty())
 }
 
 fn read_answer_cache(dir: &cap_std::fs::Dir) -> AnswerCacheFile {
@@ -358,11 +412,15 @@ fn read_answer_cache(dir: &cap_std::fs::Dir) -> AnswerCacheFile {
 }
 
 /// Answers the cache under `cache_root` holds for `candidates`, and the
-/// candidates it holds none for.
+/// candidates it holds none for. Answers persist only where the cache's owner
+/// and mode are checked.
 fn cached_answers(
     cache_root: Option<&Path>,
     candidates: Vec<LibcVerificationCandidate>,
 ) -> (Vec<LibcVerification>, Vec<LibcVerificationCandidate>) {
+    if !cfg!(unix) {
+        return (Vec::new(), candidates);
+    }
     let Some(opened) = cache_root
         .and_then(|root| crate::private_cache_dir::open_nofollow(root, ANSWER_CACHE_SUBDIR, false))
     else {
@@ -375,19 +433,16 @@ fn cached_answers(
     let mut answered = Vec::new();
     let mut remaining = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        let key = answer_cache_key(
-            candidate.source.as_deref(),
-            &candidate.name,
-            &candidate.version,
-            candidate.integrity.as_deref(),
-        );
-        match cache.answers.remove(&key) {
-            Some(libc) => answered.push(LibcVerification {
+        let cached = is_cacheable(candidate.source.as_deref(), candidate.integrity.as_deref())
+            .then(|| cache.answers.remove(&candidate.answer_key()))
+            .flatten();
+        match cached {
+            Some(cached) => answered.push(LibcVerification {
                 name: candidate.name,
                 version: candidate.version,
                 source: candidate.source,
                 integrity: candidate.integrity,
-                libc,
+                libc: cached.libc,
             }),
             None => remaining.push(candidate),
         }
@@ -395,8 +450,12 @@ fn cached_answers(
     (answered, remaining)
 }
 
-/// Add `answers` to the cache under `cache_root`, under its lock.
+/// Add `answers` to the cache under `cache_root`, under its lock, evicting
+/// the oldest answers to stay within its size.
 fn persist_answers(cache_root: Option<&Path>, answers: &[LibcVerification]) {
+    if !cfg!(unix) {
+        return;
+    }
     let Some(cache_root) = cache_root else {
         return;
     };
@@ -412,29 +471,51 @@ fn persist_answers(cache_root: Option<&Path>, answers: &[LibcVerification]) {
     // Opening it with `create` purged whatever an untrusted mode let others
     // plant, so what it holds now was written under this lock.
     let mut cache = read_answer_cache(&opened.dir);
+    let stored_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
     for answer in answers {
-        if cache.answers.len() >= MAX_CACHED_ANSWERS {
-            break;
-        }
         cache.answers.insert(
-            answer_cache_key(
-                answer.source.as_deref(),
-                &answer.name,
-                &answer.version,
-                answer.integrity.as_deref(),
-            ),
-            answer.libc.clone(),
+            answer.answer_key(),
+            CachedAnswer {
+                libc: answer.libc.clone(),
+                stored_at,
+            },
         );
     }
-    match serde_json::to_vec(&cache) {
-        Ok(bytes) => {
-            if let Err(error) =
-                crate::private_cache_dir::write_owner_only(&opened.dir, ANSWER_CACHE_FILE, &bytes)
-            {
-                tracing::debug!(%error, "failed to persist lockfile libc answers");
-            }
+    let Some(bytes) = encode_within_budget(&mut cache, ANSWER_CACHE_WRITE_BUDGET) else {
+        return;
+    };
+    if let Err(error) =
+        crate::private_cache_dir::write_owner_only(&opened.dir, ANSWER_CACHE_FILE, &bytes)
+    {
+        tracing::debug!(%error, "failed to persist lockfile libc answers");
+    }
+}
+
+/// `cache` encoded within `budget` bytes, after dropping its oldest answers
+/// if it doesn't fit.
+fn encode_within_budget(cache: &mut AnswerCacheFile, budget: usize) -> Option<Vec<u8>> {
+    loop {
+        let bytes = serde_json::to_vec(cache).ok()?;
+        if bytes.len() <= budget {
+            return Some(bytes);
         }
-        Err(error) => tracing::debug!(%error, "failed to encode lockfile libc answers"),
+        if cache.answers.is_empty() {
+            return None;
+        }
+        // Drop about the share of answers the overrun is, oldest first.
+        let excess = bytes.len() - budget;
+        let drop = (cache.answers.len() * excess / bytes.len()).max(1);
+        let mut by_age: Vec<(u64, String)> = cache
+            .answers
+            .iter()
+            .map(|(key, answer)| (answer.stored_at, key.clone()))
+            .collect();
+        by_age.sort_unstable();
+        for (_, key) in by_age.into_iter().take(drop) {
+            cache.answers.remove(&key);
+        }
     }
 }
 
@@ -562,6 +643,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn cached_answers_cover_only_the_artifact_they_were_given_for() {
         let root = tempfile::tempdir().unwrap();
@@ -577,6 +659,7 @@ mod tests {
         assert_eq!(remaining, [candidate("sha512-b")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn answers_written_by_separate_installs_accumulate() {
         let root = tempfile::tempdir().unwrap();
@@ -603,18 +686,137 @@ mod tests {
         persist_answers(Some(&cache_root), &[answer("sha512-a", &["musl"])]);
         let dir = cache_root.join(ANSWER_CACHE_SUBDIR);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut planted = AnswerCacheFile::default();
+        planted.answers.insert(
+            candidate("sha512-planted").answer_key(),
+            CachedAnswer {
+                libc: vec!["musl".to_string()],
+                stored_at: 0,
+            },
+        );
+        let planted_file = dir.join(ANSWER_CACHE_FILE);
+        std::fs::write(&planted_file, serde_json::to_vec(&planted).unwrap()).unwrap();
+        std::fs::set_permissions(&planted_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let (answered, _) = cached_answers(Some(&cache_root), vec![candidate("sha512-a")]);
+        let (answered, _) = cached_answers(Some(&cache_root), vec![candidate("sha512-planted")]);
         assert!(
             answered.is_empty(),
             "a directory others can write is not trusted"
         );
 
         persist_answers(Some(&cache_root), &[answer("sha512-b", &[])]);
-        let (answered, _) = cached_answers(
+        let (answered, remaining) = cached_answers(
             Some(&cache_root),
-            vec![candidate("sha512-a"), candidate("sha512-b")],
+            vec![candidate("sha512-planted"), candidate("sha512-b")],
         );
         assert_eq!(answered, [answer("sha512-b", &[])]);
+        assert_eq!(
+            remaining,
+            [candidate("sha512-planted")],
+            "the planted answer is gone"
+        );
+    }
+
+    #[test]
+    fn only_answers_over_tls_or_loopback_count_as_checked_transport() {
+        assert!(reached_over_checked_transport(
+            "https://registry.npmjs.org/"
+        ));
+        assert!(reached_over_checked_transport("http://127.0.0.1:4873/"));
+        assert!(reached_over_checked_transport("http://localhost:4873/"));
+        assert!(reached_over_checked_transport("http://[::1]:4873/"));
+        assert!(!reached_over_checked_transport(
+            "http://registry.example.com/"
+        ));
+        assert!(!reached_over_checked_transport("http://10.0.0.5:4873/"));
+        assert!(!reached_over_checked_transport("file:///tmp/registry"));
+        assert!(!reached_over_checked_transport("not a url"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answers_without_a_registry_or_an_integrity_are_never_served_from_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("metadata");
+        let mut sourceless = answer("sha512-a", &["musl"]);
+        sourceless.source = None;
+        persist_answers(Some(&cache_root), &[sourceless]);
+        let mut unpinned = candidate("sha512-a");
+        unpinned.source = None;
+        unpinned.registry = None;
+
+        let (answered, remaining) = cached_answers(Some(&cache_root), vec![unpinned.clone()]);
+
+        assert!(answered.is_empty());
+        assert_eq!(remaining, [unpinned]);
+        assert!(!is_cacheable(None, Some("sha512-a")));
+        assert!(!is_cacheable(
+            Some("registry+https://registry.npmjs.org"),
+            None
+        ));
+        assert!(!is_cacheable(
+            Some("registry+https://registry.npmjs.org"),
+            Some("")
+        ));
+    }
+
+    #[test]
+    fn a_report_tells_rows_an_offline_install_had_no_answer_for_from_rows_the_registry_left_unconfirmed()
+     {
+        reset_report();
+        VerificationOutcome {
+            unanswered: vec![candidate("sha512-offline")],
+            offline: true,
+            ..VerificationOutcome::default()
+        }
+        .finish(true);
+        VerificationOutcome {
+            unanswered: vec![candidate("sha512-asked")],
+            ..VerificationOutcome::default()
+        }
+        .finish(true);
+        let mut report = serde_json::json!({});
+
+        attach_to_report(&mut report);
+        reset_report();
+
+        assert_eq!(report["lockfile_libc"]["unconfirmed"], 2);
+        let warnings: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(warnings[0].starts_with("Couldn't confirm the libc restriction of 1 "));
+        assert!(warnings[1].starts_with("No cached libc restriction for 1 "));
+    }
+
+    #[test]
+    fn a_full_cache_drops_its_oldest_answers_to_fit() {
+        let mut cache = AnswerCacheFile::default();
+        for index in 0..200u64 {
+            cache.answers.insert(
+                format!("registry+https://registry.npmjs.org\npackage-{index:03}@1.0.0\nsha512-x"),
+                CachedAnswer {
+                    libc: vec!["glibc".to_string()],
+                    stored_at: index,
+                },
+            );
+        }
+        let full = serde_json::to_vec(&cache).unwrap().len();
+
+        let bytes = encode_within_budget(&mut cache, full / 2).expect("fits once trimmed");
+
+        assert!(bytes.len() <= full / 2);
+        assert!(
+            !cache
+                .answers
+                .contains_key("registry+https://registry.npmjs.org\npackage-000@1.0.0\nsha512-x")
+        );
+        assert!(
+            cache
+                .answers
+                .contains_key("registry+https://registry.npmjs.org\npackage-199@1.0.0\nsha512-x")
+        );
     }
 }

@@ -5530,4 +5530,11 @@ fn header_version_is_unknown_unless_metadata_leads() {
         None,
         "a version line inside a multi-line string is not the version"
     );
+    assert_eq!(
+        lockfile_version_from_header(
+            "[metadata]\nnote = {\nlockfile-version = 14\n}\nlockfile-version = 13\n"
+        ),
+        None,
+        "a version line inside an inline table is not the version"
+    );
 }
