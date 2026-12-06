@@ -9048,3 +9048,243 @@ async fn fusion_fetches_the_packument_for_a_range_that_waited_on_a_refused_exact
     assert_eq!(shared, ["1.0.1"]);
     server.verify().await;
 }
+
+/// Make every file under `root` two hours past its expiry, as a cache left
+/// by an install that morning is: metadata cache entries keep their expiry in
+/// their mtime.
+fn expire_metadata_cache(root: &std::path::Path) {
+    let expired = std::fs::FileTimes::new()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600));
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_times(expired))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// A packument with one version, 1.0.0, depending on `deps`.
+fn single_version_packument(name: &str, deps: &[(&str, &str)]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": version_document_json(name, "1.0.0", deps) }
+    })
+}
+
+async fn mount_packument(
+    server: &wiremock::MockServer,
+    name: &str,
+    document: &serde_json::Value,
+    etag: &str,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{name}")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("etag", etag)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(document),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Answer `name`'s revalidation with 304 after `delay`, noting when it arrived.
+async fn mount_not_modified(
+    server: &wiremock::MockServer,
+    name: &'static str,
+    etag: &'static str,
+    delay: std::time::Duration,
+    arrivals: &Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>,
+) {
+    let arrivals = Arc::clone(arrivals);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{name}")))
+        .respond_with(move |_: &wiremock::Request| {
+            arrivals
+                .lock()
+                .unwrap()
+                .push((name, std::time::Instant::now()));
+            wiremock::ResponseTemplate::new(304)
+                .insert_header("etag", etag)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_delay(delay)
+        })
+        .mount(server)
+        .await;
+}
+
+/// Resolve `root@^1.0.0` against `server` with `cache` as the metadata cache,
+/// returning `name@version` rows sorted.
+async fn resolve_with_cache(
+    server: &wiremock::MockServer,
+    cache: &std::path::Path,
+    root: &str,
+) -> Vec<String> {
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.to_path_buf())),
+    );
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([(root.to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("the tree resolves");
+    client.flush_pending_cache_writes().await;
+    let mut resolved: Vec<String> = result
+        .packages
+        .iter()
+        .map(|package| format!("{}@{}", package.package, package.version))
+        .collect();
+    resolved.sort();
+    resolved
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cache_revalidates_the_whole_dependency_chain_before_its_root_answers() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    type ChainLink = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+    let chain: [ChainLink; 3] = [
+        ("chain-root", "\"root-1\"", &[("chain-middle", "^1.0.0")]),
+        ("chain-middle", "\"middle-1\"", &[("chain-leaf", "^1.0.0")]),
+        ("chain-leaf", "\"leaf-1\"", &[]),
+    ];
+    for (name, etag, deps) in chain {
+        mount_packument(&server, name, &single_version_packument(name, deps), etag).await;
+    }
+    let cold = resolve_with_cache(&server, cache.path(), "chain-root").await;
+    expire_metadata_cache(cache.path());
+
+    // Each answer waits long enough that a request made only after its
+    // parent's answer would arrive visibly later.
+    server.reset().await;
+    let arrivals = Arc::default();
+    let held = std::time::Duration::from_millis(400);
+    mount_not_modified(&server, "chain-root", "\"root-1\"", held, &arrivals).await;
+    mount_not_modified(&server, "chain-middle", "\"middle-1\"", held, &arrivals).await;
+    mount_not_modified(
+        &server,
+        "chain-leaf",
+        "\"leaf-1\"",
+        std::time::Duration::ZERO,
+        &arrivals,
+    )
+    .await;
+    let stale = resolve_with_cache(&server, cache.path(), "chain-root").await;
+
+    assert_eq!(
+        stale, cold,
+        "revalidating a stale cache resolves the same tree"
+    );
+    let arrivals = arrivals.lock().unwrap().clone();
+    let first = |name: &str| {
+        arrivals
+            .iter()
+            .find(|(arrived, _)| *arrived == name)
+            .map_or_else(
+                || panic!("{name} was revalidated: {arrivals:?}"),
+                |(_, at)| *at,
+            )
+    };
+    for name in ["chain-middle", "chain-leaf"] {
+        let after_root = first(name).saturating_duration_since(first("chain-root"));
+        assert!(
+            after_root < std::time::Duration::from_millis(300),
+            "{name}'s revalidation goes out before the root answers (after {after_root:?})"
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    for (name, etag, _) in chain {
+        let validators: Vec<_> = requests
+            .iter()
+            .filter(|request| request.url.path() == format!("/{name}"))
+            .map(|request| {
+                request
+                    .headers
+                    .get("if-none-match")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            validators,
+            [Some(etag.to_owned())],
+            "{name} is revalidated once, with its validator"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cache_resolution_follows_a_changed_packument_not_its_expired_copy() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    for (name, deps) in [
+        ("changing-root", &[("old-child", "^1.0.0")][..]),
+        ("old-child", &[][..]),
+        ("new-child", &[][..]),
+    ] {
+        mount_packument(
+            &server,
+            name,
+            &single_version_packument(name, deps),
+            "\"v1\"",
+        )
+        .await;
+    }
+    assert_eq!(
+        resolve_with_cache(&server, cache.path(), "changing-root").await,
+        ["changing-root@1.0.0", "old-child@1.0.0"]
+    );
+    expire_metadata_cache(cache.path());
+
+    // The root now depends on another package; its expired copy still names
+    // the old one.
+    server.reset().await;
+    mount_packument(
+        &server,
+        "changing-root",
+        &single_version_packument("changing-root", &[("new-child", "^1.0.0")]),
+        "\"v2\"",
+    )
+    .await;
+    for name in ["old-child", "new-child"] {
+        mount_packument(
+            &server,
+            name,
+            &single_version_packument(name, &[]),
+            "\"v1\"",
+        )
+        .await;
+    }
+
+    assert_eq!(
+        resolve_with_cache(&server, cache.path(), "changing-root").await,
+        ["changing-root@1.0.0", "new-child@1.0.0"],
+        "only answers that arrived decide the tree"
+    );
+}

@@ -1,0 +1,107 @@
+//! What expired cache entries last said about a public npm package, read
+//! without network. A resolver revalidating a stale cache otherwise learns a
+//! package's dependencies only when its revalidation answers, so requests go
+//! out one dependency level at a time; the expired view names them at once.
+
+use super::*;
+
+impl RegistryClient {
+    /// The expired entry `name`'s next resolution would revalidate: its
+    /// complete history, else its partial one, else its `/latest` document.
+    /// None when nothing is cached or the entry is still fresh, since a fetch
+    /// then answers from it at once.
+    pub async fn npm_stale_resolver_view<P: MetadataProjection>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+    ) -> Option<StaleResolverView<P>> {
+        let complete_path = self.cache_path(&self.npm_direct_metadata_cache_key(name, access));
+        let preferred_path = self.cache_path(&self.npm_preferred_metadata_cache_key(name, access));
+        let latest_path = self.cache_path(&self.npm_latest_metadata_cache_key(name, access));
+        if complete_path.is_none() && preferred_path.is_none() && latest_path.is_none() {
+            return None;
+        }
+        let mutations = Arc::clone(&self.metadata_cache_mutations);
+        let target_name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(path) = complete_path
+                && let Some(entry) = crate::client::cache::open_metadata_cache_entry(&path)
+            {
+                if entry.remaining_freshness().is_some() {
+                    return None;
+                }
+                let mutation = RegistryClient::metadata_cache_mutation_in(&mutations, &path);
+                let content_revision = mutation
+                    .content_revision
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let history = match entry.resolve::<resolver_cache::ResolverMetadata, P>(
+                    &path,
+                    mutation,
+                    content_revision,
+                )? {
+                    CachedResolution::Projected { value, facts, .. } => {
+                        CachedHistory::projected(value, facts)
+                    }
+                    CachedResolution::Document { value, source } => {
+                        if !batch_metadata_entry_matches_name(&target_name, &value.0) {
+                            return None;
+                        }
+                        CachedHistory::document(value.0, true, source)
+                    }
+                };
+                return Some(StaleResolverView::History {
+                    versions_complete: history.versions_complete(),
+                    metadata: history.metadata,
+                });
+            }
+            if let Some(path) = preferred_path
+                && let Some(entry) = crate::client::cache::open_metadata_cache_entry(&path)
+            {
+                if entry.remaining_freshness().is_some() {
+                    return None;
+                }
+                let mutation = RegistryClient::metadata_cache_mutation_in(&mutations, &path);
+                let content_revision = mutation
+                    .content_revision
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let history = match entry.resolve::<ResolverPreferred, P>(
+                    &path,
+                    mutation,
+                    content_revision,
+                )? {
+                    CachedResolution::Projected { value, facts, .. } => {
+                        CachedHistory::projected(value, facts)
+                    }
+                    CachedResolution::Document { value, source } => {
+                        let preferred = PreferredMetadata::from(value);
+                        if !preferred.is_valid(&target_name) {
+                            return None;
+                        }
+                        CachedHistory::document(
+                            preferred.metadata,
+                            preferred.versions_complete,
+                            source,
+                        )
+                    }
+                };
+                return Some(StaleResolverView::History {
+                    versions_complete: history.versions_complete(),
+                    metadata: history.metadata,
+                });
+            }
+            let path = latest_path?;
+            let mut entry = crate::client::cache::open_metadata_cache_entry(&path)?;
+            if entry.remaining_freshness().is_some() {
+                return None;
+            }
+            let manifest = crate::client::cache::decode_metadata_cache_payload::<VersionMetadata>(
+                &mut entry.reader,
+            )?;
+            latest::valid_latest(&target_name, &manifest)
+                .then(|| StaleResolverView::Latest(Box::new(manifest)))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}

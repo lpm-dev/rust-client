@@ -78,7 +78,7 @@ fn select_preference<P: MetadataProjection>(
     }
 }
 
-fn valid_latest(name: &str, manifest: &VersionMetadata) -> bool {
+pub(super) fn valid_latest(name: &str, manifest: &VersionMetadata) -> bool {
     if manifest.name != name || lpm_semver::Version::parse(&manifest.version).is_err() {
         return false;
     }

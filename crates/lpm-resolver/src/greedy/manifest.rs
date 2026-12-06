@@ -791,6 +791,107 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
     .await
 }
 
+/// The registry dependencies the expired cache entry of `canonical` says its
+/// resolution for `range` will ask for next: those of the version the
+/// resolver would pick from that entry. Empty when nothing expired is cached,
+/// since a fresh entry answers its own fetch at once. The pick is a guess
+/// used only to start requests early; nothing from it is committed.
+pub(super) async fn stale_cache_dependencies(
+    client: &RegistryClient,
+    canonical: &CanonicalKey,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+) -> Vec<(CanonicalKey, NpmRange)> {
+    let CanonicalKey::Npm { name } = canonical else {
+        return Vec::new();
+    };
+    let Some(view) = client
+        .npm_stale_resolver_view::<ManifestProjection>(
+            name,
+            lpm_registry::PublicNpmAccess::ANONYMOUS,
+        )
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut dependencies = Vec::new();
+    match view {
+        lpm_registry::StaleResolverView::History {
+            metadata,
+            versions_complete,
+        } => {
+            let mut info = match metadata {
+                lpm_registry::ResolutionMetadata::Projected(projection) => projection.info,
+                lpm_registry::ResolutionMetadata::Document { metadata, .. } => {
+                    parse_arc_metadata_to_cache_info(metadata, versions_complete)
+                }
+            };
+            if !versions_complete {
+                info.preferred_latest = info.latest_version.clone();
+            }
+            let picked = match super::version::find_best_version_with_policy_unprofiled(
+                canonical, &info, range, policy,
+            ) {
+                super::version::VersionPick::Picked(version) => Some(version),
+                // A version that only lacks release times to prove its age is
+                // still the likeliest pick.
+                _ => match super::version::find_best_version_with_policy_unprofiled(
+                    canonical,
+                    &info,
+                    range,
+                    &ResolverPolicy::default(),
+                ) {
+                    super::version::VersionPick::Picked(version) => Some(version),
+                    _ => None,
+                },
+            };
+            let Some(version) = picked else {
+                return Vec::new();
+            };
+            for dependency in info
+                .dependencies(&version.to_string())
+                .into_iter()
+                .flatten()
+            {
+                if dependency.bundled
+                    || dependency.optional
+                    || super::version::is_workspace_specifier(dependency.range)
+                {
+                    continue;
+                }
+                if let Ok(child_range) = NpmRange::parse_registry_spec(dependency.range) {
+                    dependencies.push((
+                        CanonicalKey::from_dep_name(dependency.alias.unwrap_or(dependency.name)),
+                        child_range,
+                    ));
+                }
+            }
+        }
+        lpm_registry::StaleResolverView::Latest(manifest) => {
+            if !NpmVersion::parse(&manifest.version).is_ok_and(|version| range.satisfies(&version))
+            {
+                return Vec::new();
+            }
+            for (child, spec) in &manifest.dependencies {
+                if manifest
+                    .bundle_dependencies
+                    .iter()
+                    .any(|bundled| bundled == child)
+                    || super::version::is_workspace_specifier(spec)
+                {
+                    continue;
+                }
+                if let Ok(child_range) = NpmRange::parse_registry_spec(spec) {
+                    let target = crate::ranges::parse_npm_alias(spec)
+                        .map_or_else(|| child.clone(), |alias| alias.target);
+                    dependencies.push((CanonicalKey::from_dep_name(&target), child_range));
+                }
+            }
+        }
+    }
+    dependencies
+}
+
 pub(super) async fn fetch_exact_metadata_for_resolver_with_timings(
     client: &RegistryClient,
     route_table: &RouteTable,

@@ -1,5 +1,6 @@
 mod latest;
 pub(super) mod resolver_cache;
+mod stale_view;
 
 #[cfg(test)]
 mod latest_tests;

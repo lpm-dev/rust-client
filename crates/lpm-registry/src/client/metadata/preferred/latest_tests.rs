@@ -1507,3 +1507,74 @@ async fn concurrent_complete_and_preferred_history_share_one_abbreviated_flight(
     assert!(preferred.versions_complete);
     server.verify().await;
 }
+
+fn expire(client: &RegistryClient, key: &str) {
+    std::fs::set_times(
+        client.cache_path(key).unwrap(),
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_resolver_view_reads_an_expired_history_without_network() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let key = client.npm_direct_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let history: PackageMetadata = serde_json::from_value(downloadable_history(&server)).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &history,
+        Some("\"history-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none(),
+        "a fresh entry answers the fetch itself"
+    );
+    expire(&client, &key);
+    let Some(StaleResolverView::History {
+        metadata,
+        versions_complete,
+    }) = client
+        .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+        .await
+    else {
+        panic!("an expired history is read back");
+    };
+    assert!(versions_complete);
+    assert!(metadata.into_document().versions.contains_key("2.0.0"));
+    assert!(request_paths(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn stale_resolver_view_falls_back_to_an_expired_latest_document() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none(),
+        "nothing cached"
+    );
+    cache_expired_latest_without_validator(&client, &server, "2.0.0");
+    let Some(StaleResolverView::Latest(manifest)) = client
+        .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+        .await
+    else {
+        panic!("an expired latest document is read back");
+    };
+    assert_eq!(manifest.version, "2.0.0");
+    assert!(request_paths(&server).await.is_empty());
+}
