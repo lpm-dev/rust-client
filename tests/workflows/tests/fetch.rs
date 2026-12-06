@@ -3,6 +3,9 @@
 mod fetch_contract;
 mod support;
 
+use support::libc_native::{
+    LIBC_NATIVE, project_with_a_version_13_lockfile_missing_libc, walk_store_for,
+};
 use support::mock_registry::{
     MockRegistry, compute_integrity, make_tarball, make_tarball_with_files,
 };
@@ -219,6 +222,73 @@ async fn fetch_reads_lockfile_without_manifest_and_enables_offline_frozen_instal
         String::from_utf8_lossy(&offline.stdout),
         String::from_utf8_lossy(&offline.stderr)
     );
+}
+
+/// The container build the Docker guide describes: `lpm fetch` from the
+/// lockfile, then an offline frozen install. A lockfile LPM 0.90.0 wrote lost
+/// a Linux native row's `libc`, so fetch must recover it before choosing what
+/// the platform needs, and leave the answer for the offline install.
+#[tokio::test]
+async fn fetch_recovers_libc_missing_from_a_version_13_lockfile_before_choosing_platform_builds() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let aged = project.read_file("lpm.lock");
+
+    let fetch = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "fetch"])
+        .output()
+        .expect("failed to run lpm fetch");
+
+    assert!(
+        fetch.status.success(),
+        "lpm fetch failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fetch.stdout),
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fetch.stdout).expect("lpm fetch --json emits JSON");
+    assert_eq!(
+        report["lockfile_libc"],
+        serde_json::json!({ "recovered": 1, "unconfirmed": 0 }),
+        "{report:#}"
+    );
+    let native = report["packages"]
+        .as_array()
+        .expect("packages are listed")
+        .iter()
+        .find(|package| package["name"] == LIBC_NATIVE)
+        .expect("the native build is listed");
+    assert_eq!(native["status"], "skipped", "{native:#}");
+    assert!(
+        !walk_store_for(&project.store_dir(), LIBC_NATIVE),
+        "a build for another libc must not be fetched"
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        aged,
+        "lpm fetch never writes lpm.lock"
+    );
+
+    let offline = lpm_with_registry(&project, "http://127.0.0.1:1")
+        .args([
+            "install",
+            "--offline",
+            "--frozen-lockfile",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("failed to run offline frozen install");
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    // Answers persist only where the cache's owner and mode are checked.
+    if cfg!(unix) {
+        assert!(
+            offline.status.success(),
+            "the offline install applies the answer fetch cached: {stderr}"
+        );
+        assert!(!stderr.contains("No cached libc restriction"), "{stderr}");
+    }
 }
 
 #[tokio::test]

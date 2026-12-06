@@ -179,9 +179,30 @@ pub(super) async fn verify_lockfile_libc_before_install(
     let mut lockfiles = Vec::with_capacity(extra.len() + 1);
     lockfiles.push(project_root.join(lpm_lockfile::LOCKFILE_NAME));
     lockfiles.extend_from_slice(extra);
-    let candidates = libc_candidates(&lockfiles);
+    verify_candidates(
+        libc_candidates(&lockfiles),
+        project_root,
+        client,
+        preloaded_route_table,
+        offline,
+        json_output,
+    )
+    .await;
+}
+
+/// Verify `candidates`, from cached answers first, then, online, from the
+/// registry, and record the answers for every later read of their lockfile.
+/// Returns how many rows gained a `libc` restriction.
+pub(super) async fn verify_candidates(
+    candidates: Vec<LibcVerificationCandidate>,
+    project_root: &Path,
+    client: &RegistryClient,
+    preloaded_route_table: Option<&RouteTable>,
+    offline: bool,
+    json_output: bool,
+) -> usize {
     if candidates.is_empty() {
-        return;
+        return 0;
     }
     let cache_root = client.cache_dir().map(Path::to_path_buf);
     let (cached, remaining) = {
@@ -198,8 +219,7 @@ pub(super) async fn verify_lockfile_libc_before_install(
     outcome.record(cached);
     if remaining.is_empty() || offline {
         outcome.unanswered = remaining;
-        outcome.finish(json_output);
-        return;
+        return outcome.finish(json_output);
     }
     let loaded_route_table;
     let route_table = match preloaded_route_table {
@@ -212,8 +232,7 @@ pub(super) async fn verify_lockfile_libc_before_install(
             Err(error) => {
                 tracing::debug!("lockfile libc check skipped: routes unavailable: {error}");
                 outcome.unanswered = remaining;
-                outcome.finish(json_output);
-                return;
+                return outcome.finish(json_output);
             }
         },
     };
@@ -225,8 +244,7 @@ pub(super) async fn verify_lockfile_libc_before_install(
         Err(error) => {
             tracing::debug!("lockfile libc check skipped: TLS configuration failed: {error}");
             outcome.unanswered = remaining;
-            outcome.finish(json_output);
-            return;
+            return outcome.finish(json_output);
         }
     };
     let (answered, unanswered) = ask_registry(remaining, &client, route_table).await;
@@ -255,7 +273,7 @@ pub(super) async fn verify_lockfile_libc_before_install(
     }
     outcome.record(answered);
     outcome.unanswered = unanswered;
-    outcome.finish(json_output);
+    outcome.finish(json_output)
 }
 
 /// What one verification pass found.
@@ -276,7 +294,9 @@ impl VerificationOutcome {
         lpm_lockfile::record_libc_verifications(answers);
     }
 
-    fn finish(self, json_output: bool) {
+    /// Count what the pass found into the command's report and tell the
+    /// user; returns how many rows gained a restriction.
+    fn finish(self, json_output: bool) -> usize {
         let unverified = self.unanswered.len();
         if self.offline {
             OFFLINE_MISSES.fetch_add(unverified, Ordering::Relaxed);
@@ -286,7 +306,7 @@ impl VerificationOutcome {
         RECOVERED.fetch_add(self.recovered, Ordering::Relaxed);
         UNCONFIRMED.fetch_add(unverified, Ordering::Relaxed);
         if json_output {
-            return;
+            return self.recovered;
         }
         if self.recovered > 0 {
             output::info(&format!(
@@ -302,6 +322,7 @@ impl VerificationOutcome {
                 unconfirmed_message(unverified)
             });
         }
+        self.recovered
     }
 }
 

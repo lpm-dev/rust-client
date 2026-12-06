@@ -141,11 +141,29 @@ pub async fn run(
 ) -> Result<(), LpmError> {
     let started = Instant::now();
     let target_platform = platform.unwrap_or_else(FetchPlatform::current);
-    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
-        LpmError::NotFound(format!(
-            "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
-        ))
-    })?;
+    let read_lockfile = || {
+        lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
+            LpmError::NotFound(format!(
+                "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
+            ))
+        })
+    };
+    let mut lockfile = read_lockfile()?;
+    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+    emit_route_warnings(&route_table, json_output);
+    // A lockfile an older release wrote may have lost the libc restriction of
+    // Linux native rows, which decides what the platform needs.
+    let libc_recovered = crate::commands::install::verify_read_lockfile_libc(
+        &lockfile,
+        project_dir,
+        client,
+        &route_table,
+        json_output,
+    )
+    .await;
+    if libc_recovered > 0 {
+        lockfile = read_lockfile()?;
+    }
 
     let all_packages: Vec<&LockedPackage> = lockfile
         .packages
@@ -173,9 +191,6 @@ pub async fn run(
             }),
         }
     }
-
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
-    emit_route_warnings(&route_table, json_output);
 
     let lpm_root = LpmRoot::from_env()?;
     let store = PackageStore::from_root(&lpm_root);
@@ -283,7 +298,9 @@ pub async fn run(
             firewall: firewall_json,
             socket_firewall: socket_firewall_json,
         };
-        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        let mut report = serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null);
+        crate::commands::install::attach_lockfile_libc_report(&mut report);
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
         if counts.skipped > 0 {
             install_ui::skipped_untrusted(&format!(

@@ -10,7 +10,8 @@ use support::assertions;
 use support::libc_native::{
     LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
     host_npm_cpu, locked_workspace_native, mount_parent_with_native_build_for_another_libc,
-    native_linked_beside_parent_in, walk_store_for,
+    native_linked_beside_parent_in, project_with_a_version_13_lockfile_missing_libc,
+    walk_store_for,
 };
 use support::lpm_dependency_advisory::{
     STALE_REGISTRY_ADVISORY, WrapperRelease, answer_osv_for_dependency, dependency_advisory,
@@ -18300,49 +18301,6 @@ async fn strict_release_age_exact_pin_keeps_libc_when_the_abbreviated_packument_
 async fn default_exact_pin_keeps_libc_when_a_strict_install_already_cached_the_abbreviated_packument()
  {
     assert_exact_pin_keeps_libc_after_the_abbreviated_packument_is_cached(false).await;
-}
-
-/// Install `LIBC_PARENT` with a current lockfile, then turn that lockfile into
-/// one LPM 0.90.0 could write: version 13 and no `libc` on the native row.
-async fn project_with_a_version_13_lockfile_missing_libc(
-    version_document_status: u16,
-) -> (TempProject, MockRegistry) {
-    let project = TempProject::empty(&format!(
-        r#"{{"name":"libc-lockfile-repair","version":"1.0.0","dependencies":{{"{LIBC_PARENT}":"{LIBC_VERSION}"}}}}"#
-    ));
-    let mock = MockRegistry::start().await;
-    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
-    let seed = lpm_with_registry(&project, &mock.url())
-        .args([
-            "install",
-            "--policy",
-            "deny",
-            "--no-security-summary",
-            "--no-skills",
-        ])
-        .output()
-        .expect("spawn seeding install");
-    assert!(
-        seed.status.success(),
-        "seeding install failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&seed.stdout),
-        String::from_utf8_lossy(&seed.stderr),
-    );
-    let current = project.read_file("lpm.lock");
-    assert!(current.contains("lockfile-version = 14"), "{current}");
-    let libc_line = format!("libc = [\"{LIBC_VALUE}\"]\n");
-    assert_eq!(current.matches(&libc_line).count(), 1, "{current}");
-    let aged = current
-        .replace("lockfile-version = 14", "lockfile-version = 13")
-        .replace(&libc_line, "");
-    project.write_file("lpm.lock", &aged);
-    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
-    std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
-
-    // Answer again with the requested version-document status.
-    mock.server().reset().await;
-    mount_parent_with_native_build_for_another_libc(&mock, version_document_status).await;
-    (project, mock)
 }
 
 fn locked_native(project: &TempProject) -> lpm_lockfile::LockedPackage {
