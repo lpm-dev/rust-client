@@ -10,7 +10,7 @@ use super::manifest::{
     fetch_preferred_prefetch_metadata_for_resolver, hydrate_cached_manifest_for_edge,
     parse_borrowed_fetched_metadata, parse_cached_metadata_for_resolver, parse_fetched_metadata,
     parse_partial_fetched_metadata, peer_manifest_with_current_tags, publish_direct_base_fact,
-    read_stale_seed_view, reads_public_npm, stale_seed_dependencies,
+    read_stale_seed_view, reads_public_npm, registry_fetch_error, stale_seed_dependencies,
     try_fetch_exact_metadata_for_resolver,
 };
 use super::peer::{drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from};
@@ -931,6 +931,7 @@ const MAX_STALE_SEEDS: usize = 16_384;
 /// Revalidated answers held for demand that hasn't asked yet. Past this the
 /// wave pauses; an answer it drops still refreshed the cache.
 const MAX_STALE_PREFETCHED_READY: usize = 512;
+const MAX_HYDRATION_ATTEMPTS: u8 = 2;
 
 fn prefetched_result_usable(
     result: &FetchResult,
@@ -3442,6 +3443,10 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     let release_age_cutoff_unix = policy.release_age_cutoff_unix();
     let mut tree_status_cache = super::tree_policy::TreeStatusCache::default();
     let mut refreshed_metadata = AHashSet::new();
+    // Hydration runs once per request, and once more when other answers merge
+    // in versions it hadn't seen; a request that still lacks the metadata a
+    // policy needs after that would only read the same answer forever.
+    let mut hydration_attempts: AHashMap<MetadataFetchKey, u8> = AHashMap::new();
 
     // Loop-local state, owned by this single task. No Arcs needed
     // around `inflight` / `parked` because they never cross task
@@ -3831,6 +3836,17 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                     let new_fetch = ordered_metadata.start_request(&request)?;
                     parked.entry(request.clone()).or_default().push(edge);
                     if new_fetch {
+                        let attempts = hydration_attempts.entry(request.clone()).or_insert(0);
+                        *attempts += 1;
+                        if *attempts > MAX_HYDRATION_ATTEMPTS {
+                            return Err(registry_fetch_error(
+                                &request.canonical,
+                                lpm_common::LpmError::Registry(format!(
+                                    "the registry's metadata for {} still lacks the release times or trust records the install policy needs after reading it {MAX_HYDRATION_ATTEMPTS} times",
+                                    request.canonical
+                                )),
+                            ));
+                        }
                         metadata_jobs.enqueue_hydration(
                             &metadata_dispatch,
                             request,

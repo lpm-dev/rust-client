@@ -10138,3 +10138,52 @@ async fn release_age_blocks_a_version_missing_from_a_time_map_older_than_its_pac
         "a version the older time map can't date is too new, not merely undated"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_blocks_a_version_missing_from_a_time_map_when_the_packument_carries_no_modified()
+ {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/undated-mirror"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "undated-mirror",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": version_document_json("undated-mirror", "1.0.0", &[]),
+                "2.0.0": version_document_json("undated-mirror", "2.0.0", &[])
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/undated-mirror"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "undated-mirror",
+            "versions": {
+                "1.0.0": version_document_json("undated-mirror", "1.0.0", &[])
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        })))
+        .mount(&server)
+        .await;
+
+    let resolved = resolve_under_release_age_with_deadline(
+        &server,
+        "undated-mirror",
+        ">=1.0.0",
+        1_900_000_000,
+    )
+    .await
+    .expect("the dated version resolves");
+
+    assert_eq!(
+        resolved,
+        ["undated-mirror@1.0.0"],
+        "with no modified to compare, a version the map can't date is still too new"
+    );
+}

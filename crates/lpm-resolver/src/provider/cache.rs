@@ -188,7 +188,8 @@ pub(crate) fn merge_cached_package_info(
             merged.platform_hydrated_versions = platform_hydrated_versions;
             merged.release_metadata_complete =
                 release_metadata_complete || merged.has_complete_release_records();
-            merged.release_times_predate_packument |= incoming.release_times_predate_packument;
+            merged.release_times_predate_packument =
+                merged_release_times_predate_packument(existing, incoming);
             merged.latest_version_hint = latest_version_hint;
             merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
             merged.expired_within_release_age_window =
@@ -267,13 +268,24 @@ pub(crate) fn merge_cached_package_info(
     let mut merged = builder.finish();
     merged.platform_hydrated_versions = platform_hydrated_versions;
     merged.release_metadata_complete |= release_metadata_complete;
-    merged.release_times_predate_packument |=
-        existing.release_times_predate_packument || incoming.release_times_predate_packument;
+    merged.release_times_predate_packument =
+        merged_release_times_predate_packument(existing, incoming);
     merged.latest_version_hint = latest_version_hint;
     merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
     merged.expired_within_release_age_window =
         merged_expired_within_release_age_window(existing, incoming);
     merged
+}
+
+/// Whether undated versions of a merged entry were published after its
+/// release-time map. The newer release data decides: complete release
+/// metadata arriving without the mark clears an older one.
+fn merged_release_times_predate_packument(
+    existing: &CachedPackageInfo,
+    incoming: &CachedPackageInfo,
+) -> bool {
+    incoming.release_times_predate_packument
+        || (existing.release_times_predate_packument && !incoming.release_metadata_complete)
 }
 
 fn merged_preferred_latest(
@@ -1000,6 +1012,41 @@ mod preferred_provenance_tests {
                 .preferred_latest
                 .is_none()
         );
+    }
+
+    #[test]
+    fn complete_release_metadata_without_the_mark_clears_an_older_stale_map_mark() {
+        let versions = || {
+            vec![
+                manifest_with_time("1.0.0", Some("2025-01-01T00:00:00.000Z")),
+                manifest_with_time("2.0.0", None),
+            ]
+        };
+        let mut stale = CachedPackageInfo::from_manifest_versions(
+            None,
+            false,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            None,
+            versions(),
+        );
+        stale.release_times_predate_packument = true;
+        let mut current = CachedPackageInfo::from_manifest_versions(
+            None,
+            false,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            None,
+            versions(),
+        );
+        current.release_metadata_complete = true;
+
+        assert!(!merge_cached_package_info(&stale, &current).release_times_predate_packument);
+        assert!(merge_cached_package_info(&current, &stale).release_times_predate_packument);
     }
 
     #[test]

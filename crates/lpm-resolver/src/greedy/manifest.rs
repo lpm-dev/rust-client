@@ -2367,7 +2367,10 @@ fn metadata_fetch_error(canonical: &CanonicalKey, error: lpm_common::LpmError) -
 
 /// A fetch for a package whose metadata the resolver already holds: a
 /// registry refusal, such as an LPM Firewall block, keeps its kind.
-fn registry_fetch_error(canonical: &CanonicalKey, error: lpm_common::LpmError) -> ResolveError {
+pub(super) fn registry_fetch_error(
+    canonical: &CanonicalKey,
+    error: lpm_common::LpmError,
+) -> ResolveError {
     registry_fetch_error_for(canonical, "*", error)
 }
 
