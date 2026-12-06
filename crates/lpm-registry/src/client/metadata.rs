@@ -1140,20 +1140,16 @@ impl RegistryClient {
     {
         let validator_etag = validator?.etag.as_deref()?;
         let path = self.cache_path(cache_key)?;
-        let (value, cached_etag, cached_fresh_for, records_validation) =
-            tokio::task::spawn_blocking(move || {
-                let mut entry = super::cache::open_metadata_cache_entry(&path)?;
-                let value = super::cache::decode_metadata_cache_payload::<T>(&mut entry.reader)?;
-                Some((
-                    value,
-                    entry.header.etag,
-                    entry.header.fresh_for,
-                    entry.header.records_validation,
-                ))
-            })
-            .await
-            .ok()
-            .flatten()?;
+        let (value, cached) = tokio::task::spawn_blocking(move || {
+            let mut entry = super::cache::open_metadata_cache_entry(&path)?;
+            let value = super::cache::decode_metadata_cache_payload::<T>(&mut entry.reader)?;
+            Some((value, entry.header))
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let cached_etag = cached.etag.clone();
+        let cached_fresh_for = cached.fresh_for;
         if cached_etag.as_deref() != Some(validator_etag) {
             return None;
         }
@@ -1167,15 +1163,10 @@ impl RegistryClient {
             return None;
         }
         let response_directive = Self::metadata_cache_directive(response.headers());
-        let directive = match response_directive {
-            MetadataCacheDirective::Unspecified => MetadataCacheDirective::Store {
-                fresh_for: cached_fresh_for,
-            },
-            directive => directive,
-        };
+        let directive = response_directive.after_not_modified(&cached);
         let response_etag = Self::response_etag(response);
         let effective_etag = response_etag.as_deref().or(cached_etag.as_deref());
-        let can_refresh_in_place = records_validation
+        let can_refresh_in_place = cached.records_validation
             && matches!(
                 directive,
                 MetadataCacheDirective::Store { fresh_for }
@@ -1189,7 +1180,10 @@ impl RegistryClient {
                     cache_key,
                     cached_fresh_for,
                     generation,
-                    super::cache::CacheRefresh::RegistryValidated(response_directive.stale_reuse()),
+                    super::cache::CacheRefresh::RegistryValidated {
+                        stale_reuse: response_directive.stale_reuse(),
+                        content_id: cached.content_id,
+                    },
                 )
                 .unwrap_or_default();
             (value, remaining)
@@ -1244,6 +1238,7 @@ impl RegistryClient {
                 value: CachedResolution<T, P>,
                 cached_etag: Option<String>,
                 cached_fresh_for: Duration,
+                content_id: u128,
             },
             Rewrite {
                 document: T,
@@ -1263,12 +1258,8 @@ impl RegistryClient {
             }
             let cached_etag = entry.header.etag.clone();
             let cached_fresh_for = entry.header.fresh_for;
-            let directive = match response_directive {
-                MetadataCacheDirective::Unspecified => MetadataCacheDirective::Store {
-                    fresh_for: cached_fresh_for,
-                },
-                directive => directive,
-            };
+            let content_id = entry.header.content_id;
+            let directive = response_directive.after_not_modified(&entry.header);
             let effective_etag = response_etag_for_task.as_deref().or(cached_etag.as_deref());
             let can_refresh_in_place = entry.header.records_validation
                 && matches!(
@@ -1301,6 +1292,7 @@ impl RegistryClient {
                     value,
                     cached_etag,
                     cached_fresh_for,
+                    content_id,
                 })
             } else {
                 let document = super::cache::decode_metadata_cache_payload::<T>(&mut entry.reader)?;
@@ -1320,6 +1312,7 @@ impl RegistryClient {
                 value,
                 cached_etag,
                 cached_fresh_for,
+                content_id,
             } => {
                 let valid = match &value {
                     CachedResolution::Document { value, .. } => document_is_valid(value),
@@ -1332,7 +1325,10 @@ impl RegistryClient {
                 let remaining_freshness = self.refresh_metadata_cache_freshness_async(
                     cache_key,
                     cached_fresh_for,
-                    super::cache::CacheRefresh::RegistryValidated(response_directive.stale_reuse()),
+                    super::cache::CacheRefresh::RegistryValidated {
+                        stale_reuse: response_directive.stale_reuse(),
+                        content_id,
+                    },
                 );
                 Some(MetadataCacheEntry {
                     value,

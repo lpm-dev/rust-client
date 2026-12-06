@@ -145,6 +145,9 @@ const BUN_MANIFEST_FORMATS = new Map([
 // content id, and the payload.
 const LPM_METADATA_HEADER_PREFIX = 'LPM-MD-V';
 const LPM_METADATA_CACHE_HEADERS = new Set(['LPM-MD-V9']);
+// The lifetime in seconds, then optionally the Unix second the registry last
+// validated the entry (zero: stale answers forbidden).
+const LPM_METADATA_FRESHNESS_LINE = /^\d{1,20}( \d{10})?$/;
 const LPM_METADATA_ETAG_LINE_CAP = 8 * 1024;
 // A safety margin for the expired row under a minimum release age: metadata
 // younger than both the cooldown and a day may count as fresh there, so the
@@ -962,7 +965,8 @@ function moveMetadataClocks(manager, root, {
     case 'lpm': {
       base = path.join(lpmHomeDir(root), 'cache', 'metadata');
       const margin = releaseAge ? Math.min(releaseAge.seconds, LPM_RELEASE_AGE_FRESHNESS_CAP_SECS) : 0;
-      result = retimeFiles(base, classifyLpmMetadataFile, expire ? (secs) => pastExpiry(secs) - margin : shiftBack);
+      result = retimeFiles(base, classifyLpmMetadataFile, expire ? (secs) => pastExpiry(secs) - margin : shiftBack,
+        moveLpmValidationTime);
       break;
     }
     case 'pnpm':
@@ -1021,9 +1025,32 @@ function classifyLpmMetadataFile(file) {
     start = end + 1;
   }
   const [format, freshness, etag, contentId] = lines;
-  const readable = LPM_METADATA_CACHE_HEADERS.has(format) && /^\d{1,20}$/.test(freshness)
+  const readable = LPM_METADATA_CACHE_HEADERS.has(format) && LPM_METADATA_FRESHNESS_LINE.test(freshness)
     && etag.length <= LPM_METADATA_ETAG_LINE_CAP && /^[0-9a-fA-F]{32}$/.test(contentId) && head.length > start;
   return readable ? 'clock' : 'skip';
+}
+
+/**
+ * LPM records when the registry last validated an entry on its freshness
+ * line, and its release-age window reads that time rather than the file's.
+ * Moves it by `shiftSecs` with the expiry; zero (stale answers forbidden)
+ * and entries without one stay as they are. Writing the file moves its
+ * mtime, so the caller sets the times afterwards.
+ */
+function moveLpmValidationTime(file, shiftSecs) {
+  const head = readHead(file, 64);
+  const lineStart = head.indexOf(0x0a) + 1;
+  const lineEnd = head.indexOf(0x0a, lineStart);
+  if (lineStart === 0 || lineEnd === -1) return;
+  const match = /^\d{1,20} (\d{10})$/.exec(head.subarray(lineStart, lineEnd).toString('latin1'));
+  if (!match || Number(match[1]) === 0) return;
+  const moved = String(Math.max(1, Math.floor(Number(match[1]) + shiftSecs))).padStart(10, '0');
+  const fd = fs.openSync(file, 'r+');
+  try {
+    fs.writeSync(fd, moved, lineEnd - 10, 'latin1');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function readHead(file, length) {
@@ -1067,7 +1094,7 @@ function cacheTree(base) {
 }
 
 /** Sets the mtime of each file `classify` calls 'clock' to `retime(mtime)`, in seconds, moving its atime as far. */
-function retimeFiles(base, classify, retime) {
+function retimeFiles(base, classify, retime, moveInnerClock = null) {
   const result = { aged: 0, skipped: 0, retimedFiles: new Set() };
   for (const file of cacheTree(base).files) {
     // Before `classify` reads the file, which can update its access time.
@@ -1077,6 +1104,7 @@ function retimeFiles(base, classify, retime) {
     if (kind === 'skip') result.skipped += 1;
     if (kind !== 'clock') continue;
     const mtime = Math.max(0, retime(stat.mtimeMs / 1000));
+    moveInnerClock?.(file, mtime - stat.mtimeMs / 1000);
     fs.utimesSync(file, Math.max(0, stat.atimeMs / 1000 + mtime - stat.mtimeMs / 1000), mtime);
     result.aged += 1;
     result.retimedFiles.add(file);
@@ -3583,10 +3611,12 @@ function selfTest() {
     const lpmFutureFormat = path.join(lpmCacheDir, 'metadata', 'fedcba9876543210');
     const lpmNodeVersions = path.join(lpmCacheDir, 'metadata', 'node-versions', 'index.json');
     const lpmStoreFile = path.join(lpmHomeDir(expiryRoot), 'store', 'v2', 'react', 'package.json');
-    const writeLpmMetadata = (expirySecs) => {
-      writeFile(lpmMetadata, `LPM-MD-V9\n300\n\n${'0'.repeat(32)}\n\u0081`);
+    const writeLpmMetadata = (expirySecs, validatedSecs = expirySecs - 300) => {
+      const validated = String(Math.floor(validatedSecs)).padStart(10, '0');
+      writeFile(lpmMetadata, `LPM-MD-V9\n300 ${validated}\n\n${'0'.repeat(32)}\n\u0081`);
       setMtime(lpmMetadata, expirySecs);
     };
+    const lpmValidationTime = () => Number(/^LPM-MD-V9\n\d+ (\d{10})\n/.exec(fs.readFileSync(lpmMetadata, 'latin1'))[1]);
     const lpmLinkSidecar = path.join(lpmHomeDir(expiryRoot), 'store', 'v2', 'links', 'react-key', LPM_LINK_META_FILENAME);
     writeFile(lpmNodeVersions, '{}');
     writeFile(lpmStoreFile, '{}');
@@ -3602,11 +3632,13 @@ function selfTest() {
     assert.deepEqual(expireDependencyMetadata('lpm', expiryRoot, 7200),
       { metadata_entries_aged: 1, metadata_entries_skipped: 3, verdict_entries_aged: 0 });
     near(mtimeOf(lpmMetadata), nowSecs - 7200, 'lpm expired');
+    near(lpmValidationTime(), nowSecs - 7200 - 300, 'the recorded validation time moves with the expiry');
     near(mtimeOf(lpmNodeVersions), nowSecs, 'other LPM records keep their times');
     near(mtimeOf(lpmLinkSidecar), nowSecs, 'the expired row leaves the store alone');
     writeLpmMetadata(nowSecs + 300);
     expireDependencyMetadata('lpm-monitor', expiryRoot, 7200, parseMinReleaseAge('7d'));
     near(mtimeOf(lpmMetadata), nowSecs - 7200 - 86_400, 'under a release age, the safety margin is at most a day');
+    near(lpmValidationTime(), nowSecs - 7200 - 86_400 - 300, 'so does the validation the release-age window reads');
     writeLpmMetadata(nowSecs + 300);
     expireDependencyMetadata('lpm', expiryRoot, 7200, parseMinReleaseAge('2h'));
     near(mtimeOf(lpmMetadata), nowSecs - 7200 - 7200, 'a cooldown shorter than a day ends the margin first');
@@ -3616,12 +3648,20 @@ function selfTest() {
     assert.equal(lpmStale.metadata_entries_aged, 1);
     near(mtimeOf(lpmMetadata), nowSecs + 300 - 7200, 'the stale row moves the expiry back once, not twice');
     near(fs.statSync(lpmMetadata).atimeMs / 1000, nowSecs - 30 - 7200, 'and keeps the access time apart from it');
+    near(lpmValidationTime(), nowSecs - 7200, 'and moves the validation time with the expiry');
     near(mtimeOf(lpmNodeVersions), nowSecs - 7200, 'the rest of the cache moves back too');
     near(mtimeOf(lpmStoreFile), nowSecs, 'the package store keeps its times');
     near(mtimeOf(lpmLinkSidecar), nowSecs - 7200, 'a store link\u2019s use time moves back, so LPM re-dates it');
     writeLpmMetadata(nowSecs + 300);
     ageDependencyCache('lpm', expiryRoot, 60);
     near(mtimeOf(lpmMetadata), nowSecs + 240, 'metadata a minute old is still fresh for LPM');
+    writeLpmMetadata(nowSecs + 300, 0);
+    expireDependencyMetadata('lpm', expiryRoot, 7200);
+    assert.equal(lpmValidationTime(), 0, 'an entry that forbids stale answers keeps forbidding them');
+    writeFile(lpmMetadata, `LPM-MD-V9\n300\n\n${'0'.repeat(32)}\n\u0081`);
+    setMtime(lpmMetadata, nowSecs + 300);
+    expireDependencyMetadata('lpm', expiryRoot, 7200);
+    near(mtimeOf(lpmMetadata), nowSecs - 7200, 'an entry written before validation times were recorded still ages');
 
     // LPM monitor verdicts carry their own expiry.
     const verdictFile = path.join(lpmCacheDir, 'metadata', 'firewall-verdicts', 'abc.json');

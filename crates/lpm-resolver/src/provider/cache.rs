@@ -105,6 +105,13 @@ pub(crate) fn merge_cached_package_info(
     {
         return current_list_with_kept_overlays(existing, incoming);
     }
+    if existing.expired_within_release_age_window
+        && !incoming.expired_within_release_age_window
+        && incoming.versions_complete
+        && existing.workspace_versions.is_empty()
+    {
+        return current_list_with_kept_overlays(incoming, existing);
+    }
     let latest_version_hint = if incoming.latest_version.is_some() {
         incoming.latest_version_hint.clone()
     } else {
@@ -840,6 +847,31 @@ mod preferred_provenance_tests {
         }))
         .unwrap();
         super::super::parse::parse_owned_metadata_to_cache_info(metadata)
+    }
+
+    #[test]
+    fn a_current_list_arriving_after_a_kept_one_drops_what_the_registry_removed_since() {
+        let mut kept = complete_history(&["0.9.0", "1.0.0"]);
+        let mut tags = kept.dist_tags().clone();
+        tags.insert("next".to_string(), NpmVersion::parse("0.9.0").unwrap());
+        kept.set_dist_tags(tags);
+        kept.expired_within_release_age_window = true;
+        let current = complete_history(&["1.0.0", "2.0.0"]);
+
+        let merged = merge_cached_package_info(&kept, &current);
+
+        assert!(!merged.expired_within_release_age_window);
+        assert!(
+            !merged
+                .versions
+                .contains(&NpmVersion::parse("0.9.0").unwrap()),
+            "0.9.0 was unpublished since the kept list"
+        );
+        assert_eq!(
+            merged.dist_tags().get("next"),
+            None,
+            "the `next` tag was deleted since"
+        );
     }
 
     #[test]

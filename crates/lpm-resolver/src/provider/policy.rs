@@ -20,7 +20,7 @@ impl std::fmt::Display for OverrideTargetRejection {
         match self {
             Self::NotPublished => formatter.write_str("no published version matches the target"),
             Self::NewerThanKeptDocument => formatter.write_str(
-                "no version in the cached package document matches the target, and one published since is still within minimumReleaseAge",
+                "no version in the cached package document matches the target; any version published since would still be within minimumReleaseAge",
             ),
             Self::ReleaseAge {
                 remaining_secs,

@@ -1970,7 +1970,8 @@ fn an_override_target_missing_from_a_kept_document_is_reported_as_inside_the_rel
         "no published version matches the target"
     );
     assert!(
-        kept.to_string().contains("still within minimumReleaseAge"),
+        kept.to_string()
+            .contains("would still be within minimumReleaseAge"),
         "{kept}"
     );
 }

@@ -59,8 +59,12 @@ enum CacheWriteAnswer {
 /// Why an entry's freshness is restarted without rewriting it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CacheRefresh {
-    /// The registry just answered for it with a 304.
-    RegistryValidated(StaleReuse),
+    /// The registry just answered with a 304 for the document stored under
+    /// `content_id`.
+    RegistryValidated {
+        stale_reuse: StaleReuse,
+        content_id: u128,
+    },
     /// Its content was found current without asking the registry.
     Unvalidated,
 }
@@ -72,21 +76,42 @@ pub(super) enum MetadataCacheDirective {
         fresh_for: std::time::Duration,
     },
     /// Store for `fresh_for`, but once stale answer only after the registry
-    /// validates it again (`no-cache`, `must-revalidate`).
+    /// validates it again: `no-cache`, `must-revalidate`, or an answer a
+    /// shared cache held for longer than its lifetime here.
     StoreUntilStale {
         fresh_for: std::time::Duration,
     },
+    /// [`Self::Unspecified`] lifetime, with [`Self::StoreUntilStale`]'s rule
+    /// once stale: `must-revalidate` without `max-age`.
+    UnspecifiedUntilStale,
     NoStore,
 }
 
 impl MetadataCacheDirective {
     pub(super) fn local_freshness(self) -> Option<std::time::Duration> {
         match self {
-            Self::Unspecified => Some(METADATA_CACHE_TTL),
+            Self::Unspecified | Self::UnspecifiedUntilStale => Some(METADATA_CACHE_TTL),
             Self::Store { fresh_for } | Self::StoreUntilStale { fresh_for } => {
                 Some(fresh_for.min(METADATA_CACHE_TTL))
             }
             Self::NoStore => None,
+        }
+    }
+
+    /// The directive a 304 carrying `self` leaves on the stored entry
+    /// `cached`. A 304 without `Cache-Control` keeps the entry's lifetime and
+    /// its rule once stale; an entry written before that rule was recorded
+    /// is treated as forbidding stale answers until the registry says
+    /// otherwise.
+    pub(super) fn after_not_modified(self, cached: &MetadataCacheHeader) -> Self {
+        match self {
+            Self::Unspecified if cached.validated_at.is_some() => Self::Store {
+                fresh_for: cached.fresh_for,
+            },
+            Self::Unspecified | Self::UnspecifiedUntilStale => Self::StoreUntilStale {
+                fresh_for: cached.fresh_for,
+            },
+            directive => directive,
         }
     }
 
@@ -96,7 +121,9 @@ impl MetadataCacheDirective {
         match self {
             Self::Unspecified => StaleReuse::Keep,
             Self::Store { .. } => StaleReuse::Allow,
-            Self::StoreUntilStale { .. } | Self::NoStore => StaleReuse::Forbid,
+            Self::StoreUntilStale { .. } | Self::UnspecifiedUntilStale | Self::NoStore => {
+                StaleReuse::Forbid
+            }
         }
     }
 }
@@ -257,11 +284,18 @@ fn validation_seconds(forbid_stale_reuse: bool) -> u64 {
         .map_or(0, |since_epoch| since_epoch.as_secs())
 }
 
-/// Record in place that the registry just validated the entry at `path`,
-/// with `stale_reuse` from its answer. Returns false when the entry predates
-/// recorded validation times or isn't a metadata cache entry, so the caller
-/// must rewrite it instead.
-fn record_metadata_cache_validation(path: &std::path::Path, stale_reuse: StaleReuse) -> bool {
+/// Restart the freshness of the entry at `path` after a 304 and record the
+/// validation with `stale_reuse` from that answer, through one handle and
+/// only while the file still holds the document the 304 answered for
+/// (`content_id`): another process may have replaced it since. Returns
+/// false, touching nothing, when the entry was replaced, predates recorded
+/// validation times, or isn't a metadata cache entry.
+fn refresh_validated_metadata_cache_entry(
+    path: &std::path::Path,
+    content_id: u128,
+    stale_reuse: StaleReuse,
+    expires_at: std::time::SystemTime,
+) -> bool {
     use std::io::{Read as _, Seek as _, Write as _};
 
     let Ok(mut file) = std::fs::OpenOptions::new()
@@ -271,27 +305,34 @@ fn record_metadata_cache_validation(path: &std::path::Path, stale_reuse: StaleRe
     else {
         return false;
     };
-    let mut head =
-        [0u8; METADATA_CACHE_MAGIC.len() + METADATA_CACHE_FRESHNESS_LINE_CAP as usize + 1];
-    let Ok(read) = file.read(&mut head) else {
-        return false;
-    };
-    let Some(after_magic) = head[..read].strip_prefix(METADATA_CACHE_MAGIC) else {
-        return false;
-    };
-    let Some(line_end) = after_magic.iter().position(|&byte| byte == b'\n') else {
-        return false;
-    };
-    let Some((_, Some(recorded))) = parse_metadata_cache_freshness_line(&after_magic[..line_end])
-    else {
-        return false;
+    let (line_len, recorded) = {
+        let mut reader = std::io::BufReader::new(&file);
+        let mut magic = [0u8; METADATA_CACHE_MAGIC.len()];
+        if reader.read_exact(&mut magic).is_err() || magic != *METADATA_CACHE_MAGIC {
+            return false;
+        }
+        let Some(freshness_line) =
+            read_bounded_cache_line(&mut reader, METADATA_CACHE_FRESHNESS_LINE_CAP)
+        else {
+            return false;
+        };
+        let Some((_, Some(recorded))) = parse_metadata_cache_freshness_line(&freshness_line) else {
+            return false;
+        };
+        let current_content_id = read_bounded_cache_line(&mut reader, METADATA_CACHE_ETAG_LINE_CAP)
+            .and_then(|_| read_bounded_cache_line(&mut reader, METADATA_CACHE_CONTENT_ID_LEN))
+            .and_then(|line| parse_content_id(&line));
+        if current_content_id != Some(content_id) {
+            return false;
+        }
+        (freshness_line.len(), recorded)
     };
     let forbid = match stale_reuse {
         StaleReuse::Allow => false,
         StaleReuse::Forbid => true,
         StaleReuse::Keep => recorded == 0,
     };
-    let offset = METADATA_CACHE_MAGIC.len() + line_end - METADATA_CACHE_VALIDATED_AT_DIGITS;
+    let offset = METADATA_CACHE_MAGIC.len() + line_len - METADATA_CACHE_VALIDATED_AT_DIGITS;
     let digits = format!(
         "{:0width$}",
         validation_seconds(forbid),
@@ -299,12 +340,16 @@ fn record_metadata_cache_validation(path: &std::path::Path, stale_reuse: StaleRe
     );
     file.seek(std::io::SeekFrom::Start(offset as u64)).is_ok()
         && file.write_all(digits.as_bytes()).is_ok()
+        && file
+            .set_times(std::fs::FileTimes::new().set_modified(expires_at))
+            .is_ok()
 }
 
 /// Make every metadata cache entry under `dir` look as if the registry last
 /// validated it at `validated_at`: its recorded validation time and its
-/// expiry move together. Files without a recorded validation only get the
-/// expiry. For tests that age a cache.
+/// expiry move together. Entries without a recorded validation, or that
+/// forbid stale answers, only get the expiry; other files are left alone.
+/// For tests that age a cache.
 #[doc(hidden)]
 pub fn set_metadata_cache_validation_time(
     dir: &std::path::Path,
@@ -347,7 +392,8 @@ pub fn set_metadata_cache_validation_time(
                         ))
                     });
             let expiry = match freshness {
-                Some((_, (fresh_for, Some(0)))) => {
+                None => continue,
+                Some((_, (fresh_for, Some(0) | None))) => {
                     validated_at + std::time::Duration::from_secs(fresh_for)
                 }
                 Some((line_end, (fresh_for, Some(_)))) => {
@@ -364,7 +410,6 @@ pub fn set_metadata_cache_validation_time(
                     }
                     validated_at + std::time::Duration::from_secs(fresh_for)
                 }
-                _ => validated_at,
             };
             let _ = file.set_times(std::fs::FileTimes::new().set_modified(expiry));
         }
@@ -1882,22 +1927,40 @@ impl RegistryClient {
             }
         }
 
-        if no_store {
+        let directive = if no_store {
             MetadataCacheDirective::NoStore
         } else if no_cache {
             MetadataCacheDirective::StoreUntilStale {
                 fresh_for: std::time::Duration::ZERO,
             }
-        } else if must_revalidate {
-            MetadataCacheDirective::StoreUntilStale {
-                fresh_for: max_age.map_or(METADATA_CACHE_TTL, std::time::Duration::from_secs),
-            }
         } else if let Some(max_age) = max_age {
-            MetadataCacheDirective::Store {
-                fresh_for: std::time::Duration::from_secs(max_age),
+            let fresh_for = std::time::Duration::from_secs(max_age);
+            if must_revalidate {
+                MetadataCacheDirective::StoreUntilStale { fresh_for }
+            } else {
+                MetadataCacheDirective::Store { fresh_for }
             }
+        } else if must_revalidate {
+            MetadataCacheDirective::UnspecifiedUntilStale
         } else {
             MetadataCacheDirective::Unspecified
+        };
+        // A stale-reuse window counts a shared cache holding the answer for up
+        // to the entry's lifetime here; an answer that had already sat longer
+        // doesn't show the registry as recently as that.
+        let age_secs = headers
+            .get(reqwest::header::AGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        match directive {
+            MetadataCacheDirective::Store { fresh_for } if age_secs > fresh_for.as_secs() => {
+                MetadataCacheDirective::StoreUntilStale { fresh_for }
+            }
+            MetadataCacheDirective::Unspecified if age_secs > METADATA_CACHE_TTL.as_secs() => {
+                MetadataCacheDirective::UnspecifiedUntilStale
+            }
+            directive => directive,
         }
     }
 
@@ -2006,7 +2069,11 @@ impl RegistryClient {
         let etag_str = sanitize_cache_etag(etag).to_owned();
         let freshness = metadata_cache_freshness_line(
             fresh_for,
-            if matches!(directive, MetadataCacheDirective::StoreUntilStale { .. }) {
+            if matches!(
+                directive,
+                MetadataCacheDirective::StoreUntilStale { .. }
+                    | MetadataCacheDirective::UnspecifiedUntilStale
+            ) {
                 StaleReuse::Forbid
             } else {
                 StaleReuse::Allow
@@ -2442,8 +2509,11 @@ impl RegistryClient {
         if fresh_for.is_zero() && validation == CacheRefresh::Unvalidated {
             return Some(fresh_for);
         }
-        let stale_reuse = match validation {
-            CacheRefresh::RegistryValidated(stale_reuse) => Some(stale_reuse),
+        let validated = match validation {
+            CacheRefresh::RegistryValidated {
+                stale_reuse,
+                content_id,
+            } => Some((stale_reuse, content_id)),
             CacheRefresh::Unvalidated => None,
         };
         let record_policy = || {
@@ -2481,11 +2551,12 @@ impl RegistryClient {
             {
                 return;
             }
-            if let Some(stale_reuse) = stale_reuse {
-                record_metadata_cache_validation(&path, stale_reuse);
-            }
             let now = std::time::SystemTime::now();
             let expires_at = now.checked_add(fresh_for).unwrap_or(now);
+            if let Some((stale_reuse, content_id)) = validated {
+                refresh_validated_metadata_cache_entry(&path, content_id, stale_reuse, expires_at);
+                return;
+            }
             match std::fs::set_times(&path, std::fs::FileTimes::new().set_modified(expires_at)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3735,11 +3806,119 @@ mod cache_control_tests {
     #[test]
     fn cache_control_max_age_is_capped_at_five_minutes_without_subtracting_age() {
         assert_eq!(
-            directive("max-age=3600", Some("3599")),
+            directive("max-age=3600", Some("299")),
             MetadataCacheDirective::Store {
                 fresh_for: METADATA_CACHE_TTL
             }
         );
+    }
+
+    #[test]
+    fn an_answer_a_shared_cache_held_past_its_lifetime_here_keeps_it_but_never_answers_once_stale()
+    {
+        assert_eq!(
+            directive("max-age=3600", Some("3599")),
+            MetadataCacheDirective::StoreUntilStale {
+                fresh_for: METADATA_CACHE_TTL
+            }
+        );
+        assert_eq!(
+            directive("max-age=60", Some("61")),
+            MetadataCacheDirective::StoreUntilStale {
+                fresh_for: std::time::Duration::from_secs(60)
+            }
+        );
+        assert_eq!(
+            directive("public", Some("301")),
+            MetadataCacheDirective::UnspecifiedUntilStale
+        );
+    }
+
+    #[test]
+    fn bare_must_revalidate_keeps_the_default_lifetime_and_forbids_stale_answers() {
+        let bare = directive("must-revalidate", None);
+        assert_eq!(bare, MetadataCacheDirective::UnspecifiedUntilStale);
+        assert_eq!(bare.local_freshness(), Some(METADATA_CACHE_TTL));
+        assert_eq!(bare.stale_reuse(), StaleReuse::Forbid);
+    }
+
+    fn header(fresh_for: u64, validated_at: Option<u64>) -> MetadataCacheHeader {
+        MetadataCacheHeader {
+            fresh_for: std::time::Duration::from_secs(fresh_for),
+            validated_at: validated_at
+                .filter(|seconds| *seconds != 0)
+                .map(|seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            records_validation: validated_at.is_some(),
+            etag: None,
+            content_id: 0,
+        }
+    }
+
+    #[test]
+    fn a_304_without_cache_control_keeps_the_stored_lifetime_and_rule_once_stale() {
+        let unspecified = MetadataCacheDirective::Unspecified;
+        assert_eq!(
+            unspecified.after_not_modified(&header(10, Some(1_765_000_000))),
+            MetadataCacheDirective::Store {
+                fresh_for: std::time::Duration::from_secs(10)
+            }
+        );
+        for forbidding in [header(10, Some(0)), header(0, None)] {
+            assert_eq!(
+                unspecified.after_not_modified(&forbidding),
+                MetadataCacheDirective::StoreUntilStale {
+                    fresh_for: forbidding.fresh_for
+                },
+                "an entry that forbids stale answers, or predates the rule, keeps forbidding them"
+            );
+        }
+        assert_eq!(
+            MetadataCacheDirective::UnspecifiedUntilStale
+                .after_not_modified(&header(10, Some(1_765_000_000))),
+            MetadataCacheDirective::StoreUntilStale {
+                fresh_for: std::time::Duration::from_secs(10)
+            },
+            "bare must-revalidate on a 304 keeps the stored lifetime"
+        );
+    }
+
+    #[test]
+    fn a_late_304_never_marks_an_entry_another_writer_replaced() {
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true);
+        let fresh_for = std::time::Duration::from_secs(300);
+        client.write_metadata_cache_with_directive(
+            "entry",
+            &serde_json::json!({ "name": "pkg", "v": 1 }),
+            Some("\"v1\""),
+            MetadataCacheDirective::Store { fresh_for },
+        );
+        let path = client.cache_path("entry").unwrap();
+        let answered_for = open_metadata_cache_entry(&path).unwrap().header.content_id;
+        client.write_metadata_cache_with_directive(
+            "entry",
+            &serde_json::json!({ "name": "pkg", "v": 2 }),
+            Some("\"v2\""),
+            MetadataCacheDirective::StoreUntilStale { fresh_for },
+        );
+        let replaced_expiry = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let refreshed = refresh_validated_metadata_cache_entry(
+            &path,
+            answered_for,
+            StaleReuse::Allow,
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        );
+
+        let replacement = open_metadata_cache_entry(&path).unwrap();
+        assert!(!refreshed);
+        assert_eq!(
+            replacement.header.validated_at, None,
+            "still forbids stale answers"
+        );
+        assert_eq!(replacement.modified, replaced_expiry);
     }
 
     #[test]
@@ -4601,7 +4780,10 @@ mod timeline_tests {
         let _ = client.refresh_metadata_cache_freshness_async(
             "stale-pkg",
             std::time::Duration::from_secs(60),
-            CacheRefresh::RegistryValidated(StaleReuse::Allow),
+            CacheRefresh::RegistryValidated {
+                stale_reuse: StaleReuse::Allow,
+                content_id: 0,
+            },
         );
         let _unpublished_rev = mutation.revision.fetch_add(1, Ordering::AcqRel) + 1;
 
