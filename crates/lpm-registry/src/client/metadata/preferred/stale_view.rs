@@ -8,8 +8,8 @@ use super::*;
 impl RegistryClient {
     /// The expired entry `name`'s next resolution would revalidate: its
     /// complete history, else its partial one, else its `/latest` document.
-    /// None when nothing is cached or the entry is still fresh, since a fetch
-    /// then answers from it at once.
+    /// None when nothing is cached or any of those entries is still fresh,
+    /// since a fetch then answers from it at once.
     pub async fn npm_stale_resolver_view<P: MetadataProjection>(
         &self,
         name: &str,
@@ -24,12 +24,22 @@ impl RegistryClient {
         let mutations = Arc::clone(&self.metadata_cache_mutations);
         let target_name = name.to_owned();
         tokio::task::spawn_blocking(move || {
-            if let Some(path) = complete_path
-                && let Some(entry) = crate::client::cache::open_metadata_cache_entry(&path)
+            let open = |path: &Option<std::path::PathBuf>| {
+                path.as_deref()
+                    .and_then(crate::client::cache::open_metadata_cache_entry)
+            };
+            let preferred = open(&preferred_path);
+            let complete = open(&complete_path);
+            let latest = open(&latest_path);
+            // Any fresh entry answers demand's own fetch at once.
+            if [&preferred, &complete, &latest]
+                .into_iter()
+                .flatten()
+                .any(|entry| entry.remaining_freshness().is_some())
             {
-                if entry.remaining_freshness().is_some() {
-                    return None;
-                }
+                return None;
+            }
+            if let (Some(path), Some(entry)) = (complete_path, complete) {
                 let mutation = RegistryClient::metadata_cache_mutation_in(&mutations, &path);
                 let content_revision = mutation
                     .content_revision
@@ -54,12 +64,7 @@ impl RegistryClient {
                     metadata: history.metadata,
                 });
             }
-            if let Some(path) = preferred_path
-                && let Some(entry) = crate::client::cache::open_metadata_cache_entry(&path)
-            {
-                if entry.remaining_freshness().is_some() {
-                    return None;
-                }
+            if let (Some(path), Some(entry)) = (preferred_path, preferred) {
                 let mutation = RegistryClient::metadata_cache_mutation_in(&mutations, &path);
                 let content_revision = mutation
                     .content_revision
@@ -89,11 +94,7 @@ impl RegistryClient {
                     metadata: history.metadata,
                 });
             }
-            let path = latest_path?;
-            let mut entry = crate::client::cache::open_metadata_cache_entry(&path)?;
-            if entry.remaining_freshness().is_some() {
-                return None;
-            }
+            let mut entry = latest?;
             let manifest = crate::client::cache::decode_metadata_cache_payload::<VersionMetadata>(
                 &mut entry.reader,
             )?;

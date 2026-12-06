@@ -9072,12 +9072,15 @@ fn expire_metadata_cache(root: &std::path::Path) {
     }
 }
 
-/// A packument with one version, 1.0.0, depending on `deps`.
+/// A packument with one version, 1.0.0, published at the start of 2025 and
+/// depending on `deps`.
 fn single_version_packument(name: &str, deps: &[(&str, &str)]) -> serde_json::Value {
     serde_json::json!({
         "name": name,
+        "modified": "2025-01-01T00:00:00.000Z",
         "dist-tags": { "latest": "1.0.0" },
-        "versions": { "1.0.0": version_document_json(name, "1.0.0", deps) }
+        "versions": { "1.0.0": version_document_json(name, "1.0.0", deps) },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
     })
 }
 
@@ -9140,6 +9143,25 @@ async fn resolve_with_cache_and_fanout(
     root: &str,
     npm_fanout: usize,
 ) -> Vec<String> {
+    resolve_with_cache_options(
+        server,
+        cache,
+        root,
+        npm_fanout,
+        OverrideSet::empty(),
+        ResolverPolicy::default(),
+    )
+    .await
+}
+
+async fn resolve_with_cache_options(
+    server: &wiremock::MockServer,
+    cache: &std::path::Path,
+    root: &str,
+    npm_fanout: usize,
+    overrides: OverrideSet,
+    policy: ResolverPolicy,
+) -> Vec<String> {
     let client = Arc::new(
         RegistryClient::new()
             .with_npm_registry_url(server.uri())
@@ -9148,14 +9170,14 @@ async fn resolve_with_cache_and_fanout(
     let result = resolve_greedy_fused_with_cache_options_and_policy(
         Arc::clone(&client),
         HashMap::from([(root.to_string(), "^1.0.0".to_string())]),
-        OverrideSet::empty(),
+        overrides,
         RouteTable::from_mode_only(RouteMode::Direct),
         npm_fanout,
         None,
         Arc::new(dashmap::DashMap::new()),
         true,
         true,
-        ResolverPolicy::default(),
+        policy,
     )
     .await
     .expect("the tree resolves");
@@ -9193,7 +9215,7 @@ async fn stale_cache_revalidates_the_whole_dependency_chain_before_its_root_answ
     // parent's answer would arrive visibly later.
     server.reset().await;
     let arrivals = Arc::default();
-    let held = std::time::Duration::from_millis(400);
+    let held = std::time::Duration::from_millis(800);
     mount_not_modified(&server, "chain-root", "\"root-1\"", held, &arrivals).await;
     mount_not_modified(&server, "chain-middle", "\"middle-1\"", held, &arrivals).await;
     mount_not_modified(
@@ -9223,7 +9245,7 @@ async fn stale_cache_revalidates_the_whole_dependency_chain_before_its_root_answ
     for name in ["chain-middle", "chain-leaf"] {
         let after_root = first(name).saturating_duration_since(first("chain-root"));
         assert!(
-            after_root < std::time::Duration::from_millis(300),
+            after_root < std::time::Duration::from_millis(400),
             "{name}'s revalidation goes out before the root answers (after {after_root:?})"
         );
     }
@@ -9323,14 +9345,14 @@ async fn stale_cache_wave_runs_beside_demand_without_taking_its_packument_permit
     let cold = resolve_with_cache_and_fanout(&server, cache.path(), "wave-root", 1).await;
     expire_metadata_cache(cache.path());
 
-    // One packument permit, held by the root's revalidation for 400 ms.
+    // One packument permit, held by the root's revalidation for 800 ms.
     server.reset().await;
     let arrivals = Arc::default();
     mount_not_modified(
         &server,
         "wave-root",
         "\"root-1\"",
-        std::time::Duration::from_millis(400),
+        std::time::Duration::from_millis(800),
         &arrivals,
     )
     .await;
@@ -9360,8 +9382,197 @@ async fn stale_cache_wave_runs_beside_demand_without_taking_its_packument_permit
         );
         let after_root = leaf_arrival.saturating_duration_since(root_arrival);
         assert!(
-            after_root < std::time::Duration::from_millis(300),
+            after_root < std::time::Duration::from_millis(400),
             "{leaf} is revalidated while the root holds the only packument permit (after {after_root:?})"
         );
     }
+}
+
+/// Answer `name` the way npm does after `delay`: 304 to a request carrying
+/// `etag`, the document otherwise, noting when each request arrived.
+async fn mount_revalidated(
+    server: &wiremock::MockServer,
+    name: &'static str,
+    document: serde_json::Value,
+    etag: &'static str,
+    delay: std::time::Duration,
+    arrivals: &Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>,
+) {
+    let arrivals = Arc::clone(arrivals);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{name}")))
+        .respond_with(move |request: &wiremock::Request| {
+            arrivals
+                .lock()
+                .unwrap()
+                .push((name, std::time::Instant::now()));
+            let revalidated = request
+                .headers
+                .get("if-none-match")
+                .and_then(|value| value.to_str().ok())
+                == Some(etag);
+            let answer = if revalidated {
+                wiremock::ResponseTemplate::new(304)
+            } else {
+                wiremock::ResponseTemplate::new(200).set_body_json(&document)
+            };
+            answer
+                .insert_header("etag", etag)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_delay(delay)
+        })
+        .mount(server)
+        .await;
+}
+
+/// Cache a two-package chain with a cold resolve, expire it, and answer the
+/// root's revalidation 800 ms late, so a dependency requested only after the
+/// root's answer arrives visibly later than one the stale-cache wave started.
+async fn stale_pair_with_held_root(
+    server: &wiremock::MockServer,
+    cache: &std::path::Path,
+    root: &'static str,
+    child: &'static str,
+) -> Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>> {
+    mount_packument(
+        server,
+        root,
+        &single_version_packument(root, &[(child, "^1.0.0")]),
+        "\"root-1\"",
+    )
+    .await;
+    mount_packument(
+        server,
+        child,
+        &single_version_packument(child, &[]),
+        "\"child-1\"",
+    )
+    .await;
+    resolve_with_cache(server, cache, root).await;
+    expire_metadata_cache(cache);
+    server.reset().await;
+    let arrivals = Arc::default();
+    mount_revalidated(
+        server,
+        root,
+        single_version_packument(root, &[(child, "^1.0.0")]),
+        "\"root-1\"",
+        std::time::Duration::from_millis(800),
+        &arrivals,
+    )
+    .await;
+    arrivals
+}
+
+fn first_arrival(
+    arrivals: &Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>,
+    name: &str,
+) -> std::time::Instant {
+    let arrivals = arrivals.lock().unwrap();
+    arrivals
+        .iter()
+        .find(|(arrived, _)| *arrived == name)
+        .map_or_else(
+            || panic!("{name} was requested: {arrivals:?}"),
+            |(_, at)| *at,
+        )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cache_wave_failure_leaves_demand_to_fetch_on_its_own() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let arrivals =
+        stale_pair_with_held_root(&server, cache.path(), "failing-root", "failing-child").await;
+    // The wave's revalidation of the child fails; demand's own succeeds.
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&attempts);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/failing-child"))
+        .respond_with(move |_: &wiremock::Request| {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                wiremock::ResponseTemplate::new(404)
+            } else {
+                wiremock::ResponseTemplate::new(304)
+                    .insert_header("etag", "\"child-1\"")
+                    .insert_header("cache-control", "public, max-age=300")
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let resolved = resolve_with_cache(&server, cache.path(), "failing-root").await;
+
+    assert_eq!(resolved, ["failing-child@1.0.0", "failing-root@1.0.0"]);
+    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    drop(arrivals);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cache_wave_leaves_release_age_packages_to_demand() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let arrivals =
+        stale_pair_with_held_root(&server, cache.path(), "aged-root", "aged-child").await;
+    mount_revalidated(
+        &server,
+        "aged-child",
+        single_version_packument("aged-child", &[]),
+        "\"child-1\"",
+        std::time::Duration::ZERO,
+        &arrivals,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "aged-root",
+        8,
+        OverrideSet::empty(),
+        ResolverPolicy::with_cutoff_unix(86_400, 1_900_000_000, TrustPolicyMode::Off),
+    )
+    .await;
+
+    let after_root = first_arrival(&arrivals, "aged-child")
+        .saturating_duration_since(first_arrival(&arrivals, "aged-root"));
+    assert!(
+        after_root >= std::time::Duration::from_millis(600),
+        "a release-age package is revalidated by demand, with its policy permits (after {after_root:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cache_wave_leaves_overridden_packages_to_demand() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let arrivals =
+        stale_pair_with_held_root(&server, cache.path(), "overriding-root", "overridden-child")
+            .await;
+    mount_revalidated(
+        &server,
+        "overridden-child",
+        single_version_packument("overridden-child", &[]),
+        "\"child-1\"",
+        std::time::Duration::ZERO,
+        &arrivals,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "overriding-root",
+        8,
+        override_set("overridden-child", "1.0.0"),
+        ResolverPolicy::default(),
+    )
+    .await;
+
+    let after_root = first_arrival(&arrivals, "overridden-child")
+        .saturating_duration_since(first_arrival(&arrivals, "overriding-root"));
+    assert!(
+        after_root >= std::time::Duration::from_millis(600),
+        "an override decides what demand asks for, so the wave leaves it alone (after {after_root:?})"
+    );
 }

@@ -1100,6 +1100,15 @@ impl RegistryClient {
         }
     }
 
+    /// Whether the metadata cache directory holds anything, so a caller can
+    /// skip lookups that could only find expired entries in it.
+    pub fn has_metadata_cache_entries(&self) -> bool {
+        self.cache_dir
+            .as_deref()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .is_some_and(|mut entries| entries.next().is_some())
+    }
+
     pub(super) fn cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
         let dir = self.cache_dir.as_ref()?;
         use sha2::{Digest, Sha256};

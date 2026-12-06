@@ -1578,3 +1578,80 @@ async fn stale_resolver_view_falls_back_to_an_expired_latest_document() {
     assert_eq!(manifest.version, "2.0.0");
     assert!(request_paths(&server).await.is_empty());
 }
+
+#[tokio::test]
+async fn stale_resolver_view_reads_an_expired_partial_history_and_yields_to_any_fresh_entry() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let preferred_key = client.npm_preferred_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let partial = PreferredMetadata {
+        metadata: serde_json::from_value(downloadable_history(&server)).unwrap(),
+        versions_complete: false,
+    };
+    client.write_metadata_cache_with_directive(
+        &preferred_key,
+        &partial,
+        Some("\"partial-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    let complete_key = client.npm_direct_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let history: PackageMetadata = serde_json::from_value(downloadable_history(&server)).unwrap();
+    client.write_metadata_cache_with_directive(
+        &complete_key,
+        &history,
+        Some("\"history-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    expire(&client, &complete_key);
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none(),
+        "a fresh partial history answers demand while the complete one is expired"
+    );
+    expire(&client, &preferred_key);
+    std::fs::remove_file(client.cache_path(&complete_key).unwrap()).unwrap();
+    let Some(StaleResolverView::History {
+        versions_complete, ..
+    }) = client
+        .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+        .await
+    else {
+        panic!("an expired partial history is read back");
+    };
+    assert!(!versions_complete);
+}
+
+#[tokio::test]
+async fn stale_resolver_view_refuses_an_entry_naming_another_package() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let key = client.npm_direct_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let mut history = downloadable_history(&server);
+    history["name"] = serde_json::json!("someone-else");
+    let history: PackageMetadata = serde_json::from_value(history).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &history,
+        Some("\"history-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    expire(&client, &key);
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none()
+    );
+}

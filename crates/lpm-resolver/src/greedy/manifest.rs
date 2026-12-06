@@ -791,32 +791,30 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
     .await
 }
 
-/// The registry dependencies the expired cache entry of `canonical` says its
-/// resolution for `range` will ask for next: those of the version the
-/// resolver would pick from that entry. Empty when nothing expired is cached,
-/// since a fresh entry answers its own fetch at once. The pick is a guess
-/// used only to start requests early; nothing from it is committed.
-pub(super) async fn stale_cache_dependencies(
+/// What a package's expired cache entry says about it, read once per
+/// resolution and asked again for each range the package appears with.
+pub(super) enum StaleSeedView {
+    History(Arc<CachedPackageInfo>),
+    Latest(Arc<lpm_registry::VersionMetadata>),
+}
+
+/// The expired cache entry of `canonical`, or None when nothing expired is
+/// cached: a fresh entry answers its own fetch at once.
+pub(super) async fn read_stale_seed_view(
     client: &RegistryClient,
     canonical: &CanonicalKey,
-    range: &NpmRange,
-    policy: &ResolverPolicy,
-) -> Vec<(CanonicalKey, NpmRange)> {
+) -> Option<StaleSeedView> {
     let CanonicalKey::Npm { name } = canonical else {
-        return Vec::new();
+        return None;
     };
-    let Some(view) = client
+    let view = client
         .npm_stale_resolver_view::<ManifestProjection>(
             name,
             lpm_registry::PublicNpmAccess::ANONYMOUS,
         )
-        .await
-    else {
-        return Vec::new();
-    };
+        .await?;
     lpm_registry::timing::record_stale_revalidation_expired_view();
-    let mut dependencies = Vec::new();
-    match view {
+    Some(match view {
         lpm_registry::StaleResolverView::History {
             metadata,
             versions_complete,
@@ -830,15 +828,36 @@ pub(super) async fn stale_cache_dependencies(
             if !versions_complete {
                 info.preferred_latest = info.latest_version.clone();
             }
+            StaleSeedView::History(Arc::new(info))
+        }
+        lpm_registry::StaleResolverView::Latest(manifest) => {
+            StaleSeedView::Latest(Arc::from(manifest))
+        }
+    })
+}
+
+/// The registry dependencies `view` says a resolution of `canonical` for
+/// `range` will ask for next: those of the version the resolver would pick
+/// from it. The pick is a guess used only to start requests early; nothing
+/// from it is committed.
+pub(super) fn stale_seed_dependencies(
+    view: &StaleSeedView,
+    canonical: &CanonicalKey,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+) -> Vec<(CanonicalKey, NpmRange)> {
+    let mut dependencies = Vec::new();
+    match view {
+        StaleSeedView::History(info) => {
             let picked = match super::version::find_best_version_with_policy_unprofiled(
-                canonical, &info, range, policy,
+                canonical, info, range, policy,
             ) {
                 super::version::VersionPick::Picked(version) => Some(version),
                 // A version that only lacks release times to prove its age is
                 // still the likeliest pick.
                 _ => match super::version::find_best_version_with_policy_unprofiled(
                     canonical,
-                    &info,
+                    info,
                     range,
                     &ResolverPolicy::default(),
                 ) {
@@ -847,7 +866,7 @@ pub(super) async fn stale_cache_dependencies(
                 },
             };
             let Some(version) = picked else {
-                return Vec::new();
+                return dependencies;
             };
             for dependency in info
                 .dependencies(&version.to_string())
@@ -868,16 +887,17 @@ pub(super) async fn stale_cache_dependencies(
                 }
             }
         }
-        lpm_registry::StaleResolverView::Latest(manifest) => {
+        StaleSeedView::Latest(manifest) => {
             if !NpmVersion::parse(&manifest.version).is_ok_and(|version| range.satisfies(&version))
             {
-                return Vec::new();
+                return dependencies;
             }
             for (child, spec) in &manifest.dependencies {
                 if manifest
                     .bundle_dependencies
                     .iter()
                     .any(|bundled| bundled == child)
+                    || manifest.optional_dependencies.contains_key(child)
                     || super::version::is_workspace_specifier(spec)
                 {
                     continue;

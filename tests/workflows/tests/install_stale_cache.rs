@@ -101,7 +101,7 @@ fn expire_cache(root: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn stale_cache_install_revalidates_each_packument_once_and_locks_the_same_tree() {
+async fn stale_cache_install_revalidates_each_packument_once_and_a_fresh_cache_starts_no_wave() {
     let mock = MockRegistry::start().await;
     mount_chain(&mock).await;
     let project = TempProject::empty(
@@ -145,9 +145,10 @@ async fn stale_cache_install_revalidates_each_packument_once_and_locks_the_same_
                     .map(str::to_owned)
             })
             .collect();
-        assert!(
-            validators.len() <= 1 && validators.iter().all(Option::is_some),
-            "{name} is revalidated at most once, always with its validator: {validators:?}"
+        assert_eq!(
+            validators,
+            [Some(format!("\"{name}-1\""))],
+            "{name} is revalidated exactly once, with its validator"
         );
     }
     let wave = &envelope["timing"]["detail"]["resolve"]["metadata_fetch"]["stale_revalidation"];
@@ -162,5 +163,15 @@ async fn stale_cache_install_revalidates_each_packument_once_and_locks_the_same_
             .as_u64()
             .is_some_and(|count| count >= 1),
         "the wave revalidates ahead of demand: {wave:#}"
+    );
+
+    // With the cache just revalidated, a reinstall finds nothing expired.
+    std::fs::remove_file(project.path().join("lpm.lock")).expect("remove the lockfile");
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+    let warm = install(&project, &mock);
+    assert_eq!(
+        warm["timing"]["detail"]["resolve"]["metadata_fetch"]["stale_revalidation"],
+        serde_json::json!({ "expired_view_count": 0, "prefetch_count": 0 }),
+        "a fresh cache starts no wave"
     );
 }

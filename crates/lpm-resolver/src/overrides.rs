@@ -454,6 +454,11 @@ impl OverrideSet {
         self.target_names.contains(canonical_name)
     }
 
+    /// Canonical package names targeted by at least one selector.
+    pub fn target_names(&self) -> &HashSet<String> {
+        &self.target_names
+    }
+
     /// Iterate every parsed entry in deterministic order.
     pub fn entries(&self) -> impl Iterator<Item = &OverrideEntry> {
         self.entries.iter()
