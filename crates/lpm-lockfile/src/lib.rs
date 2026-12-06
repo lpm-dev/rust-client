@@ -16,7 +16,10 @@ mod toml_reader;
 mod toml_writer;
 
 pub use error::LockfileError;
-pub use io::{ProjectLockfile, ProjectLockfileView, remove_obsolete_binary_lockfile};
+pub use io::{
+    ProjectLockfile, ProjectLockfileView, lockfile_version_from_header,
+    read_lockfile_version_from_header, remove_obsolete_binary_lockfile,
+};
 pub use libc_verification::{
     LibcVerification, LibcVerificationCandidate, record_libc_verification_attempts,
     record_libc_verifications,

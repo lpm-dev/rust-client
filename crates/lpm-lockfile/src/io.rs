@@ -337,6 +337,53 @@ impl Lockfile {
     }
 }
 
+/// The `lockfile-version` a lockfile declares in a leading `[metadata]` table,
+/// the way LPM writes it, read without parsing the rest. `None` when the text
+/// doesn't start that way; callers then parse it in full.
+pub fn lockfile_version_from_header(text: &str) -> Option<u32> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    if lines.next()? != "[metadata]" {
+        return None;
+    }
+    for line in lines {
+        if line.starts_with('[') {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("lockfile-version") {
+            return value.trim_start().strip_prefix('=')?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// [`lockfile_version_from_header`] for the lockfile at `path`, reading only
+/// its first few kilobytes.
+pub fn read_lockfile_version_from_header(path: &Path) -> Option<u32> {
+    use std::io::Read as _;
+
+    let mut head = [0u8; 4096];
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let head = &head[..filled];
+    let complete_lines = match head.iter().rposition(|byte| *byte == b'\n') {
+        Some(end) if filled == 4096 => &head[..=end],
+        _ => head,
+    };
+    lockfile_version_from_header(std::str::from_utf8(complete_lines).ok()?)
+}
+
 /// Remove the `lpm.lockb` that earlier LPM CLI versions wrote beside
 /// `toml_path`. Nothing reads it any more. A symlink is removed, not followed,
 /// and a failure other than a missing file is reported.

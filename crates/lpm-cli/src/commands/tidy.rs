@@ -241,6 +241,8 @@ pub async fn run(
     };
 
     if json_output {
+        let mut report = serde_json::to_value(&report).map_err(LpmError::Json)?;
+        crate::commands::install::attach_lockfile_libc_report(&mut report);
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(LpmError::Json)?
@@ -1374,10 +1376,13 @@ async fn apply_fix(
     }
 
     let project_dirs = [project_dir.to_path_buf()];
-    crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
-        project_dir,
-        &project_dirs,
-        async {
+    crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
+        crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
+            project_dir,
+            &project_dirs,
+            async {
             let lockfile_path =
                 crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
             let lockfile_binary_path = lockfile_path.with_extension("lockb");
@@ -1413,6 +1418,7 @@ async fn apply_fix(
             crate::commands::install::workspace_lockfile::commit_manifest_transaction(transaction);
             Ok((removed, firewall_bypassed, completion))
         },
+        ),
     )
     .await
 }

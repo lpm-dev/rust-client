@@ -87,7 +87,9 @@ pub(crate) fn emit_install_json(json: &serde_json::Value) {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stored);
     });
     if captured.is_err() {
-        println!("{}", serde_json::to_string_pretty(json).unwrap());
+        let mut json = json.clone();
+        super::lockfile_libc::attach_to_report(&mut json);
+        println!("{}", serde_json::to_string_pretty(&json).unwrap());
     }
 }
 

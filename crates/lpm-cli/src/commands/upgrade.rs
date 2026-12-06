@@ -678,7 +678,9 @@ pub async fn run(
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
     let reconciles_skills = !crate::commands::install::dependency_skills_deferred();
-    let install_result =
+    let install_result = crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
         crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
             project_dir,
             &project_dirs,
@@ -795,8 +797,9 @@ pub async fn run(
                 )?;
                 Ok(completion)
             },
-        )
-        .await;
+        ),
+    )
+    .await;
 
     let completion = install_result?;
     let dependency_skills = reconciles_skills.then(|| {
@@ -1215,6 +1218,7 @@ fn emit_upgrade_json(
     if let Some(reconciled) = dependency_skills {
         crate::commands::install::attach_dependency_skills(&mut json, reconciled);
     }
+    crate::commands::install::attach_lockfile_libc_report(&mut json);
     let encoded = serde_json::to_string_pretty(&json).map_err(|error| {
         LpmError::Json(serde::ser::Error::custom(format!(
             "failed to serialize upgrade result: {error}"

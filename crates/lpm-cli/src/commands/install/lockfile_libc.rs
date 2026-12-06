@@ -7,9 +7,15 @@
 //! handed to [`lpm_lockfile::record_libc_verifications`], which fills them into
 //! every later read of the lockfile and into the next write. Frozen installs
 //! use the answers without writing.
+//!
+//! A command that can reach the registry runs its install transaction inside
+//! [`scope_verification`]; the transaction then verifies the lockfiles it is
+//! about to load under its lock, with [`verify_in_transaction`].
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
@@ -28,12 +34,79 @@ const CONCURRENT_VERIFICATIONS: usize = 16;
 static RECOVERED: AtomicUsize = AtomicUsize::new(0);
 static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
 
+/// How a transaction reaches the registry to verify lockfiles before loading
+/// them.
+struct VerificationContext {
+    client: RegistryClient,
+    route_table: Option<RouteTable>,
+    json_output: bool,
+}
+
+tokio::task_local! {
+    static CONTEXT: Arc<VerificationContext>;
+}
+
+/// Run `future`, a command's install or mutation, so that the workspace or
+/// project transaction it opens verifies the lockfiles it loads. Offline
+/// commands verify nothing. The outermost scope starts the command's report
+/// counts from zero.
+pub(crate) async fn scope_verification<F: Future>(
+    client: &RegistryClient,
+    route_table: Option<&RouteTable>,
+    offline: bool,
+    json_output: bool,
+    future: F,
+) -> F::Output {
+    if offline {
+        return future.await;
+    }
+    if CONTEXT.try_with(|_| ()).is_err() {
+        reset_report();
+    }
+    let context = Arc::new(VerificationContext {
+        client: client.clone_with_config(),
+        route_table: route_table.cloned(),
+        json_output,
+    });
+    CONTEXT.scope(context, future).await
+}
+
+/// Verify the lockfile owning `project_root` and `extra` lockfiles, when the
+/// command runs inside [`scope_verification`]. Transactions call this under
+/// their lock, right before loading those lockfiles.
+pub(crate) async fn verify_in_transaction(project_root: &Path, extra: &[PathBuf]) {
+    let Ok(context) = CONTEXT.try_with(Arc::clone) else {
+        return;
+    };
+    verify_lockfile_libc_before_install(
+        project_root,
+        extra,
+        &context.client,
+        context.route_table.as_ref(),
+        context.json_output,
+    )
+    .await;
+}
+
+/// Whether the command runs inside [`scope_verification`].
+pub(crate) fn verification_in_scope() -> bool {
+    CONTEXT.try_with(|_| ()).is_ok()
+}
+
+/// Start a command's report counts from zero; a long-lived process runs
+/// several.
+pub(crate) fn reset_report() {
+    RECOVERED.store(0, Ordering::Relaxed);
+    UNCONFIRMED.store(0, Ordering::Relaxed);
+}
+
 /// Adds `lockfile_libc` counts to a command's JSON `report` when a pass
-/// verified anything, and the unconfirmed warning to its `warnings`.
+/// verified anything, and the unconfirmed warning to its `warnings`. A report
+/// that already carries them is left as it is.
 pub(crate) fn attach_to_report(report: &mut serde_json::Value) {
     let recovered = RECOVERED.load(Ordering::Relaxed);
     let unconfirmed = UNCONFIRMED.load(Ordering::Relaxed);
-    if recovered == 0 && unconfirmed == 0 {
+    if (recovered == 0 && unconfirmed == 0) || report.get("lockfile_libc").is_some() {
         return;
     }
     report["lockfile_libc"] = serde_json::json!({
@@ -106,11 +179,17 @@ pub(super) async fn verify_lockfile_libc_before_install(
     verify_candidates(candidates, &client, route_table, json_output).await;
 }
 
-/// Rows of the given lockfiles that no answer in this process covers yet.
+/// Rows of the given lockfiles that no answer in this process covers yet. A
+/// current lockfile is recognised from its header alone.
 fn libc_candidates(lockfiles: &[PathBuf]) -> Vec<LibcVerificationCandidate> {
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for path in lockfiles {
+        if lpm_lockfile::read_lockfile_version_from_header(path)
+            .is_some_and(|version| version >= lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        {
+            continue;
+        }
         let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(path) else {
             continue;
         };
@@ -119,6 +198,7 @@ fn libc_candidates(lockfiles: &[PathBuf]) -> Vec<LibcVerificationCandidate> {
                 candidate.source.clone(),
                 candidate.name.clone(),
                 candidate.version.clone(),
+                candidate.integrity.clone(),
             )) {
                 candidates.push(candidate);
             }
@@ -154,6 +234,7 @@ async fn verify_candidates(
                     name: candidate.name,
                     version: candidate.version,
                     source: candidate.source,
+                    integrity: candidate.integrity,
                     libc,
                 });
             }

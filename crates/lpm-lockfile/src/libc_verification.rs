@@ -41,12 +41,15 @@ pub struct LibcVerification {
     pub version: String,
     /// The `source` of the rows this answer is for.
     pub source: Option<String>,
+    /// The integrity of the artifact the answer describes, which the rows it
+    /// fills must have locked.
+    pub integrity: Option<String>,
     pub libc: Vec<String>,
 }
 
 #[derive(Default)]
 struct Ledger {
-    /// Registry answers by source and `name@version`.
+    /// Registry answers by source, `name@version` and locked integrity.
     verified: HashMap<String, Vec<String>>,
     /// Rows parsed from an older lockfile that no answer covers yet.
     unverified: HashSet<String>,
@@ -68,19 +71,39 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-fn answer_key(source: Option<&str>, name: &str, version: &str) -> String {
+/// Identifies the locked artifact an answer is for. A row without integrity
+/// still names one artifact, since npm never republishes a version.
+fn answer_key(source: Option<&str>, name: &str, version: &str, integrity: Option<&str>) -> String {
     let source = source.unwrap_or_default();
-    let mut key = String::with_capacity(source.len() + name.len() + version.len() + 2);
+    let integrity = integrity.unwrap_or_default();
+    let mut key =
+        String::with_capacity(source.len() + name.len() + version.len() + integrity.len() + 3);
     key.push_str(source);
     key.push('\n');
     key.push_str(name);
     key.push('@');
     key.push_str(version);
+    key.push('\n');
+    key.push_str(integrity);
     key
 }
 
 fn row_key(package: &LockedPackage) -> String {
-    answer_key(package.source.as_deref(), &package.name, &package.version)
+    answer_key(
+        package.source.as_deref(),
+        &package.name,
+        &package.version,
+        package.integrity.as_deref(),
+    )
+}
+
+fn candidate_key(candidate: &LibcVerificationCandidate) -> String {
+    answer_key(
+        candidate.source.as_deref(),
+        &candidate.name,
+        &candidate.version,
+        candidate.integrity.as_deref(),
+    )
 }
 
 /// Only rows resolved from npm's registry could have come from its abbreviated
@@ -113,6 +136,7 @@ pub fn record_libc_verifications(verifications: impl IntoIterator<Item = LibcVer
             verification.source.as_deref(),
             &verification.name,
             &verification.version,
+            verification.integrity.as_deref(),
         );
         ledger.unverified.remove(&key);
         ledger.attempted.remove(&key);
@@ -129,11 +153,7 @@ pub fn record_libc_verifications(verifications: impl IntoIterator<Item = LibcVer
 pub fn record_libc_verification_attempts(candidates: &[LibcVerificationCandidate]) {
     let mut ledger = ledger();
     for candidate in candidates {
-        let key = answer_key(
-            candidate.source.as_deref(),
-            &candidate.name,
-            &candidate.version,
-        );
+        let key = candidate_key(candidate);
         if !ledger.verified.contains_key(&key) {
             ledger.attempted.insert(key);
         }
@@ -143,8 +163,9 @@ pub fn record_libc_verification_attempts(candidates: &[LibcVerificationCandidate
 impl Lockfile {
     /// Whether this is an older lockfile with rows whose `libc` a version-14
     /// write still has to record: rows still unverified, and rows this process
-    /// filled in when parsing. An install from it can't be treated as already
-    /// up to date, since its tree may have been built from the unfilled rows.
+    /// filled in when parsing. Before any verification its tree may have been
+    /// built from the unfilled rows, so it can't be treated as up to date;
+    /// after verification, [`Self::libc_answers_key`] tells.
     pub fn libc_upgrade_pending(&self) -> bool {
         if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_VERIFIED_LIBC {
             return false;
@@ -158,6 +179,52 @@ impl Lockfile {
                     || (is_npm_registry_row(package)
                         && ledger.verified.contains_key(&row_key(package)))
             })
+    }
+
+    /// What this process knows about the `libc` of an older lockfile's rows: a
+    /// digest of every row that needs verifying, with its answer or with none
+    /// yet. `None` for version 14 and later and for lockfiles without such
+    /// rows. An install records it beside the tree it built, so a later install
+    /// of the same lockfile can tell whether that tree used the same answers.
+    pub fn libc_answers_key(&self) -> Option<String> {
+        use sha2::Digest as _;
+
+        if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_VERIFIED_LIBC {
+            return None;
+        }
+        let ledger = ledger();
+        let mut rows: Vec<(String, Option<&Vec<String>>)> = self
+            .packages
+            .iter()
+            .chain(self.workspace_packages.values())
+            .filter(|package| is_npm_registry_row(package))
+            .filter_map(|package| {
+                let key = row_key(package);
+                let answer = ledger.verified.get(&key);
+                (answer.is_some() || row_needs_verification(package)).then_some((key, answer))
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        rows.dedup_by(|left, right| left.0 == right.0);
+        let mut hasher = sha2::Sha256::new();
+        for (key, answer) in &rows {
+            hasher.update(key.as_bytes());
+            match answer {
+                Some(libc) => {
+                    hasher.update(b"\0=");
+                    for value in libc.iter() {
+                        hasher.update(value.as_bytes());
+                        hasher.update(b",");
+                    }
+                }
+                None => hasher.update(b"\0?"),
+            }
+            hasher.update(b"\n");
+        }
+        Some(hex::encode(&hasher.finalize()[..16]))
     }
 
     /// Whether every row an older lockfile needs verified has an answer in this
@@ -380,12 +447,89 @@ mod tests {
     }
 
     fn verify(name: &str, libc: &[&str]) {
+        verify_artifact(name, None, libc);
+    }
+
+    fn verify_artifact(name: &str, integrity: Option<&str>, libc: &[&str]) {
         record_libc_verifications([LibcVerification {
             name: name.to_string(),
             version: "1.0.0".to_string(),
             source: Some(NPM.to_string()),
+            integrity: integrity.map(str::to_string),
             libc: libc.iter().map(|value| (*value).to_string()).collect(),
         }]);
+    }
+
+    fn with_native_integrity(mut lockfile: Lockfile, native: &str, integrity: &str) -> Lockfile {
+        for package in &mut lockfile.packages {
+            if package.name == native {
+                package.integrity = Some(integrity.to_string());
+            }
+        }
+        lockfile
+    }
+
+    #[test]
+    fn libc_answers_key_changes_when_an_unanswered_row_gets_its_answer() {
+        let native = "libc-key-native";
+        let text = older_lockfile(native, "libc-key-pure").to_toml().unwrap();
+        let unanswered = Lockfile::from_toml(&text).unwrap().libc_answers_key();
+        assert!(unanswered.is_some());
+        assert_eq!(
+            Lockfile::from_toml(&text).unwrap().libc_answers_key(),
+            unanswered,
+            "the same knowledge gives the same key"
+        );
+
+        verify(native, &["musl"]);
+        let answered = Lockfile::from_toml(&text).unwrap().libc_answers_key();
+
+        assert!(answered.is_some());
+        assert_ne!(answered, unanswered);
+    }
+
+    #[test]
+    fn libc_answers_key_is_none_without_rows_to_verify() {
+        let mut current = older_lockfile("libc-nokey-native", "libc-nokey-pure");
+        current.metadata.lockfile_version = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
+        assert_eq!(current.libc_answers_key(), None);
+
+        let mut pure_only = older_lockfile("libc-nokey-other", "libc-nokey-pure-2");
+        pure_only.packages.retain(|package| package.os.is_empty());
+        assert_eq!(pure_only.libc_answers_key(), None);
+    }
+
+    #[test]
+    fn an_answer_for_one_artifact_leaves_another_artifact_of_the_same_version_unverified() {
+        let native = "libc-artifact-native";
+        let answered_integrity = format!("sha512-{}==", "A".repeat(86));
+        let other_integrity = format!("sha512-{}==", "Q".repeat(86));
+        let answered = with_native_integrity(
+            older_lockfile(native, "libc-artifact-pure"),
+            native,
+            &answered_integrity,
+        );
+        let other = with_native_integrity(
+            older_lockfile(native, "libc-artifact-pure"),
+            native,
+            &other_integrity,
+        );
+        verify_artifact(native, Some(&answered_integrity), &["musl"]);
+
+        let answered = Lockfile::from_toml(&answered.to_toml().unwrap()).unwrap();
+        let other = Lockfile::from_toml(&other.to_toml().unwrap()).unwrap();
+
+        assert_eq!(row(&answered, native).libc, ["musl"]);
+        assert!(row(&other, native).libc.is_empty());
+        assert_eq!(
+            other
+                .libc_verification_candidates()
+                .iter()
+                .map(|candidate| candidate.integrity.as_deref())
+                .collect::<Vec<_>>(),
+            [Some(other_integrity.as_str())]
+        );
+        assert!(!other.libc_verification_complete());
     }
 
     #[test]

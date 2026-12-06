@@ -2675,17 +2675,25 @@ pub async fn run_install_filtered_add(
         Ok(completion)
     };
     let completion = if requires_workspace_lockfile {
-        workspace_lockfile::scope_workspace_mutation(
-            &workspace_root_for_config,
-            &member_install_roots,
-            mutation,
+        super::scope_lockfile_libc_verification(
+            client,
+            json_output,
+            workspace_lockfile::scope_workspace_mutation(
+                &workspace_root_for_config,
+                &member_install_roots,
+                mutation,
+            ),
         )
         .await?
     } else {
-        workspace_lockfile::scope_workspace_mutation_if_present(
-            &workspace_root_for_config,
-            &member_install_roots,
-            mutation,
+        super::scope_lockfile_libc_verification(
+            client,
+            json_output,
+            workspace_lockfile::scope_workspace_mutation_if_present(
+                &workspace_root_for_config,
+                &member_install_roots,
+                mutation,
+            ),
         )
         .await?
     };

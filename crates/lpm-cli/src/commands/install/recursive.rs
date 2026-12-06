@@ -240,6 +240,7 @@ pub(crate) async fn run_recursive_workspace_install(
         }
         let validation_ms = duration_ms(validation_started.elapsed());
 
+        super::lockfile_libc::reset_report();
         if !options.offline {
             let member_lockfiles: Vec<PathBuf> = legacy_importers
                 .iter()

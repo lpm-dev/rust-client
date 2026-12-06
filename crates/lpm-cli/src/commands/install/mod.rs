@@ -986,15 +986,13 @@ pub(crate) async fn run_with_options_with_lpm_root(
             match report {
                 Some(mut report) => {
                     attach_dependency_skills(&mut report, &reconciled);
-                    lockfile_libc::attach_to_report(&mut report);
                     report_capture::emit_install_json(&report);
                 }
                 None if !json_output => crate::dependency_skills::print_report(&reconciled),
                 None => {}
             }
         }
-    } else if let Some(mut report) = report {
-        lockfile_libc::attach_to_report(&mut report);
+    } else if let Some(report) = report {
         report_capture::emit_install_json(&report);
     }
     result
@@ -1177,15 +1175,8 @@ async fn run_install_pipeline(
     // Acquired via the async helper so a contended lock doesn't block
     // the tokio reactor; the held handle lives for the lifetime of
     // the inner future and releases when the future returns.
-    verify_lockfile_libc_for_install(
-        &transaction_root,
-        client,
-        preloaded_route_table.as_ref(),
-        offline,
-        json_output,
-    )
-    .await;
     let store_lock_path = lpm_root.store_lock();
+    let verification_route_table = preloaded_route_table.clone();
     let released_firewall_bypasses = OPEN_RELEASES.open();
     // Declared before the install so it reports after the install, and the
     // streaming check it owns, are dropped.
@@ -1237,33 +1228,34 @@ async fn run_install_pipeline(
             &lpm_root,
         )),
     );
-    crate::trust_snapshot::scope_install(workspace_lockfile::scope_member_install(
-        project_dir,
-        install,
-    ))
+    // The transaction verifies the libc rows of the lockfiles it loads, under
+    // its lock and before its coordinator snapshots them.
+    lockfile_libc::scope_verification(
+        client,
+        verification_route_table.as_ref(),
+        offline,
+        json_output,
+        crate::trust_snapshot::scope_install(workspace_lockfile::scope_member_install(
+            project_dir,
+            install,
+        )),
+    )
     .await
 }
 
-/// Runs before the install takes its workspace transaction, whose coordinator
-/// snapshots the lockfile, so every read of an older lockfile already sees the
-/// verified `libc` of its Linux native rows.
-async fn verify_lockfile_libc_for_install(
-    transaction_root: &Path,
+/// Adds what the command's libc verification found to its JSON `report`.
+pub(crate) fn attach_lockfile_libc_report(report: &mut serde_json::Value) {
+    lockfile_libc::attach_to_report(report);
+}
+
+/// Run a workspace mutation that installs, so its transaction verifies the
+/// libc rows of the lockfiles it loads before loading them.
+pub(crate) async fn scope_lockfile_libc_verification<F: std::future::Future>(
     client: &RegistryClient,
-    route_table: Option<&RouteTable>,
-    offline: bool,
     json_output: bool,
-) {
-    if !offline {
-        lockfile_libc::verify_lockfile_libc_before_install(
-            transaction_root,
-            &[],
-            client,
-            route_table,
-            json_output,
-        )
-        .await;
-    }
+    future: F,
+) -> F::Output {
+    lockfile_libc::scope_verification(client, None, false, json_output, future).await
 }
 
 /// The versions past a block that an install's streaming firewall check has

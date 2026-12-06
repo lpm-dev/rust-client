@@ -2216,6 +2216,21 @@ pub(crate) fn release_age_freshness_key(
     ))
 }
 
+/// The libc answers the recorded tree was built with, from its `c:` line.
+pub(crate) fn parse_libc_answers_line(content: &str) -> Option<&str> {
+    let mut found = None;
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("c:") else {
+            continue;
+        };
+        if found.is_some() || rest.is_empty() {
+            return None;
+        }
+        found = Some(rest);
+    }
+    found
+}
+
 pub(crate) fn parse_release_age_policy_line(content: &str) -> Option<&str> {
     let mut found = None;
     for line in content.lines() {
@@ -2253,6 +2268,7 @@ pub(crate) fn write_install_hash_with_integrity_platform_and_dependency_engine(
                 crate::source_analysis_config::DEFAULT_SECURITY_ANALYSIS_POLICY,
             sync_noop_proof: None,
             release_age_policy_key: None,
+            libc_answers_key: None,
             mtime_policy: InstallHashMtimePolicy::StatFromDisk,
         },
     )
@@ -2311,6 +2327,9 @@ pub(crate) struct KnownInstallHashRuntimeState<'a> {
     pub(crate) security_analysis_policy: SecurityAnalysisPolicy,
     pub(crate) sync_noop_proof: Option<&'a SyncNoopLockfileProofInput>,
     pub(crate) release_age_policy_key: Option<&'a str>,
+    /// [`lpm_lockfile::Lockfile::libc_answers_key`] for the lockfile the
+    /// tree was built from.
+    pub(crate) libc_answers_key: Option<&'a str>,
 }
 
 #[cfg_attr(not(test), expect(dead_code, reason = "used by sync_noop unit tests"))]
@@ -2359,6 +2378,7 @@ pub(crate) fn write_install_hash_with_known_runtime_state_and_mtime_policy(
             security_analysis_policy: runtime_state.security_analysis_policy,
             sync_noop_proof: runtime_state.sync_noop_proof,
             release_age_policy_key: runtime_state.release_age_policy_key,
+            libc_answers_key: runtime_state.libc_answers_key,
             mtime_policy,
         },
     )
@@ -2370,6 +2390,7 @@ struct InstallHashWriteMetadata<'a> {
     security_analysis_policy: SecurityAnalysisPolicy,
     sync_noop_proof: Option<&'a SyncNoopLockfileProofInput>,
     release_age_policy_key: Option<&'a str>,
+    libc_answers_key: Option<&'a str>,
     mtime_policy: InstallHashMtimePolicy,
 }
 
@@ -2446,6 +2467,11 @@ fn write_install_hash_with_metadata(
     if let Some(release_age_policy_key) = metadata.release_age_policy_key {
         content.push_str("g:");
         content.push_str(release_age_policy_key);
+        content.push('\n');
+    }
+    if let Some(libc_answers_key) = metadata.libc_answers_key {
+        content.push_str("c:");
+        content.push_str(libc_answers_key);
         content.push('\n');
     }
     write_state_file_owner_only(&hash_dir.join("install-hash"), content.as_bytes())?;
@@ -5242,6 +5268,7 @@ mod tests {
                 security_analysis_policy: hash_context.security_analysis_policy,
                 sync_noop_proof: None,
                 release_age_policy_key: None,
+                libc_answers_key: None,
             },
         )
         .unwrap();
@@ -5397,6 +5424,7 @@ mod tests {
                 security_analysis_policy: hash_context.security_analysis_policy,
                 sync_noop_proof: None,
                 release_age_policy_key: None,
+                libc_answers_key: None,
             },
             InstallHashMtimePolicy::Verified {
                 pkg_stamp,
