@@ -4871,7 +4871,7 @@ async fn ranges_requested(
 }
 
 #[tokio::test]
-async fn release_times_listing_version_reads_the_time_map_from_a_32_kib_suffix() {
+async fn release_times_listing_version_reads_the_time_map_from_a_64_kib_suffix() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer};
 
@@ -4897,7 +4897,7 @@ async fn release_times_listing_version_reads_the_time_map_from_a_32_kib_suffix()
     assert_eq!(listing.time["1.0.0"], "2025-01-01T00:00:00.000Z");
     assert_eq!(
         ranges_requested(&server, "/listed").await,
-        [Some("bytes=-32768".to_owned())]
+        [Some("bytes=-65536".to_owned())]
     );
 
     client.flush_pending_cache_writes().await;
@@ -4917,7 +4917,7 @@ async fn release_times_listing_version_reads_the_time_map_from_a_32_kib_suffix()
 }
 
 #[tokio::test]
-async fn release_times_listing_version_reads_a_wider_suffix_when_the_time_map_begins_earlier() {
+async fn release_times_listing_version_widens_the_suffix_until_it_reaches_the_time_map() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer};
 
@@ -4925,7 +4925,7 @@ async fn release_times_listing_version_reads_a_wider_suffix_when_the_time_map_be
     Mock::given(method("GET"))
         .and(path("/long-readme"))
         .respond_with(FullPackumentSuffixRanges {
-            document: full_packument_with_time("long-readme", 40 * 1024),
+            document: full_packument_with_time("long-readme", 300 * 1024),
         })
         .mount(&server)
         .await;
@@ -4941,10 +4941,11 @@ async fn release_times_listing_version_reads_a_wider_suffix_when_the_time_map_be
     assert_eq!(
         ranges_requested(&server, "/long-readme").await,
         [
-            Some("bytes=-32768".to_owned()),
-            Some("bytes=-524288".to_owned())
+            Some("bytes=-65536".to_owned()),
+            Some("bytes=-262144".to_owned()),
+            Some("bytes=-1048576".to_owned())
         ],
-        "a wider suffix, not the whole document, follows a suffix that ended inside the README"
+        "wider suffixes, not the whole document, follow suffixes that ended inside the README"
     );
 }
 
@@ -4971,6 +4972,11 @@ async fn release_times_listing_version_proves_nothing_for_a_version_the_time_map
             .await
             .is_none(),
         "a packument that doesn't list the version can't date it"
+    );
+    assert_eq!(
+        ranges_requested(&server, "/older-copy").await,
+        [Some("bytes=-65536".to_owned())],
+        "the verified map settles it: no wider suffix, no whole document"
     );
 }
 
@@ -5000,4 +5006,136 @@ async fn release_times_listing_version_reads_the_whole_document_when_the_registr
 
     assert_eq!(listing.time["1.0.0"], "2025-01-01T00:00:00.000Z");
     server.verify().await;
+}
+
+#[tokio::test]
+async fn release_times_listing_version_refuses_a_whole_document_naming_another_package() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/asked-for"))
+        .respond_with(FullPackumentSuffixRanges {
+            // Shorter than the first suffix, so the 206 holds the whole document.
+            document: br#"{"name":"served-instead","versions":{},"time":{"modified":"2025-01-01T00:00:00.000Z","1.0.0":"2025-01-01T00:00:00.000Z"}}"#.to_vec(),
+        })
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    assert!(
+        client
+            .npm_release_times_listing_version("asked-for", "1.0.0")
+            .await
+            .is_none(),
+        "another package's time map can't date this one"
+    );
+    assert_eq!(
+        ranges_requested(&server, "/asked-for").await,
+        [Some("bytes=-65536".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn release_times_listing_version_proves_nothing_with_an_unparseable_release_time() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    let document = String::from_utf8(full_packument_with_time("odd-time", 1024))
+        .unwrap()
+        .replace(
+            r#""1.0.0":"2025-01-01T00:00:00.000Z""#,
+            r#""1.0.0":"last tuesday""#,
+        );
+    Mock::given(method("GET"))
+        .and(path("/odd-time"))
+        .respond_with(FullPackumentSuffixRanges {
+            document: document.into_bytes(),
+        })
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    assert!(
+        client
+            .npm_release_times_listing_version("odd-time", "1.0.0")
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn release_times_listing_version_leaves_a_map_beyond_the_widest_suffix_to_the_history() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/huge-readme"))
+        .respond_with(FullPackumentSuffixRanges {
+            document: full_packument_with_time("huge-readme", 1100 * 1024),
+        })
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    assert!(
+        client
+            .npm_release_times_listing_version("huge-readme", "1.0.0")
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        ranges_requested(&server, "/huge-readme").await,
+        [
+            Some("bytes=-65536".to_owned()),
+            Some("bytes=-262144".to_owned()),
+            Some("bytes=-1048576".to_owned())
+        ],
+        "the package's history, not the whole packument, follows the widest suffix"
+    );
+}
+
+#[tokio::test]
+async fn release_times_listing_version_answers_other_pins_of_the_package_from_one_read() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    let document = String::from_utf8(full_packument_with_time("two-pins", 1024))
+        .unwrap()
+        .replace(
+            r#""1.0.0":"2025-01-01T00:00:00.000Z"}"#,
+            r#""1.0.0":"2025-01-01T00:00:00.000Z","2.0.0":"2025-02-01T00:00:00.000Z"}"#,
+        );
+    Mock::given(method("GET"))
+        .and(path("/two-pins"))
+        .respond_with(FullPackumentSuffixRanges {
+            document: document.into_bytes(),
+        })
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()));
+
+    for version in ["1.0.0", "2.0.0"] {
+        assert!(
+            client
+                .npm_release_times_listing_version("two-pins", version)
+                .await
+                .is_some(),
+            "{version}"
+        );
+    }
+    assert_eq!(ranges_requested(&server, "/two-pins").await.len(), 1);
 }

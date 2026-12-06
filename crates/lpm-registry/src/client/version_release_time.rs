@@ -13,35 +13,29 @@ use super::metadata::SuffixRangeStrategy;
 use crate::types::ReleaseTimeMetadata;
 use std::sync::Arc;
 
-/// Most packuments' `time` maps begin within 32 KiB of their end; those of
-/// packages with thousands of versions, within a few hundred.
-const FIRST_SUFFIX_BYTES: usize = 32 * 1024;
-const WIDER_SUFFIX_BYTES: usize = 512 * 1024;
-
 impl RegistryClient {
     /// The release times of public npm package `name`, read anonymously from
-    /// the `time` map of its full packument, when that map lists `version`;
-    /// None when it doesn't or can't be read.
+    /// the `time` map of its full packument, when that map lists `version`
+    /// with an RFC 3339 time; None when it doesn't or can't be read.
     ///
-    /// Reads a 32 KiB suffix, then a 512 KiB one when the first ended before
-    /// the map began, then the whole document. A cached map counts only when
-    /// it lists `version`.
+    /// Reads a 64 KiB suffix, then 256 KiB and 1 MiB ones while a suffix
+    /// starts after the map begins; never the whole document unless the
+    /// registry ignores the range and sends it. A verified map that omits
+    /// `version` ends the lookup, and a cached map counts only when it lists
+    /// `version`.
     pub async fn npm_release_times_listing_version(
         &self,
         name: &str,
         version: &str,
     ) -> Option<Arc<ReleaseTimeMetadata>> {
-        let required_versions = [version];
+        let versions = [version];
         let listing = self
             .get_npm_release_times_direct_full_inner_with_strategy(
                 name,
                 true,
                 None,
-                Some(SuffixRangeStrategy::ForRequestedVersions {
-                    expected_modified: None,
-                    required_versions: &required_versions,
-                    range_bytes: FIRST_SUFFIX_BYTES,
-                    wider_range_bytes: Some(WIDER_SUFFIX_BYTES),
+                Some(SuffixRangeStrategy::ListingVersions {
+                    versions: &versions,
                 }),
             )
             .await
@@ -49,10 +43,13 @@ impl RegistryClient {
             .map(|timed| timed.metadata)
             .filter(|metadata| {
                 metadata.matches_package(name)
-                    && metadata
-                        .time
-                        .get(version)
-                        .is_some_and(|published| !published.is_empty())
+                    && metadata.time.get(version).is_some_and(|published| {
+                        time::OffsetDateTime::parse(
+                            published,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .is_ok()
+                    })
             });
         crate::timing::record_exact_release_time_lookup(listing.is_some());
         listing

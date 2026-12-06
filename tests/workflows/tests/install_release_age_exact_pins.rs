@@ -109,38 +109,38 @@ async fn version_document_requests(mock: &MockRegistry, name: &str) -> usize {
         .count()
 }
 
-/// What one install asked the registry for one package: its packument reads
-/// as in [`packument_requests`] and its version document reads.
+/// What one install asked the registry for one package.
 struct ExpectedReads {
     name: &'static str,
-    packument: (usize, usize, usize),
+    /// Whether its exact pin proved its release time from the full packument:
+    /// two suffix reads (the README pushes `time` past the first) when the
+    /// registry answers ranges, one whole-document answer when it doesn't.
+    proven: bool,
+    abbreviated: usize,
     version_documents: usize,
 }
 
 /// Install `PARENT` under `release_age_policy`, once from a registry that
 /// answers suffix ranges and once from one that ignores them, and check that
-/// each install read `expected`. Pins that read one ranged full packument
-/// prove their release time from its `time` map, either way.
+/// each install read `expected`.
 async fn assert_release_age_proven_from_release_times(
     release_age_policy: &str,
     expected: &[ExpectedReads],
 ) {
-    let proven = expected
-        .iter()
-        .filter(|reads| reads.packument.0 > 0)
-        .count();
+    let proven = expected.iter().filter(|reads| reads.proven).count();
     let mock = MockRegistry::start().await;
     let mut lockfiles = Vec::with_capacity(2);
-    for ranges in [PackumentRanges::Suffix, PackumentRanges::Ignored] {
+    for (ranges, proof_reads) in [(PackumentRanges::Suffix, 2), (PackumentRanges::Ignored, 1)] {
         mock.server().reset().await;
         mount_pinned_pair(&mock, PUBLISHED_LONG_AGO, ranges).await;
         let project = pinned_project(release_age_policy);
         let timing = version_documents_timing(&install(&project, &mock));
 
         for reads in expected {
+            let full_reads = if reads.proven { proof_reads } else { 0 };
             assert_eq!(
                 packument_requests(&mock, reads.name).await,
-                reads.packument,
+                (full_reads, 0, reads.abbreviated),
                 "{ranges:?}, {}: packument reads (full ranged, full whole, abbreviated)",
                 reads.name
             );
@@ -173,24 +173,26 @@ async fn assert_release_age_proven_from_release_times(
     }
     assert_eq!(
         lockfiles[0], lockfiles[1],
-        "a suffix and a whole document prove the same release times"
+        "suffixes and a whole document prove the same release times"
     );
 }
 
 #[tokio::test]
-async fn direct_release_age_exact_pin_reads_its_version_document_and_a_suffix_of_its_packument() {
+async fn direct_release_age_exact_pin_reads_its_version_document_and_suffixes_of_its_packument() {
     assert_release_age_proven_from_release_times(
         "direct",
         &[
             ExpectedReads {
                 name: PARENT,
-                packument: (1, 0, 0),
+                proven: true,
+                abbreviated: 0,
                 version_documents: 1,
             },
             // Outside the direct policy's scope.
             ExpectedReads {
                 name: CHILD,
-                packument: (0, 0, 0),
+                proven: false,
+                abbreviated: 0,
                 version_documents: 1,
             },
         ],
@@ -199,20 +201,22 @@ async fn direct_release_age_exact_pin_reads_its_version_document_and_a_suffix_of
 }
 
 #[tokio::test]
-async fn strict_release_age_exact_pins_never_download_a_package_history() {
+async fn strict_release_age_proves_the_direct_exact_pin_from_its_release_time() {
     assert_release_age_proven_from_release_times(
         "strict",
         &[
             ExpectedReads {
                 name: PARENT,
-                packument: (1, 0, 0),
+                proven: true,
+                abbreviated: 0,
                 version_documents: 1,
             },
             // The root edge's whole-tree release-age check reads the child's
             // abbreviated packument, whose `modified` proves its age.
             ExpectedReads {
                 name: CHILD,
-                packument: (0, 0, 1),
+                proven: false,
+                abbreviated: 1,
                 version_documents: 0,
             },
         ],
@@ -246,8 +250,8 @@ async fn release_age_blocks_an_exact_pin_whose_listed_release_time_is_inside_the
     );
     assert_eq!(
         packument_requests(&mock, PARENT).await,
-        (1, 0, 0),
-        "the release time that blocks the pin comes from one suffix read"
+        (2, 0, 0),
+        "the release time that blocks the pin comes from suffix reads"
     );
     assert!(!project.path().join("node_modules").join(PARENT).exists());
 }

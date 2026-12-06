@@ -3421,9 +3421,10 @@ impl MockRegistry {
     /// Serve every npm document of `metadata`'s package the way
     /// registry.npmjs.org does: the abbreviated packument without `time` and
     /// ending with the top-level `modified`; the full packument with `time`
-    /// (`created`, `modified` and each version's) after `versions` and a
-    /// README after that, answering suffix ranges as `ranges` says; and one
-    /// version document per version.
+    /// (`created`, `modified` and each version's) after `versions` and an
+    /// 80 KiB README after that, so a 64 KiB suffix starts past `time`,
+    /// answering suffix ranges as `ranges` says; and one version document per
+    /// version.
     pub async fn with_npm_package_documents(
         &self,
         metadata: &serde_json::Value,
@@ -3460,8 +3461,9 @@ impl MockRegistry {
         let full = json_object_with_trailing_members(
             &members,
             &format!(
-                ",\"time\":{},\"readme\":\"# {name}\",\"readmeFilename\":\"README.md\"",
-                serde_json::Value::Object(time)
+                ",\"time\":{},\"readme\":\"# {name}\\n{}\",\"readmeFilename\":\"README.md\"",
+                serde_json::Value::Object(time),
+                "r".repeat(80 * 1024),
             ),
         );
         let full_mock = Mock::given(method("GET"))

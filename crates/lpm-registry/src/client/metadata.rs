@@ -23,15 +23,26 @@ pub(super) enum SuffixRangeStrategy<'a> {
         expected_modified: Option<&'a str>,
         required_versions: &'a [&'a str],
         range_bytes: usize,
-        /// Tried once when `range_bytes` ended before the `time` map began.
-        wider_range_bytes: Option<usize>,
+    },
+    /// The release times of the pinned `versions`, for the release-age
+    /// policy: suffixes widen until one holds the top-level `time` map, a map
+    /// that omits a version settles the lookup, and the whole document is
+    /// read only when the registry sends it unasked.
+    ListingVersions {
+        versions: &'a [&'a str],
     },
 }
 
+/// Suffix sizes for [`SuffixRangeStrategy::ListingVersions`]: most `time` maps
+/// begin within 64 KiB of the packument's end, those of packages with
+/// thousands of versions within 256 KiB, with room to grow before 1 MiB.
+const LISTING_VERSIONS_RANGE_BYTES: usize = 64 * 1024;
+const LISTING_VERSIONS_WIDER_RANGE_BYTES: &[usize] = &[256 * 1024, 1024 * 1024];
+
 impl<'a> SuffixRangeStrategy<'a> {
-    /// The suffix to read first, and the wider one to read when the first
-    /// ended inside the document before its `time` map.
-    fn range_bytes(&self) -> Option<(usize, Option<usize>)> {
+    /// The suffix to read first, and the wider ones to read in turn while a
+    /// suffix starts after the document's `time` map begins.
+    fn range_bytes(&self) -> Option<(usize, &'static [usize])> {
         match *self {
             Self::FromAbbreviated(hint) => (hint.known_versions.len()
                 >= super::release_time_stream::SUFFIX_RANGE_MIN_VERSIONS)
@@ -40,20 +51,18 @@ impl<'a> SuffixRangeStrategy<'a> {
                         super::release_time_stream::compute_suffix_range_bytes(
                             hint.known_versions.len(),
                         ),
-                        None,
+                        &[][..],
                     )
                 }),
             Self::ForRequestedVersions {
                 required_versions,
                 range_bytes,
-                wider_range_bytes,
                 ..
-            } => (!required_versions.is_empty()).then(|| {
-                (
-                    range_bytes,
-                    wider_range_bytes.filter(|wider| *wider > range_bytes),
-                )
-            }),
+            } => (!required_versions.is_empty()).then_some((range_bytes, &[][..])),
+            Self::ListingVersions { versions } => (!versions.is_empty()).then_some((
+                LISTING_VERSIONS_RANGE_BYTES,
+                LISTING_VERSIONS_WIDER_RANGE_BYTES,
+            )),
         }
     }
 
@@ -63,6 +72,7 @@ impl<'a> SuffixRangeStrategy<'a> {
             Self::ForRequestedVersions {
                 expected_modified, ..
             } => expected_modified,
+            Self::ListingVersions { .. } => None,
         }
     }
 
@@ -72,7 +82,27 @@ impl<'a> SuffixRangeStrategy<'a> {
             Self::ForRequestedVersions {
                 required_versions, ..
             } => required_versions,
+            Self::ListingVersions { versions } => versions,
         }
+    }
+
+    /// Whether a verified `time` map that omits a required version answers
+    /// the lookup, instead of sending it on to the whole document.
+    fn settled_by_any_verified_map(&self) -> bool {
+        matches!(self, Self::ListingVersions { .. })
+    }
+
+    /// Whether the whole document is requested when no suffix answered. A
+    /// version lookup has a cheaper fallback in the package's history.
+    fn requests_whole_document(&self) -> bool {
+        !matches!(self, Self::ListingVersions { .. })
+    }
+
+    /// Whether a suffix's answer is on disk before the lookup returns. Each
+    /// pinned version of a package runs its own lookup, and without a command
+    /// memory cache the next one finds the first one's answer only there.
+    fn writes_answer_before_returning(&self) -> bool {
+        matches!(self, Self::ListingVersions { .. })
     }
 }
 
@@ -569,7 +599,7 @@ fn version_doc_has_immutable_dist(name: &str, version: &str, metadata: &PackageM
 }
 
 impl RegistryClient {
-    pub(super) fn metadata_cache_key_for_origin(
+    fn metadata_cache_key_for_origin(
         &self,
         namespace: &str,
         registry_url: &str,
@@ -953,7 +983,7 @@ impl RegistryClient {
         name = "metadata_request",
         skip_all
     )]
-    pub(super) async fn send_policy_metadata_request_on_lane(
+    async fn send_policy_metadata_request_on_lane(
         &self,
         request_builder: reqwest::RequestBuilder,
         lane: usize,
@@ -4053,8 +4083,12 @@ impl RegistryClient {
         // into ~35 ms tail reads. Any mismatch or non-206 falls back cleanly.
         let mut full_response_override: Option<reqwest::Response> = None;
         if let Some(strategy) = suffix_strategy
-            && let Some((first_range_bytes, mut wider_range_bytes)) = strategy.range_bytes()
+            && let Some((first_range_bytes, wider_range_bytes)) = strategy.range_bytes()
         {
+            let mut wider_range_bytes = wider_range_bytes
+                .iter()
+                .copied()
+                .filter(|wider| *wider > first_range_bytes);
             let mut next_range_bytes = Some(first_range_bytes);
             while let Some(range_bytes) = next_range_bytes.take() {
                 let suffix_req = self
@@ -4129,16 +4163,31 @@ impl RegistryClient {
                                     timings.body_read_ms = timings
                                         .body_read_ms
                                         .saturating_add(body_start.elapsed().as_millis());
-                                    timings.body_bytes = suffix_bytes.len() as u64;
+                                    timings.body_bytes = timings
+                                        .body_bytes
+                                        .saturating_add(suffix_bytes.len() as u64);
                                     if suffix_bytes.len() as u64 == expected_len {
                                         let parse_start = std::time::Instant::now();
-                                        let extracted = super::release_time_stream::extract_verified_time_from_packument_suffix_with_optional_modified(
+                                        let extracted = super::release_time_stream::verified_time_map_from_packument_suffix(
                                             &suffix_bytes,
                                             start == 0,
                                             strategy.expected_modified(),
-                                            strategy.required_versions(),
-                                        );
-                                        timings.json_decode_ms = parse_start.elapsed().as_millis();
+                                        )
+                                        .filter(|time| {
+                                            (strategy.settled_by_any_verified_map()
+                                                || super::release_time_stream::time_map_lists(
+                                                    time,
+                                                    strategy.required_versions(),
+                                                ))
+                                                && (start != 0
+                                                    || super::release_time_stream::whole_packument_names(
+                                                        &suffix_bytes,
+                                                        name,
+                                                    ))
+                                        });
+                                        timings.json_decode_ms = timings
+                                            .json_decode_ms
+                                            .saturating_add(parse_start.elapsed().as_millis());
                                         if let Some(time) = extracted {
                                             let metadata = ReleaseTimeMetadata {
                                                 name: Some(name.to_string()),
@@ -4146,12 +4195,30 @@ impl RegistryClient {
                                                 versions: None,
                                             };
                                             let cache_write_start = std::time::Instant::now();
-                                            self.write_metadata_cache_with_directive(
-                                                &cache_key,
-                                                &metadata,
-                                                etag.as_deref(),
-                                                cache_directive,
-                                            );
+                                            let metadata =
+                                                if strategy.writes_answer_before_returning() {
+                                                    match self
+                                                        .write_metadata_cache_entry_async(
+                                                            &cache_key,
+                                                            metadata,
+                                                            etag.as_deref(),
+                                                            cache_directive,
+                                                            None,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok((metadata, _written)) => metadata,
+                                                        Err(error) => return finish!(Err(error)),
+                                                    }
+                                                } else {
+                                                    self.write_metadata_cache_with_directive(
+                                                        &cache_key,
+                                                        &metadata,
+                                                        etag.as_deref(),
+                                                        cache_directive,
+                                                    );
+                                                    metadata
+                                                };
                                             timings.cache_write_dispatch_ms =
                                                 cache_write_start.elapsed().as_millis();
                                             let metadata = Arc::new(metadata);
@@ -4172,7 +4239,7 @@ impl RegistryClient {
                             }
                         }
                         if parsed_range.is_some_and(|(start, _, _)| start > 0)
-                            && let Some(wider) = wider_range_bytes.take()
+                            && let Some(wider) = wider_range_bytes.next()
                         {
                             next_range_bytes = Some(wider);
                             continue;
@@ -4213,6 +4280,10 @@ impl RegistryClient {
 
         let mut response = if let Some(resp) = full_response_override {
             resp
+        } else if suffix_strategy.is_some_and(|strategy| !strategy.requests_whole_document()) {
+            return finish!(Err(LpmError::Registry(format!(
+                "no packument suffix held the release times of '{name}'"
+            ))));
         } else {
             let req = self
                 .http
@@ -4294,9 +4365,13 @@ impl RegistryClient {
                 Ok(parsed) => parsed,
                 Err(err) => return finish!(Err(err)),
             };
-        timings.body_read_ms = body_timings.body_read_ms;
-        timings.json_decode_ms = body_timings.json_parse_ms;
-        timings.body_bytes = body_timings.body_bytes;
+        timings.body_read_ms = timings
+            .body_read_ms
+            .saturating_add(body_timings.body_read_ms);
+        timings.json_decode_ms = timings
+            .json_decode_ms
+            .saturating_add(body_timings.json_parse_ms);
+        timings.body_bytes = timings.body_bytes.saturating_add(body_timings.body_bytes);
         let metadata = match Self::validate_full_packument_release_time_metadata(name, metadata) {
             Ok(metadata) => metadata,
             Err(err) => return finish!(Err(err)),
@@ -4841,7 +4916,6 @@ impl RegistryClient {
                         expected_modified: expected_modified.as_deref(),
                         required_versions: &required_versions,
                         range_bytes: super::release_time_stream::SUFFIX_RANGE_MAX_BYTES,
-                        wider_range_bytes: None,
                     }),
                 )
                 .await

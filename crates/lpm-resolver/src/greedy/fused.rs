@@ -1,10 +1,10 @@
 use super::edge::process_edge_with_preferred;
 use super::manifest::{
-    ExactMetadataFetchOutcome, FetchResult, FetchedMetadata, MetadataFetchCompletion,
-    MetadataFetchKey, cached_manifest_from_importer_or_facts, complete_metadata_fetch,
-    ensure_policy_metadata_for_cached_manifest, exact_document_lane_eligible,
-    exact_metadata_fast_path_eligible, fetch_metadata_for_resolver_with_permit,
-    fetch_metadata_for_resolver_with_permit_and_exact,
+    ExactLaneOptions, ExactMetadataFetchOutcome, FetchResult, FetchedMetadata,
+    MetadataFetchCompletion, MetadataFetchKey, cached_manifest_from_importer_or_facts,
+    complete_metadata_fetch, ensure_policy_metadata_for_cached_manifest,
+    exact_document_lane_eligible, exact_metadata_fast_path_eligible,
+    fetch_metadata_for_resolver_with_permit, fetch_metadata_for_resolver_with_permit_and_exact,
     fetch_metadata_for_resolver_with_trace_detail, fetch_preferred_metadata_for_resolver,
     fetch_preferred_prefetch_metadata_for_resolver, hydrate_cached_manifest_for_edge,
     parse_borrowed_fetched_metadata, parse_cached_metadata_for_resolver, parse_fetched_metadata,
@@ -1043,8 +1043,11 @@ impl MetadataFetchScheduler {
                     &pending.canonical,
                     version,
                     &pending.policy,
-                    pending.include_speculation,
-                    pending.trace_metadata_fetches,
+                    ExactLaneOptions {
+                        include_speculation: pending.include_speculation,
+                        trace_metadata_fetches: pending.trace_metadata_fetches,
+                        policy_semaphore: Some(&policy_semaphore),
+                    },
                 )
                 .await
                 {
@@ -1465,8 +1468,11 @@ impl MetadataFetchScheduler {
                     &pending.canonical,
                     version,
                     &pending.policy,
-                    pending.include_speculation,
-                    pending.trace_metadata_fetches,
+                    ExactLaneOptions {
+                        include_speculation: pending.include_speculation,
+                        trace_metadata_fetches: pending.trace_metadata_fetches,
+                        policy_semaphore: Some(&policy_semaphore),
+                    },
                 )
                 .await
                 {
@@ -1747,6 +1753,31 @@ impl MetadataFetchScheduler {
             && self.pending_exact_documents.is_empty()
             && self.ready.is_empty()
             && self.promoted_prefetches.is_empty()
+    }
+}
+
+/// A metadata permit, counting the wait in `telemetry` when none is free.
+async fn acquire_metadata_permit(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    telemetry: &MetadataFetchTelemetry,
+) -> tokio::sync::OwnedSemaphorePermit {
+    match Arc::clone(semaphore).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(tokio::sync::TryAcquireError::NoPermits) => {
+            telemetry
+                .semaphore_wait_count
+                .fetch_add(1, Ordering::Relaxed);
+            let wait_start = Instant::now();
+            let permit = Arc::clone(semaphore)
+                .acquire_owned()
+                .await
+                .expect("metadata semaphore must outlive the resolver");
+            telemetry.record_wait_duration(wait_start.elapsed());
+            permit
+        }
+        Err(tokio::sync::TryAcquireError::Closed) => {
+            panic!("metadata semaphore must outlive the resolver")
+        }
     }
 }
 
@@ -2288,8 +2319,11 @@ mod metadata_fetch_scheduler_tests {
             &CanonicalKey::npm("exact-dep"),
             "1.2.3",
             &policy,
-            false,
-            false,
+            ExactLaneOptions {
+                include_speculation: false,
+                trace_metadata_fetches: false,
+                policy_semaphore: None,
+            },
         )
         .await;
         assert!(matches!(cold_outcome, ExactMetadataFetchOutcome::Hit(_)));
@@ -5096,30 +5130,5 @@ mod metadata_timeline_bound_tests {
             "promoted plain demand must fall back to full packument instead of inheriting /latest prefetch failure",
         );
         assert!(fetched.info.version_view("1.0.0").is_some());
-    }
-}
-
-/// A metadata permit, counting the wait in `telemetry` when none is free.
-async fn acquire_metadata_permit(
-    semaphore: &Arc<tokio::sync::Semaphore>,
-    telemetry: &MetadataFetchTelemetry,
-) -> tokio::sync::OwnedSemaphorePermit {
-    match Arc::clone(semaphore).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(tokio::sync::TryAcquireError::NoPermits) => {
-            telemetry
-                .semaphore_wait_count
-                .fetch_add(1, Ordering::Relaxed);
-            let wait_start = Instant::now();
-            let permit = Arc::clone(semaphore)
-                .acquire_owned()
-                .await
-                .expect("metadata semaphore must outlive the resolver");
-            telemetry.record_wait_duration(wait_start.elapsed());
-            permit
-        }
-        Err(tokio::sync::TryAcquireError::Closed) => {
-            panic!("metadata semaphore must outlive the resolver")
-        }
     }
 }

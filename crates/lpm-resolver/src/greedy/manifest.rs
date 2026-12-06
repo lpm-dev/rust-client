@@ -809,6 +809,7 @@ pub(super) async fn fetch_exact_metadata_for_resolver_with_timings(
             include_speculation,
             prefer_history: false,
             trace_metadata_fetches: false,
+            policy_semaphore: None,
         },
     )
     .await?
@@ -838,15 +839,25 @@ pub(super) async fn fetch_exact_metadata_for_resolver_with_timings(
 )]
 enum ExactFetched {
     Metadata(FetchedMetadata, ExperimentalMetadataFetchTimings),
-    /// The release-age policy applies and nothing proved every version of the
-    /// package old enough; read the history as without the version document.
+    /// The release-age policy applies and no `time` map listing the pinned
+    /// version was found; read the history as without the version document.
     ReleaseAgeUnproven,
 }
 
-struct ExactMetadataFetchOptions {
+struct ExactMetadataFetchOptions<'a> {
     include_speculation: bool,
     prefer_history: bool,
     trace_metadata_fetches: bool,
+    policy_semaphore: Option<&'a Arc<tokio::sync::Semaphore>>,
+}
+
+/// How a metadata scheduler runs one exact-version fetch.
+pub(super) struct ExactLaneOptions<'a> {
+    pub(super) include_speculation: bool,
+    pub(super) trace_metadata_fetches: bool,
+    /// Held while the fetch reads the pin's release time, which is a whole
+    /// packument when the registry ignores ranges.
+    pub(super) policy_semaphore: Option<&'a Arc<tokio::sync::Semaphore>>,
 }
 
 async fn fetch_exact_metadata_with_source(
@@ -855,12 +866,13 @@ async fn fetch_exact_metadata_with_source(
     canonical: &CanonicalKey,
     version: &str,
     policy: &ResolverPolicy,
-    options: ExactMetadataFetchOptions,
+    options: ExactMetadataFetchOptions<'_>,
 ) -> Result<ExactFetched, ResolveError> {
     let ExactMetadataFetchOptions {
         include_speculation,
         prefer_history,
         trace_metadata_fetches,
+        policy_semaphore,
     } = options;
     let route = match canonical {
         CanonicalKey::Npm { name } => Some((name, route_table.route_for_package(name))),
@@ -911,7 +923,15 @@ async fn fetch_exact_metadata_with_source(
     // fetch is dropped unawaited.
     let ((raw, raw_fetch_elapsed), release_times) = if release_age_applies {
         tokio::pin!(version_document);
-        let listing = client.npm_release_times_listing_version(name, version);
+        let listing = async {
+            let _policy_permit = match policy_semaphore {
+                Some(semaphore) => Arc::clone(semaphore).acquire_owned().await.ok(),
+                None => None,
+            };
+            client
+                .npm_release_times_listing_version(name, version)
+                .await
+        };
         tokio::pin!(listing);
         let mut document = None;
         let release_times = loop {
@@ -1058,9 +1078,10 @@ pub(super) fn exact_document_lane_eligible(
 pub(super) enum ExactMetadataFetchOutcome {
     Hit(FetchedMetadata),
     Fallback,
-    /// The release-age policy applies and nothing proved every version old
-    /// enough: fetch the history with the exact version as a hint, under the
-    /// metadata and policy permits, as for a package without the version document.
+    /// The release-age policy applies and no `time` map listing the pinned
+    /// version was found: fetch the history with the exact version as a hint,
+    /// under the metadata and policy permits, as for a package without the
+    /// version document.
     ReleaseAgeUnproven,
     /// LPM Firewall refused the version; the packument would only be refused
     /// or name nothing better, so the refusal is the answer.
@@ -1073,9 +1094,13 @@ pub(super) async fn try_fetch_exact_metadata_for_resolver(
     canonical: &CanonicalKey,
     version: &str,
     policy: &ResolverPolicy,
-    include_speculation: bool,
-    trace_metadata_fetches: bool,
+    options: ExactLaneOptions<'_>,
 ) -> ExactMetadataFetchOutcome {
+    let ExactLaneOptions {
+        include_speculation,
+        trace_metadata_fetches,
+        policy_semaphore,
+    } = options;
     lpm_registry::timing::record_exact_document_attempt();
     match fetch_exact_metadata_with_source(
         client,
@@ -1087,6 +1112,7 @@ pub(super) async fn try_fetch_exact_metadata_for_resolver(
             include_speculation,
             prefer_history: false,
             trace_metadata_fetches,
+            policy_semaphore,
         },
     )
     .await
