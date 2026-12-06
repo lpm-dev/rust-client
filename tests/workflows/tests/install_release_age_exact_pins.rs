@@ -71,8 +71,8 @@ fn version_documents_timing(output: &std::process::Output) -> serde_json::Value 
         .clone()
 }
 
-/// The packument requests the registry saw for `name`: (abbreviated with a
-/// range, abbreviated without one, full).
+/// The packument requests the registry saw for `name`: (full with a range,
+/// full without one, abbreviated).
 async fn packument_requests(mock: &MockRegistry, name: &str) -> (usize, usize, usize) {
     let wanted = format!("/{name}");
     let requests = mock
@@ -90,9 +90,9 @@ async fn packument_requests(mock: &MockRegistry, name: &str) -> (usize, usize, u
             .get("accept")
             .and_then(|value| value.to_str().ok());
         match (accept, request.headers.contains_key("range")) {
-            (Some(ABBREVIATED), true) => counts.0 += 1,
-            (Some(ABBREVIATED), false) => counts.1 += 1,
-            _ => counts.2 += 1,
+            (Some(ABBREVIATED), _) => counts.2 += 1,
+            (_, true) => counts.0 += 1,
+            (_, false) => counts.1 += 1,
         }
     }
     counts
@@ -117,78 +117,69 @@ struct ExpectedReads {
     version_documents: usize,
 }
 
-/// Install `PARENT` under `release_age_policy` from a registry that answers
-/// suffix ranges and check `expected`, then from one that ignores them and
-/// check that the probes fell back without changing the lockfile.
-async fn assert_release_age_proven_from_packument_tails(
+/// Install `PARENT` under `release_age_policy`, once from a registry that
+/// answers suffix ranges and once from one that ignores them, and check that
+/// each install read `expected`. Pins that read one ranged full packument
+/// prove their release time from its `time` map, either way.
+async fn assert_release_age_proven_from_release_times(
     release_age_policy: &str,
     expected: &[ExpectedReads],
 ) {
-    let probed: Vec<&str> = expected
+    let proven = expected
         .iter()
         .filter(|reads| reads.packument.0 > 0)
-        .map(|reads| reads.name)
-        .collect();
+        .count();
     let mock = MockRegistry::start().await;
-    mount_pinned_pair(&mock, PUBLISHED_LONG_AGO, PackumentRanges::Suffix).await;
-    let ranged = pinned_project(release_age_policy);
-    let ranged_timing = version_documents_timing(&install(&ranged, &mock));
+    let mut lockfiles = Vec::with_capacity(2);
+    for ranges in [PackumentRanges::Suffix, PackumentRanges::Ignored] {
+        mock.server().reset().await;
+        mount_pinned_pair(&mock, PUBLISHED_LONG_AGO, ranges).await;
+        let project = pinned_project(release_age_policy);
+        let timing = version_documents_timing(&install(&project, &mock));
 
-    for reads in expected {
+        for reads in expected {
+            assert_eq!(
+                packument_requests(&mock, reads.name).await,
+                reads.packument,
+                "{ranges:?}, {}: packument reads (full ranged, full whole, abbreviated)",
+                reads.name
+            );
+            assert_eq!(
+                version_document_requests(&mock, reads.name).await,
+                reads.version_documents,
+                "{ranges:?}, {}: version document reads",
+                reads.name
+            );
+        }
+        assert_eq!(timing["policy_bypass_count"], 0, "{timing:#}");
         assert_eq!(
-            packument_requests(&mock, reads.name).await,
-            reads.packument,
-            "{}: packument reads (ranged, whole abbreviated, full)",
-            reads.name
+            timing["release_time"],
+            serde_json::json!({ "proven_count": proven, "unproven_count": 0 }),
         );
-        assert_eq!(
-            version_document_requests(&mock, reads.name).await,
-            reads.version_documents,
-            "{}: version document reads",
-            reads.name
-        );
-    }
-    assert_eq!(ranged_timing["policy_bypass_count"], 0, "{ranged_timing:#}");
-    assert_eq!(
-        ranged_timing["packument_modified"],
-        serde_json::json!({ "probe_count": probed.len(), "unproven_count": 0, "cached_count": 0 }),
-    );
-
-    mock.server().reset().await;
-    mount_pinned_pair(&mock, PUBLISHED_LONG_AGO, PackumentRanges::Ignored).await;
-    let unranged = pinned_project(release_age_policy);
-    let unranged_timing = version_documents_timing(&install(&unranged, &mock));
-
-    for name in &probed {
-        let (probes, _, _) = packument_requests(&mock, name).await;
-        assert_eq!(probes, 1, "{name}: the probe is tried once");
-    }
-    assert_eq!(
-        unranged_timing["policy_bypass_count"],
-        probed.len(),
-        "{unranged_timing:#}"
-    );
-    assert_eq!(
-        unranged_timing["packument_modified"],
-        serde_json::json!({ "probe_count": 0, "unproven_count": probed.len(), "cached_count": 0 }),
-    );
-    assert_eq!(
-        ranged.read_file("lpm.lock"),
-        unranged.read_file("lpm.lock"),
-        "proving a packument's age must not change what the install locks"
-    );
-    for project in [&ranged, &unranged] {
         let installed: serde_json::Value = serde_json::from_str(
             &project.read_file(&format!("node_modules/{PARENT}/package.json")),
         )
         .expect("the pinned parent is installed");
         assert_eq!(installed["version"], VERSION);
+        let lockfile = project.read_file("lpm.lock");
+        assert_eq!(
+            lockfile
+                .matches(&format!("registry-published-at = \"{PUBLISHED_LONG_AGO}\""))
+                .count(),
+            proven,
+            "a proven pin locks the release time that proved it\n{lockfile}"
+        );
+        lockfiles.push(lockfile);
     }
+    assert_eq!(
+        lockfiles[0], lockfiles[1],
+        "a suffix and a whole document prove the same release times"
+    );
 }
 
 #[tokio::test]
-async fn direct_release_age_exact_pin_reads_its_packument_tail_and_version_document_only() {
-    assert_release_age_proven_from_packument_tails(
+async fn direct_release_age_exact_pin_reads_its_version_document_and_a_suffix_of_its_packument() {
+    assert_release_age_proven_from_release_times(
         "direct",
         &[
             ExpectedReads {
@@ -208,9 +199,8 @@ async fn direct_release_age_exact_pin_reads_its_packument_tail_and_version_docum
 }
 
 #[tokio::test]
-async fn strict_release_age_exact_pins_never_download_a_full_history_when_packument_ages_are_provable()
- {
-    assert_release_age_proven_from_packument_tails(
+async fn strict_release_age_exact_pins_never_download_a_package_history() {
+    assert_release_age_proven_from_release_times(
         "strict",
         &[
             ExpectedReads {
@@ -222,7 +212,7 @@ async fn strict_release_age_exact_pins_never_download_a_full_history_when_packum
             // abbreviated packument, whose `modified` proves its age.
             ExpectedReads {
                 name: CHILD,
-                packument: (0, 1, 0),
+                packument: (0, 0, 1),
                 version_documents: 0,
             },
         ],
@@ -231,8 +221,7 @@ async fn strict_release_age_exact_pins_never_download_a_full_history_when_packum
 }
 
 #[tokio::test]
-async fn release_age_still_blocks_an_exact_pin_published_inside_the_window_when_the_registry_answers_ranges()
- {
+async fn release_age_blocks_an_exact_pin_whose_listed_release_time_is_inside_the_window() {
     let mock = MockRegistry::start().await;
     mount_pinned_pair(&mock, &iso8601_secs_ago(3600), PackumentRanges::Suffix).await;
     let project = pinned_project("direct");
@@ -255,11 +244,10 @@ async fn release_age_still_blocks_an_exact_pin_published_inside_the_window_when_
             || combined.contains("published too recently"),
         "the failure must name the release-age block; got:\n{combined}"
     );
-    let (ranged_reads, unranged_reads, full_reads) = packument_requests(&mock, PARENT).await;
-    assert_eq!(ranged_reads, 1, "the probe is tried once");
-    assert!(
-        unranged_reads + full_reads > 0,
-        "a packument changed inside the window is read whole to decide the pin"
+    assert_eq!(
+        packument_requests(&mock, PARENT).await,
+        (1, 0, 0),
+        "the release time that blocks the pin comes from one suffix read"
     );
     assert!(!project.path().join("node_modules").join(PARENT).exists());
 }

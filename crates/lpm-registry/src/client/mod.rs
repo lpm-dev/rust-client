@@ -36,7 +36,6 @@ mod install_accounting;
 mod manifest;
 mod mcp;
 mod metadata;
-mod modified_probe;
 mod projection;
 mod public_npm;
 mod release_time_stream;
@@ -47,6 +46,7 @@ mod tarball;
 mod tests;
 mod transport;
 mod url_gate;
+mod version_release_time;
 
 pub use self::auth::AuthPosture;
 pub use self::body::parse_capped_api_json;

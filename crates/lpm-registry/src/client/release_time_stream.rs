@@ -46,30 +46,6 @@ pub(super) fn parse_suffix_content_range(header: &str) -> Option<(u64, u64, u64)
     Some((start, end, total))
 }
 
-/// The top-level `modified` time ending a packument, from its last bytes:
-/// `raw_suffix` must end with `,"modified":"<RFC 3339>"}` (trailing JSON
-/// whitespace allowed). A value that isn't the last top-level member, a
-/// nested object's `modified`, or anything else yields None.
-pub(super) fn extract_modified_from_packument_suffix(raw_suffix: &[u8]) -> Option<String> {
-    const KEY: &[u8] = b",\"modified\":\"";
-    let end = raw_suffix
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())?;
-    let body = raw_suffix.get(..end)?;
-    if raw_suffix[end] != b'}' || body.last() != Some(&b'"') {
-        return None;
-    }
-    let value_end = body.len() - 1;
-    let key_start = body.windows(KEY.len()).rposition(|window| window == KEY)?;
-    let value = body.get(key_start + KEY.len()..value_end)?;
-    if value.iter().any(|byte| matches!(byte, b'"' | b'\\')) {
-        return None;
-    }
-    let value = std::str::from_utf8(value).ok()?;
-    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?;
-    Some(value.to_owned())
-}
-
 struct SuffixTailDoc {
     time: Option<HashMap<String, String>>,
 }
@@ -1374,37 +1350,6 @@ pub(super) async fn parse_streaming_release_time_metadata_with_timing(
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn modified_suffix_is_read_only_from_the_end_of_the_document() {
-        let tail = br#"xxxx"versions":{},"modified":"2025-01-01T00:00:00.000Z"}"#;
-        assert_eq!(
-            extract_modified_from_packument_suffix(tail).as_deref(),
-            Some("2025-01-01T00:00:00.000Z")
-        );
-        assert_eq!(
-            extract_modified_from_packument_suffix(b",\"modified\":\"2025-01-01T00:00:00Z\"}\n")
-                .as_deref(),
-            Some("2025-01-01T00:00:00Z"),
-            "trailing whitespace is allowed"
-        );
-        for refused in [
-            &br#","modified":"2025-01-01T00:00:00.000Z"}}"#[..],
-            br#","modified":"2025-01-01T00:00:00.000Z"},"x":1}"#,
-            br#","modified":"2025-01-01T00:00:00.000Z""#,
-            br#","modified":"not a time"}"#,
-            br#","modified":"2025-01-01T00:00:00.000Z\""}"#,
-            br#"{"modified":"2025-01-01T00:00:00.000Z"}"#,
-            br#","created":"2025-01-01T00:00:00.000Z"}"#,
-            b"",
-        ] {
-            assert_eq!(
-                extract_modified_from_packument_suffix(refused),
-                None,
-                "{}",
-                String::from_utf8_lossy(refused)
-            );
-        }
-    }
     use super::*;
 
     fn parse_chunked(input: &[u8], chunk_size: usize) -> Result<ReleaseTimeMetadata, String> {

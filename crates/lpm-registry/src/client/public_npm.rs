@@ -20,6 +20,11 @@ impl<'a> PublicNpmAccess<'a> {
     pub(super) fn auth(self) -> Option<&'a crate::npmrc::RegistryAuth> {
         self.auth
     }
+
+    #[inline]
+    pub fn is_anonymous(self) -> bool {
+        self.auth.is_none()
+    }
 }
 
 impl RegistryClient {

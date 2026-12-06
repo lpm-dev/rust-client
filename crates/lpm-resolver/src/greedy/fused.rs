@@ -1553,8 +1553,11 @@ impl MetadataFetchScheduler {
                 .await
             } else {
                 if pending.exact_version.is_some()
-                    && pending.policy.requires_trust_history()
                     && reads_public_npm(&pending.client, &pending.route_table, &pending.canonical)
+                    && (pending.policy.requires_trust_history()
+                        || pending
+                            .policy
+                            .release_age_applies_to_package(&pending.canonical))
                 {
                     lpm_registry::timing::record_exact_document_policy_bypass();
                 }

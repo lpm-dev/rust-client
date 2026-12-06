@@ -4803,106 +4803,201 @@ async fn direct_version_document_hits_in_memory_command_cache_without_re_reading
     server.verify().await;
 }
 
-/// A 206 answer to the 128-byte suffix probe, ending with `tail`.
-fn packument_suffix_response(tail: &str, content_range_total: u64) -> wiremock::ResponseTemplate {
-    let body = format!("{}{tail}", "x".repeat(128 - tail.len()));
-    wiremock::ResponseTemplate::new(206)
-        .insert_header(
-            "content-range",
-            format!(
-                "bytes {}-{}/{content_range_total}",
-                content_range_total - 128,
-                content_range_total - 1
-            ),
-        )
-        .insert_header("cache-control", "public, max-age=300")
-        .set_body_string(body)
+/// npm's answer to the full packument: `206` with the last N bytes for
+/// `Range: bytes=-N`, the whole document otherwise.
+struct FullPackumentSuffixRanges {
+    document: Vec<u8>,
+}
+
+impl wiremock::Respond for FullPackumentSuffixRanges {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let total = self.document.len();
+        let suffix_len = request
+            .headers
+            .get("range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("bytes=-"))
+            .and_then(|len| len.parse::<usize>().ok());
+        let Some(suffix_len) = suffix_len else {
+            return wiremock::ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_raw(self.document.clone(), "application/json");
+        };
+        let start = total.saturating_sub(suffix_len);
+        wiremock::ResponseTemplate::new(206)
+            .insert_header("cache-control", "public, max-age=300")
+            .insert_header(
+                "content-range",
+                format!("bytes {start}-{}/{total}", total - 1),
+            )
+            .set_body_raw(self.document[start..].to_vec(), "application/json")
+    }
+}
+
+/// A full packument shaped like npm's: `versions`, then `time` listing
+/// 1.0.0, then a README of `readme_bytes` the suffix must reach past.
+fn full_packument_with_time(name: &str, readme_bytes: usize) -> Vec<u8> {
+    format!(
+        concat!(
+            r#"{{"name":"{name}","versions":{{"1.0.0":{{"name":"{name}","version":"1.0.0","description":"{padding}"}}}},"#,
+            r#""time":{{"created":"2024-12-31T00:00:00.000Z","modified":"2025-01-01T00:00:00.000Z","1.0.0":"2025-01-01T00:00:00.000Z"}},"#,
+            r#""readme":"{readme}","readmeFilename":"README.md"}}"#
+        ),
+        name = name,
+        padding = "p".repeat(64 * 1024),
+        readme = "r".repeat(readme_bytes),
+    )
+    .into_bytes()
+}
+
+async fn ranges_requested(
+    server: &wiremock::MockServer,
+    package_path: &str,
+) -> Vec<Option<String>> {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock request log must be available")
+        .iter()
+        .filter(|request| request.url.path() == package_path)
+        .map(|request| {
+            request
+                .headers
+                .get("range")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 #[tokio::test]
-async fn npm_packument_modified_reads_the_last_128_bytes_of_the_abbreviated_document() {
+async fn release_times_listing_version_reads_the_time_map_from_a_32_kib_suffix() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer};
 
     let server = MockServer::start().await;
     let tmp = tempfile::tempdir().unwrap();
     Mock::given(method("GET"))
-        .and(path("/probed"))
-        .and(header("range", "bytes=-128"))
-        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .and(path("/listed"))
+        .and(header("accept", "application/json"))
         .and(header("accept-encoding", "identity"))
-        .respond_with(packument_suffix_response(
-            r#","modified":"2025-01-01T00:00:00.000Z"}"#,
-            4096,
-        ))
-        .expect(1)
+        .respond_with(FullPackumentSuffixRanges {
+            document: full_packument_with_time("listed", 8 * 1024),
+        })
         .mount(&server)
         .await;
     let client = RegistryClient::new()
         .with_npm_registry_url(server.uri())
         .with_cache_dir(Some(tmp.path().to_path_buf()));
 
+    let listing = client
+        .npm_release_times_listing_version("listed", "1.0.0")
+        .await
+        .expect("the time map lists 1.0.0");
+    assert_eq!(listing.time["1.0.0"], "2025-01-01T00:00:00.000Z");
     assert_eq!(
-        client.npm_packument_modified("probed").await.as_deref(),
-        Some("2025-01-01T00:00:00.000Z")
+        ranges_requested(&server, "/listed").await,
+        [Some("bytes=-32768".to_owned())]
     );
+
     client.flush_pending_cache_writes().await;
     let warm = RegistryClient::new()
         .with_npm_registry_url(server.uri())
         .with_cache_dir(Some(tmp.path().to_path_buf()));
-    assert_eq!(
-        warm.npm_packument_modified("probed").await.as_deref(),
-        Some("2025-01-01T00:00:00.000Z"),
-        "a fresh proof is served from the cache without a request"
+    assert!(
+        warm.npm_release_times_listing_version("listed", "1.0.0")
+            .await
+            .is_some()
     );
-    server.verify().await;
+    assert_eq!(
+        ranges_requested(&server, "/listed").await.len(),
+        1,
+        "a fresh cached map that lists the version answers without a request"
+    );
 }
 
 #[tokio::test]
-async fn npm_packument_modified_proves_nothing_without_a_valid_partial_answer() {
+async fn release_times_listing_version_reads_a_wider_suffix_when_the_time_map_begins_earlier() {
     use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockServer};
 
     let server = MockServer::start().await;
-    let modified = r#","modified":"2025-01-01T00:00:00.000Z"}"#;
-    let cases = [
-        (
-            "ignores-range",
-            ResponseTemplate::new(200).set_body_string(format!("{{\"name\":\"x\"{modified}")),
-        ),
-        ("refuses-range", ResponseTemplate::new(416)),
-        (
-            "wrong-content-range",
-            packument_suffix_response(modified, 4096)
-                .insert_header("content-range", "bytes 0-127/4096"),
-        ),
-        (
-            "not-modified-last",
-            packument_suffix_response(r#","modified":"2025-01-01T00:00:00.000Z"},"x":1}"#, 4096),
-        ),
-        (
-            "nested-modified",
-            packument_suffix_response(r#""time":{"modified":"2025-01-01T00:00:00.000Z"}}"#, 4096),
-        ),
-    ];
-    for (name, response) in cases {
-        Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
-            .respond_with(response)
-            .mount(&server)
-            .await;
-    }
+    Mock::given(method("GET"))
+        .and(path("/long-readme"))
+        .respond_with(FullPackumentSuffixRanges {
+            document: full_packument_with_time("long-readme", 40 * 1024),
+        })
+        .mount(&server)
+        .await;
     let client = RegistryClient::new()
         .with_npm_registry_url(server.uri())
         .with_cache_dir(None);
 
-    for name in [
-        "ignores-range",
-        "refuses-range",
-        "wrong-content-range",
-        "not-modified-last",
-        "nested-modified",
-    ] {
-        assert_eq!(client.npm_packument_modified(name).await, None, "{name}");
-    }
+    let listing = client
+        .npm_release_times_listing_version("long-readme", "1.0.0")
+        .await;
+
+    assert!(listing.is_some());
+    assert_eq!(
+        ranges_requested(&server, "/long-readme").await,
+        [
+            Some("bytes=-32768".to_owned()),
+            Some("bytes=-524288".to_owned())
+        ],
+        "a wider suffix, not the whole document, follows a suffix that ended inside the README"
+    );
+}
+
+#[tokio::test]
+async fn release_times_listing_version_proves_nothing_for_a_version_the_time_map_omits() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/older-copy"))
+        .respond_with(FullPackumentSuffixRanges {
+            document: full_packument_with_time("older-copy", 1024),
+        })
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    assert!(
+        client
+            .npm_release_times_listing_version("older-copy", "1.0.1")
+            .await
+            .is_none(),
+        "a packument that doesn't list the version can't date it"
+    );
+}
+
+#[tokio::test]
+async fn release_times_listing_version_reads_the_whole_document_when_the_registry_ignores_ranges() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/no-ranges"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            full_packument_with_time("no-ranges", 1024),
+            "application/json",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    let listing = client
+        .npm_release_times_listing_version("no-ranges", "1.0.0")
+        .await
+        .expect("the whole document lists 1.0.0");
+
+    assert_eq!(listing.time["1.0.0"], "2025-01-01T00:00:00.000Z");
+    server.verify().await;
 }

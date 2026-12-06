@@ -887,9 +887,14 @@ async fn fetch_exact_metadata_with_source(
         route: "npm_direct_version_doc",
         ..ExperimentalMetadataFetchTimings::default()
     };
+    let release_age_applies = policy.release_age_applies_to_package(canonical);
+    // The anonymous `time` map can't vouch for a version seen with credentials.
+    if release_age_applies && !access.is_anonymous() {
+        return Ok(ExactFetched::ReleaseAgeUnproven);
+    }
     let raw_start = Instant::now();
     let version_document = async {
-        if prefer_history {
+        let fetched = if prefer_history {
             client
                 .get_npm_version_from_history_attempt(name, version, access)
                 .await
@@ -897,38 +902,32 @@ async fn fetch_exact_metadata_with_source(
             client
                 .get_npm_version_metadata_direct_attempt(name, version, access)
                 .await
-        }
+        };
+        (fetched, raw_start.elapsed())
     };
-    // A version document can't show how old the package's other versions are;
-    // when the packument hasn't changed since the cutoff, none is too new. The
-    // probe usually answers first; when it proves nothing, the history is read
-    // as without the version document, so that fetch is dropped unawaited.
-    let (raw, modified) = if policy.release_age_applies_to_package(canonical) {
+    // A version document carries no publication time, so under the release-age
+    // policy it stands only beside a `time` map that lists this version. When
+    // none does, the history is read as without the version document, so that
+    // fetch is dropped unawaited.
+    let ((raw, raw_fetch_elapsed), release_times) = if release_age_applies {
         tokio::pin!(version_document);
-        let probe = client.npm_packument_modified(name);
-        tokio::pin!(probe);
-        let mut raw = None;
-        let modified = loop {
+        let listing = client.npm_release_times_listing_version(name, version);
+        tokio::pin!(listing);
+        let mut document = None;
+        let release_times = loop {
             tokio::select! {
-                result = &mut version_document, if raw.is_none() => raw = Some(result),
-                modified = &mut probe => break modified,
+                fetched = &mut version_document, if document.is_none() => document = Some(fetched),
+                listing = &mut listing => break listing,
             }
         };
-        let modified_unix = modified
-            .as_deref()
-            .and_then(crate::policy::parse_npm_time_unix);
-        if !policy.metadata_modified_before_or_at_cutoff_for_package(
-            canonical,
-            modified.as_deref(),
-            modified_unix,
-        ) {
+        let Some(release_times) = release_times else {
             return Ok(ExactFetched::ReleaseAgeUnproven);
-        }
-        let raw = match raw {
-            Some(raw) => raw,
+        };
+        let document = match document {
+            Some(document) => document,
             None => version_document.await,
         };
-        (raw, modified)
+        (document, Some(release_times))
     } else {
         (version_document.await, None)
     };
@@ -940,7 +939,7 @@ async fn fetch_exact_metadata_with_source(
                     package: name.clone(),
                     route: "npm_direct_version_doc",
                     total_ms: total_start.elapsed().as_millis(),
-                    raw_fetch_ms: raw_start.elapsed().as_millis(),
+                    raw_fetch_ms: raw_fetch_elapsed.as_millis(),
                     cache_read_ms: failed.cache_read_ms,
                     validator_read_ms: failed.validator_read_ms,
                     http_ms: failed.http_ms,
@@ -958,7 +957,7 @@ async fn fetch_exact_metadata_with_source(
     if raw.timings.selected_from_history {
         timings.route = "npm_direct_selected_history";
     }
-    timings.raw_fetch_ms = raw_start.elapsed().as_millis();
+    timings.raw_fetch_ms = raw_fetch_elapsed.as_millis();
     timings.version_count = raw.metadata.versions.len() as u64;
     timings.cache_hit = raw.timings.cache_hit;
     timings.not_modified = raw.timings.not_modified;
@@ -977,9 +976,8 @@ async fn fetch_exact_metadata_with_source(
     info.platform_metadata_complete = true;
     info.covered_ranges.insert(version.to_string());
     info.covered_ranges.insert(format!("={version}"));
-    if let Some(modified) = modified {
-        info.modified_unix = crate::policy::parse_npm_time_unix(&modified);
-        info.modified = Some(modified);
+    if let Some(release_times) = release_times {
+        merge_release_times_into_cache_info(&mut info, &release_times);
     }
     timings.cache_info_parse_ms = parse_start.elapsed().as_millis();
     if info.needs_supplemental_metadata(canonical, policy) {
@@ -1033,18 +1031,28 @@ pub(super) fn exact_metadata_fast_path_eligible(
 }
 
 /// Whether an exact pin of `canonical` may start from its version document.
-/// Beyond [`exact_metadata_fast_path_eligible`], this includes packages under
-/// the release-age policy: their exact fetch also asks when the packument last
-/// changed ([`RegistryClient::npm_packument_modified`]) and keeps the version
-/// document only when that proves every version old enough, reading the whole
-/// history otherwise.
+/// Beyond [`exact_metadata_fast_path_eligible`], this includes anonymous public
+/// npm packages under the release-age policy: their exact fetch also reads the
+/// version's release time from a `time` map that lists it
+/// ([`RegistryClient::npm_release_times_listing_version`]), and reads the whole
+/// history when none does.
 pub(super) fn exact_document_lane_eligible(
     client: &RegistryClient,
     route_table: &RouteTable,
     canonical: &CanonicalKey,
     policy: &ResolverPolicy,
 ) -> bool {
-    !policy.requires_trust_history() && reads_public_npm(client, route_table, canonical)
+    if policy.requires_trust_history() {
+        return false;
+    }
+    let CanonicalKey::Npm { name } = canonical else {
+        return false;
+    };
+    client
+        .public_npm_access(&route_table.route_for_package(name))
+        .is_some_and(|access| {
+            access.is_anonymous() || !policy.release_age_applies_to_package(canonical)
+        })
 }
 
 pub(super) enum ExactMetadataFetchOutcome {
