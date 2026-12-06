@@ -1177,7 +1177,7 @@ pub(super) fn exact_metadata_fast_path_eligible(
     policy: &ResolverPolicy,
 ) -> bool {
     !policy.requires_trust_history()
-        && !policy.release_age_applies_to_package(canonical)
+        && !policy.release_times_needed_for_package(canonical)
         && reads_public_npm(client, route_table, canonical)
 }
 

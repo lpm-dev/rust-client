@@ -183,7 +183,7 @@ impl ResolveWorkStats {
     pub(super) fn record_metadata_edge_miss_latest(&mut self, miss: MetadataEdgeMissLatest<'_>) {
         let direct = miss.public_npm;
         let version_doc_policy_eligible =
-            !miss.policy.release_age_applies_to_package(miss.canonical)
+            !miss.policy.release_times_needed_for_package(miss.canonical)
                 && !miss.policy.requires_trust_history();
         if version_doc_policy_eligible {
             self.metadata_edge_miss_version_doc_policy_eligible_count = self

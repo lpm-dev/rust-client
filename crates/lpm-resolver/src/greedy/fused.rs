@@ -1856,7 +1856,7 @@ impl MetadataFetchScheduler {
                     && (pending.policy.requires_trust_history()
                         || pending
                             .policy
-                            .release_age_applies_to_package(&pending.canonical))
+                            .release_times_needed_for_package(&pending.canonical))
                 {
                     lpm_registry::timing::record_exact_document_policy_bypass();
                 }
@@ -2953,7 +2953,7 @@ fn release_age_names_from_root_deps(
                 .map_or_else(|| name.clone(), |alias| alias.target);
             let canonical = CanonicalKey::from_dep_name(&candidate);
             if matches!(&canonical, CanonicalKey::Npm { .. })
-                && policy.release_age_applies_to_package(&canonical)
+                && policy.release_times_needed_for_package(&canonical)
             {
                 Some(candidate)
             } else {

@@ -146,7 +146,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             },
         });
     };
-    let union_policy = first_policy.for_workspace_union();
+    let union_policy = first_policy.for_workspace_union(&policies);
     let mut supplemental_peers = HashSet::new();
     let mut retained_projections: Vec<Option<ResolveResult>> =
         (0..roots.len()).map(|_| None).collect();
