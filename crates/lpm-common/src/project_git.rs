@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 
 /// A git command for a project that may be untrusted: no `GIT_*` variable
-/// from the environment, no `core.fsmonitor` program, which reading the
-/// index would run, and no repository found as a bare one, which a cloned
-/// project can contain with its own config.
+/// from the environment, nor any credential LPM strips from its children
+/// (these commands only read and write the local repository), no
+/// `core.fsmonitor` program, which reading the index would run, and no
+/// repository found as a bare one, which a cloned project can contain with
+/// its own config.
 pub fn hardened_git_command(project_dir: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command
@@ -25,6 +27,7 @@ pub fn hardened_git_command(project_dir: &Path, args: &[&str]) -> std::process::
             command.env_remove(name);
         }
     }
+    crate::child_env::strip_inherited_credentials(&mut command);
     command
 }
 
@@ -1420,6 +1423,29 @@ pub fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hardened_git_command_gets_no_credential_lpm_strips_from_children() {
+        let command = hardened_git_command(Path::new("."), &["status"]);
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_os_string())
+            .collect();
+        for name in ["LPM_TOKEN", "NPM_TOKEN", "VERCEL_OIDC_TOKEN_FILE"] {
+            assert!(
+                removed.iter().any(|removed| removed == name),
+                "{name} reaches git"
+            );
+        }
+        // A git built against libraries off the system path still starts.
+        for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+            assert!(
+                !removed.iter().any(|removed| removed == name),
+                "{name} is kept from git"
+            );
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

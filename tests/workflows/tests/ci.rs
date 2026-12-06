@@ -169,10 +169,10 @@ fn ci_setup_github_actions_uses_project_vault_id_and_requested_env_name() {
     );
     assert!(
         stdout.contains(
-            "lpm env oidc allow --provider=github --repo=<owner/repo> \
+            "lpm env oidc allow --allow-server-decryption --provider=github --repo=<owner/repo> \
              --workflow=.github/workflows/deploy.yml --branch=main --env=preview"
         ),
-        "setup output must authorize the same workflow path displayed above it, got:\n{stdout}"
+        "setup output must print a runnable command that authorizes the workflow path displayed above it, got:\n{stdout}"
     );
 }
 
@@ -249,7 +249,7 @@ fn ci_setup_gitlab_emits_id_tokens_block_and_authorization_command() {
         "setup output must explain when GitLab variable protection is compatible with allowed refs, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("lpm env oidc allow --provider=gitlab")
+        stdout.contains("lpm env oidc allow --allow-server-decryption --provider=gitlab")
             && stdout.contains("--project-id=<numeric-project-id>")
             && !stdout.contains("--repo=<project-path>")
             && !stdout.contains("--workflow="),

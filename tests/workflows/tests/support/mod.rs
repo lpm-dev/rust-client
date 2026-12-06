@@ -1040,6 +1040,12 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL");
     cmd.remove_env("LPM_INTERNAL_TEST_SIGSTORE_REKOR_URL");
     cmd.remove_env("LPM_INTERNAL_TEST_NPM_OIDC_REGISTRY_URL");
+    cmd.remove_env("VERCEL");
+    cmd.remove_env("VERCEL_ENV");
+    cmd.remove_env("VERCEL_TARGET_ENV");
+    cmd.remove_env("VERCEL_OIDC_TOKEN");
+    cmd.remove_env("VERCEL_OIDC_TOKEN_FILE");
+    cmd.remove_env("LPM_INTERNAL_TEST_VERCEL_OIDC_URL");
     cmd.remove_env("HTTP_PROXY");
     cmd.remove_env("HTTPS_PROXY");
     cmd.remove_env("ALL_PROXY");

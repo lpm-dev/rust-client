@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use wiremock::matchers::{
-    body_json, body_string_contains, header, method, path, path_regex, query_param,
-    query_param_is_missing,
+    body_json, body_partial_json, body_string_contains, header, method, path, path_regex,
+    query_param, query_param_is_missing,
 };
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -1962,6 +1962,35 @@ impl MockRegistry {
             .mount(self.server())
             .await;
         self
+    }
+
+    /// Mount Vercel's custom-audience exchange at `/vercel/~token`, which
+    /// re-issues `build_token` for LPM's audience as `reissued_token`. Point
+    /// `LPM_INTERNAL_TEST_VERCEL_OIDC_URL` at [`Self::vercel_oidc_url`].
+    pub async fn with_vercel_oidc_exchange(
+        &self,
+        build_token: &str,
+        reissued_token: &str,
+    ) -> &Self {
+        Mock::given(method("POST"))
+            .and(path("/vercel/~token"))
+            .and(body_partial_json(serde_json::json!({
+                "token": build_token,
+                "aud": "https://lpm.dev",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token": reissued_token,
+                "expiry": 1_900_000_000,
+            })))
+            .expect(1)
+            .mount(self.server())
+            .await;
+        self
+    }
+
+    /// Where [`Self::with_vercel_oidc_exchange`] answers.
+    pub fn vercel_oidc_url(&self) -> String {
+        format!("{}/vercel/~token", self.url())
     }
 
     /// Mount a custom GitHub Actions runtime OIDC token response.

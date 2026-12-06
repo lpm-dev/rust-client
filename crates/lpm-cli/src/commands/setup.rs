@@ -444,7 +444,7 @@ pub(crate) fn run_ci_platform(
                     .replace("{ENV}", env_mode)
                     .replace("{VAULT_ID}", &vault_yaml),
                 format!(
-                    "lpm env oidc allow --provider=github --repo=<owner/repo> \
+                    "lpm env oidc allow --allow-server-decryption --provider=github --repo=<owner/repo> \
              --workflow=.github/workflows/deploy.yml --branch=main --env={env_mode}"
                 ),
                 "Store the policy ID returned by `lpm env oidc allow` as the LPM_OIDC_POLICY_ID repository variable.",
@@ -464,7 +464,7 @@ pub(crate) fn run_ci_platform(
     - lpm run deploy"
             ),
             format!(
-                "lpm env oidc allow --provider=gitlab --project-id=<numeric-project-id> --branch=main --env={env_mode}"
+                "lpm env oidc allow --allow-server-decryption --provider=gitlab --project-id=<numeric-project-id> --branch=main --env={env_mode}"
             ),
             "Store the policy ID returned by `lpm env oidc allow` as an LPM_OIDC_POLICY_ID CI/CD variable. Mark it protected only when every allowed ref is protected.",
         ),

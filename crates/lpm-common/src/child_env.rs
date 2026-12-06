@@ -33,6 +33,9 @@ const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     // secret, so a task that saw it would keep its outputs from the remote
     // cache in every OIDC job.
     "ACTIONS_ID_TOKEN_REQUEST_URL",
+    // Names the file holding a Vercel OIDC token, which LPM exchanges as
+    // VERCEL_OIDC_TOKEN, itself stripped by its suffix.
+    "VERCEL_OIDC_TOKEN_FILE",
 ];
 
 const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
@@ -61,6 +64,27 @@ pub fn inherited_env_key_is_stripped(name: &OsStr) -> bool {
         || STRIPPED_INHERITED_ENV_SUFFIXES
             .iter()
             .any(|suffix| upper.ends_with(suffix.as_bytes()))
+}
+
+/// Strip the inherited credentials of [`strip_inherited_env_hooks`] from
+/// `cmd`, and none of its runtime hooks: for a tool from the user's own
+/// environment, which may need a library path to start, run on a project.
+pub fn strip_inherited_credentials(cmd: &mut Command) {
+    for &name in STRIPPED_INHERITED_CREDENTIALS {
+        cmd.env_remove(name);
+    }
+    for (key, _value) in std::env::vars_os() {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        if STRIPPED_INHERITED_CREDENTIALS
+            .iter()
+            .any(|name| upper == name.as_bytes())
+            || STRIPPED_INHERITED_ENV_SUFFIXES
+                .iter()
+                .any(|suffix| upper.ends_with(suffix.as_bytes()))
+        {
+            cmd.env_remove(&key);
+        }
+    }
 }
 
 /// Strip credential + runtime-hijack inherited env vars from `cmd`
@@ -142,6 +166,12 @@ mod tests {
     fn the_oidc_request_url_goes_with_its_token() {
         assert!(inherited_env_is_stripped("ACTIONS_ID_TOKEN_REQUEST_TOKEN"));
         assert!(inherited_env_is_stripped("ACTIONS_ID_TOKEN_REQUEST_URL"));
+    }
+
+    #[test]
+    fn a_vercel_oidc_token_and_the_file_holding_it_are_stripped() {
+        assert!(inherited_env_is_stripped("VERCEL_OIDC_TOKEN"));
+        assert!(inherited_env_is_stripped("VERCEL_OIDC_TOKEN_FILE"));
     }
 
     #[test]
