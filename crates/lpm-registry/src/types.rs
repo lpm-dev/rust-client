@@ -703,6 +703,18 @@ impl VersionMetadata {
         self.dist.as_ref()?.tarball.as_deref()
     }
 
+    /// Whether this record may be a Linux native build whose `libc` an
+    /// abbreviated packument dropped; see
+    /// [`lpm_common::platform::libc_restriction_may_be_missing`].
+    #[inline]
+    pub fn libc_restriction_may_be_missing(&self) -> bool {
+        lpm_common::platform::libc_restriction_may_be_missing(
+            self.os.iter().map(String::as_str),
+            !self.cpu.is_empty(),
+            !self.libc.is_empty(),
+        )
+    }
+
     pub fn integrity(&self) -> Option<&str> {
         self.dist.as_ref()?.integrity.as_deref()
     }

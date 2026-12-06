@@ -13,6 +13,10 @@
 
 mod support;
 
+use support::libc_native::{
+    LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    locked_workspace_native, mount_parent_with_native_build_for_another_libc,
+};
 use support::mock_registry::{MockRegistry, make_tarball, make_tarball_from_pkg_json};
 use support::{
     TempProject, lpm, lpm_v1, lpm_v1_with_registry, lpm_with_registry, project_bin_path,
@@ -639,6 +643,78 @@ fn uninstall_json_envelope_with_one_removal_matches_snapshot() {
     }, {
         insta::assert_json_snapshot!("uninstall_json_envelope_one_removal", envelope);
     });
+}
+
+/// `uninstall` prunes the lockfile without installing, so it never asks the
+/// registry for what a version 13 lockfile lost. It must not stamp version 14
+/// on rows it didn't verify, which would stop every later install from
+/// recovering them.
+#[tokio::test]
+async fn uninstall_keeps_a_version_13_lockfile_at_version_13_until_an_install_recovers_libc() {
+    const EXTRA: &str = "libc-uninstall-extra";
+    let mock = MockRegistry::start().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    mock.with_package(EXTRA, LIBC_VERSION, &make_tarball(EXTRA, LIBC_VERSION))
+        .await;
+    let project = TempProject::empty(
+        r#"{"name":"libc-uninstall-root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{"name":"libc-uninstall-app","version":"1.0.0","dependencies":{{"{LIBC_PARENT}":"{LIBC_VERSION}","{EXTRA}":"{LIBC_VERSION}"}}}}"#
+        ),
+    );
+    let install = || {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "install",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn lpm install")
+    };
+    let seed = install();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    age_lockfile_to_version_13_without_libc(&project);
+    std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args(["uninstall", EXTRA, "--yes"])
+        .output()
+        .expect("spawn member lpm uninstall");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pruned = project.read_file("lpm.lock");
+    assert!(!pruned.contains(EXTRA), "{pruned}");
+    assert!(pruned.contains("lockfile-version = 13"), "{pruned}");
+    assert!(locked_workspace_native(&project).libc.is_empty());
+
+    let repaired = install();
+    let stderr = String::from_utf8_lossy(&repaired.stderr);
+    assert!(repaired.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 14")
+    );
+    assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
 }
 
 // ─── Workspace dispatch: --filter / -w ─────────────────────────────────

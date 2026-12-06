@@ -572,7 +572,12 @@ fn rewrite_fast_path_lockfile_if_needed(
         proven_pin_count: fetched.proven_pins.len(),
         importer_snapshot_changed: lockfile.importers.get(".") != Some(current_importer_snapshot),
         patch_records_changed: lockfile.patches != *current_lockfile_patches,
-        schema_version_changed: lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION,
+        // A version-13 lockfile whose native rows stay unverified would be
+        // written back as version 13, so it isn't rewritten for its version.
+        schema_version_changed: lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION
+            && (lockfile.metadata.lockfile_version
+                < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+                || lockfile.libc_verification_complete()),
     };
 
     if !reasons.requires_write() {

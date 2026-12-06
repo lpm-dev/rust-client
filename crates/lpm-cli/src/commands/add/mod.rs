@@ -722,9 +722,13 @@ pub async fn run(
             .await?
             .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
     } else {
-        crate::commands::install::workspace_lockfile::scope_member_source_delivery(
-            project_dir,
-            operation,
+        crate::commands::install::scope_lockfile_libc_verification(
+            client,
+            json_output,
+            crate::commands::install::workspace_lockfile::scope_member_source_delivery(
+                project_dir,
+                operation,
+            ),
         )
         .await?
         .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
@@ -2239,6 +2243,10 @@ async fn run_locked(
                 .collect(),
             dependencies_removed: removed_stale_dependencies,
         };
+        let mut output = serde_json::to_value(&output).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize add output")
+        })?;
+        crate::commands::install::attach_lockfile_libc_report(&mut output);
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {

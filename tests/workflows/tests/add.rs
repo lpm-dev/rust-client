@@ -27,6 +27,11 @@
 mod support;
 
 use serde_json::json;
+use support::libc_native::{
+    LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    locked_workspace_native, mount_parent_with_native_build_for_another_libc,
+    native_tarball_requests,
+};
 use support::mock_registry::{
     MockRegistry, compute_integrity, make_tarball_from_pkg_json, make_tarball_with_files,
 };
@@ -7375,6 +7380,79 @@ async fn workspace_source_add_installs_dependencies_into_the_shared_lockfile() {
         .args(["install", "--frozen-lockfile", "--offline", "--no-skills"])
         .assert()
         .success();
+}
+
+/// Source delivery in a member opens the workspace transaction before the
+/// install of the source's dependencies runs, so it must recover what a
+/// version 13 workspace lockfile lost first.
+#[tokio::test]
+async fn workspace_source_add_recovers_libc_missing_from_a_version_13_workspace_lockfile() {
+    let mock = MockRegistry::start().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    let package = "libc-member-source";
+    let leaf = "libc-member-source-leaf";
+    let source = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files":[{"src":"Source.ts"}],"configSchema":{"enabled":{"type":"boolean","default":true}},"dependencies":{"enabled":{"true":[format!("{leaf}@1.0.0")]}}}),
+        &[("Source.ts", b"source\n")],
+    );
+    let dependency = make_tarball_from_pkg_json(json!({"name":leaf,"version":"1.0.0"}), &[]);
+    mock.with_package(package, "1.0.0", &source).await;
+    mock.with_package(leaf, "1.0.0", &dependency).await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{"name":"app","version":"1.0.0","dependencies":{{"{LIBC_PARENT}":"{LIBC_VERSION}"}}}}"#
+        ),
+    );
+    let app_dir = project.path().join("packages/app");
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    age_lockfile_to_version_13_without_libc(&project);
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    let _ = std::fs::remove_dir_all(app_dir.join("node_modules"));
+    std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .current_dir(&app_dir)
+        .args(["add", package, "--path", "src", "--yes", "--no-skills"])
+        .output()
+        .expect("spawn member lpm add <source>");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "member source add failed\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    assert!(project.file_exists("packages/app/src/Source.ts"));
+    assert!(project.file_exists(&format!("packages/app/node_modules/{leaf}/package.json")));
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 14")
+    );
+    assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
+        "a build for another libc must not install"
+    );
 }
 
 #[tokio::test]

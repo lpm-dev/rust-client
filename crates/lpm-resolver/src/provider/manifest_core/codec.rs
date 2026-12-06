@@ -52,7 +52,7 @@ impl ManifestProjection {
 impl lpm_registry::MetadataProjection for ManifestProjection {
     /// Includes the crate version, so a release that changes how metadata is
     /// parsed never reads projections an older parser derived.
-    const FORMAT: &'static str = concat!("lpm-resolver-manifest/", env!("CARGO_PKG_VERSION"), "/4");
+    const FORMAT: &'static str = concat!("lpm-resolver-manifest/", env!("CARGO_PKG_VERSION"), "/5");
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader(bytes);

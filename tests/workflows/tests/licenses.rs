@@ -3,9 +3,39 @@
 mod licenses_contract;
 mod support;
 
+use support::libc_native::{
+    LIBC_NATIVE, LIBC_PARENT, project_frozen_installed_from_a_version_13_lockfile_missing_libc,
+};
 use support::{
     TempProject, installed_manifest_dependency_graph, lpm, lpm_v1, workspace_projection_project,
 };
+
+#[tokio::test]
+async fn licenses_skip_a_native_build_a_frozen_install_left_out_of_a_version_13_lockfile() {
+    let (project, _mock) = project_frozen_installed_from_a_version_13_lockfile_missing_libc().await;
+
+    let output = lpm(&project)
+        .args(["licenses", "--json"])
+        .output()
+        .expect("run lpm licenses");
+
+    assert!(
+        output.status.success(),
+        "licenses must not ask for a build the platform skipped:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("licenses stdout must be valid JSON");
+    assert!(
+        package_scope(&envelope, LIBC_PARENT).is_some(),
+        "{envelope:#}"
+    );
+    assert!(
+        package_scope(&envelope, LIBC_NATIVE).is_none(),
+        "{envelope:#}"
+    );
+}
 
 #[tokio::test]
 async fn licenses_resolves_hoisted_and_isolated_transitives_before_applying_policy() {

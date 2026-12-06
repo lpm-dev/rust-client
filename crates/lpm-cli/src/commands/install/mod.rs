@@ -36,6 +36,7 @@ mod lifecycle;
 mod linking;
 mod locked_integrity;
 mod lockfile;
+mod lockfile_libc;
 mod manifest;
 mod package;
 mod patches;
@@ -1175,6 +1176,7 @@ async fn run_install_pipeline(
     // the tokio reactor; the held handle lives for the lifetime of
     // the inner future and releases when the future returns.
     let store_lock_path = lpm_root.store_lock();
+    let verification_route_table = preloaded_route_table.clone();
     let released_firewall_bypasses = OPEN_RELEASES.open();
     // Declared before the install so it reports after the install, and the
     // streaming check it owns, are dropped.
@@ -1226,11 +1228,57 @@ async fn run_install_pipeline(
             &lpm_root,
         )),
     );
-    crate::trust_snapshot::scope_install(workspace_lockfile::scope_member_install(
-        project_dir,
-        install,
-    ))
+    // The transaction verifies the libc rows of the lockfiles it loads, under
+    // its lock and before its coordinator snapshots them.
+    lockfile_libc::scope_verification(
+        client,
+        verification_route_table.as_ref(),
+        offline,
+        json_output,
+        crate::trust_snapshot::scope_install(workspace_lockfile::scope_member_install(
+            project_dir,
+            install,
+        )),
+    )
     .await
+}
+
+/// Adds what the command's libc verification found to its JSON `report`.
+pub(crate) fn attach_lockfile_libc_report(report: &mut serde_json::Value) {
+    lockfile_libc::attach_to_report(report);
+}
+
+/// Verify `candidates`, libc rows of a lockfile already read, for `lpm
+/// fetch`, so a later install can apply the saved answers. Starts the
+/// command's report counts from zero and words its messages for a fetch.
+pub(crate) async fn verify_read_lockfile_libc(
+    candidates: Vec<lpm_lockfile::LibcVerificationCandidate>,
+    project_dir: &std::path::Path,
+    client: &RegistryClient,
+    route_table: &lpm_registry::RouteTable,
+    json_output: bool,
+) {
+    lockfile_libc::reset_report();
+    lockfile_libc::report_for_fetch();
+    lockfile_libc::verify_candidates(
+        candidates,
+        project_dir,
+        client,
+        Some(route_table),
+        false,
+        json_output,
+    )
+    .await;
+}
+
+/// Run a workspace mutation that installs, so its transaction verifies the
+/// libc rows of the lockfiles it loads before loading them.
+pub(crate) async fn scope_lockfile_libc_verification<F: std::future::Future>(
+    client: &RegistryClient,
+    json_output: bool,
+    future: F,
+) -> F::Output {
+    lockfile_libc::scope_verification(client, None, false, json_output, future).await
 }
 
 /// The versions past a block that an install's streaming firewall check has

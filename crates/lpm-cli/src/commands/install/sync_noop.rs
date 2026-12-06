@@ -197,6 +197,7 @@ pub(crate) fn is_up_to_date(
             || project_lockfile.lockfile.metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES
             || requires_install_access(&project_lockfile.lockfile)
+            || project_lockfile.lockfile.libc_upgrade_pending()
         {
             return Ok(false);
         }
@@ -508,8 +509,12 @@ pub(super) fn compute_sync_noop_proof(
     pkg_stamp: Option<crate::install_state::SyncNoopFileStamp>,
     lock_stamp: Option<crate::install_state::SyncNoopFileStamp>,
 ) -> crate::install_state::SyncNoopLockfileProofInput {
+    // An older lockfile whose Linux native rows lack verified `libc`, rows
+    // this process asked about without an answer included, must go through a
+    // full install, which retries them.
     let version_ok = lockfile.metadata.lockfile_version
-        >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES;
+        >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES
+        && lockfile.libc_verification_complete();
     let standalone_ok =
         lockfile.workspace_packages.is_empty() && lockfile.importers.keys().all(|k| k == ".");
     let lockfile_eligible = version_ok
@@ -868,6 +873,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let lock_path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let lockfile_stamp =
             FileStamp::from_path(&lock_path).ok_or_else(|| "missing lockfile stamp".to_string())?;
+        if lpm_lockfile::Lockfile::read_shared(&lock_path)
+            .is_ok_and(|lockfile| !lockfile.libc_verification_complete())
+        {
+            return Err("lockfile has Linux native rows without verified libc".into());
+        }
         let (mentions_lpm_scope, has_node_engines) =
             if let Some((mentions, has_engines)) = precomputed_lockfile_flags {
                 (mentions, has_engines)
@@ -1553,6 +1563,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&proof),
                 release_age_policy_key: None,
+                libc_answers_key: None,
             },
         )
         .unwrap();
@@ -1730,6 +1741,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&proof),
                 release_age_policy_key: None,
+                libc_answers_key: None,
             },
         )
         .unwrap();
@@ -1847,6 +1859,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&proof),
                 release_age_policy_key: None,
+                libc_answers_key: None,
             },
         )
         .unwrap();
@@ -2322,6 +2335,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&v2_proof),
                 release_age_policy_key: None,
+                libc_answers_key: None,
             },
         )
         .unwrap();

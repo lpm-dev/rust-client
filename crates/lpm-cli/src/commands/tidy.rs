@@ -241,6 +241,8 @@ pub async fn run(
     };
 
     if json_output {
+        let mut report = serde_json::to_value(&report).map_err(LpmError::Json)?;
+        crate::commands::install::attach_lockfile_libc_report(&mut report);
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(LpmError::Json)?
@@ -1374,45 +1376,50 @@ async fn apply_fix(
     }
 
     let project_dirs = [project_dir.to_path_buf()];
-    crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
-        project_dir,
-        &project_dirs,
-        async {
-            let lockfile_path =
-                crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
-            let lockfile_binary_path = lockfile_path.with_extension("lockb");
-            let install_hash_path = project_dir.join(".lpm").join("install-hash");
-            let transaction =
-                crate::manifest_tx::ManifestTransaction::snapshot_install_state_if_unchanged(
-                    &[(manifest_path, original_manifest)],
-                    &[lockfile_path.as_path(), lockfile_binary_path.as_path()],
-                    &[install_hash_path.as_path()],
-                )
-                .map_err(|error| {
-                    LpmError::ProjectFile(format!(
-                        "package.json changed while tidy was analyzing the project; no changes were applied: {error}"
-                    ))
-                })?;
+    let mutation = async {
+        let lockfile_path =
+            crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
+        let lockfile_binary_path = lockfile_path.with_extension("lockb");
+        let install_hash_path = project_dir.join(".lpm").join("install-hash");
+        let transaction =
+            crate::manifest_tx::ManifestTransaction::snapshot_install_state_if_unchanged(
+                &[(manifest_path, original_manifest)],
+                &[lockfile_path.as_path(), lockfile_binary_path.as_path()],
+                &[install_hash_path.as_path()],
+            )
+            .map_err(|error| {
+                LpmError::ProjectFile(format!(
+                    "package.json changed while tidy was analyzing the project; no changes were applied: {error}"
+                ))
+            })?;
 
-            let removed = remove_unused_from_manifest(manifest, &fixable);
-            let updated = serde_json::to_string_pretty(manifest)
-                .map_err(|error| LpmError::PackageJson(error.to_string()))?;
-            write_file_atomic(manifest_path, format!("{updated}\n")).map_err(LpmError::Io)?;
+        let removed = remove_unused_from_manifest(manifest, &fixable);
+        let updated = serde_json::to_string_pretty(manifest)
+            .map_err(|error| LpmError::PackageJson(error.to_string()))?;
+        write_file_atomic(manifest_path, format!("{updated}\n")).map_err(LpmError::Io)?;
 
-            let (firewall_bypassed, completion) =
-                reconcile_install(client, project_dir, json_output).await?;
-            let removed_names = removed
-                .iter()
-                .map(|entry| entry.name.clone())
-                .collect::<Vec<_>>();
-            crate::commands::uninstall::cleanup_removed_packages(
-                project_dir,
-                &removed_names,
-                &HashMap::new(),
-            )?;
-            crate::commands::install::workspace_lockfile::commit_manifest_transaction(transaction);
-            Ok((removed, firewall_bypassed, completion))
-        },
+        let (firewall_bypassed, completion) =
+            reconcile_install(client, project_dir, json_output).await?;
+        let removed_names = removed
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>();
+        crate::commands::uninstall::cleanup_removed_packages(
+            project_dir,
+            &removed_names,
+            &HashMap::new(),
+        )?;
+        crate::commands::install::workspace_lockfile::commit_manifest_transaction(transaction);
+        Ok((removed, firewall_bypassed, completion))
+    };
+    crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
+        crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
+            project_dir,
+            &project_dirs,
+            mutation,
+        ),
     )
     .await
 }

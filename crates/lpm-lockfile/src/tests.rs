@@ -5483,3 +5483,58 @@ fn set_packages_matches_repeated_add_package_including_last_write_wins() {
     assert_eq!(bulk.packages.len(), 4);
     assert_eq!(bulk.packages[0].unpacked_size, NonZeroU64::new(999));
 }
+
+#[test]
+fn header_version_matches_what_a_full_parse_reads() {
+    let text = sample_lockfile().to_toml().unwrap();
+    let parsed = Lockfile::from_toml(&text).unwrap();
+
+    assert_eq!(
+        lockfile_version_from_header(&text),
+        Some(parsed.metadata.lockfile_version)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOCKFILE_NAME);
+    std::fs::write(&path, &text).unwrap();
+    assert_eq!(
+        read_lockfile_version_from_header(&path),
+        Some(parsed.metadata.lockfile_version)
+    );
+}
+
+#[test]
+fn header_version_is_unknown_unless_metadata_leads() {
+    assert_eq!(
+        lockfile_version_from_header("[metadata]\nlockfile-version = 13\n"),
+        Some(13)
+    );
+    assert_eq!(
+        lockfile_version_from_header("\u{feff}# lpm\n[metadata]\nlockfile-version=14\n"),
+        Some(14)
+    );
+    assert_eq!(
+        lockfile_version_from_header(
+            "[[packages]]\nname = \"a\"\n[metadata]\nlockfile-version = 14\n"
+        ),
+        None
+    );
+    assert_eq!(
+        lockfile_version_from_header("[metadata]\n[root]\nlockfile-version = 14\n"),
+        None
+    );
+    assert_eq!(lockfile_version_from_header(""), None);
+    assert_eq!(
+        lockfile_version_from_header(
+            "[metadata]\nresolved-with = \"\"\"\nlockfile-version = 14\n\"\"\"\nlockfile-version = 13\n"
+        ),
+        None,
+        "a version line inside a multi-line string is not the version"
+    );
+    assert_eq!(
+        lockfile_version_from_header(
+            "[metadata]\nnote = {\nlockfile-version = 14\n}\nlockfile-version = 13\n"
+        ),
+        None,
+        "a version line inside an inline table is not the version"
+    );
+}

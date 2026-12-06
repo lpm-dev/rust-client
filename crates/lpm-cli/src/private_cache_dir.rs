@@ -7,6 +7,8 @@ use std::path::Path;
 /// A private cache directory opened without following links.
 pub(crate) struct OpenedPrivateCacheDir {
     pub(crate) dir: cap_std::fs::Dir,
+    /// The cache root above `dir`, opened the same way.
+    pub(crate) root: cap_std::fs::Dir,
     /// The directory, or the cache root above it, was writable by others
     /// before this open sealed it, so what it held can't be trusted.
     pub(crate) was_previously_untrusted: bool,
@@ -195,6 +197,7 @@ pub(crate) fn open_nofollow(
     };
     Some(OpenedPrivateCacheDir {
         dir: sub_dir,
+        root: root_dir,
         was_previously_untrusted: root_was_writable || sub_was_writable,
     })
 }

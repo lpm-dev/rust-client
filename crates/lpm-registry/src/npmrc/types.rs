@@ -229,6 +229,12 @@ pub struct TlsOverrides {
 }
 
 impl TlsOverrides {
+    /// Whether certificates are checked against the default roots alone: no
+    /// extra roots, no `strict-ssl=false` and no per-origin settings.
+    pub fn uses_default_trust(&self) -> bool {
+        self.is_empty()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.extra_roots.is_empty()
             && !matches!(self.strict_ssl.as_ref(), Some(setting) if !setting.value)

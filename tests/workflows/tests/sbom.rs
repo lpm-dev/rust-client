@@ -3,6 +3,9 @@
 mod sbom_contract;
 mod support;
 
+use support::libc_native::{
+    LIBC_NATIVE, LIBC_PARENT, project_frozen_installed_from_a_version_13_lockfile_missing_libc,
+};
 use support::request_gate::{RequestGate, run_while};
 use support::{
     TempProject, installed_manifest_dependency_graph, lpm, lpm_spawnable,
@@ -24,6 +27,33 @@ fn sbom_metadata(request: &Request) -> ResponseTemplate {
             "1.0.0": { "name": name, "version": "1.0.0" }
         }
     }))
+}
+
+#[tokio::test]
+async fn sbom_skips_a_native_build_a_frozen_install_left_out_of_a_version_13_lockfile() {
+    let (project, _mock) = project_frozen_installed_from_a_version_13_lockfile_missing_libc().await;
+
+    let output = lpm(&project)
+        .args(["sbom", "--json"])
+        .output()
+        .expect("run lpm sbom");
+
+    assert!(
+        output.status.success(),
+        "the SBOM must not ask for a build the platform skipped:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("SBOM stdout must be valid JSON");
+    let names: Vec<&str> = document["components"]
+        .as_array()
+        .expect("CycloneDX components must be an array")
+        .iter()
+        .filter_map(|component| component["name"].as_str())
+        .collect();
+    assert!(names.contains(&LIBC_PARENT), "{names:?}");
+    assert!(!names.contains(&LIBC_NATIVE), "{names:?}");
 }
 
 #[tokio::test]

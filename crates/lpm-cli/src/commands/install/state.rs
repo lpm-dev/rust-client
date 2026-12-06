@@ -238,6 +238,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
         crate::install_state::InstallHashMtimePolicy::Disable
     };
     after_snapshot_read();
+    let libc_answers_key = libc_answers_key_for(&lock.path);
     crate::install_state::write_install_hash_with_known_runtime_state_and_mtime_policy(
         project_dir,
         &hash,
@@ -251,9 +252,23 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             security_analysis_policy,
             sync_noop_proof: sync_noop_proof.as_ref(),
             release_age_policy_key,
+            libc_answers_key: libc_answers_key.as_deref(),
         },
         mtime_policy,
     )
+}
+
+/// [`lpm_lockfile::Lockfile::libc_answers_key`] for the lockfile the install
+/// reads, without reading past the header of a current one.
+fn libc_answers_key_for(lockfile_path: &Path) -> Option<String> {
+    if lpm_lockfile::read_lockfile_version_from_header(lockfile_path)
+        .is_some_and(|version| version >= lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+    {
+        return None;
+    }
+    workspace_lockfile::read_full_shared(lockfile_path)
+        .ok()?
+        .libc_answers_key()
 }
 
 pub(super) fn refresh_post_install_hash_after_manifest_finalize(
@@ -479,7 +494,21 @@ pub(super) async fn run_install_freshness_phase(
             input.project_dir,
             input.compatibility_bin_names,
         );
-    let fast_path_base_eligible = install_state.up_to_date && compatibility_bins_ready;
+    // A tree an older lockfile's Linux native rows were installed from is
+    // current only if it was built with the libc answers known now; otherwise
+    // a full install reconciles it and upgrades the lockfile.
+    let libc_answers_current = !install_state.up_to_date
+        || libc_answers_key_for(input.lockfile_path).is_none_or(|expected| {
+            lpm_common::read_text_file_capped(
+                &input.project_dir.join(".lpm").join("install-hash"),
+                lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+            )
+            .is_ok_and(|state| {
+                crate::install_state::parse_libc_answers_line(&state) == Some(expected.as_str())
+            })
+        });
+    let fast_path_base_eligible =
+        install_state.up_to_date && compatibility_bins_ready && libc_answers_current;
     let route_table = fast_path_base_eligible
         .then(|| RouteTable::from_env_and_filesystem(input.project_dir).ok())
         .flatten();

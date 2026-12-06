@@ -18,6 +18,9 @@ pub(super) struct WorkspaceLockfileCoordinator {
     existing: Option<lpm_lockfile::ValidatedLockfile>,
     migration_pending: bool,
     exact_graph_migration_pending: bool,
+    /// The union predates the current schema in a way a non-frozen commit
+    /// upgrades in place: only the version changes, rows keep their keys.
+    schema_upgrade_pending: bool,
     /// Whether the root lockfile is one `lpm migrate` wrote, whose recorded
     /// integrities every member's install must be checked against before a
     /// new lockfile replaces it.
@@ -60,6 +63,11 @@ impl WorkspaceLockfileCoordinator {
         let exact_graph_migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             lockfile.as_lockfile().metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        });
+        let schema_upgrade_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
+            let version = lockfile.as_lockfile().metadata.lockfile_version;
+            (lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES..lpm_lockfile::LOCKFILE_VERSION)
+                .contains(&version)
         });
         let mut migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             let lockfile = lockfile.as_lockfile();
@@ -130,6 +138,7 @@ impl WorkspaceLockfileCoordinator {
             existing,
             migration_pending,
             exact_graph_migration_pending,
+            schema_upgrade_pending,
             migrated_lockfile,
             valid_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
@@ -732,8 +741,14 @@ impl WorkspaceLockfileCoordinator {
             )?;
             return Ok(false);
         }
+        let schema_upgrade = self.schema_upgrade_pending
+            && self
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.as_lockfile().libc_verification_complete());
         if staged.is_empty()
             && !self.migration_pending
+            && !schema_upgrade
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
@@ -849,6 +864,12 @@ impl WorkspaceLockfileCoordinator {
         };
 
         let mut union = union;
+        if schema_upgrade
+            && union.metadata.lockfile_version
+                >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        {
+            union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        }
         drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
@@ -984,6 +1005,13 @@ struct WorkspaceLockfileTransaction {
     root: PathBuf,
     coordinator: Arc<WorkspaceLockfileCoordinator>,
     manifest_transactions: Mutex<Vec<crate::manifest_tx::ManifestTransaction>>,
+}
+
+fn legacy_lockfile_paths(legacy_importers: &[(String, PathBuf)]) -> Vec<PathBuf> {
+    legacy_importers
+        .iter()
+        .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))
+        .collect()
 }
 
 tokio::task_local! {
@@ -1176,6 +1204,11 @@ where
     if active() {
         return future.await;
     }
+    // The command that opened this transaction verified what it loaded, if it
+    // runs inside `scope_verification`. Verifying now would fill rows the
+    // coordinator already snapshotted unfilled, so the install would build its
+    // tree from those while its write recorded the answers; unverified rows
+    // keep the older lockfile version instead, and the next install repairs.
     if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
         (
             transaction.root.clone(),
@@ -1185,7 +1218,10 @@ where
         let importer = importer_key(&root, project_dir)?;
         return scope(coordinator, Arc::<str>::from(importer), future).await;
     }
-    if ACTIVE_PROJECT_INSTALL_ROOT.try_with(|_| ()).is_ok() {
+    if let Ok(root) = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone) {
+        // A caller already holds the project lock, so verify under it before
+        // the install reads the lockfile.
+        super::lockfile_libc::verify_in_transaction(&root, &[]).await;
         return future.await;
     }
     let workspace_root = match find_workspace_root(project_dir)? {
@@ -1210,6 +1246,7 @@ where
                     root.display(),
                 )));
             }
+            super::lockfile_libc::verify_in_transaction(project_dir, &[]).await;
             future.await
         };
         return with_project_install_lock(project_dir, transaction).await;
@@ -1231,6 +1268,8 @@ where
                 importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
+        super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
         let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
             &workspace.root,
             &legacy_importers,
@@ -1351,6 +1390,7 @@ where
                     root.display(),
                 )));
             }
+            super::lockfile_libc::verify_in_transaction(cwd, &[]).await;
             future.await
         };
         return with_project_install_lock(cwd, transaction).await;
@@ -1380,6 +1420,8 @@ where
                 importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
+        super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
         let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
             &workspace.root,
             &legacy_importers,
@@ -2493,7 +2535,7 @@ mod tests {
         .expect("read upgraded workspace union");
         assert_eq!(
             committed.as_lockfile().metadata.lockfile_version,
-            lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+            lpm_lockfile::LOCKFILE_VERSION,
         );
         for importer in importers {
             let projection = committed.project_importer(importer).unwrap();

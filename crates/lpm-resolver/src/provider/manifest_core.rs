@@ -1128,10 +1128,11 @@ impl CachedPackageInfo {
     }
 
     fn platform_record_needs_libc(&self, record: &PlatformRecord) -> bool {
-        let os = platform_value_refs(&self.platform, record.os);
-        let cpu_is_empty = record.cpu.len == 0;
-        let libc_is_empty = record.libc.len == 0;
-        libc_is_empty && (record.os.len != 0 || !cpu_is_empty) && platform_may_target_linux(os)
+        lpm_common::platform::libc_restriction_may_be_missing(
+            platform_value_refs(&self.platform, record.os),
+            record.cpu.len != 0,
+            record.libc.len != 0,
+        )
     }
 
     pub fn needs_platform_metadata_for_version(&self, version: &str) -> bool {
@@ -2155,26 +2156,6 @@ fn find_version_record<T>(records: &[T], version: u32, key: impl Fn(&T) -> u32) 
         .binary_search_by_key(&version, key)
         .ok()
         .map(|index| &records[index])
-}
-
-fn platform_may_target_linux<'a>(os: impl Iterator<Item = &'a str>) -> bool {
-    let mut saw_entry = false;
-    let mut saw_exclusion = false;
-    let mut excludes_linux = false;
-    let mut includes_linux = false;
-    for entry in os {
-        saw_entry = true;
-        saw_exclusion |= entry.starts_with('!');
-        excludes_linux |= entry == "!linux";
-        includes_linux |= entry == "linux";
-    }
-    if !saw_entry {
-        return true;
-    }
-    if saw_exclusion {
-        return !excludes_linux;
-    }
-    includes_linux
 }
 
 #[cfg(test)]

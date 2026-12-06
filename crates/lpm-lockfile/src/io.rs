@@ -165,6 +165,10 @@ impl Lockfile {
     /// [`Lockfile::from_toml`]'s reader gate; together they make a
     /// bidirectional invariant rather than parser-only.
     pub fn to_toml(&self) -> Result<String, LockfileError> {
+        crate::libc_verification::lockfile_for_write(self).serialize_checked()
+    }
+
+    fn serialize_checked(&self) -> Result<String, LockfileError> {
         let lockfile_version = self.metadata.lockfile_version;
         let mut first_git_package: Option<&str> = None;
         for package in self.packages.iter().chain(self.workspace_packages.values()) {
@@ -234,7 +238,7 @@ impl Lockfile {
     }
 
     pub(crate) fn parse_uncached(input: &str) -> Result<Self, LockfileError> {
-        let lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
+        let mut lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
 
         let lockfile_version = lockfile.metadata.lockfile_version;
         if lockfile_version > LOCKFILE_VERSION {
@@ -291,6 +295,7 @@ impl Lockfile {
         lockfile
             .validate_provenance()
             .map_err(LockfileError::Deserialize)?;
+        crate::libc_verification::fill_after_parse(&mut lockfile);
         Ok(lockfile)
     }
 
@@ -330,6 +335,59 @@ impl Lockfile {
     pub fn exists(path: &Path) -> bool {
         path.exists()
     }
+}
+
+/// The `lockfile-version` a lockfile declares in a leading `[metadata]` table,
+/// the way LPM writes it, read without parsing the rest. `None` when the text
+/// doesn't start that way; callers then parse it in full.
+pub fn lockfile_version_from_header(text: &str) -> Option<u32> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    if lines.next()? != "[metadata]" {
+        return None;
+    }
+    for line in lines {
+        // A table, a multi-line string or an inline table, which may span
+        // lines, ends what a plain scan can trust.
+        if line.starts_with('[')
+            || line.contains("\"\"\"")
+            || line.contains("'''")
+            || line.contains('{')
+        {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("lockfile-version") {
+            return value.trim_start().strip_prefix('=')?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// [`lockfile_version_from_header`] for the lockfile at `path`, reading only
+/// its first few kilobytes.
+pub fn read_lockfile_version_from_header(path: &Path) -> Option<u32> {
+    use std::io::Read as _;
+
+    let mut head = [0u8; 4096];
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let head = &head[..filled];
+    let complete_lines = match head.iter().rposition(|byte| *byte == b'\n') {
+        Some(end) if filled == 4096 => &head[..=end],
+        _ => head,
+    };
+    lockfile_version_from_header(std::str::from_utf8(complete_lines).ok()?)
 }
 
 /// Remove the `lpm.lockb` that earlier LPM CLI versions wrote beside

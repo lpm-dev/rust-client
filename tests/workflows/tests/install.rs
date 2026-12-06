@@ -7,6 +7,12 @@ mod install_save_policy;
 mod support;
 
 use support::assertions;
+use support::libc_native::{
+    LIBC_NATIVE, LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,
+    host_npm_cpu, locked_workspace_native, mount_parent_with_native_build_for_another_libc,
+    native_linked_beside_parent_in, native_tarball_requests, native_version_document_requests,
+    project_with_a_version_13_lockfile_missing_libc,
+};
 use support::lpm_dependency_advisory::{
     STALE_REGISTRY_ADVISORY, WrapperRelease, answer_osv_for_dependency, dependency_advisory,
     mount_wrapper_with_npm_dependency, wrapper_project,
@@ -18169,6 +18175,933 @@ async fn install_strict_release_age_hydrates_platform_metadata_for_mature_option
         package.libc,
         ["glibc"],
         "platform metadata present only in npm's full manifest must survive release-age merging"
+    );
+}
+
+/// Remove the resolver's derived projections and keep the documents they came
+/// from: the cache every LPM upgrade leaves, since projections are versioned
+/// with the CLI.
+fn drop_cached_resolver_projections(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            drop_cached_resolver_projections(&path);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "projection")
+        {
+            std::fs::remove_file(&path).expect("remove cached resolver projection");
+        }
+    }
+}
+
+/// A strict release-age install that reaches a Linux native build through a
+/// range caches npm's whole abbreviated packument, which has no `libc`. A
+/// second install that pins the same version exactly must still record the
+/// version document's `libc` and skip the build on a host with the other libc.
+async fn assert_exact_pin_keeps_libc_after_the_abbreviated_packument_is_cached(
+    pinned_install_uses_strict_release_age: bool,
+) {
+    const PARENT: &str = LIBC_PARENT;
+    const NATIVE: &str = LIBC_NATIVE;
+    const VERSION: &str = LIBC_VERSION;
+    const STRICT_RELEASE_AGE: &str =
+        r#","lpm":{"minimumReleaseAge":86400,"minimumReleaseAgePolicy":"strict"}"#;
+
+    let manifest = |dependencies: &str, release_age: &str| {
+        format!(r#"{{"name":"libc-exact-pin","version":"1.0.0",{dependencies}{release_age}}}"#)
+    };
+    let project = TempProject::empty(&manifest(
+        &format!(r#""optionalDependencies":{{"{NATIVE}":"^1.0.0"}}"#),
+        STRICT_RELEASE_AGE,
+    ));
+    let mock = MockRegistry::start().await;
+
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+
+    let install = || {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "--json",
+                "install",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn lpm install")
+    };
+    let warm = install();
+    assert!(
+        warm.status.success(),
+        "range install that caches the abbreviated packument failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr),
+    );
+
+    project.write_file(
+        "package.json",
+        &manifest(
+            &format!(r#""dependencies":{{"{PARENT}":"{VERSION}"}}"#),
+            if pinned_install_uses_strict_release_age {
+                STRICT_RELEASE_AGE
+            } else {
+                ""
+            },
+        ),
+    );
+    std::fs::remove_file(project.path().join("lpm.lock")).expect("remove first lockfile");
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    drop_cached_resolver_projections(&project.cache_dir());
+    let pinned = install();
+    assert!(
+        pinned.status.success(),
+        "exact-pin install failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&pinned.stdout),
+        String::from_utf8_lossy(&pinned.stderr),
+    );
+
+    let lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("exact-pin lockfile should parse");
+    let native = lockfile
+        .packages
+        .iter()
+        .find(|package| package.name == NATIVE && package.version == VERSION)
+        .expect("the native build stays in the cross-platform lockfile");
+    assert_eq!(
+        native.libc,
+        [LIBC_VALUE],
+        "the lockfile must keep the version document's libc, not the abbreviated packument's gap"
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&pinned.stdout).expect("install --json emits JSON");
+    let installed: std::collections::HashSet<&str> = envelope["packages"]
+        .as_array()
+        .expect("packages must be an array")
+        .iter()
+        .filter_map(|package| package["name"].as_str())
+        .collect();
+    assert!(
+        !installed.contains(NATIVE),
+        "a build for another libc must not install"
+    );
+}
+
+#[tokio::test]
+async fn strict_release_age_exact_pin_keeps_libc_when_the_abbreviated_packument_is_already_cached()
+{
+    assert_exact_pin_keeps_libc_after_the_abbreviated_packument_is_cached(true).await;
+}
+
+#[tokio::test]
+async fn default_exact_pin_keeps_libc_when_a_strict_install_already_cached_the_abbreviated_packument()
+ {
+    assert_exact_pin_keeps_libc_after_the_abbreviated_packument_is_cached(false).await;
+}
+
+fn locked_native(project: &TempProject) -> lpm_lockfile::LockedPackage {
+    let lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("lockfile parses");
+    lockfile
+        .packages
+        .into_iter()
+        .find(|package| package.name == LIBC_NATIVE)
+        .expect("the native build stays locked")
+}
+
+#[tokio::test]
+async fn install_recovers_libc_missing_from_a_version_13_lockfile_and_upgrades_it() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "install failed\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 14")
+    );
+    assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
+        "a build for another libc must not install"
+    );
+}
+
+#[tokio::test]
+async fn frozen_install_uses_recovered_libc_without_writing_the_version_13_lockfile() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let before = project.read_file("lpm.lock");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn frozen lpm install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "frozen install failed\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        before,
+        "a frozen install never writes lpm.lock"
+    );
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
+        "a build for another libc must not install"
+    );
+}
+
+/// Remove every registry document and projection earlier runs cached under
+/// `cache_dir`, keeping only the libc answers cache.
+fn drop_cached_metadata_except_libc_answers(cache_dir: &std::path::Path) {
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            if entry.file_name() == "libc-answers" {
+                Some(path)
+            } else {
+                find(&path)
+            }
+        })
+    }
+    let answers = find(cache_dir);
+    let kept = cache_dir.with_file_name("libc-answers-kept");
+    if let Some(answers) = &answers {
+        std::fs::rename(answers, &kept).expect("set the answers cache aside");
+    }
+    std::fs::remove_dir_all(cache_dir).expect("drop cached registry metadata");
+    if let Some(answers) = &answers {
+        std::fs::create_dir_all(answers.parent().expect("the answers cache has a parent"))
+            .expect("recreate the answers cache's parent");
+        std::fs::rename(&kept, answers).expect("restore the answers cache");
+    }
+}
+
+fn frozen_install(project: &TempProject, mock: &MockRegistry) -> std::process::Output {
+    lpm_with_registry(project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn frozen lpm install")
+}
+
+#[tokio::test]
+async fn frozen_install_from_a_version_13_lockfile_is_up_to_date_once_its_tree_used_the_recovered_libc()
+ {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let first = frozen_install(&project, &mock);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let asked_before = native_version_document_requests(&mock).await;
+    assert!(asked_before > 0, "the first run asks the registry");
+    drop_cached_metadata_except_libc_answers(&project.cache_dir());
+
+    let second = frozen_install(&project, &mock);
+
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Up to date"),
+        "a tree built from the same recovered answers is current: {stderr}"
+    );
+    let asked_after = native_version_document_requests(&mock).await;
+    if cfg!(unix) {
+        assert_eq!(
+            asked_after, asked_before,
+            "the answer the first run cached is reused instead of asked for again"
+        );
+    } else {
+        assert!(
+            asked_after > asked_before,
+            "answers persist only where the cache's owner and mode are checked"
+        );
+    }
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 13")
+    );
+}
+
+/// Answers persist only where the cache's owner and mode are checked.
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_frozen_install_applies_the_libc_answers_an_online_install_cached() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    let online = frozen_install(&project, &mock);
+    assert!(
+        online.status.success(),
+        "{}",
+        String::from_utf8_lossy(&online.stderr)
+    );
+
+    let offline = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--offline",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn offline frozen lpm install");
+
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        offline.status.success(),
+        "the answers the online run cached keep the offline run from wanting the build it skipped: {stderr}"
+    );
+    assert!(!native_linked_beside_parent(&project));
+}
+
+#[tokio::test]
+async fn frozen_install_repairs_a_tree_whose_install_state_predates_libc_answers() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(503).await;
+    let unconfirmed = plain_install(&project, &mock);
+    assert!(
+        unconfirmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unconfirmed.stderr)
+    );
+    assert!(native_linked_beside_parent(&project));
+    // The install state an older release wrote records no libc answers.
+    let state_path = project.path().join(".lpm").join("install-hash");
+    let state = std::fs::read_to_string(&state_path).expect("install state");
+    let older: String = state
+        .lines()
+        .filter(|line| !line.starts_with("c:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&state_path, older).expect("rewrite install state");
+    mock.server().reset().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+
+    let repaired = frozen_install(&project, &mock);
+
+    let stderr = String::from_utf8_lossy(&repaired.stderr);
+    assert!(repaired.status.success(), "{stderr}");
+    assert!(!stderr.contains("Up to date"), "{stderr}");
+    assert!(
+        !native_linked_beside_parent(&project),
+        "the build for another libc must leave the installed tree"
+    );
+}
+
+#[tokio::test]
+async fn install_keeps_version_13_when_the_registry_cannot_confirm_a_native_rows_libc() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(503).await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "install failed\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        stderr.contains(
+            "Couldn't confirm the libc restriction of 1 Linux native package in lpm.lock"
+        ),
+        "{stderr}"
+    );
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("lockfile-version = 13"),
+        "an unverified native row must keep the older version so a later install retries: {lockfile}"
+    );
+    assert!(locked_native(&project).libc.is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceRepairRun {
+    Recursive,
+    Frozen,
+    Member,
+    /// A recursive install that can't confirm libc, then one that can.
+    RetryAfterUnconfirmed,
+    /// `lpm install <pkg>` in a member, which opens its workspace transaction
+    /// before the install runs.
+    AddInMember,
+    /// A recursive `--json` install, whose report must carry what the
+    /// workspace pass recovered.
+    RecursiveJson,
+}
+
+const LIBC_PURE_ADDITION: &str = "libc-pure-addition";
+
+async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+    run: WorkspaceRepairRun,
+) {
+    let frozen = run == WorkspaceRepairRun::Frozen;
+    let project = TempProject::empty(
+        r#"{"name":"libc-workspace-root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{"name":"libc-workspace-app","version":"1.0.0","dependencies":{{"{LIBC_PARENT}":"{LIBC_VERSION}"}}}}"#
+        ),
+    );
+    let mock = MockRegistry::start().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    mock.with_package(
+        LIBC_PURE_ADDITION,
+        LIBC_VERSION,
+        &make_tarball(LIBC_PURE_ADDITION, LIBC_VERSION),
+    )
+    .await;
+    let install = || {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "install",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn recursive lpm install")
+    };
+    let seed = install();
+    assert!(
+        seed.status.success(),
+        "seeding recursive install failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&seed.stdout),
+        String::from_utf8_lossy(&seed.stderr),
+    );
+
+    let lockfile_path = project.path().join("lpm.lock");
+    age_lockfile_to_version_13_without_libc(&project);
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    let _ = std::fs::remove_dir_all(project.path().join("packages/app/node_modules"));
+    std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
+
+    if run == WorkspaceRepairRun::RetryAfterUnconfirmed {
+        mock.server().reset().await;
+        mount_parent_with_native_build_for_another_libc(&mock, 503).await;
+        let unconfirmed = install();
+        assert!(
+            unconfirmed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&unconfirmed.stderr)
+        );
+        assert!(
+            project
+                .read_file("lpm.lock")
+                .contains("lockfile-version = 13")
+        );
+        mock.server().reset().await;
+        mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    }
+    let aged_text = project.read_file("lpm.lock");
+    let repaired = if run == WorkspaceRepairRun::AddInMember {
+        let mut add = lpm_with_registry(&project, &mock.url());
+        add.current_dir(project.path().join("packages/app")).args([
+            "install",
+            &format!("{LIBC_PURE_ADDITION}@{LIBC_VERSION}"),
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ]);
+        add.output().expect("spawn member lpm install <pkg>")
+    } else if run == WorkspaceRepairRun::Member {
+        let mut member = lpm_with_registry(&project, &mock.url());
+        member
+            .current_dir(project.path().join("packages/app"))
+            .args([
+                "install",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ]);
+        member.output().expect("spawn member lpm install")
+    } else if run == WorkspaceRepairRun::RetryAfterUnconfirmed {
+        bare_install(&project)
+    } else if run == WorkspaceRepairRun::RecursiveJson {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "--json",
+                "install",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn recursive lpm install --json")
+    } else if frozen {
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "install",
+                "--frozen-lockfile",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn frozen recursive lpm install")
+    } else {
+        install()
+    };
+
+    let stderr = String::from_utf8_lossy(&repaired.stderr);
+    assert!(
+        repaired.status.success(),
+        "recursive install failed\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&repaired.stdout),
+    );
+    if run == WorkspaceRepairRun::RecursiveJson {
+        let report: serde_json::Value =
+            serde_json::from_slice(&repaired.stdout).expect("recursive install --json emits JSON");
+        assert_eq!(
+            report["lockfile_libc"],
+            serde_json::json!({ "recovered": 1, "unconfirmed": 0 }),
+            "{report:#}"
+        );
+    } else {
+        assert!(
+            stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+            "{stderr}"
+        );
+    }
+    if frozen {
+        assert_eq!(
+            project.read_file("lpm.lock"),
+            aged_text,
+            "a frozen install never writes lpm.lock"
+        );
+        let again = lpm_with_registry(&project, &mock.url())
+            .args([
+                "--json",
+                "install",
+                "--frozen-lockfile",
+                "--policy",
+                "deny",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("spawn second frozen recursive lpm install");
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&again.stdout).expect("recursive install --json emits JSON");
+        let member = report["targets"]
+            .as_array()
+            .expect("targets are listed")
+            .iter()
+            .find(|target| target["name"] == "libc-workspace-app")
+            .expect("the member is a target");
+        assert_eq!(
+            member["up_to_date"], true,
+            "a member tree built from the same recovered answers is current: {report:#}"
+        );
+    } else {
+        let written =
+            lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("repaired union parses");
+        assert_eq!(written.metadata.lockfile_version, 14);
+        assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
+    }
+    // An earlier unconfirmed run fetched the build into the shared store,
+    // which installs never prune, so the retry checks the installed tree.
+    if run == WorkspaceRepairRun::RetryAfterUnconfirmed {
+        assert!(
+            !native_linked_beside_parent_in(&project.path().join("packages/app/node_modules")),
+            "the build for another libc must leave the installed tree"
+        );
+    } else {
+        assert_eq!(
+            native_tarball_requests(&mock).await,
+            0,
+            "a build for another libc must not install"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recursive_install_recovers_libc_missing_from_a_version_13_workspace_lockfile() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::Recursive,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn frozen_recursive_install_uses_recovered_libc_without_writing_the_workspace_lockfile() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::Frozen,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recursive_install_retries_libc_verification_after_an_install_that_could_not_confirm_it() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::RetryAfterUnconfirmed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recursive_install_json_reports_the_libc_rows_its_workspace_pass_recovered() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::RecursiveJson,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn member_add_recovers_libc_before_its_workspace_transaction_loads_the_lockfile() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::AddInMember,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn member_install_recovers_libc_missing_from_a_legacy_member_lockfile() {
+    let project =
+        TempProject::empty(r#"{"name":"libc-legacy-root","version":"1.0.0","private":true}"#);
+    let app = project.path().join("packages/app");
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{"name":"libc-legacy-app","version":"1.0.0","dependencies":{{"{LIBC_PARENT}":"{LIBC_VERSION}"}}}}"#
+        ),
+    );
+    let mock = MockRegistry::start().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    let member_install = || {
+        let mut command = lpm_with_registry(&project, &mock.url());
+        command.current_dir(&app).args([
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ]);
+        command.output().expect("spawn member lpm install")
+    };
+    // Before the root declares a workspace, the app installs on its own and
+    // keeps its own lockfile, which an older writer left at version 13.
+    let seed = member_install();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let member_lockfile = app.join("lpm.lock");
+    let current = std::fs::read_to_string(&member_lockfile).expect("member lockfile");
+    let libc_line = format!("libc = [\"{LIBC_VALUE}\"]\n");
+    assert_eq!(current.matches(&libc_line).count(), 1, "{current}");
+    std::fs::write(
+        &member_lockfile,
+        current
+            .replace("lockfile-version = 14", "lockfile-version = 13")
+            .replace(&libc_line, ""),
+    )
+    .expect("age the member lockfile");
+    std::fs::remove_dir_all(app.join("node_modules")).expect("remove node_modules");
+    std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
+    project.write_file(
+        "package.json",
+        r#"{"name":"libc-legacy-root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+
+    let output = member_install();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    assert_eq!(
+        native_tarball_requests(&mock).await,
+        0,
+        "a build for another libc must not install"
+    );
+}
+
+#[tokio::test]
+async fn member_install_recovers_libc_before_the_workspace_lockfile_is_loaded() {
+    assert_recursive_install_recovers_libc_from_a_version_13_workspace_lockfile(
+        WorkspaceRepairRun::Member,
+    )
+    .await;
+}
+
+/// `lpm install` without `--registry` or `--insecure`, so it can take the
+/// synchronous up-to-date lane a user's plain install takes. The npm route
+/// still reaches the project's mock registry.
+fn bare_install(project: &TempProject) -> std::process::Output {
+    lpm(project)
+        .args([
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install")
+}
+
+fn plain_install(project: &TempProject, mock: &MockRegistry) -> std::process::Output {
+    lpm_with_registry(project, &mock.url())
+        .args([
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install")
+}
+
+#[tokio::test]
+async fn an_install_that_could_not_confirm_libc_does_not_let_the_next_install_skip_the_repair() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(503).await;
+    let unconfirmed = plain_install(&project, &mock);
+    assert!(
+        unconfirmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unconfirmed.stderr)
+    );
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 13")
+    );
+    assert!(
+        native_linked_beside_parent(&project),
+        "without an answer the row reads as unrestricted, so the build installs"
+    );
+
+    mock.server().reset().await;
+    mount_parent_with_native_build_for_another_libc(&mock, 200).await;
+    let retried = bare_install(&project);
+
+    let stderr = String::from_utf8_lossy(&retried.stderr);
+    assert!(retried.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("Up to date"),
+        "a tree built from unverified rows must be reconciled, not reported up to date: {stderr}"
+    );
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 14")
+    );
+    assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
+    assert!(
+        !native_linked_beside_parent(&project),
+        "the build for another libc must leave the installed tree"
+    );
+}
+
+/// Whether the native build is linked as a dependency of `LIBC_PARENT`: the
+/// isolated layout links a package's dependencies beside it.
+fn native_linked_beside_parent(project: &TempProject) -> bool {
+    native_linked_beside_parent_in(&project.path().join("node_modules"))
+}
+
+#[tokio::test]
+async fn install_rejects_a_registry_answer_for_a_different_artifact_of_the_same_version() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{LIBC_NATIVE}/{LIBC_VERSION}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": LIBC_NATIVE,
+            "version": LIBC_VERSION,
+            "cpu": [host_npm_cpu()],
+            "libc": ["glibc"],
+            "dist": {
+                "tarball": mock.tarball_url(LIBC_NATIVE, LIBC_VERSION),
+                "integrity": compute_integrity(b"a different artifact"),
+            }
+        })))
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+
+    let output = plain_install(&project, &mock);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Couldn't confirm the libc restriction of 1 Linux native package in lpm.lock"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("lockfile-version = 13")
+    );
+    assert!(locked_native(&project).libc.is_empty());
+}
+
+fn json_install(project: &TempProject, mock: &MockRegistry) -> serde_json::Value {
+    let output = lpm_with_registry(project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install --json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("install --json emits JSON")
+}
+
+#[tokio::test]
+async fn install_package_json_reports_the_libc_rows_it_recovered() {
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(200).await;
+    mock.with_package(
+        LIBC_PURE_ADDITION,
+        LIBC_VERSION,
+        &make_tarball(LIBC_PURE_ADDITION, LIBC_VERSION),
+    )
+    .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            &format!("{LIBC_PURE_ADDITION}@{LIBC_VERSION}"),
+            "--policy",
+            "deny",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install <pkg> --json");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("install <pkg> --json emits JSON");
+    assert_eq!(
+        report["lockfile_libc"],
+        serde_json::json!({ "recovered": 1, "unconfirmed": 0 }),
+        "{report:#}"
+    );
+}
+
+#[tokio::test]
+async fn install_json_reports_libc_rows_it_recovered_and_could_not_confirm() {
+    let (unconfirmed_project, unconfirmed_mock) =
+        project_with_a_version_13_lockfile_missing_libc(503).await;
+    let unconfirmed = json_install(&unconfirmed_project, &unconfirmed_mock);
+    insta::assert_json_snapshot!(
+        "install_json_lockfile_libc_unconfirmed",
+        unconfirmed["lockfile_libc"]
+    );
+    assert!(
+        unconfirmed["warnings"]
+            .as_array()
+            .expect("warnings are listed")
+            .iter()
+            .any(|warning| {
+                warning.as_str().is_some_and(|text| {
+                    text.starts_with("Couldn't confirm the libc restriction of 1")
+                })
+            }),
+        "{unconfirmed:#}"
+    );
+
+    let (recovered_project, recovered_mock) =
+        project_with_a_version_13_lockfile_missing_libc(200).await;
+    let recovered = json_install(&recovered_project, &recovered_mock);
+    assert_eq!(
+        recovered["lockfile_libc"],
+        serde_json::json!({ "recovered": 1, "unconfirmed": 0 })
     );
 }
 

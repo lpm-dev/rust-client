@@ -3147,6 +3147,146 @@ async fn get_npm_version_metadata_direct_refetches_wrong_cached_version_document
     assert!(fetched.metadata.versions.contains_key(version));
 }
 
+/// npm's abbreviated packument for a Linux native build: it keeps `os` and
+/// `cpu` but has no `libc`, unlike the version document.
+async fn mount_linux_native_documents(
+    server: &wiremock::MockServer,
+    pkg: &str,
+    version_document_requests: u64,
+) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let dist = serde_json::json!({
+        "tarball": format!("https://example.com/{pkg}-1.0.0.tgz"),
+        "integrity": "sha512-native"
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": pkg,
+            "dist-tags": { "latest": "1.0.0" },
+            "modified": "2025-01-01T00:00:00.000Z",
+            "versions": {
+                "1.0.0": {
+                    "name": pkg,
+                    "version": "1.0.0",
+                    "os": ["linux"],
+                    "cpu": ["arm64"],
+                    "dist": dist
+                }
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}/1.0.0")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": pkg,
+            "version": "1.0.0",
+            "os": ["linux"],
+            "cpu": ["arm64"],
+            "libc": ["musl"],
+            "dist": dist
+        })))
+        .expect(version_document_requests)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn selected_version_lookup_fetches_the_version_document_when_the_cached_abbreviated_entry_omits_libc()
+ {
+    let server = wiremock::MockServer::start().await;
+    let pkg = "native-musl-disk";
+    mount_linux_native_documents(&server, pkg, 1).await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(cache.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    client.get_npm_metadata_direct(pkg).await.unwrap();
+    let selected = client
+        .get_npm_version_metadata_direct_with_timings(pkg, "1.0.0")
+        .await
+        .unwrap();
+
+    assert_eq!(selected.metadata.versions["1.0.0"].libc, vec!["musl"]);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn selected_version_lookup_from_the_memory_cache_fetches_the_version_document_when_the_abbreviated_entry_omits_libc()
+ {
+    let server = wiremock::MockServer::start().await;
+    let pkg = "native-musl-memory";
+    mount_linux_native_documents(&server, pkg, 1).await;
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None)
+        .clone_with_metadata_memory_cache();
+
+    client.get_npm_metadata_direct(pkg).await.unwrap();
+    let selected = client
+        .get_npm_version_metadata_direct_with_timings(pkg, "1.0.0")
+        .await
+        .unwrap();
+
+    assert_eq!(selected.metadata.versions["1.0.0"].libc, vec!["musl"]);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn selected_version_lookup_still_serves_a_pure_js_entry_from_the_cached_abbreviated_packument()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let pkg = "pure-js-entry";
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": pkg,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": pkg,
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": "https://example.com/pure-js-entry-1.0.0.tgz",
+                        "integrity": "sha512-pure"
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}/1.0.0")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(cache.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    client.get_npm_metadata_direct(pkg).await.unwrap();
+    let selected = client
+        .get_npm_version_metadata_direct_with_timings(pkg, "1.0.0")
+        .await
+        .unwrap();
+
+    assert!(selected.timings.cache_hit);
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn parallel_fetch_preserves_input_order_across_varying_latencies() {
     use wiremock::matchers::{method, path};

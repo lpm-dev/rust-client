@@ -313,6 +313,9 @@ fn json_error_envelope(
     if let Some(security) = firewall_bypassed.security_json() {
         json["security"] = security;
     }
+    // A command can fail after recovering libc restrictions an older lockfile
+    // lost, as when the firewall blocks `lpm fetch`.
+    crate::commands::install::attach_lockfile_libc_report(&mut json);
     if let Some(hint) = usage_hint {
         json["hint"] = serde_json::json!(hint);
     }
