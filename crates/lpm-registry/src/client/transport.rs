@@ -471,6 +471,26 @@ impl RegistryClient {
     /// **Never returns `Some("")`.** Empty tokens are filtered so
     /// downstream `bearer_auth(empty)` calls cannot produce
     /// `Authorization: Bearer ` (empty value) headers.
+    /// Whether a request with `posture` would refresh the session before it
+    /// is sent, because the stored token is missing or known to be expired.
+    pub(super) fn session_refreshes_before_use(
+        &self,
+        posture: AuthPosture,
+    ) -> Result<bool, LpmError> {
+        if posture == AuthPosture::PackageRead || !posture.allows_recovery() {
+            return Ok(false);
+        }
+        let Some(session) = &self.session else {
+            return Ok(false);
+        };
+        let Some(source) = session.current_source()? else {
+            return Ok(false);
+        };
+        Ok(source.refresh_policy() == RefreshPolicy::IfRefreshable
+            && (!session.has_token()?
+                || lpm_auth::session_needs_proactive_refresh(session.registry_url())))
+    }
+
     pub(super) fn current_bearer(&self, posture: AuthPosture) -> Result<Option<String>, LpmError> {
         if !posture.attaches_bearer() {
             return Ok(None);

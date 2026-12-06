@@ -14,10 +14,11 @@ const ENV_NPM_FIREWALL_CACHE: &str = "LPM_NPM_FIREWALL_CACHE";
 const DEFAULT_MONITOR_VERDICT_CACHE_TTL_SECS: u64 = 300;
 const MAX_MONITOR_VERDICT_CACHE_ENTRIES: usize = 10_000;
 const MAX_MONITOR_VERDICT_CACHE_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// Each verdict chunk is one request, and parallel chunks can reach separate
-/// cold server isolates. The server takes at most 1 MiB of body, which this
-/// many worst-case package coordinates stay well under.
-pub(super) const MAX_FIREWALL_BATCH_PACKAGES: usize = 1024;
+/// Packages per verdict request. Two server limits bound it: a 1 MiB body,
+/// which this many of the longest coordinates the server accepts stay under,
+/// and Cloudflare's 1000 KV reads per request, which the server spends one per
+/// package when its flagged-package index can't answer.
+pub(super) const MAX_FIREWALL_BATCH_PACKAGES: usize = 512;
 const MAX_FIREWALL_INFLIGHT_CHUNKS: usize = 4;
 const STREAM_CHUNK_IDLE_FLUSH: std::time::Duration = std::time::Duration::from_millis(20);
 pub(super) const DEFAULT_NPM_FIREWALL_CHUNK_SIZE: usize = 64;
@@ -1963,40 +1964,80 @@ fn serialize_bounded_monitor_verdict_cache(
     }
 }
 
+/// How long a flush waits for another one to finish with the cache before
+/// giving up on its best-effort write.
+const MONITOR_VERDICT_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn update_monitor_verdict_cache(
     target: &MonitorVerdictCacheTarget,
     additions: Vec<(String, MonitorVerdictCacheEntry)>,
     removals: Vec<String>,
     now_secs: u64,
 ) {
+    update_monitor_verdict_cache_within(
+        target,
+        additions,
+        removals,
+        now_secs,
+        MONITOR_VERDICT_LOCK_PATIENCE,
+    );
+}
+
+fn update_monitor_verdict_cache_within(
+    target: &MonitorVerdictCacheTarget,
+    additions: Vec<(String, MonitorVerdictCacheEntry)>,
+    removals: Vec<String>,
+    now_secs: u64,
+    patience: std::time::Duration,
+) {
     if additions.is_empty() && removals.is_empty() {
         return;
     }
+    let create = !additions.is_empty();
+    let Some(opened) = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, create) else {
+        return;
+    };
     // Workspace targets and concurrent commands flush the same file, so the
-    // read-merge-write runs under one lock beside the directory: opening the
-    // directory can purge it of untrusted files, so the lock can't live inside.
-    let lock_path = target
-        .cache_root
-        .join(format!("{MONITOR_VERDICT_SUBDIR}.lock"));
-    let merged = lpm_common::with_exclusive_lock(lock_path, || {
-        merge_monitor_verdict_cache(target, additions, removals, now_secs);
-        Ok(())
-    });
-    if let Err(error) = merged {
-        tracing::debug!(%error, "failed to lock firewall monitor verdict cache");
+    // read-merge-write runs under one lock. It lives in the validated cache
+    // root beside the directory, since opening the directory can purge it.
+    let Some(_lock) = lock_monitor_verdict_cache(&opened.root, &target.cache_root, patience) else {
+        tracing::debug!("firewall monitor verdict cache stayed locked; skipped its update");
+        return;
+    };
+    merge_monitor_verdict_cache(target, opened, additions, removals, now_secs);
+}
+
+fn lock_monitor_verdict_cache(
+    root: &cap_std::fs::Dir,
+    cache_root: &Path,
+    patience: std::time::Duration,
+) -> Option<lpm_common::ExclusiveLockHandle> {
+    let name = std::ffi::OsString::from(format!("{MONITOR_VERDICT_SUBDIR}.lock"));
+    let started = Instant::now();
+    let mut delay = std::time::Duration::from_millis(1);
+    loop {
+        match lpm_common::try_acquire_capability_exclusive_lock(root, cache_root, &name) {
+            Ok(Some(handle)) => return Some(handle),
+            Ok(None) if started.elapsed() < patience => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::debug!(%error, "failed to lock firewall monitor verdict cache");
+                return None;
+            }
+        }
     }
 }
 
 fn merge_monitor_verdict_cache(
     target: &MonitorVerdictCacheTarget,
+    opened: crate::private_cache_dir::OpenedPrivateCacheDir,
     additions: Vec<(String, MonitorVerdictCacheEntry)>,
     removals: Vec<String>,
     now_secs: u64,
 ) {
-    let create = !additions.is_empty();
-    let Some(opened) = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, create) else {
-        return;
-    };
     let dir = opened.dir;
     // If the directory failed the trust check before being healed to 0700, discard
     // any pre-existing file instead of laundering potentially planted entries.
@@ -3977,11 +4018,13 @@ mod tests {
 
     #[test]
     fn a_full_verdict_chunk_of_the_longest_package_coordinates_fits_the_servers_body_limit() {
+        // The verdict endpoint's limits: 1 MiB of body, names of 214
+        // characters, versions of 128 and integrity strings of 1000.
         const SERVER_BODY_LIMIT: usize = 1024 * 1024;
         let package = NpmFirewallBatchPackage {
             name: format!("@{}/{}", "s".repeat(106), "n".repeat(106)),
-            version: format!("1.0.0-{}", "p".repeat(250)),
-            integrity: Some(format!("sha512-{} sha1-{}", "A".repeat(88), "B".repeat(28))),
+            version: format!("1.0.0-{}", "p".repeat(122)),
+            integrity: Some(format!("sha512-{}", "A".repeat(993))),
             published_at: Some("2026-12-06T00:00:00.000Z".to_string()),
         };
         let body = serde_json::json!({
@@ -4332,6 +4375,67 @@ mod tests {
             open_monitor_verdict_cache_dir_nofollow(&cache_root, false).is_none(),
             "read-only verdict cache open must reject group-writable cache root"
         );
+    }
+
+    #[test]
+    fn a_monitor_cache_flush_gives_up_while_another_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let target = MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        };
+        let now_secs = 1_700_000_000;
+        let entry = |key: &str| {
+            (
+                key.to_string(),
+                MonitorVerdictCacheEntry {
+                    expires_at: now_secs + 120,
+                    unknown: true,
+                    matched: false,
+                },
+            )
+        };
+        update_monitor_verdict_cache(&target, vec![entry("first@1.0.0")], Vec::new(), now_secs);
+        let opened = open_monitor_verdict_cache_dir_nofollow(&target.cache_root, false).unwrap();
+        let held =
+            lock_monitor_verdict_cache(&opened.root, &target.cache_root, std::time::Duration::ZERO)
+                .expect("the cache is unlocked");
+
+        let started = Instant::now();
+        update_monitor_verdict_cache_within(
+            &target,
+            vec![entry("second@1.0.0")],
+            Vec::new(),
+            now_secs,
+            std::time::Duration::from_millis(50),
+        );
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        let cached = read_monitor_verdict_cache(&target, now_secs);
+        assert!(cached.contains_key("first@1.0.0"));
+        assert!(
+            !cached.contains_key("second@1.0.0"),
+            "a best-effort write skipped while the cache was locked"
+        );
+    }
+
+    #[test]
+    fn a_monitor_cache_flush_of_removals_alone_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let target = MonitorVerdictCacheTarget {
+            cache_root: root.path().join("metadata-cache"),
+            filename: "verdicts.json".to_string(),
+        };
+
+        update_monitor_verdict_cache(
+            &target,
+            Vec::new(),
+            vec!["gone@1.0.0".to_string()],
+            1_700_000_000,
+        );
+
+        assert!(!target.cache_root.exists());
     }
 
     #[test]

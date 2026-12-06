@@ -628,6 +628,7 @@ fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
         total_ms: 28,
         request_body_bytes: 2048,
         response_body_bytes: 4096,
+        connection_wait_ms: 6,
     }));
 
     let json = stats.to_json();
@@ -665,6 +666,7 @@ fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
     assert_eq!(json["client"]["jsonParseMs"], 4);
     assert_eq!(json["client"]["totalMs"], 28);
     assert_eq!(json["client"]["requestBodyBytes"], 2048);
+    assert_eq!(json["client"]["connectionWaitMs"], 6);
     assert_eq!(json["client"]["responseBodyBytes"], 4096);
 }
 

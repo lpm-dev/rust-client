@@ -242,6 +242,17 @@ impl FirewallTestServer {
         self.events.lock().unwrap().clone()
     }
 
+    /// Wait, at most five seconds, until `count` requests have arrived.
+    async fn until_requests(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.requested_package_counts().len() < count {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} requests: {:?}", self.events()));
+    }
+
     fn requested_package_counts(&self) -> Vec<usize> {
         self.events()
             .iter()
@@ -307,9 +318,7 @@ async fn verdict_requests_sent_during_a_firewall_warm_up_wait_for_its_answer() {
                 .await
         }
     });
-    while server.events().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    server.until_requests(1).await;
 
     client
         .npm_firewall_batch_verdicts(&kleur())
@@ -330,6 +339,79 @@ async fn verdict_requests_sent_during_a_firewall_warm_up_wait_for_its_answer() {
         ),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn a_stalled_firewall_warm_up_holds_verdict_requests_back_only_until_its_timeout() {
+    let server = FirewallTestServer::start(Duration::from_secs(30)).await;
+    let client = Arc::new(server.client());
+    let warming = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .warm_npm_firewall_connection_within(
+                    AuthPosture::AuthRequired,
+                    Duration::from_millis(200),
+                )
+                .await
+        }
+    });
+    server.until_requests(1).await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.npm_firewall_batch_verdicts(&kleur()),
+    )
+    .await
+    .expect("a warm-up the server never answers must not hold verdicts past its timeout")
+    .expect("verdict request");
+
+    assert_eq!(response.summary.allow, 1);
+    let timing = response.client_timing.expect("client timing");
+    assert!(
+        (100..2_000).contains(&timing.connection_wait_ms),
+        "the verdict waited for the warm-up and no longer: {timing:?}"
+    );
+    assert!(warming.await.unwrap().is_err(), "the warm-up timed out");
+}
+
+#[tokio::test]
+async fn firewall_warm_up_sends_nothing_while_the_session_must_refresh_first() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _lock = auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedAuthEnv::file_backed(home.path());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    lpm_auth::store_refresh_backed_session(
+        &server.uri(),
+        "expired-access",
+        "valid-refresh",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    lpm_auth::set_session_access_token_expiry(&server.uri(), "2000-01-01T00:00:00Z");
+    let client = RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_session(std::sync::Arc::new(lpm_auth::SessionManager::new(
+            server.uri(),
+            None,
+        )));
+
+    client
+        .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+        .await
+        .expect("warm-up");
+
+    server.verify().await;
 }
 
 #[tokio::test]

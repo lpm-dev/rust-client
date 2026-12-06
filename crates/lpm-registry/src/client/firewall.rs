@@ -2,9 +2,12 @@ use super::transport::ExchangeDeadline;
 use super::*;
 
 /// How long a warm-up may hold back the verdict requests waiting for the
-/// connection it opens. A cold server isolate loads its index in about a
-/// second.
-const FIREWALL_WARM_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// connection it opens. A cold server isolate loads its index in well under
+/// a second.
+const FIREWALL_WARM_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The most of a warm-up's answer read; it is an empty batch's summary.
+const FIREWALL_WARM_UP_MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +54,9 @@ pub struct NpmFirewallClientTiming {
     pub total_ms: u64,
     pub request_body_bytes: u64,
     pub response_body_bytes: u64,
+    /// Time spent waiting for a warm-up to open the connection; part of
+    /// `request_ms`.
+    pub connection_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -289,36 +295,57 @@ impl RegistryClient {
 
     /// Open the connection later verdict requests share, and have the server
     /// load its flagged-package index, with an empty batch that decides
-    /// nothing. Sends nothing without a bearer for `posture`, after a verdict
-    /// request or after an earlier warm-up. Verdict requests sent meanwhile
-    /// wait for its answer, at most five seconds.
+    /// nothing. Sends nothing without a bearer for `posture`, while the
+    /// session needs refreshing first, after a verdict request or after an
+    /// earlier warm-up. Verdict requests sent meanwhile wait for its answer,
+    /// at most two seconds.
     pub async fn warm_npm_firewall_connection(&self, posture: AuthPosture) -> Result<(), LpmError> {
-        let Some(_warming) = self.http.firewall_connection.try_warm() else {
+        self.warm_npm_firewall_connection_within(posture, FIREWALL_WARM_UP_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn warm_npm_firewall_connection_within(
+        &self,
+        posture: AuthPosture,
+        timeout: std::time::Duration,
+    ) -> Result<(), LpmError> {
+        if self.http.firewall_connection.is_used() || self.session_refreshes_before_use(posture)? {
             return Ok(());
-        };
+        }
         let Some(bearer) = self.current_bearer(posture)? else {
             return Ok(());
         };
         self.validate_base_url()?;
         let url = format!("{}/api/registry/-/npm-firewall/verdicts", self.base_url);
-        let response = self
-            .http
-            .for_firewall_url(&url)
-            .await?
+        let client = self.http.for_firewall_url(&url).await?;
+        // Held only while the request is on the wire, which the timeout bounds.
+        let Some(_warming) = self.http.firewall_connection.try_warm() else {
+            return Ok(());
+        };
+        let mut response = client
             .post(&url)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .bearer_auth(bearer)
             .body(r#"{"packages":[],"decisionDetail":"actionable"}"#)
-            .timeout(FIREWALL_WARM_UP_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?;
         let status = response.status();
-        response
-            .bytes()
+        // Reading the answer to its end leaves the connection reusable; an
+        // oversized one is dropped instead of buffered.
+        let mut read = 0usize;
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?;
+            .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?
+        {
+            read = read.saturating_add(chunk.len());
+            if read > FIREWALL_WARM_UP_MAX_ANSWER_BYTES {
+                break;
+            }
+        }
         if status.is_success() {
             Ok(())
         } else {
@@ -399,10 +426,12 @@ impl RegistryClient {
         let total_started = std::time::Instant::now();
         let request_started = std::time::Instant::now();
         let exchange_deadline = std::sync::Mutex::new(None);
+        let connection_wait = std::sync::atomic::AtomicU64::new(0);
         let response = self
             .execute_with_recovery(posture, || {
                 let body = body.clone();
                 let url = url.clone();
+                let connection_wait = &connection_wait;
                 let deadline =
                     timeout.map(|timeout| ExchangeDeadline::starting_now(timeout, "LPM Firewall"));
                 *exchange_deadline
@@ -424,7 +453,8 @@ impl RegistryClient {
                         LpmError::Network(format!("failed to build request: {error}"))
                     })?;
                     let provider = super::http::FirewallClientProvider(self.http.as_ref());
-                    self.http
+                    let (answered, waited) = self
+                        .http
                         .firewall_connection
                         .send(self.send_request_with_retry_and_client_provider(
                             request,
@@ -433,8 +463,12 @@ impl RegistryClient {
                             &provider,
                             super::transport::FailedAnswer::Error,
                         ))
-                        .await
-                        .and_then(super::transport::Answered::into_response)
+                        .await;
+                    connection_wait.fetch_add(
+                        u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    answered.and_then(super::transport::Answered::into_response)
                 })
             })
             .await?;
@@ -484,6 +518,7 @@ impl RegistryClient {
             total_ms: elapsed_millis(total_started),
             request_body_bytes,
             response_body_bytes: body_timings.body_bytes,
+            connection_wait_ms: connection_wait.into_inner(),
         });
         Ok(parsed)
     }

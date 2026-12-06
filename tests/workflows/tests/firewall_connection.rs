@@ -220,3 +220,20 @@ async fn failed_firewall_warm_up_still_blocks_in_enforce_mode() {
     );
     assert_eq!(project.take_requested_package_counts().first(), Some(&0));
 }
+
+#[tokio::test]
+async fn install_of_only_linked_packages_sends_no_firewall_warm_up() {
+    let project = FirewallProject::start("monitor", "allow", 200).await;
+    project.project.write_file(
+        "package.json",
+        r#"{"name":"firewall-connection","version":"1.0.0","dependencies":{"local-tool":"link:./local-tool"}}"#,
+    );
+    project.project.write_file(
+        "local-tool/package.json",
+        r#"{"name":"local-tool","version":"1.0.0"}"#,
+    );
+
+    succeeded(&project.install());
+
+    assert!(project.take_requested_package_counts().is_empty());
+}

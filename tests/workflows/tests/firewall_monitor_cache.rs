@@ -105,20 +105,19 @@ impl MonitorWorkspace {
     }
 
     fn install(&self) {
+        self.run(&["install"]);
+    }
+
+    fn run(&self, command: &[&str]) {
         let output = lpm_with_registry(&self.project, &self.mock.url())
             .env("LPM_TOKEN", "lpm_monitor_cache_test_token")
-            .args([
-                "install",
-                "--policy",
-                "deny",
-                "--no-security-summary",
-                "--no-skills",
-            ])
+            .args(command)
+            .args(["--policy", "deny", "--no-security-summary", "--no-skills"])
             .output()
-            .expect("spawn recursive lpm install");
+            .expect("spawn lpm");
         assert!(
             output.status.success(),
-            "recursive monitor install failed\nstdout:\n{}\nstderr:\n{}",
+            "{command:?} failed\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -189,5 +188,41 @@ async fn recursive_monitor_rerun_within_the_cache_lifetime_asks_for_no_verdicts(
             requests, 0,
             "every member's verdicts must survive in the cache, but {name} was asked again"
         );
+    }
+}
+
+#[tokio::test]
+async fn filtered_install_of_a_package_into_several_members_asks_once_for_each_package_they_share()
+{
+    let workspace = MonitorWorkspace::start().await;
+    workspace.install();
+    std::fs::remove_dir_all(workspace.project.cache_dir()).expect("drop cached verdicts");
+    workspace
+        .mock
+        .with_package(
+            "monitor-added",
+            VERSION,
+            &make_tarball("monitor-added", VERSION),
+        )
+        .await;
+    workspace.take_requests_per_package();
+
+    let filters: Vec<String> = MEMBERS
+        .iter()
+        .map(|member| format!("@monitor-cache/{member}"))
+        .collect();
+    let mut command = vec!["install", "monitor-added@1.0.0"];
+    for filter in &filters {
+        command.extend(["--filter", filter.as_str()]);
+    }
+    workspace.run(&command);
+
+    for (name, requests) in workspace.take_requests_per_package() {
+        if SHARED.contains(&name.as_str()) {
+            assert_eq!(
+                requests, 1,
+                "members installing together should ask about {name} once"
+            );
+        }
     }
 }

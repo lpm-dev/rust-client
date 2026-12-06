@@ -25,20 +25,31 @@ pub(super) struct FirewallConnection {
 }
 
 impl FirewallConnection {
-    /// Run `send` once a warm-up in flight has been answered.
-    pub(super) async fn send<T>(&self, send: impl std::future::Future<Output = T>) -> T {
+    /// Run `send` once a warm-up in flight has been answered, with how long
+    /// it waited for that.
+    pub(super) async fn send<T>(
+        &self,
+        send: impl std::future::Future<Output = T>,
+    ) -> (T, std::time::Duration) {
         self.used.store(true, std::sync::atomic::Ordering::Release);
+        let waiting = std::time::Instant::now();
         drop(self.warming.lock().await);
-        send.await
+        let waited = waiting.elapsed();
+        (send.await, waited)
+    }
+
+    /// Whether a verdict request or a warm-up has used the connection.
+    pub(super) fn is_used(&self) -> bool {
+        self.used.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The right to warm the connection up: once, and only before any
-    /// verdict request. Requests wait while the guard is held.
+    /// verdict request. Requests wait while the guard is held. Taking the
+    /// guard before marking the connection used means a verdict request
+    /// either waits for this warm-up or stops it from starting.
     pub(super) fn try_warm(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        if self.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return None;
-        }
-        self.warming.try_lock().ok()
+        let guard = self.warming.try_lock().ok()?;
+        (!self.used.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(guard)
     }
 }
 

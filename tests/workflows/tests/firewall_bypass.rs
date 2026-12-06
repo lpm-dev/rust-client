@@ -247,7 +247,7 @@ async fn bypassed_version_is_listed_in_the_install_json_security_report() {
 async fn monitor_reports_what_a_rule_would_allow_when_a_later_verdict_batch_fails() {
     let mock = MockRegistry::start().await;
     let names: Vec<String> = std::iter::once("aaa-agent-tool".to_string())
-        .chain((0..1024).map(|index| format!("filler-{index:04}")))
+        .chain((0..512).map(|index| format!("filler-{index:03}")))
         .collect();
     for name in &names {
         mock.with_package(name, "1.0.0", &make_tarball(name, "1.0.0"))
