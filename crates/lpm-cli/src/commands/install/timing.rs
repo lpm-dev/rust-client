@@ -125,6 +125,9 @@ pub(super) struct TaskTimings {
     pub(super) declared_unpacked_bytes: Option<u64>,
     pub(super) supplemental_permit_hold_ms: u128,
     pub(super) supplemental_permit_lease_expired: bool,
+    /// How often a large stream gave its supplemental permits back to waiting
+    /// extracts.
+    pub(super) supplemental_permit_yields: u64,
 }
 
 impl TaskTimings {
@@ -164,6 +167,7 @@ impl TaskTimings {
             declared_unpacked_bytes: None,
             supplemental_permit_hold_ms: 0,
             supplemental_permit_lease_expired: false,
+            supplemental_permit_yields: 0,
         }
     }
 
@@ -187,12 +191,14 @@ impl TaskTimings {
         declared_unpacked_bytes: Option<std::num::NonZeroU64>,
         supplemental_hold_ms: u128,
         supplemental_lease_expired: bool,
+        supplemental_yields: usize,
     ) -> Self {
         self.streaming_weight_requested = requested_weight;
         self.streaming_weight_acquired = acquired_weight;
         self.declared_unpacked_bytes = declared_unpacked_bytes.map(std::num::NonZeroU64::get);
         self.supplemental_permit_hold_ms = supplemental_hold_ms;
         self.supplemental_permit_lease_expired = supplemental_lease_expired;
+        self.supplemental_permit_yields = u64::try_from(supplemental_yields).unwrap_or(u64::MAX);
         self
     }
 
@@ -271,6 +277,7 @@ pub(super) struct FetchBreakdown {
     pub(super) supplemental_permit_hold_sum_ms: u128,
     pub(super) supplemental_permit_hold_max_ms: u128,
     pub(super) supplemental_permit_lease_expired_count: u64,
+    pub(super) supplemental_permit_yield_count: u64,
 }
 
 /// speculative-fetch counters.
@@ -649,6 +656,9 @@ impl FetchBreakdown {
             .max(t.supplemental_permit_hold_ms);
         self.supplemental_permit_lease_expired_count +=
             u64::from(t.supplemental_permit_lease_expired);
+        self.supplemental_permit_yield_count = self
+            .supplemental_permit_yield_count
+            .saturating_add(t.supplemental_permit_yields);
     }
 
     /// Serialize as a JSON object for `lpm install --json` output.
@@ -680,6 +690,7 @@ impl FetchBreakdown {
                 "supplemental_hold_sum_ms": self.supplemental_permit_hold_sum_ms,
                 "supplemental_hold_max_ms": self.supplemental_permit_hold_max_ms,
                 "supplemental_lease_expired_count": self.supplemental_permit_lease_expired_count,
+                "supplemental_yield_count": self.supplemental_permit_yield_count,
             },
         })
     }
@@ -696,6 +707,9 @@ pub(super) struct FetchOverlapStats {
     pub(super) skipped_auth_count: u64,
     pub(super) skipped_optional_count: u64,
     pub(super) skipped_engine_count: u64,
+    /// Large packages the prefetch left to the fetch phase so one of the
+    /// install's largest downloads outside it keeps a streaming slot.
+    pub(super) deferred_streaming_count: u64,
     pub(super) buffered_count: u64,
     pub(super) buffered_dispatch_count: u64,
     pub(super) buffer_wait_sum_ms: u128,
@@ -731,6 +745,7 @@ impl FetchOverlapStats {
             "failed_count": self.failed_count,
             "skipped_platform_count": self.skipped_platform_count,
             "skipped_auth_count": self.skipped_auth_count,
+            "deferred_streaming_count": self.deferred_streaming_count,
             "skipped_optional_count": self.skipped_optional_count,
             "skipped_engine_count": self.skipped_engine_count,
             "buffered_count": self.buffered_count,
@@ -1318,6 +1333,7 @@ impl SlowPackageTimings {
                         "declared_unpacked_bytes": timings.declared_unpacked_bytes,
                         "supplemental_permit_hold_ms": timings.supplemental_permit_hold_ms,
                         "supplemental_permit_lease_expired": timings.supplemental_permit_lease_expired,
+                        "supplemental_permit_yields": timings.supplemental_permit_yields,
                     });
                     if let Some(phase) = entry.phase {
                         row["phase"] = serde_json::json!(phase);
@@ -2058,7 +2074,7 @@ mod tests {
     fn zero_millisecond_streaming_pipeline_is_counted_once() {
         let timings = TaskTimings::default()
             .with_streaming_pipeline(2, 0, 0)
-            .with_streaming_admission(3, 2, None, 11, true);
+            .with_streaming_admission(3, 2, None, 11, true, 2);
         let mut breakdown = FetchBreakdown::default();
         breakdown.record(timings);
         let json = breakdown.to_json();
@@ -2074,6 +2090,7 @@ mod tests {
             json["streaming_admission"]["supplemental_lease_expired_count"],
             1
         );
+        assert_eq!(json["streaming_admission"]["supplemental_yield_count"], 2);
     }
 
     #[test]
@@ -2103,7 +2120,7 @@ mod tests {
             ..TaskTimings::default()
         }
         .with_streaming_pipeline(0, 0, 0)
-        .with_streaming_admission(3, 2, std::num::NonZeroU64::new(100), 0, false);
+        .with_streaming_admission(3, 2, std::num::NonZeroU64::new(100), 0, false, 0);
         slow_packages.record_fetch("pkg@1.0.0", timings);
 
         let json = slow_packages.to_json();

@@ -11,8 +11,8 @@ mod peer;
 mod tests;
 
 pub(super) use fetch_schedule::{
-    is_streaming_candidate, prioritize_fetch_schedule, promote_fetch_candidate,
-    reserve_v2_streaming_candidates, streaming_candidate,
+    SECONDARY_STREAMING_CANDIDATE_MIN_BYTES, is_streaming_candidate, prioritize_fetch_schedule,
+    promote_fetch_candidate, reserve_v2_streaming_candidates, streaming_candidate_order,
 };
 pub(super) use metadata::{
     MetadataCaches, MetadataRequestContext, MetadataStats, metadata_for_package,

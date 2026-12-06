@@ -2867,26 +2867,35 @@ pub(super) fn filter_platform_packages_for_install(
 /// traversing any optional package that carries a `node_engine` constraint, so
 /// lockfile-replay overlap never prefetches potential engine-pruned orphans or
 /// non-registry archives while `node --version` is being probed.
+///
+/// A required package stays in the slice even when it declares `engines.node`:
+/// a mismatch either fails the install or only warns, never prunes it, so its
+/// download is wasted at most on an install that fails anyway. The fresh
+/// resolution and workspace replay prefetches skip such a package when its
+/// engine doesn't match; this one starts before Node's version is known, and
+/// its writes go only to the store, so it keeps it deliberately.
 pub(super) fn engine_independent_registry_packages(
     packages: &[InstallPackage],
     ambient_peer_installs: &[String],
 ) -> Vec<InstallPackage> {
+    let is_registry = |package: &InstallPackage| {
+        matches!(
+            package.source_kind(),
+            Ok(lpm_lockfile::Source::Registry { .. })
+        )
+    };
     if !packages
         .iter()
         .any(|package| package.optional && package.node_engine.is_some())
     {
-        let mut out = Vec::with_capacity(packages.len());
-        for package in packages {
-            if package.node_engine.is_none()
-                && matches!(
-                    package.source_kind(),
-                    Ok(lpm_lockfile::Source::Registry { .. })
-                )
-            {
-                out.push(package.clone());
-            }
-        }
-        return out;
+        let mut slice = Vec::with_capacity(packages.len());
+        slice.extend(
+            packages
+                .iter()
+                .filter(|package| is_registry(package))
+                .cloned(),
+        );
+        return slice;
     }
 
     let traversal = PackageTraversalIndex::new(packages);
@@ -2932,19 +2941,15 @@ pub(super) fn engine_independent_registry_packages(
         }
     }
 
-    let mut out = Vec::with_capacity(packages.len());
-    for (idx, package) in packages.iter().enumerate() {
-        if retained[idx]
-            && package.node_engine.is_none()
-            && matches!(
-                package.source_kind(),
-                Ok(lpm_lockfile::Source::Registry { .. })
-            )
-        {
-            out.push(package.clone());
-        }
-    }
-    out
+    let mut slice = Vec::with_capacity(retained.iter().filter(|kept| **kept).count());
+    slice.extend(
+        packages
+            .iter()
+            .enumerate()
+            .filter(|(idx, package)| retained[*idx] && is_registry(package))
+            .map(|(_, package)| package.clone()),
+    );
+    slice
 }
 
 /// Dependency engine checks running while the install downloads.

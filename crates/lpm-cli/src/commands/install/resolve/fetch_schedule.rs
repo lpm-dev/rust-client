@@ -26,7 +26,8 @@ pub(in crate::commands::install) fn prioritize_fetch_schedule(packages: &mut [In
 }
 
 const LARGE_FETCH_SCHEDULE_BYTES: u64 = 8 * 1024 * 1024;
-const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 = 4 * 1024 * 1024;
+pub(in crate::commands::install) const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 =
+    4 * 1024 * 1024;
 
 fn large_fetch_size_bucket(package: &InstallPackage) -> u64 {
     package
@@ -47,7 +48,11 @@ fn fetch_schedule_order(a: &InstallPackage, b: &InstallPackage) -> std::cmp::Ord
         .then_with(|| a.source.cmp(&b.source))
 }
 
-fn streaming_candidate_order(a: &InstallPackage, b: &InstallPackage) -> std::cmp::Ordering {
+/// Largest download first; ties broken by name, version and source.
+pub(in crate::commands::install) fn streaming_candidate_order(
+    a: &InstallPackage,
+    b: &InstallPackage,
+) -> std::cmp::Ordering {
     b.unpacked_size
         .cmp(&a.unpacked_size)
         .then_with(|| a.name.cmp(&b.name))
@@ -66,6 +71,7 @@ pub(in crate::commands::install) fn is_streaming_candidate(package: &InstallPack
 
 /// The package a fetch streams into the virtual store: its largest registry
 /// tarball with a known size and integrity.
+#[cfg(test)]
 pub(in crate::commands::install) fn streaming_candidate<'a>(
     packages: impl IntoIterator<Item = &'a InstallPackage>,
 ) -> Option<&'a InstallPackage> {

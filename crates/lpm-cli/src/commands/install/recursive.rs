@@ -1341,6 +1341,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         streaming_fetch,
         super::ArtifactSelection::LockfileReplay,
         Some(materialization_coordinator.v2_streaming_lane()),
+        None,
     ))
 }
 

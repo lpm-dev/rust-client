@@ -1117,6 +1117,52 @@ fn engine_independent_registry_packages_excludes_ambient_peer_of_optional_engine
     assert_eq!(names, vec!["direct"]);
 }
 
+#[test]
+fn engine_independent_registry_packages_keeps_required_packages_that_declare_a_node_engine() {
+    let source = "registry+https://registry.npmjs.org";
+    let direct_id = lpm_common::PackageInstanceId::derive("direct", "1.0.0", source, "root/direct");
+    let child_id = lpm_common::PackageInstanceId::derive("child", "1.0.0", source, "root/child");
+    let opt_engine_id =
+        lpm_common::PackageInstanceId::derive("opt-engine", "1.0.0", source, "root/opt-engine");
+
+    let mut direct = filter_fixture_package("direct", source, Some("direct"), false);
+    direct.instance_id = Some(direct_id);
+    direct.node_engine = Some(">=20.9.0".to_string());
+    for (name, id) in [("child", child_id), ("opt-engine", opt_engine_id)] {
+        direct
+            .dependencies
+            .push((name.to_string(), "1.0.0".to_string()));
+        direct.dependency_targets.insert(name.to_string(), id);
+    }
+    let mut child = filter_fixture_package("child", source, None, false);
+    child.instance_id = Some(child_id);
+    child.is_direct = false;
+    child.node_engine = Some(">=10".to_string());
+    let mut opt_engine = filter_fixture_package("opt-engine", source, None, true);
+    opt_engine.instance_id = Some(opt_engine_id);
+    opt_engine.is_direct = false;
+    opt_engine.node_engine = Some(">=99.0.0".to_string());
+
+    let packages = vec![direct, child, opt_engine];
+    let unconstrained = engine_independent_registry_packages(&packages, &[]);
+
+    let names: Vec<&str> = unconstrained.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["direct", "child"]);
+}
+
+#[test]
+fn engine_independent_registry_packages_keeps_engine_packages_when_none_is_optional() {
+    let source = "registry+https://registry.npmjs.org";
+    let mut next = filter_fixture_package("next", source, Some("next"), false);
+    next.node_engine = Some(">=20.9.0".to_string());
+    let plain = filter_fixture_package("plain", source, Some("plain"), false);
+
+    let unconstrained = engine_independent_registry_packages(&[next, plain], &[]);
+
+    let names: Vec<&str> = unconstrained.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["next", "plain"]);
+}
+
 // ──.5 lockfile repair gate ─────────────────
 //
 // The gate's contract:
