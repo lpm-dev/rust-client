@@ -1749,23 +1749,18 @@ mod tests {
             .path()
             .join(std::ffi::OsStr::from_bytes(b"token-\xff"));
         std::fs::write(&path, "file-build-jwt").unwrap();
-        let _env = crate::test_env::ScopedEnv::update(
-            ALL_VARS
-                .iter()
-                .map(|key| (*key, None))
-                .chain([
-                    (
-                        "VERCEL_OIDC_TOKEN",
-                        Some(OsString::from("variable-build-jwt")),
-                    ),
-                    ("VERCEL_OIDC_TOKEN_FILE", Some(path.into_os_string())),
-                    (
-                        VERCEL_OIDC_TEST_URL_ENV,
-                        Some(OsString::from(&exchange_url)),
-                    ),
-                ])
-                .collect::<Vec<_>>(),
-        );
+        let _env =
+            crate::test_env::ScopedEnv::update(ALL_VARS.iter().map(|key| (*key, None)).chain([
+                (
+                    "VERCEL_OIDC_TOKEN",
+                    Some(OsString::from("variable-build-jwt")),
+                ),
+                ("VERCEL_OIDC_TOKEN_FILE", Some(path.into_os_string())),
+                (
+                    VERCEL_OIDC_TEST_URL_ENV,
+                    Some(OsString::from(&exchange_url)),
+                ),
+            ]));
 
         vault_jwt().await.unwrap();
 
