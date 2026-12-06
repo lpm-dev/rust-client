@@ -4839,16 +4839,36 @@ async fn blocked_set_meta_reuses_expired_sidecars_bound_to_a_fresh_source_packum
 }
 
 #[tokio::test]
-async fn blocked_set_meta_reads_published_facts_from_expired_entries_that_list_the_version() {
-    use wiremock::MockServer;
+async fn blocked_set_meta_takes_publish_times_from_expired_maps_but_dist_from_current_metadata() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/published-facts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "published-facts",
+            "dist-tags": { "latest": "3.1.0" },
+            "versions": {
+                "3.1.0": {
+                    "name": "published-facts",
+                    "version": "3.1.0",
+                    "dist": {
+                        "tarball": format!("{}/published-facts/-/published-facts-3.1.0.tgz", server.uri()),
+                        "integrity": "sha512-current"
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     let tmp = tempfile::tempdir().unwrap();
     let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
     client.cache_dir = Some(tmp.path().to_path_buf());
     client.synchronous_cache_writes = true;
-    // A cold install resolved the version through its version document and
-    // read its publish time from the release-time map.
+    // A cold install left the version's document and its package's
+    // release-time map; both have since expired.
     let version_document: PackageMetadata = serde_json::from_value(serde_json::json!({
         "name": "published-facts",
         "versions": {
@@ -4857,7 +4877,7 @@ async fn blocked_set_meta_reads_published_facts_from_expired_entries_that_list_t
                 "version": "3.1.0",
                 "dist": {
                     "tarball": format!("{}/published-facts/-/published-facts-3.1.0.tgz", server.uri()),
-                    "integrity": "sha512-published"
+                    "integrity": "sha512-expired"
                 }
             }
         }
@@ -4905,20 +4925,22 @@ async fn blocked_set_meta_reads_published_facts_from_expired_entries_that_list_t
             crate::UpstreamRoute::NpmDirect,
         )
         .await
-        .expect("a published version's facts never change");
+        .expect("the registry answers the version's current metadata");
 
-    assert_eq!(
-        meta.time.get("3.1.0").map(String::as_str),
-        Some("2025-02-01T00:00:00.000Z")
-    );
     assert_eq!(
         meta.versions["3.1.0"]
             .dist
             .as_ref()
             .and_then(|dist| dist.integrity.as_deref()),
-        Some("sha512-published")
+        Some("sha512-current"),
+        "an expired record can't speak for metadata the registry may have reclassified"
     );
-    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        meta.time.get("3.1.0").map(String::as_str),
+        Some("2025-02-01T00:00:00.000Z"),
+        "a publish time never changes, so the expired map still gives it"
+    );
+    server.verify().await;
 }
 
 fn walkdir_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {

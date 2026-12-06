@@ -4635,6 +4635,8 @@ impl RegistryClient {
             missing_times: Vec<String>,
             cache_hit_count: usize,
             release_times_cache_hit: Option<(ReleaseTimeMetadata, std::time::Duration)>,
+            /// Cached publish times of the versions the registry must answer.
+            missing_version_times: HashMap<String, String>,
             sidecars_to_backfill: Vec<String>,
         }
 
@@ -4718,11 +4720,9 @@ impl RegistryClient {
 
             for vp in version_paths {
                 let version = vp.version;
-                // A published version's manifest and publish time never change,
-                // so expired entries that hold them still answer.
                 if let Some(path) = vp.selected_history.as_deref()
                     && let Some(entry) =
-                        Self::read_metadata_cache_path_entry_of_any_age_as::<PackageMetadata>(path)
+                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
                     && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
                     && entry.value.time.contains_key(&version)
                 {
@@ -4765,7 +4765,7 @@ impl RegistryClient {
                 }
                 if let Some(path) = vp.direct_version.as_deref()
                     && let Some(entry) =
-                        Self::read_metadata_cache_path_entry_of_any_age_as::<PackageMetadata>(path)
+                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
                     && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
                 {
                     let mut metadata = entry.value;
@@ -4790,7 +4790,17 @@ impl RegistryClient {
             }
 
             let mut release_times_cache_hit = None;
-            if !missing_times.is_empty() {
+            let mut missing_version_times = HashMap::new();
+            let times_for_missing = |time: &HashMap<String, String>| -> HashMap<String, String> {
+                missing
+                    .iter()
+                    .filter_map(|version| {
+                        time.get(version)
+                            .map(|published| (version.clone(), published.clone()))
+                    })
+                    .collect()
+            };
+            if !missing_times.is_empty() || !missing.is_empty() {
                 if let Some(rt) = memory_release_times {
                     missing_times.retain(|version| {
                         if let Some(time) = rt.time.get(version) {
@@ -4801,7 +4811,12 @@ impl RegistryClient {
                             true
                         }
                     });
+                    missing_version_times = times_for_missing(&rt.time);
                 } else {
+                    // A version's publish time never changes, so an expired map
+                    // that lists it still gives it, and the report decides nothing
+                    // from it. Dist and behavioral tags can be reclassified, so the
+                    // records above stay fresh-only.
                     let disk_rt =
                         release_times_cache_path
                             .as_deref()
@@ -4834,6 +4849,7 @@ impl RegistryClient {
                                 true
                             }
                         });
+                        missing_version_times = times_for_missing(&entry.value.time);
                         release_times_cache_hit = Some((entry.value, entry.remaining_freshness));
                     }
                 }
@@ -4846,6 +4862,7 @@ impl RegistryClient {
                 missing_times,
                 cache_hit_count,
                 release_times_cache_hit,
+                missing_version_times,
                 sidecars_to_backfill,
             }
         })
@@ -4906,6 +4923,14 @@ impl RegistryClient {
             }
         }
 
+        missing_times.retain(|version| match outcome.missing_version_times.get(version) {
+            Some(published) => {
+                result.time.insert(version.clone(), published.clone());
+                sidecars_to_backfill.push(version.clone());
+                false
+            }
+            None => true,
+        });
         if !missing_times.is_empty() {
             let fetched_release_times = if route == crate::UpstreamRoute::NpmDirect {
                 let expected_modified = source_cache_key
