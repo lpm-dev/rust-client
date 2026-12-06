@@ -1977,6 +1977,34 @@ fn an_override_target_missing_from_a_kept_document_is_reported_as_inside_the_rel
 }
 
 #[test]
+fn workspace_union_hydrates_release_times_for_member_direct_dependencies_without_enforcing_them() {
+    let member_direct = CanonicalKey::npm("member-direct");
+    let mut info = make_info(&["1.0.0"], vec![], vec![], vec![]);
+    info.modified = Some("2025-01-03T00:00:00.000Z".to_string());
+    info.modified_unix = parse_npm_time_unix("2025-01-03T00:00:00.000Z");
+    let member = ResolverPolicy::with_cutoff_unix_and_release_age_packages(
+        86_400,
+        parse_npm_time_unix("2025-01-02T00:00:00.000Z").unwrap(),
+        TrustPolicyMode::Off,
+        [member_direct.clone()],
+    );
+    let union = member.for_workspace_union([&member]);
+
+    assert!(info.needs_release_time_metadata(&member_direct, &union));
+    assert!(!info.needs_release_time_metadata(&CanonicalKey::npm("transitive"), &union));
+    set_published_at(&mut info, "1.0.0", "2025-01-03T00:00:00.000Z");
+    assert!(matches!(
+        release_age_status_for_version(
+            &member_direct,
+            &info,
+            &NpmVersion::parse("1.0.0").unwrap(),
+            &union
+        ),
+        ReleaseTimeStatus::Allowed
+    ));
+}
+
+#[test]
 fn release_age_package_scope_allows_unlisted_transitive_version() {
     let transitive = CanonicalKey::npm("transitive");
     let direct = CanonicalKey::npm("direct");

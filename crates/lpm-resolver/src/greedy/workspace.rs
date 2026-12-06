@@ -146,7 +146,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             },
         });
     };
-    let union_policy = first_policy.for_workspace_union(&policies);
+    let union_policy = union_policy(first_policy, &policies, &slots);
     let mut supplemental_peers = HashSet::new();
     let mut retained_projections: Vec<Option<ResolveResult>> =
         (0..roots.len()).map(|_| None).collect();
@@ -685,24 +685,43 @@ fn project_union_result(
     })
 }
 
+/// The policy the union resolves under, built from the members it holds;
+/// members left out of it resolve on their own.
+fn union_policy(
+    first_policy: &ResolverPolicy,
+    policies: &[ResolverPolicy],
+    slots: &[Option<Vec<RootSlot>>],
+) -> ResolverPolicy {
+    first_policy.for_workspace_union(
+        policies
+            .iter()
+            .zip(slots)
+            .filter_map(|(policy, slot)| slot.as_ref().map(|_| policy)),
+    )
+}
+
+/// Whether every package in `result` that `policy`'s release age covers is
+/// old enough. The age applies by package name, so a member's direct
+/// dependency counts wherever another package pulls it in as well.
 fn projection_satisfies_release_age_policy(
     result: &ResolveResult,
     policy: &ResolverPolicy,
 ) -> bool {
-    result.root_resolutions.values().all(|resolution| {
-        let canonical = CanonicalKey::from_dep_name(&resolution.package);
+    result.packages.iter().all(|package| {
+        let canonical = CanonicalKey::from(&package.package);
         if !policy.release_age_applies_to_package(&canonical) {
             return true;
         }
-        let Ok(version) = crate::NpmVersion::parse(&resolution.version) else {
-            return false;
-        };
-        let status = if let Some(info) = result.cache.get(&canonical) {
-            crate::provider::release_age_status_for_version_unprofiled(
-                &canonical, info, &version, policy,
-            )
-        } else {
-            policy.release_time_status_for_package_version(&canonical, &version, None)
+        let status = match result.cache.get(&canonical) {
+            Some(info) => crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                info,
+                &package.version,
+                policy,
+            ),
+            None => {
+                policy.release_time_status_for_package_version(&canonical, &package.version, None)
+            }
         };
         matches!(status, crate::ReleaseTimeStatus::Allowed)
     })
@@ -2383,6 +2402,54 @@ mod tests {
         assert!(timing.ambient_peer_expansion_capped);
         assert_eq!(timing.ambient_peer_cap_isolated_count, 2);
         assert_eq!(timing.isolated_importer_count, 2);
+    }
+
+    #[test]
+    fn union_policy_loads_release_times_only_for_direct_dependencies_of_members_in_the_union() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([(
+                "first-direct".to_string(),
+                "^1.0.0".to_string(),
+            )])),
+            RootDependencies::required(HashMap::from([(
+                "second-direct".to_string(),
+                "^1.0.0".to_string(),
+            )])),
+            RootDependencies::required(HashMap::from([
+                ("isolated-direct".to_string(), "^1.0.0".to_string()),
+                ("local".to_string(), "file:../local".to_string()),
+            ])),
+        ];
+        let policies: Vec<_> = ["first-direct", "second-direct", "isolated-direct"]
+            .into_iter()
+            .map(|direct| {
+                ResolverPolicy::with_cutoff_unix_and_release_age_packages(
+                    86_400,
+                    1_735_776_000,
+                    Default::default(),
+                    [CanonicalKey::from_dep_name(direct)],
+                )
+            })
+            .collect();
+        let UnionRoots { slots, .. } =
+            union_root_dependencies(&roots).expect("fixture roots parse");
+        assert!(
+            slots[2].is_none(),
+            "a file: dependency leaves its member out"
+        );
+
+        let union = union_policy(&policies[0], &policies, &slots);
+
+        for name in ["first-direct", "second-direct"] {
+            assert!(
+                union.release_times_needed_for_package(&CanonicalKey::from_dep_name(name)),
+                "{name}"
+            );
+        }
+        assert!(
+            !union
+                .release_times_needed_for_package(&CanonicalKey::from_dep_name("isolated-direct"))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

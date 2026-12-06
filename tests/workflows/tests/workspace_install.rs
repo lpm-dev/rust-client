@@ -2954,22 +2954,30 @@ async fn recursive_install_preserves_importer_local_release_age_policies_with_sh
     );
 }
 
-/// Serve `cooldown-pkg` the way registry.npmjs.org does, with its versions
-/// published at `releases`: only the full document carries the publish
-/// times, and the abbreviated one says the package changed in 2099.
-async fn mount_cooldown_package(mock: &MockRegistry, releases: &[(&str, &str)]) {
-    let name = "cooldown-pkg";
+/// Serve `name` the way registry.npmjs.org does, with its versions published
+/// at `releases`, each depending on `dependencies`: only the full document
+/// carries the publish times, and the abbreviated one says the package
+/// changed in 2099.
+async fn mount_npm_package(
+    mock: &MockRegistry,
+    name: &str,
+    releases: &[(&str, &str)],
+    dependencies: &serde_json::Value,
+) {
     let mut versions = serde_json::Map::with_capacity(releases.len());
     let mut time = serde_json::Map::with_capacity(releases.len());
     let mut tarballs = Vec::with_capacity(releases.len());
     for &(version, published_at) in releases {
-        let tarball = make_tarball(name, version);
+        let tarball = make_tarball_from_pkg_json(
+            serde_json::json!({ "name": name, "version": version, "dependencies": dependencies }),
+            &[],
+        );
         versions.insert(
             version.to_owned(),
             serde_json::json!({
                 "name": name,
                 "version": version,
-                "dependencies": {},
+                "dependencies": dependencies,
                 "dist": {
                     "tarball": mock.tarball_url(name, version),
                     "integrity": compute_integrity(&tarball)
@@ -2979,7 +2987,12 @@ async fn mount_cooldown_package(mock: &MockRegistry, releases: &[(&str, &str)]) 
         time.insert(version.to_owned(), published_at.into());
         tarballs.push((version, tarball));
     }
-    let latest = releases.last().expect("at least one release").0;
+    let latest = releases
+        .iter()
+        .rev()
+        .find(|(version, _)| !version.contains('-'))
+        .expect("at least one stable release")
+        .0;
     mock.with_npm_documents(&serde_json::json!({
         "name": name,
         "dist-tags": { "latest": latest },
@@ -2997,9 +3010,13 @@ async fn mount_cooldown_package(mock: &MockRegistry, releases: &[(&str, &str)]) 
     }
 }
 
-/// A workspace whose two members both depend on `cooldown-pkg >=1.0.0`
-/// under the same one-day release age.
-fn workspace_sharing_a_release_age_policy() -> TempProject {
+async fn mount_cooldown_package(mock: &MockRegistry, releases: &[(&str, &str)]) {
+    mount_npm_package(mock, "cooldown-pkg", releases, &serde_json::json!({})).await;
+}
+
+/// A workspace whose two members both declare `dependencies` under the same
+/// one-day release age.
+fn workspace_sharing_a_release_age_policy(dependencies: &str) -> TempProject {
     let project = TempProject::empty(
         r#"{
   "name": "release-age-union-root",
@@ -3016,9 +3033,7 @@ fn workspace_sharing_a_release_age_policy() -> TempProject {
   "name": "@fixture/{member}",
   "version": "1.0.0",
   "private": true,
-  "dependencies": {{
-    "cooldown-pkg": ">=1.0.0"
-  }},
+  "dependencies": {dependencies},
   "lpm": {{
     "minimumReleaseAge": 86400
   }}
@@ -3028,6 +3043,8 @@ fn workspace_sharing_a_release_age_policy() -> TempProject {
     }
     project
 }
+
+const MEMBERS_SHARING_A_POLICY: [&str; 2] = ["packages/first", "packages/second"];
 
 /// Install `project` recursively and return the shared resolution's
 /// telemetry.
@@ -3058,11 +3075,11 @@ async fn recursive_install_holds_back_a_direct_dependency_inside_the_release_age
         ],
     )
     .await;
-    let project = workspace_sharing_a_release_age_policy();
+    let project = workspace_sharing_a_release_age_policy(r#"{ "cooldown-pkg": ">=1.0.0" }"#);
 
     let union = recursive_install_union_timing(&project, &mock);
 
-    for member in ["packages/first", "packages/second"] {
+    for member in MEMBERS_SHARING_A_POLICY {
         assert_eq!(
             member_package_version(&project, member, "cooldown-pkg"),
             "1.0.0",
@@ -3088,11 +3105,11 @@ async fn recursive_install_keeps_members_sharing_a_release_age_policy_in_one_res
         ],
     )
     .await;
-    let project = workspace_sharing_a_release_age_policy();
+    let project = workspace_sharing_a_release_age_policy(r#"{ "cooldown-pkg": ">=1.0.0" }"#);
 
     let union = recursive_install_union_timing(&project, &mock);
 
-    for member in ["packages/first", "packages/second"] {
+    for member in MEMBERS_SHARING_A_POLICY {
         assert_eq!(
             member_package_version(&project, member, "cooldown-pkg"),
             "2.0.0",
@@ -3106,6 +3123,150 @@ async fn recursive_install_keeps_members_sharing_a_release_age_policy_in_one_res
         (&serde_json::json!(2), &serde_json::json!(0)),
         "a release newer than the window that no member picks keeps the shared resolution: {union:#}",
     );
+}
+
+#[tokio::test]
+async fn recursive_install_holds_back_a_members_direct_dependency_reached_through_another_dependency_inside_the_release_age_window()
+ {
+    let mock = MockRegistry::start().await;
+    mount_cooldown_package(
+        &mock,
+        &[
+            ("1.0.0", "2025-01-01T00:00:00.000Z"),
+            ("2.0.0", "2025-02-01T00:00:00.000Z"),
+            ("2.1.0", "2099-01-01T00:00:00.000Z"),
+        ],
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "bridge-pkg",
+        &[("1.0.0", "2025-01-01T00:00:00.000Z")],
+        &serde_json::json!({ "cooldown-pkg": "^2.0.0" }),
+    )
+    .await;
+    let project = workspace_sharing_a_release_age_policy(
+        r#"{ "cooldown-pkg": "^1.0.0", "bridge-pkg": "^1.0.0" }"#,
+    );
+
+    recursive_install_union_timing(&project, &mock);
+
+    for member in MEMBERS_SHARING_A_POLICY {
+        let mut versions: Vec<String> = member_package_graph(&project, member)
+            .into_iter()
+            .filter_map(|(package, version, _)| (package == "cooldown-pkg").then_some(version))
+            .collect();
+        versions.sort();
+        assert_eq!(
+            versions,
+            ["1.0.0", "2.0.0"],
+            "{member}'s release age covers its direct dependency wherever it appears",
+        );
+    }
+}
+
+#[tokio::test]
+async fn recursive_install_applies_a_shared_release_age_only_to_the_member_that_depends_on_the_package_directly()
+ {
+    let mock = MockRegistry::start().await;
+    mount_cooldown_package(
+        &mock,
+        &[
+            ("2.0.0", "2025-02-01T00:00:00.000Z"),
+            ("2.1.0", "2099-01-01T00:00:00.000Z"),
+        ],
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "bridge-pkg",
+        &[("1.0.0", "2025-01-01T00:00:00.000Z")],
+        &serde_json::json!({ "cooldown-pkg": "^2.0.0" }),
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "release-age-union-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    for (member, dependency) in [("direct", "cooldown-pkg"), ("transitive", "bridge-pkg")] {
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{
+  "name": "@fixture/{member}",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {{ "{dependency}": "^1.0.0 || ^2.0.0" }},
+  "lpm": {{
+    "minimumReleaseAge": 86400
+  }}
+}}"#
+            ),
+        );
+    }
+
+    let union = recursive_install_union_timing(&project, &mock);
+
+    assert_eq!(
+        member_package_version(&project, "packages/direct", "cooldown-pkg"),
+        "2.0.0",
+        "the release age covers the member's direct dependency",
+    );
+    assert_eq!(
+        member_package_version(&project, "packages/transitive", "cooldown-pkg"),
+        "2.1.0",
+        "the release age leaves a member's transitive dependency alone",
+    );
+    assert_eq!(
+        (
+            &union["projected_importer_count"],
+            &union["isolated_importer_reasons"]["release_age_policy_count"]
+        ),
+        (&serde_json::json!(1), &serde_json::json!(1)),
+        "only the member with the too-new direct pick resolves on its own: {union:#}",
+    );
+}
+
+#[tokio::test]
+async fn recursive_install_refuses_an_exact_direct_pin_inside_the_release_age_window_for_members_sharing_a_policy()
+ {
+    let mock = MockRegistry::start().await;
+    mount_cooldown_package(
+        &mock,
+        &[
+            ("1.0.0", "2025-01-01T00:00:00.000Z"),
+            ("2.0.0", "2099-01-01T00:00:00.000Z"),
+        ],
+    )
+    .await;
+    let project = workspace_sharing_a_release_age_policy(r#"{ "cooldown-pkg": "2.0.0" }"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .arg("install")
+        .arg("--recursive")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run recursive install with an exact pin inside the release-age window");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("cooldown-pkg@2.0.0"),
+        "a pin inside every member's release-age window must fail the install\nstderr:\n{stderr}",
+    );
+    for member in MEMBERS_SHARING_A_POLICY {
+        assert!(
+            !project
+                .path()
+                .join(member)
+                .join("node_modules/cooldown-pkg")
+                .exists(),
+            "{member} must not link the refused version",
+        );
+    }
 }
 
 #[tokio::test]
