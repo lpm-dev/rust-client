@@ -239,13 +239,15 @@ or a dedicated `ext4`/`btrfs`/`xfs` volume), and install GNU `/usr/bin/time`
 `work_filesystem` in `plan.json` and warns when Linux runs on a host-shared mount.
 
 By default the harness measures six states (pass `--scenarios all` to include
-`stale-cache-warm`, or `--scenarios <list>` to select a subset):
+`stale-cache-warm` and `expired-metadata-warm`, or `--scenarios <list>` to
+select a subset):
 
 | State | Lockfile | Dependency cache | `node_modules` |
 | --- | --- | --- | --- |
 | `first-install` | No | Cold | No |
 | `fresh-checkout-warm-cache` | No | Warm | No |
-| `stale-cache-warm` *(opt-in)* | No | Warm, aged past TTL (default `7200s`) | No |
+| `stale-cache-warm` *(opt-in)* | No | Warm, file times two hours old (`--stale-age-secs`) | No |
+| `expired-metadata-warm` *(opt-in)* | No | Warm store, registry metadata expired by each manager's own clock | No |
 | `ci-cold-cache` | Yes | Cold | No |
 | `ci-warm-cache` | Yes | Warm | No |
 | `installed-cache-gone` | Yes | Cold | Yes |
@@ -258,9 +260,31 @@ member `node_modules` between states. It makes sure that each prepared state
 has the required files before the install starts.
 
 LPM V2 project links point into `LPM_HOME/store`. Thus, `installed-cache-gone`
-removes `LPM_HOME/cache` but keeps `LPM_HOME/store`, and `stale-cache-warm`
-ages cache metadata mtimes past TTL (`--stale-age-secs`, default 2 hours) while
-preserving the store. After each install (outside the timed interval), the
+removes `LPM_HOME/cache` but keeps `LPM_HOME/store`.
+
+`stale-cache-warm` ages every dependency cache file's times by
+`--stale-age-secs` (default 2 hours) and shifts LPM's monitor verdict expiries
+back by the same age, since those live inside the file. Each manager then
+applies its own freshness rules, so the row shows what users get after that
+long: Bun, for example, keeps a manifest's expiry inside the file and may still
+treat it as fresh.
+
+`expired-metadata-warm` expires registry metadata by the clock each manager
+reads, so the row compares revalidation rather than cache policy:
+
+- LPM: metadata file times (the expiry instant), past any release-age freshness
+  window (the earlier of the cooldown and 24 hours), and monitor verdict expiries.
+- Bun: the expiry field inside each manifest, for the cache formats whose layout
+  the harness knows (v0.0.7 and v0.0.8); another format stops preparation.
+- pnpm: the times of its metadata mirrors (`metadata`, `metadata-full`,
+  `metadata-full-filtered`), past its release-age cutoff (one day by default).
+  pnpm can still pick an exact version from a mirror that holds it; a real
+  expired cache allows the same, so the row keeps it.
+
+Other managers are recorded as `unsupported` for this row without being
+seeded; unsupported cells don't fail the run. A state whose preparation finds
+nothing to age or expire is recorded as blocked instead of measuring a warm
+cache. After each install (outside the timed interval), the
 harness verifies direct dependencies across root and workspace members, runs a
 Node `createRequire` resolution check (configurable via `--verify-module`),
 and walks root + member `node_modules` with `lstat` (without following symlinks)
@@ -269,9 +293,13 @@ pnpm metadata and content caches are cleared together.
 Nub runtime files and UPM compile caches remain separate from dependency caches.
 
 Release-age and security settings retain their product defaults unless an explicit option overrides them:
-- Pass `--min-release-age <dur>` (e.g., `1d`, `3d`, `7d`) to apply an explicit
+- Pass `--min-release-age <dur>` (e.g., `12h`, `1d`, `7d`) to apply an explicit
   minimum release-age cooldown across supported managers (`lpm`, `lpm-monitor`,
-  `bun`, `pnpm`, `yarn`). By default `--lpm-release-age-policy` is set to
+  `bun`, `pnpm`, `npm`, `nub`, `deno`, `upm`, `yarn`). pnpm, Yarn, and Deno take
+  whole minutes and UPM whole days; npm gets fractional days and Nub seconds.
+  The harness refuses to start when the selected npm doesn't know
+  `min-release-age`, since npm would warn and install without the cooldown.
+  By default `--lpm-release-age-policy` is set to
   `strict` (written to `$LPM_HOME/config.toml`) whenever `--min-release-age`
   is active so LPM matches Bun/pnpm's direct+transitive scope; pass
   `--lpm-release-age-policy direct` to measure LPM's direct-only policy instead.
@@ -280,7 +308,12 @@ Release-age and security settings retain their product defaults unless an explic
   project install lifecycle scripts such as root `postinstall` are stripped from
   staged manifests unless `--keep-project-scripts` is passed).
 - Pass `--lpm-no-engine-strict` when benchmarking fixtures whose `engines.node`
-  constraint does not match the host Node version.
+  constraint does not match the host Node version. It makes engine checks
+  warning-only for LPM (`--no-engine-strict`), pnpm (`engine-strict=false`), and
+  npm (`npm_config_engine_strict=false`).
+- pnpm runs with `manage-package-manager-versions=false`, so the selected pnpm
+  binary is the one measured even when a fixture's `packageManager` names
+  another version.
 Yarn uses the `node-modules` linker. Deno creates local `node_modules`.
 vlt uses the public npm registry. npm retains its default audit behavior.
 Different defaults can produce different dependency graphs, even with the same fixture.
@@ -297,6 +330,20 @@ Scored wall-time and RSS samples do not enable LPM timing detail. After the
 scored groups, the harness runs separate LPM-only `--json --timing`
 diagnostics with `LPM_TIMING_DETAIL=trace`. Use `--timing-samples` to set their
 count.
+
+Each manager's state is staged right before its measured install and removed
+after it. Between preparation and the install, the harness syncs the filesystem
+and pauses for `--settle-ms` (default 500), so the seed's writeback and the
+previous removal stay out of the measured window. `plan.json` records this as
+`staging`. Results from harness versions that staged every manager first aren't
+directly comparable.
+
+Before starting, the harness waits up to `--load-wait-secs` (default 180) for
+the 1-minute load average to fall to `--max-load` (default 15% of logical CPUs,
+at least 1), and refuses to start if it doesn't. `--allow-loaded` skips the
+wait. Windows has no load average, so the guard records it as unavailable
+there. `plan.json` records the guard's result, and each scored row records the
+load average just before its install.
 
 Build the release CLI:
 

@@ -15,6 +15,9 @@ const lpm = path.join(root, 'fake-lpm.cjs');
 const aube = path.join(root, 'fake-aube.cjs');
 const bins = path.join(root, 'bins.json');
 const versionProbeLog = path.join(root, 'version-probes.jsonl');
+const aubeInstallLog = path.join(root, 'aube-installs.log');
+// CI runners are busy right after a build; these runs measure nothing.
+const quietMachineArgs = ['--allow-loaded', '--settle-ms', '0'];
 const writeJson = (name, value) => fs.writeFileSync(name, JSON.stringify(value));
 const readJson = (name) => JSON.parse(fs.readFileSync(path.join(output, name), 'utf8'));
 
@@ -34,7 +37,7 @@ if (monitor && process.env.LPM_TOKEN !== 'fixture-token-not-secret') throw new E
 if (!monitor && process.env.LPM_TOKEN !== undefined) throw new Error('token leaked to baseline');
 const upToDate = fs.existsSync('node_modules/next/package.json');
 const rpcFailed = fs.existsSync(${JSON.stringify(path.join(root, 'fail-firewall'))});
-for (const target of ['node_modules/next', path.join(process.env.LPM_HOME, 'cache'), path.join(process.env.LPM_HOME, 'store')]) {
+for (const target of ['node_modules/next', path.join(process.env.LPM_HOME, 'cache'), path.join(process.env.LPM_HOME, 'cache', 'metadata'), path.join(process.env.LPM_HOME, 'store')]) {
   fs.mkdirSync(target, { recursive: true });
   fs.writeFileSync(path.join(target, 'entry'), 'fixture');
 }
@@ -53,13 +56,14 @@ if (process.argv.includes('--version')) {
 }
 if (process.env.LPM_NPM_FIREWALL !== undefined) throw new Error('LPM override leaked to another manager');
 if (process.env.LPM_TOKEN !== undefined) throw new Error('LPM token leaked to another manager');
+require('node:fs').appendFileSync(${JSON.stringify(aubeInstallLog)}, 'install\\n');
 console.error('ERR_AUBE_TRUST_DOWNGRADE fixture');
 process.exit(23);
 `, { mode: 0o755 });
   writeJson(bins, { aube });
   const args = [harness, '--samples', '1', '--timing-samples', '1', '--managers', 'lpm,aube',
     '--manager-bins', bins, '--lpm-bin', lpm, '--fixture', fixture, '--output', output,
-    '--work-dir', path.join(root, 'work'), '--timeout-ms', '5000', '--lpm-firewall', 'monitor'];
+    '--work-dir', path.join(root, 'work'), '--timeout-ms', '5000', '--lpm-firewall', 'monitor', ...quietMachineArgs];
   const run = (extra = []) => {
     const result = spawnSync(process.execPath, [...args, ...extra], {
       encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH, LPM_TOKEN: 'fixture-token-not-secret' },
@@ -78,6 +82,8 @@ process.exit(23);
   assert.equal(readJson('plan.json').lpm_firewall_override, 'monitor');
   const plan = readJson('plan.json');
   assert.equal(plan.manager_order, 'shuffle-reverse-pairs-v1');
+  assert.equal(plan.load_guard.status, 'allowed');
+  assert.match(plan.staging, /settle 0 ms/);
   assert.match(plan.order_seed, /^[0-9a-f]{32}$/);
   assert.ok(fs.readFileSync(path.join(output, 'summary.md'), 'utf8').includes(`seed \`${plan.order_seed}\``));
   assert.ok(rows.filter((row) => row.manager === 'lpm' && !['installed-cache-gone', 'up-to-date'].includes(row.scenario))
@@ -158,6 +164,24 @@ process.exit(23);
     assert.ok(failed.filter(row => row.manager === 'lpm').every(row => row.ok));
     assert.ok(failed.filter(row => row.manager === 'lpm-monitor').every(row => !row.ok));
   }
+  fs.unlinkSync(path.join(root, 'fail-firewall'));
+
+  // A state the harness can't model for a manager is recorded as unsupported
+  // without seeding that manager, and doesn't fail the run.
+  const expiredOutput = path.join(root, 'expired-results');
+  const aubeInstallsBefore = fs.readFileSync(aubeInstallLog, 'utf8').split('\n').filter(Boolean).length;
+  const expiredRun = spawnSync(process.execPath, [...args, '--scenarios', 'expired-metadata-warm',
+    '--lpm-firewall', 'off', '--output', expiredOutput, '--work-dir', path.join(root, 'expired-work')], {
+    encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH },
+  });
+  assert.equal(expiredRun.status, 0, `${expiredRun.stdout}\n${expiredRun.stderr}`);
+  assert.equal(fs.readFileSync(aubeInstallLog, 'utf8').split('\n').filter(Boolean).length, aubeInstallsBefore,
+    'an unsupported manager must not be seeded');
+  const expiredRows = JSON.parse(fs.readFileSync(path.join(expiredOutput, 'rows.json'), 'utf8'));
+  assert.deepEqual(expiredRows.map((row) => [row.manager, row.phase ?? 'measured']).sort(),
+    [['aube', 'unsupported'], ['lpm', 'measured']]);
+  assert.ok(expiredRows.find((row) => row.manager === 'lpm').setup.cache_aged_files >= 1);
+  assert.match(fs.readFileSync(path.join(expiredOutput, 'summary.md'), 'utf8'), /\| aube \| unsupported \|/);
 
   // End-to-end integration test for workspace/monorepo staging, --min-release-age,
   // stale-cache-warm, fixture-agnostic verification, and node_modules entry counting.
@@ -264,6 +288,7 @@ fs.writeFileSync('pnpm-lock.yaml', 'fixture lock');
     '--output', monoOutput,
     '--work-dir', path.join(root, 'mono-work'),
     '--timeout-ms', '5000',
+    ...quietMachineArgs,
   ], { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH } });
   assert.equal(monoRun.error, undefined);
   assert.equal(monoRun.status, 0, `${monoRun.stdout}\n${monoRun.stderr}`);
@@ -297,16 +322,18 @@ fs.writeFileSync('pnpm-lock.yaml', 'fixture lock');
   const badMra = spawnSync(process.execPath, [
     harness,
     '--samples', '1',
-    '--managers', 'lpm,npm',
+    '--managers', 'lpm,vlt',
     '--lpm-bin', monoLpm,
     '--fixture', monoFixture,
     '--min-release-age', '7d',
     '--output', path.join(root, 'bad-mra'),
+    ...quietMachineArgs,
   ], { encoding: 'utf8', timeout: 10_000, env: { PATH: process.env.PATH } });
   assert.notEqual(badMra.status, 0);
-  assert.match(badMra.stderr, /--min-release-age is not supported for: npm/);
+  assert.match(badMra.stderr, /--min-release-age is not supported for: vlt/);
+  assert.equal(fs.existsSync(path.join(root, 'bad-mra')), false, 'a rejected run must not start');
 
-  console.log('blocked-preparation, resume, monorepo, min-release-age, and stale-cache integration tests passed');
+  console.log('blocked-preparation, resume, unsupported-state, monorepo, min-release-age, and stale-cache integration tests passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
