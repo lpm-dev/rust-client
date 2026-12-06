@@ -305,7 +305,11 @@ impl NpmFirewallPreflightStats {
         self.client_timing = timing;
     }
 
-    fn record_response(&mut self, response: &NpmFirewallBatchResponse, elapsed_ms: u128) {
+    pub(super) fn record_response(
+        &mut self,
+        response: &NpmFirewallBatchResponse,
+        elapsed_ms: u128,
+    ) {
         self.chunk_count = self.chunk_count.saturating_add(1);
         self.chunk_sum_ms = self.chunk_sum_ms.saturating_add(elapsed_ms);
         self.chunk_max_ms = self.chunk_max_ms.max(elapsed_ms);
@@ -527,6 +531,9 @@ fn add_client_timing(
     total.body_read_ms = total.body_read_ms.saturating_add(timing.body_read_ms);
     total.json_parse_ms = total.json_parse_ms.saturating_add(timing.json_parse_ms);
     total.total_ms = total.total_ms.saturating_add(timing.total_ms);
+    total.connection_wait_ms = total
+        .connection_wait_ms
+        .saturating_add(timing.connection_wait_ms);
     total.request_body_bytes = total
         .request_body_bytes
         .saturating_add(timing.request_body_bytes);

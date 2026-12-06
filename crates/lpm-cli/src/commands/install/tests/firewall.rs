@@ -562,6 +562,40 @@ async fn chunked_enforce_firewall_holds_packages_until_the_verdict() {
 }
 
 #[test]
+fn npm_firewall_stats_sum_client_timing_across_responses() {
+    let mut stats = NpmFirewallPreflightStats {
+        mode: NpmFirewallMode::Monitor,
+        ..NpmFirewallPreflightStats::default()
+    };
+    for (request_ms, connection_wait_ms) in [(10, 4), (20, 6)] {
+        stats.record_response(
+            &lpm_registry::client::NpmFirewallBatchResponse {
+                request_id: String::new(),
+                policy_mode: "monitor".to_string(),
+                summary: lpm_registry::client::NpmFirewallSummary::default(),
+                diagnostics: None,
+                decisions: Vec::new(),
+                client_timing: Some(lpm_registry::client::NpmFirewallClientTiming {
+                    request_ms,
+                    connection_wait_ms,
+                    ..lpm_registry::client::NpmFirewallClientTiming::default()
+                }),
+                cache_directive: lpm_registry::client::NpmFirewallCacheDirective::default(),
+            },
+            1,
+        );
+    }
+
+    let json = stats.to_json();
+
+    assert_eq!(json["client"]["requestMs"], 30);
+    assert_eq!(
+        json["client"]["connectionWaitMs"], 10,
+        "connection waits add up like every other client timing"
+    );
+}
+
+#[test]
 fn npm_firewall_stats_serializes_timing_and_verdict_counts() {
     let mut stats = NpmFirewallPreflightStats {
         mode: NpmFirewallMode::Monitor,
