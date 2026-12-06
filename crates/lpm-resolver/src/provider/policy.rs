@@ -89,9 +89,15 @@ pub(crate) fn release_age_status_for_version_unprofiled(
     // Published after the registry's time map was made: treat it as just
     // published.
     if published_unix.is_none() && info.release_times_predate_packument {
-        return ReleaseTimeStatus::TooNew {
-            remaining_secs: policy.minimum_release_age_secs(),
-        };
+        // Published no later than the packument's last change, so it clears
+        // the release age no later than that change does.
+        let remaining_secs = info
+            .modified_unix
+            .zip(policy.release_age_cutoff_unix())
+            .map_or(policy.minimum_release_age_secs(), |(modified, cutoff)| {
+                u64::try_from(modified.saturating_sub(cutoff)).unwrap_or(0)
+            });
+        return ReleaseTimeStatus::TooNew { remaining_secs };
     }
     policy.release_time_status_unix_for_package_version(package, version, published_unix)
 }

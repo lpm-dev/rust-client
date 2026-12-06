@@ -2400,6 +2400,52 @@ mod tests {
     }
 
     #[test]
+    fn an_undated_version_after_the_time_map_waits_until_the_packument_change_clears_the_age() {
+        let mut info = info_from(vec![manifest("1.0.0"), manifest("2.0.0")]);
+        info.modified = Some("2025-06-30T00:00:00.000Z".to_string());
+        info.modified_unix = Some(1_751_241_600);
+        info.merge_release_times(&lpm_registry::ReleaseTimeMetadata {
+            name: Some("fixture".to_string()),
+            time: HashMap::from([
+                (
+                    "modified".to_string(),
+                    "2025-01-01T00:00:00.000Z".to_string(),
+                ),
+                ("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string()),
+            ]),
+            versions: Some(HashMap::new()),
+        });
+        let canonical = CanonicalKey::npm("fixture");
+        // One-day release age with its cutoff a day before the packument changed.
+        let policy = ResolverPolicy::with_cutoff_unix(
+            86_400,
+            1_751_241_600 - 86_400,
+            crate::TrustPolicyMode::Off,
+        );
+
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &policy,
+            ),
+            crate::ReleaseTimeStatus::TooNew {
+                remaining_secs: 86_400
+            }
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &info,
+                &NpmVersion::parse("1.0.0").unwrap(),
+                &policy,
+            ),
+            crate::ReleaseTimeStatus::Allowed
+        );
+    }
+
+    #[test]
     fn a_full_map_that_dates_nothing_completes_release_metadata_without_dating_anything() {
         let mut info = info_from(vec![manifest("1.0.0"), manifest("2.0.0")]);
         let undated = lpm_registry::ReleaseTimeMetadata {
