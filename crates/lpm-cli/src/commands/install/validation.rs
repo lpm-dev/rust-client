@@ -22,6 +22,12 @@ impl FrozenLockfileMode {
     }
 }
 
+/// The oldest lockfile a frozen install replays. Version 14 only adds verified
+/// `libc` on Linux native rows, which the install recovers in memory for a
+/// version-13 lockfile without writing it.
+pub(super) const MIN_FROZEN_LOCKFILE_VERSION: u32 =
+    lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+
 pub(crate) fn install_running_in_ci() -> bool {
     crate::install_state::ci_env_is_truthy()
 }
@@ -391,16 +397,12 @@ fn validate_frozen_importer_snapshot(
     lockfile: &lpm_lockfile::Lockfile,
     current: &lpm_lockfile::ImporterSnapshot,
 ) -> Result<(), LpmError> {
-    if lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION {
-        let reason = (lockfile.metadata.lockfile_version
-            < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES)
-            .then_some("\n  reason      lockfile has no exact package-instance graph");
+    if lockfile.metadata.lockfile_version < MIN_FROZEN_LOCKFILE_VERSION {
         return Err(LpmError::Lockfile(format!(
-            "Frozen lockfile mismatch\n  lockfile    {}\n  found       v{}\n  required    v{}{}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
+            "Frozen lockfile mismatch\n  lockfile    {}\n  found       v{}\n  required    v{}\n  reason      lockfile has no exact package-instance graph\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
             lockfile_path.display(),
             lockfile.metadata.lockfile_version,
-            lpm_lockfile::LOCKFILE_VERSION,
-            reason.unwrap_or(""),
+            MIN_FROZEN_LOCKFILE_VERSION,
         )));
     }
     let Some(locked) = lockfile.importers.get(".") else {

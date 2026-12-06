@@ -107,6 +107,10 @@ impl PackageKey {
 /// - **v13**: package rows, dependency edges, peer edges, and root selections
 ///   carry exact package-instance IDs. Multiple graph instances may share one
 ///   artifact identity without being collapsed.
+/// - **v14**: a registry row that restricts `os` or `cpu`, can target Linux and
+///   records no `libc` has been checked against the version's registry
+///   document. Earlier writers could copy npm's abbreviated packument, which
+///   drops `libc`, so such rows in older lockfiles are verified before use.
 ///
 /// **Why this matters:** install.rs's lockfile fast path uses the
 /// version to decide whether the absence of `ambient-peer-installs`
@@ -122,7 +126,8 @@ pub const LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS: u32 = 10;
 pub const LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS: u32 = 11;
 pub const LOCKFILE_VERSION_WITH_STRUCTURED_PEERS: u32 = 12;
 pub const LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES: u32 = 13;
-pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+pub const LOCKFILE_VERSION_WITH_VERIFIED_LIBC: u32 = 14;
+pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
 
 /// Default lockfile filename.
 pub const LOCKFILE_NAME: &str = "lpm.lock";
@@ -359,7 +364,10 @@ fn valid_sha256_prefixed_hex(value: &str) -> bool {
     })
 }
 
-fn workspace_package_id_for_version(package: &LockedPackage, lockfile_version: u32) -> String {
+pub(crate) fn workspace_package_id_for_version(
+    package: &LockedPackage,
+    lockfile_version: u32,
+) -> String {
     #[cfg(test)]
     WORKSPACE_PACKAGE_ID_CALLS.with(|calls| calls.set(calls.get() + 1));
     let LockedPackage {

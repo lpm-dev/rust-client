@@ -36,6 +36,7 @@ mod lifecycle;
 mod linking;
 mod locked_integrity;
 mod lockfile;
+mod lockfile_libc;
 mod manifest;
 mod package;
 mod patches;
@@ -1837,6 +1838,10 @@ async fn run_with_options_under_store_lock(
     let owned_client =
         configure_install_client_for_routing(client, &route_table, &eager_origins, json_output)?;
     let client = &owned_client;
+    if !offline {
+        lockfile_libc::verify_lockfile_libc(&lockfile_path, client, &route_table, json_output)
+            .await;
+    }
 
     let arc_client = Arc::new(client.clone_with_config());
 

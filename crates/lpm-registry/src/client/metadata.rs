@@ -2543,15 +2543,19 @@ impl RegistryClient {
                 });
             }
             if !from_history {
-                let full_memory_key = self.direct_metadata_memory_cache_key(
+                // The `npm-direct` entry is the abbreviated packument, which
+                // stands in for the version document except for `libc`.
+                let abbreviated_memory_key = self.direct_metadata_memory_cache_key(
                     &self.npm_direct_metadata_cache_key(name, access),
                 );
-                if let Some(full) = self.read_metadata_memory_cache_arc(&full_memory_key)
-                    && let Some(manifest) = full.versions.get(version)
+                if let Some(abbreviated) =
+                    self.read_metadata_memory_cache_arc(&abbreviated_memory_key)
+                    && let Some(manifest) = abbreviated.versions.get(version)
+                    && !manifest.libc_restriction_may_be_missing()
                     && let Ok(mut projected) =
                         package_metadata_from_version_doc(name, version, manifest.clone())
                 {
-                    if let Some(published_at) = full.time.get(version) {
+                    if let Some(published_at) = abbreviated.time.get(version) {
                         projected
                             .time
                             .insert(version.to_owned(), published_at.clone());
@@ -2578,66 +2582,25 @@ impl RegistryClient {
                 } else {
                     self.cache_path(&self.npm_selected_history_cache_key(name, version, access))
                 };
-                let full_packument_path =
+                let abbreviated_packument_path =
                     self.cache_path(&self.npm_direct_metadata_cache_key(name, access));
                 let target_name = name.to_owned();
                 let target_version = version.to_owned();
-                let cached_hit =
-                    tokio::task::spawn_blocking(move || {
-                        let mut stale_version_hit: Option<(
+                let cached_hit = tokio::task::spawn_blocking(move || {
+                    let mut stale_version_hit: Option<(
+                        PackageMetadata,
+                        bool,
+                        std::time::Duration,
+                    )> = None;
+                    if let Some(mut entry) = super::cache::open_metadata_cache_entry(&cache_path) {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        if let Some(doc) = super::cache::decode_metadata_cache_payload::<
                             PackageMetadata,
-                            bool,
-                            std::time::Duration,
-                        )> = None;
-                        if let Some(mut entry) =
-                            super::cache::open_metadata_cache_entry(&cache_path)
+                        >(&mut entry.reader)
                         {
-                            let remaining = entry.remaining_freshness();
-                            let is_fresh = remaining.is_some();
-                            if let Some(doc) = super::cache::decode_metadata_cache_payload::<
-                                PackageMetadata,
-                            >(&mut entry.reader)
-                            {
-                                if is_fresh {
-                                    if batch_metadata_entry_matches_name(&target_name, &doc)
-                                        && package_metadata_matches_version_doc(
-                                            &target_name,
-                                            &target_version,
-                                            &doc,
-                                        )
-                                    {
-                                        return Some((
-                                            doc,
-                                            from_history,
-                                            remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
-                                        ));
-                                    }
-                                } else if batch_metadata_entry_matches_name(&target_name, &doc)
-                                    && version_doc_has_immutable_dist(
-                                        &target_name,
-                                        &target_version,
-                                        &doc,
-                                    )
-                                {
-                                    stale_version_hit =
-                                        Some((doc, from_history, super::cache::METADATA_CACHE_TTL));
-                                }
-                            }
-                        }
-                        if let Some(secondary_path) = secondary_path
-                            && let Some(mut entry) =
-                                super::cache::open_metadata_cache_entry(&secondary_path)
-                        {
-                            let remaining = entry.remaining_freshness();
-                            let is_fresh = remaining.is_some();
-                            if (is_fresh || stale_version_hit.is_none())
-                                && let Some(doc) =
-                                    super::cache::decode_metadata_cache_payload::<PackageMetadata>(
-                                        &mut entry.reader,
-                                    )
-                            {
-                                if is_fresh
-                                    && batch_metadata_entry_matches_name(&target_name, &doc)
+                            if is_fresh {
+                                if batch_metadata_entry_matches_name(&target_name, &doc)
                                     && package_metadata_matches_version_doc(
                                         &target_name,
                                         &target_version,
@@ -2646,73 +2609,104 @@ impl RegistryClient {
                                 {
                                     return Some((
                                         doc,
-                                        !from_history,
+                                        from_history,
                                         remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
                                     ));
                                 }
-                                if !is_fresh
-                                    && stale_version_hit.is_none()
-                                    && batch_metadata_entry_matches_name(&target_name, &doc)
-                                    && version_doc_has_immutable_dist(
-                                        &target_name,
-                                        &target_version,
-                                        &doc,
-                                    )
-                                {
-                                    stale_version_hit = Some((
-                                        doc,
-                                        !from_history,
-                                        super::cache::METADATA_CACHE_TTL,
-                                    ));
-                                }
+                            } else if batch_metadata_entry_matches_name(&target_name, &doc)
+                                && version_doc_has_immutable_dist(
+                                    &target_name,
+                                    &target_version,
+                                    &doc,
+                                )
+                            {
+                                stale_version_hit =
+                                    Some((doc, from_history, super::cache::METADATA_CACHE_TTL));
                             }
                         }
-                        if let Some(full_path) = full_packument_path
-                            && let Some(mut entry) =
-                                super::cache::open_metadata_cache_entry(&full_path)
+                    }
+                    if let Some(secondary_path) = secondary_path
+                        && let Some(mut entry) =
+                            super::cache::open_metadata_cache_entry(&secondary_path)
+                    {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        if (is_fresh || stale_version_hit.is_none())
+                            && let Some(doc) = super::cache::decode_metadata_cache_payload::<
+                                PackageMetadata,
+                            >(&mut entry.reader)
                         {
-                            let remaining = entry.remaining_freshness();
-                            let is_fresh = remaining.is_some();
-                            if is_fresh || stale_version_hit.is_none() {
-                                let seed = version_selection::SingleVersionPackumentSeed {
-                                    expected_name: target_name.clone(),
-                                    target_version: target_version.clone(),
-                                };
-                                if let Some(doc) =
-                                    super::cache::decode_metadata_cache_payload_with_seed(
-                                        &mut entry.reader,
-                                        seed,
-                                    )
-                                {
-                                    if is_fresh {
-                                        return Some((
-                                            doc,
-                                            false,
-                                            remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
-                                        ));
-                                    }
-                                    if doc
-                                        .versions
-                                        .get(&target_version)
-                                        .and_then(|v| v.dist.as_ref())
-                                        .is_some_and(|d| {
-                                            d.integrity.is_some() && d.tarball.is_some()
-                                        })
-                                    {
-                                        return Some((
-                                            doc,
-                                            false,
-                                            super::cache::METADATA_CACHE_TTL,
-                                        ));
-                                    }
-                                }
+                            if is_fresh
+                                && batch_metadata_entry_matches_name(&target_name, &doc)
+                                && package_metadata_matches_version_doc(
+                                    &target_name,
+                                    &target_version,
+                                    &doc,
+                                )
+                            {
+                                return Some((
+                                    doc,
+                                    !from_history,
+                                    remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                ));
+                            }
+                            if !is_fresh
+                                && stale_version_hit.is_none()
+                                && batch_metadata_entry_matches_name(&target_name, &doc)
+                                && version_doc_has_immutable_dist(
+                                    &target_name,
+                                    &target_version,
+                                    &doc,
+                                )
+                            {
+                                stale_version_hit =
+                                    Some((doc, !from_history, super::cache::METADATA_CACHE_TTL));
                             }
                         }
-                        stale_version_hit
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    }
+                    // A stale version document is immutable and complete, so
+                    // it outranks an entry cut from the abbreviated packument.
+                    if stale_version_hit.is_none()
+                        && let Some(abbreviated_path) = abbreviated_packument_path
+                        && let Some(mut entry) =
+                            super::cache::open_metadata_cache_entry(&abbreviated_path)
+                    {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        let seed = version_selection::SingleVersionPackumentSeed {
+                            expected_name: target_name.clone(),
+                            target_version: target_version.clone(),
+                        };
+                        if let Some(doc) = super::cache::decode_metadata_cache_payload_with_seed(
+                            &mut entry.reader,
+                            seed,
+                        ) && doc
+                            .versions
+                            .get(&target_version)
+                            .is_some_and(|manifest| !manifest.libc_restriction_may_be_missing())
+                        {
+                            if is_fresh {
+                                return Some((
+                                    doc,
+                                    false,
+                                    remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                ));
+                            }
+                            if doc
+                                .versions
+                                .get(&target_version)
+                                .and_then(|v| v.dist.as_ref())
+                                .is_some_and(|d| d.integrity.is_some() && d.tarball.is_some())
+                            {
+                                return Some((doc, false, super::cache::METADATA_CACHE_TTL));
+                            }
+                        }
+                    }
+                    stale_version_hit
+                })
+                .await
+                .ok()
+                .flatten();
                 if let Some((cached, selected_from_history, fresh_for)) = cached_hit {
                     self.remember_metadata_for_command(&memory_cache_key, &cached, fresh_for);
                     timings.cache_read_ms = cache_read_start.elapsed().as_millis();

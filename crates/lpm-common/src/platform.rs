@@ -198,6 +198,46 @@ pub fn detect_libc() -> Option<&'static str> {
     None
 }
 
+/// Whether a package `os` restriction can admit Linux: no entries, an
+/// exclusion list that does not exclude Linux, or an inclusion list naming it.
+pub fn os_may_target_linux<'a>(os: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut saw_entry = false;
+    let mut saw_exclusion = false;
+    let mut excludes_linux = false;
+    let mut includes_linux = false;
+    for entry in os {
+        saw_entry = true;
+        saw_exclusion |= entry.starts_with('!');
+        excludes_linux |= entry == "!linux";
+        includes_linux |= entry == "linux";
+    }
+    if !saw_entry {
+        return true;
+    }
+    if saw_exclusion {
+        return !excludes_linux;
+    }
+    includes_linux
+}
+
+/// Whether a version record may be a Linux native build whose `libc`
+/// restriction is missing rather than absent: it restricts `os` or `cpu`, can
+/// target Linux, and records no `libc`. npm's abbreviated packument keeps
+/// `os` and `cpu` but always drops `libc`, so only the version document or the
+/// full packument can say whether such a build is for glibc, musl, or both.
+pub fn libc_restriction_may_be_missing<'a>(
+    os: impl IntoIterator<Item = &'a str>,
+    cpu_declared: bool,
+    libc_declared: bool,
+) -> bool {
+    if libc_declared {
+        return false;
+    }
+    let mut os = os.into_iter().peekable();
+    let os_declared = os.peek().is_some();
+    (os_declared || cpu_declared) && os_may_target_linux(os)
+}
+
 #[cfg(target_os = "linux")]
 fn musl_loader_candidates() -> &'static [&'static str] {
     #[cfg(target_arch = "x86_64")]
@@ -498,5 +538,27 @@ mod tests {
         );
         assert_eq!(detect_libc_from_probes(false, false, "musl"), Some("musl"));
         assert_eq!(detect_libc_from_probes(false, false, ""), None);
+    }
+
+    #[test]
+    fn os_may_target_linux_reads_inclusion_and_exclusion_lists() {
+        assert!(os_may_target_linux([]));
+        assert!(os_may_target_linux(["linux"]));
+        assert!(os_may_target_linux(["darwin", "linux"]));
+        assert!(os_may_target_linux(["!win32"]));
+        assert!(!os_may_target_linux(["darwin"]));
+        assert!(!os_may_target_linux(["!linux"]));
+        assert!(!os_may_target_linux(["!win32", "!linux"]));
+    }
+
+    #[test]
+    fn libc_restriction_may_be_missing_only_for_restricted_linux_capable_records_without_libc() {
+        assert!(libc_restriction_may_be_missing(["linux"], false, false));
+        assert!(libc_restriction_may_be_missing([], true, false));
+        assert!(libc_restriction_may_be_missing(["!win32"], true, false));
+        assert!(!libc_restriction_may_be_missing([], false, false));
+        assert!(!libc_restriction_may_be_missing(["linux"], true, true));
+        assert!(!libc_restriction_may_be_missing(["darwin"], true, false));
+        assert!(!libc_restriction_may_be_missing(["!linux"], true, false));
     }
 }

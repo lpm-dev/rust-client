@@ -240,6 +240,17 @@ pub(crate) async fn run_recursive_workspace_install(
         }
         let validation_ms = duration_ms(validation_started.elapsed());
 
+        if !options.offline
+            && let Ok(route_table) = super::load_install_route_table(&workspace.root, client)
+        {
+            super::lockfile_libc::verify_lockfile_libc(
+                &workspace.root.join(lpm_lockfile::LOCKFILE_NAME),
+                client,
+                &route_table,
+                options.json_output,
+            )
+            .await;
+        }
         let lockfile_coordinator_started = Instant::now();
         let workspace_lockfile_coordinator =
             Arc::new(workspace_lockfile::WorkspaceLockfileCoordinator::new(

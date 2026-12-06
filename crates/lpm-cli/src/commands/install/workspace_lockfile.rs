@@ -18,6 +18,9 @@ pub(super) struct WorkspaceLockfileCoordinator {
     existing: Option<lpm_lockfile::ValidatedLockfile>,
     migration_pending: bool,
     exact_graph_migration_pending: bool,
+    /// The union predates the current schema in a way a non-frozen commit
+    /// upgrades in place: only the version changes, rows keep their keys.
+    schema_upgrade_pending: bool,
     /// Whether the root lockfile is one `lpm migrate` wrote, whose recorded
     /// integrities every member's install must be checked against before a
     /// new lockfile replaces it.
@@ -60,6 +63,11 @@ impl WorkspaceLockfileCoordinator {
         let exact_graph_migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             lockfile.as_lockfile().metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        });
+        let schema_upgrade_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
+            let version = lockfile.as_lockfile().metadata.lockfile_version;
+            (lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES..lpm_lockfile::LOCKFILE_VERSION)
+                .contains(&version)
         });
         let mut migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             let lockfile = lockfile.as_lockfile();
@@ -130,6 +138,7 @@ impl WorkspaceLockfileCoordinator {
             existing,
             migration_pending,
             exact_graph_migration_pending,
+            schema_upgrade_pending,
             migrated_lockfile,
             valid_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
@@ -734,6 +743,7 @@ impl WorkspaceLockfileCoordinator {
         }
         if staged.is_empty()
             && !self.migration_pending
+            && !self.schema_upgrade_pending
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
@@ -849,6 +859,12 @@ impl WorkspaceLockfileCoordinator {
         };
 
         let mut union = union;
+        if self.schema_upgrade_pending
+            && union.metadata.lockfile_version
+                >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        {
+            union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        }
         drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);

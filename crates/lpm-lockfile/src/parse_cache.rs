@@ -23,14 +23,17 @@ static GLOBAL: ParseCache = ParseCache::new();
 struct CacheKey {
     len: usize,
     digest: [u8; 32],
+    /// Recorded `libc` verifications change what an older lockfile parses to.
+    libc_generation: u64,
 }
 
 impl CacheKey {
-    fn from_text(text: &str) -> Self {
+    fn new(text: &str, libc_generation: u64) -> Self {
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         Self {
             len: text.len(),
             digest,
+            libc_generation,
         }
     }
 }
@@ -50,7 +53,11 @@ pub fn parse_cache_stats() -> ParseCacheStats {
 }
 
 pub(crate) fn parse_shared(text: &str) -> Result<Arc<Lockfile>, LockfileError> {
-    GLOBAL.parse(text, Lockfile::parse_uncached)
+    GLOBAL.parse(
+        text,
+        crate::libc_verification::generation(),
+        Lockfile::parse_uncached,
+    )
 }
 
 struct Entry {
@@ -124,9 +131,10 @@ impl ParseCache {
     fn parse(
         &self,
         text: &str,
+        libc_generation: u64,
         parse: impl FnOnce(&str) -> Result<Lockfile, LockfileError>,
     ) -> Result<Arc<Lockfile>, LockfileError> {
-        let key = CacheKey::from_text(text);
+        let key = CacheKey::new(text, libc_generation);
         loop {
             if let Some(lockfile) = self.lookup(key) {
                 self.reuses.fetch_add(1, Ordering::Relaxed);
@@ -273,10 +281,10 @@ mod tests {
         let cache = ParseCache::new();
         let calls = Cell::new(0);
         let first = cache
-            .parse(&lockfile_text("1.0.0"), counting_parse(&calls))
+            .parse(&lockfile_text("1.0.0"), 0, counting_parse(&calls))
             .unwrap();
         let second = cache
-            .parse(&lockfile_text("1.0.0"), counting_parse(&calls))
+            .parse(&lockfile_text("1.0.0"), 0, counting_parse(&calls))
             .unwrap();
 
         assert!(Arc::ptr_eq(&first, &second));
@@ -296,10 +304,10 @@ mod tests {
         let calls = Cell::new(0);
 
         let first = cache
-            .parse(&lockfile_text("1.0.0"), counting_parse(&calls))
+            .parse(&lockfile_text("1.0.0"), 0, counting_parse(&calls))
             .unwrap();
         let edited = cache
-            .parse(&lockfile_text("1.0.1"), counting_parse(&calls))
+            .parse(&lockfile_text("1.0.1"), 0, counting_parse(&calls))
             .unwrap();
 
         assert_eq!(calls.get(), 2);
@@ -313,7 +321,11 @@ mod tests {
         let calls = Cell::new(0);
 
         for _ in 0..2 {
-            assert!(cache.parse("packages = [", counting_parse(&calls)).is_err());
+            assert!(
+                cache
+                    .parse("packages = [", 0, counting_parse(&calls))
+                    .is_err()
+            );
         }
 
         assert_eq!(calls.get(), 2);
@@ -328,17 +340,17 @@ mod tests {
             .map(|patch| lockfile_text(&format!("1.0.{patch}")))
             .collect();
         for text in &texts[..CAPACITY] {
-            cache.parse(text, counting_parse(&calls)).unwrap();
+            cache.parse(text, 0, counting_parse(&calls)).unwrap();
         }
-        cache.parse(&texts[0], counting_parse(&calls)).unwrap();
+        cache.parse(&texts[0], 0, counting_parse(&calls)).unwrap();
         cache
-            .parse(&texts[CAPACITY], counting_parse(&calls))
+            .parse(&texts[CAPACITY], 0, counting_parse(&calls))
             .unwrap();
         assert_eq!(calls.get(), CAPACITY + 1);
 
-        cache.parse(&texts[0], counting_parse(&calls)).unwrap();
+        cache.parse(&texts[0], 0, counting_parse(&calls)).unwrap();
         assert_eq!(calls.get(), CAPACITY + 1, "recently used text was evicted");
-        cache.parse(&texts[1], counting_parse(&calls)).unwrap();
+        cache.parse(&texts[1], 0, counting_parse(&calls)).unwrap();
         assert_eq!(calls.get(), CAPACITY + 2, "oldest text was kept");
     }
 
@@ -361,7 +373,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 cache
-                    .parse(&text, |input| {
+                    .parse(&text, 0, |input| {
                         parse_calls.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(25));
                         Lockfile::parse_uncached(input)
@@ -394,7 +406,7 @@ mod tests {
 
         let cache = Arc::new(ParseCache::new());
         let corrupt = Arc::new("not valid toml === [[[".to_string());
-        let key = CacheKey::from_text(&corrupt);
+        let key = CacheKey::new(&corrupt, 0);
         let parse_calls = Arc::new(AtomicUsize::new(0));
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -404,7 +416,7 @@ mod tests {
             let corrupt = Arc::clone(&corrupt);
             let parse_calls = Arc::clone(&parse_calls);
             std::thread::spawn(move || {
-                cache.parse(&corrupt, |input| {
+                cache.parse(&corrupt, 0, |input| {
                     parse_calls.fetch_add(1, Ordering::SeqCst);
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
@@ -424,7 +436,7 @@ mod tests {
             let corrupt = Arc::clone(&corrupt);
             let parse_calls = Arc::clone(&parse_calls);
             followers.push(std::thread::spawn(move || {
-                cache.parse(&corrupt, |input| {
+                cache.parse(&corrupt, 0, |input| {
                     parse_calls.fetch_add(1, Ordering::SeqCst);
                     Lockfile::parse_uncached(input)
                 })
@@ -460,7 +472,7 @@ mod tests {
         );
 
         // Retrying the exact same corrupt text must re-parse (errors are never cached).
-        let retry = cache.parse(&corrupt, |input| {
+        let retry = cache.parse(&corrupt, 0, |input| {
             parse_calls.fetch_add(1, Ordering::SeqCst);
             Lockfile::parse_uncached(input)
         });
@@ -472,6 +484,6 @@ mod tests {
         );
 
         let valid = lockfile_text("3.0.0");
-        assert!(cache.parse(&valid, Lockfile::parse_uncached).is_ok());
+        assert!(cache.parse(&valid, 0, Lockfile::parse_uncached).is_ok());
     }
 }

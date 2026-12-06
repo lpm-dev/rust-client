@@ -165,6 +165,10 @@ impl Lockfile {
     /// [`Lockfile::from_toml`]'s reader gate; together they make a
     /// bidirectional invariant rather than parser-only.
     pub fn to_toml(&self) -> Result<String, LockfileError> {
+        crate::libc_verification::lockfile_for_write(self).serialize_checked()
+    }
+
+    fn serialize_checked(&self) -> Result<String, LockfileError> {
         let lockfile_version = self.metadata.lockfile_version;
         let mut first_git_package: Option<&str> = None;
         for package in self.packages.iter().chain(self.workspace_packages.values()) {
@@ -234,7 +238,7 @@ impl Lockfile {
     }
 
     pub(crate) fn parse_uncached(input: &str) -> Result<Self, LockfileError> {
-        let lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
+        let mut lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
 
         let lockfile_version = lockfile.metadata.lockfile_version;
         if lockfile_version > LOCKFILE_VERSION {
@@ -291,6 +295,7 @@ impl Lockfile {
         lockfile
             .validate_provenance()
             .map_err(LockfileError::Deserialize)?;
+        crate::libc_verification::fill_after_parse(&mut lockfile);
         Ok(lockfile)
     }
 
