@@ -26,7 +26,8 @@ pub(in crate::commands::install) fn prioritize_fetch_schedule(packages: &mut [In
 }
 
 const LARGE_FETCH_SCHEDULE_BYTES: u64 = 8 * 1024 * 1024;
-const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 = 4 * 1024 * 1024;
+pub(in crate::commands::install) const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 =
+    4 * 1024 * 1024;
 
 fn large_fetch_size_bucket(package: &InstallPackage) -> u64 {
     package

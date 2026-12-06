@@ -707,6 +707,9 @@ pub(super) struct FetchOverlapStats {
     pub(super) skipped_auth_count: u64,
     pub(super) skipped_optional_count: u64,
     pub(super) skipped_engine_count: u64,
+    /// Large packages the prefetch left to the fetch phase so one of the
+    /// install's largest downloads outside it keeps a streaming slot.
+    pub(super) deferred_streaming_count: u64,
     pub(super) buffered_count: u64,
     pub(super) buffered_dispatch_count: u64,
     pub(super) buffer_wait_sum_ms: u128,
@@ -742,6 +745,7 @@ impl FetchOverlapStats {
             "failed_count": self.failed_count,
             "skipped_platform_count": self.skipped_platform_count,
             "skipped_auth_count": self.skipped_auth_count,
+            "deferred_streaming_count": self.deferred_streaming_count,
             "skipped_optional_count": self.skipped_optional_count,
             "skipped_engine_count": self.skipped_engine_count,
             "buffered_count": self.buffered_count,

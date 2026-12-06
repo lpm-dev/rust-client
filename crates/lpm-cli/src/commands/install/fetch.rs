@@ -420,12 +420,12 @@ async fn acquire_v2_streaming_extract_admission(
             wait_ms: 0,
         });
     };
-    let base_permit = limiter
-        .semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| LpmError::Internal("fetch extract limiter closed unexpectedly".into()))?;
+    // A waiting base permit counts as contention like any extract's, so a
+    // stream retaking its supplemental permits never queues ahead of another
+    // stream's admission.
+    let base_permit = acquire_fetch_extract_permits(&Some(Arc::clone(limiter)), 1)
+        .await?
+        .ok_or_else(|| LpmError::Internal("fetch extract limiter closed unexpectedly".into()))?;
     let wait_ms = wait_start.elapsed().as_millis();
     let lease_started_at = std::time::Instant::now();
     let supplemental_wanted = requested_weight.min(limiter.permits).saturating_sub(1);
@@ -3695,6 +3695,27 @@ mod tests {
         let (result, lease) = stream.await.unwrap();
         assert_eq!(result.unwrap(), 1);
         assert_eq!(lease.upgraded, 2);
+        assert_eq!(semaphore.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_stream_waiting_for_its_base_permit_makes_other_streams_yield() {
+        let limiter = Some(fetch_extract_limiter_with_permits(4));
+        let semaphore = Arc::clone(&limiter.as_ref().unwrap().semaphore);
+        let (finish_first, first) = pending_stream(&limiter, 4).await;
+        until_available(&semaphore, 0).await;
+
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            acquire_v2_streaming_extract_admission(&limiter, 2),
+        )
+        .await
+        .expect("a stream's admission must not wait behind another stream's supplemental permits")
+        .unwrap();
+
+        drop(second);
+        finish_first.notify_one();
+        assert!(first.await.unwrap().1.yields >= 1);
         assert_eq!(semaphore.available_permits(), 4);
     }
 

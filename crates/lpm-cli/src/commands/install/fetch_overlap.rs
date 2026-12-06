@@ -689,16 +689,27 @@ fn object_already_stored(
         .is_ok_and(|object_dir| object_dir.exists())
 }
 
-/// The packages a prefetch streams, and whether others past the rolling floor
-/// may stream too. With `ranking`, every package the install downloads, the
-/// prefetch carries only some of them: then only the install's largest
-/// downloads stream, and only those it carries, so it never takes a streaming
-/// slot one of the largest outside it needs after the Node probe. Without, it
-/// ranks its own packages.
-fn prefetch_streamed_keys(
+/// How a prefetch uses the streaming lane.
+#[derive(Debug, PartialEq, Eq)]
+struct PrefetchStreaming {
+    /// The install's largest downloads that the prefetch carries.
+    streamed: Vec<String>,
+    /// Others past the rolling floor may stream too.
+    rolling: bool,
+    /// Others past the rolling floor are left to the fetch phase, which can
+    /// still stream them, instead of being spooled now: one of the install's
+    /// largest downloads outside the prefetch needs the streaming slot.
+    defer_rolling: bool,
+}
+
+/// How a prefetch of `packages` streams. With `ranking`, every package the
+/// install downloads, the prefetch may carry only some of them; it streams the
+/// install's largest downloads it carries, and keeps clear of the slot one of
+/// them outside it needs after the Node probe. Without, it ranks its own.
+fn prefetch_streaming(
     packages: &[InstallPackage],
     ranking: Option<&[InstallPackage]>,
-) -> (Vec<String>, bool) {
+) -> PrefetchStreaming {
     let largest = |candidates: &[InstallPackage]| {
         let mut ranked: Vec<&InstallPackage> = candidates
             .iter()
@@ -708,20 +719,42 @@ fn prefetch_streamed_keys(
             })
             .collect();
         ranked.sort_by(|a, b| super::resolve::streaming_candidate_order(a, b));
-        ranked
-            .into_iter()
-            .map(install_pkg_key)
-            .take(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY)
-            .collect::<Vec<_>>()
-    };
-    match ranking {
-        None => (largest(packages), true),
-        Some(ranking) => {
-            let carried: HashSet<String> = packages.iter().map(install_pkg_key).collect();
-            let mut keys = largest(ranking);
-            keys.retain(|key| carried.contains(key));
-            (keys, false)
+        let mut keys = Vec::with_capacity(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY);
+        for package in ranked {
+            if keys.len() == super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY {
+                break;
+            }
+            // Peer instances of one tarball share its fetch, and past the
+            // first, only downloads the fetch phase would stream count.
+            if !keys.is_empty()
+                && !package.unpacked_size.is_some_and(|size| {
+                    size.get() >= super::resolve::SECONDARY_STREAMING_CANDIDATE_MIN_BYTES
+                })
+            {
+                break;
+            }
+            let key = install_pkg_key(package);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
+        keys
+    };
+    let Some(ranking) = ranking else {
+        return PrefetchStreaming {
+            streamed: largest(packages),
+            rolling: true,
+            defer_rolling: false,
+        };
+    };
+    let carried: HashSet<String> = packages.iter().map(install_pkg_key).collect();
+    let (streamed, outside): (Vec<String>, Vec<String>) = largest(ranking)
+        .into_iter()
+        .partition(|key| carried.contains(key));
+    PrefetchStreaming {
+        streamed,
+        rolling: outside.is_empty(),
+        defer_rolling: !outside.is_empty(),
     }
 }
 
@@ -745,15 +778,20 @@ pub(super) fn spawn_fetch_overlap_for_packages(
 ) -> FetchOverlapJoin {
     let mut packages = packages;
     super::resolve::prioritize_fetch_schedule(&mut packages);
-    let (streamed_keys, rolling_streams): (HashSet<String>, bool) = if streaming_lane.is_some() {
-        let (top_keys, rolling) = prefetch_streamed_keys(&packages, streaming_ranking);
-        for key in top_keys.iter().rev() {
-            super::resolve::promote_fetch_candidate(&mut packages, key);
-        }
-        (top_keys.into_iter().collect(), rolling)
-    } else {
-        (HashSet::new(), false)
-    };
+    let (streamed_keys, rolling_streams, defer_rolling): (HashSet<String>, bool, bool) =
+        if streaming_lane.is_some() {
+            let streaming = prefetch_streaming(&packages, streaming_ranking);
+            for key in streaming.streamed.iter().rev() {
+                super::resolve::promote_fetch_candidate(&mut packages, key);
+            }
+            (
+                streaming.streamed.into_iter().collect(),
+                streaming.rolling,
+                streaming.defer_rolling,
+            )
+        } else {
+            (HashSet::new(), false, false)
+        };
     let task = async move {
         let mut seen = HashSet::with_capacity(packages.len());
         let mut tasks = tokio::task::JoinSet::new();
@@ -777,12 +815,16 @@ pub(super) fn spawn_fetch_overlap_for_packages(
             ) {
                 continue;
             }
-            let qualifies_for_streaming = streamed_keys.contains(&install_pkg_key(&package))
-                || (rolling_streams
-                    && super::resolve::is_streaming_candidate(&package)
-                    && package.unpacked_size.is_some_and(|size| {
-                        size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES
-                    }));
+            let streamed = streamed_keys.contains(&install_pkg_key(&package));
+            let past_rolling_floor = super::resolve::is_streaming_candidate(&package)
+                && package
+                    .unpacked_size
+                    .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
+            if defer_rolling && past_rolling_floor && !streamed {
+                stats.deferred_streaming_count = stats.deferred_streaming_count.saturating_add(1);
+                continue;
+            }
+            let qualifies_for_streaming = streamed || (rolling_streams && past_rolling_floor);
             let package_lane = qualifies_for_streaming
                 .then(|| streaming_lane.clone())
                 .flatten();
@@ -1510,7 +1552,8 @@ mod tests {
     }
 
     #[test]
-    fn a_prefetch_of_part_of_an_install_streams_only_the_installs_largest_downloads_it_carries() {
+    fn a_prefetch_of_part_of_an_install_keeps_clear_of_the_streaming_slots_its_largest_downloads_need()
+     {
         let sized = |name: &str, size: u64| {
             let mut package = workspace_fetch_package("sha512-test", "https://example.invalid");
             package.name = name.to_string();
@@ -1524,29 +1567,50 @@ mod tests {
         });
         let next = sized("next", 198 << 20);
         let swc = sized("swc-binary", 94 << 20);
+        let large = sized("large-library", 40 << 20);
         let library = sized("library", 1 << 20);
-        let all = vec![next.clone(), swc.clone(), library.clone(), foreign];
+        let all = vec![
+            next.clone(),
+            swc.clone(),
+            large.clone(),
+            library.clone(),
+            foreign,
+        ];
 
         // The optional binary outside the prefetch keeps its slot: the
-        // prefetch streams only `next`, never the small library beside it.
-        let carried = vec![next.clone(), library.clone()];
+        // prefetch streams only `next`, and leaves the other large package to
+        // the fetch phase instead of spooling it now.
         assert_eq!(
-            prefetch_streamed_keys(&carried, Some(&all)),
-            (vec![install_pkg_key(&next)], false)
+            prefetch_streaming(&[next.clone(), large.clone(), library.clone()], Some(&all)),
+            PrefetchStreaming {
+                streamed: vec![install_pkg_key(&next)],
+                rolling: false,
+                defer_rolling: true,
+            }
         );
-        // With the largest outside it, the prefetch streams the runner-up.
-        let without_next = vec![swc.clone(), library.clone()];
+        // Carrying all of the largest downloads, it streams as usual.
         assert_eq!(
-            prefetch_streamed_keys(&without_next, Some(&all)),
-            (vec![install_pkg_key(&swc)], false)
+            prefetch_streaming(
+                &[next.clone(), swc.clone(), large, library.clone()],
+                Some(&all)
+            ),
+            PrefetchStreaming {
+                streamed: vec![install_pkg_key(&next), install_pkg_key(&swc)],
+                rolling: true,
+                defer_rolling: false,
+            }
         );
-        // A prefetch of the whole install ranks its own packages.
+        // Peer instances of one tarball take one place, and a small runner-up
+        // is no streaming candidate.
+        let mut next_peer = next.clone();
+        next_peer.instance_id = None;
         assert_eq!(
-            prefetch_streamed_keys(&carried, None),
-            (
-                vec![install_pkg_key(&next), install_pkg_key(&library)],
-                true
-            )
+            prefetch_streaming(&[next.clone(), next_peer, library], None),
+            PrefetchStreaming {
+                streamed: vec![install_pkg_key(&next)],
+                rolling: true,
+                defer_rolling: false,
+            }
         );
     }
 
