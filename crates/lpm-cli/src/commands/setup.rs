@@ -484,12 +484,8 @@ pub(crate) fn run_ci_platform(
         ),
         CiWorkflowTarget::Vercel => {
             let pulled_env = requested_env.unwrap_or(VERCEL_TARGET_ENV);
-            // Pinned: without a version the installer asks GitHub's API for
-            // the latest release, which allows 60 unauthenticated requests
-            // an hour per IP, and Vercel's builders share theirs.
             let build_command = format!(
-                "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_VERSION=v{} sh && ~/.lpm/bin/lpm env pull --oidc --env={pulled_env} --output=.env.local && npm run build",
-                env!("CARGO_PKG_VERSION")
+                "npm install -g @lpm-registry/cli && lpm env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
             );
             let other_builds = match requested_env {
                 None => "Preview builds pull the env named preview, and each custom environment's builds the env named after it; each needs a policy of its own with its ID set in that environment. Preview's takes --vercel-env=preview --allow-preview --env=preview. Every push to any branch builds a preview, so give that policy only envs such builds may read.".to_owned(),
@@ -505,7 +501,7 @@ pub(crate) fn run_ci_platform(
                     "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env={env_mode}"
                 ),
                 format!(
-                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables. To update LPM, change LPM_INSTALL_VERSION."
+                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables."
                 ),
             )
         }

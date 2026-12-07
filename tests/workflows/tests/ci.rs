@@ -483,17 +483,15 @@ fn ci_setup_vercel_pulls_each_deployment_environment_s_own_env_in_the_build_comm
         String::from_utf8_lossy(&output.stderr),
     );
     assert!(stdout.contains("vercel.json"), "{stdout}");
-    let version = lpm(&project).arg("--version").output().unwrap();
-    let version = String::from_utf8_lossy(&version.stdout)
-        .split_whitespace()
-        .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
-        .expect("lpm --version names a version")
-        .to_owned();
     assert!(
-        stdout.contains(&format!(
-            "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_VERSION=v{version} sh && ~/.lpm/bin/lpm env pull --oidc --env=$VERCEL_TARGET_ENV --output=.env.local"
-        )),
-        "the build command must install this LPM version and pull the build's own env: {stdout}"
+        stdout.contains(
+            "npm install -g @lpm-registry/cli && lpm env pull --oidc --env=$VERCEL_TARGET_ENV --output=.env.local"
+        ),
+        "the build command must install LPM and pull the build's own env: {stdout}"
+    );
+    assert!(
+        !stdout.contains("LPM_INSTALL_VERSION"),
+        "a pinned version stops installing once the installer's floor passes it: {stdout}"
     );
     assert!(
         stdout.contains("--provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env=production"),
@@ -530,9 +528,7 @@ fn ci_setup_vercel_json_names_vercel_json_and_pulls_each_build_s_own_env() {
         "{workflow}"
     );
     assert_eq!(envelope["environment"], "$VERCEL_TARGET_ENV");
-    insta::with_settings!({ filters => vec![(r"LPM_INSTALL_VERSION=v[0-9][^ ]*", "LPM_INSTALL_VERSION=v[VERSION]")] }, {
-        insta::assert_json_snapshot!("setup_ci_vercel_json", envelope);
-    });
+    insta::assert_json_snapshot!("setup_ci_vercel_json", envelope);
 }
 
 #[test]

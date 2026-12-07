@@ -380,10 +380,34 @@ pub(crate) async fn team(
 pub(crate) struct CustomEnvironment {
     pub(crate) id: String,
     pub(crate) slug: String,
-    /// The branches whose pushes build in it, when it tracks any: Vercel's
-    /// `branchMatcher` type (`equals`, `startsWith` or `endsWith`) and
-    /// pattern.
-    pub(crate) branch_matcher: Option<(String, String)>,
+    pub(crate) branch_matcher: BranchMatcher,
+}
+
+/// The branches whose pushes build in a custom environment, as its
+/// `branchMatcher` says.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BranchMatcher {
+    /// It tracks no branch.
+    None,
+    /// Vercel's `type` (`equals`, `startsWith` or `endsWith`) and pattern.
+    Rule { kind: String, pattern: String },
+    /// A `branchMatcher` LPM can't read.
+    Unreadable,
+}
+
+impl BranchMatcher {
+    fn from_answer(matcher: &serde_json::Value) -> Self {
+        if matcher.is_null() {
+            return Self::None;
+        }
+        match (matcher["type"].as_str(), matcher["pattern"].as_str()) {
+            (Some(kind), Some(pattern)) => Self::Rule {
+                kind: kind.to_owned(),
+                pattern: pattern.to_owned(),
+            },
+            _ => Self::Unreadable,
+        }
+    }
 }
 
 /// The custom environment `environment`, an ID or a name, of the project
@@ -402,14 +426,10 @@ pub(crate) async fn custom_environment(
         TeamSelector::Id(team_id).query()
     );
     let answer = get_json_with(base, &path, credential).await?;
-    let matcher = &answer["branchMatcher"];
     Ok(CustomEnvironment {
         id: answer_field(&answer, "id", "custom environment")?,
         slug: answer_field(&answer, "slug", "custom environment")?,
-        branch_matcher: matcher["type"]
-            .as_str()
-            .zip(matcher["pattern"].as_str())
-            .map(|(kind, pattern)| (kind.to_owned(), pattern.to_owned())),
+        branch_matcher: BranchMatcher::from_answer(&answer["branchMatcher"]),
     })
 }
 
@@ -428,39 +448,52 @@ enum Answer {
 }
 
 async fn get_json_answer(base: &str, path: &str, token: &str) -> Result<Answer, ApiError> {
-    let (status, json) = match get_json_status(base, path, token).await {
-        Ok(answer) => answer,
+    match get_json_status(base, path, token).await {
+        Ok((status, json)) if status.is_success() => Ok(Answer::Done(Ok(json))),
+        Ok((status, json)) => Ok(classify(status, refusal(status, &json, &[token]), &json)),
         // An answer whose body couldn't be read still says what its status
-        // says: a missing project stays missing.
-        Err(BodyUnread { status, reason }) => {
-            return Ok(Answer::Done(Err(match status {
-                Some(reqwest::StatusCode::NOT_FOUND) => {
-                    ApiError::NotFound(format!("HTTP 404 ({reason})"))
-                }
-                Some(status) if status.is_success() => {
-                    ApiError::Failed(format!("Vercel's answer couldn't be read: {reason}"))
-                }
-                _ => ApiError::Unreachable(reason),
-            })));
-        }
-    };
-    if status.is_success() {
-        return Ok(Answer::Done(Ok(json)));
+        // says: a missing project stays missing, and a refusal stays one.
+        Err(BodyUnread {
+            status: Some(status),
+            error,
+        }) => Ok(match (status.is_success(), error) {
+            (true, BodyReadError::TooLarge) => {
+                Answer::Done(Err(ApiError::Failed("Vercel's answer is too large".into())))
+            }
+            (true, BodyReadError::Transport(reason)) => {
+                Answer::Done(Err(ApiError::Unreachable(reason)))
+            }
+            (false, error) => classify(
+                status,
+                format!("HTTP {} ({error})", status.as_u16()),
+                &serde_json::Value::Null,
+            ),
+        }),
+        Err(BodyUnread {
+            status: None,
+            error,
+        }) => Ok(Answer::Done(Err(ApiError::Unreachable(error.to_string())))),
     }
-    let refusal = refusal(status, &json, &[token]);
+}
+
+/// What a refusal with `status` comes to, `refusal` saying why: a bearer
+/// Vercel rejected (401, or a 403 its body says is about the token), which a
+/// fresh one may fix; or the request's failure.
+fn classify(status: reqwest::StatusCode, refusal: String, body: &serde_json::Value) -> Answer {
     if status == reqwest::StatusCode::UNAUTHORIZED
-        || json["error"]["invalidToken"].as_bool() == Some(true)
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && body["error"]["invalidToken"].as_bool() == Some(true))
     {
-        return Ok(Answer::Rejected(refusal));
+        return Answer::Rejected(refusal);
     }
-    Ok(Answer::Done(Err(match status {
+    Answer::Done(Err(match status {
         reqwest::StatusCode::NOT_FOUND => ApiError::NotFound(refusal),
         reqwest::StatusCode::FORBIDDEN => ApiError::Refused(refusal),
         status if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
             ApiError::Unreachable(format!("Vercel is unavailable ({refusal})"))
         }
         _ => ApiError::Failed(refusal),
-    })))
+    }))
 }
 
 /// Asks Vercel about `token`, as `lpm login --vercel` does before it stores
@@ -555,20 +588,32 @@ async fn scoped_team_outside_the_list(base: &str, token: &str, id: String) -> Te
 }
 
 async fn get_json(base: &str, path: &str, token: &str) -> Result<serde_json::Value, ApiError> {
-    let (status, json) = get_json_status(base, path, token)
-        .await
-        .map_err(|unread| ApiError::Unreachable(unread.reason))?;
-    if status.is_success() {
-        return Ok(json);
+    match get_json_answer(base, path, token).await? {
+        Answer::Rejected(refusal) => Err(ApiError::Refused(refusal)),
+        Answer::Done(result) => result,
     }
-    Err(ApiError::Refused(refusal(status, &json, &[token])))
 }
 
 /// A request whose answer couldn't be read: its status, if one arrived,
 /// and why.
 struct BodyUnread {
     status: Option<reqwest::StatusCode>,
-    reason: String,
+    error: BodyReadError,
+}
+
+/// Why an answer's body couldn't be read.
+enum BodyReadError {
+    TooLarge,
+    Transport(String),
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("Vercel's answer is too large"),
+            Self::Transport(reason) => f.write_str(reason),
+        }
+    }
 }
 
 async fn get_json_status(
@@ -576,9 +621,9 @@ async fn get_json_status(
     path: &str,
     token: &str,
 ) -> Result<(reqwest::StatusCode, serde_json::Value), BodyUnread> {
-    let unread = |status, reason| BodyUnread { status, reason };
+    let unread = |status, error| BodyUnread { status, error };
     let response = client()
-        .map_err(|reason| unread(None, reason))?
+        .map_err(|reason| unread(None, BodyReadError::Transport(reason)))?
         .get(format!("{base}{path}"))
         .bearer_auth(token)
         .send()
@@ -586,16 +631,16 @@ async fn get_json_status(
         .map_err(|error| {
             unread(
                 None,
-                format!(
+                BodyReadError::Transport(format!(
                     "Vercel can't be reached: {}",
                     lpm_http::display_error(&error)
-                ),
+                )),
             )
         })?;
     let status = response.status();
-    let body = read_capped(response)
+    let body = read_capped_body(response)
         .await
-        .map_err(|reason| unread(Some(status), reason))?;
+        .map_err(|error| unread(Some(status), error))?;
     Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
 }
 
@@ -619,20 +664,26 @@ pub(crate) fn refusal(
     }
 }
 
-pub(crate) async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, String> {
+    read_capped_body(response)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, BodyReadError> {
     let mut body = Vec::with_capacity(
         response
             .content_length()
             .map_or(0, |length| length.min(MAX_RESPONSE_BYTES as u64) as usize),
     );
     while let Some(chunk) = response.chunk().await.map_err(|error| {
-        format!(
+        BodyReadError::Transport(format!(
             "failed to read Vercel's answer: {}",
             lpm_http::display_error(&error)
-        )
+        ))
     })? {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err("Vercel's answer is too large".into());
+            return Err(BodyReadError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
@@ -937,7 +988,7 @@ mod tests {
             CustomEnvironment {
                 id: "env_9".into(),
                 slug: "staging".into(),
-                branch_matcher: None,
+                branch_matcher: BranchMatcher::None,
             }
         );
     }

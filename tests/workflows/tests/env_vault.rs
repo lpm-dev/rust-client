@@ -10608,7 +10608,10 @@ async fn env_oidc_allow_vercel_refuses_risky_or_foreign_flags_before_network() {
         let combined = combined_output(&output);
         assert!(!output.status.success(), "{extra:?} must be refused");
         assert!(combined.contains(expected), "{extra:?}: {combined}");
-        assert!(!wrote_a_policy(&mock).await, "{extra:?}");
+        assert!(
+            mock.server().received_requests().await.unwrap().is_empty(),
+            "{extra:?}: nothing may reach the registry"
+        );
     }
     vercel.verify().await;
 }
@@ -10670,7 +10673,7 @@ async fn env_oidc_allow_vercel_names_without_a_vercel_login_say_how_to_pass_ids(
         combined.contains("lpm login --vercel") && combined.contains("--team-id=team_…"),
         "{combined}"
     );
-    assert!(!wrote_a_policy(&mock).await);
+    assert!(mock.server().received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -10866,6 +10869,15 @@ async fn env_oidc_org_allow_vercel_sends_the_exact_policy_and_reports_unchecked_
     );
     let json = parse_json_output(&result.stdout);
     assert_eq!(json["policyId"], TEST_OIDC_POLICY_ID);
+    insta::assert_json_snapshot!(json, @r#"
+    {
+      "status": "ok",
+      "policyId": "11111111-1111-4111-8111-111111111111",
+      "warnings": [
+        "LPM didn't check these IDs with Vercel (there is no VERCEL_TOKEN and no `lpm login --vercel` login). The policy lets in builds of whichever project they name."
+      ]
+    }
+    "#);
     let warnings = json["warnings"]
         .as_array()
         .expect("JSON names the warnings");
@@ -10988,9 +11000,18 @@ async fn env_pull_oidc_asks_for_the_canonical_env_an_alias_names_as_allow_stores
 }
 
 #[tokio::test]
-async fn env_pull_oidc_refuses_an_empty_env_name_before_asking_the_registry() {
+async fn env_pull_oidc_with_an_empty_env_asks_for_the_default_env_and_says_why() {
     let project = TempProject::empty(r#"{"name":"vault-oidc-empty-env","version":"1.0.0"}"#);
     let mock = MockRegistry::start().await;
+    mock.with_oidc_exchange("ci-oidc-token", "vault-empty-env", None, "lpm-ci-token")
+        .await;
+    mock.with_ci_pull(
+        "vault-empty-env",
+        "lpm-ci-token",
+        None,
+        serde_json::json!({"FROM": "default"}),
+    )
+    .await;
 
     let output = lpm(&project)
         .env("LPM_REGISTRY_URL", mock.url())
@@ -11002,10 +11023,49 @@ async fn env_pull_oidc_refuses_an_empty_env_name_before_asking_the_registry() {
         .expect("run OIDC pull with an empty env");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
+    assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("--env is empty") && stderr.contains("VERCEL_TARGET_ENV"),
+        stderr.contains("--env is empty, so the registry picks its default env")
+            && stderr.contains("VERCEL_TARGET_ENV"),
         "{stderr}"
     );
-    assert!(mock.server().received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn env_pull_oidc_resolves_an_alias_from_an_lpm_json_it_cant_otherwise_read() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-alias-loose","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{"vault":"vault-alias-loose","env":{"prod":".env.production"},"vaultSync":{"fieldFromANewerCli":true},"envSchema":{"extends":["./missing.json"]}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    mock.with_oidc_exchange(
+        "ci-oidc-token",
+        "vault-alias-loose",
+        Some("production"),
+        "lpm-ci-token",
+    )
+    .await;
+    mock.with_ci_pull(
+        "vault-alias-loose",
+        "lpm-ci-token",
+        Some("production"),
+        serde_json::json!({"FROM": "production"}),
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("LPM_OIDC_TOKEN", "ci-oidc-token")
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["env", "pull", "--oidc", "--env=prod"])
+        .output()
+        .expect("run OIDC pull by alias");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("resolved \"prod\" → canonical \"production\""),
+        "{stderr}"
+    );
 }

@@ -2,7 +2,7 @@
 //! workflow or event, so a policy names one deployment environment of one
 //! project instead, by the team and project IDs a rename doesn't change.
 
-use crate::vercel::{ApiCredential, ApiError, TeamSelector};
+use crate::vercel::{ApiCredential, ApiError, BranchMatcher, TeamSelector};
 use lpm_common::LpmError;
 
 /// What allowing preview builds lets in. Matches the registry's wording.
@@ -196,20 +196,17 @@ pub(super) enum Branches {
     Untracked,
     /// Vercel's rule, in words: "named main", "whose name starts with feature/".
     Tracked(String),
-    /// Vercel wasn't asked.
+    /// Vercel wasn't asked, or answered with a rule LPM can't read.
     Unknown,
 }
 
-/// The longest branch rule this command shows.
-const MAX_BRANCH_RULE_CHARS: usize = 100;
+/// The longest branch pattern this command shows; a longer one ends in an
+/// ellipsis.
+const MAX_BRANCH_PATTERN_CHARS: usize = 100;
 
-/// Vercel's `branchMatcher` in words, or `None` for a type LPM doesn't know.
+/// Vercel's `branchMatcher` in words, or `None` for one LPM can't read.
 fn branch_rule(kind: &str, pattern: &str) -> Option<String> {
-    let pattern: String = pattern
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(MAX_BRANCH_RULE_CHARS)
-        .collect();
+    let pattern = lpm_common::sanitize_server_text(pattern, MAX_BRANCH_PATTERN_CHARS);
     if pattern.is_empty() {
         return None;
     }
@@ -352,6 +349,14 @@ fn unchecked(why: &str) -> String {
     )
 }
 
+/// The warning for a custom environment ID nobody checked with Vercel,
+/// once its project was.
+fn unchecked_environment(why: &str) -> String {
+    format!(
+        "LPM didn't check the custom environment ID with Vercel ({why}). The policy lets in builds of whichever custom environment of this project it names."
+    )
+}
+
 /// Turns `request` into IDs. Names are looked up with Vercel's API, through
 /// `VERCEL_TOKEN` or the `lpm login --vercel` login; IDs are checked there
 /// when either is at hand, and taken as given otherwise, with a warning.
@@ -450,15 +455,17 @@ async fn resolve_with(
     let by_id =
         matches!(request.team, Selector::Id(_)) && matches!(request.project, Selector::Id(_));
     let what = format!("project {project_selector} of team {}", team_display(team));
-    let Some(project) = found(looked_up, by_id, &what, source, &mut warnings)? else {
-        let mut target = by_ids(&request).ok_or_else(|| {
-            LpmError::Env(
-                "without Vercel, LPM can't look up a custom environment's name; pass its ID with --vercel-env=env_…"
-                    .into(),
-            )
-        })?;
-        target.warnings = warnings;
-        return Ok(target.with_branch_warning());
+    let project = match found(looked_up, by_id, &what, source)? {
+        Lookup::Found(project) => project,
+        Lookup::Unanswered(why) => {
+            let Some(mut target) = by_ids(&request) else {
+                return Err(LpmError::Env(format!(
+                    "LPM can't look up a custom environment's name without Vercel ({why}); pass its ID with --vercel-env=env_…"
+                )));
+            };
+            target.warnings.push(unchecked(&why));
+            return Ok(target.with_branch_warning());
+        }
     };
     if !is_id(&project.id, PROJECT_ID_PREFIX) {
         return Err(LpmError::Env(format!(
@@ -489,24 +496,36 @@ async fn resolve_with(
             project.id, project.account_id
         )));
     }
+    let typed_slug = match request.team {
+        Selector::Name(slug) => Some(slug),
+        Selector::Id(_) => None,
+    };
     let team_slug = match crate::vercel::team(base, credential, &project.account_id).await {
-        Ok(found) if found.id == project.account_id && is_name(&found.slug) => {
-            if let Selector::Name(slug) = request.team
+        Ok(found) if found.id != project.account_id => {
+            return Err(LpmError::Env(format!(
+                "Vercel's answers disagree about which team owns project {}",
+                project.id
+            )));
+        }
+        Ok(found) => {
+            if let Some(slug) = typed_slug
                 && !found.slug.eq_ignore_ascii_case(slug)
+                && found.id != slug
             {
+                let owner = labelled(is_name(&found.slug).then_some(&found.slug), &found.id);
                 return Err(LpmError::Env(format!(
-                    "Vercel says project {} belongs to team {} ({}), not {slug}",
-                    project.id, found.slug, project.account_id
+                    "Vercel says project {} belongs to team {owner}, not {slug}",
+                    project.id
                 )));
             }
-            Some(found.slug)
+            is_name(&found.slug)
+                .then_some(found.slug)
+                .or_else(|| typed_slug.map(ToOwned::to_owned))
         }
-        // The project lookup named the team by this slug, and Vercel
-        // answered for it.
-        _ => match request.team {
-            Selector::Name(slug) => Some(slug.to_owned()),
-            Selector::Id(_) => None,
-        },
+        // A credential that may read the project but not its team: the
+        // project lookup named the team by this slug, and Vercel answered
+        // for that team.
+        Err(_) => typed_slug.map(ToOwned::to_owned),
     };
     let environment = match request.environment {
         EnvironmentSelector::Production => Environment::Production,
@@ -546,12 +565,16 @@ async fn custom_environment(
         &project.account_id,
     )
     .await;
-    let Some(environment) = found(looked_up, by_id, &what, credential.source(), warnings)? else {
-        return Ok(Environment::Custom {
-            id: given.to_owned(),
-            name: None,
-            branches: Branches::Unknown,
-        });
+    let environment = match found(looked_up, by_id, &what, credential.source())? {
+        Lookup::Found(environment) => environment,
+        Lookup::Unanswered(why) => {
+            warnings.push(unchecked_environment(&why));
+            return Ok(Environment::Custom {
+                id: given.to_owned(),
+                name: None,
+                branches: Branches::Unknown,
+            });
+        }
     };
     if !is_id(&environment.id, ENVIRONMENT_ID_PREFIX) {
         return Err(LpmError::Env(format!(
@@ -570,10 +593,11 @@ async fn custom_environment(
         )));
     }
     let branches = match &environment.branch_matcher {
-        None => Branches::Untracked,
-        Some((kind, pattern)) => {
+        BranchMatcher::None => Branches::Untracked,
+        BranchMatcher::Rule { kind, pattern } => {
             branch_rule(kind, pattern).map_or(Branches::Unknown, Branches::Tracked)
         }
+        BranchMatcher::Unreadable => Branches::Unknown,
     };
     Ok(Environment::Custom {
         name: is_name(&environment.slug).then_some(environment.slug),
@@ -588,31 +612,34 @@ fn team_display(team: TeamSelector<'_>) -> &str {
     }
 }
 
-/// What a lookup found. Something named by ID that Vercel couldn't be
-/// asked about, or turned the credential down for, is taken as given, with
-/// a warning in `warnings`; a name has to be found, and so does an ID
-/// Vercel says it doesn't have, or answers for unusably.
+/// What a lookup came to.
+enum Lookup<T> {
+    Found(T),
+    /// Something named by ID that Vercel couldn't be asked about, or turned
+    /// the credential down for, and why; it's taken as given.
+    Unanswered(String),
+}
+
+/// What a lookup found. A name has to be found, and so does an ID Vercel
+/// says it doesn't have, or answers for unusably.
 fn found<T>(
     looked_up: Result<T, ApiError>,
     by_id: bool,
     what: &str,
     source: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Option<T>, LpmError> {
+) -> Result<Lookup<T>, LpmError> {
     match looked_up {
-        Ok(found) => Ok(Some(found)),
+        Ok(found) => Ok(Lookup::Found(found)),
         Err(ApiError::NotFound(_)) => Err(LpmError::Env(format!(
-            "Vercel has no {what} that {source} can see; check the names or IDs"
+            "Vercel has no {what} that {source} can see. Check the names or IDs; if they're right and {source} can't see the project, set {} to a token that can",
+            crate::vercel::TOKEN_ENV
         ))),
         Err(ApiError::Failed(reason)) => Err(LpmError::Env(format!(
             "LPM couldn't use Vercel's answer for the {what}: {reason}"
         ))),
-        Err(error @ (ApiError::Refused(_) | ApiError::Unreachable(_))) if by_id => {
-            warnings.push(unchecked(&format!(
-                "Vercel didn't answer for the {what}: {error}"
-            )));
-            Ok(None)
-        }
+        Err(error @ (ApiError::Refused(_) | ApiError::Unreachable(_))) if by_id => Ok(
+            Lookup::Unanswered(format!("Vercel didn't answer for the {what}: {error}")),
+        ),
         Err(ApiError::Unreachable(message)) => Err(LpmError::Network(format!(
             "couldn't look up the {what}: {message}"
         ))),
@@ -874,8 +901,10 @@ mod tests {
         );
         assert_eq!(
             branch_rule("equals", "ma\u{1b}[2Jin"),
-            Some("named ma[2Jin".into())
+            Some("named main".into())
         );
+        let long = branch_rule("endsWith", &"x".repeat(150)).unwrap();
+        assert!(long.ends_with('…'), "{long}");
         assert_eq!(branch_rule("regex", ".*"), None);
         assert_eq!(branch_rule("equals", ""), None);
     }
@@ -1103,8 +1132,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ids_are_taken_as_given_with_a_warning_when_vercel_turns_the_credential_away() {
-        for status in [401, 403, 503] {
+    async fn ids_are_taken_as_given_with_a_warning_when_vercel_turns_the_credential_away_or_is_unavailable()
+     {
+        for status in [401, 403, 429, 503] {
             let server = wiremock::MockServer::start().await;
             project_answer(&server, status, refused()).await;
 
@@ -1128,6 +1158,203 @@ mod tests {
                 target.warnings
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ids_are_taken_as_given_when_vercel_cant_be_reached() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+
+        let target = resolve_with(
+            &closed,
+            &token(),
+            Request::from_flags(&by_ids_flags(None)).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            target.warnings[0].contains("whichever project they name"),
+            "{:?}",
+            target.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_refusal_is_classified_by_its_status() {
+        let big = "x".repeat(2 * 1024 * 1024);
+        for (status, falls_back) in [(403, true), (400, false), (410, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path_regex("^/v9/projects/"))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(big.clone()))
+                .mount(&server)
+                .await;
+
+            let result = resolved(&server, by_ids_flags(None)).await;
+
+            assert_eq!(result.is_ok(), falls_back, "{status}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_404_that_says_the_token_is_invalid_is_still_missing() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(
+            &server,
+            404,
+            serde_json::json!({ "error": { "message": "gone", "invalidToken": true } }),
+        )
+        .await;
+
+        let error = resolved(&server, by_ids_flags(None))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Vercel has no project"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_credential_that_cant_read_the_team_still_resolves_names_by_its_slug() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(&server, 200, web_of_acme()).await;
+        answer(&server, "^/v2/teams/", 403, refused()).await;
+
+        let target = resolved(&server, flags()).await.unwrap();
+
+        assert_eq!(target.describe(), "web (prj_1) of team acme (team_1)");
+        assert!(target.warnings.is_empty(), "{:?}", target.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_team_answer_for_another_team_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(&server, 200, web_of_acme()).await;
+        answer(
+            &server,
+            "^/v2/teams/",
+            200,
+            serde_json::json!({ "id": "team_2", "slug": "acme" }),
+        )
+        .await;
+
+        let error = resolved(&server, flags()).await.unwrap_err().to_string();
+
+        assert!(error.contains("disagree about which team"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_team_id_given_as_the_slug_is_accepted() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(&server, 200, web_of_acme()).await;
+        team_answer(&server, "acme").await;
+
+        let target = resolved(
+            &server,
+            Flags {
+                team: Some("team_1"),
+                ..flags()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(target.team(), "acme (team_1)");
+    }
+
+    #[tokio::test]
+    async fn a_branch_matcher_lpm_cant_read_is_warned_about_as_unknown() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(&server, 200, web_of_acme()).await;
+        team_answer(&server, "acme").await;
+        answer(
+            &server,
+            "/custom-environments/",
+            200,
+            serde_json::json!({
+                "id": "env_9",
+                "slug": "staging",
+                "branchMatcher": { "type": "equals", "pattern": null },
+            }),
+        )
+        .await;
+
+        let target = resolved(
+            &server,
+            Flags {
+                environment: Some("staging"),
+                ..flags()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            target.warnings,
+            [
+                "If the custom environment staging (env_9) tracks branches, every push to a branch that matches its rule builds there, and each of those builds gets this access."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_custom_environment_id_is_called_out_as_that_alone() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(&server, 200, web_of_acme()).await;
+        team_answer(&server, "acme").await;
+        answer(&server, "/custom-environments/", 403, refused()).await;
+
+        let target = resolved(&server, by_ids_flags(Some("env_7")))
+            .await
+            .unwrap();
+
+        assert!(
+            target.warnings[0].starts_with("LPM didn't check the custom environment ID"),
+            "{:?}",
+            target.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custom_environment_name_vercel_cant_answer_for_says_why() {
+        let server = wiremock::MockServer::start().await;
+        project_answer(&server, 503, refused()).await;
+
+        let error = resolved(&server, by_ids_flags(Some("staging")))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("--vercel-env=env_") && error.contains("unavailable"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_stored_login_leaves_an_all_id_request_unchecked() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+            (crate::vercel::TOKEN_ENV, None),
+            (crate::vercel::API_OVERRIDE, None),
+        ]);
+        lpm_auth::set_vercel_login_with_backend("not a login").unwrap();
+
+        let target = resolve(Request::from_flags(&by_ids_flags(None)).unwrap())
+            .await
+            .unwrap();
+        let named = resolve(Request::from_flags(&flags()).unwrap()).await;
+
+        assert!(
+            target.warnings[0].contains("can't be read"),
+            "{:?}",
+            target.warnings
+        );
+        assert!(named.is_err());
     }
 
     #[tokio::test]
