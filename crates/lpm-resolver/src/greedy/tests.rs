@@ -4923,6 +4923,52 @@ async fn exact_pin_under_release_age_reads_its_version_document_and_listed_relea
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn exact_pin_a_workspace_union_only_loads_times_for_proves_its_age_from_one_suffix_read() {
+    let server = wiremock::MockServer::start().await;
+    mount_release_age_exact_routes(
+        &server,
+        "member-pin",
+        "1.2.3",
+        full_packument_time_map("member-pin", &[("1.2.3", "2025-01-01T00:00:00.000Z")], true),
+        (&["1.2.3"], "2025-01-01T00:00:00.000Z"),
+        0,
+    )
+    .await;
+    // A direct dependency of a member under the default direct scope: the
+    // union enforces no age on it, but loads its time for the member's check.
+    let member = ResolverPolicy::with_cutoff_unix_and_release_age_packages(
+        86_400,
+        1_750_000_000,
+        TrustPolicyMode::Off,
+        [CanonicalKey::npm("member-pin")],
+    );
+    let union = member.for_workspace_union([&member]);
+
+    let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(uncached_client(&server)),
+        HashMap::from([("member-pin".to_string(), "1.2.3".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        union,
+    )
+    .await
+    .expect("the pin resolves");
+
+    assert_eq!(resolved.packages[0].version.to_string(), "1.2.3");
+    assert_eq!(
+        full_packument_reads(&server, "member-pin").await,
+        [true],
+        "the union loads the pin's time from one suffix read, not the whole history"
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn exact_pin_under_release_age_is_blocked_when_its_listed_release_time_is_inside_the_window()
 {
     let server = wiremock::MockServer::start().await;

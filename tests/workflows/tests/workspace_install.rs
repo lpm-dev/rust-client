@@ -1613,7 +1613,7 @@ fn recursive_install_preserves_member_trust_approval_gates() {
 
 use support::lpm_with_registry;
 use support::mock_registry::{
-    MockRegistry, compute_integrity, make_tarball, make_tarball_from_pkg_json,
+    MockRegistry, PackumentRanges, compute_integrity, make_tarball, make_tarball_from_pkg_json,
     make_tarball_with_files,
 };
 use wiremock::{Mock, ResponseTemplate, matchers};
@@ -2954,6 +2954,16 @@ async fn recursive_install_preserves_importer_local_release_age_policies_with_sh
     );
 }
 
+/// Which npm documents a mocked package serves.
+#[derive(Clone, Copy, Debug)]
+enum NpmDocuments {
+    /// The abbreviated and full packuments.
+    Packuments,
+    /// Also one version document per version, and suffix ranges of the full
+    /// packument, as registry.npmjs.org serves them.
+    WithVersionDocuments,
+}
+
 /// Serve `name` the way registry.npmjs.org does, with its versions published
 /// at `releases`, each depending on `dependencies`: only the full document
 /// carries the publish times, and the abbreviated one says the package
@@ -2963,6 +2973,16 @@ async fn mount_npm_package(
     name: &str,
     releases: &[(&str, &str)],
     dependencies: &serde_json::Value,
+) {
+    mount_npm_package_documents(mock, name, releases, dependencies, NpmDocuments::Packuments).await;
+}
+
+async fn mount_npm_package_documents(
+    mock: &MockRegistry,
+    name: &str,
+    releases: &[(&str, &str)],
+    dependencies: &serde_json::Value,
+    documents: NpmDocuments,
 ) {
     let mut versions = serde_json::Map::with_capacity(releases.len());
     let mut time = serde_json::Map::with_capacity(releases.len());
@@ -2993,14 +3013,26 @@ async fn mount_npm_package(
         .find(|(version, _)| !version.contains('-'))
         .expect("at least one stable release")
         .0;
-    mock.with_npm_documents(&serde_json::json!({
+    let metadata = serde_json::json!({
         "name": name,
         "dist-tags": { "latest": latest },
         "modified": "2099-01-01T00:00:00.000Z",
         "versions": versions,
         "time": time
-    }))
-    .await;
+    });
+    match documents {
+        NpmDocuments::Packuments => {
+            mock.with_npm_documents(&metadata).await;
+        }
+        NpmDocuments::WithVersionDocuments => {
+            mock.with_npm_package_documents(
+                &metadata,
+                "2099-01-01T00:00:00.000Z",
+                PackumentRanges::Suffix,
+            )
+            .await;
+        }
+    }
     for (version, tarball) in tarballs {
         Mock::given(matchers::method("GET"))
             .and(matchers::path(MockRegistry::tarball_path(name, version)))
@@ -3231,16 +3263,19 @@ async fn recursive_install_applies_a_shared_release_age_only_to_the_member_that_
     );
 }
 
-#[tokio::test]
-async fn recursive_install_refuses_an_exact_direct_pin_inside_the_release_age_window_for_members_sharing_a_policy()
- {
+async fn assert_recursive_install_refuses_a_shared_exact_pin_inside_the_window(
+    documents: NpmDocuments,
+) {
     let mock = MockRegistry::start().await;
-    mount_cooldown_package(
+    mount_npm_package_documents(
         &mock,
+        "cooldown-pkg",
         &[
             ("1.0.0", "2025-01-01T00:00:00.000Z"),
             ("2.0.0", "2099-01-01T00:00:00.000Z"),
         ],
+        &serde_json::json!({}),
+        documents,
     )
     .await;
     let project = workspace_sharing_a_release_age_policy(r#"{ "cooldown-pkg": "2.0.0" }"#);
@@ -3255,7 +3290,7 @@ async fn recursive_install_refuses_an_exact_direct_pin_inside_the_release_age_wi
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success() && stderr.contains("cooldown-pkg@2.0.0"),
-        "a pin inside every member's release-age window must fail the install\nstderr:\n{stderr}",
+        "{documents:?}: a pin inside every member's release-age window must fail the install\nstderr:\n{stderr}",
     );
     for member in MEMBERS_SHARING_A_POLICY {
         assert!(
@@ -3264,9 +3299,25 @@ async fn recursive_install_refuses_an_exact_direct_pin_inside_the_release_age_wi
                 .join(member)
                 .join("node_modules/cooldown-pkg")
                 .exists(),
-            "{member} must not link the refused version",
+            "{documents:?}: {member} must not link the refused version",
         );
     }
+}
+
+#[tokio::test]
+async fn recursive_install_refuses_an_exact_direct_pin_inside_the_release_age_window_for_members_sharing_a_policy()
+ {
+    assert_recursive_install_refuses_a_shared_exact_pin_inside_the_window(NpmDocuments::Packuments)
+        .await;
+}
+
+#[tokio::test]
+async fn recursive_install_refuses_a_shared_exact_pin_inside_the_window_from_a_registry_serving_version_documents()
+ {
+    assert_recursive_install_refuses_a_shared_exact_pin_inside_the_window(
+        NpmDocuments::WithVersionDocuments,
+    )
+    .await;
 }
 
 #[tokio::test]
