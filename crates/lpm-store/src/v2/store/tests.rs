@@ -1480,6 +1480,12 @@ fn populate_link_entry_waits_for_graph_entry_mutation_lock() {
     let populated = populate_after_releasing_held_entry_lock(store, request, held_lock);
 
     assert!(populated.freshly_populated);
+    assert!(
+        populated.timings.build_lock_wait_ns >= 150_000_000,
+        "the populate waited at least as long as the lock was held: {} ns",
+        populated.timings.build_lock_wait_ns
+    );
+    assert!(populated.timings.populate_ns > 0);
 }
 
 #[test]
@@ -1516,6 +1522,15 @@ fn reusable_link_entry_waits_for_graph_entry_mutation_lock() {
     let reused = populate_after_releasing_held_entry_lock(store, request, held_lock);
 
     assert!(!reused.freshly_populated);
+    assert_eq!(
+        (
+            reused.timings.build_lock_wait_ns,
+            reused.timings.populate_gate_wait_ns,
+            reused.timings.populate_ns
+        ),
+        (0, 0, 0),
+        "a reused entry takes neither the exclusive build lock nor a writer slot"
+    );
 }
 
 #[test]

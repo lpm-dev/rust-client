@@ -961,8 +961,8 @@ impl WorkspaceMaterializationCoordinator {
             let task_operation = Arc::clone(&operation);
             let semaphore = Arc::clone(&self.v2_link_task_semaphore);
             let span = tracing::trace_span!(target: "lpm_install_timeline", "v2_link_task");
+            let dispatched = std::time::Instant::now();
             tokio::spawn(async move {
-                let started = std::time::Instant::now();
                 let result = async {
                     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
                     let _permit = semaphore.acquire_owned().await.map_err(|_| {
@@ -970,24 +970,24 @@ impl WorkspaceMaterializationCoordinator {
                             "virtual-store link semaphore closed".to_string(),
                         ))
                     })?;
-                    let permit_ns = started.elapsed().as_nanos();
+                    let admitted = std::time::Instant::now();
                     tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
                     let worker_span = tracing::Span::current();
                     tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-                    let enqueued = std::time::Instant::now();
                     tokio::task::spawn_blocking(move || {
                         let _entered = worker_span.enter();
                         tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                        let work_start = std::time::Instant::now();
                         let waits = super::timing::LinkTaskWaits {
-                            permit_ns,
-                            blocking_queue_ns: enqueued.elapsed().as_nanos(),
+                            permit_ns: super::timing::nanos_between(dispatched, admitted),
+                            blocking_queue_ns: super::timing::nanos_between(admitted, work_start),
                             batch_queue_ns: 0,
                         };
                         let result = lpm_linker::v2::link_v2_one_with_timings(&plan, &target, &store).map(
                             |(materialized, freshly_populated, timings)| LinkMaterialization {
                                 materialized,
                                 freshly_populated,
-                                ms: started.elapsed().as_millis(),
+                                ms: work_start.elapsed().as_millis(),
                                 timings,
                                 waits,
                             },
@@ -1094,6 +1094,7 @@ impl WorkspaceMaterializationCoordinator {
                                 return;
                             }
                         };
+                        let admitted = std::time::Instant::now();
                         tracing::event!(
                             name: "admission_end",
                             target: "lpm_install_timeline",
@@ -1116,7 +1117,19 @@ impl WorkspaceMaterializationCoordinator {
                                 tracing::Level::TRACE,
                                 {}
                             );
+                            let worker_started = std::time::Instant::now();
                             let mut all_ok = true;
+                            // The worker's own permit and blocking-pool waits
+                            // belong to its first entry; later entries waited
+                            // behind the ones it linked first.
+                            let mut first_waits = Some(super::timing::LinkTaskWaits {
+                                permit_ns: super::timing::nanos_between(dispatched_at, admitted),
+                                blocking_queue_ns: super::timing::nanos_between(
+                                    admitted,
+                                    worker_started,
+                                ),
+                                batch_queue_ns: 0,
+                            });
                             let mut current = Some((first_target, first_operation));
                             while let Some((target, operation)) = current.take().or_else(|| {
                                 queue_for_blocking
@@ -1125,12 +1138,15 @@ impl WorkspaceMaterializationCoordinator {
                                     .next()
                             }) {
                                 let started = std::time::Instant::now();
-                                let waits = super::timing::LinkTaskWaits {
-                                    batch_queue_ns: started
-                                        .duration_since(dispatched_at)
-                                        .as_nanos(),
-                                    ..super::timing::LinkTaskWaits::default()
-                                };
+                                let waits = first_waits.take().unwrap_or_else(|| {
+                                    super::timing::LinkTaskWaits {
+                                        batch_queue_ns: super::timing::nanos_between(
+                                            worker_started,
+                                            started,
+                                        ),
+                                        ..super::timing::LinkTaskWaits::default()
+                                    }
+                                });
                                 let result = lpm_linker::v2::link_v2_one_with_timings(
                                     &plan, &target, &store,
                                 )
@@ -1654,6 +1670,190 @@ mod tests {
             first.value.materialized.destination,
             second.value.materialized.destination
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_joined_from_another_dispatch_reports_no_waits_of_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("package.json"),
+            br#"{"name":"joined","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(lpm_store::v2::Store::at(temp.path().join("store")));
+        let sri = lpm_store::compute_sri_hash(b"joined-source-identity");
+        store
+            .populate_object_from_local_source(&source, &sri)
+            .unwrap();
+        let target = Arc::new(lpm_linker::v2::V2Target {
+            instance_id: lpm_common::PackageInstanceId::derive(
+                "joined",
+                "1.0.0",
+                "registry+npm",
+                "joined-source-identity",
+            ),
+            target: Arc::new(lpm_linker::LinkTarget {
+                name: "joined".to_string(),
+                version: "1.0.0".to_string(),
+                store_path: std::path::PathBuf::new(),
+                dependencies: Vec::new(),
+                aliases: HashMap::new(),
+                is_direct: true,
+                root_link_names: None,
+                wrapper_id: None,
+                materialization: lpm_linker::Materialization::CasBacked,
+                peers: Vec::new(),
+                patch_fingerprint: None,
+            }),
+            dependency_targets: HashMap::new(),
+            peer_targets: HashMap::new(),
+            source_sri: sri,
+            verified_object_integrity: None,
+            fresh_object: None,
+        });
+        let plan = Arc::new(
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context(
+                &project,
+                vec![(*target).clone()],
+                &store,
+                lpm_linker::LinkerMode::Isolated,
+            )
+            .unwrap(),
+        );
+        let coordinator = WorkspaceMaterializationCoordinator::new(Vec::new());
+
+        let first = super::super::concurrency::V2LinkHandle::Workspace(
+            coordinator
+                .dispatch_link(Arc::clone(&plan), Arc::clone(&target), Arc::clone(&store))
+                .unwrap(),
+        );
+        let second = super::super::concurrency::V2LinkHandle::Workspace(
+            coordinator.dispatch_link(plan, target, store).unwrap(),
+        );
+        let first = first.wait().await.unwrap();
+        let second = second.wait().await.unwrap();
+
+        assert!(!first.joined && first.freshly_populated);
+        assert!(second.joined && !second.freshly_populated);
+        assert_eq!(second.ms, 0);
+        assert_eq!(
+            (
+                second.waits.permit_ns,
+                second.waits.blocking_queue_ns,
+                second.waits.batch_queue_ns,
+                second.timings.populate_ns,
+            ),
+            (0, 0, 0, 0),
+            "the dispatch that performed the link reports its waits; the joined one reports none"
+        );
+        assert!(first.timings.populate_ns > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batched_link_reports_its_workers_permit_wait_as_a_permit_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let store = Arc::new(lpm_store::v2::Store::at(temp.path().join("store")));
+        let mut targets = Vec::new();
+        for name in ["batch-a", "batch-b"] {
+            let source = temp.path().join(name);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(
+                source.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            let sri = lpm_store::compute_sri_hash(name.as_bytes());
+            store
+                .populate_object_from_local_source(&source, &sri)
+                .unwrap();
+            targets.push(Arc::new(lpm_linker::v2::V2Target {
+                instance_id: lpm_common::PackageInstanceId::derive(
+                    name,
+                    "1.0.0",
+                    "registry+npm",
+                    name,
+                ),
+                target: Arc::new(lpm_linker::LinkTarget {
+                    name: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    store_path: std::path::PathBuf::new(),
+                    dependencies: Vec::new(),
+                    aliases: HashMap::new(),
+                    is_direct: true,
+                    root_link_names: None,
+                    wrapper_id: None,
+                    materialization: lpm_linker::Materialization::CasBacked,
+                    peers: Vec::new(),
+                    patch_fingerprint: None,
+                }),
+                dependency_targets: HashMap::new(),
+                peer_targets: HashMap::new(),
+                source_sri: sri,
+                verified_object_integrity: None,
+                fresh_object: None,
+            }));
+        }
+        std::fs::create_dir_all(&project).unwrap();
+        let plan = Arc::new(
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context(
+                &project,
+                targets.iter().map(|target| (**target).clone()).collect(),
+                &store,
+                lpm_linker::LinkerMode::Isolated,
+            )
+            .unwrap(),
+        );
+        let coordinator = WorkspaceMaterializationCoordinator::new(Vec::new());
+        let semaphore = Arc::clone(&coordinator.v2_link_task_semaphore);
+        let held = semaphore
+            .clone()
+            .acquire_many_owned(u32::try_from(semaphore.available_permits()).unwrap())
+            .await
+            .unwrap();
+
+        let handles = coordinator
+            .dispatch_links_batched(plan, targets, store)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        drop(held);
+        let mut results = Vec::new();
+        for handle in handles {
+            results.push(
+                super::super::concurrency::V2LinkHandle::Workspace(handle)
+                    .wait()
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let first_entries: Vec<_> = results
+            .iter()
+            .filter(|result| result.waits.permit_ns > 0)
+            .collect();
+        assert!(
+            !first_entries.is_empty(),
+            "each worker's permit wait belongs to its first entry"
+        );
+        for result in &first_entries {
+            assert!(
+                result.waits.permit_ns >= 100_000_000,
+                "the permit wait covers the time the permits were held: {} ns",
+                result.waits.permit_ns
+            );
+            assert_eq!(result.waits.batch_queue_ns, 0);
+        }
+        for result in results.iter().filter(|result| result.waits.permit_ns == 0) {
+            assert!(
+                result.waits.batch_queue_ns < 100_000_000,
+                "a later entry's batch wait excludes its worker's permit wait: {} ns",
+                result.waits.batch_queue_ns
+            );
+        }
     }
 
     #[tokio::test]

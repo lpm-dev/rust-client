@@ -3802,6 +3802,18 @@ async fn install_json_timing_detail_env_exposes_install_substage_probes() {
         "task_sum_ms",
         "task_max_ms",
         "await_ms",
+        "joined_count",
+        "permit_wait_sum_ms",
+        "permit_wait_max_ms",
+        "blocking_queue_sum_ms",
+        "blocking_queue_max_ms",
+        "batch_queue_max_ms",
+        "build_lock_wait_sum_ms",
+        "build_lock_wait_max_ms",
+        "populate_gate_wait_sum_ms",
+        "populate_gate_wait_max_ms",
+        "populate_sum_ms",
+        "populate_max_ms",
     ] {
         assert!(
             link["v2_one"][field].is_number(),

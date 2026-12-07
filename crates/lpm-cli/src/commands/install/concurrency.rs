@@ -72,7 +72,8 @@ pub(super) struct V2LinkTaskResult {
     pub(super) ms: u128,
     pub(super) timings: lpm_store::v2::LinkEntryTimings,
     pub(super) waits: super::timing::LinkTaskWaits,
-    /// Another importer performed this entry's link; this one only waited.
+    /// Another task or importer performed this entry's link, and this one
+    /// used its result.
     pub(super) joined: bool,
 }
 
@@ -144,30 +145,30 @@ pub(super) fn spawn_v2_link_task(
             .map(V2LinkHandle::Workspace);
     }
     let span = tracing::trace_span!(target: "lpm_install_timeline", "v2_link_task");
+    let dispatched = Instant::now();
     Ok(V2LinkHandle::Task(tokio::spawn(async move {
         tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-        let admission_start = Instant::now();
         let _permit = semaphore
             .acquire_owned()
             .await
             .map_err(|_| LpmError::Internal("virtual-store link semaphore closed".into()))?;
-        let permit_ns = admission_start.elapsed().as_nanos();
+        let admitted = Instant::now();
         tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-        let start = Instant::now();
         let worker_span = tracing::Span::current();
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let work_start = Instant::now();
             let waits = super::timing::LinkTaskWaits {
-                permit_ns,
-                blocking_queue_ns: start.elapsed().as_nanos(),
+                permit_ns: super::timing::nanos_between(dispatched, admitted),
+                blocking_queue_ns: super::timing::nanos_between(admitted, work_start),
                 batch_queue_ns: 0,
             };
             let result = lpm_linker::v2::link_v2_one_with_timings(&plan, &target, &store).map(|(materialized, freshly_populated, timings)| V2LinkTaskResult {
                 materialized,
                 freshly_populated,
-                ms: start.elapsed().as_millis(),
+                ms: work_start.elapsed().as_millis(),
                 timings,
                 waits,
                 joined: false,
@@ -275,6 +276,8 @@ pub(super) fn spawn_cached_v2_link_tasks(
             let worker_span = worker_span.clone();
             tokio::task::spawn_blocking(move || {
                 let _entered = worker_span.enter();
+                let worker_started = Instant::now();
+                let mut first = true;
                 loop {
                     let next = work_queue
                         .lock()
@@ -284,9 +287,16 @@ pub(super) fn spawn_cached_v2_link_tasks(
                         break;
                     };
                     let start = Instant::now();
-                    let waits = super::timing::LinkTaskWaits {
-                        batch_queue_ns: start.duration_since(dispatched_at).as_nanos(),
-                        ..super::timing::LinkTaskWaits::default()
+                    let waits = if std::mem::take(&mut first) {
+                        super::timing::LinkTaskWaits {
+                            blocking_queue_ns: super::timing::nanos_between(dispatched_at, start),
+                            ..super::timing::LinkTaskWaits::default()
+                        }
+                    } else {
+                        super::timing::LinkTaskWaits {
+                            batch_queue_ns: super::timing::nanos_between(worker_started, start),
+                            ..super::timing::LinkTaskWaits::default()
+                        }
                     };
                     let result = lpm_linker::v2::link_v2_one_with_timings(&plan, &target, &store)
                         .map(

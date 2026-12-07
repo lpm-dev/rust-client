@@ -464,7 +464,12 @@ pub(super) async fn prepare_v2_link_tasks(
             task.joined,
         );
         if let Some(package_display) = package_display.as_deref() {
-            slow_package_timings.record_link_v2_one(package_display, task.ms, task.timings);
+            slow_package_timings.record_link_v2_one(
+                package_display,
+                task.ms,
+                task.timings,
+                task.waits,
+            );
         }
         if task.freshly_populated {
             linked_count += 1;

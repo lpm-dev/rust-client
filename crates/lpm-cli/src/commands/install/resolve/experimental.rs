@@ -1191,7 +1191,12 @@ async fn finish_v2_event_driven_link(
         if timing_detail_mode.trace() {
             let package_display =
                 format!("{}@{}", task.materialized.name, task.materialized.version);
-            slow_package_timings.record_link_v2_one(&package_display, task.ms, task.timings);
+            slow_package_timings.record_link_v2_one(
+                &package_display,
+                task.ms,
+                task.timings,
+                task.waits,
+            );
         }
         if task.freshly_populated {
             linked += 1;
