@@ -577,6 +577,12 @@ pub struct LinkEntryTimings {
     /// or lost the entry, including collision recovery. The writer slot, on
     /// volumes that have one, is held throughout.
     pub populate_ns: u64,
+    /// The entry took a copy of its object made earlier in the install
+    /// instead of copying the object itself.
+    pub adopted_preclone: bool,
+    /// Waiting for a background copy of the object to finish, which the
+    /// entry takes unless the copy failed.
+    pub preclone_wait_ns: u64,
 }
 
 #[inline]
@@ -598,13 +604,83 @@ pub struct Store {
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
+    /// Copies of objects published during this install that link entries
+    /// can adopt; shared by every clone of this store.
+    #[cfg(unix)]
+    link_preclones: Arc<std::sync::RwLock<Option<Arc<super::link_preclone::LinkPreclones>>>>,
+    /// Whether this store has looked for link-entry copies an interrupted
+    /// install left, which it does once, on its first publish.
+    #[cfg(unix)]
+    link_staging_swept: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     cap_concurrent_link_populates: Arc<std::sync::OnceLock<bool>>,
     #[cfg(test)]
     object_publish_barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+    #[cfg(test)]
+    copies_link_entries_early_on_any_volume: bool,
 }
 
 impl Store {
+    /// Starts copying each object this store publishes, in the background, so
+    /// link entries populated later in the install take a ready copy by
+    /// rename instead of copying the object while the install waits on them.
+    /// Worth it while an install resolves and fetches before it links, where
+    /// [`Self::copies_link_entries_early`]. A no-op elsewhere, when copies are
+    /// already being made, and for a CAS-backed store, which links from its
+    /// blobs.
+    pub fn start_link_preclones(&self) -> Result<(), LpmError> {
+        #[cfg(unix)]
+        if self.file_cas.is_none() && self.copies_link_entries_early() {
+            let mut slot = self
+                .link_preclones
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(super::link_preclone::shared_for_root(self.paths.root())?);
+                // Starting swept what an interrupted install left.
+                self.link_staging_swept
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets go of this store's copies; once no store in the process still
+    /// uses them, copying stops and copies no link entry took are removed.
+    pub fn finish_link_preclones(&self) {
+        #[cfg(unix)]
+        {
+            let share = self
+                .link_preclones
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(share);
+        }
+    }
+
+    /// Removes link-entry copies left by installs that ended without
+    /// cleaning up (copies an install still holds are kept), and says how
+    /// many installs' copies it removed.
+    pub fn sweep_link_staging(&self) -> Result<usize, LpmError> {
+        #[cfg(unix)]
+        {
+            super::link_preclone::sweep_abandoned_in_store(self.paths.root())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(0)
+        }
+    }
+
+    #[cfg(unix)]
+    fn link_preclones(&self) -> Option<Arc<super::link_preclone::LinkPreclones>> {
+        self.link_preclones
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn from_lpm_root_for_version(lpm_root: &LpmRoot, version: StoreVersion) -> Self {
         Self::from_lpm_root_for_version_with_policies(
             lpm_root,
@@ -680,10 +756,16 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            link_preclones: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(unix)]
+            link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
+            #[cfg(test)]
+            copies_link_entries_early_on_any_volume: false,
         }
     }
 
@@ -720,10 +802,16 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            link_preclones: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(unix)]
+            link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
+            #[cfg(test)]
+            copies_link_entries_early_on_any_volume: false,
         }
     }
 
@@ -756,10 +844,16 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            link_preclones: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(unix)]
+            link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
+            #[cfg(test)]
+            copies_link_entries_early_on_any_volume: false,
         }
     }
 
@@ -785,16 +879,30 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            link_preclones: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(unix)]
+            link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
+            #[cfg(test)]
+            copies_link_entries_early_on_any_volume: false,
         }
     }
 
     #[inline]
     pub fn supports_streamed_object_ingest(&self) -> bool {
         self.file_cas.is_none()
+    }
+
+    /// Lets tests exercise copying link entries early on whatever volume the
+    /// test's temporary directory is on.
+    #[cfg(all(test, unix))]
+    fn with_link_preclones_on_any_volume(mut self) -> Self {
+        self.copies_link_entries_early_on_any_volume = true;
+        self
     }
 
     #[cfg(test)]
@@ -1623,17 +1731,15 @@ impl Store {
                     continue;
                 }
                 let lock_path = locks_root.join(format!("{name}.lock"));
-                let lock_file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&lock_path)
-                    .map_err(|error| {
-                        LpmError::Store(format!(
-                            "failed to open streamed-object staging lock: {error}"
-                        ))
-                    })?;
+                let lock_file = match lpm_common::open_lock_file_nofollow(&lock_path) {
+                    Ok(lock_file) => lock_file,
+                    Err(error) => {
+                        tracing::debug!(
+                            "left streamed-object staging {name} in place, its lock is unusable: {error}"
+                        );
+                        continue;
+                    }
+                };
                 let Some(lock) =
                     lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)?
                 else {
@@ -2040,6 +2146,21 @@ impl Store {
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
+                #[cfg(unix)]
+                {
+                    if let Some(preclones) = self.link_preclones() {
+                        preclones.schedule(&object_dir);
+                    }
+                    if !self
+                        .link_staging_swept
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && !self
+                            .link_staging_swept
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        super::link_preclone::sweep_abandoned_in_background(self.paths.root());
+                    }
+                }
                 if matches!(
                     self.finish_file_cas_source(
                         &object_dir,
@@ -2605,6 +2726,12 @@ impl Store {
             })?;
         }
 
+        // Held until after the writer slot is released (locals drop in
+        // reverse): if this is the last hold on the copies, dropping it joins
+        // their workers, which may be waiting for a writer slot.
+        #[cfg(unix)]
+        let link_preclones = self.link_preclones();
+        let local_source = has_local_source_sentinel(&object_dir);
         #[cfg(target_os = "macos")]
         let _volume_populate_permit = {
             let (permit, wait_ns) = timed_volume_populate_permit();
@@ -2617,6 +2744,21 @@ impl Store {
             timings.populate_gate_wait_ns = wait_ns;
             permit
         });
+        // The copy is taken once the entry has a writer slot, which gives a
+        // copy in progress that much longer to finish. Waiting for one holds
+        // this slot, but its worker took the other before starting it, so
+        // the wait always ends. A local source is replaced in place under one
+        // integrity, so only a registry object's earlier copy can stand in
+        // for copying it now.
+        #[cfg(unix)]
+        let taken_copy = match link_preclones.as_deref() {
+            Some(preclones) if !local_source => {
+                let (taken, wait_ns) = preclones.take(&object_dir);
+                timings.preclone_wait_ns = wait_ns;
+                taken
+            }
+            _ => None,
+        };
         let populate_start = std::time::Instant::now();
         let materialize_dir = self
             .file_cas
@@ -2677,6 +2819,9 @@ impl Store {
                 fresh_object_integrity: fresh_object_digest,
                 tree_digest: cas_tree_digest.as_deref(),
                 allow_parallel_files: !self.uses_serialized_volume_metadata(),
+                local_source,
+                #[cfg(unix)]
+                taken_copy,
             },
             &deps,
             &platform,
@@ -2684,11 +2829,7 @@ impl Store {
 
         let sidecar = match result {
             Ok(populated) => {
-                timings.object_integrity_ms = populated.timings.object_integrity_ms;
-                timings.materialize_ms = populated.timings.materialize_ms;
-                timings.snapshot_ms = populated.timings.snapshot_ms;
-                timings.symlink_ms = populated.timings.symlink_ms;
-                timings.sidecar_ms = populated.timings.sidecar_ms;
+                populated.timings.record_into(&mut timings);
                 populated.sidecar
             }
             Err(e) => {
@@ -3914,11 +4055,43 @@ struct PopulateObject<'a> {
     fresh_object_integrity: Option<&'a FreshObjectIntegrity>,
     tree_digest: Option<&'a str>,
     allow_parallel_files: bool,
+    local_source: bool,
+    #[cfg(unix)]
+    taken_copy: Option<super::link_preclone::TakenCopy>,
 }
 
 struct PopulateIntoResult {
     sidecar: LinkMeta,
-    timings: LinkEntryTimings,
+    timings: PopulateIntoTimings,
+}
+
+#[derive(Default)]
+struct PopulateIntoTimings {
+    object_integrity_ms: u128,
+    materialize_ms: u128,
+    snapshot_ms: u128,
+    symlink_ms: u128,
+    sidecar_ms: u128,
+    adopted_preclone: bool,
+}
+
+impl PopulateIntoTimings {
+    fn record_into(self, timings: &mut LinkEntryTimings) {
+        let Self {
+            object_integrity_ms,
+            materialize_ms,
+            snapshot_ms,
+            symlink_ms,
+            sidecar_ms,
+            adopted_preclone,
+        } = self;
+        timings.object_integrity_ms = object_integrity_ms;
+        timings.materialize_ms = materialize_ms;
+        timings.snapshot_ms = snapshot_ms;
+        timings.symlink_ms = symlink_ms;
+        timings.sidecar_ms = sidecar_ms;
+        timings.adopted_preclone = adopted_preclone;
+    }
 }
 
 fn populate_into(
@@ -3928,7 +4101,7 @@ fn populate_into(
     deps: &[DepLink],
     platform: &Arc<LinkMetaPlatform>,
 ) -> Result<PopulateIntoResult, LpmError> {
-    let mut timings = LinkEntryTimings::default();
+    let mut timings = PopulateIntoTimings::default();
     let node_modules = tmp_dir.join(LINK_NODE_MODULES);
     std::fs::create_dir_all(&node_modules).map_err(|e| {
         LpmError::Store(format!(
@@ -3960,13 +4133,24 @@ fn populate_into(
         })?;
     }
     let materialize_start = std::time::Instant::now();
-    let materialized_metadata_integrity = materialize_into_with_integrity(
-        object.materialize_dir,
-        &pkg_dir,
-        has_local_source_sentinel(object.dir),
-        object.fresh_object_integrity.is_none(),
-        object.allow_parallel_files,
-    )?;
+    let local_source = object.local_source;
+    #[cfg(unix)]
+    let adopted = object
+        .taken_copy
+        .and_then(|taken| taken.place(object.dir, &pkg_dir));
+    #[cfg(not(unix))]
+    let adopted = None;
+    timings.adopted_preclone = adopted.is_some();
+    let materialized_metadata_integrity = match adopted {
+        Some(digests) => Some(digests),
+        None => materialize_into_with_integrity(
+            object.materialize_dir,
+            &pkg_dir,
+            local_source,
+            object.fresh_object_integrity.is_none(),
+            object.allow_parallel_files,
+        )?,
+    };
     timings.materialize_ms = materialize_start.elapsed().as_millis();
 
     // Sibling-dep symlinks. Each lives next to the package (siblings
@@ -4986,7 +5170,7 @@ fn record_local_source_fingerprint(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-struct VolumePopulatePermit;
+pub(super) struct VolumePopulatePermit;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn volume_populate_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
@@ -5019,7 +5203,7 @@ fn timed_volume_populate_permit() -> (VolumePopulatePermit, u64) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn acquire_volume_populate_permit() -> VolumePopulatePermit {
+pub(super) fn acquire_volume_populate_permit() -> VolumePopulatePermit {
     const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 2;
     let (lock, cvar) = volume_populate_gate();
     let mut active = lock
@@ -5044,6 +5228,31 @@ impl Store {
 }
 
 impl Store {
+    /// Whether the store's volume is one where copying objects for their link
+    /// entries ahead of linking pays off: APFS or native btrfs. Their
+    /// metadata lock serializes link writes, so the link phase waits on each
+    /// copy, and their clones make the copies cheap.
+    pub fn copies_link_entries_early(&self) -> bool {
+        #[cfg(test)]
+        if self.copies_link_entries_early_on_any_volume {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_volume_is_apfs(self.paths.root())
+        }
+        // Native btrfs only: through overlayfs a reflink fails and every copy
+        // is a byte copy.
+        #[cfg(target_os = "linux")]
+        {
+            linux_statfs_type(self.paths.root()) == Some(BTRFS_SUPER_MAGIC)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// Returns `true` when the store lives on a filesystem whose volume-wide
     /// metadata lock serializes concurrent directory writes and removals
     /// (macOS APFS and Linux btrfs).
@@ -5063,6 +5272,43 @@ impl Store {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_volume_is_apfs(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut candidate = path;
+    while !candidate.exists() {
+        match candidate.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => candidate = parent,
+            _ => {
+                candidate = Path::new(".");
+                break;
+            }
+        }
+    }
+    let Ok(c_path) = CString::new(candidate.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and `stats` points to writable,
+    // properly aligned storage that is read only after a successful call.
+    if unsafe { libc::statfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `statfs` returned success and initialized the output structure.
+    let stats = unsafe { stats.assume_init() };
+    stats
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .eq(*b"apfs")
+}
+
+#[cfg(target_os = "linux")]
+const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+
 #[cfg(target_os = "linux")]
 fn linux_statfs_type(path: &Path) -> Option<u64> {
     use std::ffi::CString;
@@ -5070,7 +5316,13 @@ fn linux_statfs_type(path: &Path) -> Option<u64> {
 
     let mut candidate = path;
     while !candidate.exists() {
-        candidate = candidate.parent()?;
+        match candidate.parent()? {
+            parent if parent.as_os_str().is_empty() => {
+                candidate = Path::new(".");
+                break;
+            }
+            parent => candidate = parent,
+        }
     }
     let c_path = CString::new(candidate.as_os_str().as_bytes()).ok()?;
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -5244,7 +5496,6 @@ fn linux_overlay_upperdir_is_btrfs_from_mountinfo(path: &Path, mountinfo: &[u8])
 
 #[cfg(target_os = "linux")]
 fn linux_path_needs_populate_cap(path: &Path) -> bool {
-    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 
     match linux_statfs_type(path) {

@@ -2713,6 +2713,11 @@ async fn run_with_options_under_store_lock(
         store_version,
     })
     .await?;
+    // Every link entry this install needs is populated; copies made for it
+    // that no entry took go once no other pipeline in the process uses them.
+    if let Some(store) = store_v2_handle.as_ref() {
+        store.finish_link_preclones();
+    }
     let mut link_result = link_phase.link_result;
     let link_ms = link_phase.link_ms;
     let wf_link_start_ms = link_phase.waterfall_start_ms;

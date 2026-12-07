@@ -353,6 +353,9 @@ fn run_all_virtual_stores_locked(
             if let Err(error) = store.sweep_checked_pins() {
                 tracing::debug!("left the records of checked pins as they are: {error}");
             }
+            if let Err(error) = store.sweep_link_staging() {
+                tracing::debug!("left some abandoned link staging as it is: {error}");
+            }
         }
     }
     let mut summary = merge_prune_summaries(v2, v3);

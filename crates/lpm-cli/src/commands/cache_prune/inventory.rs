@@ -63,6 +63,7 @@ pub(super) fn validate_layout(store: &Store, directory: &Dir) -> Result<(), LpmE
         "objects",
         "compat",
         "builds",
+        "link-staging",
         ".prune-tombstones",
         "blobs/blake3",
         "trees",

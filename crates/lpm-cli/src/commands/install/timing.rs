@@ -967,6 +967,11 @@ pub(super) struct V2LinkTaskTimings {
     pub(super) touch_sum_ns: u128,
     /// Entries another task or importer linked, whose result this one used.
     joined_count: u64,
+    /// Entries published from a copy of their object made earlier in the
+    /// install, instead of copying the object while linking.
+    preclone_adopted_count: u64,
+    /// Entries waiting for a background copy of their object to finish.
+    preclone_wait: NsTotals,
     permit_wait: NsTotals,
     blocking_queue: NsTotals,
     /// A batched entry's wait includes the work of the entries ahead of it,
@@ -999,6 +1004,11 @@ impl V2LinkTaskTimings {
         if timings.populate_ns > 0 {
             self.populate.add(timings.populate_ns);
         }
+        // An entry that lost the publish race discarded the copy it took.
+        if timings.adopted_preclone && freshly_populated {
+            self.preclone_adopted_count = self.preclone_adopted_count.saturating_add(1);
+        }
+        self.preclone_wait.add(timings.preclone_wait_ns);
         if freshly_populated {
             self.freshly_populated_count = self.freshly_populated_count.saturating_add(1);
         }
@@ -1024,6 +1034,9 @@ impl V2LinkTaskTimings {
             "touch_sum_ns": self.touch_sum_ns,
             "await_ms": await_ms,
             "joined_count": self.joined_count,
+            "preclone_adopted_count": self.preclone_adopted_count,
+            "preclone_wait_sum_ms": self.preclone_wait.sum_ms(),
+            "preclone_wait_max_ms": self.preclone_wait.max_ms(),
             "permit_wait_sum_ms": self.permit_wait.sum_ms(),
             "permit_wait_max_ms": self.permit_wait.max_ms(),
             "blocking_queue_sum_ms": self.blocking_queue.sum_ms(),
@@ -2829,6 +2842,8 @@ mod tests {
                     build_lock_wait_ns: 400 * US,
                     populate_gate_wait_ns: 400 * US,
                     populate_ns: 400 * US,
+                    adopted_preclone: true,
+                    preclone_wait_ns: 700 * US,
                     ..lpm_store::v2::LinkEntryTimings::default()
                 },
                 LinkTaskWaits {
@@ -2855,6 +2870,7 @@ mod tests {
             lpm_store::v2::LinkEntryTimings {
                 populate_gate_wait_ns: 1_200 * US,
                 populate_ns: 3_000 * US,
+                adopted_preclone: true,
                 ..lpm_store::v2::LinkEntryTimings::default()
             },
             LinkTaskWaits::default(),
@@ -2866,6 +2882,8 @@ mod tests {
             lpm_store::v2::LinkEntryTimings {
                 populate_gate_wait_ns: 99_000 * US,
                 populate_ns: 99_000 * US,
+                adopted_preclone: true,
+                preclone_wait_ns: 99_000 * US,
                 ..lpm_store::v2::LinkEntryTimings::default()
             },
             LinkTaskWaits {
@@ -2902,6 +2920,15 @@ mod tests {
             "a populate that lost the race still held the writer slot"
         );
         assert_eq!(json["populate_max_ms"], 3);
+        assert_eq!(
+            json["preclone_adopted_count"], 3,
+            "an entry that lost the publish race discarded the copy it took"
+        );
+        assert_eq!(
+            json["preclone_wait_sum_ms"], 2,
+            "three 0.7 ms waits for background copies sum to 2.1 ms"
+        );
+        assert_eq!(json["preclone_wait_max_ms"], 0);
     }
 
     #[test]

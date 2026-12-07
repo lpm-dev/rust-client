@@ -335,6 +335,14 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "publishes or discards a complete object directory after a concurrent directory transaction",
     ),
     (
+        "crates/lpm-store/src/v2/link_preclone.rs::place",
+        "moves a complete copy out of the install's private staging directory into an unpublished link-entry staging directory, after checking it is still the copy that was made; the destination never exists beforehand",
+    ),
+    (
+        "crates/lpm-store/src/v2/link_preclone.rs::set_aside",
+        "renames a whole abandoned or finished link staging directory to a fresh randomized trash name for removal; it never rewrites file contents",
+    ),
+    (
         "crates/lpm-store/src/v2/local_source.rs::replace_local_source_object",
         "swaps complete local-source object directories with rollback",
     ),

@@ -44,6 +44,8 @@ pub(crate) mod fs_util;
 pub mod graph_key;
 pub(crate) mod integrity;
 pub mod link_meta;
+#[cfg(unix)]
+pub(crate) mod link_preclone;
 pub(crate) mod local_source;
 pub mod platform;
 pub mod store;
