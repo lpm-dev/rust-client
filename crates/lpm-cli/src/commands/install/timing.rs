@@ -915,6 +915,48 @@ impl V2ReusableValidationTimings {
     }
 }
 
+/// Where a virtual-store link task waited before doing its own work.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LinkTaskWaits {
+    /// For a link permit, from dispatch.
+    pub(super) permit_ns: u64,
+    /// For a blocking-pool thread, once admitted.
+    pub(super) blocking_queue_ns: u64,
+    /// For a batched entry after its worker's first: behind the entries the
+    /// worker linked before it.
+    pub(super) batch_queue_ns: u64,
+}
+
+/// Nanoseconds between two instants, saturating.
+#[inline]
+pub(super) fn nanos_between(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct NsTotals {
+    sum_ns: u64,
+    max_ns: u64,
+}
+
+impl NsTotals {
+    #[inline]
+    fn add(&mut self, ns: u64) {
+        self.sum_ns = self.sum_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
+
+    #[inline]
+    fn sum_ms(self) -> u64 {
+        self.sum_ns / 1_000_000
+    }
+
+    #[inline]
+    fn max_ms(self) -> u64 {
+        self.max_ns / 1_000_000
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct V2LinkTaskTimings {
     pub(super) task_count: u64,
@@ -923,6 +965,16 @@ pub(super) struct V2LinkTaskTimings {
     pub(super) task_max_ms: u128,
     pub(super) reuse_check_sum_ms: u128,
     pub(super) touch_sum_ns: u128,
+    /// Entries another task or importer linked, whose result this one used.
+    joined_count: u64,
+    permit_wait: NsTotals,
+    blocking_queue: NsTotals,
+    /// A batched entry's wait includes the work of the entries ahead of it,
+    /// so only the longest is reported.
+    batch_queue_max_ns: u64,
+    build_lock_wait: NsTotals,
+    populate_gate_wait: NsTotals,
+    populate: NsTotals,
 }
 
 impl V2LinkTaskTimings {
@@ -931,8 +983,22 @@ impl V2LinkTaskTimings {
         ms: u128,
         freshly_populated: bool,
         timings: lpm_store::v2::LinkEntryTimings,
+        waits: LinkTaskWaits,
+        joined: bool,
     ) {
         self.task_count = self.task_count.saturating_add(1);
+        if joined {
+            self.joined_count = self.joined_count.saturating_add(1);
+            return;
+        }
+        self.permit_wait.add(waits.permit_ns);
+        self.blocking_queue.add(waits.blocking_queue_ns);
+        self.batch_queue_max_ns = self.batch_queue_max_ns.max(waits.batch_queue_ns);
+        self.build_lock_wait.add(timings.build_lock_wait_ns);
+        self.populate_gate_wait.add(timings.populate_gate_wait_ns);
+        if timings.populate_ns > 0 {
+            self.populate.add(timings.populate_ns);
+        }
         if freshly_populated {
             self.freshly_populated_count = self.freshly_populated_count.saturating_add(1);
         }
@@ -948,12 +1014,27 @@ impl V2LinkTaskTimings {
         serde_json::json!({
             "task_count": self.task_count,
             "freshly_populated_count": self.freshly_populated_count,
-            "reused_entry_count": self.task_count.saturating_sub(self.freshly_populated_count),
+            "reused_entry_count": self
+                .task_count
+                .saturating_sub(self.freshly_populated_count)
+                .saturating_sub(self.joined_count),
             "task_sum_ms": self.task_sum_ms,
             "task_max_ms": self.task_max_ms,
             "reuse_check_sum_ms": self.reuse_check_sum_ms,
             "touch_sum_ns": self.touch_sum_ns,
             "await_ms": await_ms,
+            "joined_count": self.joined_count,
+            "permit_wait_sum_ms": self.permit_wait.sum_ms(),
+            "permit_wait_max_ms": self.permit_wait.max_ms(),
+            "blocking_queue_sum_ms": self.blocking_queue.sum_ms(),
+            "blocking_queue_max_ms": self.blocking_queue.max_ms(),
+            "batch_queue_max_ms": self.batch_queue_max_ns / 1_000_000,
+            "build_lock_wait_sum_ms": self.build_lock_wait.sum_ms(),
+            "build_lock_wait_max_ms": self.build_lock_wait.max_ms(),
+            "populate_gate_wait_sum_ms": self.populate_gate_wait.sum_ms(),
+            "populate_gate_wait_max_ms": self.populate_gate_wait.max_ms(),
+            "populate_sum_ms": self.populate.sum_ms(),
+            "populate_max_ms": self.populate.max_ms(),
         })
     }
 }
@@ -1163,6 +1244,7 @@ struct LinkV2OneTiming {
     package: String,
     ms: u128,
     timings: lpm_store::v2::LinkEntryTimings,
+    waits: LinkTaskWaits,
 }
 
 impl SlowPackageTimings {
@@ -1219,12 +1301,19 @@ impl SlowPackageTimings {
         self.fetch_tasks_by_pipeline.truncate(10);
     }
 
+    /// Keeps the slowest link tasks, ranked by their work plus the waits
+    /// before it, so a task held up by a permit or the populate gate shows.
     pub(super) fn record_link_v2_one(
         &mut self,
         package: &str,
-        ms: u128,
+        work_ms: u128,
         timings: lpm_store::v2::LinkEntryTimings,
+        waits: LinkTaskWaits,
     ) {
+        let waited_ns = u128::from(waits.permit_ns)
+            + u128::from(waits.blocking_queue_ns)
+            + u128::from(waits.batch_queue_ns);
+        let ms = work_ms + waited_ns / 1_000_000;
         if ms == 0 {
             return;
         }
@@ -1232,6 +1321,7 @@ impl SlowPackageTimings {
             package: package.to_string(),
             ms,
             timings,
+            waits,
         });
         self.link_v2_one
             .sort_unstable_by(|a, b| b.ms.cmp(&a.ms).then_with(|| a.package.cmp(&b.package)));
@@ -1361,6 +1451,12 @@ impl SlowPackageTimings {
                         "sidecar_ms": entry.timings.sidecar_ms,
                         "rename_ms": entry.timings.rename_ms,
                         "collision_recovery_ms": entry.timings.collision_recovery_ms,
+                        "permit_wait_ns": entry.waits.permit_ns,
+                        "blocking_queue_ns": entry.waits.blocking_queue_ns,
+                        "batch_queue_ns": entry.waits.batch_queue_ns,
+                        "build_lock_wait_ns": entry.timings.build_lock_wait_ns,
+                        "populate_gate_wait_ns": entry.timings.populate_gate_wait_ns,
+                        "populate_ns": entry.timings.populate_ns,
                     })
                 })
                 .collect(),
@@ -2237,6 +2333,7 @@ mod tests {
                 collision_recovery_ms: 5,
                 ..lpm_store::v2::LinkEntryTimings::default()
             },
+            LinkTaskWaits::default(),
         );
         slow_packages.record_link_v2_one(
             "fast@1.0.0",
@@ -2246,6 +2343,7 @@ mod tests {
                 snapshot_ms: 1,
                 ..lpm_store::v2::LinkEntryTimings::default()
             },
+            LinkTaskWaits::default(),
         );
 
         let json = slow_packages.to_json();
@@ -2692,6 +2790,8 @@ mod tests {
                 touch_ns: 1_500,
                 ..lpm_store::v2::LinkEntryTimings::default()
             },
+            LinkTaskWaits::default(),
+            false,
         );
         timings.record(
             8,
@@ -2701,6 +2801,8 @@ mod tests {
                 touch_ns: 2_500,
                 ..lpm_store::v2::LinkEntryTimings::default()
             },
+            LinkTaskWaits::default(),
+            false,
         );
 
         let json = timings.to_json(3);
@@ -2713,6 +2815,93 @@ mod tests {
         assert_eq!(json["reuse_check_sum_ms"], 10);
         assert_eq!(json["touch_sum_ns"], 4_000);
         assert_eq!(json["await_ms"], 3);
+    }
+
+    #[test]
+    fn v2_link_task_timings_sum_sub_millisecond_waits_and_skip_joined_entries() {
+        const US: u64 = 1_000;
+        let mut timings = V2LinkTaskTimings::default();
+        for _ in 0..3 {
+            timings.record(
+                1,
+                true,
+                lpm_store::v2::LinkEntryTimings {
+                    build_lock_wait_ns: 400 * US,
+                    populate_gate_wait_ns: 400 * US,
+                    populate_ns: 400 * US,
+                    ..lpm_store::v2::LinkEntryTimings::default()
+                },
+                LinkTaskWaits {
+                    permit_ns: 400 * US,
+                    blocking_queue_ns: 400 * US,
+                    batch_queue_ns: 0,
+                },
+                false,
+            );
+        }
+        timings.record(
+            0,
+            false,
+            lpm_store::v2::LinkEntryTimings::default(),
+            LinkTaskWaits {
+                batch_queue_ns: 2_500 * US,
+                ..LinkTaskWaits::default()
+            },
+            false,
+        );
+        timings.record(
+            0,
+            false,
+            lpm_store::v2::LinkEntryTimings {
+                populate_gate_wait_ns: 1_200 * US,
+                populate_ns: 3_000 * US,
+                ..lpm_store::v2::LinkEntryTimings::default()
+            },
+            LinkTaskWaits::default(),
+            false,
+        );
+        timings.record(
+            0,
+            false,
+            lpm_store::v2::LinkEntryTimings {
+                populate_gate_wait_ns: 99_000 * US,
+                populate_ns: 99_000 * US,
+                ..lpm_store::v2::LinkEntryTimings::default()
+            },
+            LinkTaskWaits {
+                permit_ns: 99_000 * US,
+                ..LinkTaskWaits::default()
+            },
+            true,
+        );
+
+        let json = timings.to_json(50);
+
+        assert_eq!(json["task_count"], 6);
+        assert_eq!(json["freshly_populated_count"], 3);
+        assert_eq!(json["joined_count"], 1);
+        assert_eq!(
+            json["reused_entry_count"], 2,
+            "fresh, reused and joined entries partition the tasks"
+        );
+        assert_eq!(
+            json["permit_wait_sum_ms"], 1,
+            "three 0.4 ms waits sum to 1.2 ms"
+        );
+        assert_eq!(json["permit_wait_max_ms"], 0);
+        assert_eq!(json["blocking_queue_sum_ms"], 1);
+        assert_eq!(json["blocking_queue_max_ms"], 0);
+        assert_eq!(json["batch_queue_max_ms"], 2);
+        assert!(json.get("batch_queue_sum_ms").is_none());
+        assert_eq!(json["build_lock_wait_sum_ms"], 1);
+        assert_eq!(json["build_lock_wait_max_ms"], 0);
+        assert_eq!(json["populate_gate_wait_sum_ms"], 2);
+        assert_eq!(json["populate_gate_wait_max_ms"], 1);
+        assert_eq!(
+            json["populate_sum_ms"], 4,
+            "a populate that lost the race still held the writer slot"
+        );
+        assert_eq!(json["populate_max_ms"], 3);
     }
 
     #[test]

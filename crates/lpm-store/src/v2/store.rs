@@ -567,6 +567,21 @@ pub struct LinkEntryTimings {
     pub sidecar_ms: u128,
     pub rename_ms: u128,
     pub collision_recovery_ms: u128,
+    /// Acquiring the exclusive build lock a fresh populate takes: creating
+    /// its lock file and waiting for any other populate of the entry.
+    pub build_lock_wait_ns: u64,
+    /// Waiting for a slot among the volume's concurrent populate writers,
+    /// on volumes that limit them.
+    pub populate_gate_wait_ns: u64,
+    /// Populating after writer admission, through the rename that published
+    /// or lost the entry, including collision recovery. The writer slot, on
+    /// volumes that have one, is held throughout.
+    pub populate_ns: u64,
+}
+
+#[inline]
+fn nanos_between(start: std::time::Instant, end: std::time::Instant) -> u64 {
+    u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// I/O front-end for the v2 store.
@@ -2543,7 +2558,10 @@ impl Store {
             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
         }
 
+        let build_lock_wait_start = std::time::Instant::now();
         let _entry_lock = self.acquire_build_entry_lock(&graph_key.digest_hex())?;
+        timings.build_lock_wait_ns =
+            nanos_between(build_lock_wait_start, std::time::Instant::now());
 
         // Mirrors the v1 store's "incomplete-on-disk → remove and
         // re-populate" recovery (lib.rs:303-315). Without it, a crash
@@ -2588,11 +2606,18 @@ impl Store {
         }
 
         #[cfg(target_os = "macos")]
-        let _volume_populate_permit = acquire_volume_populate_permit();
+        let _volume_populate_permit = {
+            let (permit, wait_ns) = timed_volume_populate_permit();
+            timings.populate_gate_wait_ns = wait_ns;
+            permit
+        };
         #[cfg(target_os = "linux")]
-        let _volume_populate_permit = self
-            .needs_linux_populate_cap()
-            .then(acquire_volume_populate_permit);
+        let _volume_populate_permit = self.needs_linux_populate_cap().then(|| {
+            let (permit, wait_ns) = timed_volume_populate_permit();
+            timings.populate_gate_wait_ns = wait_ns;
+            permit
+        });
+        let populate_start = std::time::Instant::now();
         let materialize_dir = self
             .file_cas
             .as_ref()
@@ -2674,14 +2699,16 @@ impl Store {
 
         let rename_start = std::time::Instant::now();
         let rename_result = std::fs::rename(&tmp_dir, &final_dir);
-        timings.rename_ms = rename_start.elapsed().as_millis();
+        let renamed = std::time::Instant::now();
+        timings.rename_ms = renamed.duration_since(rename_start).as_millis();
         match rename_result {
             Ok(()) => Ok(LinkEntry {
                 link_dir: final_dir,
                 freshly_populated: true,
                 sidecar: Some(sidecar),
                 timings: LinkEntryTimings {
-                    total_ms: total_start.elapsed().as_millis(),
+                    total_ms: renamed.duration_since(total_start).as_millis(),
+                    populate_ns: nanos_between(populate_start, renamed),
                     ..timings
                 },
             }),
@@ -2712,15 +2739,17 @@ impl Store {
                             .touch_ns
                             .saturating_add(touch_start.elapsed().as_nanos());
                     }
+                    let recovered = std::time::Instant::now();
                     timings.collision_recovery_ms = timings
                         .collision_recovery_ms
-                        .saturating_add(recovery_start.elapsed().as_millis());
+                        .saturating_add(recovered.duration_since(recovery_start).as_millis());
                     return Ok(LinkEntry {
                         link_dir: final_dir,
                         freshly_populated: false,
                         sidecar: None,
                         timings: LinkEntryTimings {
-                            total_ms: total_start.elapsed().as_millis(),
+                            total_ms: recovered.duration_since(total_start).as_millis(),
+                            populate_ns: nanos_between(populate_start, recovered),
                             ..timings
                         },
                     });
@@ -2745,16 +2774,18 @@ impl Store {
                         .saturating_add(recovery_start.elapsed().as_millis());
                     let retry_rename_start = std::time::Instant::now();
                     let retry_rename_result = std::fs::rename(&tmp_dir, &final_dir);
+                    let renamed = std::time::Instant::now();
                     timings.rename_ms = timings
                         .rename_ms
-                        .saturating_add(retry_rename_start.elapsed().as_millis());
+                        .saturating_add(renamed.duration_since(retry_rename_start).as_millis());
                     return match retry_rename_result {
                         Ok(()) => Ok(LinkEntry {
                             link_dir: final_dir,
                             freshly_populated: true,
                             sidecar: Some(sidecar),
                             timings: LinkEntryTimings {
-                                total_ms: total_start.elapsed().as_millis(),
+                                total_ms: renamed.duration_since(total_start).as_millis(),
+                                populate_ns: nanos_between(populate_start, renamed),
                                 ..timings
                             },
                         }),
@@ -4979,6 +5010,14 @@ impl Drop for VolumePopulatePermit {
 /// APFS and Linux btrfs serialize concurrent metadata/reflink commits on a
 /// volume lock; capping concurrent mutating link populates avoids contention
 /// while allowing read-only reuse checks (and ext4/xfs/tmpfs writes) to scale.
+/// [`acquire_volume_populate_permit`], with how long it waited.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn timed_volume_populate_permit() -> (VolumePopulatePermit, u64) {
+    let start = std::time::Instant::now();
+    let permit = acquire_volume_populate_permit();
+    (permit, nanos_between(start, std::time::Instant::now()))
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn acquire_volume_populate_permit() -> VolumePopulatePermit {
     const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 2;
