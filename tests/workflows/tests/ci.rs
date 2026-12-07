@@ -485,10 +485,15 @@ fn ci_setup_vercel_pulls_each_deployment_environment_s_own_env_in_the_build_comm
     assert!(stdout.contains("vercel.json"), "{stdout}");
     assert!(
         stdout.contains(
-            r#"npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" env pull --oidc"#
+            r#""installCommand": "npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" install""#
         ),
-        "the build command must run the LPM it just installed, not one in node_modules/.bin: {stdout}"
+        "installs must go through the LPM just installed, which reads private packages through a read policy: {stdout}"
     );
+    assert!(
+        stdout.contains(r#""buildCommand": "\"$(npm prefix -g)/bin/lpm\" env pull --oidc"#),
+        "the build command must run the LPM the install step installed, not one in node_modules/.bin: {stdout}"
+    );
+    assert!(stdout.contains("LPM_OIDC_READ_POLICY_ID"), "{stdout}");
     assert!(
         stdout.contains(r#"--env=\"${VERCEL_TARGET_ENV:?"#),
         "a build without VERCEL_TARGET_ENV must stop rather than pull the default env: {stdout}"

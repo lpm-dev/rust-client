@@ -702,6 +702,9 @@ fn next_steps_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Valu
             "Authenticate with LPM",
             "lpm login",
         )),
+        lpm_common::LpmError::CiReadExchangeFailed(_) => Some(serde_json::json!([{
+            "description": "Fix what the reason names in the read policy under Settings → Tokens on lpm.dev, or set LPM_TOKEN to a token that can read these packages."
+        }])),
         lpm_common::LpmError::SessionExpired => Some(crate::json_contract::command_next_steps(
             "Re-authenticate with LPM",
             "lpm login",
@@ -969,6 +972,13 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::CredentialRequired(reason) => {
             diagnostic_lines("Authentication required", Some(reason), error)
         }
+        lpm_common::LpmError::CiReadExchangeFailed(reason) => diagnostic_lines(
+            "Authentication required",
+            Some(&format!(
+                "this CI job's OIDC token couldn't be exchanged for a read token: {reason}"
+            )),
+            error,
+        ),
         lpm_common::LpmError::EnvTokenRejected => {
             diagnostic_lines("LPM_TOKEN was rejected", None, error)
         }

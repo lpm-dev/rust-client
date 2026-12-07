@@ -84,7 +84,12 @@ impl RegistryClient {
         if required_versions
             .iter()
             .any(|version| !metadata.contains_key(*version))
-            && self.recover_package_read_session(bearer.as_deref()).await?
+            && self
+                .recover_package_read_session(
+                    bearer.as_deref(),
+                    super::transport::PackageRefusal::Package,
+                )
+                .await?
         {
             return self.fetch_package_manifest_metadata(name).await;
         }

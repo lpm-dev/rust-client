@@ -1040,6 +1040,53 @@ async fn audit_marks_a_registry_tag_only_tests_showed_and_doesnt_fail_on_it() {
 }
 
 #[tokio::test]
+async fn audit_fails_on_a_package_the_registry_stopped_showing_though_its_metadata_is_cached() {
+    let package = "@lpm.dev/test.audit-withheld";
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"audit-withheld","version":"1.0.0","dependencies":{{"{package}":"1.0.0"}}}}"#
+    ));
+    let mock = MockRegistry::start().await;
+    install_one(&project, &mock, package).await;
+    mock.with_osv_querybatch(vec![vec![]]).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("", "application/x-ndjson"))
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+    let shown = run_audit_json(&project, &mock, &[]);
+    assert!(
+        shown.status.success(),
+        "a package a batch leaves out but its own read shows is audited: {}",
+        String::from_utf8_lossy(&shown.stdout)
+    );
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{package}")))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "Not found" })),
+        )
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+
+    let withheld = run_audit_json(&project, &mock, &[]);
+
+    let stdout = String::from_utf8_lossy(&withheld.stdout);
+    assert!(
+        !withheld.status.success(),
+        "a package the registry no longer shows must not count as audited: {stdout}"
+    );
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("audit JSON must parse ({error}): {stdout}"));
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(package)),
+        "the error names the package: {envelope}"
+    );
+}
+
+#[tokio::test]
 async fn audit_fails_on_the_same_registry_tag_outside_tests() {
     let package = "@lpm.dev/test.audit-tests-only-control";
     let project = TempProject::empty(&format!(

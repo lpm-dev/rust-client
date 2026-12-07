@@ -90,15 +90,11 @@ impl NpmFirewallMaterializationPreflight {
 #[derive(Clone)]
 struct NpmFirewallPreflightClient {
     base: Arc<RegistryClient>,
-    ci_oidc: Arc<tokio::sync::OnceCell<Arc<RegistryClient>>>,
 }
 
 impl NpmFirewallPreflightClient {
     fn new(base: Arc<RegistryClient>) -> Self {
-        Self {
-            base,
-            ci_oidc: Arc::new(tokio::sync::OnceCell::new()),
-        }
+        Self { base }
     }
 
     async fn batch_verdicts(
@@ -117,36 +113,19 @@ impl NpmFirewallPreflightClient {
             .await
     }
 
+    /// The client a check in `mode` goes through, and whether it sends a
+    /// short-lived token the CI job's OIDC identity was exchanged for, which
+    /// the install's own package reads share: one exchange for both.
     async fn for_mode(
         &self,
         mode: NpmFirewallMode,
     ) -> Result<(Arc<RegistryClient>, bool), LpmError> {
         let posture = mode.auth_posture();
-        if !mode.is_enabled()
-            || self.base.has_bearer_for_posture(posture)?
-            || !crate::oidc::registry_exchange_jwt_available()
-        {
+        if !mode.is_enabled() || self.base.has_bearer_for_posture(posture)? {
             return Ok((Arc::clone(&self.base), false));
         }
-
-        let client = self
-            .ci_oidc
-            .get_or_try_init(|| async {
-                let oidc_token = crate::oidc::exchange_oidc_token(
-                    &self.base,
-                    self.base.base_url(),
-                    None,
-                    "read",
-                )
-                .await?;
-                Ok::<Arc<RegistryClient>, LpmError>(Arc::new(
-                    self.base
-                        .clone_with_config()
-                        .with_token_override(oidc_token.token),
-                ))
-            })
-            .await?;
-        Ok((Arc::clone(client), true))
+        let exchanged = self.base.obtain_ci_read_token_for_reads().await?;
+        Ok((Arc::clone(&self.base), exchanged))
     }
 }
 

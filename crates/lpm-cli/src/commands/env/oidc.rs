@@ -103,29 +103,6 @@ struct GitHubRepositoryResponse {
     full_name: String,
 }
 
-fn normalize_oidc_policy_id(value: &str) -> Option<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    let bytes = normalized.as_bytes();
-    if bytes.len() != 36
-        || bytes[8] != b'-'
-        || bytes[13] != b'-'
-        || bytes[18] != b'-'
-        || bytes[23] != b'-'
-        || bytes[14] != b'4'
-        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
-    {
-        return None;
-    }
-    if bytes
-        .iter()
-        .enumerate()
-        .any(|(index, byte)| !matches!(index, 8 | 13 | 18 | 23) && !byte.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(normalized)
-}
-
 fn resolve_oidc_policy_id(explicit: Option<&str>) -> Result<String, LpmError> {
     let value = if let Some(value) = explicit {
         value.to_string()
@@ -145,7 +122,7 @@ fn resolve_oidc_policy_id(explicit: Option<&str>) -> Result<String, LpmError> {
             }
         }
     };
-    normalize_oidc_policy_id(&value).ok_or_else(|| {
+    crate::oidc::normalize_policy_id(&value).ok_or_else(|| {
         LpmError::Env(format!(
             "OIDC policy ID must be a server-issued UUID. Check {OIDC_POLICY_ID_ENV}, \
              --policy-id, or run `lpm env oidc list`."
@@ -156,7 +133,7 @@ fn resolve_oidc_policy_id(explicit: Option<&str>) -> Result<String, LpmError> {
 fn policy_id_from_response(result: &serde_json::Value) -> Result<String, LpmError> {
     result["policyId"]
         .as_str()
-        .and_then(normalize_oidc_policy_id)
+        .and_then(crate::oidc::normalize_policy_id)
         .ok_or_else(|| {
             LpmError::Env(
                 "the server did not return a valid OIDC policy ID. The policy may have been \
@@ -1129,7 +1106,7 @@ fn listed_status(policy: &serde_json::Value) -> &'static str {
 fn policy_id_from_response_for_list(policy: &serde_json::Value) -> Result<String, LpmError> {
     policy["id"]
         .as_str()
-        .and_then(normalize_oidc_policy_id)
+        .and_then(crate::oidc::normalize_policy_id)
         .ok_or_else(|| {
             LpmError::Env(
                 "the server returned an OIDC policy without a valid policy ID; rerun the command after the Registry is updated"

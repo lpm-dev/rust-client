@@ -37,7 +37,9 @@ impl ProviderError {
             Self::Fetch { failure, .. } => {
                 matches!(
                     failure,
-                    RegistryFetchFailure::AuthRequired | RegistryFetchFailure::SessionExpired
+                    RegistryFetchFailure::AuthRequired
+                        | RegistryFetchFailure::CiReadExchangeFailed(_)
+                        | RegistryFetchFailure::SessionExpired
                 ) || matches!(
                     failure,
                     RegistryFetchFailure::Http(answer) if matches!(answer.status, 401 | 403)

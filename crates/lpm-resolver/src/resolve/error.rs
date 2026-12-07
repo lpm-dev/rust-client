@@ -150,9 +150,14 @@ pub enum RegistryFetchFailure {
     Http(Box<lpm_common::RegistryHttpError>),
     FirewallBlocked(Box<lpm_common::NpmFirewallBlockedErrorContext>),
     AuthRequired,
+    /// LPM.dev wanted a credential, and the CI job's OIDC token couldn't be
+    /// exchanged for one, for the reason given.
+    CiReadExchangeFailed(String),
     SessionExpired,
     EnvTokenRejected,
-    RateLimited { retry_after_secs: u64 },
+    RateLimited {
+        retry_after_secs: u64,
+    },
     Network(String),
 }
 
@@ -167,6 +172,9 @@ impl RegistryFetchFailure {
             }
             LpmError::NpmFirewallBlocked(blocked) => Some(Self::FirewallBlocked(blocked.clone())),
             LpmError::AuthRequired => Some(Self::AuthRequired),
+            LpmError::CiReadExchangeFailed(reason) => {
+                Some(Self::CiReadExchangeFailed(reason.clone()))
+            }
             LpmError::SessionExpired => Some(Self::SessionExpired),
             LpmError::EnvTokenRejected => Some(Self::EnvTokenRejected),
             LpmError::RateLimited { retry_after_secs } => Some(Self::RateLimited {
@@ -196,6 +204,7 @@ impl RegistryFetchFailure {
             }
             Self::FirewallBlocked(blocked) => LpmError::NpmFirewallBlocked(blocked),
             Self::AuthRequired => LpmError::AuthRequired,
+            Self::CiReadExchangeFailed(reason) => LpmError::CiReadExchangeFailed(reason),
             Self::SessionExpired => LpmError::SessionExpired,
             Self::EnvTokenRejected => LpmError::EnvTokenRejected,
             Self::RateLimited { retry_after_secs } => LpmError::RateLimited { retry_after_secs },
@@ -212,6 +221,10 @@ impl std::fmt::Display for RegistryFetchFailure {
             Self::Http(answer) => write!(f, "{answer}"),
             Self::FirewallBlocked(blocked) => write!(f, "{blocked}"),
             Self::AuthRequired => f.write_str("authentication required"),
+            Self::CiReadExchangeFailed(reason) => write!(
+                f,
+                "authentication required: this CI job's OIDC token couldn't be exchanged for a read token: {reason}"
+            ),
             Self::SessionExpired => f.write_str("session expired or revoked"),
             Self::EnvTokenRejected => f.write_str("the registry rejected LPM_TOKEN"),
             Self::RateLimited { retry_after_secs } => {

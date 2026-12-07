@@ -727,6 +727,9 @@ pub struct RegistryClient {
     /// threading a session in.
     pub(super) session: Option<Arc<SessionManager>>,
     pub(super) package_read_recovery: Arc<tokio::sync::Mutex<bool>>,
+    /// The CI job's OIDC identity, exchanged for a read token when a package
+    /// read is refused while the job has no credential of its own.
+    pub(super) ci_read: Option<Arc<super::ci_read::CiReadCredential>>,
     /// Process-local cache for registry package-signing keys, keyed by
     /// registry URL plus auth/mTLS principal.
     pub(super) registry_signing_keys_cache: RegistrySigningKeysCache,

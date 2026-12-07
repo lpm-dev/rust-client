@@ -222,7 +222,7 @@ pub async fn run(
             uses_env_var: false,
         }
     } else if use_oidc {
-        match oidc::exchange_oidc_token(client, registry.service_base(), None, "read").await {
+        match oidc::exchange_read_oidc_token(client, registry.service_base()).await {
             Ok(oidc_token) => ResolvedSetupBearer::oidc(oidc_token.token),
             Err(error) => {
                 return Err(super::npmrc::report_note(
@@ -490,9 +490,12 @@ pub(crate) fn run_ci_platform(
         CiWorkflowTarget::Vercel => {
             let pulled_env = requested_env.unwrap_or(REQUIRED_VERCEL_TARGET_ENV);
             // The global install's own binary: Vercel puts the project's
-            // node_modules/.bin first on PATH, where an older LPM may be.
+            // node_modules/.bin first on PATH, where an older LPM may be,
+            // and restores node_modules from its cache before installing.
+            let lpm = "\"$(npm prefix -g)/bin/lpm\"";
+            let install_command = format!("npm install -g @lpm-registry/cli && {lpm} install");
             let build_command = format!(
-                "npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
+                "{lpm} env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
             );
             let other_builds = match requested_env {
                 None => "Preview builds pull the env named preview, and each custom environment's builds the env named after it; each needs a policy of its own with its ID set in that environment. Preview's takes --vercel-env=preview --allow-preview --env=preview. Every push to any branch builds a preview, so give that policy only envs such builds may read.".to_owned(),
@@ -503,12 +506,15 @@ pub(crate) fn run_ci_platform(
             (
                 "Vercel OIDC Setup",
                 "vercel.json",
-                serde_json::to_string_pretty(&serde_json::json!({ "buildCommand": build_command }))?,
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "installCommand": install_command,
+                    "buildCommand": build_command,
+                }))?,
                 format!(
                     "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env={env_mode}"
                 ),
                 format!(
-                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables."
+                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables. To install private @lpm.dev packages, add a read policy for this project under Settings, Tokens on lpm.dev and set LPM_OIDC_READ_POLICY_ID to its ID in the project's environment variables."
                 ),
             )
         }

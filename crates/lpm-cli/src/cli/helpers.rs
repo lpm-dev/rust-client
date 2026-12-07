@@ -406,6 +406,29 @@ pub(super) fn adds_no_secrets_to_the_lpm_home(cmd: &Commands) -> bool {
     }
 }
 
+/// Whether `cmd` may exchange the CI job's OIDC identity for a read token:
+/// every command but the ones that publish, change what a version says, or
+/// exchange or sign in on purpose. A 404 while publishing a package that
+/// doesn't exist yet mustn't cost an exchange, and `lpm env pull --oidc`
+/// and `lpm setup ci npmrc --oidc` run their own.
+pub(super) fn command_may_exchange_for_reads(cmd: &Commands) -> bool {
+    !matches!(
+        cmd,
+        Commands::Publish(_)
+            | Commands::Unpublish(_)
+            | Commands::Deprecate(_)
+            | Commands::Undeprecate(_)
+            | Commands::Version(_)
+            | Commands::Release(_)
+            | Commands::Stage(_)
+            | Commands::Env(_)
+            | Commands::Setup(_)
+            | Commands::Login(_)
+            | Commands::Logout(_)
+            | Commands::TokenRotate(_)
+    )
+}
+
 pub(super) fn command_needs_global_state(cmd: &Commands) -> bool {
     match cmd {
         // `install -g` (the actual install pipeline is wired; the

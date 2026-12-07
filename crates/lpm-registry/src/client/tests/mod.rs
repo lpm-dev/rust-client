@@ -75,6 +75,7 @@ fn slow_session_refresh() -> wiremock::Mock {
 mod api;
 mod body;
 mod cache;
+mod ci_read;
 mod firewall;
 mod history_reuse;
 mod http_tls;

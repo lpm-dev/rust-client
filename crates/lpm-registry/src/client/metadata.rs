@@ -1408,10 +1408,38 @@ impl RegistryClient {
             }
         }
         if !missing.is_empty() {
+            let sent_bearer = self.current_bearer(AuthPosture::PackageRead)?.is_some();
             metadata.extend(
                 self.batch_metadata_inner(&missing, false, &[], false, &[], None)
                     .await?,
             );
+            // LPM.dev leaves out of a batch the packages it won't show this
+            // caller. A job that asked with no credential may exchange its
+            // OIDC identity for one then, or take the one another task got
+            // meanwhile, and ask once more; a caller that sent one, which the
+            // batch's own recovery has already refreshed if it could, keeps
+            // what it got.
+            let omitted: Vec<String> = missing
+                .into_iter()
+                .filter(|name| name.starts_with("@lpm.dev/") && !metadata.contains_key(name))
+                .collect();
+            if !omitted.is_empty()
+                && !sent_bearer
+                && self
+                    .obtain_ci_read_token(None, super::transport::PackageRefusal::Package)
+                    .await
+            {
+                // A second batch that fails leaves the first one's answers.
+                match self
+                    .batch_metadata_inner(&omitted, false, &[], false, &[], None)
+                    .await
+                {
+                    Ok(more) => metadata.extend(more),
+                    Err(error) => {
+                        tracing::debug!("batch metadata retry after an exchange failed: {error}");
+                    }
+                }
+            }
         }
         Ok(metadata)
     }
@@ -1818,7 +1846,11 @@ impl RegistryClient {
         name: &PackageName,
     ) -> Result<PackageMetadata, LpmError> {
         let bearer = self.current_bearer(AuthPosture::PackageRead)?;
-        self.recover_package_read_session(bearer.as_deref()).await?;
+        self.recover_package_read_session(
+            bearer.as_deref(),
+            super::transport::PackageRefusal::Package,
+        )
+        .await?;
         self.refetch_package_metadata(name).await
     }
 
