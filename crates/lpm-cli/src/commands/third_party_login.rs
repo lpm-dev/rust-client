@@ -234,8 +234,12 @@ async fn describe_vercel_token(
         .await
         .map_err(|error| match error {
             crate::vercel::ApiError::Unreachable(message) => LpmError::Network(message),
-            crate::vercel::ApiError::Refused(reason) => {
+            crate::vercel::ApiError::Refused(reason)
+            | crate::vercel::ApiError::NotFound(reason) => {
                 LpmError::Forbidden(format!("Vercel refused the token: {reason}"))
+            }
+            crate::vercel::ApiError::Failed(reason) => {
+                LpmError::Network(format!("Vercel's answer couldn't be used: {reason}"))
             }
         })
 }

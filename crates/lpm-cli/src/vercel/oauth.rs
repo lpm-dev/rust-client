@@ -293,7 +293,7 @@ fn oauth_error(status: reqwest::StatusCode, body: &serde_json::Value) -> String 
     match (body["error"].as_str(), body["error_description"].as_str()) {
         (Some(code), Some(description)) => format!("{code}: {description}"),
         (Some(code), None) => code.to_owned(),
-        _ => super::refusal(status, body),
+        _ => super::refusal(status, body, &[]),
     }
 }
 

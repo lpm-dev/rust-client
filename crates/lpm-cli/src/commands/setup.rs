@@ -26,6 +26,7 @@ pub(crate) fn ci_target_parser() -> clap::builder::PossibleValuesParser {
         PossibleValue::new("npmrc"),
         PossibleValue::new("github-actions").aliases(["github", "gha"]),
         PossibleValue::new("gitlab").alias("gitlab-ci"),
+        PossibleValue::new("vercel"),
     ])
 }
 
@@ -33,6 +34,7 @@ pub(crate) fn ci_target_parser() -> clap::builder::PossibleValuesParser {
 pub(crate) enum CiWorkflowTarget {
     GithubActions,
     Gitlab,
+    Vercel,
 }
 
 impl CiWorkflowTarget {
@@ -40,6 +42,7 @@ impl CiWorkflowTarget {
         match self {
             Self::GithubActions => "github-actions",
             Self::Gitlab => "gitlab",
+            Self::Vercel => "vercel",
         }
     }
 }
@@ -59,8 +62,9 @@ impl CiSetupTarget {
                 Ok(Self::Workflow(CiWorkflowTarget::GithubActions))
             }
             "gitlab" | "gitlab-ci" => Ok(Self::Workflow(CiWorkflowTarget::Gitlab)),
+            "vercel" => Ok(Self::Workflow(CiWorkflowTarget::Vercel)),
             other => Err(LpmError::Internal(format!(
-                "unknown CI setup target: '{other}'. Available: npmrc, github-actions, gitlab"
+                "unknown CI setup target: '{other}'. Available: npmrc, github-actions, gitlab, vercel"
             ))),
         }
     }
@@ -82,7 +86,7 @@ pub(crate) fn validate_ci_flags(
     match target {
         CiSetupTarget::Npmrc if env_requested => Err(LpmError::Usage {
             kind: UsageKind::ArgumentConflict,
-            message: "`--env` does not apply to `lpm setup ci npmrc`. Use `--env` only with github-actions or gitlab."
+            message: "`--env` does not apply to `lpm setup ci npmrc`. Use `--env` only with github-actions, gitlab or vercel."
                 .into(),
         }),
         CiSetupTarget::Workflow(_) => {
@@ -396,12 +400,27 @@ fn replace_generated_block(
     }
 }
 
+/// The deployment environment of the Vercel build that runs a command, as
+/// the build's shell expands it: `production`, `preview`, or a custom
+/// environment's name.
+const VERCEL_TARGET_ENV: &str = "$VERCEL_TARGET_ENV";
+
+/// [`VERCEL_TARGET_ENV`] as the build command passes it: a build without
+/// it stops, rather than pulling the registry's default env.
+const REQUIRED_VERCEL_TARGET_ENV: &str =
+    "\"${VERCEL_TARGET_ENV:?expose system environment variables to builds, or pass --env}\"";
+
+/// Prints the workflow that pulls an env through OIDC on `platform`, and the
+/// commands that authorize it. `requested_env` is the `--env` given; without
+/// one, a Vercel build pulls the env its deployment environment is named
+/// after, and the others pull production.
 pub(crate) fn run_ci_platform(
     platform: CiWorkflowTarget,
     project_dir: &Path,
-    env_mode: &str,
+    requested_env: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let env_mode = requested_env.unwrap_or(DEFAULT_CI_ENVIRONMENT);
     debug_assert!(
         lpm_env::resolver::validate_env_name(env_mode).is_ok(),
         "the parser checks `--env`, and the default is a valid name"
@@ -447,7 +466,7 @@ pub(crate) fn run_ci_platform(
                     "lpm env oidc allow --allow-server-decryption --provider=github --repo=<owner/repo> \
              --workflow=.github/workflows/deploy.yml --branch=main --env={env_mode}"
                 ),
-                "Store the policy ID returned by `lpm env oidc allow` as the LPM_OIDC_POLICY_ID repository variable.",
+                "Store the policy ID returned by `lpm env oidc allow` as the LPM_OIDC_POLICY_ID repository variable.".to_string(),
             )
         }
         CiWorkflowTarget::Gitlab => (
@@ -466,14 +485,43 @@ pub(crate) fn run_ci_platform(
             format!(
                 "lpm env oidc allow --allow-server-decryption --provider=gitlab --project-id=<numeric-project-id> --branch=main --env={env_mode}"
             ),
-            "Store the policy ID returned by `lpm env oidc allow` as an LPM_OIDC_POLICY_ID CI/CD variable. Mark it protected only when every allowed ref is protected.",
+            "Store the policy ID returned by `lpm env oidc allow` as an LPM_OIDC_POLICY_ID CI/CD variable. Mark it protected only when every allowed ref is protected.".to_string(),
         ),
+        CiWorkflowTarget::Vercel => {
+            let pulled_env = requested_env.unwrap_or(REQUIRED_VERCEL_TARGET_ENV);
+            // The global install's own binary: Vercel puts the project's
+            // node_modules/.bin first on PATH, where an older LPM may be.
+            let build_command = format!(
+                "npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
+            );
+            let other_builds = match requested_env {
+                None => "Preview builds pull the env named preview, and each custom environment's builds the env named after it; each needs a policy of its own with its ID set in that environment. Preview's takes --vercel-env=preview --allow-preview --env=preview. Every push to any branch builds a preview, so give that policy only envs such builds may read.".to_owned(),
+                Some(env) => format!(
+                    "This build command pulls the env {env} in every deployment environment, so a preview build would need a policy that lets preview builds read {env}. Every push to any branch builds a preview: allow that only if {env} holds nothing more than such builds may read, or leave out --env so each environment pulls the env named after it."
+                ),
+            };
+            (
+                "Vercel OIDC Setup",
+                "vercel.json",
+                serde_json::to_string_pretty(&serde_json::json!({ "buildCommand": build_command }))?,
+                format!(
+                    "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env={env_mode}"
+                ),
+                format!(
+                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables."
+                ),
+            )
+        }
     };
     if json_output {
+        let environment = match (platform, requested_env) {
+            (CiWorkflowTarget::Vercel, None) => VERCEL_TARGET_ENV,
+            _ => env_mode,
+        };
         let json = serde_json::json!({
             "success": true,
             "platform": platform.canonical_name(),
-            "environment": env_mode,
+            "environment": environment,
             "workflow_path": workflow_path,
             "workflow": workflow,
             "authorization_command": authorization_command,

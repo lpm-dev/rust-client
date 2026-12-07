@@ -2409,6 +2409,48 @@ impl MockRegistry {
         self
     }
 
+    /// Mount a personal Vercel OIDC policy enable that answers only the exact
+    /// policy the registry's strict schema takes for `subject`: no branches,
+    /// workflows or events, and forks allowed only for preview builds.
+    pub async fn with_vercel_oidc_policy_create(
+        &self,
+        bearer_token: &str,
+        vault_id: &str,
+        subject: &str,
+        envs: &[&str],
+    ) -> &Self {
+        let expected_policy = serde_json::json!({
+            "vaultId": vault_id,
+            "provider": "vercel",
+            "subject": subject,
+            "allowedBranches": [],
+            "allowedEnvironments": envs,
+            "allowedWorkflows": [],
+            "allowedEvents": [],
+            "allowForks": subject.ends_with(":environment:preview"),
+        });
+        Mock::given(method("POST"))
+            .and(path("/api/vault/oidc/escrow"))
+            .and(header("authorization", format!("Bearer {bearer_token}")))
+            .and(move |request: &wiremock::Request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body).is_ok_and(|body| {
+                    body["vaultId"] == expected_policy["vaultId"]
+                        && body["expectedPrincipalId"] == "account-1"
+                        && body["policy"] == expected_policy
+                })
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "ok",
+                "policyId": TEST_OIDC_POLICY_ID,
+                "provider": "vercel",
+                "subject": subject,
+            })))
+            .expect(1)
+            .mount(self.server())
+            .await;
+        self
+    }
+
     /// Mount an OIDC policy list endpoint.
     pub async fn with_oidc_policy_list(
         &self,

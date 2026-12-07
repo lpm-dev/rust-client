@@ -457,11 +457,12 @@ pub(crate) enum StageCommands {
 pub(crate) enum SetupAction {
     /// Generate `.npmrc` for CI/CD.
     Ci {
-        /// Setup target: npmrc, github-actions, gitlab.
+        /// Setup target: npmrc, github-actions, gitlab, vercel.
         #[arg(required = true, value_parser = crate::commands::setup::ci_target_parser())]
         target: Option<String>,
 
-        /// Environment name for workflow snippets (default: production).
+        /// Environment name for workflow snippets (default: production; for
+        /// vercel, each build's own deployment environment).
         #[arg(long, value_parser = crate::commands::setup::parse_ci_environment)]
         env: Option<String>,
 

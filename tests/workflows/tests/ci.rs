@@ -336,7 +336,7 @@ fn ci_setup_unknown_platform_under_json_emits_error_envelope_on_stdout() {
     assert_eq!(envelope["kind"], serde_json::json!("invalid_value"));
     assert_eq!(
         envelope["valid_values"],
-        serde_json::json!(["npmrc", "github-actions", "gitlab"]),
+        serde_json::json!(["npmrc", "github-actions", "gitlab", "vercel"]),
         "error must list valid platforms, got: {envelope}",
     );
 }
@@ -465,6 +465,99 @@ fn ci_setup_workflow_flag_rejection_under_json_emits_stable_error() {
     insta::assert_json_snapshot!("setup_ci_workflow_rejects_oidc_json", envelope);
 }
 
+// ─── setup ci vercel ──────────────────────────────────────────────────
+
+#[test]
+fn ci_setup_vercel_pulls_each_deployment_environment_s_own_env_in_the_build_command() {
+    let project = TempProject::empty(r#"{"name":"ci-vercel","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["setup", "ci", "vercel"])
+        .output()
+        .expect("failed to run lpm setup ci vercel");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "lpm setup ci vercel failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(stdout.contains("vercel.json"), "{stdout}");
+    assert!(
+        stdout.contains(
+            r#"npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" env pull --oidc"#
+        ),
+        "the build command must run the LPM it just installed, not one in node_modules/.bin: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#"--env=\"${VERCEL_TARGET_ENV:?"#),
+        "a build without VERCEL_TARGET_ENV must stop rather than pull the default env: {stdout}"
+    );
+    assert!(
+        !stdout.contains("LPM_INSTALL_VERSION"),
+        "a pinned version stops installing once the installer's floor passes it: {stdout}"
+    );
+    assert!(
+        stdout.contains("--provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env=production"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("--vercel-env=preview --allow-preview --env=preview")
+            && stdout.contains("Every push to any branch builds a preview"),
+        "preview builds need their own policy and a warning: {stdout}"
+    );
+    assert!(!project.path().join("vercel.json").exists());
+}
+
+#[test]
+fn ci_setup_vercel_json_names_vercel_json_and_pulls_each_build_s_own_env() {
+    let project = TempProject::empty(r#"{"name":"ci-vercel-json","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["setup", "ci", "vercel", "--json"])
+        .output()
+        .expect("failed to run lpm setup ci vercel --json");
+
+    assert!(output.status.success());
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("setup ci vercel must emit JSON");
+    assert_eq!(envelope["platform"], "vercel");
+    assert_eq!(envelope["workflow_path"], "vercel.json");
+    let workflow: serde_json::Value = serde_json::from_str(envelope["workflow"].as_str().unwrap())
+        .expect("the workflow is a vercel.json document");
+    assert!(
+        workflow["buildCommand"]
+            .as_str()
+            .is_some_and(|command| command.contains("--env=\"${VERCEL_TARGET_ENV:?")),
+        "{workflow}"
+    );
+    assert_eq!(envelope["environment"], "$VERCEL_TARGET_ENV");
+    insta::assert_json_snapshot!("setup_ci_vercel_json", envelope);
+}
+
+#[test]
+fn ci_setup_vercel_with_an_explicit_env_never_suggests_giving_preview_builds_that_env() {
+    let project = TempProject::empty(r#"{"name":"ci-vercel-env","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["setup", "ci", "vercel", "--env=production", "--json"])
+        .output()
+        .expect("failed to run lpm setup ci vercel --env=production");
+
+    assert!(output.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let instruction = envelope["policy_instruction"].as_str().unwrap();
+    assert!(
+        !instruction.contains("--allow-preview --env=production"),
+        "{instruction}"
+    );
+    assert!(
+        instruction.contains("pulls the env production in every deployment environment"),
+        "{instruction}"
+    );
+    assert_eq!(envelope["environment"], "production");
+}
+
 #[test]
 fn ci_setup_without_platform_arg_fails_with_usage_message() {
     let project = TempProject::empty(r#"{"name":"ci","version":"1.0.0"}"#);
@@ -511,7 +604,7 @@ fn ci_without_lockfile_fails_as_frozen_install() {
 #[test]
 fn ci_setup_workflows_emit_structured_json() {
     let project = TempProject::empty(r#"{"name":"ci-json"}"#);
-    for target in ["github-actions", "gha", "gitlab", "gitlab-ci"] {
+    for target in ["github-actions", "gha", "gitlab", "gitlab-ci", "vercel"] {
         let output = lpm(&project)
             .args(["setup", "ci", target, "--env=preview", "--json"])
             .output()
@@ -546,7 +639,7 @@ fn ci_setup_workflows_emit_structured_json() {
 #[test]
 fn ci_setup_rejects_shell_active_environment_names() {
     let project = TempProject::empty(r#"{"name":"ci-input"}"#);
-    for target in ["github-actions", "gitlab"] {
+    for target in ["github-actions", "gitlab", "vercel"] {
         for environment in [
             "production;printf injected",
             "$(id)",
