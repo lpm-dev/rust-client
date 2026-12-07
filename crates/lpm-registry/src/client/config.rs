@@ -510,6 +510,7 @@ impl RegistryClient {
             allow_insecure: false,
             session: None,
             package_read_recovery: Arc::new(tokio::sync::Mutex::new(false)),
+            ci_read: None,
             registry_signing_keys_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             base_url_origin,
             npm_registry_url_origin,
@@ -1063,6 +1064,18 @@ impl RegistryClient {
         self
     }
 
+    /// Lets a package read that is refused while there is no credential
+    /// exchange the CI job's OIDC identity, through `exchange`, for a read
+    /// token from this client's registry. Every clone shares the one
+    /// exchange, and the token is sent only to that registry.
+    pub fn with_ci_read_exchange(mut self, exchange: super::CiReadExchange) -> Self {
+        self.ci_read = Some(Arc::new(super::ci_read::CiReadCredential::new(
+            self.base_url.clone(),
+            exchange,
+        )));
+        self
+    }
+
     /// Replace session-backed authentication with an explicit bearer token.
     ///
     /// Use this for short-lived credentials minted by an OIDC exchange. An
@@ -1198,6 +1211,7 @@ impl RegistryClient {
             allow_insecure: self.allow_insecure,
             session: self.session.clone(),
             package_read_recovery: Arc::clone(&self.package_read_recovery),
+            ci_read: self.ci_read.clone(),
             registry_signing_keys_cache: Arc::clone(&self.registry_signing_keys_cache),
             base_url_origin: self.base_url_origin.clone(),
             npm_registry_url_origin: self.npm_registry_url_origin.clone(),

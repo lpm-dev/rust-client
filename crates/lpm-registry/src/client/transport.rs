@@ -505,11 +505,49 @@ impl RegistryClient {
         {
             return Ok(Some(b));
         }
-        Ok(self
+        if let Some(token) = self
             .token
             .as_ref()
             .map(|s| s.expose_secret().to_string())
-            .filter(|s| !s.is_empty()))
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(token));
+        }
+        Ok(self.ci_read_token(posture))
+    }
+
+    /// The read token the CI job's OIDC identity was exchanged for, for a
+    /// request to the registry it came from that a read token can make.
+    fn ci_read_token(&self, posture: AuthPosture) -> Option<String> {
+        if posture == AuthPosture::SessionRequired {
+            return None;
+        }
+        self.ci_read
+            .as_ref()
+            .filter(|credential| credential.serves(&self.base_url))
+            .and_then(|credential| credential.token())
+    }
+
+    /// Exchanges the CI job's OIDC identity for a read token, for a caller
+    /// that needs one before any read is refused, as the npm firewall's
+    /// checks do. Whether this client now sends one; never when it has a
+    /// credential of its own.
+    pub async fn obtain_ci_read_token_for_reads(&self) -> Result<bool, LpmError> {
+        if self.has_bearer_for_posture(AuthPosture::AuthRequired)? {
+            return Ok(false);
+        }
+        Ok(self.obtain_ci_read_token(None).await)
+    }
+
+    /// Exchanges the CI job's OIDC identity for a read token, when a package
+    /// read was refused with no credential at all. Whether one is now at hand.
+    async fn obtain_ci_read_token(&self, rejected_bearer: Option<&str>) -> bool {
+        match &self.ci_read {
+            Some(credential) if rejected_bearer.is_none() && credential.serves(&self.base_url) => {
+                credential.obtain().await
+            }
+            _ => false,
+        }
     }
 
     pub(super) async fn recover_package_read_session(
@@ -517,7 +555,7 @@ impl RegistryClient {
         rejected_bearer: Option<&str>,
     ) -> Result<bool, LpmError> {
         let Some(session) = &self.session else {
-            return Ok(false);
+            return Ok(self.obtain_ci_read_token(rejected_bearer).await);
         };
         let mut attempted = self.package_read_recovery.lock().await;
         if self.current_bearer(AuthPosture::PackageRead)?.as_deref() != rejected_bearer {
@@ -530,7 +568,8 @@ impl RegistryClient {
             .current_source()?
             .is_some_and(|source| source.refresh_policy() == RefreshPolicy::IfRefreshable)
         {
-            return Ok(false);
+            drop(attempted);
+            return Ok(self.obtain_ci_read_token(rejected_bearer).await);
         }
         *attempted = true;
         match session.refresh_now().await {

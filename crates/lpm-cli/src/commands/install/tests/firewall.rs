@@ -205,7 +205,11 @@ async fn enforce_firewall_preflight_exchanges_ci_oidc_token_when_no_bearer_exist
         ("LPM_TOKEN", None),
     ]);
     let server = MockServer::start().await;
-    let client = Arc::new(lpm_registry::RegistryClient::new().with_base_url(server.uri()));
+    let client = {
+        let base = lpm_registry::RegistryClient::new().with_base_url(server.uri());
+        let exchange = crate::oidc::package_read_exchange(&base, true);
+        Arc::new(base.with_ci_read_exchange(exchange))
+    };
 
     Mock::given(method("POST"))
         .and(path("/api/registry/-/token/oidc"))
@@ -335,7 +339,11 @@ async fn chunked_enforce_firewall_preflight_exchanges_ci_oidc_token_once() {
         ("LPM_TOKEN", None),
     ]);
     let server = MockServer::start().await;
-    let client = Arc::new(lpm_registry::RegistryClient::new().with_base_url(server.uri()));
+    let client = {
+        let base = lpm_registry::RegistryClient::new().with_base_url(server.uri());
+        let exchange = crate::oidc::package_read_exchange(&base, true);
+        Arc::new(base.with_ci_read_exchange(exchange))
+    };
 
     Mock::given(method("POST"))
         .and(path("/api/registry/-/token/oidc"))

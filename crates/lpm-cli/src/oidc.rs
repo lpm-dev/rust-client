@@ -8,7 +8,9 @@
 //!   the canonical pre-supplied bypass; `LPM_GITLAB_OIDC_TOKEN` is kept as a
 //!   legacy alias. `lpm env pull --oidc` also takes a Vercel build's token
 //!   (`VERCEL_OIDC_TOKEN_FILE`, then `VERCEL_OIDC_TOKEN`), re-issued for
-//!   LPM's audience by Vercel first.
+//!   LPM's audience by Vercel first, and so do package reads once
+//!   `LPM_OIDC_READ_POLICY_ID` names the read policy to send it through.
+//!   Publishing never takes one.
 //! - **Sigstore provenance** (audience `sigstore`) — used by
 //!   `lpm publish --provenance`. Accepts `SIGSTORE_ID_TOKEN` (canonical) and
 //!   `LPM_GITLAB_OIDC_TOKEN` (legacy alias) on GitLab. `LPM_OIDC_TOKEN` is
@@ -30,6 +32,53 @@ const REGISTRY_OIDC_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// The audience LPM's exchanges verify.
 const LPM_OIDC_AUDIENCE: &str = "https://lpm.dev";
+
+/// Names the read policy a Vercel build's package reads exchange its token
+/// through. GitHub and GitLab tokens name the job's actor instead.
+pub(crate) const READ_POLICY_ID_ENV: &str = "LPM_OIDC_READ_POLICY_ID";
+
+/// The path of the registry's OIDC exchange.
+const REGISTRY_OIDC_EXCHANGE_PATH: &str = "/api/registry/-/token/oidc";
+
+/// `value` as a server-issued policy ID: a version 4 UUID, lowercased.
+pub(crate) fn normalize_policy_id(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+        || bytes[14] != b'4'
+        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+    {
+        return None;
+    }
+    if bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| !matches!(index, 8 | 13 | 18 | 23) && !byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// The read policy `LPM_OIDC_READ_POLICY_ID` names, if it's set.
+fn read_policy_id() -> Result<Option<String>, LpmError> {
+    let value = match std::env::var(READ_POLICY_ID_ENV) {
+        Ok(value) if value.trim().is_empty() => return Ok(None),
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => String::new(),
+    };
+    normalize_policy_id(&value).map(Some).ok_or_else(|| {
+        LpmError::Oidc(format!(
+            "{READ_POLICY_ID_ENV} must be the ID lpm.dev shows for the read policy under \
+             Settings, Tokens: a UUID"
+        ))
+    })
+}
 
 /// Result of an OIDC token exchange against the LPM registry.
 #[derive(Debug, Clone)]
@@ -330,6 +379,15 @@ pub fn registry_exchange_jwt_available() -> bool {
         || nonblank_env("LPM_GITLAB_OIDC_TOKEN").is_some()
 }
 
+/// Cheap synchronous gate for a registry read exchange: what
+/// [`registry_exchange_jwt_available`] counts, or a Vercel build's token with
+/// a read policy named to send it through. A Vercel build without one keeps
+/// the sign-in error it gets today.
+pub fn registry_read_exchange_available() -> bool {
+    registry_exchange_jwt_available()
+        || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some())
+}
+
 /// Resolve a JWT for registry-side OIDC exchange (audience `https://lpm.dev`).
 ///
 /// Precedence:
@@ -509,17 +567,21 @@ fn vercel_oidc_exchange_url() -> Result<(reqwest::Url, bool), LpmError> {
 }
 
 /// Whether the request to `exchange_url` may carry a Vercel build's
-/// re-issued token: exactly `https://lpm.dev/api/vault/oidc`, or in a test
-/// build given a Vercel stand-in, that path on a loopback IP. The check is
-/// on the URL the request is sent to, not the registry it was built from: a
-/// project's configuration can name the registry, and a preview of a
-/// fork's pull request must not be able to send the token anywhere it
-/// could be replayed from, including another route on LPM's own host.
+/// re-issued token: exactly `https://lpm.dev/api/vault/oidc`, or the
+/// registry's read exchange `https://lpm.dev/api/registry/-/token/oidc?scope=read`,
+/// or in a test build given a Vercel stand-in, those on a loopback IP. The
+/// check is on the URL the request is sent to, not the registry it was built
+/// from: a project's configuration can name the registry, and a preview of a
+/// fork's pull request must not be able to send the token anywhere it could
+/// be replayed from, including another route on LPM's own host.
 pub(crate) fn vercel_jwt_may_go_to(exchange_url: &reqwest::Url) -> bool {
-    if !exchange_url.username().is_empty()
+    let exchange = matches!(
+        (exchange_url.path(), exchange_url.query()),
+        (VAULT_OIDC_EXCHANGE_PATH, None) | (REGISTRY_OIDC_EXCHANGE_PATH, Some("scope=read"))
+    );
+    if !exchange
+        || !exchange_url.username().is_empty()
         || exchange_url.password().is_some()
-        || exchange_url.path() != VAULT_OIDC_EXCHANGE_PATH
-        || exchange_url.query().is_some()
         || exchange_url.fragment().is_some()
     {
         return false;
@@ -621,15 +683,79 @@ async fn fetch_vercel_lpm_jwt() -> Result<String, LpmError> {
         .ok_or_else(|| LpmError::Oidc("Vercel OIDC exchange response has no token".into()))
 }
 
-/// Exchange a CI OIDC token for an LPM session token, over a client with
-/// `tls`'s `.npmrc` TLS settings.
-pub async fn exchange_oidc_token(
+/// Exchanges the CI job's OIDC token for a short-lived LPM read token, over
+/// a client with `tls`'s `.npmrc` TLS settings. A Vercel build's token goes
+/// through the read policy `LPM_OIDC_READ_POLICY_ID` names.
+pub async fn exchange_read_oidc_token(
     tls: &lpm_registry::RegistryClient,
     registry_url: &str,
-    package_name: Option<&str>,
-    scope: &str,
 ) -> Result<OidcToken, LpmError> {
-    exchange_oidc_token_request(tls, registry_url, package_name, scope, None).await
+    let client = build_registry_oidc_exchange_client_with_timeout(
+        tls.tls_client_builder_for(registry_url).await?,
+        REGISTRY_OIDC_TIMEOUT,
+    )?;
+    exchange_read_oidc_token_with_client(&client, registry_url).await
+}
+
+/// The exchange a registry client runs when a package read is refused while
+/// the job has no credential: the job's OIDC token for a read token from
+/// `tls`'s registry. A failure is reported as a warning, outside `--json`,
+/// and the refused read's own error stands.
+pub fn package_read_exchange(
+    tls: &lpm_registry::RegistryClient,
+    json_output: bool,
+) -> lpm_registry::CiReadExchange {
+    let tls = std::sync::Arc::new(tls.clone_with_config());
+    std::sync::Arc::new(move || {
+        let tls = std::sync::Arc::clone(&tls);
+        Box::pin(async move {
+            let exchanged = exchange_read_oidc_token(&tls, tls.base_url()).await;
+            if let Err(error) = &exchanged
+                && !json_output
+            {
+                crate::output::warn(&format!(
+                    "LPM couldn't exchange this CI job's OIDC token for reading private packages: {error}"
+                ));
+            }
+            exchanged.map(|token| token.token)
+        })
+    })
+}
+
+async fn exchange_read_oidc_token_with_client(
+    client: &reqwest::Client,
+    registry_url: &str,
+) -> Result<OidcToken, LpmError> {
+    validate_registry_exchange_url(registry_url)?;
+    let read_policy_id = read_policy_id()?;
+    let url = registry_oidc_exchange_url(registry_url, "read");
+    let destination = reqwest::Url::parse(&url)
+        .map_err(|error| LpmError::Config(format!("OIDC registry URL is invalid: {error}")))?;
+    let jwt = if read_policy_id.is_some() {
+        resolve_lpm_jwt(Some(&destination)).await?
+    } else {
+        resolve_lpm_jwt(None).await.map_err(|error| {
+            if vercel_oidc_signal_present() && !registry_exchange_jwt_available() {
+                LpmError::Oidc(format!(
+                    "a Vercel build reads packages through a read policy: set \
+                     {READ_POLICY_ID_ENV} to the ID lpm.dev shows for it under Settings, Tokens"
+                ))
+            } else {
+                error
+            }
+        })?
+    };
+    send_registry_oidc_exchange(
+        client,
+        &url,
+        ExchangeRequest {
+            package_name: None,
+            publication_wait_timeout: None,
+            read_policy_id: read_policy_id.as_deref(),
+        },
+        &jwt,
+    )
+    .await
 }
 
 pub async fn exchange_publish_oidc_token(
@@ -662,12 +788,14 @@ pub(crate) async fn exchange_publish_oidc_token_with_client_and_jwt(
     publication_wait_timeout: Option<std::time::Duration>,
 ) -> Result<OidcToken, LpmError> {
     validate_registry_exchange_url(registry_url)?;
-    exchange_oidc_token_request_with_resolved_jwt(
+    send_registry_oidc_exchange(
         client,
-        registry_url,
-        Some(package_name),
-        "publish",
-        publication_wait_timeout,
+        &registry_oidc_exchange_url(registry_url, "publish"),
+        ExchangeRequest {
+            package_name: Some(package_name),
+            publication_wait_timeout,
+            read_policy_id: None,
+        },
         provider_jwt,
     )
     .await
@@ -734,53 +862,63 @@ async fn exchange_oidc_token_request_with_client(
     validate_registry_exchange_url(registry_url)?;
     let jwt = resolve_registry_exchange_jwt().await?;
 
-    exchange_oidc_token_request_with_resolved_jwt(
+    send_registry_oidc_exchange(
         client,
-        registry_url,
-        package_name,
-        scope,
-        publication_wait_timeout,
+        &registry_oidc_exchange_url(registry_url, scope),
+        ExchangeRequest {
+            package_name,
+            publication_wait_timeout,
+            read_policy_id: None,
+        },
         &jwt,
     )
     .await
 }
 
-async fn exchange_oidc_token_request_with_resolved_jwt(
-    client: &reqwest::Client,
-    registry_url: &str,
-    package_name: Option<&str>,
-    scope: &str,
+fn registry_oidc_exchange_url(registry_url: &str, scope: &str) -> String {
+    format!("{registry_url}{REGISTRY_OIDC_EXCHANGE_PATH}?scope={scope}")
+}
+
+/// What an exchange asks for besides the provider token.
+struct ExchangeRequest<'a> {
+    package_name: Option<&'a str>,
     publication_wait_timeout: Option<std::time::Duration>,
+    read_policy_id: Option<&'a str>,
+}
+
+async fn send_registry_oidc_exchange(
+    client: &reqwest::Client,
+    url: &str,
+    request: ExchangeRequest<'_>,
     provider_jwt: &str,
 ) -> Result<OidcToken, LpmError> {
-    let url = format!("{}/api/registry/-/token/oidc?scope={}", registry_url, scope);
     let mut body = serde_json::json!({ "token": provider_jwt });
-    if let Some(pkg) = package_name {
+    if let Some(pkg) = request.package_name {
         body["package"] = serde_json::json!(pkg);
     }
-    if let Some(timeout) = publication_wait_timeout {
+    if let Some(timeout) = request.publication_wait_timeout {
         body["publicationWaitTimeoutSeconds"] = serde_json::json!(timeout.as_secs());
     }
+    if let Some(policy_id) = request.read_policy_id {
+        body["policyId"] = serde_json::json!(policy_id);
+    }
 
-    let response = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            LpmError::Network(format!(
-                "OIDC exchange failed: {}",
-                lpm_http::display_error(&error)
-            ))
-        })?;
+    let response = client.post(url).json(&body).send().await.map_err(|error| {
+        LpmError::Network(format!(
+            "OIDC exchange failed: {}",
+            lpm_http::display_error(&error)
+        ))
+    })?;
 
     let status = response.status();
     let body = lpm_http::read_body_capped(response, REGISTRY_OIDC_RESPONSE_MAX_BYTES)
         .await
         .map_err(|error| crate::outbound_http::body_error("OIDC exchange response ", &error))?;
     if !status.is_success() {
-        return Err(LpmError::Registry(format!(
-            "OIDC exchange failed with HTTP {status}"
+        return Err(LpmError::Registry(exchange_refusal(
+            status,
+            &body,
+            provider_jwt,
         )));
     }
 
@@ -818,6 +956,35 @@ async fn exchange_oidc_token_request_with_resolved_jwt(
         expires_at,
         publication_status,
     })
+}
+
+/// The registry's refusal of an exchange: its status, its stable `code`, and
+/// its message, which names what to fix, such as a read policy that is
+/// turned off. Text that repeats the provider token is cut.
+fn exchange_refusal(status: reqwest::StatusCode, body: &[u8], provider_jwt: &str) -> String {
+    let answer: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    let code = answer
+        .as_ref()
+        .and_then(|answer| answer["code"].as_str())
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        });
+    let reason = crate::outbound_http::server_text(
+        &crate::outbound_http::refusal_reason(answer.as_ref(), body),
+        &[provider_jwt],
+    );
+    let mut message = format!("OIDC exchange failed with HTTP {status}");
+    if let Some(code) = code {
+        message.push_str(&format!(" ({code})"));
+    }
+    if !reason.is_empty() {
+        message.push_str(": ");
+        message.push_str(&reason);
+    }
+    message
 }
 
 pub(crate) fn validate_registry_exchange_url(registry_url: &str) -> Result<(), LpmError> {
@@ -893,7 +1060,7 @@ mod tests {
     use super::*;
     use crate::test_env::ScopedEnv;
     use std::ffi::OsString;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Env vars we touch across these tests. Cleared at the start of each scope
@@ -910,6 +1077,7 @@ mod tests {
         "VERCEL_OIDC_TOKEN",
         "VERCEL_OIDC_TOKEN_FILE",
         VERCEL_OIDC_TEST_URL_ENV,
+        READ_POLICY_ID_ENV,
     ];
 
     fn scoped(set: &[(&'static str, &str)]) -> ScopedEnv {
@@ -1615,13 +1783,16 @@ mod tests {
         assert!(jti.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
+    const READ_POLICY: &str = "0b9f6c1e-3d2a-4c8b-9e7f-5a6b7c8d9e0f";
+
     #[tokio::test]
-    async fn registry_reads_and_publishing_never_use_a_vercel_build_token() {
+    async fn publishing_never_uses_a_vercel_build_token_even_with_a_read_policy() {
         let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
         let exchange_url = format!("{}/~token", server.uri());
         let _env = scoped(&[
             ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
             (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            (READ_POLICY_ID_ENV, READ_POLICY),
         ]);
 
         assert!(!registry_exchange_jwt_available());
@@ -1638,6 +1809,164 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error}").contains("no OIDC signal"), "{error}");
         assert!(sent_bodies(&server).await.is_empty());
+    }
+
+    async fn registry_exchange_answering(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .and(query_param("scope", "read"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn read_exchange(registry: &str) -> Result<OidcToken, LpmError> {
+        let client = build_registry_oidc_exchange_client(lpm_http::client_builder()).unwrap();
+        exchange_read_oidc_token_with_client(&client, registry).await
+    }
+
+    #[tokio::test]
+    async fn a_vercel_build_reads_packages_through_the_read_policy_it_names() {
+        let vercel = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", vercel.uri());
+        let registry = registry_exchange_answering(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "token": "lpm-read-token",
+                "scope": "read",
+                "expiresAt": "2030-01-01T00:00:00Z",
+            }),
+        ))
+        .await;
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            (READ_POLICY_ID_ENV, &READ_POLICY.to_uppercase()),
+        ]);
+
+        assert!(registry_read_exchange_available());
+        let token = read_exchange(&registry.uri()).await.unwrap();
+
+        assert_eq!(token.token, "lpm-read-token");
+        let [body] = sent_bodies(&registry).await.try_into().unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "token": "lpm-audience-jwt", "policyId": READ_POLICY })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vercel_build_without_a_read_policy_is_told_to_name_one_and_asks_nobody() {
+        let vercel = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", vercel.uri());
+        let registry = registry_exchange_answering(ResponseTemplate::new(500)).await;
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+        ]);
+
+        assert!(!registry_read_exchange_available());
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(READ_POLICY_ID_ENV), "{error}");
+        assert!(sent_bodies(&vercel).await.is_empty());
+        assert!(sent_bodies(&registry).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_policy_id_that_isnt_a_uuid_is_refused_before_anything_is_sent() {
+        let vercel = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", vercel.uri());
+        let registry = registry_exchange_answering(ResponseTemplate::new(500)).await;
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            (READ_POLICY_ID_ENV, "policy-1"),
+        ]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("must be the ID lpm.dev shows"), "{error}");
+        assert!(sent_bodies(&vercel).await.is_empty());
+        assert!(sent_bodies(&registry).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_github_job_s_read_exchange_names_no_read_policy_unless_one_is_set() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+        )
+        .await;
+        {
+            let _env = scoped(&[("LPM_OIDC_TOKEN", "explicit-jwt")]);
+            read_exchange(&registry.uri()).await.unwrap();
+        }
+        {
+            let _env = scoped(&[
+                ("LPM_OIDC_TOKEN", "explicit-jwt"),
+                (READ_POLICY_ID_ENV, READ_POLICY),
+            ]);
+            read_exchange(&registry.uri()).await.unwrap();
+        }
+
+        assert_eq!(
+            sent_bodies(&registry).await,
+            [
+                serde_json::json!({ "token": "explicit-jwt" }),
+                serde_json::json!({ "token": "explicit-jwt", "policyId": READ_POLICY }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_registry_s_refusal_reaches_the_user_with_its_code_and_without_the_token() {
+        let registry = registry_exchange_answering(ResponseTemplate::new(403).set_body_json(
+            serde_json::json!({
+                "code": "OIDC_READ_POLICY_DISABLED",
+                "error": "The read policy for acme/web is turned off. Save it again under Settings, Tokens. explicit-jwt",
+            }),
+        ))
+        .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "explicit-jwt")]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("HTTP 403 Forbidden (OIDC_READ_POLICY_DISABLED)")
+                && error.contains("is turned off. Save it again under Settings, Tokens."),
+            "{error}"
+        );
+        assert!(!error.contains("explicit-jwt"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_code_that_could_move_a_terminal_is_left_out_of_the_refusal() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({ "code": "BAD\u{1b}[2J", "error": "refused" })),
+        )
+        .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "explicit-jwt")]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            error,
+            "registry error: OIDC exchange failed with HTTP 403 Forbidden: refused"
+        );
     }
 
     #[tokio::test]
@@ -1979,6 +2308,7 @@ mod tests {
         for allowed in [
             "https://lpm.dev/api/vault/oidc",
             "https://LPM.dev/api/vault/oidc",
+            "https://lpm.dev/api/registry/-/token/oidc?scope=read",
         ] {
             assert!(check(allowed), "{allowed}");
         }
@@ -1999,6 +2329,12 @@ mod tests {
             "https://lpm.dev/api/vault/oidc#x",
             "https://lpm.dev/",
             "https://registry.example.com/api/vault/oidc",
+            "https://lpm.dev/api/registry/-/token/oidc",
+            "https://lpm.dev/api/registry/-/token/oidc?scope=publish",
+            "https://lpm.dev/api/registry/-/token/oidc?scope=read&package=x",
+            "https://lpm.dev/api/registry/-/token/oidc?scope=read#x",
+            "https://lpm.dev/api/vault/oidc?scope=read",
+            "https://registry.example.com/api/registry/-/token/oidc?scope=read",
             // Loopback only with a Vercel stand-in.
             "http://127.0.0.1:4873/api/vault/oidc",
         ] {

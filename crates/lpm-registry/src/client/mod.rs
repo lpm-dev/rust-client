@@ -26,6 +26,7 @@ mod auth;
 mod body;
 pub use self::body::json_error_without_values;
 mod cache;
+mod ci_read;
 mod config;
 mod error_body;
 pub use self::error_body::{registry_error_message, registry_text_without_secrets};
@@ -54,6 +55,7 @@ pub use self::cache::{
     CachedPlatformMetadata, CachedPlatformVersion, CachedVersionManifestSummary,
     ensure_private_metadata_cache_dir, set_metadata_cache_validation_time,
 };
+pub use self::ci_read::CiReadExchange;
 pub use self::firewall::{
     NpmFirewallAction, NpmFirewallBatchPackage, NpmFirewallBatchResponse,
     NpmFirewallCacheDirective, NpmFirewallClientTiming, NpmFirewallDecision,

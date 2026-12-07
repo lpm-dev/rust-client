@@ -621,6 +621,58 @@ async fn publish_sends_the_tarball_inline_to_an_lpm_dev_registry_without_uploads
 }
 
 #[tokio::test]
+async fn publish_in_a_vercel_build_uses_its_token_and_never_asks_vercel() {
+    let mock = MockRegistry::start().await;
+    mock.with_publish_endpoint().await;
+    mock.with_whoami("testuser", "test@example.com").await;
+    without_tarball_uploads(&mock).await;
+    let vercel = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "token": "lpm-audience-jwt", "expiry": 1_900_000_000 }),
+        ))
+        .expect(0)
+        .mount(&vercel)
+        .await;
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.vercel-build","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("CI", "1")
+        .env("VERCEL", "1")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env(
+            "LPM_OIDC_READ_POLICY_ID",
+            "0b9f6c1e-3d2a-4c8b-9e7f-5a6b7c8d9e0f",
+        )
+        .env("LPM_TOKEN", "test-token-123")
+        .args(["publish", "--yes", "--lpm"])
+        .output()
+        .expect("run publish");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = mock.server().received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.url.path() == "/api/registry/-/token/oidc"),
+        "publish must not exchange a Vercel build's token"
+    );
+    lpm_publish_request(&requests);
+    vercel.verify().await;
+}
+
+#[tokio::test]
 async fn publish_refuses_a_tarball_too_large_inline_for_an_lpm_dev_registry_without_uploads() {
     // 80 MiB of tarball is 107 MiB in base64, past what a request takes.
     let mock = MockRegistry::start().await;

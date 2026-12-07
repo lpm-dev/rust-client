@@ -132,3 +132,155 @@ async fn fresh_and_up_to_date_installs_show_deprecation_in_json_and_human_output
         }
     }
 }
+
+// ─── CI builds without a token ────────────────────────────────────────
+
+const READ_POLICY: &str = "0b9f6c1e-3d2a-4c8b-9e7f-5a6b7c8d9e0f";
+const PRIVATE: &str = "@lpm.dev/test.private-dep";
+
+/// A stand-in for Vercel's `~token` endpoint that re-issues the build's token
+/// for LPM's audience, `times` times.
+async fn vercel_reissuing(times: u64) -> wiremock::MockServer {
+    let vercel = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/~token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "token": "lpm-audience-jwt", "expiry": 1_900_000_000 }),
+        ))
+        .expect(times)
+        .mount(&vercel)
+        .await;
+    vercel
+}
+
+/// A registry that shows `PRIVATE` only to the bearer an exchange through
+/// `READ_POLICY` gives, `exchanges` times.
+async fn registry_with_a_private_package(exchanges: u64) -> MockRegistry {
+    let registry = MockRegistry::start().await;
+    let tarball = make_tarball(PRIVATE, "1.0.0");
+    let integrity = support::mock_registry::compute_integrity(&tarball);
+    registry.register_tarball_integrity(PRIVATE, "1.0.0", integrity.clone());
+    let metadata = serde_json::json!({
+        "name": PRIVATE,
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": {
+            "name": PRIVATE,
+            "version": "1.0.0",
+            "dist": { "tarball": registry.tarball_url(PRIVATE, "1.0.0"), "integrity": integrity },
+        } },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" },
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer exchanged-read-token",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
+        .with_priority(1)
+        .mount(registry.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "Not found" })),
+        )
+        .with_priority(2)
+        .mount(registry.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path(PRIVATE, "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(registry.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .and(wiremock::matchers::query_param("scope", "read"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({ "token": "lpm-audience-jwt", "policyId": READ_POLICY }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "exchanged-read-token",
+            "scope": "read",
+            "expiresAt": "2030-01-01T00:00:00Z",
+        })))
+        .expect(exchanges)
+        .mount(registry.server())
+        .await;
+    registry
+}
+
+#[tokio::test]
+async fn install_in_a_vercel_build_reads_a_private_package_through_its_read_policy() {
+    let registry = registry_with_a_private_package(1).await;
+    let vercel = vercel_reissuing(1).await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"vercel-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a Vercel build");
+
+    assert!(
+        output.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules")
+            .join(PRIVATE)
+            .join("package.json")
+            .exists()
+    );
+    vercel.verify().await;
+}
+
+#[tokio::test]
+async fn install_in_a_vercel_build_without_a_private_package_exchanges_nothing() {
+    let registry = registry_with_a_private_package(0).await;
+    registry
+        .with_package(
+            "@lpm.dev/test.public-dep",
+            "1.0.0",
+            &make_tarball("@lpm.dev/test.public-dep", "1.0.0"),
+        )
+        .await;
+    let vercel = vercel_reissuing(0).await;
+    let project = TempProject::empty(
+        r#"{"name":"vercel-app","version":"1.0.0","dependencies":{"@lpm.dev/test.public-dep":"1.0.0"}}"#,
+    );
+
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a Vercel build");
+
+    assert!(
+        output.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    vercel.verify().await;
+}

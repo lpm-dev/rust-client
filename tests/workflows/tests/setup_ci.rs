@@ -1971,3 +1971,118 @@ async fn blank_github_oidc_response_stops_before_registry_exchange() {
             .all(|r| r.method == "GET")
     );
 }
+
+// ─── Vercel builds ────────────────────────────────────────────────────
+
+const READ_POLICY: &str = "0b9f6c1e-3d2a-4c8b-9e7f-5a6b7c8d9e0f";
+
+/// A stand-in for Vercel's `~token` endpoint that re-issues a build's token
+/// for LPM's audience `times` times.
+async fn vercel_reissuing(times: u64) -> wiremock::MockServer {
+    let vercel = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/~token"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "token": "vercel-build-jwt", "aud": "https://lpm.dev" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "token": "lpm-audience-jwt", "expiry": 1_900_000_000 }),
+        ))
+        .expect(times)
+        .mount(&vercel)
+        .await;
+    vercel
+}
+
+#[tokio::test]
+async fn setup_ci_npmrc_oidc_in_a_vercel_build_reads_through_the_named_read_policy() {
+    let mock = MockRegistry::start().await;
+    let vercel = vercel_reissuing(1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .and(wiremock::matchers::query_param("scope", "read"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({ "token": "lpm-audience-jwt", "policyId": READ_POLICY }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": "exchanged-read-token" })),
+        )
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(r#"{"name":"vercel-read","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+        .args(["setup", "ci", "npmrc", "--oidc"])
+        .assert()
+        .success();
+
+    assert!(project.read_file(".npmrc").contains("exchanged-read-token"));
+    vercel.verify().await;
+}
+
+#[tokio::test]
+async fn setup_ci_npmrc_oidc_in_a_vercel_build_without_a_read_policy_says_to_name_one() {
+    let mock = MockRegistry::start().await;
+    let vercel = vercel_reissuing(0).await;
+    let project = TempProject::empty(r#"{"name":"vercel-read","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .args(["setup", "ci", "npmrc", "--oidc"])
+        .output()
+        .expect("run setup ci npmrc --oidc");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("LPM_OIDC_READ_POLICY_ID"), "{stderr}");
+    assert!(mock.server().received_requests().await.unwrap().is_empty());
+    vercel.verify().await;
+}
+
+#[tokio::test]
+async fn setup_ci_npmrc_oidc_reports_the_registry_s_reason_for_refusing_a_read_policy() {
+    let mock = MockRegistry::start().await;
+    let vercel = vercel_reissuing(1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "code": "OIDC_READ_POLICY_DISABLED",
+            "error": "The read policy for acme/web is turned off because the account that saved it was recovered. Save it again under Settings, Tokens on lpm.dev.",
+        })))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(r#"{"name":"vercel-read","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+        .args(["setup", "ci", "npmrc", "--oidc"])
+        .output()
+        .expect("run setup ci npmrc --oidc");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("OIDC_READ_POLICY_DISABLED")
+            && stderr.contains("Save it again under Settings, Tokens on lpm.dev."),
+        "{stderr}"
+    );
+    assert!(!project.path().join(".npmrc").exists());
+}
