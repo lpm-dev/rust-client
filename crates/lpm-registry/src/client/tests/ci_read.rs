@@ -853,3 +853,51 @@ async fn a_token_from_an_up_front_exchange_that_may_not_renew_says_it_was_spent(
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_lapsed_up_front_token_that_may_not_renew_says_it_was_spent() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, calls, _) = counting_exchange(|_| {
+        Ok(CiReadToken {
+            token: "ci-read-token".into(),
+            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(1800)),
+        })
+    });
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+    assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
+    lapse_held_token(&client);
+
+    let refused = client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(refused, LpmError::CiReadExchangeFailed(ref why) if why == SPENT_UP_FRONT),
+        "{refused:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_exchange_outranks_a_decline_in_what_a_refused_read_reports() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, _, _) = counting_exchange(|_| Err("OIDC_ACCOUNT_NOT_LINKED: link GitLab"));
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+    client.obtain_ci_read_token_for_reads().await.unwrap_err();
+
+    let refused = client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(refused, LpmError::CiReadExchangeFailed(ref why) if why.contains("OIDC_ACCOUNT_NOT_LINKED")),
+        "{refused:?}"
+    );
+    assert!(
+        client
+            .ci_read_failure()
+            .is_some_and(|why| why.contains("OIDC_ACCOUNT_NOT_LINKED"))
+    );
+}

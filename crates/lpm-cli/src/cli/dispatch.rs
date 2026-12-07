@@ -3652,6 +3652,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
     .await;
     if let Some(reason) = client.ci_read_failure()
+        && !crate::oidc::read_exchange_failure_was_shown(&reason)
         && result
             .as_ref()
             .err()

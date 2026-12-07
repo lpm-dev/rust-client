@@ -1386,6 +1386,9 @@ async fn request_firewall_chunk(
 
 fn npm_firewall_preflight_report_error(error: LpmError) -> String {
     let error = normalize_npm_firewall_preflight_error(error);
+    if let LpmError::CiReadExchangeFailed(reason) = &error {
+        crate::oidc::read_exchange_failure_shown(reason);
+    }
     let recovery = if matches!(error, LpmError::EnvTokenRejected) {
         ". Replace LPM_TOKEN with a valid token, or unset LPM_TOKEN to use your saved login."
     } else {

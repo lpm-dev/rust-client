@@ -694,7 +694,7 @@ async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_is_told_why_its_p
 }
 
 #[tokio::test]
-async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_skips_an_optional_private_package_and_says_why()
+async fn a_gitlab_job_with_the_firewall_on_and_no_read_token_skips_an_optional_private_package_and_says_why()
  {
     let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
     Mock::given(method("GET"))
@@ -726,6 +726,34 @@ async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_skips_an_optional
         text.contains("LPM_OIDC_TOKEN, is the one `lpm publish` needs")
             && text.contains("`id_tokens` entry of their own, LPM_OIDC_READ_TOKEN"),
         "the skipped optional package must say how to give reads a token: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_install_in_a_gitlab_job_whose_token_is_spent_says_why_once() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = gitlab_job_project();
+    let install = |extra: &[&str]| {
+        lpm_in_a_gitlab_job(&project, &registry.url(), false)
+            .args(["install", "--no-skills", "--no-security-summary"])
+            .args(extra)
+            .output()
+            .expect("run install in a GitLab job")
+    };
+
+    assert!(install(&[]).status.success());
+    let second = install(&["--force", "--no-frozen-lockfile"]);
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second.status.success(), "{text}");
+    assert_eq!(
+        text.matches("OIDC_ASSERTION_REUSED").count(),
+        1,
+        "the firewall's warning says why, and the end of the command doesn't repeat it: {text}"
     );
 }
 

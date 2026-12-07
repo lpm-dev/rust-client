@@ -157,6 +157,16 @@ impl CiReadCredential {
         }
     }
 
+    /// Whether an exchange has got a token, now or before.
+    pub(super) fn has_issued(&self) -> bool {
+        !self
+            .held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .issued
+            .is_empty()
+    }
+
     /// Why the last exchange failed, if it did.
     pub(super) fn failure(&self) -> Option<String> {
         self.held

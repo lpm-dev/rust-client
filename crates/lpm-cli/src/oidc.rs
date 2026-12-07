@@ -636,9 +636,18 @@ fn own_read_token_advice(variable: &str) -> String {
              `aud: {LPM_OIDC_AUDIENCE}`, as `lpm setup ci gitlab` prints. {ONE_READING_COMMAND}"
         )
     } else if nonblank_env("GITHUB_ACTIONS").is_some() {
+        // Each of these comes ahead of the runtime, so leaving `variable`
+        // unset alone could hand reads to the next.
+        let mut ahead_of_runtime = vec![variable];
+        for other in [READ_TOKEN_ENV, "LPM_OIDC_TOKEN"] {
+            if other != variable && nonblank_env(other).is_some() {
+                ahead_of_runtime.push(other);
+            }
+        }
         format!(
-            "Leave {variable} unset in a job with `permissions: id-token: write`, so LPM asks the \
-             GitHub Actions runtime for a fresh token each time."
+            "Leave {} unset in a job with `permissions: id-token: write`, so LPM asks the GitHub \
+             Actions runtime for a fresh token each time.",
+            ahead_of_runtime.join(" and ")
         )
     } else {
         format!(
@@ -1011,6 +1020,28 @@ pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
     })
 }
 
+/// Reasons the command already showed, as the npm firewall's monitor-mode
+/// warning does, which the end-of-command report leaves out.
+static SHOWN_READ_EXCHANGE_FAILURES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records that the command showed `reason`, why a read exchange failed.
+pub(crate) fn read_exchange_failure_shown(reason: &str) {
+    SHOWN_READ_EXCHANGE_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(reason.to_owned());
+}
+
+/// Whether the command already showed `reason`.
+pub fn read_exchange_failure_was_shown(reason: &str) -> bool {
+    SHOWN_READ_EXCHANGE_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|shown| shown == reason)
+}
+
 /// Tells the user why this CI job's OIDC token couldn't be exchanged for a
 /// read token, once, at the end of a command that went on without the reads
 /// that needed it, as it does for an optional dependency, or that failed
@@ -1022,8 +1053,9 @@ pub fn report_read_exchange_failure(reason: &str, json_output: bool) {
         "Fix what it names, or set LPM_TOKEN"
     };
     let reason = reason.trim_end_matches('.');
-    let message =
-        format!("this CI job's OIDC token couldn't be exchanged for a read token: {reason}. {fix}");
+    let message = format!(
+        "this CI job's OIDC token couldn't be exchanged for a read token: {reason}. {fix}."
+    );
     if json_output {
         tracing::warn!("{}", lpm_common::sanitize_for_terminal(&message));
     } else {
@@ -2843,6 +2875,27 @@ mod tests {
 
         assert_eq!(resolve_registry_exchange_jwt().await.unwrap(), "gh-jwt");
         runtime.verify().await;
+    }
+
+    #[tokio::test]
+    async fn github_actions_advice_names_every_token_that_comes_ahead_of_the_runtime() {
+        let registry = registry_that_exchanged_every_token_before("read", "read-jwt").await;
+        let _env = scoped(&[
+            (READ_TOKEN_ENV, "read-jwt"),
+            (READ_TOKEN_TEST_LOOPBACK_ENV, "1"),
+            ("LPM_OIDC_TOKEN", "own-jwt"),
+            ("GITHUB_ACTIONS", "true"),
+        ]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("Leave LPM_OIDC_READ_TOKEN and LPM_OIDC_TOKEN unset"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

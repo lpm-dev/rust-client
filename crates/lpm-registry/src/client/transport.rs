@@ -628,7 +628,9 @@ impl RegistryClient {
             }
             Some(_) => return ReadRecovery::GiveUp,
         };
-        if let Some(why) = credential.declined(renewal) {
+        // A token an exchange got that lapsed goes out as no credential at
+        // all; replacing it is still a renewal.
+        if let Some(why) = credential.declined(renewal || credential.has_issued()) {
             if credential.settled_token_other_than(rejected_bearer).await {
                 return ReadRecovery::Retry;
             }
