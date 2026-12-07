@@ -128,17 +128,7 @@ impl PublishLifecycle {
         json_output: bool,
         command: LifecycleCommand,
     ) -> Result<Option<Self>, LpmError> {
-        let (file, size) = publish_common::open_tarball_source_file(
-            directory,
-            Path::new("package.json"),
-            "package.json",
-        )?;
-        let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
-            file,
-            &project_dir.join("package.json"),
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-            size,
-        )?;
+        let content = read_lifecycle_manifest_text(project_dir, directory)?;
         let package: lpm_workspace::PackageJson =
             serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))?;
         let before_pack = scripts_for_phases(&package.scripts, BEFORE_PACK_PHASES);
@@ -336,6 +326,65 @@ fn require_consent(
     }
 }
 
+/// What a release can tell about a package from its `package.json` before
+/// any lifecycle script runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManifestBeforeScripts {
+    /// A release runs a lifecycle script before it packs, when scripts run
+    /// at all.
+    pub(crate) runs_scripts_before_pack: bool,
+    /// Publishing takes it: its `private` is absent or `false`.
+    pub(crate) publishable: bool,
+}
+
+/// What `package.json` in `directory` says before any lifecycle script
+/// runs, read as lifecycle scripts are loaded.
+pub(crate) fn manifest_before_scripts(
+    project_dir: &Path,
+    directory: &cap_std::fs::Dir,
+) -> Result<ManifestBeforeScripts, LpmError> {
+    let content = read_lifecycle_manifest_text(project_dir, directory)?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))?;
+    let package = <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(&manifest)?;
+    Ok(ManifestBeforeScripts {
+        runs_scripts_before_pack: BEFORE_PACK_PHASES
+            .iter()
+            .any(|phase| phase_command(&package.scripts, phase).is_some()),
+        publishable: manifest
+            .get("private")
+            .is_none_or(|private| *private == serde_json::Value::Bool(false)),
+    })
+}
+
+fn read_lifecycle_manifest_text(
+    project_dir: &Path,
+    directory: &cap_std::fs::Dir,
+) -> Result<String, LpmError> {
+    let (file, size) = publish_common::open_tarball_source_file(
+        directory,
+        Path::new("package.json"),
+        "package.json",
+    )?;
+    Ok(
+        lpm_common::read_text_file_capped_from_open_file_with_known_size(
+            file,
+            &project_dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            size,
+        )?,
+    )
+}
+
+fn phase_command<'a>(
+    scripts: &'a std::collections::HashMap<String, String>,
+    phase: &str,
+) -> Option<&'a String> {
+    scripts
+        .get(phase)
+        .filter(|command| !command.trim().is_empty())
+}
+
 fn scripts_for_phases(
     scripts: &std::collections::HashMap<String, String>,
     phases: &'static [&'static str],
@@ -343,13 +392,10 @@ fn scripts_for_phases(
     phases
         .iter()
         .filter_map(|phase| {
-            scripts
-                .get(*phase)
-                .filter(|command| !command.trim().is_empty())
-                .map(|command| PublishLifecycleScript {
-                    phase,
-                    command: command.clone(),
-                })
+            phase_command(scripts, phase).map(|command| PublishLifecycleScript {
+                phase,
+                command: command.clone(),
+            })
         })
         .collect()
 }
@@ -399,4 +445,50 @@ fn pin_windows_lifecycle_directory(
         ));
     }
     Ok(guards)
+}
+
+#[cfg(test)]
+mod manifest_before_scripts_tests {
+    use super::{ManifestBeforeScripts, manifest_before_scripts};
+
+    fn read(package_json: &str) -> ManifestBeforeScripts {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), package_json).unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        manifest_before_scripts(dir.path(), &directory).unwrap()
+    }
+
+    #[test]
+    fn a_release_runs_scripts_before_pack_only_for_a_non_blank_before_pack_phase() {
+        for phase in ["prepublishOnly", "prepack", "prepare"] {
+            let manifest = read(&format!(
+                r#"{{"name":"a","version":"1.0.0","scripts":{{"{phase}":"tsc"}}}}"#
+            ));
+            assert!(manifest.runs_scripts_before_pack, "{phase}");
+        }
+        let manifest = read(
+            r#"{"name":"a","version":"1.0.0","scripts":{"prepack":"  ","postpack":"tsc","build":"tsc"}}"#,
+        );
+        assert!(!manifest.runs_scripts_before_pack);
+    }
+
+    #[test]
+    fn a_package_is_publishable_only_when_private_is_absent_or_false() {
+        assert!(read(r#"{"name":"a","version":"1.0.0"}"#).publishable);
+        assert!(read(r#"{"name":"a","version":"1.0.0","private":false}"#).publishable);
+        assert!(!read(r#"{"name":"a","version":"1.0.0","private":true}"#).publishable);
+        assert!(
+            !read(r#"{"name":"a","version":"1.0.0","private":"false"}"#).publishable,
+            "publishing refuses a private that isn't a boolean"
+        );
+    }
+
+    #[test]
+    fn a_package_json_with_a_byte_order_mark_is_read() {
+        let manifest = read(
+            "\u{feff}{\"name\":\"a\",\"version\":\"1.0.0\",\"scripts\":{\"prepare\":\"tsc\"}}",
+        );
+        assert!(manifest.runs_scripts_before_pack && manifest.publishable);
+    }
 }

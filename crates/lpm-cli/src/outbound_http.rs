@@ -80,6 +80,13 @@ pub(crate) fn rate_limit_error(retry_after_secs: Option<u64>, message: String) -
 /// an HTTP date, rounded up so a wait never ends before the time it names,
 /// or None when it has neither.
 pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    retry_after_secs_at(headers, std::time::SystemTime::now())
+}
+
+fn retry_after_secs_at(
+    headers: &reqwest::header::HeaderMap,
+    now: std::time::SystemTime,
+) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -87,12 +94,9 @@ pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u
         .trim();
     value.parse::<u64>().ok().or_else(|| {
         let at = httpdate::parse_http_date(value).ok()?;
-        Some(
-            at.duration_since(std::time::SystemTime::now())
-                .map_or(1, |wait| {
-                    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
-                }),
-        )
+        Some(at.duration_since(now).map_or(1, |wait| {
+            (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+        }))
     })
 }
 
@@ -749,6 +753,44 @@ mod tests {
             httpdate::fmt_http_date(later).parse().unwrap(),
         );
         assert!(retry_after_secs(&headers).is_some_and(|secs| (100..=120).contains(&secs)));
+    }
+
+    #[test]
+    fn retry_after_rounds_an_http_date_up_to_the_second_it_names() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_120);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            httpdate::fmt_http_date(at).parse().unwrap(),
+        );
+        let seconds_before = |seconds: u64, nanos: u32| {
+            at - std::time::Duration::new(seconds, 0)
+                + std::time::Duration::from_nanos(u64::from(nanos))
+        };
+
+        assert_eq!(
+            retry_after_secs_at(&headers, seconds_before(120, 0)),
+            Some(120)
+        );
+        assert_eq!(
+            retry_after_secs_at(&headers, seconds_before(120, 1)),
+            Some(120),
+            "a wait of 119.999999999 s rounds up"
+        );
+        assert_eq!(
+            retry_after_secs_at(&headers, seconds_before(2, 500_000_000)),
+            Some(2)
+        );
+        assert_eq!(
+            retry_after_secs_at(&headers, at),
+            Some(1),
+            "a date that is now still waits a second"
+        );
+        assert_eq!(
+            retry_after_secs_at(&headers, at + std::time::Duration::from_secs(30)),
+            Some(1),
+            "a date in the past still waits a second"
+        );
     }
 
     #[test]

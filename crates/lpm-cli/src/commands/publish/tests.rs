@@ -7,8 +7,8 @@ use super::output::{
     format_swift_republish_detail, publish_check_json, publish_result_json,
 };
 use super::prepare::{
-    MAX_PUBLISH_TARBALL_BYTES, prepare_publish_project_from_manifest, read_publish_manifest,
-    validate_publish_tarball_size,
+    MAX_PUBLISH_TARBALL_BYTES, configured_publish_targets, prepare_publish_project_from_manifest,
+    read_publish_manifest, validate_publish_tarball_size,
 };
 use super::secret_scan::{SecretScanLine, format_secret_scan_human, secret_scan_json};
 use super::skills::compute_published_skills_digest;
@@ -1514,6 +1514,67 @@ fn resolve_targets_empty_registries_defaults_to_lpm() {
     };
     let targets = resolve_targets(false, false, false, false, None, Some(&config)).unwrap();
     assert_eq!(targets, vec![PublishTarget::Lpm]);
+}
+
+fn configured_targets_in(dir: &std::path::Path) -> Result<Vec<PublishTarget>, String> {
+    let root = std::sync::Arc::new(
+        cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).unwrap(),
+    );
+    configured_publish_targets(&root, dir).map_err(|error| error.to_string())
+}
+
+#[test]
+fn configured_publish_targets_default_to_lpm_without_an_lpm_json() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        configured_targets_in(dir.path()),
+        Ok(vec![PublishTarget::Lpm])
+    );
+}
+
+#[test]
+fn configured_publish_targets_read_an_lpm_json_that_starts_with_a_byte_order_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lpm.json"),
+        "\u{feff}{\"publish\":{\"registries\":[\"npm\"]}}",
+    )
+    .unwrap();
+    assert_eq!(
+        configured_targets_in(dir.path()),
+        Ok(vec![PublishTarget::Npm])
+    );
+}
+
+#[test]
+fn configured_publish_targets_refuse_an_lpm_json_publishing_would_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lpm.json"),
+        r#"{"publish":{"registries":["lpm"],}}"#,
+    )
+    .unwrap();
+    let error = configured_targets_in(dir.path()).unwrap_err();
+    assert!(error.contains("lpm.json"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_publish_targets_never_follow_an_lpm_json_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        elsewhere.path().join("lpm.json"),
+        r#"{"publish":{"registries":["npm"]}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("lpm.json"),
+        dir.path().join("lpm.json"),
+    )
+    .unwrap();
+    let error = configured_targets_in(dir.path()).unwrap_err();
+    assert!(error.contains("became unsafe"), "{error}");
 }
 
 #[test]

@@ -366,11 +366,12 @@ pub(crate) async fn publish(
 
 /// Refuses, before any member's lifecycle scripts run, a release that would
 /// publish more LPM.dev packages than the job's fixed OIDC token covers:
-/// one, since the registry takes each token once. It reads only what
-/// chooses a member's targets, as publishing does: the target flags, or
-/// else the member's own `lpm.json` `publish.registries`. A member whose
-/// `lpm.json` can't be read yet isn't counted here; the count after the
-/// scripts decides for it.
+/// one, since the registry takes each token once. It counts only on what
+/// those scripts can't change, and never a member publishing would refuse
+/// as private: the target flags, or, when no member runs a script before
+/// packing, each member's `lpm.json` `publish.registries`, read as
+/// publishing reads it. Otherwise, and for a member whose files can't be
+/// read, the count after the scripts decides.
 fn refuse_more_lpm_packages_than_a_fixed_token_covers(
     initial_root: &SelectedReleaseWorkspaceRoot,
     workspace: &lpm_workspace::Workspace,
@@ -388,15 +389,35 @@ fn refuse_more_lpm_packages_than_a_fixed_token_covers(
         || options.github
         || options.gitlab
         || options.publish_registry.is_some();
+    if target_flags && !options.lpm {
+        return Ok(());
+    }
+    let mut publishable = Vec::with_capacity(publish_order.len());
+    let mut scripts_may_change_targets = false;
+    for index in publish_order {
+        let path = &workspace.members[*index].path;
+        let read = initial_root.open_member(path).ok().and_then(|directory| {
+            publish::manifest_before_scripts(path, &directory)
+                .ok()
+                .map(|manifest| (directory, manifest))
+        });
+        let Some((directory, manifest)) = read else {
+            scripts_may_change_targets = true;
+            continue;
+        };
+        scripts_may_change_targets |= manifest.runs_scripts_before_pack;
+        if manifest.publishable {
+            publishable.push((path, Arc::new(directory)));
+        }
+    }
     let lpm_packages = if target_flags {
-        if options.lpm { publish_order.len() } else { 0 }
+        publishable.len()
+    } else if scripts_may_change_targets && !options.ignore_scripts {
+        return Ok(());
     } else {
-        publish_order
-            .iter()
-            .filter(|index| {
-                member_publishes_to_lpm_dev(initial_root, &workspace.members[**index].path)
-                    == Some(true)
-            })
+        publishable
+            .into_iter()
+            .filter(|(path, directory)| publishes_to_lpm_dev(directory, path))
             .count()
     };
     if lpm_packages > 1 {
@@ -408,34 +429,11 @@ fn refuse_more_lpm_packages_than_a_fixed_token_covers(
     Ok(())
 }
 
-/// Whether the member at `member_path` publishes to LPM.dev without target
-/// flags: its `lpm.json` `publish.registries` names `lpm`, or names none,
-/// when LPM.dev is the default. None when that file can't be read.
-fn member_publishes_to_lpm_dev(
-    initial_root: &SelectedReleaseWorkspaceRoot,
-    member_path: &Path,
-) -> Option<bool> {
-    let directory = initial_root.open_member(member_path).ok()?;
-    let metadata = match directory.metadata("lpm.json") {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(true),
-        Err(_) => return None,
-    };
-    if !metadata.is_file() || metadata.len() > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return None;
-    }
-    let config: serde_json::Value =
-        serde_json::from_str(&directory.read_to_string("lpm.json").ok()?).ok()?;
-    let registries = config
-        .get("publish")
-        .and_then(|publish| publish.get("registries"))
-        .and_then(serde_json::Value::as_array);
-    Some(match registries {
-        Some(registries) if !registries.is_empty() => registries
-            .iter()
-            .any(|registry| registry.as_str() == Some("lpm")),
-        _ => true,
-    })
+/// Whether the member in `directory` publishes to LPM.dev without target
+/// flags, as far as its `lpm.json` can be read.
+fn publishes_to_lpm_dev(directory: &Arc<cap_std::fs::Dir>, path: &Path) -> bool {
+    publish::configured_publish_targets(directory, path)
+        .is_ok_and(|targets| targets.contains(&publish::PublishTarget::Lpm))
 }
 
 async fn plan_release_publish_under_workspace_lock(

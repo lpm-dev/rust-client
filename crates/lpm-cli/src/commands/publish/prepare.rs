@@ -1,4 +1,4 @@
-use super::types::{PublishControl, PublishProject};
+use super::types::{PublishControl, PublishProject, PublishTarget};
 use crate::commands::publish_common;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 use lpm_common::LpmError;
@@ -244,6 +244,30 @@ pub(crate) fn shipped_lpm_json(
     Ok(Some(
         published_lpm_json(&config, &content)?.unwrap_or_else(|| content.into_bytes()),
     ))
+}
+
+/// The registries a publish of the package in `package_dir` targets with
+/// no target flags, from its `lpm.json` read as publishing reads it.
+/// `display_dir` names the directory in errors.
+pub(crate) fn configured_publish_targets(
+    package_dir: &Arc<cap_std::fs::Dir>,
+    display_dir: &Path,
+) -> Result<Vec<PublishTarget>, LpmError> {
+    let content = read_optional_publish_text(
+        package_dir,
+        Path::new("lpm.json"),
+        &display_dir.join("lpm.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )?;
+    let publish_config = content
+        .as_deref()
+        .map(|content| {
+            lpm_json::parse_lpm_json_with_root(Arc::clone(package_dir), content)
+                .map_err(|error| LpmError::Publish(lpm_json_refusal(content, error)))
+        })
+        .transpose()?
+        .and_then(|config| config.publish);
+    super::target::resolve_targets(false, false, false, false, None, publish_config.as_ref())
 }
 
 pub(crate) fn prepare_publish_project(

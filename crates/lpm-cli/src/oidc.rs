@@ -1300,6 +1300,15 @@ struct ExchangeRequest<'a> {
     reuse_hint: Option<String>,
 }
 
+/// How long to wait before sending a rate-limited exchange again: what its
+/// `Retry-After` asks, when that is at most
+/// [`RATE_LIMITED_EXCHANGE_LONGEST_WAIT`].
+fn rate_limited_exchange_wait(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    crate::outbound_http::retry_after_secs(headers)
+        .map(std::time::Duration::from_secs)
+        .filter(|wait| *wait <= RATE_LIMITED_EXCHANGE_LONGEST_WAIT)
+}
+
 async fn send_registry_oidc_exchange(
     client: &reqwest::Client,
     url: &str,
@@ -1327,9 +1336,7 @@ async fn send_registry_oidc_exchange(
         })?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
             && waits < RATE_LIMITED_EXCHANGE_WAITS
-            && let Some(wait) = crate::outbound_http::retry_after_secs(response.headers())
-                .map(std::time::Duration::from_secs)
-                .filter(|wait| *wait <= RATE_LIMITED_EXCHANGE_LONGEST_WAIT)
+            && let Some(wait) = rate_limited_exchange_wait(response.headers())
         {
             waits += 1;
             tracing::warn!(
@@ -3034,6 +3041,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exchange_lpm_dev_rate_limited_twice_waits_both_out_and_sends_again() {
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_body_json(serde_json::json!({ "code": "RATE_LIMITED", "error": "Rate limit exceeded." })),
+            )
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&registry)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+            )
+            .with_priority(2)
+            .mount(&registry)
+            .await;
+        let _env = scoped(&[]);
+
+        let token = exchange_publish_oidc_token_with_client_and_jwt(
+            &reqwest::Client::new(),
+            &registry.uri(),
+            "@lpm.dev/acme.ui",
+            "own-jwt",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token.token, "t");
+        assert_eq!(sent_bodies(&registry).await.len(), 3);
+    }
+
+    #[test]
+    fn an_exchange_waits_out_a_rate_limit_of_up_to_a_minute() {
+        let retry_after = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            rate_limited_exchange_wait(&headers)
+        };
+        assert_eq!(retry_after("60"), Some(std::time::Duration::from_secs(60)));
+        assert_eq!(retry_after("61"), None);
+        assert_eq!(
+            rate_limited_exchange_wait(&reqwest::header::HeaderMap::new()),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn an_exchange_lpm_dev_keeps_rate_limiting_waits_out_two_limits_at_most() {
         let registry = MockServer::start().await;
         Mock::given(method("POST"))
@@ -3061,7 +3121,8 @@ mod tests {
         assert!(error.contains("RATE_LIMITED"), "{error}");
         assert_eq!(
             sent_bodies(&registry).await.len(),
-            1 + RATE_LIMITED_EXCHANGE_WAITS as usize
+            3,
+            "the first exchange and two sent again after a wait"
         );
     }
 

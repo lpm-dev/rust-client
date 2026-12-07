@@ -2019,7 +2019,7 @@ async fn release_publish_in_github_actions_exchanges_again_for_an_upload_its_pre
     let project = release_workspace(&["@lpm.dev/acme.alpha"]);
     let server = MockServer::start().await;
     mount_fresh_runtime_jwt(&server).await;
-    support::single_use_oidc::mount_with_publish_tokens_lasting(&server, 300).await;
+    support::single_use_oidc::mount_with_publish_tokens_lasting(&server, 450).await;
     mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
 
     let mut command = lpm_with_registry(&project, &server.uri());
@@ -2088,7 +2088,7 @@ async fn release_publish_in_github_actions_uploads_with_its_preflight_token_when
         .with_priority(2)
         .mount(&server)
         .await;
-    support::single_use_oidc::mount_with_publish_tokens_lasting(&server, 300).await;
+    support::single_use_oidc::mount_with_publish_tokens_lasting(&server, 450).await;
     mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
 
     let mut command = lpm_with_registry(&project, &server.uri());
@@ -2099,6 +2099,17 @@ async fn release_publish_in_github_actions_uploads_with_its_preflight_token_when
         .expect("run a GitHub Actions release through OIDC");
 
     assert_release_succeeded(&output);
+    let runtime_fetches = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/runtime-oidc")
+        .count();
+    assert_eq!(
+        runtime_fetches, 2,
+        "the upload tried a fresh exchange first"
+    );
     assert_eq!(
         lpm_upload_bearers(&server).await,
         [format!(
@@ -2194,6 +2205,38 @@ async fn release_publish_through_a_fixed_oidc_token_whose_preflight_token_expire
     assert_eq!(lpm_uploads(&server).await, 0);
 }
 
+/// An `lpm.json` that publishes only to the npm registry `server` serves.
+fn npm_only_lpm_json(server: &MockServer) -> String {
+    format!(
+        r#"{{"publish":{{"registries":["npm"],"npm":{{"registry":"{}"}}}}}}"#,
+        server.uri()
+    )
+}
+
+/// The npm registry `server` serving, to `project`'s stored token, no
+/// version of `package` yet.
+async fn serve_new_npm_package(project: &TempProject, server: &MockServer, package: &str) {
+    let npm_token = "plain-npm-token";
+    let login = lpm(project)
+        .args([
+            "--json",
+            "login",
+            "--login-registry",
+            &server.uri(),
+            "--token",
+            npm_token,
+        ])
+        .output()
+        .expect("store npm registry token");
+    assert!(login.status.success());
+    Mock::given(method("GET"))
+        .and(path(format!("/{package}")))
+        .and(header("authorization", format!("Bearer {npm_token}")))
+        .respond_with(ResponseTemplate::new(404).set_body_string("package does not exist"))
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn release_publish_through_a_fixed_oidc_token_counts_only_packages_for_lpm_dev() {
     let project = TempProject::empty(
@@ -2210,32 +2253,8 @@ async fn release_publish_through_a_fixed_oidc_token_counts_only_packages_for_lpm
         r#"{"name":"acme-plain-npm","version":"1.0.0","publishConfig":{"directory":"dist"},"scripts":{"prepack":"node -e \"const f=require('fs');f.mkdirSync('dist',{recursive:true});f.writeFileSync('dist/package.json',JSON.stringify({name:'acme-plain-npm',version:'1.0.0'}))\""}}"#,
     );
     let server = MockServer::start().await;
-    project.write_file(
-        "packages/plain/lpm.json",
-        &format!(
-            r#"{{"publish":{{"registries":["npm"],"npm":{{"registry":"{}"}}}}}}"#,
-            server.uri()
-        ),
-    );
-    let npm_token = "plain-npm-token";
-    let login = lpm(&project)
-        .args([
-            "--json",
-            "login",
-            "--login-registry",
-            &server.uri(),
-            "--token",
-            npm_token,
-        ])
-        .output()
-        .expect("store npm registry token");
-    assert!(login.status.success());
-    Mock::given(method("GET"))
-        .and(path(format!("/{npm_package}")))
-        .and(header("authorization", format!("Bearer {npm_token}")))
-        .respond_with(ResponseTemplate::new(404).set_body_string("package does not exist"))
-        .mount(&server)
-        .await;
+    project.write_file("packages/plain/lpm.json", &npm_only_lpm_json(&server));
+    serve_new_npm_package(&project, &server, npm_package).await;
     support::single_use_oidc::mount(&server).await;
     mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
 
@@ -2265,6 +2284,156 @@ async fn release_publish_through_a_fixed_oidc_token_counts_only_packages_for_lpm
         support::single_use_oidc::exchanges(&server).await,
         [("publish".to_owned(), "gitlab-own-jwt".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_counts_the_targets_a_prepack_script_wrote() {
+    let project = release_workspace(&["@lpm.dev/acme.alpha"]);
+    let npm_package = "acme-plain-npm";
+    project.write_file(
+        "packages/plain/package.json",
+        r#"{"name":"acme-plain-npm","version":"1.0.0","scripts":{"prepack":"node write-lpm-json.js"}}"#,
+    );
+    let server = MockServer::start().await;
+    project.write_file(
+        "packages/plain/write-lpm-json.js",
+        &format!(
+            "require('fs').writeFileSync('lpm.json', {});\n",
+            serde_json::to_string(&npm_only_lpm_json(&server)).unwrap()
+        ),
+    );
+    serve_new_npm_package(&project, &server, npm_package).await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args([
+            "release",
+            "publish",
+            "--all",
+            "--dry-run",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("run a GitLab release whose prepack moves a package to npm");
+
+    assert_release_succeeded(&output);
+    assert!(
+        project.path().join("packages/plain/lpm.json").exists(),
+        "the prepack script ran"
+    );
+    assert_eq!(
+        support::single_use_oidc::exchanges(&server).await,
+        [("publish".to_owned(), "gitlab-own-jwt".to_owned())]
+    );
+}
+
+/// Runs a release of the two packages `project` has through a fixed OIDC
+/// token, with no target flags, and returns its JSON output after asserting
+/// it exchanged nothing.
+async fn fixed_token_release_exchanging_nothing(project: &TempProject) -> (bool, String) {
+    let server = MockServer::start().await;
+    support::single_use_oidc::mount(&server).await;
+    let output = lpm_with_registry(project, &server.uri())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args(["release", "publish", "--all", "--yes", "--json"])
+        .output()
+        .expect("run a GitLab release of two packages through OIDC");
+    assert!(
+        support::single_use_oidc::exchanges(&server)
+            .await
+            .is_empty()
+    );
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_refuses_by_lpm_json_targets_before_planning() {
+    let cases: [(&str, Option<&str>, Option<&str>); 4] = [
+        ("no lpm.json", None, None),
+        (
+            "a byte order mark",
+            Some("\u{feff}{\"publish\":{\"registries\":[\"lpm\"]}}"),
+            None,
+        ),
+        (
+            "lpm among other registries",
+            Some(r#"{"publish":{"registries":["npm","lpm"]}}"#),
+            Some(r#"{"publish":{"registries":["lpm","github"]}}"#),
+        ),
+        (
+            "no registries named",
+            Some(r#"{"publish":{"registries":[]}}"#),
+            Some(r#"{"publish":{}}"#),
+        ),
+    ];
+    for (case, alpha, beta) in cases {
+        let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+        // Planning beta fails, so only a count made before planning refuses.
+        project.write_file(
+            "packages/beta/package.json",
+            r#"{"name":"@lpm.dev/acme.beta","version":"1.0.0","publishConfig":{"directory":"dist"}}"#,
+        );
+        if let Some(alpha) = alpha {
+            project.write_file("packages/alpha/lpm.json", alpha);
+        }
+        if let Some(beta) = beta {
+            project.write_file("packages/beta/lpm.json", beta);
+        }
+
+        let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project).await;
+
+        assert!(!succeeded, "{case}: {stdout}");
+        assert!(
+            stdout.contains("2 packages") && stdout.contains("covers one of them"),
+            "{case}: the refusal counts both packages from their lpm.json: {stdout}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_refuses_after_scripts_that_could_change_its_targets()
+ {
+    let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+    project.write_file(
+        "packages/alpha/package.json",
+        r#"{"name":"@lpm.dev/acme.alpha","version":"1.0.0","scripts":{"prepack":"node -e \"require('fs').writeFileSync('prepack-ran.txt','')\""}}"#,
+    );
+
+    let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project).await;
+
+    assert!(!succeeded, "{stdout}");
+    assert!(
+        stdout.contains("2 packages") && stdout.contains("covers one of them"),
+        "{stdout}"
+    );
+    assert!(
+        project
+            .path()
+            .join("packages/alpha/prepack-ran.txt")
+            .exists(),
+        "a prepack could have moved a package off LPM.dev, so the count waits for it"
+    );
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_reports_a_private_package_before_counting_it() {
+    let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+    project.write_file(
+        "packages/beta/package.json",
+        r#"{"name":"@lpm.dev/acme.beta","version":"1.0.0","private":true}"#,
+    );
+
+    let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project).await;
+
+    assert!(!succeeded, "{stdout}");
+    assert!(stdout.contains("marked as private"), "{stdout}");
+    assert!(!stdout.contains("covers one of them"), "{stdout}");
 }
 
 #[tokio::test]

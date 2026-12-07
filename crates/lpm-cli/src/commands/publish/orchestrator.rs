@@ -182,16 +182,12 @@ impl ReleasePublishClients {
                 .await
             }
             .await;
-            match (exchanged, fallback) {
-                (Err(error), Some(token)) => {
-                    tracing::debug!(
-                        "a fresh publish token for {package_name} failed ({error}); its \
-                         preflight's still works"
-                    );
-                    Ok(token)
-                }
-                (exchanged, _) => exchanged,
-            }
+            upload_token_after_refresh(
+                exchanged,
+                fallback,
+                package_name,
+                lpm_common::Timestamp::now(),
+            )
         })
     }
 
@@ -212,59 +208,34 @@ impl ReleasePublishClients {
             );
     }
 
-    /// The publish token `package_name`'s preflight on `registry_url`
-    /// exchanged, for its upload. Where a fresh exchange is free, as with
-    /// the GitHub Actions runtime, one that expires within
-    /// [`FRESH_EXCHANGE_MARGIN`] is left for a fresh exchange, so an upload
-    /// never races it. A job's fixed
-    /// OIDC token can't be exchanged again, so with one the upload takes the
-    /// preflight's token while it is good at all, and one that expired is
-    /// the error.
+    /// What the upload of `package_name` to `registry_url` does with the
+    /// publish token its preflight exchanged; see [`kept_publish_token`].
     fn preflight_publish_token(
         &self,
         registry_url: &str,
         package_name: &str,
     ) -> Result<KeptPublishToken, LpmError> {
-        let Some(token) = self
+        let kept = self
             .registry_publish_tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(registry_url.to_owned(), package_name.to_owned()))
-        else {
-            return Ok(KeptPublishToken::Refresh { fallback: None });
-        };
-        let lasts = |margin: lpm_common::timestamp::Duration| {
-            lpm_common::Timestamp::now()
-                .checked_add(margin)
-                .is_some_and(|at| token.expires_at.is_none_or(|expires_at| expires_at > at))
-        };
-        let fixed = oidc::fixed_publish_token_variable();
-        let margin = if fixed.is_some() {
-            lpm_common::timestamp::Duration::ZERO
-        } else {
-            FRESH_EXCHANGE_MARGIN
-        };
-        match (lasts(margin), fixed) {
-            (true, _) => Ok(KeptPublishToken::Take(token)),
-            (false, None) => {
-                let fallback = lasts(lpm_common::timestamp::Duration::MINUTE).then_some(token);
-                Ok(KeptPublishToken::Refresh { fallback })
-            }
-            (false, Some(variable)) => Err(LpmError::Publish(format!(
-                "the publish token this release's preflight got for {package_name} expired \
-                 before its upload, and the registry takes {variable} once, so it can't get \
-                 another: release {package_name} again from a new job, or unset {variable} and \
-                 set LPM_TOKEN to a publish token"
-            ))),
-        }
+            .remove(&(registry_url.to_owned(), package_name.to_owned()));
+        kept_publish_token(
+            kept,
+            oidc::fixed_publish_token_variable(),
+            package_name,
+            lpm_common::Timestamp::now(),
+        )
     }
 }
 
 /// What an upload does with the publish token its preflight exchanged.
+#[derive(Debug)]
 enum KeptPublishToken {
     Take(oidc::OidcToken),
-    /// Exchange afresh, and fall back to `fallback`, the preflight's token
-    /// that still lasts a minute, if that exchange fails.
+    /// Exchange afresh, and fall back to `fallback`, the preflight's token,
+    /// if that exchange fails and the token still lasts
+    /// [`FALLBACK_SHORTEST_LIFE`] by then.
     Refresh {
         fallback: Option<oidc::OidcToken>,
     },
@@ -276,6 +247,79 @@ enum KeptPublishToken {
 /// outlast it.
 const FRESH_EXCHANGE_MARGIN: lpm_common::timestamp::Duration =
     lpm_common::timestamp::Duration::minutes(10);
+
+/// How long a preflight's publish token must still last for its upload to
+/// fall back to it when a fresh exchange failed.
+const FALLBACK_SHORTEST_LIFE: lpm_common::timestamp::Duration =
+    lpm_common::timestamp::Duration::MINUTE;
+
+fn lasts_past(
+    token: &oidc::OidcToken,
+    now: lpm_common::Timestamp,
+    margin: lpm_common::timestamp::Duration,
+) -> bool {
+    now.checked_add(margin)
+        .is_some_and(|at| token.expires_at.is_none_or(|expires_at| expires_at > at))
+}
+
+/// What an upload at `now` does with `kept`, the publish token its
+/// preflight exchanged. Where a fresh exchange is free, as with the GitHub
+/// Actions runtime, one that expires within [`FRESH_EXCHANGE_MARGIN`] is left
+/// for a fresh exchange, so an upload never races it. A job's fixed OIDC
+/// token, `fixed`, can't be exchanged again, so with one the upload takes
+/// the preflight's token while it is good at all, and one that expired is
+/// the error.
+fn kept_publish_token(
+    kept: Option<oidc::OidcToken>,
+    fixed: Option<&'static str>,
+    package_name: &str,
+    now: lpm_common::Timestamp,
+) -> Result<KeptPublishToken, LpmError> {
+    let Some(token) = kept else {
+        return Ok(KeptPublishToken::Refresh { fallback: None });
+    };
+    let margin = if fixed.is_some() {
+        lpm_common::timestamp::Duration::ZERO
+    } else {
+        FRESH_EXCHANGE_MARGIN
+    };
+    match (lasts_past(&token, now, margin), fixed) {
+        (true, _) => Ok(KeptPublishToken::Take(token)),
+        (false, None) => {
+            let fallback = lasts_past(&token, now, FALLBACK_SHORTEST_LIFE).then_some(token);
+            Ok(KeptPublishToken::Refresh { fallback })
+        }
+        (false, Some(variable)) => Err(LpmError::Publish(format!(
+            "the publish token this release's preflight got for {package_name} expired \
+             before its upload, and the registry takes {variable} once, so it can't get \
+             another: release {package_name} again from a new job, or unset {variable} and \
+             set LPM_TOKEN to a publish token"
+        ))),
+    }
+}
+
+/// The publish token an upload at `now` takes once its fresh exchange
+/// ended as `exchanged`: that exchange's, or when it failed, `fallback`
+/// while it still lasts [`FALLBACK_SHORTEST_LIFE`]. A fresh exchange can
+/// wait out rate limits for a minute or more, so the fallback's life is
+/// judged again after it.
+fn upload_token_after_refresh(
+    exchanged: Result<oidc::OidcToken, LpmError>,
+    fallback: Option<oidc::OidcToken>,
+    package_name: &str,
+    now: lpm_common::Timestamp,
+) -> Result<oidc::OidcToken, LpmError> {
+    match (exchanged, fallback) {
+        (Err(error), Some(token)) if lasts_past(&token, now, FALLBACK_SHORTEST_LIFE) => {
+            tracing::debug!(
+                "a fresh publish token for {package_name} failed ({error}); its \
+                 preflight's still works"
+            );
+            Ok(token)
+        }
+        (exchanged, _) => exchanged,
+    }
+}
 
 struct PublishTransactionRoot {
     path: PathBuf,
@@ -3882,5 +3926,125 @@ mod relayed_error_tests {
                 .starts_with("previously published skills of @lpm.dev/acme.widget: "),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod kept_publish_token_tests {
+    use super::{KeptPublishToken, kept_publish_token, upload_token_after_refresh};
+    use crate::oidc::OidcToken;
+    use lpm_common::LpmError;
+    use lpm_common::Timestamp;
+    use lpm_common::timestamp::Duration;
+
+    const PACKAGE: &str = "@lpm.dev/acme.alpha";
+
+    fn now() -> Timestamp {
+        Timestamp::from_unix_seconds(1_800_000_000).unwrap()
+    }
+
+    fn later(seconds: i64) -> Timestamp {
+        now().checked_add(Duration::seconds(seconds)).unwrap()
+    }
+
+    fn lasting(seconds: i64) -> OidcToken {
+        OidcToken {
+            token: format!("lasting-{seconds}"),
+            expires_at: Some(later(seconds)),
+            publication_status: None,
+        }
+    }
+
+    fn refresh_failed() -> Result<OidcToken, LpmError> {
+        Err(LpmError::Publish(
+            "the registry rate-limited an OIDC exchange".into(),
+        ))
+    }
+
+    fn kept(token: OidcToken, fixed: Option<&'static str>) -> KeptPublishToken {
+        kept_publish_token(Some(token), fixed, PACKAGE, now()).unwrap()
+    }
+
+    fn fallback_of(kept: KeptPublishToken) -> Option<String> {
+        match kept {
+            KeptPublishToken::Refresh { fallback } => fallback.map(|token| token.token),
+            KeptPublishToken::Take(token) => panic!("took {} instead of refreshing", token.token),
+        }
+    }
+
+    #[test]
+    fn an_upload_with_a_fresh_exchange_at_hand_takes_a_preflight_token_lasting_over_ten_minutes() {
+        assert!(matches!(
+            kept(lasting(601), None),
+            KeptPublishToken::Take(token) if token.token == "lasting-601"
+        ));
+    }
+
+    #[test]
+    fn an_upload_with_a_fresh_exchange_at_hand_refreshes_a_preflight_token_lasting_ten_minutes_or_less()
+     {
+        assert_eq!(
+            fallback_of(kept(lasting(600), None)).as_deref(),
+            Some("lasting-600")
+        );
+        assert_eq!(
+            fallback_of(kept(lasting(61), None)).as_deref(),
+            Some("lasting-61")
+        );
+        assert_eq!(
+            fallback_of(kept(lasting(60), None)),
+            None,
+            "a token lasting a minute or less is no fallback"
+        );
+    }
+
+    #[test]
+    fn an_upload_without_a_preflight_token_exchanges_afresh_with_no_fallback() {
+        assert_eq!(
+            fallback_of(kept_publish_token(None, None, PACKAGE, now()).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_upload_through_a_fixed_token_takes_its_preflight_token_while_it_lasts_at_all() {
+        assert!(matches!(
+            kept(lasting(1), Some("LPM_OIDC_TOKEN")),
+            KeptPublishToken::Take(token) if token.token == "lasting-1"
+        ));
+        let error = kept_publish_token(Some(lasting(0)), Some("LPM_OIDC_TOKEN"), PACKAGE, now())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("expired before its upload")
+                && error.contains("takes LPM_OIDC_TOKEN once")
+                && error.contains(PACKAGE),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_upload_whose_fresh_exchange_failed_falls_back_to_a_preflight_token_still_lasting_a_minute()
+     {
+        let token =
+            upload_token_after_refresh(refresh_failed(), Some(lasting(90)), PACKAGE, later(29))
+                .unwrap();
+        assert_eq!(token.token, "lasting-90");
+    }
+
+    #[test]
+    fn an_upload_whose_fresh_exchange_outlasted_its_fallback_reports_the_exchange_failure() {
+        let error =
+            upload_token_after_refresh(refresh_failed(), Some(lasting(90)), PACKAGE, later(31))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("rate-limited an OIDC exchange"), "{error}");
+    }
+
+    #[test]
+    fn an_upload_whose_fresh_exchange_worked_takes_its_token_over_the_fallback() {
+        let token = upload_token_after_refresh(Ok(lasting(900)), Some(lasting(90)), PACKAGE, now())
+            .unwrap();
+        assert_eq!(token.token, "lasting-900");
     }
 }
