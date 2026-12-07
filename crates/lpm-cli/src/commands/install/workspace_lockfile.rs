@@ -704,6 +704,23 @@ impl WorkspaceLockfileCoordinator {
                     )));
                 }
             }
+            // Every staged projection matching what the lockfile already
+            // projects, with no importer to drop, leaves the union as it is;
+            // only otherwise is the union rebuilt to compare. Building it
+            // clones the whole lockfile.
+            let unchanged = existing
+                .as_lockfile()
+                .importers
+                .keys()
+                .all(|importer| self.valid_importers.contains(importer))
+                && staged.iter().all(|(importer, lockfile)| {
+                    existing
+                        .project_importer(importer)
+                        .is_ok_and(|current| current == **lockfile)
+                });
+            if unchanged {
+                return Ok(());
+            }
             let replacements = staged
                 .iter()
                 .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))

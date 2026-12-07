@@ -612,7 +612,7 @@ pub struct Lockfile {
 /// operations so trusted importer projections can avoid re-hashing package
 /// rows that were already checked while loading the lockfile.
 #[derive(Debug)]
-pub struct ValidatedLockfile(pub(crate) Lockfile);
+pub struct ValidatedLockfile(pub(crate) std::sync::Arc<Lockfile>);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LockfileMetadata {
@@ -2500,12 +2500,12 @@ impl Lockfile {
 impl ValidatedLockfile {
     /// Create an empty validated lockfile with the default resolver marker.
     pub fn new() -> Self {
-        Self(Lockfile::new())
+        Self(std::sync::Arc::new(Lockfile::new()))
     }
 
     /// Create an empty validated lockfile with an explicit resolver marker.
     pub fn new_with_resolver(resolver: &str) -> Self {
-        Self(Lockfile::new_with_resolver(resolver))
+        Self(std::sync::Arc::new(Lockfile::new_with_resolver(resolver)))
     }
 
     /// Borrow the validated lockfile without permitting mutation.
@@ -2519,7 +2519,8 @@ impl ValidatedLockfile {
         importer: &str,
         standalone: Self,
     ) -> Result<(), LockfileError> {
-        self.0.absorb_importer(importer, standalone.0)
+        std::sync::Arc::make_mut(&mut self.0)
+            .absorb_importer(importer, std::sync::Arc::unwrap_or_clone(standalone.0))
     }
 
     /// Materialize an importer after reusing validation performed at load time.
@@ -2578,7 +2579,7 @@ impl ValidatedLockfile {
         retained_importers: &BTreeSet<String>,
         replacements: BTreeMap<String, Lockfile>,
     ) -> Result<Lockfile, LockfileError> {
-        let mut updated = self.0.clone();
+        let mut updated = Lockfile::clone(&self.0);
         updated
             .importers
             .retain(|importer, _| retained_importers.contains(importer));
