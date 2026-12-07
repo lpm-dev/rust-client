@@ -62,6 +62,9 @@ pub struct CachedPackageInfo {
     pub modified_unix: Option<i64>,
     pub trust_metadata_complete: bool,
     pub release_metadata_complete: bool,
+    /// The registry's release-time map predates this packument, so a version
+    /// it doesn't date was published after the map and can't be proven old.
+    pub(crate) release_times_predate_packument: bool,
     pub versions_complete: bool,
     pub covered_ranges: HashSet<String>,
     pub workspace_versions: HashSet<NpmVersion>,
@@ -508,6 +511,7 @@ impl CachedPackageInfo {
             modified_unix: None,
             trust_metadata_complete: false,
             release_metadata_complete: false,
+            release_times_predate_packument: false,
             versions_complete: true,
             covered_ranges: HashSet::new(),
             workspace_versions: HashSet::new(),
@@ -852,10 +856,12 @@ impl CachedPackageInfo {
             .iter()
             .map(|(version, _, _)| *version)
             .collect::<HashSet<_>>();
+        let mut dates_a_version = false;
         for (version, published_at) in &release_times.time {
             let Some(version) = self.core.version_id(version) else {
                 continue;
             };
+            dates_a_version = true;
             if known_release_versions.insert(version) {
                 releases.push((
                     version,
@@ -872,7 +878,22 @@ impl CachedPackageInfo {
         });
         let all_versions_covered = self.core.versions.is_empty()
             || (0..self.core.versions.len()).all(|idx| known_release_versions.contains(&idx));
-        if !release_times.time.is_empty() && (all_versions_covered || modified_matches) {
+        // A map that dates versions of this package is every date its source
+        // has, so asking again can't fill a gap. When it shares the packument's
+        // `modified`, an undated version is a gap in the registry's records and
+        // the release-age policy's missing-time rule decides it; otherwise the
+        // map comes from before the packument changed, and an undated version
+        // was published after it. A full document that dates nothing comes from
+        // a registry that keeps no dates.
+        if modified_matches {
+            self.release_times_predate_packument = false;
+        } else if dates_a_version && !all_versions_covered {
+            self.release_times_predate_packument = true;
+        }
+        if dates_a_version
+            || release_times.versions.is_some()
+            || (!release_times.time.is_empty() && modified_matches)
+        {
             self.release_metadata_complete = true;
         }
 
@@ -1093,6 +1114,13 @@ impl CachedPackageInfo {
         self.workspace_versions
             .iter()
             .any(|version| self.range_satisfies(range, version))
+    }
+
+    /// Whether a version without a publish time was published after the
+    /// release-time map this entry holds, and so can't be proven old.
+    #[inline]
+    pub fn undated_versions_postdate_release_times(&self) -> bool {
+        self.release_times_predate_packument
     }
 
     pub fn needs_trust_metadata(&self, policy: &ResolverPolicy) -> bool {
@@ -1651,6 +1679,7 @@ impl ManifestCacheBuilder {
             trust_metadata_complete: self.trust_metadata_complete,
             release_metadata_complete: !version_records.is_empty()
                 && release.records.len() >= version_records.len(),
+            release_times_predate_packument: false,
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges,
             workspace_versions: self.workspace_versions,
@@ -2331,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn skewed_partial_release_times_do_not_mark_release_metadata_complete() {
+    fn skewed_partial_release_times_complete_release_metadata_with_undated_versions_too_new() {
         let mut info = info_from(vec![manifest("1.0.0"), manifest("2.0.0")]);
         info.modified = Some("2026-11-22T12:00:00.000Z".to_string());
         info.modified_unix = Some(1_795_348_800);
@@ -2350,9 +2379,104 @@ mod tests {
         info.merge_release_times(&skewed);
 
         assert!(
-            !info.release_metadata_complete,
-            "missing timestamp for 2.0.0 with mismatched modified must not mark release metadata complete"
+            info.release_metadata_complete,
+            "asking the same source again can't date 2.0.0"
         );
+        assert!(
+            info.release_times_predate_packument,
+            "2.0.0 was published after a map whose modified differs from the packument's"
+        );
+
+        let mut current = skewed.clone();
+        current.time.insert(
+            "modified".to_string(),
+            "2026-11-22T12:00:00.000Z".to_string(),
+        );
+        info.merge_release_times(&current);
+        assert!(
+            !info.release_times_predate_packument,
+            "a map from the same packument makes 2.0.0 a gap in the registry's records"
+        );
+    }
+
+    #[test]
+    fn an_undated_version_after_the_time_map_waits_until_the_packument_change_clears_the_age() {
+        let mut info = info_from(vec![manifest("1.0.0"), manifest("2.0.0")]);
+        info.modified = Some("2025-06-30T00:00:00.000Z".to_string());
+        info.modified_unix = Some(1_751_241_600);
+        info.merge_release_times(&lpm_registry::ReleaseTimeMetadata {
+            name: Some("fixture".to_string()),
+            time: HashMap::from([
+                (
+                    "modified".to_string(),
+                    "2025-01-01T00:00:00.000Z".to_string(),
+                ),
+                ("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string()),
+            ]),
+            versions: Some(HashMap::new()),
+        });
+        let canonical = CanonicalKey::npm("fixture");
+        // One-day release age with its cutoff a day before the packument changed.
+        let policy = ResolverPolicy::with_cutoff_unix(
+            86_400,
+            1_751_241_600 - 86_400,
+            crate::TrustPolicyMode::Off,
+        );
+
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &policy,
+            ),
+            crate::ReleaseTimeStatus::TooNew {
+                remaining_secs: 86_400
+            }
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &info,
+                &NpmVersion::parse("1.0.0").unwrap(),
+                &policy,
+            ),
+            crate::ReleaseTimeStatus::Allowed
+        );
+    }
+
+    #[test]
+    fn a_full_map_that_dates_nothing_completes_release_metadata_without_dating_anything() {
+        let mut info = info_from(vec![manifest("1.0.0"), manifest("2.0.0")]);
+        let undated = lpm_registry::ReleaseTimeMetadata {
+            name: Some("fixture".to_string()),
+            time: HashMap::new(),
+            versions: Some(HashMap::new()),
+        };
+
+        info.merge_release_times(&undated);
+
+        assert!(info.release_metadata_complete);
+        assert!(
+            !info.release_times_predate_packument,
+            "a registry that keeps no dates leaves undated versions to the missing-time rule"
+        );
+    }
+
+    #[test]
+    fn a_map_dating_some_versions_marks_the_rest_too_new_when_the_packument_has_no_modified() {
+        let mut info = info_from(vec![manifest("1.0.0"), manifest("2.0.0")]);
+        assert!(info.modified.is_none());
+        let partial = lpm_registry::ReleaseTimeMetadata {
+            name: Some("fixture".to_string()),
+            time: HashMap::from([("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string())]),
+            versions: Some(HashMap::new()),
+        };
+
+        info.merge_release_times(&partial);
+
+        assert!(info.release_metadata_complete);
+        assert!(info.release_times_predate_packument);
     }
 
     #[test]

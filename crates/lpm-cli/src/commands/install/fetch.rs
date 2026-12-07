@@ -4368,11 +4368,11 @@ pub(super) fn pick_speculative_version_with_policy(
         let Ok(parsed) = lpm_resolver::NpmVersion::parse(v_str) else {
             return false;
         };
-        match policy.release_time_status_for_package_version(
-            &canonical,
-            &parsed,
-            meta.info.published_at(v_str),
-        ) {
+        let published_at = meta.info.published_at(v_str);
+        if published_at.is_none() && meta.info.undated_versions_postdate_release_times() {
+            return false;
+        }
+        match policy.release_time_status_for_package_version(&canonical, &parsed, published_at) {
             lpm_resolver::ReleaseTimeStatus::Allowed => true,
             lpm_resolver::ReleaseTimeStatus::Missing => {
                 !policy.metadata_may_need_release_times(&canonical, meta.info.modified.as_deref())

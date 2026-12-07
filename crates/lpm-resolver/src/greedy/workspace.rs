@@ -698,8 +698,9 @@ fn projection_satisfies_release_age_policy(
             return false;
         };
         let status = if let Some(info) = result.cache.get(&canonical) {
-            let published_at = info.published_at(&resolution.version);
-            policy.release_time_status_for_package_version(&canonical, &version, published_at)
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical, info, &version, policy,
+            )
         } else {
             policy.release_time_status_for_package_version(&canonical, &version, None)
         };
