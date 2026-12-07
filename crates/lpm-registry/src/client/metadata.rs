@@ -4635,6 +4635,8 @@ impl RegistryClient {
             missing_times: Vec<String>,
             cache_hit_count: usize,
             release_times_cache_hit: Option<(ReleaseTimeMetadata, std::time::Duration)>,
+            /// Cached publish times of the versions the registry must answer.
+            missing_version_times: HashMap<String, String>,
             sidecars_to_backfill: Vec<String>,
         }
 
@@ -4740,20 +4742,23 @@ impl RegistryClient {
                         continue;
                     }
                 }
+                // A sidecar is derived from the source packument it names, so it
+                // stays current for as long as that fresh packument does, whatever
+                // its own expiry.
                 if let (Some(content_id), Some(path)) =
                     (source_content_id, vp.blocked_sidecar.as_deref())
-                    && let Some(entry) = Self::read_metadata_cache_path_entry_as::<
+                    && let Some((sidecar, _, _)) = Self::read_stale_metadata_cache_path_as::<
                         CachedBlockedSetVersionEntry,
                     >(path)
-                    && entry.value.source_content_id == content_id
+                    && sidecar.source_content_id == content_id
                 {
                     cache_hit_count += 1;
-                    if let Some(time) = entry.value.time {
+                    if let Some(time) = sidecar.time {
                         result.time.insert(version.clone(), time);
-                    } else if entry.value.version_meta.is_some() {
+                    } else if sidecar.version_meta.is_some() {
                         missing_times.push(version.clone());
                     }
-                    if let Some(version_meta) = entry.value.version_meta {
+                    if let Some(version_meta) = sidecar.version_meta {
                         result.versions.insert(version, version_meta);
                     }
                     continue;
@@ -4785,7 +4790,17 @@ impl RegistryClient {
             }
 
             let mut release_times_cache_hit = None;
-            if !missing_times.is_empty() {
+            let mut missing_version_times = HashMap::new();
+            let times_for_missing = |time: &HashMap<String, String>| -> HashMap<String, String> {
+                missing
+                    .iter()
+                    .filter_map(|version| {
+                        time.get(version)
+                            .map(|published| (version.clone(), published.clone()))
+                    })
+                    .collect()
+            };
+            if !missing_times.is_empty() || !missing.is_empty() {
                 if let Some(rt) = memory_release_times {
                     missing_times.retain(|version| {
                         if let Some(time) = rt.time.get(version) {
@@ -4796,26 +4811,34 @@ impl RegistryClient {
                             true
                         }
                     });
+                    missing_version_times = times_for_missing(&rt.time);
                 } else {
-                    let disk_rt = release_times_cache_path
-                        .as_deref()
-                        .and_then(|path| {
-                            Self::read_metadata_cache_path_entry_as::<ReleaseTimeMetadata>(path)
-                        })
-                        .filter(|entry| entry.value.matches_package(&pkg_name_owned))
-                        .or_else(|| {
-                            full_cache_path
-                                .as_deref()
-                                .and_then(|path| {
-                                    Self::read_metadata_cache_path_entry_as::<ReleaseTimeMetadata>(
-                                        path,
-                                    )
-                                })
-                                .filter(|entry| {
-                                    entry.value.matches_package(&pkg_name_owned)
-                                        && !entry.value.time.is_empty()
-                                })
-                        });
+                    // A version's publish time never changes, so an expired map
+                    // that lists it still gives it, and the report decides nothing
+                    // from it. Dist and behavioral tags can be reclassified, so the
+                    // records above stay fresh-only.
+                    let disk_rt =
+                        release_times_cache_path
+                            .as_deref()
+                            .and_then(|path| {
+                                Self::read_metadata_cache_path_entry_of_any_age_as::<
+                                    ReleaseTimeMetadata,
+                                >(path)
+                            })
+                            .filter(|entry| entry.value.matches_package(&pkg_name_owned))
+                            .or_else(|| {
+                                full_cache_path
+                                    .as_deref()
+                                    .and_then(|path| {
+                                        Self::read_metadata_cache_path_entry_of_any_age_as::<
+                                            ReleaseTimeMetadata,
+                                        >(path)
+                                    })
+                                    .filter(|entry| {
+                                        entry.value.matches_package(&pkg_name_owned)
+                                            && !entry.value.time.is_empty()
+                                    })
+                            });
                     if let Some(entry) = disk_rt {
                         missing_times.retain(|version| {
                             if let Some(time) = entry.value.time.get(version) {
@@ -4826,6 +4849,7 @@ impl RegistryClient {
                                 true
                             }
                         });
+                        missing_version_times = times_for_missing(&entry.value.time);
                         release_times_cache_hit = Some((entry.value, entry.remaining_freshness));
                     }
                 }
@@ -4838,6 +4862,7 @@ impl RegistryClient {
                 missing_times,
                 cache_hit_count,
                 release_times_cache_hit,
+                missing_version_times,
                 sidecars_to_backfill,
             }
         })
@@ -4898,6 +4923,14 @@ impl RegistryClient {
             }
         }
 
+        missing_times.retain(|version| match outcome.missing_version_times.get(version) {
+            Some(published) => {
+                result.time.insert(version.clone(), published.clone());
+                sidecars_to_backfill.push(version.clone());
+                false
+            }
+            None => true,
+        });
         if !missing_times.is_empty() {
             let fetched_release_times = if route == crate::UpstreamRoute::NpmDirect {
                 let expected_modified = source_cache_key

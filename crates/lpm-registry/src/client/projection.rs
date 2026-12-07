@@ -47,6 +47,18 @@ pub enum ResolutionMetadata<P> {
     Projected(P),
 }
 
+/// What an expired cache entry last said about a public npm package.
+#[derive(Debug)]
+pub enum StaleResolverView<P> {
+    /// A history: complete, or only the latest and newest stable versions.
+    History {
+        metadata: ResolutionMetadata<P>,
+        versions_complete: bool,
+    },
+    /// The `/latest` version document alone.
+    Latest(Box<crate::types::VersionMetadata>),
+}
+
 impl ResolutionMetadata<NoProjection> {
     pub fn into_document(self) -> PackageMetadata {
         match self {

@@ -1,15 +1,16 @@
 use super::edge::process_edge_with_preferred;
 use super::manifest::{
     ExactLaneOptions, ExactMetadataFetchOutcome, FetchResult, FetchedMetadata,
-    MetadataFetchCompletion, MetadataFetchKey, cached_manifest_from_importer_or_facts,
-    complete_metadata_fetch, ensure_policy_metadata_for_cached_manifest,
-    exact_document_lane_eligible, exact_metadata_fast_path_eligible,
-    fetch_metadata_for_resolver_with_permit, fetch_metadata_for_resolver_with_permit_and_exact,
+    MetadataFetchCompletion, MetadataFetchKey, StaleSeedView,
+    cached_manifest_from_importer_or_facts, complete_metadata_fetch,
+    ensure_policy_metadata_for_cached_manifest, exact_document_lane_eligible,
+    exact_metadata_fast_path_eligible, fetch_metadata_for_resolver_with_permit,
+    fetch_metadata_for_resolver_with_permit_and_exact,
     fetch_metadata_for_resolver_with_trace_detail, fetch_preferred_metadata_for_resolver,
     fetch_preferred_prefetch_metadata_for_resolver, hydrate_cached_manifest_for_edge,
     parse_borrowed_fetched_metadata, parse_cached_metadata_for_resolver, parse_fetched_metadata,
-    parse_partial_fetched_metadata, publish_direct_base_fact, reads_public_npm,
-    try_fetch_exact_metadata_for_resolver,
+    parse_partial_fetched_metadata, publish_direct_base_fact, read_stale_seed_view,
+    reads_public_npm, stale_seed_dependencies, try_fetch_exact_metadata_for_resolver,
 };
 use super::peer::{drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from};
 use super::prelude::*;
@@ -24,6 +25,17 @@ use tracing::Instrument as _;
 
 const EXACT_DOCUMENT_CONCURRENCY_MULTIPLIER: usize = 4;
 const MAX_EXACT_DOCUMENT_CONCURRENCY: usize = 96;
+const REVALIDATION_CONCURRENCY_MULTIPLIER: usize = 4;
+const MAX_REVALIDATION_CONCURRENCY: usize = 128;
+
+/// Concurrent revalidations of expired cache entries for a packument limit.
+/// Most are answered 304 or with a small `/latest` document, and the
+/// registry client bounds the memory of any large body itself.
+fn revalidation_limit(limit: usize) -> usize {
+    limit
+        .saturating_mul(REVALIDATION_CONCURRENCY_MULTIPLIER)
+        .clamp(1, MAX_REVALIDATION_CONCURRENCY)
+}
 
 /// Command-scoped permit pool shared by importer-local resolver passes.
 #[derive(Clone)]
@@ -31,6 +43,7 @@ pub struct SharedMetadataConcurrency {
     semaphore: Arc<tokio::sync::Semaphore>,
     exact_document_semaphore: Arc<tokio::sync::Semaphore>,
     policy_semaphore: Arc<tokio::sync::Semaphore>,
+    revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     limit: usize,
     exact_document_limit: usize,
 }
@@ -46,6 +59,9 @@ impl SharedMetadataConcurrency {
             semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
             exact_document_semaphore: Arc::new(tokio::sync::Semaphore::new(exact_document_limit)),
             policy_semaphore: Arc::new(tokio::sync::Semaphore::new(24)),
+            revalidation_semaphore: Arc::new(tokio::sync::Semaphore::new(revalidation_limit(
+                limit,
+            ))),
             limit,
             exact_document_limit,
         }
@@ -72,6 +88,7 @@ impl SharedMetadataConcurrency {
                 &other.exact_document_semaphore,
             )
             && Arc::ptr_eq(&self.policy_semaphore, &other.policy_semaphore)
+            && Arc::ptr_eq(&self.revalidation_semaphore, &other.revalidation_semaphore)
     }
 
     fn semaphore(&self) -> Arc<tokio::sync::Semaphore> {
@@ -85,11 +102,23 @@ impl SharedMetadataConcurrency {
     fn policy_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(&self.policy_semaphore)
     }
+
+    fn revalidation_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.revalidation_semaphore)
+    }
 }
 
 #[cfg(test)]
 mod shared_metadata_concurrency_tests {
     use super::*;
+
+    #[test]
+    fn stale_cache_revalidations_are_capped_at_128_whatever_the_packument_limit() {
+        assert_eq!(revalidation_limit(1), 4);
+        assert_eq!(revalidation_limit(8), 32);
+        assert_eq!(revalidation_limit(crate::DEFAULT_NPM_FANOUT), 128);
+        assert_eq!(revalidation_limit(crate::MAX_NPM_FANOUT), 128);
+    }
 
     #[test]
     fn metadata_permit_pool_caps_untrusted_limits() {
@@ -896,6 +925,11 @@ const MAX_PREFETCHED_READY_CACHE: usize = 256;
 const MAX_PREFETCH_PENDING: usize = 64;
 const MAX_PREFETCH_DEPTH: u8 = 3;
 const MAX_PREFETCH_PER_BLOCKED_CALL: usize = 64;
+/// Bound on stale-cache seeds in one resolution, far above any real closure.
+const MAX_STALE_SEEDS: usize = 16_384;
+/// Revalidated answers held for demand that hasn't asked yet. Past this the
+/// wave pauses; an answer it drops still refreshed the cache.
+const MAX_STALE_PREFETCHED_READY: usize = 512;
 
 fn prefetched_result_usable(
     result: &FetchResult,
@@ -934,6 +968,10 @@ struct PendingPrefetch {
     include_speculation: bool,
     trace_metadata_fetches: bool,
     telemetry: Arc<MetadataFetchTelemetry>,
+    /// Revalidates an expired entry through the same request demand would
+    /// make, so the entry's validator applies, rather than the cheaper
+    /// speculative path, which sends a complete-history request without one.
+    revalidates_stale_entry: bool,
 }
 
 struct PromotedPrefetch {
@@ -945,6 +983,9 @@ struct MetadataFetchScheduler {
     semaphore: Arc<tokio::sync::Semaphore>,
     exact_document_semaphore: Arc<tokio::sync::Semaphore>,
     policy_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounds the stale-cache wave instead of the packument permits demand
+    /// needs.
+    revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     jobs: tokio::task::JoinSet<(MetadataFetchKey, FetchResult)>,
     prefetch_jobs: tokio::task::JoinSet<(CanonicalKey, FetchResult, bool)>,
     prefetch_inflight: AHashSet<CanonicalKey>,
@@ -957,6 +998,49 @@ struct MetadataFetchScheduler {
     pending_exact_documents: PendingDemandQueue,
     ready: VecDeque<(MetadataFetchKey, FetchResult)>,
     fallback_metadata: Arc<FallbackMetadata>,
+    /// Packages the resolver has asked for, which a speculative prefetch
+    /// would only duplicate.
+    demanded: AHashSet<CanonicalKey>,
+    /// Seeds of the stale-cache wave: each reads one package's expired cache
+    /// entry and names the dependencies its resolution would ask for next.
+    stale_seed_jobs: tokio::task::JoinSet<StaleSeed>,
+    stale_seeded: AHashSet<(CanonicalKey, String)>,
+    stale_seed_context: Option<Arc<StaleSeedContext>>,
+    stale_prefetch_pending: VecDeque<(CanonicalKey, NpmRange)>,
+    stale_prefetch_queued: AHashSet<CanonicalKey>,
+    stale_prefetch_inflight: AHashSet<CanonicalKey>,
+    stale_prefetched_ready: AHashMap<CanonicalKey, FetchResult>,
+    /// Packages the wave has revalidated or tried to, so a failed attempt
+    /// isn't repeated for every seed that names the package again.
+    stale_revalidation_attempted: AHashSet<CanonicalKey>,
+}
+
+/// What every stale-cache seed and the revalidations it starts share.
+struct StaleSeedContext {
+    client: Arc<RegistryClient>,
+    route_table: RouteTable,
+    policy: ResolverPolicy,
+    telemetry: Arc<MetadataFetchTelemetry>,
+    trace_metadata_fetches: bool,
+    include_speculation: bool,
+    /// Packages an override may redirect, whose expired view can't say
+    /// what demand will ask for.
+    override_targets: Arc<std::collections::HashSet<String>>,
+    /// False when the metadata cache holds nothing: no seed could find an
+    /// expired entry, so none is started.
+    cache_has_entries: bool,
+    /// Each package's expired view, read once and asked again for every
+    /// range the package appears with; None when it has no expired entry.
+    views: std::sync::Mutex<AHashMap<CanonicalKey, Option<Arc<StaleSeedView>>>>,
+}
+
+/// What one stale-cache seed found for a package and range.
+struct StaleSeed {
+    canonical: CanonicalKey,
+    range: NpmRange,
+    /// The dependencies its expired entry names, or None when it has no
+    /// expired entry.
+    dependencies: Option<Vec<(CanonicalKey, NpmRange)>>,
 }
 
 #[derive(Default)]
@@ -982,10 +1066,14 @@ impl MetadataFetchScheduler {
         semaphore: Arc<tokio::sync::Semaphore>,
         exact_document_semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Self {
+        let revalidation_semaphore = Arc::new(tokio::sync::Semaphore::new(revalidation_limit(
+            semaphore.available_permits(),
+        )));
         Self::with_policy_semaphore(
             semaphore,
             exact_document_semaphore,
             Arc::new(tokio::sync::Semaphore::new(24)),
+            revalidation_semaphore,
         )
     }
 
@@ -993,12 +1081,14 @@ impl MetadataFetchScheduler {
         semaphore: Arc<tokio::sync::Semaphore>,
         exact_document_semaphore: Arc<tokio::sync::Semaphore>,
         policy_semaphore: Arc<tokio::sync::Semaphore>,
+        revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let prefetch_cap = (semaphore.available_permits() / 2).clamp(1, 12);
         Self {
             semaphore,
             exact_document_semaphore,
             policy_semaphore,
+            revalidation_semaphore,
             jobs: tokio::task::JoinSet::new(),
             prefetch_jobs: tokio::task::JoinSet::new(),
             prefetch_inflight: AHashSet::with_capacity(prefetch_cap),
@@ -1011,6 +1101,15 @@ impl MetadataFetchScheduler {
             pending_exact_documents: PendingDemandQueue::default(),
             ready: VecDeque::new(),
             fallback_metadata: Arc::default(),
+            demanded: AHashSet::new(),
+            stale_seed_jobs: tokio::task::JoinSet::new(),
+            stale_seeded: AHashSet::new(),
+            stale_seed_context: None,
+            stale_prefetch_pending: VecDeque::new(),
+            stale_prefetch_queued: AHashSet::new(),
+            stale_prefetch_inflight: AHashSet::new(),
+            stale_prefetched_ready: AHashMap::new(),
+            stale_revalidation_attempted: AHashSet::new(),
         }
     }
 
@@ -1028,8 +1127,11 @@ impl MetadataFetchScheduler {
                 &pending.canonical,
                 &pending.policy,
             );
-        let is_plain_packument_prefetch =
-            pending.exact_version.is_none() && pending.preferred_range.is_none();
+        // A failed stale-cache revalidation is a guess gone wrong; demand
+        // retries on its own rather than inheriting the error.
+        let is_plain_packument_prefetch = pending.exact_version.is_none()
+            && pending.preferred_range.is_none()
+            && !pending.revalidates_stale_entry;
         self.prefetch_jobs.spawn(async move {
             let _active_fetch = pending.telemetry.enter();
             let result = if exact_document_lane {
@@ -1079,6 +1181,21 @@ impl MetadataFetchScheduler {
                     }
                 }
             } else if pending.exact_version.is_none()
+                && pending.revalidates_stale_entry
+                && let Some(range) = pending.preferred_range
+            {
+                let _permit = permit;
+                fetch_preferred_metadata_for_resolver(
+                    &pending.client,
+                    &pending.route_table,
+                    &pending.canonical,
+                    &pending.policy,
+                    pending.include_speculation,
+                    pending.trace_metadata_fetches,
+                    range,
+                )
+                .await
+            } else if pending.exact_version.is_none()
                 && let Some(range) = pending.preferred_range
             {
                 fetch_preferred_prefetch_metadata_for_resolver(
@@ -1109,6 +1226,167 @@ impl MetadataFetchScheduler {
             };
             (pending.canonical, result, is_plain_packument_prefetch)
         });
+    }
+
+    /// Start the stale-cache wave from a package demand just asked for: read
+    /// its expired cache entry, if any, in the background, and seed each
+    /// dependency it names in turn. A dependency whose own expired entry is
+    /// found is revalidated ahead of demand, so a stale cache revalidates in
+    /// one wave rather than one dependency level at a time. Answers still
+    /// commit only after they arrive.
+    fn seed_stale_closure(
+        &mut self,
+        dispatch: &MetadataFetchDispatch<'_>,
+        canonical: &CanonicalKey,
+        range: &NpmRange,
+        include_speculation: bool,
+        overrides: &OverrideSet,
+    ) {
+        if self.stale_seed_context.is_none() {
+            self.stale_seed_context = Some(Arc::new(StaleSeedContext {
+                client: dispatch.client.clone(),
+                route_table: dispatch.route_table.clone(),
+                policy: dispatch.policy.clone(),
+                telemetry: Arc::clone(dispatch.telemetry),
+                trace_metadata_fetches: dispatch.trace_metadata_fetches,
+                include_speculation,
+                override_targets: Arc::new(overrides.target_names().clone()),
+                cache_has_entries: dispatch.client.has_metadata_cache_entries(),
+                views: std::sync::Mutex::default(),
+            }));
+        }
+        self.spawn_stale_seed(canonical.clone(), range.clone());
+    }
+
+    fn spawn_stale_seed(&mut self, canonical: CanonicalKey, range: NpmRange) {
+        let Some(context) = self.stale_seed_context.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let CanonicalKey::Npm { name } = &canonical else {
+            return;
+        };
+        if !context.cache_has_entries
+            || context.override_targets.contains(name)
+            || !matches!(
+                context.route_table.route_for_package(name),
+                UpstreamRoute::NpmDirect
+            )
+            || self.stale_seeded.len() >= MAX_STALE_SEEDS
+            || !self
+                .stale_seeded
+                .insert((canonical.clone(), range.to_string()))
+        {
+            return;
+        }
+        self.stale_seed_jobs.spawn(async move {
+            let remembered = context
+                .views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&canonical)
+                .cloned();
+            let view = match remembered {
+                Some(view) => view,
+                None => {
+                    let view = read_stale_seed_view(&context.client, &canonical)
+                        .await
+                        .map(Arc::new);
+                    context
+                        .views
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(canonical.clone(), view.clone());
+                    view
+                }
+            };
+            let dependencies = view
+                .map(|view| stale_seed_dependencies(&view, &canonical, &range, &context.policy));
+            StaleSeed {
+                canonical,
+                range,
+                dependencies,
+            }
+        });
+    }
+
+    /// Revalidate the seeded package ahead of demand when its expired entry
+    /// was found and demand would take the same request, then seed each
+    /// dependency the entry names. Exact pins are never revalidated: their
+    /// version documents don't expire.
+    fn take_stale_seed(&mut self, seed: StaleSeed) {
+        let Some(context) = self.stale_seed_context.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let StaleSeed {
+            canonical,
+            range,
+            dependencies,
+        } = seed;
+        let Some(dependencies) = dependencies else {
+            return;
+        };
+        if range.exact_version_ref().is_none()
+            && range.dist_tag().is_none_or(|tag| tag == "latest")
+            && exact_metadata_fast_path_eligible(
+                &context.client,
+                &context.route_table,
+                &canonical,
+                &context.policy,
+            )
+            && !self.demanded.contains(&canonical)
+            && !self.prefetch_inflight.contains(&canonical)
+            && !self.prefetched_ready.contains_key(&canonical)
+            && !self.stale_prefetched_ready.contains_key(&canonical)
+            && !self.prefetch_queued.contains(&canonical)
+            && self.stale_revalidation_attempted.insert(canonical.clone())
+        {
+            self.stale_prefetch_queued.insert(canonical.clone());
+            self.stale_prefetch_pending.push_back((canonical, range));
+        }
+        for (dependency, dependency_range) in dependencies {
+            self.spawn_stale_seed(dependency, dependency_range);
+        }
+    }
+
+    fn drain_stale_prefetch_pending(&mut self) {
+        let Some(context) = self.stale_seed_context.as_ref().map(Arc::clone) else {
+            return;
+        };
+        while self.stale_prefetched_ready.len() < MAX_STALE_PREFETCHED_READY {
+            let Some((canonical, range)) = self.stale_prefetch_pending.pop_front() else {
+                break;
+            };
+            if !self.stale_prefetch_queued.remove(&canonical)
+                || self.demanded.contains(&canonical)
+                || self.prefetch_inflight.contains(&canonical)
+                || self.prefetched_ready.contains_key(&canonical)
+                || self.stale_prefetched_ready.contains_key(&canonical)
+            {
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&self.revalidation_semaphore).try_acquire_owned() else {
+                self.stale_prefetch_queued.insert(canonical.clone());
+                self.stale_prefetch_pending.push_front((canonical, range));
+                break;
+            };
+            lpm_registry::timing::record_stale_revalidation_prefetch();
+            self.stale_prefetch_inflight.insert(canonical.clone());
+            self.spawn_prefetch(
+                PendingPrefetch {
+                    canonical,
+                    client: context.client.clone(),
+                    route_table: context.route_table.clone(),
+                    policy: context.policy.clone(),
+                    exact_version: None,
+                    preferred_range: Some(range),
+                    include_speculation: context.include_speculation,
+                    trace_metadata_fetches: context.trace_metadata_fetches,
+                    telemetry: Arc::clone(&context.telemetry),
+                    revalidates_stale_entry: true,
+                },
+                permit,
+            );
+        }
     }
 
     fn drain_prefetch_pending(&mut self) {
@@ -1183,6 +1461,7 @@ impl MetadataFetchScheduler {
             include_speculation,
             trace_metadata_fetches: dispatch.trace_metadata_fetches,
             telemetry: Arc::clone(dispatch.telemetry),
+            revalidates_stale_entry: false,
         };
         if can_spawn_now && let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
             self.spawn_prefetch(pending, permit);
@@ -1233,6 +1512,9 @@ impl MetadataFetchScheduler {
 
     fn abort_unpromoted_prefetches(&mut self) {
         self.prefetch_pending.clear();
+        self.stale_prefetch_pending.clear();
+        self.stale_prefetch_queued.clear();
+        self.stale_seed_jobs.abort_all();
         self.prefetch_queued.clear();
         if self.promoted_prefetches.is_empty() && !self.prefetch_jobs.is_empty() {
             self.prefetch_jobs.abort_all();
@@ -1330,7 +1612,12 @@ impl MetadataFetchScheduler {
             &policy,
         );
         self.prefetch_queued.remove(&canonical);
-        if let Some(prefetched_result) = self.prefetched_ready.remove(&canonical)
+        self.stale_prefetch_queued.remove(&canonical);
+        self.demanded.insert(canonical.clone());
+        if let Some(prefetched_result) = self
+            .prefetched_ready
+            .remove(&canonical)
+            .or_else(|| self.stale_prefetched_ready.remove(&canonical))
             && prefetched_result_usable(
                 &prefetched_result,
                 exact_version.as_deref(),
@@ -1340,7 +1627,11 @@ impl MetadataFetchScheduler {
             self.ready.push_back((request_key, prefetched_result));
             return;
         }
-        if self.prefetch_inflight.contains(&canonical) {
+        // An exact pin's version document never expires, so it needn't wait
+        // for a range revalidation the stale-cache wave has in flight.
+        if self.prefetch_inflight.contains(&canonical)
+            && !(exact_version.is_some() && self.stale_prefetch_inflight.contains(&canonical))
+        {
             let pending = PendingMetadataFetch {
                 timeline,
                 canonical: canonical.clone(),
@@ -1621,6 +1912,7 @@ impl MetadataFetchScheduler {
             self.spawn(pending, permit);
         }
         self.drain_prefetch_pending();
+        self.drain_stale_prefetch_pending();
     }
 
     async fn join_next(
@@ -1682,11 +1974,19 @@ impl MetadataFetchScheduler {
                     self.fill_available();
                     return Some(joined);
                 }
+                Some(seeded) = self.stale_seed_jobs.join_next(), if !self.stale_seed_jobs.is_empty() => {
+                    if let Ok(seed) = seeded {
+                        self.take_stale_seed(seed);
+                    }
+                    self.fill_available();
+                }
                 Some(joined) = self.prefetch_jobs.join_next(), if !self.prefetch_jobs.is_empty() => {
                     self.fill_available();
                     match joined {
                         Ok((canonical, result, is_plain_packument_prefetch)) => {
                             self.prefetch_inflight.remove(&canonical);
+                            let revalidated_stale_entry =
+                                self.stale_prefetch_inflight.remove(&canonical);
                             if let Some(promoted) = self.promoted_prefetches.remove(&canonical) {
                                 let mut first_ready = None;
                                 for item in promoted {
@@ -1719,6 +2019,12 @@ impl MetadataFetchScheduler {
                                 }
                                 if let Some(first_key) = first_ready {
                                     return Some(Ok((first_key, result)));
+                                }
+                            } else if revalidated_stale_entry {
+                                if result.is_ok()
+                                    && self.stale_prefetched_ready.len() < MAX_STALE_PREFETCHED_READY
+                                {
+                                    self.stale_prefetched_ready.insert(canonical, result);
                                 }
                             } else if result.is_ok()
                                 && self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE
@@ -3206,6 +3512,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
         Arc::clone(&metadata_sem),
         exact_document_sem,
         Arc::clone(&policy_sem),
+        metadata_concurrency.revalidation_semaphore(),
     );
     let mut worker_batch_stream = None;
     let mut worker_batch_stream_package_specs: Vec<(String, String)> = Vec::new();
@@ -3651,6 +3958,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                 && exact_metadata_fast_path_eligible(&client, &route_table, &canonical, &policy)
                 && edge.range.dist_tag().is_none_or(|tag| tag == "latest"))
             .then(|| edge.range.clone());
+            let seed_range = new_fetch.then(|| edge.range.clone());
             parked.entry(request).or_default().push(edge);
             if new_fetch {
                 let include_speculation = spec_tx.is_some();
@@ -3673,6 +3981,15 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                         worker_batch_candidates.push((canonical, name));
                     }
                 } else {
+                    if let Some(seed_range) = &seed_range {
+                        metadata_jobs.seed_stale_closure(
+                            &metadata_dispatch,
+                            &canonical,
+                            seed_range,
+                            include_speculation,
+                            &state.overrides,
+                        );
+                    }
                     metadata_jobs.enqueue_preferred(
                         &metadata_dispatch,
                         canonical,

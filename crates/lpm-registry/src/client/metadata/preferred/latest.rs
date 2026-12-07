@@ -11,7 +11,11 @@ enum PreferenceProbe<P> {
     Miss {
         has_stale_complete_validator: bool,
         stale_preferred_coverage: Option<StalePreferredCoverage>,
-        stale_latest_validator_version: Option<String>,
+        /// The version of an expired latest document. npm sends no validator
+        /// for `/<pkg>/latest`, so this is a hint: while it satisfies the
+        /// range, asking `/latest` again (2–3 KB) usually answers without the
+        /// packument.
+        stale_latest_version: Option<String>,
     },
 }
 
@@ -74,7 +78,7 @@ fn select_preference<P: MetadataProjection>(
     }
 }
 
-fn valid_latest(name: &str, manifest: &VersionMetadata) -> bool {
+pub(super) fn valid_latest(name: &str, manifest: &VersionMetadata) -> bool {
     if manifest.name != name || lpm_semver::Version::parse(&manifest.version).is_err() {
         return false;
     }
@@ -188,7 +192,7 @@ impl RegistryClient {
             PreferenceProbe::Miss {
                 has_stale_complete_validator,
                 stale_preferred_coverage,
-                stale_latest_validator_version,
+                stale_latest_version,
             } => {
                 crate::timing::record_metadata_cache_miss();
                 let has_usable_stale_history_validator = has_stale_complete_validator
@@ -198,10 +202,7 @@ impl RegistryClient {
                 if has_usable_stale_history_validator {
                     self.fetch_npm_preferred_history::<_, true, P>(name, access, accepts, timings)
                         .await
-                } else if stale_latest_validator_version
-                    .as_deref()
-                    .is_some_and(&accepts)
-                {
+                } else if stale_latest_version.as_deref().is_some_and(&accepts) {
                     let (latest_result, mut latest_timings) =
                         self.fetch_latest_leg::<P>(name, access, &latest_key).await;
                     latest_timings.add_attempt(&timings);
@@ -387,7 +388,7 @@ impl RegistryClient {
             return PreferenceProbe::Miss {
                 has_stale_complete_validator: false,
                 stale_preferred_coverage: None,
-                stale_latest_validator_version: None,
+                stale_latest_version: None,
             };
         }
 
@@ -476,35 +477,33 @@ impl RegistryClient {
             {
                 return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
             }
-            let mut stale_latest_validator_version = None;
+            let mut stale_latest_version = None;
             if let Some(path) = latest_path
                 && let Some(mut entry) = crate::client::cache::open_metadata_cache_entry(&path)
             {
                 let is_fresh = entry.remaining_freshness().is_some();
-                let has_etag = entry.header.etag.is_some();
-                if (is_fresh || has_etag)
-                    && let Some(manifest) = crate::client::cache::decode_metadata_cache_payload::<
-                        VersionMetadata,
-                    >(&mut entry.reader)
+                if let Some(manifest) = crate::client::cache::decode_metadata_cache_payload::<
+                    VersionMetadata,
+                >(&mut entry.reader)
                     && valid_latest(&target_name, &manifest)
                 {
                     if is_fresh {
                         return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
                     }
-                    stale_latest_validator_version = Some(manifest.version);
+                    stale_latest_version = Some(manifest.version);
                 }
             }
             PreferenceProbe::Miss {
                 has_stale_complete_validator,
                 stale_preferred_coverage,
-                stale_latest_validator_version,
+                stale_latest_version,
             }
         })
         .await
         .unwrap_or(PreferenceProbe::Miss {
             has_stale_complete_validator: false,
             stale_preferred_coverage: None,
-            stale_latest_validator_version: None,
+            stale_latest_version: None,
         })
     }
 

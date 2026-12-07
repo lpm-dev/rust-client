@@ -4738,6 +4738,355 @@ async fn blocked_set_meta_hydrates_missing_publish_time_via_suffix_range_and_cac
 }
 
 #[tokio::test]
+async fn blocked_set_meta_reuses_expired_sidecars_bound_to_a_fresh_source_packument() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let suffix_body = br#","time":{"created":"2020-01-01T00:00:00.000Z","modified":"2026-12-01T08:35:13.677Z","5.22.0":"2024-11-05T15:33:34.738Z"}}"#;
+    let total_len: u64 = 68_698_557;
+    let start = total_len - suffix_body.len() as u64;
+    Mock::given(method("GET"))
+        .and(path("/scripted-stale"))
+        .and(header("range", "bytes=-1048576"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-type", "application/json")
+                .insert_header(
+                    "content-range",
+                    format!("bytes {start}-{}/{total_len}", total_len - 1),
+                )
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_bytes(suffix_body.as_slice()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+    let abbreviated: PackageMetadata = serde_json::from_value(serde_json::json!({
+        "name": "scripted-stale",
+        "modified": "2026-12-01T08:35:13.677Z",
+        "versions": {
+            "5.22.0": {
+                "name": "scripted-stale",
+                "version": "5.22.0",
+                "dist": {
+                    "tarball": format!("{}/scripted-stale/-/scripted-stale-5.22.0.tgz", server.uri()),
+                    "integrity": "sha512-scripted"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let source_key =
+        client.npm_direct_metadata_cache_key("scripted-stale", PublicNpmAccess::ANONYMOUS);
+    client.write_metadata_cache_entry(
+        &source_key,
+        &abbreviated,
+        Some("\"source-etag\""),
+        MetadataCacheDirective::Unspecified,
+    );
+    client
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-stale",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the first lookup reads the publish time");
+
+    // Hours later every entry has expired; the install has just revalidated
+    // the source packument (304), which keeps its content.
+    let source_path = client.cache_path(&source_key).unwrap();
+    let expired = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+    for entry in walkdir_files(tmp.path()) {
+        if entry != source_path {
+            std::fs::File::options()
+                .write(true)
+                .open(&entry)
+                .and_then(|file| file.set_times(expired))
+                .unwrap();
+        }
+    }
+
+    let mut later = RegistryClient::new().with_npm_registry_url(server.uri());
+    later.cache_dir = Some(tmp.path().to_path_buf());
+    let meta = later
+        .get_npm_blocked_set_meta_for_versions(
+            "scripted-stale",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the sidecar derived from the unchanged packument still answers");
+    assert_eq!(
+        meta.time.get("5.22.0").map(String::as_str),
+        Some("2024-11-05T15:33:34.738Z")
+    );
+    assert_eq!(
+        meta.versions["5.22.0"]
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.integrity.as_deref()),
+        Some("sha512-scripted")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn blocked_set_meta_takes_publish_times_from_expired_maps_but_dist_from_current_metadata() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/published-facts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "published-facts",
+            "dist-tags": { "latest": "3.1.0" },
+            "versions": {
+                "3.1.0": {
+                    "name": "published-facts",
+                    "version": "3.1.0",
+                    "dist": {
+                        "tarball": format!("{}/published-facts/-/published-facts-3.1.0.tgz", server.uri()),
+                        "integrity": "sha512-current"
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+    // A cold install left the version's document and its package's
+    // release-time map; both have since expired.
+    let version_document: PackageMetadata = serde_json::from_value(serde_json::json!({
+        "name": "published-facts",
+        "versions": {
+            "3.1.0": {
+                "name": "published-facts",
+                "version": "3.1.0",
+                "dist": {
+                    "tarball": format!("{}/published-facts/-/published-facts-3.1.0.tgz", server.uri()),
+                    "integrity": "sha512-expired"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    client.write_metadata_cache_entry(
+        &client.npm_direct_version_metadata_cache_key(
+            "published-facts",
+            "3.1.0",
+            PublicNpmAccess::ANONYMOUS,
+        ),
+        &version_document,
+        None,
+        MetadataCacheDirective::Unspecified,
+    );
+    client.write_metadata_cache_entry(
+        &client.npm_direct_release_times_cache_key("published-facts"),
+        &ReleaseTimeMetadata {
+            name: Some("published-facts".to_owned()),
+            time: HashMap::from([
+                ("modified".to_owned(), "2025-03-01T00:00:00.000Z".to_owned()),
+                ("3.1.0".to_owned(), "2025-02-01T00:00:00.000Z".to_owned()),
+            ]),
+            versions: None,
+        },
+        None,
+        MetadataCacheDirective::Unspecified,
+    );
+    let hours_ago = std::fs::FileTimes::new()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600));
+    for entry in walkdir_files(tmp.path()) {
+        std::fs::File::options()
+            .write(true)
+            .open(&entry)
+            .and_then(|file| file.set_times(hours_ago))
+            .unwrap();
+    }
+
+    let mut later = RegistryClient::new().with_npm_registry_url(server.uri());
+    later.cache_dir = Some(tmp.path().to_path_buf());
+    let meta = later
+        .get_npm_blocked_set_meta_for_versions(
+            "published-facts",
+            &["3.1.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the registry answers the version's current metadata");
+
+    assert_eq!(
+        meta.versions["3.1.0"]
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.integrity.as_deref()),
+        Some("sha512-current"),
+        "an expired record can't speak for metadata the registry may have reclassified"
+    );
+    assert_eq!(
+        meta.time.get("3.1.0").map(String::as_str),
+        Some("2025-02-01T00:00:00.000Z"),
+        "a publish time never changes, so the expired map still gives it"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn blocked_set_meta_rejects_a_sidecar_once_its_source_packument_changes_or_expires() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let suffix_body = br#","time":{"created":"2020-01-01T00:00:00.000Z","modified":"2026-12-01T08:35:13.677Z","5.22.0":"2024-11-05T15:33:34.738Z"}}"#;
+    let total_len: u64 = 68_698_557;
+    let start = total_len - suffix_body.len() as u64;
+    Mock::given(method("GET"))
+        .and(path("/sidecar-source"))
+        .and(header("range", "bytes=-1048576"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-type", "application/json")
+                .insert_header(
+                    "content-range",
+                    format!("bytes {start}-{}/{total_len}", total_len - 1),
+                )
+                .set_body_bytes(suffix_body.as_slice()),
+        )
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = RegistryClient::new().with_npm_registry_url(server.uri());
+    client.cache_dir = Some(tmp.path().to_path_buf());
+    client.synchronous_cache_writes = true;
+    let source = |integrity: &str| -> PackageMetadata {
+        serde_json::from_value(serde_json::json!({
+            "name": "sidecar-source",
+            "modified": "2026-12-01T08:35:13.677Z",
+            "versions": {
+                "5.22.0": {
+                    "name": "sidecar-source",
+                    "version": "5.22.0",
+                    "dist": {
+                        "tarball": format!("{}/sidecar-source/-/sidecar-source-5.22.0.tgz", server.uri()),
+                        "integrity": integrity
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    };
+    let source_key =
+        client.npm_direct_metadata_cache_key("sidecar-source", PublicNpmAccess::ANONYMOUS);
+    let write_source = |client: &RegistryClient, integrity: &str| {
+        client.write_metadata_cache_entry(
+            &source_key,
+            &source(integrity),
+            Some("\"source-etag\""),
+            MetadataCacheDirective::Unspecified,
+        );
+    };
+    let suffix_reads = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.headers.contains_key("range"))
+            .count()
+    };
+    write_source(&client, "sha512-sidecar");
+    client
+        .get_npm_blocked_set_meta_for_versions(
+            "sidecar-source",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the first lookup writes the sidecar");
+    assert_eq!(suffix_reads().await, 1);
+
+    // The source is rewritten with new content: the sidecar no longer matches.
+    write_source(&client, "sha512-rewritten");
+    let mut rewritten = RegistryClient::new().with_npm_registry_url(server.uri());
+    rewritten.cache_dir = Some(tmp.path().to_path_buf());
+    rewritten.synchronous_cache_writes = true;
+    let meta = rewritten
+        .get_npm_blocked_set_meta_for_versions(
+            "sidecar-source",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("the rewritten source answers");
+    assert_eq!(
+        meta.versions["5.22.0"]
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.integrity.as_deref()),
+        Some("sha512-rewritten"),
+        "a sidecar derived from other content doesn't answer"
+    );
+
+    // The source itself expires: nothing vouches for the sidecar.
+    let hours_ago = std::fs::FileTimes::new()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600));
+    for entry in walkdir_files(tmp.path()) {
+        std::fs::File::options()
+            .write(true)
+            .open(&entry)
+            .and_then(|file| file.set_times(hours_ago))
+            .unwrap();
+    }
+    let mut later = RegistryClient::new().with_npm_registry_url(server.uri());
+    later.cache_dir = Some(tmp.path().to_path_buf());
+    let _ = later
+        .get_npm_blocked_set_meta_for_versions(
+            "sidecar-source",
+            &["5.22.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await;
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/sidecar-source"
+                && !request.headers.contains_key("range")),
+        "with its source expired, the sidecar is passed over for the registry"
+    );
+}
+
+fn walkdir_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
 async fn direct_version_document_hits_in_memory_command_cache_without_re_reading_disk() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

@@ -1312,6 +1312,100 @@ async fn stale_latest_with_etag_revalidates_before_fetching_packument() {
     server.verify().await;
 }
 
+/// Cache `version`'s latest document for `pkg` without a validator, expired,
+/// the way a cold install leaves a package whose `/latest` answered first:
+/// npm sends no ETag for `/<pkg>/latest`.
+fn cache_expired_latest_without_validator(
+    client: &RegistryClient,
+    server: &MockServer,
+    version: &str,
+) {
+    let key = client.npm_latest_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let manifest: VersionMetadata =
+        serde_json::from_value(downloadable_history(server)["versions"][version].clone()).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &manifest,
+        None,
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    std::fs::set_times(
+        client.cache_path(&key).unwrap(),
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expired_latest_without_validator_asks_only_for_latest_while_it_satisfies_the_range() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    cache_expired_latest_without_validator(&client, &server, "2.0.0");
+    // A real round trip: long enough for a raced history request to go out.
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "max-age=300")
+                .set_body_json(&downloadable_history(&server)["versions"]["2.0.0"])
+                .set_delay(Duration::from_millis(200)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(downloadable_history(&server)))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let result = within_deadline(client.get_npm_preferred_resolution_metadata_with_timings(
+        "pkg",
+        PublicNpmAccess::ANONYMOUS,
+        |version| version.starts_with("2."),
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(result.fetched.metadata.dist_tags["latest"], "2.0.0");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn expired_latest_without_validator_reads_history_once_latest_leaves_the_range() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    cache_expired_latest_without_validator(&client, &server, "1.0.0");
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(&downloadable_history(&server)["versions"]["2.0.0"]),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_history(&server, &downloadable_history(&server)).await;
+
+    let result = within_deadline(client.get_npm_preferred_resolution_metadata_with_timings(
+        "pkg",
+        PublicNpmAccess::ANONYMOUS,
+        |version| version.starts_with("1."),
+    ))
+    .await
+    .unwrap();
+
+    assert!(result.fetched.metadata.versions.contains_key("1.0.0"));
+    assert_eq!(request_counts(&server).await, (1, 1));
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn stale_partial_preferred_entry_skips_doomed_304_when_range_is_uncovered() {
     let server = MockServer::start().await;
@@ -1412,4 +1506,152 @@ async fn concurrent_complete_and_preferred_history_share_one_abbreviated_flight(
     assert!(preferred.timings.cache_hit);
     assert!(preferred.versions_complete);
     server.verify().await;
+}
+
+fn expire(client: &RegistryClient, key: &str) {
+    std::fs::set_times(
+        client.cache_path(key).unwrap(),
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_resolver_view_reads_an_expired_history_without_network() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let key = client.npm_direct_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let history: PackageMetadata = serde_json::from_value(downloadable_history(&server)).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &history,
+        Some("\"history-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none(),
+        "a fresh entry answers the fetch itself"
+    );
+    expire(&client, &key);
+    let Some(StaleResolverView::History {
+        metadata,
+        versions_complete,
+    }) = client
+        .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+        .await
+    else {
+        panic!("an expired history is read back");
+    };
+    assert!(versions_complete);
+    assert!(metadata.into_document().versions.contains_key("2.0.0"));
+    assert!(request_paths(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn stale_resolver_view_falls_back_to_an_expired_latest_document() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none(),
+        "nothing cached"
+    );
+    cache_expired_latest_without_validator(&client, &server, "2.0.0");
+    let Some(StaleResolverView::Latest(manifest)) = client
+        .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+        .await
+    else {
+        panic!("an expired latest document is read back");
+    };
+    assert_eq!(manifest.version, "2.0.0");
+    assert!(request_paths(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn stale_resolver_view_reads_an_expired_partial_history_and_yields_to_any_fresh_entry() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let preferred_key = client.npm_preferred_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let partial = PreferredMetadata {
+        metadata: serde_json::from_value(downloadable_history(&server)).unwrap(),
+        versions_complete: false,
+    };
+    client.write_metadata_cache_with_directive(
+        &preferred_key,
+        &partial,
+        Some("\"partial-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    let complete_key = client.npm_direct_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let history: PackageMetadata = serde_json::from_value(downloadable_history(&server)).unwrap();
+    client.write_metadata_cache_with_directive(
+        &complete_key,
+        &history,
+        Some("\"history-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    expire(&client, &complete_key);
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none(),
+        "a fresh partial history answers demand while the complete one is expired"
+    );
+    expire(&client, &preferred_key);
+    std::fs::remove_file(client.cache_path(&complete_key).unwrap()).unwrap();
+    let Some(StaleResolverView::History {
+        versions_complete, ..
+    }) = client
+        .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+        .await
+    else {
+        panic!("an expired partial history is read back");
+    };
+    assert!(!versions_complete);
+}
+
+#[tokio::test]
+async fn stale_resolver_view_refuses_an_entry_naming_another_package() {
+    let server = MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = preferred_test_client(&server, cache.path()).await;
+    let key = client.npm_direct_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
+    let mut history = downloadable_history(&server);
+    history["name"] = serde_json::json!("someone-else");
+    let history: PackageMetadata = serde_json::from_value(history).unwrap();
+    client.write_metadata_cache_with_directive(
+        &key,
+        &history,
+        Some("\"history-etag\""),
+        MetadataCacheDirective::Store {
+            fresh_for: Duration::from_secs(300),
+        },
+    );
+    expire(&client, &key);
+
+    assert!(
+        client
+            .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+            .await
+            .is_none()
+    );
 }

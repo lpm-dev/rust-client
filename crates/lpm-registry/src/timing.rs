@@ -372,6 +372,20 @@ pub fn record_oversized_history_skip() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// An expired cache entry was read offline to start the stale-cache wave.
+pub fn record_stale_revalidation_expired_view() {
+    metadata_fetch_detail()
+        .stale_revalidation_expired_view_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// The stale-cache wave started a revalidation ahead of demand.
+pub fn record_stale_revalidation_prefetch() {
+    metadata_fetch_detail()
+        .stale_revalidation_prefetch_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn record_exact_document_policy_bypass() {
     metadata_fetch_detail()
         .exact_document_policy_bypass_count
@@ -602,6 +616,8 @@ struct MetadataFetchDetailCounters {
     route_custom_count: AtomicU64,
     route_lpm_count: AtomicU64,
     route_unknown_count: AtomicU64,
+    stale_revalidation_expired_view_count: AtomicU64,
+    stale_revalidation_prefetch_count: AtomicU64,
     total_sum_ms: AtomicU64,
     total_max_ms: AtomicU64,
     raw_fetch_sum_ms: AtomicU64,
@@ -674,6 +690,10 @@ impl MetadataFetchDetailCounters {
         self.route_custom_count.store(0, Ordering::Relaxed);
         self.route_lpm_count.store(0, Ordering::Relaxed);
         self.route_unknown_count.store(0, Ordering::Relaxed);
+        self.stale_revalidation_expired_view_count
+            .store(0, Ordering::Relaxed);
+        self.stale_revalidation_prefetch_count
+            .store(0, Ordering::Relaxed);
         self.total_sum_ms.store(0, Ordering::Relaxed);
         self.total_max_ms.store(0, Ordering::Relaxed);
         self.raw_fetch_sum_ms.store(0, Ordering::Relaxed);
@@ -986,6 +1006,12 @@ impl MetadataFetchDetailCounters {
             route_custom_count: self.route_custom_count.load(Ordering::Relaxed),
             route_lpm_count: self.route_lpm_count.load(Ordering::Relaxed),
             route_unknown_count: self.route_unknown_count.load(Ordering::Relaxed),
+            stale_revalidation_expired_view_count: self
+                .stale_revalidation_expired_view_count
+                .load(Ordering::Relaxed),
+            stale_revalidation_prefetch_count: self
+                .stale_revalidation_prefetch_count
+                .load(Ordering::Relaxed),
             attribution: MetadataFetchAttributionSnapshot {
                 total_sum_ms: self.total_sum_ms.load(Ordering::Relaxed),
                 total_max_ms: self.total_max_ms.load(Ordering::Relaxed),
@@ -1130,6 +1156,10 @@ pub struct MetadataFetchDetailSnapshot {
     pub route_custom_count: u64,
     pub route_lpm_count: u64,
     pub route_unknown_count: u64,
+    /// Expired cache entries read offline to start the stale-cache wave.
+    pub stale_revalidation_expired_view_count: u64,
+    /// Revalidations the stale-cache wave started ahead of demand.
+    pub stale_revalidation_prefetch_count: u64,
     pub attribution: MetadataFetchAttributionSnapshot,
     pub exact_documents: ExactDocumentSnapshot,
     pub top_slow_packages: MetadataFetchSlowSnapshot,

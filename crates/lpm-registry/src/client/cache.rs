@@ -1100,6 +1100,15 @@ impl RegistryClient {
         }
     }
 
+    /// Whether the metadata cache directory holds anything, so a caller can
+    /// skip lookups that could only find expired entries in it.
+    pub fn has_metadata_cache_entries(&self) -> bool {
+        self.cache_dir
+            .as_deref()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .is_some_and(|mut entries| entries.next().is_some())
+    }
+
     pub(super) fn cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
         let dir = self.cache_dir.as_ref()?;
         use sha2::{Digest, Sha256};
@@ -1380,6 +1389,22 @@ impl RegistryClient {
     ) -> Option<MetadataCacheEntry<T>> {
         let mut entry = open_metadata_cache_entry(path)?;
         let remaining_freshness = entry.remaining_freshness()?;
+        let value = decode_metadata_cache_payload(&mut entry.reader)?;
+        Some(MetadataCacheEntry {
+            value,
+            etag: entry.header.etag,
+            remaining_freshness,
+        })
+    }
+
+    /// [`Self::read_metadata_cache_path_entry_as`] whatever the entry's age,
+    /// for facts that never change once published. An expired entry reports
+    /// no remaining freshness.
+    pub(super) fn read_metadata_cache_path_entry_of_any_age_as<T: serde::de::DeserializeOwned>(
+        path: &std::path::Path,
+    ) -> Option<MetadataCacheEntry<T>> {
+        let mut entry = open_metadata_cache_entry(path)?;
+        let remaining_freshness = entry.remaining_freshness().unwrap_or_default();
         let value = decode_metadata_cache_payload(&mut entry.reader)?;
         Some(MetadataCacheEntry {
             value,
