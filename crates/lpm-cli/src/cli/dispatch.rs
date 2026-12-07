@@ -603,7 +603,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     if command_may_exchange_for_reads(&command) && crate::oidc::registry_read_exchange_available() {
         client = client.with_ci_read_exchange(
             crate::oidc::package_read_exchange(),
-            crate::oidc::refused_read_exchange_available(),
+            crate::oidc::refused_reads(),
         );
     }
 
@@ -3652,6 +3652,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
     .await;
     if let Some(reason) = client.ci_read_failure()
+        && !crate::oidc::read_exchange_failure_was_shown(&reason)
         && result
             .as_ref()
             .err()

@@ -47,6 +47,7 @@ pub mod lpm_dependency_advisory;
 pub mod mock_registry;
 pub mod platform_skipped_optional;
 pub mod request_gate;
+pub mod single_use_oidc;
 pub mod source_recovery;
 pub mod terminal;
 pub mod tls_front;
@@ -1048,6 +1049,8 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("VERCEL_OIDC_TOKEN_FILE");
     cmd.remove_env("LPM_INTERNAL_TEST_VERCEL_OIDC_URL");
     cmd.remove_env("LPM_OIDC_READ_POLICY_ID");
+    cmd.remove_env("LPM_OIDC_READ_TOKEN");
+    cmd.remove_env("LPM_INTERNAL_TEST_READ_TOKEN_LOOPBACK");
     cmd.remove_env("HTTP_PROXY");
     cmd.remove_env("HTTPS_PROXY");
     cmd.remove_env("ALL_PROXY");

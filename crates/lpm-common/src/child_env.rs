@@ -169,6 +169,17 @@ mod tests {
     }
 
     #[test]
+    fn every_oidc_token_a_job_hands_lpm_is_stripped() {
+        for name in [
+            "LPM_OIDC_TOKEN",
+            "LPM_OIDC_READ_TOKEN",
+            "LPM_GITLAB_OIDC_TOKEN",
+        ] {
+            assert!(inherited_env_is_stripped(name), "{name}");
+        }
+    }
+
+    #[test]
     fn a_vercel_oidc_token_and_the_file_holding_it_are_stripped() {
         assert!(inherited_env_is_stripped("VERCEL_OIDC_TOKEN"));
         assert!(inherited_env_is_stripped("VERCEL_OIDC_TOKEN_FILE"));

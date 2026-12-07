@@ -1428,6 +1428,7 @@ impl RegistryClient {
                 && self
                     .obtain_ci_read_token(None, super::transport::PackageRefusal::Package)
                     .await
+                    == super::transport::ReadRecovery::Retry
             {
                 // A second batch that fails leaves the first one's answers.
                 match self

@@ -1,8 +1,8 @@
 //! **Tier placement: cli-binary.** Justification class: **intentionally
 //! minimal binary-surface repros**. Cross-command contract pin: ensures the
-//! `lpm setup ci gitlab` snippet's `LPM_OIDC_TOKEN` env var name +
-//! `aud=https://lpm.dev` audience match what `lpm setup ci npmrc --oidc`
-//! actually exchanges. Single focused assertion against a raw
+//! `lpm setup ci gitlab` snippet's `LPM_OIDC_TOKEN` and `LPM_OIDC_READ_TOKEN`
+//! env var names + `aud=https://lpm.dev` audience match what
+//! `lpm setup ci npmrc --oidc` actually exchanges. Single focused assertion against a raw
 //! wiremock request body. A workflow tier port would inflate this
 //! tight contract pin into harness boilerplate that doesn't add
 //! coverage.
@@ -20,42 +20,22 @@
 //! and the snippet docs cannot drift silently.
 
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use wiremock::matchers::{body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SNIPPET_JWT: &str = "snippet-jwt-with-aud-lpm-dev";
+const SNIPPET_READ_JWT: &str = "snippet-read-jwt-with-aud-lpm-dev";
 const EXCHANGED_TOKEN: &str = "EXCHANGED-LPM-SESSION-TOKEN";
 
-#[tokio::test]
-async fn gitlab_snippet_lpm_oidc_token_drives_setup_oidc() {
-    let server = MockServer::start().await;
-    let server_url = server.uri();
-
-    Mock::given(method("POST"))
-        .and(path("/api/registry/-/token/oidc"))
-        .and(query_param("scope", "read"))
-        .and(body_partial_json(
-            serde_json::json!({ "token": SNIPPET_JWT }),
-        ))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({ "token": EXCHANGED_TOKEN })),
-        )
-        .mount(&server)
-        .await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let cwd = tmp.path();
-    let home = cwd.join(".home");
+/// `lpm-rs` in `cwd` with `home` as HOME, no credential and no CI signal.
+fn lpm(cwd: &Path, home: &Path) -> Command {
     let lpm_home = home.join(".lpm");
-    fs::create_dir_all(&home).unwrap();
-
-    let exe = env!("CARGO_BIN_EXE_lpm-rs");
-    let output = Command::new(exe)
-        .args(["setup", "ci", "npmrc", "--oidc", "--registry", &server_url])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lpm-rs"));
+    command
         .current_dir(cwd)
-        .env("HOME", &home)
+        .env("HOME", home)
         .env("LPM_HOME", &lpm_home)
         .env("NO_COLOR", "1")
         .env("LPM_NO_UPDATE_CHECK", "1")
@@ -68,14 +48,52 @@ async fn gitlab_snippet_lpm_oidc_token_drives_setup_oidc() {
             "LPM_SECURITY_POLICY_PATH",
             lpm_home.join("security-policy.toml"),
         )
-        .env("LPM_OIDC_TOKEN", SNIPPET_JWT)
-        // Strip any inherited CI signals so the bypass is the only valid path.
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("LPM_OIDC_TOKEN")
+        .env_remove("LPM_OIDC_READ_TOKEN")
+        .env_remove("LPM_INTERNAL_TEST_READ_TOKEN_LOOPBACK")
         .env_remove("LPM_GITLAB_OIDC_TOKEN")
         .env_remove("SIGSTORE_ID_TOKEN")
         .env_remove("LPM_TOKEN")
-        .env_remove("RUST_LOG")
+        .env_remove("RUST_LOG");
+    command
+}
+
+/// A registry whose read exchange takes only `jwt`.
+async fn registry_exchanging(jwt: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .and(query_param("scope", "read"))
+        .and(body_partial_json(serde_json::json!({ "token": jwt })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": EXCHANGED_TOKEN })),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn gitlab_snippet_lpm_oidc_token_drives_setup_oidc() {
+    let server = registry_exchanging(SNIPPET_JWT).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let home = cwd.join(".home");
+    fs::create_dir_all(&home).unwrap();
+
+    let output = lpm(cwd, &home)
+        .args([
+            "setup",
+            "ci",
+            "npmrc",
+            "--oidc",
+            "--registry",
+            &server.uri(),
+        ])
+        .env("LPM_OIDC_TOKEN", SNIPPET_JWT)
         .output()
         .expect("failed to spawn lpm-rs");
 
@@ -108,4 +126,50 @@ async fn gitlab_snippet_lpm_oidc_token_drives_setup_oidc() {
         "exactly one OIDC exchange request expected, got {}",
         received.len()
     );
+}
+
+#[tokio::test]
+async fn gitlab_snippet_read_token_drives_setup_oidc_ahead_of_the_job_s_own_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let home = cwd.join(".home");
+    fs::create_dir_all(&home).unwrap();
+    let snippet = lpm(cwd, &home)
+        .args(["setup", "ci", "gitlab", "--json"])
+        .output()
+        .expect("failed to spawn lpm-rs");
+    let snippet: serde_json::Value = serde_json::from_slice(&snippet.stdout).unwrap();
+    let workflow = snippet["workflow"].as_str().unwrap();
+    for variable in ["LPM_OIDC_TOKEN", "LPM_OIDC_READ_TOKEN"] {
+        assert!(
+            workflow.contains(&format!("    {variable}:\n      aud: https://lpm.dev")),
+            "the snippet must declare {variable} with LPM's audience:\n{workflow}"
+        );
+    }
+    let server = registry_exchanging(SNIPPET_READ_JWT).await;
+
+    let output = lpm(cwd, &home)
+        .args([
+            "setup",
+            "ci",
+            "npmrc",
+            "--oidc",
+            "--registry",
+            &server.uri(),
+        ])
+        .env("LPM_OIDC_TOKEN", SNIPPET_JWT)
+        .env("LPM_OIDC_READ_TOKEN", SNIPPET_READ_JWT)
+        .env("LPM_INTERNAL_TEST_READ_TOKEN_LOOPBACK", "1")
+        .output()
+        .expect("failed to spawn lpm-rs");
+
+    assert!(
+        output.status.success(),
+        "lpm setup ci npmrc --oidc must exchange LPM_OIDC_READ_TOKEN\n  stdout:\n{}\n  stderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let npmrc = fs::read_to_string(cwd.join(".npmrc")).expect(".npmrc must be written");
+    assert!(npmrc.contains(EXCHANGED_TOKEN), "{npmrc}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

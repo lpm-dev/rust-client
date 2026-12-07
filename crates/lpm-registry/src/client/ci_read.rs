@@ -6,7 +6,7 @@
 use futures::future::BoxFuture;
 use lpm_common::LpmError;
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 /// A read token an exchange got, and when the registry stops taking it.
@@ -20,13 +20,28 @@ pub struct CiReadToken {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CiReadPurpose {
     /// A package read was refused while the job had no credential. Only an
-    /// OIDC source that mints a fresh assertion each time may serve it: a
-    /// job's fixed assertion, such as a GitLab `id_tokens` one, is spent by
-    /// its first exchange, and a later `lpm publish` needs it.
+    /// OIDC source a read may spend serves it: one minted for reads, or one
+    /// that mints a fresh assertion each time. The job's own fixed assertion,
+    /// such as a GitLab `id_tokens` one, is spent by its first exchange, and
+    /// a later `lpm publish` needs it.
     RefusedRead,
     /// A caller needs a token before anything is refused, as the npm
     /// firewall's checks do.
     Upfront,
+}
+
+/// Whether a package read the registry refused may start an exchange, or why
+/// it may not, which the refusal then reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CiRefusedReads {
+    Exchange,
+    Decline {
+        /// Why a read refused for want of a credential doesn't exchange.
+        refused: String,
+        /// Why the read token an up-front exchange got isn't renewed once
+        /// the registry stops taking it.
+        renewal: String,
+    },
 }
 
 /// Exchanges the job's OIDC token for an LPM read token from the registry of
@@ -55,8 +70,10 @@ pub(super) struct CiReadCredential {
     /// The registry the exchange asks, and the only one its token is sent to.
     registry_url: String,
     exchange: CiReadExchange,
-    /// Whether a refused package read may start an exchange.
-    on_refused_reads: bool,
+    refused_reads: CiRefusedReads,
+    /// Why the first refused read the command couldn't get past didn't
+    /// exchange.
+    unresolved_decline: Mutex<Option<String>>,
     held: RwLock<Held>,
     /// Serializes exchanges, so callers that need one together share it.
     exchanging: tokio::sync::Mutex<()>,
@@ -75,12 +92,13 @@ impl CiReadCredential {
     pub(super) fn new(
         registry_url: String,
         exchange: CiReadExchange,
-        on_refused_reads: bool,
+        refused_reads: CiRefusedReads,
     ) -> Self {
         Self {
             registry_url,
             exchange,
-            on_refused_reads,
+            refused_reads,
+            unresolved_decline: Mutex::new(None),
             held: RwLock::new(Held::default()),
             exchanging: tokio::sync::Mutex::new(()),
         }
@@ -91,9 +109,24 @@ impl CiReadCredential {
         self.registry_url == base_url
     }
 
-    /// Whether a refused package read may start an exchange.
-    pub(super) fn exchanges_on_refused_reads(&self) -> bool {
-        self.on_refused_reads
+    /// Why a refused package read that needs an exchange may not start one,
+    /// if it may not: a `renewal` of a token an earlier exchange got, or a
+    /// first one.
+    pub(super) fn declined(&self, renewal: bool) -> Option<&str> {
+        match &self.refused_reads {
+            CiRefusedReads::Exchange => None,
+            CiRefusedReads::Decline { renewal: why, .. } if renewal => Some(why),
+            CiRefusedReads::Decline { refused: why, .. } => Some(why),
+        }
+    }
+
+    /// Remembers why a refused read the command couldn't get past didn't
+    /// exchange, for [`Self::unresolved_failure`].
+    pub(super) fn record_unresolved_decline(&self, why: &str) {
+        self.unresolved_decline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| why.to_owned());
     }
 
     /// The token to send, unless it expires within the margin.
@@ -124,6 +157,16 @@ impl CiReadCredential {
         }
     }
 
+    /// Whether an exchange has got a token, now or before.
+    pub(super) fn has_issued(&self) -> bool {
+        !self
+            .held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .issued
+            .is_empty()
+    }
+
     /// Why the last exchange failed, if it did.
     pub(super) fn failure(&self) -> Option<String> {
         self.held
@@ -131,6 +174,25 @@ impl CiReadCredential {
             .unwrap_or_else(PoisonError::into_inner)
             .failure
             .clone()
+    }
+
+    /// [`Self::failure`], or else why the first refused read the command
+    /// couldn't get past didn't exchange.
+    pub(super) fn unresolved_failure(&self) -> Option<String> {
+        self.failure().or_else(|| {
+            self.unresolved_decline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// Whether a token other than `rejected` is at hand once any exchange
+    /// under way, such as the npm firewall check's, has settled.
+    pub(super) async fn settled_token_other_than(&self, rejected: Option<&str>) -> bool {
+        let _settled = self.exchanging.lock().await;
+        self.token()
+            .is_some_and(|token| Some(token.as_str()) != rejected)
     }
 
     /// Gets a token through `client` for `purpose`, unless one is at hand
