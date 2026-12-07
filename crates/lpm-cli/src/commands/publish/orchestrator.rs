@@ -99,7 +99,9 @@ pub(crate) struct ReleasePublishClients {
     npm_preflight: Option<publish_npm::NpmRegistryClients>,
     registry_oidc: Option<reqwest::Client>,
     npm_oidc: Option<publish_npm::NpmRegistryClients>,
-    registry_provider_jwt: tokio::sync::OnceCell<String>,
+    /// The publish token each package's preflight exchanged, which its upload
+    /// takes: LPM.dev takes each provider token once.
+    registry_publish_tokens: std::sync::Mutex<HashMap<String, oidc::OidcToken>>,
     npm_provider_jwt: tokio::sync::OnceCell<oidc::NpmTrustedPublishJwt>,
     lpm_whoami: tokio::sync::OnceCell<lpm_registry::WhoamiResponse>,
     npm_publish: Option<publish_npm::NpmRegistryClients>,
@@ -137,7 +139,7 @@ impl ReleasePublishClients {
             npm_preflight,
             registry_oidc,
             npm_oidc,
-            registry_provider_jwt: tokio::sync::OnceCell::new(),
+            registry_publish_tokens: std::sync::Mutex::new(HashMap::new()),
             npm_provider_jwt: tokio::sync::OnceCell::new(),
             lpm_whoami: tokio::sync::OnceCell::new(),
             npm_publish,
@@ -146,7 +148,10 @@ impl ReleasePublishClients {
 
     /// The release's Trusted Publisher exchange of its CI identity for a
     /// publish token for `package_name`, or `None` when the release has no
-    /// CI identity to exchange.
+    /// CI identity to exchange. A package's preflight exchanges, and its
+    /// upload takes the token the preflight got while it is still good. Each
+    /// exchange sends a provider token of its own, since LPM.dev takes each
+    /// once: the GitHub Actions runtime mints a fresh one every time.
     fn registry_publish_token_exchange<'a>(
         &'a self,
         registry_url: &'a str,
@@ -156,19 +161,46 @@ impl ReleasePublishClients {
         let client = self.registry_oidc.as_ref()?;
         Some(async move {
             oidc::validate_registry_exchange_url(registry_url)?;
-            let provider_jwt = self
-                .registry_provider_jwt
-                .get_or_try_init(oidc::resolve_registry_exchange_jwt)
-                .await?;
+            if publication_wait_timeout.is_none()
+                && let Some(token) = self.preflight_publish_token(package_name)
+            {
+                return Ok(token);
+            }
+            let provider_jwt = oidc::resolve_registry_exchange_jwt().await?;
             oidc::exchange_publish_oidc_token_with_client_and_jwt(
                 client,
                 registry_url,
                 package_name,
-                provider_jwt,
+                &provider_jwt,
                 publication_wait_timeout,
             )
             .await
         })
+    }
+
+    /// Keeps the publish token `package_name`'s preflight exchanged for its
+    /// upload.
+    fn keep_preflight_publish_token(&self, package_name: &str, token: &oidc::OidcToken) {
+        self.registry_publish_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(package_name.to_owned(), token.clone());
+    }
+
+    /// The publish token `package_name`'s preflight exchanged, unless it
+    /// expires within a minute, when an upload would race it.
+    fn preflight_publish_token(&self, package_name: &str) -> Option<oidc::OidcToken> {
+        let token = self
+            .registry_publish_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(package_name)?;
+        let usable_until =
+            lpm_common::Timestamp::now().checked_add(lpm_common::timestamp::Duration::MINUTE)?;
+        token
+            .expires_at
+            .is_none_or(|expires_at| expires_at > usable_until)
+            .then_some(token)
     }
 }
 
@@ -359,6 +391,7 @@ impl PublishIntent {
                     let oidc_token = exchange.await.map_err(|error| {
                         trusted_publisher_exchange_failed(error, &resolved.name)
                     })?;
+                    clients.keep_preflight_publish_token(&resolved.name, &oidc_token);
                     oidc_client = client
                         .clone_with_config()
                         .with_token_override(oidc_token.token);

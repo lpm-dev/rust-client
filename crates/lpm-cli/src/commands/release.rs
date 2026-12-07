@@ -511,7 +511,20 @@ async fn publish_intent_members(
     let has_npm_compatible_targets = members
         .iter()
         .any(|member| member.intent.has_npm_compatible_targets());
-    let has_lpm_target = members.iter().any(|member| member.intent.has_lpm_target());
+    let lpm_packages = members
+        .iter()
+        .filter(|member| member.intent.has_lpm_target())
+        .count();
+    if lpm_packages > 1
+        && crate::oidc::registry_exchange_jwt_available()
+        && let Some(variable) = crate::oidc::fixed_publish_token_variable()
+    {
+        return Err(crate::oidc::fixed_token_publishes_one_package(
+            variable,
+            lpm_packages,
+        ));
+    }
+    let has_lpm_target = lpm_packages > 0;
     let has_npm_target = members.iter().any(|member| member.intent.has_npm_target());
     let publish_clients = publish::ReleasePublishClients::new(
         client,

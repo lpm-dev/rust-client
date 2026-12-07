@@ -468,6 +468,34 @@ fn fixed_lpm_assertion() -> Option<(&'static str, String)> {
     nonblank_env("LPM_GITLAB_OIDC_TOKEN").map(|token| ("LPM_GITLAB_OIDC_TOKEN", token))
 }
 
+/// The variable holding the fixed token a publish exchange sends, when the
+/// job set one. LPM.dev takes it once, so it covers one publish.
+pub(crate) fn fixed_publish_token_variable() -> Option<&'static str> {
+    fixed_lpm_assertion().map(|(variable, _)| variable)
+}
+
+/// Why a release of `packages` LPM.dev packages can't run on `variable`, a
+/// fixed token LPM.dev exchanges for one package's publish only.
+pub(crate) fn fixed_token_publishes_one_package(variable: &str, packages: usize) -> LpmError {
+    let instead = if nonblank_env("GITHUB_ACTIONS").is_some() {
+        format!(
+            "leave {variable} unset in a job with `permissions: id-token: write`, so LPM asks the \
+             GitHub Actions runtime for a fresh token for each package, release them from jobs of \
+             their own, or unset {variable} and set LPM_TOKEN to a publish token"
+        )
+    } else {
+        format!(
+            "release them from jobs of their own, or unset {variable} and set LPM_TOKEN to a \
+             publish token"
+        )
+    };
+    LpmError::Publish(format!(
+        "this release publishes {packages} packages to LPM.dev, each through an OIDC exchange of \
+         its own, and LPM.dev takes each OIDC token once, so {variable} covers one of them. To \
+         publish them all, {instead}."
+    ))
+}
+
 /// Why `what` isn't sent to `destination`, and `otherwise`, the credential
 /// that request takes in its place.
 fn destination_refused(destination: &reqwest::Url, what: &str, otherwise: &str) -> LpmError {
