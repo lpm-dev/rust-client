@@ -68,7 +68,7 @@ impl Lockfile {
             })
             .transpose()?;
         let lockfile = if selected.importer == "." {
-            std::sync::Arc::unwrap_or_clone(selected.lockfile.0).into_root_importer()?
+            Lockfile::root_importer_from_shared(selected.lockfile.0)?
         } else {
             selected.lockfile.project_importer(&selected.importer)?
         };
@@ -97,7 +97,7 @@ impl Lockfile {
         };
         let selected = read_project_document(project_root)?;
         let lockfile = if selected.importer == "." {
-            std::sync::Arc::unwrap_or_clone(selected.lockfile.0).into_root_importer()?
+            Lockfile::root_importer_from_shared(selected.lockfile.0)?
         } else {
             selected.lockfile.project_importer(&selected.importer)?
         };

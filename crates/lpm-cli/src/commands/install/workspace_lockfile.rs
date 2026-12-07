@@ -713,11 +713,9 @@ impl WorkspaceLockfileCoordinator {
                 .importers
                 .keys()
                 .all(|importer| self.valid_importers.contains(importer))
-                && staged.iter().all(|(importer, lockfile)| {
-                    existing
-                        .project_importer(importer)
-                        .is_ok_and(|current| current == **lockfile)
-                });
+                && staged
+                    .iter()
+                    .all(|(importer, lockfile)| existing.projects_importer_as(importer, lockfile));
             if unchanged {
                 return Ok(());
             }
