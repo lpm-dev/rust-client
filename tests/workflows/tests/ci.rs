@@ -244,6 +244,11 @@ fn ci_setup_gitlab_emits_id_tokens_block_and_authorization_command() {
         "setup snippet must declare the `LPM_OIDC_TOKEN` id_tokens block, got:\n{stdout}"
     );
     assert!(
+        stdout.contains("    LPM_OIDC_READ_TOKEN:\n      aud: https://lpm.dev")
+            && stdout.contains("keeps LPM_OIDC_TOKEN for the env pull and `lpm publish`"),
+        "setup snippet must give reads an id_tokens entry of their own, got:\n{stdout}"
+    );
+    assert!(
         stdout.contains("LPM_OIDC_POLICY_ID")
             && stdout.contains("Mark it protected only when every allowed ref is protected"),
         "setup output must explain when GitLab variable protection is compatible with allowed refs, got:\n{stdout}"

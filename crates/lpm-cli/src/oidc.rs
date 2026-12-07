@@ -37,8 +37,16 @@ const LPM_OIDC_AUDIENCE: &str = "https://lpm.dev";
 /// through. GitHub and GitLab tokens name the job's actor instead.
 pub(crate) const READ_POLICY_ID_ENV: &str = "LPM_OIDC_READ_POLICY_ID";
 
+/// A token a CI job mints for its package reads alone, such as a second
+/// GitLab `id_tokens` entry. LPM.dev takes each OIDC token once, so a read
+/// that spent `LPM_OIDC_TOKEN` would leave `lpm publish` without one.
+pub(crate) const READ_TOKEN_ENV: &str = "LPM_OIDC_READ_TOKEN";
+
 /// The path of the registry's OIDC exchange.
 const REGISTRY_OIDC_EXCHANGE_PATH: &str = "/api/registry/-/token/oidc";
+
+/// LPM.dev's refusal of an OIDC token it already exchanged.
+const ASSERTION_REUSED_CODE: &str = "OIDC_ASSERTION_REUSED";
 
 /// `value` as a server-issued policy ID: a version 4 UUID, lowercased.
 pub(crate) fn normalize_policy_id(value: &str) -> Option<String> {
@@ -380,11 +388,12 @@ pub fn registry_exchange_jwt_available() -> bool {
 }
 
 /// Cheap synchronous gate for a registry read exchange: what
-/// [`registry_exchange_jwt_available`] counts, or a Vercel build's token with
-/// a read policy named to send it through. A Vercel build without one keeps
-/// the sign-in error it gets today.
+/// [`registry_exchange_jwt_available`] counts, a token minted for reads, or
+/// a Vercel build's token with a read policy named to send it through. A
+/// Vercel build without one keeps the sign-in error it gets today.
 pub fn registry_read_exchange_available() -> bool {
     registry_exchange_jwt_available()
+        || nonblank_env(READ_TOKEN_ENV).is_some()
         || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some())
 }
 
@@ -486,12 +495,14 @@ fn no_oidc_signal(vercel: bool) -> LpmError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadSources {
     /// Every source, as `lpm setup ci npmrc --oidc` and the npm firewall's
-    /// checks take them.
+    /// checks take them: a token minted for reads first, then the ones a
+    /// publish takes.
     Any,
-    /// Only sources that mint a fresh assertion each time: the GitHub
-    /// Actions runtime and a Vercel build. A job's fixed `LPM_OIDC_TOKEN`
-    /// is spent by its first exchange, and a later `lpm publish` needs it.
-    Fresh,
+    /// Only the sources a refused package read may spend: a token minted for
+    /// reads, and the GitHub Actions runtime and a Vercel build, which mint
+    /// a fresh assertion each time. A job's own `LPM_OIDC_TOKEN` is spent by
+    /// its first exchange, and a later `lpm publish` needs it.
+    Spendable,
 }
 
 /// A provider token for a read exchange, and the read policy it goes
@@ -499,6 +510,8 @@ enum ReadSources {
 struct ReadJwt {
     token: String,
     read_policy_id: Option<String>,
+    /// The variable that held it, when it's a token LPM.dev exchanges once.
+    fixed: Option<&'static str>,
 }
 
 /// The provider token a read exchange to `destination` sends, from
@@ -508,22 +521,33 @@ async fn resolve_read_jwt(
     destination: &reqwest::Url,
     sources: ReadSources,
 ) -> Result<ReadJwt, LpmError> {
-    let any = sources == ReadSources::Any;
-    if !any && fixed_assertion_present() {
-        return Err(no_oidc_signal(false));
-    }
-    let plain = |token| ReadJwt {
+    let fixed = |variable, token| ReadJwt {
         token,
         read_policy_id: None,
+        fixed: Some(variable),
     };
+    if let Some(token) = nonblank_env(READ_TOKEN_ENV) {
+        return Ok(fixed(READ_TOKEN_ENV, token));
+    }
+    let any = sources == ReadSources::Any;
+    if !any && fixed_assertion_present() {
+        return Err(LpmError::Oidc(format!(
+            "this job's own OIDC token is kept for `lpm publish`. Give reads an `id_tokens` \
+             entry of their own, {READ_TOKEN_ENV}, with `aud: {LPM_OIDC_AUDIENCE}`"
+        )));
+    }
     if any && let Some(token) = nonblank_env("LPM_OIDC_TOKEN") {
-        return Ok(plain(token));
+        return Ok(fixed("LPM_OIDC_TOKEN", token));
     }
     if github_runtime_signal_present() {
-        return Ok(plain(fetch_github_runtime_jwt(LPM_OIDC_AUDIENCE).await?));
+        return Ok(ReadJwt {
+            token: fetch_github_runtime_jwt(LPM_OIDC_AUDIENCE).await?,
+            read_policy_id: None,
+            fixed: None,
+        });
     }
     if any && let Some(token) = nonblank_env("LPM_GITLAB_OIDC_TOKEN") {
-        return Ok(plain(token));
+        return Ok(fixed("LPM_GITLAB_OIDC_TOKEN", token));
     }
     if vercel_oidc_signal_present() {
         let Some(read_policy_id) = read_policy_id()? else {
@@ -541,9 +565,83 @@ async fn resolve_read_jwt(
         return Ok(ReadJwt {
             token: fetch_vercel_lpm_jwt().await?,
             read_policy_id: Some(read_policy_id),
+            fixed: None,
         });
     }
-    Err(no_oidc_signal(false))
+    Err(no_read_oidc_signal())
+}
+
+/// The error for a read with no OIDC token to exchange.
+fn no_read_oidc_signal() -> LpmError {
+    let base = format!(
+        "no OIDC signal found for a read exchange. Run inside GitHub Actions with \
+         `permissions: id-token: write`, or mint {READ_TOKEN_ENV} in GitLab CI through \
+         `id_tokens` with `aud: {LPM_OIDC_AUDIENCE}`."
+    );
+    LpmError::Oidc(match github_partial_runtime_hint() {
+        Some(hint) => format!("{base} {hint}"),
+        None => base,
+    })
+}
+
+/// Fixed OIDC tokens one command's reads have exchanged, by variable.
+/// LPM.dev takes each once, so asking again only gets a refusal.
+#[derive(Default)]
+struct SpentAssertions(std::sync::Mutex<Vec<&'static str>>);
+
+impl SpentAssertions {
+    /// Records that `variable`'s token is being exchanged, unless it was.
+    fn spend(&self, variable: &'static str) -> Result<(), LpmError> {
+        let mut spent = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if spent.contains(&variable) {
+            return Err(LpmError::Oidc(format!(
+                "{variable} was exchanged once already by this command, and LPM.dev takes each \
+                 OIDC token once, so the read token it gave can't be renewed"
+            )));
+        }
+        spent.push(variable);
+        Ok(())
+    }
+}
+
+/// What a refusal of an already-exchanged `variable` adds for a read.
+fn read_reuse_hint(variable: &str) -> String {
+    if variable == READ_TOKEN_ENV {
+        format!(
+            "LPM.dev takes each OIDC token once, and an earlier command in this job exchanged \
+             {variable}. A job with more than one command that reads private packages needs \
+             LPM_TOKEN"
+        )
+    } else {
+        format!(
+            "LPM.dev takes each OIDC token once, and an earlier command in this job exchanged \
+             {variable}. Give reads an `id_tokens` entry of their own, {READ_TOKEN_ENV}, as \
+             `lpm setup ci gitlab` prints"
+        )
+    }
+}
+
+/// What a refusal of an already-exchanged token adds for a publish, when the
+/// token was a fixed one the job set: [`resolve_lpm_jwt`]'s order.
+fn publish_reuse_hint() -> Option<String> {
+    let variable = if nonblank_env("LPM_OIDC_TOKEN").is_some() {
+        "LPM_OIDC_TOKEN"
+    } else if github_runtime_signal_present() {
+        return None;
+    } else if nonblank_env("LPM_GITLAB_OIDC_TOKEN").is_some() {
+        "LPM_GITLAB_OIDC_TOKEN"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "LPM.dev takes each OIDC token once, and an earlier command in this job exchanged \
+         {variable}, as an install's npm firewall check does in a job without {READ_TOKEN_ENV}. \
+         Give reads an `id_tokens` entry of their own, {READ_TOKEN_ENV}, as \
+         `lpm setup ci gitlab` prints"
+    ))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -769,16 +867,23 @@ pub async fn exchange_read_oidc_token(
     tls: &lpm_registry::RegistryClient,
     registry_url: &str,
 ) -> Result<OidcToken, LpmError> {
-    exchange_read_oidc_token_from(tls, registry_url, ReadSources::Any).await
+    exchange_read_oidc_token_from(
+        tls,
+        registry_url,
+        ReadSources::Any,
+        &SpentAssertions::default(),
+    )
+    .await
 }
 
 /// Whether a refused package read could exchange a token without spending
-/// a job's fixed assertion: in GitHub Actions, or in a Vercel build with a
-/// read policy named.
+/// a job's own assertion: with a token minted for reads, in GitHub Actions,
+/// or in a Vercel build with a read policy named.
 pub fn refused_read_exchange_available() -> bool {
-    !fixed_assertion_present()
-        && (github_runtime_signal_present()
-            || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some()))
+    nonblank_env(READ_TOKEN_ENV).is_some()
+        || (!fixed_assertion_present()
+            && (github_runtime_signal_present()
+                || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some())))
 }
 
 /// Whether the job hands LPM a fixed assertion that an exchange would take
@@ -792,18 +897,22 @@ fn fixed_assertion_present() -> bool {
 
 /// The exchange a registry client runs for a read token from its own
 /// registry, over its own TLS settings: from any source when a caller asks
-/// up front, and only from one that mints a fresh assertion when a package
-/// read was refused. The client keeps a failure's reason for the error of
-/// the read that needed it, or for [`report_read_exchange_failure`].
+/// up front, and only from one a read may spend when a package read was
+/// refused. A fixed token is exchanged once. The client keeps a failure's
+/// reason for the error of the read that needed it, or for
+/// [`report_read_exchange_failure`].
 pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
-    std::sync::Arc::new(|client, purpose| {
+    let spent = std::sync::Arc::new(SpentAssertions::default());
+    std::sync::Arc::new(move |client, purpose| {
+        let spent = std::sync::Arc::clone(&spent);
         Box::pin(async move {
             let sources = match purpose {
-                lpm_registry::CiReadPurpose::RefusedRead => ReadSources::Fresh,
+                lpm_registry::CiReadPurpose::RefusedRead => ReadSources::Spendable,
                 lpm_registry::CiReadPurpose::Upfront => ReadSources::Any,
             };
             let registry_url = client.base_url().to_owned();
-            let exchanged = exchange_read_oidc_token_from(&client, &registry_url, sources).await?;
+            let exchanged =
+                exchange_read_oidc_token_from(&client, &registry_url, sources, &spent).await?;
             Ok(lpm_registry::CiReadToken {
                 token: exchanged.token,
                 expires_at: exchanged.expires_at.map(Into::into),
@@ -832,12 +941,16 @@ async fn exchange_read_oidc_token_from(
     tls: &lpm_registry::RegistryClient,
     registry_url: &str,
     sources: ReadSources,
+    spent: &SpentAssertions,
 ) -> Result<OidcToken, LpmError> {
     validate_registry_exchange_url(registry_url)?;
     let url = registry_oidc_exchange_url(registry_url, "read");
     let destination = reqwest::Url::parse(&url)
         .map_err(|error| LpmError::Config(format!("OIDC registry URL is invalid: {error}")))?;
     let jwt = resolve_read_jwt(&destination, sources).await?;
+    if let Some(variable) = jwt.fixed {
+        spent.spend(variable)?;
+    }
     // A Vercel build's token, which can be exchanged for more until it
     // expires, goes over LPM's own TLS settings: a project's .npmrc, which a
     // fork's preview build controls, mustn't loosen the request that carries
@@ -863,6 +976,7 @@ async fn exchange_read_oidc_token_from(
             package_name: None,
             publication_wait_timeout: None,
             read_policy_id: jwt.read_policy_id.as_deref(),
+            reuse_hint: jwt.fixed.map(read_reuse_hint),
         },
         &jwt.token,
     )
@@ -906,6 +1020,7 @@ pub(crate) async fn exchange_publish_oidc_token_with_client_and_jwt(
             package_name: Some(package_name),
             publication_wait_timeout,
             read_policy_id: None,
+            reuse_hint: publish_reuse_hint(),
         },
         provider_jwt,
     )
@@ -980,6 +1095,7 @@ async fn exchange_oidc_token_request_with_client(
             package_name,
             publication_wait_timeout,
             read_policy_id: None,
+            reuse_hint: publish_reuse_hint(),
         },
         &jwt,
     )
@@ -995,6 +1111,8 @@ struct ExchangeRequest<'a> {
     package_name: Option<&'a str>,
     publication_wait_timeout: Option<std::time::Duration>,
     read_policy_id: Option<&'a str>,
+    /// What to add when LPM.dev refuses the token as already exchanged.
+    reuse_hint: Option<String>,
 }
 
 async fn send_registry_oidc_exchange(
@@ -1030,6 +1148,7 @@ async fn send_registry_oidc_exchange(
             status,
             &body,
             provider_jwt,
+            request.reuse_hint.as_deref(),
         )));
     }
 
@@ -1072,8 +1191,14 @@ async fn send_registry_oidc_exchange(
 
 /// The registry's refusal of an exchange: its status, its stable `code`, and
 /// its message, which names what to fix, such as a read policy that is
-/// turned off. Text that repeats the provider token is cut.
-fn exchange_refusal(status: reqwest::StatusCode, body: &[u8], provider_jwt: &str) -> String {
+/// turned off, then `reuse_hint` if LPM.dev refused the token as already
+/// exchanged. Text that repeats the provider token is cut.
+fn exchange_refusal(
+    status: reqwest::StatusCode,
+    body: &[u8],
+    provider_jwt: &str,
+    reuse_hint: Option<&str>,
+) -> String {
     let answer: Option<serde_json::Value> = serde_json::from_slice(body).ok();
     let code = answer
         .as_ref()
@@ -1095,6 +1220,12 @@ fn exchange_refusal(status: reqwest::StatusCode, body: &[u8], provider_jwt: &str
     if !reason.is_empty() {
         message.push_str(": ");
         message.push_str(&reason);
+    }
+    if code == Some(ASSERTION_REUSED_CODE)
+        && let Some(hint) = reuse_hint
+    {
+        message.push_str(". ");
+        message.push_str(hint);
     }
     message
 }
@@ -1190,6 +1321,7 @@ mod tests {
         "VERCEL_OIDC_TOKEN_FILE",
         VERCEL_OIDC_TEST_URL_ENV,
         READ_POLICY_ID_ENV,
+        READ_TOKEN_ENV,
     ];
 
     fn scoped(set: &[(&'static str, &str)]) -> ScopedEnv {
@@ -1935,12 +2067,7 @@ mod tests {
     }
 
     async fn read_exchange(registry: &str) -> Result<OidcToken, LpmError> {
-        exchange_read_oidc_token_from(
-            &lpm_registry::RegistryClient::new(),
-            registry,
-            ReadSources::Any,
-        )
-        .await
+        exchange_read_oidc_token(&lpm_registry::RegistryClient::new(), registry).await
     }
 
     #[tokio::test]
@@ -2047,13 +2174,15 @@ mod tests {
             let error = exchange_read_oidc_token_from(
                 &lpm_registry::RegistryClient::new(),
                 &registry.uri(),
-                ReadSources::Fresh,
+                ReadSources::Spendable,
+                &SpentAssertions::default(),
             )
             .await
             .unwrap_err();
 
             assert!(
-                error.to_string().contains("no OIDC signal"),
+                error.to_string().contains("kept for `lpm publish`")
+                    && error.to_string().contains(READ_TOKEN_ENV),
                 "{name}: {error}"
             );
             assert!(!refused_read_exchange_available(), "{name}");
@@ -2086,7 +2215,8 @@ mod tests {
         exchange_read_oidc_token_from(
             &lpm_registry::RegistryClient::new(),
             &registry.uri(),
-            ReadSources::Fresh,
+            ReadSources::Spendable,
+            &SpentAssertions::default(),
         )
         .await
         .unwrap();
@@ -2131,13 +2261,208 @@ mod tests {
         let error = exchange_read_oidc_token_from(
             &lpm_registry::RegistryClient::new(),
             "http://127.0.0.1:1",
-            ReadSources::Fresh,
+            ReadSources::Spendable,
+            &SpentAssertions::default(),
         )
         .await
         .unwrap_err();
 
-        assert!(error.to_string().contains("no OIDC signal"), "{error}");
+        assert!(error.to_string().contains(READ_TOKEN_ENV), "{error}");
         runtime.verify().await;
+    }
+
+    /// A registry whose read exchange answers each provider token once, as
+    /// LPM.dev does, and refuses it after with `OIDC_ASSERTION_REUSED`.
+    async fn registry_exchanging_each_token_once(scope: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .and(query_param("scope", scope))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "code": ASSERTION_REUSED_CODE,
+                "error": "This OIDC assertion has already been exchanged",
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_read_token_is_what_every_read_exchanges_and_the_job_s_own_token_is_left() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+        )
+        .await;
+        let runtime = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": "gh-jwt" })),
+            )
+            .expect(0)
+            .mount(&runtime)
+            .await;
+        let runtime_url = format!("{}/token?api-version=2.0", runtime.uri());
+        let _env = scoped(&[
+            (READ_TOKEN_ENV, "read-jwt"),
+            ("LPM_OIDC_TOKEN", "own-jwt"),
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", &runtime_url),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-request-token"),
+        ]);
+
+        assert!(registry_read_exchange_available());
+        assert!(refused_read_exchange_available());
+        for sources in [ReadSources::Any, ReadSources::Spendable] {
+            exchange_read_oidc_token_from(
+                &lpm_registry::RegistryClient::new(),
+                &registry.uri(),
+                sources,
+                &SpentAssertions::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            sent_bodies(&registry).await,
+            vec![serde_json::json!({ "token": "read-jwt" }); 2]
+        );
+        runtime.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_token_alone_lets_a_refused_read_exchange() {
+        let _env = scoped(&[(READ_TOKEN_ENV, "read-jwt")]);
+
+        assert!(registry_read_exchange_available());
+        assert!(refused_read_exchange_available());
+    }
+
+    #[tokio::test]
+    async fn one_command_exchanges_a_fixed_token_once_and_says_why_it_cant_renew() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+        )
+        .await;
+        let _env = scoped(&[(READ_TOKEN_ENV, "read-jwt")]);
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+
+        exchange(
+            client.clone_with_config(),
+            lpm_registry::CiReadPurpose::Upfront,
+        )
+        .await
+        .unwrap();
+        let renewal = exchange(client, lpm_registry::CiReadPurpose::RefusedRead)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            renewal.contains(READ_TOKEN_ENV) && renewal.contains("exchanged once already"),
+            "{renewal}"
+        );
+        assert_eq!(sent_bodies(&registry).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_token_an_earlier_command_exchanged_is_refused_with_what_to_do() {
+        let registry = registry_exchanging_each_token_once("read").await;
+        let _env = scoped(&[(READ_TOKEN_ENV, "read-jwt")]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(ASSERTION_REUSED_CODE), "{error}");
+        assert!(
+            error.contains("an earlier command in this job exchanged LPM_OIDC_READ_TOKEN")
+                && error.contains("needs LPM_TOKEN"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_s_own_token_a_read_spent_is_refused_with_the_read_token_to_add() {
+        let registry = registry_exchanging_each_token_once("read").await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "own-jwt")]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("exchanged LPM_OIDC_TOKEN")
+                && error.contains(&format!("entry of their own, {READ_TOKEN_ENV}")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publish_whose_token_a_read_spent_names_the_read_token_to_add() {
+        let registry = registry_exchanging_each_token_once("publish").await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "own-jwt")]);
+
+        let error = exchange_publish_oidc_token_with_client_and_jwt(
+            &reqwest::Client::new(),
+            &registry.uri(),
+            "@lpm.dev/acme.ui",
+            "own-jwt",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains(ASSERTION_REUSED_CODE), "{error}");
+        assert!(
+            error.contains("npm firewall check") && error.contains(READ_TOKEN_ENV),
+            "{error}"
+        );
+        assert!(!error.contains("own-jwt"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_publish_with_a_fresh_github_token_adds_no_reuse_hint() {
+        let registry = registry_exchanging_each_token_once("publish").await;
+        let _env = scoped(&[
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://token.actions.example/x",
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-request-token"),
+        ]);
+
+        let error = exchange_publish_oidc_token_with_client_and_jwt(
+            &reqwest::Client::new(),
+            &registry.uri(),
+            "@lpm.dev/acme.ui",
+            "gh-jwt",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains(ASSERTION_REUSED_CODE), "{error}");
+        assert!(!error.contains(READ_TOKEN_ENV), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_read_with_no_oidc_token_names_the_read_token_gitlab_mints() {
+        let _env = scoped(&[]);
+
+        let error = read_exchange("http://127.0.0.1:1")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("no OIDC signal") && error.contains(READ_TOKEN_ENV),
+            "{error}"
+        );
     }
 
     #[tokio::test]

@@ -518,6 +518,74 @@ async fn audit_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
 }
 
 #[tokio::test]
+async fn install_in_a_gitlab_job_reads_a_private_package_with_its_read_token_and_keeps_its_own() {
+    let registry = MockRegistry::start().await;
+    let (metadata, tarball) = private_package(&registry);
+    only_for_the_exchanged_token(
+        &registry,
+        format!("/api/registry/{PRIVATE}"),
+        ResponseTemplate::new(200).set_body_json(metadata),
+    )
+    .await;
+    only_for_the_exchanged_token(
+        &registry,
+        MockRegistry::tarball_path(PRIVATE, "1.0.0"),
+        tarball_answer(tarball),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .and(wiremock::matchers::query_param("scope", "read"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({ "token": "gitlab-read-jwt" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "exchanged-read-token",
+            "scope": "read",
+            "expiresAt": "2030-01-01T00:00:00Z",
+        })))
+        .expect(1)
+        .with_priority(1)
+        .mount(registry.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "code": "OIDC_ASSERTION_REUSED",
+            "error": "This OIDC assertion has already been exchanged",
+        })))
+        .expect(0)
+        .with_priority(2)
+        .mount(registry.server())
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"gitlab-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("LPM_OIDC_READ_TOKEN", "gitlab-read-jwt")
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    assert!(
+        output.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules")
+            .join(PRIVATE)
+            .join("package.json")
+            .exists()
+    );
+}
+
+#[tokio::test]
 async fn a_read_in_github_actions_exchanges_over_the_npmrc_tls_of_its_registry() {
     let project = TempProject::empty(&format!(
         r#"{{"name":"gha-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
