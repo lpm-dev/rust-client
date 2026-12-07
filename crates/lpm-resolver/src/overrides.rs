@@ -563,11 +563,18 @@ impl OverrideSet {
         }
     }
 
-    /// Drain and return all recorded hits, sorted by (package, raw_key).
-    /// Stable order so the install summary and JSON output don't churn.
+    /// Drain and return all recorded hits, sorted by package, key and the
+    /// versions involved. Stable order so the install summary and JSON output
+    /// don't churn, whichever order resolution applied them in.
     pub fn take_hits(&self) -> Vec<OverrideHit> {
         let mut hits = std::mem::take(&mut *self.hits.lock());
-        hits.sort_by(|a, b| a.package.cmp(&b.package).then(a.raw_key.cmp(&b.raw_key)));
+        hits.sort_by(|a, b| {
+            a.package
+                .cmp(&b.package)
+                .then_with(|| a.raw_key.cmp(&b.raw_key))
+                .then_with(|| a.from_version.cmp(&b.from_version))
+                .then_with(|| a.to_version.cmp(&b.to_version))
+        });
         hits
     }
 }

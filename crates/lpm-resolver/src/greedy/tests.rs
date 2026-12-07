@@ -6134,7 +6134,9 @@ async fn resolve_overlapping_range_with_parent_delay(
                 "1.1.0": "2025-01-02T00:00:00.000Z"
             }
         })))
-        .expect(1)
+        // The range parent answering first reads `shared-child` through its
+        // `/latest` document, so the exact pin reads the packument after it.
+        .expect(1..=2)
         .mount(&server)
         .await;
 
@@ -10232,4 +10234,727 @@ async fn release_age_blocks_a_version_missing_from_a_time_map_when_the_packument
         ["undated-mirror@1.0.0"],
         "with no modified to compare, a version the map can't date is still too new"
     );
+}
+
+#[test]
+fn metadata_commits_in_arrival_order_unless_a_policy_judges_whole_subtrees() {
+    let default_policy = ResolverPolicy::default();
+    assert!(commit_in_arrival_order_with(&default_policy, None));
+    assert!(commit_in_arrival_order_with(
+        &default_policy,
+        Some("arrival")
+    ));
+    assert!(!commit_in_arrival_order_with(
+        &default_policy,
+        Some("request")
+    ));
+
+    let release_age_everywhere = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+    assert!(!commit_in_arrival_order_with(&release_age_everywhere, None));
+
+    let release_age_for_listed_packages =
+        ResolverPolicy::new_with_release_age_excludes_and_packages(
+            86_400,
+            TrustPolicyMode::Off,
+            std::iter::empty(),
+            [CanonicalKey::npm("listed")],
+        );
+    assert!(commit_in_arrival_order_with(
+        &release_age_for_listed_packages,
+        None
+    ));
+
+    let no_downgrade = ResolverPolicy::new(0, TrustPolicyMode::NoDowngrade);
+    assert!(!commit_in_arrival_order_with(&no_downgrade, None));
+}
+
+/// A registry that answers every package document after a delay drawn from
+/// `seed`, so each seed changes the order metadata answers arrive in.
+struct SeededDelayRegistry {
+    seed: u64,
+    packuments: HashMap<String, serde_json::Value>,
+}
+
+impl SeededDelayRegistry {
+    fn delay_for(&self, path: &str, accept: &str) -> Duration {
+        let mut hash = self.seed ^ 0xcbf2_9ce4_8422_2325;
+        for byte in path.bytes().chain(accept.bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Duration::from_millis((hash ^ (hash >> 31)) % 30)
+    }
+}
+
+impl wiremock::Respond for SeededDelayRegistry {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let path = request.url.path();
+        let accept = request
+            .headers
+            .get("accept")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let delay = self.delay_for(path, accept);
+        let not_found = wiremock::ResponseTemplate::new(404).set_delay(delay);
+        let mut segments = path.trim_start_matches('/').splitn(2, '/');
+        let Some(packument) = segments.next().and_then(|name| self.packuments.get(name)) else {
+            return not_found;
+        };
+        let body = match segments.next() {
+            None => packument.clone(),
+            Some(selector) => {
+                let version = packument["dist-tags"]
+                    .get(selector)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(selector);
+                match packument["versions"].get(version) {
+                    Some(document) => document.clone(),
+                    None => return not_found,
+                }
+            }
+        };
+        wiremock::ResponseTemplate::new(200)
+            .set_delay(delay)
+            .set_body_json(body)
+    }
+}
+
+fn seeded_packument(
+    name: &str,
+    latest: &str,
+    versions: &[(&str, serde_json::Value)],
+) -> serde_json::Value {
+    let mut documents = serde_json::Map::new();
+    let mut times = serde_json::Map::new();
+    for (index, (version, fields)) in versions.iter().enumerate() {
+        let mut document = serde_json::json!({
+            "name": name,
+            "version": version,
+            "dist": {
+                "tarball": format!("https://example.invalid/{name}-{version}.tgz"),
+                "integrity": format!("sha512-{name}-{version}")
+            }
+        });
+        if let (Some(document), Some(fields)) = (document.as_object_mut(), fields.as_object()) {
+            document.extend(fields.clone());
+        }
+        documents.insert((*version).to_string(), document);
+        times.insert(
+            (*version).to_string(),
+            serde_json::Value::String(format!("2025-01-{:02}T00:00:00.000Z", index + 1)),
+        );
+    }
+    serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": latest },
+        "versions": documents,
+        "time": times
+    })
+}
+
+/// Duplicate versions, a root-declared package reached transitively at a
+/// compatible and an incompatible range, exact pins next to ranges, an
+/// optional dependency, auto-installed peers, a peer met by one of two
+/// versions in the graph, a peer conflict whose unsatisfied consumers come
+/// from different parents, and an override hitting two natural versions
+/// under different parents.
+fn order_sensitive_registry() -> HashMap<String, serde_json::Value> {
+    use serde_json::json;
+    let deep_y_any = json!({ "dependencies": { "deep-y": "^1.0.0" } });
+    [
+        seeded_packument(
+            "app-a",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                json!({
+                    "dependencies": {
+                        "shared-util": "^1.0.0",
+                        "left-pad": "1.0.0",
+                        "deep-x": "^2.0.0",
+                        "react": "^18.0.0",
+                        "plugin-p": "^1.0.0",
+                        "plugin-q2": "^1.0.0",
+                        "plugin-z": "^1.0.0",
+                        "pinned-z": "1.0.0"
+                    },
+                    "optionalDependencies": { "native-opt": "^1.0.0" }
+                }),
+            )],
+        ),
+        seeded_packument(
+            "app-b",
+            "1.2.0",
+            &[
+                ("1.0.0", json!({})),
+                (
+                    "1.2.0",
+                    json!({
+                        "dependencies": {
+                            "left-pad": "^1.0.0",
+                            "shared-util": "^1.2.0",
+                            "deep-x": "~2.0.0",
+                            "plugin-p2": "^1.0.0",
+                            "plugin-q": "^1.0.0",
+                            "pinned-z": "^2.0.0"
+                        },
+                        "peerDependencies": { "react": "^18.0.0", "react-dom": "^18.0.0" }
+                    }),
+                ),
+            ],
+        ),
+        seeded_packument(
+            "shared-util",
+            "1.2.0",
+            &[
+                ("1.0.0", deep_y_any.clone()),
+                ("1.1.0", deep_y_any.clone()),
+                ("1.1.5", deep_y_any.clone()),
+                ("1.2.0", json!({ "dependencies": { "deep-y": "~1.2.0" } })),
+            ],
+        ),
+        seeded_packument(
+            "deep-x",
+            "2.1.0",
+            &[
+                ("2.0.0", json!({ "dependencies": { "deep-y": "1.0.0" } })),
+                ("2.1.0", deep_y_any),
+            ],
+        ),
+        seeded_packument(
+            "deep-y",
+            "1.4.0",
+            &[
+                ("1.0.0", json!({})),
+                ("1.2.0", json!({})),
+                ("1.4.0", json!({})),
+            ],
+        ),
+        seeded_packument(
+            "left-pad",
+            "1.3.0",
+            &[("1.0.0", json!({})), ("1.3.0", json!({}))],
+        ),
+        seeded_packument(
+            "react",
+            "19.0.0",
+            &[
+                ("18.2.0", json!({})),
+                ("18.3.1", json!({})),
+                ("19.0.0", json!({})),
+            ],
+        ),
+        seeded_packument(
+            "react-dom",
+            "19.0.0",
+            &[
+                (
+                    "18.3.1",
+                    json!({ "peerDependencies": { "react": "^18.3.1" } }),
+                ),
+                (
+                    "19.0.0",
+                    json!({ "peerDependencies": { "react": "^19.0.0" } }),
+                ),
+            ],
+        ),
+        seeded_packument(
+            "plugin-p",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                json!({ "peerDependencies": { "styled": "^5.0.0" } }),
+            )],
+        ),
+        seeded_packument(
+            "plugin-p2",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                json!({ "peerDependencies": { "styled": "~5.3.0" } }),
+            )],
+        ),
+        seeded_packument(
+            "plugin-q",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                json!({ "peerDependencies": { "styled": "^6.0.0" } }),
+            )],
+        ),
+        seeded_packument(
+            "plugin-q2",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                json!({ "peerDependencies": { "styled": "~6.1.0" } }),
+            )],
+        ),
+        seeded_packument(
+            "pinned-z",
+            "2.1.0",
+            &[
+                ("1.0.0", json!({})),
+                ("1.5.0", json!({})),
+                ("2.0.0", json!({})),
+                ("2.1.0", json!({})),
+            ],
+        ),
+        seeded_packument(
+            "plugin-z",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                json!({ "peerDependencies": { "deep-x": "^2.0.0" } }),
+            )],
+        ),
+        seeded_packument(
+            "styled",
+            "6.1.0",
+            &[("5.3.0", json!({})), ("6.1.0", json!({}))],
+        ),
+        seeded_packument(
+            "native-opt",
+            "1.0.0",
+            &[("1.0.0", json!({ "dependencies": { "deep-y": "^1.2.0" } }))],
+        ),
+    ]
+    .into_iter()
+    .map(|packument| {
+        let name = packument["name"]
+            .as_str()
+            .expect("fixture packument has a name")
+            .to_string();
+        (name, packument)
+    })
+    .collect()
+}
+
+async fn resolve_order_sensitive_graph(
+    seed: u64,
+    arrival_order: bool,
+    dependencies: &[(&str, &str)],
+) -> Result<ResolveResult, ResolveError> {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(SeededDelayRegistry {
+            seed,
+            packuments: order_sensitive_registry(),
+        })
+        .mount(&server)
+        .await;
+    resolve_fused_pass(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        crate::resolve::RootDependencies::required(
+            dependencies
+                .iter()
+                .map(|(name, range)| ((*name).to_string(), (*range).to_string()))
+                .collect(),
+        ),
+        override_set("pinned-z", "1.5.0"),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+        None,
+        None,
+        None,
+        arrival_order,
+    )
+    .await
+}
+
+/// Everything about a resolution a lockfile or an install reads, keyed by
+/// package identity rather than by resolver-local node ids.
+fn resolved_graph_snapshot(result: &ResolveResult) -> Vec<String> {
+    let identities: HashMap<lpm_common::ResolutionNodeId, String> = result
+        .packages
+        .iter()
+        .map(|package| {
+            (
+                package.resolution_id,
+                format!("{}@{}", package.package.canonical_name(), package.version),
+            )
+        })
+        .collect();
+    let targets = |edges: &HashMap<String, lpm_common::ResolutionNodeId>| {
+        let mut named: Vec<String> = edges
+            .iter()
+            .map(|(local, id)| format!("{local}->{}", identities[id]))
+            .collect();
+        named.sort();
+        named
+    };
+    let mut snapshot: Vec<String> = result
+        .packages
+        .iter()
+        .map(|package| {
+            let mut optional_dependencies: Vec<&String> =
+                package.optional_dependencies.iter().collect();
+            optional_dependencies.sort();
+            let peers: Vec<String> = package
+                .peers
+                .iter()
+                .map(|peer| format!("{peer:?}"))
+                .collect();
+            format!(
+                "{}@{} optional={} dependencies={:?} targets={:?} peers={peers:?} peer_targets={:?} optional_dependencies={optional_dependencies:?}",
+                package.package.canonical_name(),
+                package.version,
+                package.optional,
+                package.dependencies,
+                targets(&package.dependency_targets),
+                targets(&package.peer_targets),
+            )
+        })
+        .collect();
+    snapshot.push(format!("ambient={:?}", result.ambient_peer_installs));
+    snapshot.push(format!("conflicts={:?}", result.peer_conflicts));
+    snapshot.push(format!("overrides={:?}", result.applied_overrides));
+    let mut roots: Vec<String> = result
+        .root_resolutions
+        .iter()
+        .map(|(name, resolution)| {
+            format!(
+                "root {name}->{} package={} version={}",
+                identities[&resolution.target], resolution.package, resolution.version
+            )
+        })
+        .collect();
+    roots.sort();
+    snapshot.extend(roots);
+    snapshot
+}
+
+const ORDER_SENSITIVE_ROOTS: &[(&str, &str)] = &[
+    ("app-a", "^1.0.0"),
+    ("app-b", "^1.0.0"),
+    ("react", "^18.0.0"),
+    ("shared-util", "~1.1.0"),
+];
+
+#[tokio::test(flavor = "current_thread")]
+async fn arrival_order_commit_builds_the_request_order_graph_under_any_response_timing() {
+    let request_order = resolve_order_sensitive_graph(0, false, ORDER_SENSITIVE_ROOTS)
+        .await
+        .expect("order-sensitive fixture resolves in request order");
+    let expected = resolved_graph_snapshot(&request_order);
+    let packages: Vec<String> = request_order
+        .packages
+        .iter()
+        .map(|package| format!("{}@{}", package.package.canonical_name(), package.version))
+        .collect();
+    for duplicated in [
+        "left-pad@1.0.0",
+        "left-pad@1.3.0",
+        "deep-x@2.0.0",
+        "deep-x@2.1.0",
+    ] {
+        assert!(
+            packages.iter().any(|package| package == duplicated),
+            "fixture must keep {duplicated} beside its other version: {packages:?}"
+        );
+    }
+    assert!(
+        packages
+            .iter()
+            .any(|package| package == "shared-util@1.1.5")
+    );
+    assert!(
+        packages
+            .iter()
+            .any(|package| package == "shared-util@1.2.0")
+    );
+    assert!(packages.iter().any(|package| package == "native-opt@1.0.0"));
+    assert!(
+        request_order
+            .ambient_peer_installs
+            .iter()
+            .any(|name| name == "react-dom"),
+        "fixture must auto-install a peer: {:?}",
+        request_order.ambient_peer_installs
+    );
+    assert!(
+        request_order
+            .peer_conflicts
+            .iter()
+            .any(|conflict| conflict.unsatisfied_consumers.len() >= 2),
+        "fixture must report a styled peer conflict with consumers from both apps: {:?}",
+        request_order.peer_conflicts
+    );
+    let overridden_from: std::collections::BTreeSet<_> = request_order
+        .applied_overrides
+        .iter()
+        .map(|hit| hit.from_version.clone())
+        .collect();
+    assert!(
+        overridden_from.len() >= 2,
+        "fixture's override must hit more than one natural version: {:?}",
+        request_order.applied_overrides
+    );
+
+    for seed in 0..24 {
+        let arrival = resolve_order_sensitive_graph(seed, true, ORDER_SENSITIVE_ROOTS)
+            .await
+            .unwrap_or_else(|error| panic!("seed {seed} failed in arrival order: {error}"));
+        assert_eq!(
+            resolved_graph_snapshot(&arrival),
+            expected,
+            "seed {seed}: arrival-order commit changed the resolved graph"
+        );
+    }
+}
+
+async fn selection_order_with_a_slow_first_root(arrival_order: bool) -> Vec<String> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    for (name, dependencies, delay_ms) in [
+        ("a-slow", &[][..], 300),
+        ("b-ready", &[("c-child", "^1.0.0")][..], 0),
+        ("c-child", &[][..], 0),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(metadata_json(name, dependencies))
+                    .set_delay(Duration::from_millis(delay_ms)),
+            )
+            .mount(&server)
+            .await;
+    }
+    let (selected_tx, mut selected_rx) = tokio::sync::mpsc::channel(16);
+    resolve_fused_pass(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        crate::resolve::RootDependencies::required(HashMap::from([
+            ("a-slow".to_string(), "^1.0.0".to_string()),
+            ("b-ready".to_string(), "^1.0.0".to_string()),
+        ])),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+        Some(selected_tx),
+        None,
+        None,
+        arrival_order,
+    )
+    .await
+    .expect("slow-first fixture resolves");
+    let mut selected = Vec::new();
+    while let Ok(event) = selected_rx.try_recv() {
+        selected.push(event.name);
+    }
+    selected
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn arrival_order_selects_a_ready_subtree_before_an_earlier_slow_answer() {
+    assert_eq!(
+        selection_order_with_a_slow_first_root(true).await,
+        ["b-ready", "c-child", "a-slow"],
+        "arrival order must select b-ready and its child while a-slow is still answering"
+    );
+    assert_eq!(
+        selection_order_with_a_slow_first_root(false)
+            .await
+            .first()
+            .map(String::as_str),
+        Some("a-slow"),
+        "request order holds every later answer behind a-slow"
+    );
+}
+
+/// The failure reported and the packages announced when two root ranges
+/// can't be met, with their answers delayed as given, beside a root that
+/// answers at once and comes first in request order.
+async fn failure_with_root_delays(
+    first_failure_delay_ms: u64,
+    second_failure_delay_ms: u64,
+) -> (String, Vec<String>) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    for (name, delay_ms) in [
+        ("a-fine", 0),
+        ("b-unsatisfiable", first_failure_delay_ms),
+        ("c-unsatisfiable", second_failure_delay_ms),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(metadata_json(name, &[]))
+                    .set_delay(Duration::from_millis(delay_ms)),
+            )
+            .mount(&server)
+            .await;
+    }
+    let (selected_tx, mut selected_rx) = tokio::sync::mpsc::channel(16);
+    let failure = resolve_greedy_fused_with_cache_options_policy_and_selected_events(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([
+            ("a-fine".to_string(), "^1.0.0".to_string()),
+            ("b-unsatisfiable".to_string(), "^9.0.0".to_string()),
+            ("c-unsatisfiable".to_string(), "^9.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+        Some(selected_tx),
+    )
+    .await
+    .err()
+    .expect("no version satisfies either failing root range")
+    .to_string();
+    let mut selected = Vec::new();
+    while let Ok(event) = selected_rx.try_recv() {
+        selected.push(event.name);
+    }
+    (failure, selected)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_resolution_reports_the_failure_request_order_reaches_first_whichever_answers_first()
+ {
+    let (first_answers_first, first_announced) = failure_with_root_delays(50, 250).await;
+    let (second_answers_first, second_announced) = failure_with_root_delays(250, 50).await;
+
+    assert!(
+        first_answers_first.contains("b-unsatisfiable"),
+        "request order reaches b-unsatisfiable first: {first_answers_first}"
+    );
+    assert_eq!(
+        second_answers_first, first_answers_first,
+        "the reported failure must not depend on which answer arrived first"
+    );
+    for announced in [first_announced, second_announced] {
+        assert_eq!(
+            announced,
+            ["a-fine"],
+            "the request-order rerun must not announce a selection again"
+        );
+    }
+}
+
+#[test]
+fn a_request_order_rerun_never_turns_a_failed_resolution_into_a_graph() {
+    let arrival = || ResolveError::NoSolution("arrival order".to_string());
+    let request_order = ResolveError::NoSolution("request order".to_string());
+
+    assert!(matches!(
+        failure_after_request_order_rerun(arrival(), Ok::<(), _>(())),
+        ResolveError::NoSolution(reported) if reported == "arrival order"
+    ));
+    assert!(matches!(
+        failure_after_request_order_rerun(arrival(), Err::<(), _>(request_order)),
+        ResolveError::NoSolution(reported) if reported == "request order"
+    ));
+}
+
+#[test]
+fn only_failures_decided_from_arrived_metadata_rerun_in_request_order() {
+    let http = |status| ResolveError::Registry {
+        package: "pkg".to_string(),
+        edge: None,
+        failure: crate::RegistryFetchFailure::Http(Box::new(lpm_common::RegistryHttpError {
+            status,
+            registry: "https://registry.npmjs.org".to_string(),
+            registry_kind: lpm_common::RegistryKind::Npm,
+            code: None,
+            message: String::new(),
+            message_from_registry: false,
+            body_kind: lpm_common::RegistryBodyKind::Empty,
+            request_id: None,
+            retry_after_secs: None,
+            notice: None,
+            subject: None,
+            note: None,
+        })),
+    };
+    let registry = |failure| ResolveError::Registry {
+        package: "pkg".to_string(),
+        edge: None,
+        failure,
+    };
+
+    let resolution = |kind| {
+        ResolveError::Resolution(Box::new(ResolutionErrorContext {
+            package: "pkg".to_string(),
+            requested: "^1.0.0".to_string(),
+            dependency: "pkg".to_string(),
+            required_by: None,
+            kind,
+            reason: String::new(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }))
+    };
+
+    for rerun in [
+        resolution(ResolutionFailureKind::NoMatchingVersion),
+        resolution(ResolutionFailureKind::PolicyBlocked),
+        ResolveError::NoSolution("conflict".to_string()),
+        ResolveError::DependencyFetch {
+            package: "pkg".to_string(),
+            version: "1.0.0".to_string(),
+            detail: "invalid range".to_string(),
+        },
+        ResolveError::PeerConflict {
+            canonical: "peer".to_string(),
+            requirements: Vec::new(),
+        },
+    ] {
+        assert!(rerun_failure_in_request_order(&rerun), "{rerun:?}");
+    }
+    for immediate in [
+        resolution(ResolutionFailureKind::FetchFailed),
+        ResolveError::PackageNotFound {
+            package: "pkg".to_string(),
+            detail: String::new(),
+        },
+        ResolveError::Cancelled("interrupted".to_string()),
+        ResolveError::Internal("bug".to_string()),
+        http(403),
+        http(404),
+        http(408),
+        http(429),
+        http(503),
+        registry(crate::RegistryFetchFailure::Network("reset".to_string())),
+        registry(crate::RegistryFetchFailure::AuthRequired),
+        registry(crate::RegistryFetchFailure::RateLimited {
+            retry_after_secs: 1,
+        }),
+    ] {
+        assert!(!rerun_failure_in_request_order(&immediate), "{immediate:?}");
+    }
 }

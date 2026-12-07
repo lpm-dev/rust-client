@@ -384,6 +384,31 @@ struct OrderedMetadataFetches {
     ready: BTreeMap<u64, (MetadataFetchKey, FetchResult, MetadataCompletionSource)>,
     next_dispatch_sequence: u64,
     next_commit_sequence: u64,
+    /// Commit each answer as it arrives instead of in request order; see
+    /// [`commit_in_arrival_order`].
+    arrival: bool,
+}
+
+/// Whether resolution commits metadata as it arrives rather than in the order
+/// it asked for it. The version an edge selects depends on its range, its
+/// manifest and the root edges alone (transitive edges wait for the root
+/// edges of their package), so arrival order builds the same graph and a slow
+/// answer holds back only its own subtree. The tree policy, which judges a
+/// root edge's whole subtree when the release age covers every package or a
+/// trust-history policy applies, reads whatever is cached at that moment, so
+/// it keeps request order. `LPM_RESOLVER_COMMIT_ORDER=request` keeps request
+/// order everywhere.
+fn commit_in_arrival_order(policy: &ResolverPolicy) -> bool {
+    commit_in_arrival_order_with(
+        policy,
+        std::env::var("LPM_RESOLVER_COMMIT_ORDER").ok().as_deref(),
+    )
+}
+
+pub(super) fn commit_in_arrival_order_with(policy: &ResolverPolicy, setting: Option<&str>) -> bool {
+    setting != Some("request")
+        && !policy.release_age_checks_all_packages()
+        && !policy.requires_trust_history()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,6 +428,7 @@ impl OrderedMetadataFetches {
             ready: BTreeMap::new(),
             next_dispatch_sequence: 0,
             next_commit_sequence: 0,
+            arrival: false,
         }
     }
 
@@ -532,10 +558,20 @@ impl OrderedMetadataFetches {
         &mut self,
         completion: &mut MetadataFetchCompletion<'_>,
     ) -> Result<(), ResolveError> {
-        while let Some((request, result, _)) = self.ready.remove(&self.next_commit_sequence) {
+        loop {
+            let next = if self.arrival {
+                self.ready.pop_first()
+            } else {
+                self.ready
+                    .remove(&self.next_commit_sequence)
+                    .map(|entry| (self.next_commit_sequence, entry))
+            };
+            let Some((committed_sequence, (request, result, _))) = next else {
+                break;
+            };
             let canonical = request.canonical.clone();
             let sequence = self.sequences.remove(&request);
-            debug_assert_eq!(sequence, Some(self.next_commit_sequence));
+            debug_assert_eq!(sequence, Some(committed_sequence));
             if let Some(requests) = self.inflight_requests.get_mut(&canonical) {
                 requests.remove(&request.exact_version);
                 if requests.is_empty() {
@@ -543,10 +579,12 @@ impl OrderedMetadataFetches {
                     self.inflight.remove(&canonical);
                 }
             }
-            self.next_commit_sequence =
-                self.next_commit_sequence.checked_add(1).ok_or_else(|| {
-                    ResolveError::Internal("metadata commit sequence overflow".into())
-                })?;
+            if !self.arrival {
+                self.next_commit_sequence =
+                    self.next_commit_sequence.checked_add(1).ok_or_else(|| {
+                        ResolveError::Internal("metadata commit sequence overflow".into())
+                    })?;
+            }
             let span = self
                 .timeline
                 .as_ref()
@@ -560,8 +598,7 @@ impl OrderedMetadataFetches {
             tracing::event!(name: "graph_commit_start", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
             let completed = complete_metadata_fetch(request, result, completion);
             tracing::event!(name: "graph_commit_end", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = completed.is_ok());
-            let succeeded = completed?;
-            if succeeded {
+            if completed? {
                 self.committed.insert(canonical);
             }
         }
@@ -573,9 +610,11 @@ impl OrderedMetadataFetches {
     }
 
     fn is_blocked_behind_earlier(&self, request: &MetadataFetchKey) -> bool {
-        self.sequences
-            .get(request)
-            .is_some_and(|&sequence| sequence > self.next_commit_sequence)
+        !self.arrival
+            && self
+                .sequences
+                .get(request)
+                .is_some_and(|&sequence| sequence > self.next_commit_sequence)
     }
 
     fn inflight(&self) -> &AHashSet<CanonicalKey> {
@@ -3416,6 +3455,134 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
 ) -> Result<ResolveResult, ResolveError> {
+    if !commit_in_arrival_order(&policy) {
+        return resolve_fused_pass(
+            client,
+            root_dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            policy,
+            selected_package_tx,
+            shared_fact_cache,
+            shared_metadata_concurrency,
+            false,
+        )
+        .await;
+    }
+    let arrival = resolve_fused_pass(
+        Arc::clone(&client),
+        root_dependencies.clone(),
+        overrides.clone(),
+        route_table.clone(),
+        npm_fanout,
+        spec_tx,
+        Arc::clone(&shared_cache),
+        auto_install_peers,
+        include_optional_dependencies,
+        policy.clone(),
+        selected_package_tx,
+        shared_fact_cache.clone(),
+        shared_metadata_concurrency.clone(),
+        true,
+    )
+    .await;
+    let arrival_error = match arrival {
+        Ok(result) => return Ok(result),
+        Err(error) if rerun_failure_in_request_order(&error) => error,
+        Err(error) => return Err(error),
+    };
+    // Which failure commits first follows the order answers arrived in, so
+    // the pass runs again in request order, over the metadata the first pass
+    // cached, and reports the failure that order reaches first. It announces
+    // nothing: the install has already acted on the first pass's
+    // announcements, and its streaming firewall check sees only those.
+    let request_order = resolve_fused_pass(
+        client,
+        root_dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        None,
+        shared_cache,
+        auto_install_peers,
+        include_optional_dependencies,
+        policy,
+        None,
+        shared_fact_cache,
+        shared_metadata_concurrency,
+        false,
+    )
+    .await;
+    Err(failure_after_request_order_rerun(
+        arrival_error,
+        request_order,
+    ))
+}
+
+/// The failure a failed arrival-order pass reports once request order has
+/// run. A request-order graph would mean an answer changed between the
+/// passes; it was never announced, so it never stands in for the failure.
+pub(super) fn failure_after_request_order_rerun<T>(
+    arrival_error: ResolveError,
+    request_order: Result<T, ResolveError>,
+) -> ResolveError {
+    match request_order {
+        Err(request_order_error) => request_order_error,
+        Ok(_) => arrival_error,
+    }
+}
+
+/// Whether an arrival-order failure was decided from metadata that already
+/// arrived, so a request-order pass reads it back from the cache and reports
+/// the failure request order reaches first. A failed or refused fetch returns
+/// at once: a second pass would repeat the request, waiting out the same
+/// outage or asking a firewall again.
+pub(super) fn rerun_failure_in_request_order(error: &ResolveError) -> bool {
+    match error {
+        ResolveError::Resolution(context) => match context.kind {
+            ResolutionFailureKind::NoMatchingVersion
+            | ResolutionFailureKind::PlatformIncompatible
+            | ResolutionFailureKind::PolicyBlocked
+            | ResolutionFailureKind::NoSolution
+            | ResolutionFailureKind::PeerConflict => true,
+            ResolutionFailureKind::FetchFailed => false,
+        },
+        ResolveError::NoSolution(_)
+        | ResolveError::DependencyFetch { .. }
+        | ResolveError::VersionChoice { .. }
+        | ResolveError::InvalidPeerRange { .. }
+        | ResolveError::PeerConflict { .. } => true,
+        ResolveError::Registry { .. }
+        | ResolveError::PackageNotFound { .. }
+        | ResolveError::Cancelled(_)
+        | ResolveError::Internal(_) => false,
+    }
+}
+
+/// One resolution pass, committing metadata in arrival order when
+/// `arrival_order`, else in request order.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_fused_pass(
+    client: Arc<RegistryClient>,
+    root_dependencies: crate::resolve::RootDependencies,
+    overrides: OverrideSet,
+    route_table: RouteTable,
+    npm_fanout: usize,
+    spec_tx: Option<tokio::sync::mpsc::Sender<(String, SpeculativePackageMetadata)>>,
+    shared_cache: SharedCache,
+    auto_install_peers: bool,
+    include_optional_dependencies: bool,
+    policy: ResolverPolicy,
+    selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
+    shared_fact_cache: Option<SharedCache>,
+    shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
+    arrival_order: bool,
+) -> Result<ResolveResult, ResolveError> {
     let npm_fanout = npm_fanout.clamp(1, crate::MAX_NPM_FANOUT);
     let pass_start = Instant::now();
 
@@ -3514,6 +3681,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     // through. Slight over-allocation is cheaper than rehashing.
     let mut ordered_metadata = OrderedMetadataFetches::with_capacity(npm_fanout);
     ordered_metadata.timeline = timeline.clone();
+    ordered_metadata.arrival = arrival_order;
     let mut parked: AHashMap<MetadataFetchKey, Vec<Edge>> = AHashMap::with_capacity(npm_fanout);
     let mut counted_metadata_edge_misses =
         trace_metadata_fetches.then(|| AHashSet::with_capacity(npm_fanout));
