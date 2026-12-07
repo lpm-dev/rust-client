@@ -171,7 +171,6 @@ fn edge_for_range(name: &str, range: &str) -> Edge {
         canonical: CanonicalKey::npm(name),
         range: NpmRange::parse(range).expect("valid range"),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -600,7 +599,6 @@ async fn preferred_tree_compatible_version_reuses_cached_subtree_status_for_trus
         canonical: parent.clone(),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -637,7 +635,6 @@ async fn preferred_tree_compatible_version_skips_subtree_walk_for_scoped_release
         canonical: parent.clone(),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -675,7 +672,6 @@ async fn preferred_tree_compatible_version_skips_subtree_walk_for_transitive_edg
         canonical: parent,
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -721,7 +717,6 @@ async fn preferred_tree_compatible_version_uses_bounded_release_age_lookahead() 
         canonical: parent.clone(),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1325,7 +1320,6 @@ fn process_edge_reuses_node_when_edges_select_the_same_version() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse("^4.10.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1374,7 +1368,6 @@ fn transitive_edge_prefers_a_satisfying_root_selection_over_its_newer_natural_ta
         canonical: CanonicalKey::npm("shared"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1410,7 +1403,6 @@ fn unchanged_override_selection_does_not_reuse_a_different_satisfying_root_versi
         canonical: CanonicalKey::npm("shared"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1446,7 +1438,6 @@ fn overlapping_range_targets(broad_first: bool) -> (String, String) {
         canonical: CanonicalKey::npm("shared"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1457,7 +1448,6 @@ fn overlapping_range_targets(broad_first: bool) -> (String, String) {
         canonical: CanonicalKey::npm("shared"),
         range: NpmRange::parse("1 - 2").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1516,7 +1506,6 @@ fn process_edge_records_work_stats_for_allocation_and_reuse() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse("^4.10.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1653,7 +1642,6 @@ fn process_edge_emits_selected_package_event_only_for_new_nodes() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse("^4.10.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1700,7 +1688,6 @@ fn process_edge_allocates_second_version_on_incompatible_range() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse("^3.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1930,7 +1917,6 @@ fn process_edge_path_selector_splits_two_parents() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse(">=3.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -1943,7 +1929,6 @@ fn process_edge_path_selector_splits_two_parents() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse(">=3.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -2058,7 +2043,6 @@ fn process_edge_path_selector_does_not_leak_to_sibling_parent() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse(">=3.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -2071,7 +2055,6 @@ fn process_edge_path_selector_does_not_leak_to_sibling_parent() {
         canonical: CanonicalKey::npm("lodash"),
         range: NpmRange::parse(">=3.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -2888,7 +2871,6 @@ fn process_edge_reuses_existing_node_for_the_natural_target_version() {
         canonical: shared,
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -2917,7 +2899,6 @@ fn root_edge_allocates_best_version_when_only_lower_existing_version_satisfies_r
         canonical: shared.clone(),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -3113,7 +3094,7 @@ async fn peer_drain_synthesizes_ambient_for_missing_peer() {
         "exact-pin range does NOT satisfy a sibling version"
     );
     assert!(
-        edge.behavior.required && !edge.behavior.peer && !edge.behavior.optional,
+        !edge.behavior.peer && !edge.behavior.optional,
         "ambient install behaves as a required regular dep"
     );
 }
@@ -4376,7 +4357,6 @@ fn handle_no_version_optional_skips() {
         canonical: CanonicalKey::npm("x"),
         range: NpmRange::parse("^99.0.0").unwrap(),
         behavior: DepBehavior {
-            required: false,
             peer: false,
             optional: true,
         },
@@ -4395,7 +4375,6 @@ fn handle_no_version_optional_platform_filtered_increments_counter() {
         canonical: CanonicalKey::npm("x"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: false,
             peer: false,
             optional: true,
         },
@@ -4414,7 +4393,6 @@ fn handle_no_version_required_errors() {
         canonical: CanonicalKey::npm("x"),
         range: NpmRange::parse("^99.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -6134,9 +6112,13 @@ async fn resolve_overlapping_range_with_parent_delay(
                 "1.1.0": "2025-01-02T00:00:00.000Z"
             }
         })))
-        // The range parent answering first reads `shared-child` through its
-        // `/latest` document, so the exact pin reads the packument after it.
-        .expect(1..=2)
+        // When the range parent answers first its preferred-history read keeps
+        // only the versions it needs, so the exact pin reads the packument again.
+        .expect(if exact_parent_delay_ms <= range_parent_delay_ms {
+            1..=1
+        } else {
+            1..=2
+        })
         .mount(&server)
         .await;
 
@@ -6853,7 +6835,6 @@ async fn fusion_terminates_on_optional_fetch_failure() {
         canonical: CanonicalKey::npm("x"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: false,
             peer: false,
             optional: true,
         },
@@ -8782,7 +8763,6 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
         canonical: CanonicalKey::npm("foreign-opt"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: false,
             peer: false,
             optional: true,
         },
@@ -8802,7 +8782,6 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
             canonical: CanonicalKey::npm(name),
             range: NpmRange::parse("^1.0.0").unwrap(),
             behavior: DepBehavior {
-                required: true,
                 peer: false,
                 optional: false,
             },
@@ -8823,7 +8802,6 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
         canonical: CanonicalKey::npm("compat-parent"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -8837,7 +8815,6 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
         canonical: CanonicalKey::npm("shared-child"),
         range: NpmRange::parse("^1.0.0").unwrap(),
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
@@ -10273,6 +10250,10 @@ fn metadata_commits_in_arrival_order_unless_a_policy_judges_whole_subtrees() {
 struct SeededDelayRegistry {
     seed: u64,
     packuments: HashMap<String, serde_json::Value>,
+    /// Older documents answered on a package's first read only, as a cache
+    /// that predates a release would.
+    first_reads: HashMap<String, serde_json::Value>,
+    served: Mutex<std::collections::HashSet<String>>,
 }
 
 impl SeededDelayRegistry {
@@ -10298,7 +10279,14 @@ impl wiremock::Respond for SeededDelayRegistry {
         let delay = self.delay_for(path, accept);
         let not_found = wiremock::ResponseTemplate::new(404).set_delay(delay);
         let mut segments = path.trim_start_matches('/').splitn(2, '/');
-        let Some(packument) = segments.next().and_then(|name| self.packuments.get(name)) else {
+        let name = segments.next().unwrap_or_default();
+        let first_read = self.first_reads.get(name).filter(|_| {
+            self.served
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(format!("{name}\0{accept}"))
+        });
+        let Some(packument) = first_read.or_else(|| self.packuments.get(name)) else {
             return not_found;
         };
         let body = match segments.next() {
@@ -10357,8 +10345,11 @@ fn seeded_packument(
 /// compatible and an incompatible range, exact pins next to ranges, an
 /// optional dependency, auto-installed peers, a peer met by one of two
 /// versions in the graph, a peer conflict whose unsatisfied consumers come
-/// from different parents, and an override hitting two natural versions
-/// under different parents.
+/// from different parents, an override hitting two natural versions under
+/// different parents and another hit by two parents at the same version, a
+/// document that gains versions after its first read, an alias, an optional
+/// dependency no platform here can install, and a package reached through
+/// both an optional and a required path.
 fn order_sensitive_registry() -> HashMap<String, serde_json::Value> {
     use serde_json::json;
     let deep_y_any = json!({ "dependencies": { "deep-y": "^1.0.0" } });
@@ -10377,9 +10368,15 @@ fn order_sensitive_registry() -> HashMap<String, serde_json::Value> {
                         "plugin-p": "^1.0.0",
                         "plugin-q2": "^1.0.0",
                         "plugin-z": "^1.0.0",
-                        "pinned-z": "1.0.0"
+                        "pinned-z": "1.0.0",
+                        "gaining": "^1.0.0",
+                        "tied": "^1.0.0"
                     },
-                    "optionalDependencies": { "native-opt": "^1.0.0" }
+                    "optionalDependencies": {
+                        "native-opt": "^1.0.0",
+                        "aix-only": "^1.0.0",
+                        "both-paths": "^1.0.0"
+                    }
                 }),
             )],
         ),
@@ -10397,7 +10394,11 @@ fn order_sensitive_registry() -> HashMap<String, serde_json::Value> {
                             "deep-x": "~2.0.0",
                             "plugin-p2": "^1.0.0",
                             "plugin-q": "^1.0.0",
-                            "pinned-z": "^2.0.0"
+                            "pinned-z": "^2.0.0",
+                            "gaining": "^2.0.0",
+                            "aliased-pad": "npm:left-pad@^1.0.0",
+                            "both-paths": "^1.0.0",
+                            "tied": "^1.0.0"
                         },
                         "peerDependencies": { "react": "^18.0.0", "react-dom": "^18.0.0" }
                     }),
@@ -10515,6 +10516,26 @@ fn order_sensitive_registry() -> HashMap<String, serde_json::Value> {
             &[("5.3.0", json!({})), ("6.1.0", json!({}))],
         ),
         seeded_packument(
+            "gaining",
+            "2.0.0",
+            &[
+                ("1.0.0", json!({})),
+                ("1.1.0", json!({})),
+                ("2.0.0", json!({})),
+            ],
+        ),
+        seeded_packument("aix-only", "1.0.0", &[("1.0.0", json!({ "os": ["aix"] }))]),
+        seeded_packument(
+            "both-paths",
+            "1.0.0",
+            &[("1.0.0", json!({ "dependencies": { "deep-y": "^1.0.0" } }))],
+        ),
+        seeded_packument(
+            "tied",
+            "1.0.0",
+            &[("1.0.0", json!({})), ("3.0.0", json!({}))],
+        ),
+        seeded_packument(
             "native-opt",
             "1.0.0",
             &[("1.0.0", json!({ "dependencies": { "deep-y": "^1.2.0" } }))],
@@ -10541,6 +10562,11 @@ async fn resolve_order_sensitive_graph(
         .respond_with(SeededDelayRegistry {
             seed,
             packuments: order_sensitive_registry(),
+            first_reads: HashMap::from([(
+                "gaining".to_string(),
+                seeded_packument("gaining", "1.0.0", &[("1.0.0", serde_json::json!({}))]),
+            )]),
+            served: Mutex::new(std::collections::HashSet::new()),
         })
         .mount(&server)
         .await;
@@ -10556,7 +10582,15 @@ async fn resolve_order_sensitive_graph(
                 .map(|(name, range)| ((*name).to_string(), (*range).to_string()))
                 .collect(),
         ),
-        override_set("pinned-z", "1.5.0"),
+        OverrideSet::parse(
+            &HashMap::from([
+                ("pinned-z".to_string(), "1.5.0".to_string()),
+                ("tied".to_string(), "3.0.0".to_string()),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("fixture overrides parse"),
         RouteTable::from_mode_only(RouteMode::Direct),
         8,
         None,
@@ -10567,7 +10601,7 @@ async fn resolve_order_sensitive_graph(
         None,
         None,
         None,
-        &mut AHashSet::new(),
+        &mut PassMemory::default(),
         arrival_order,
     )
     .await
@@ -10643,7 +10677,7 @@ const ORDER_SENSITIVE_ROOTS: &[(&str, &str)] = &[
 ];
 
 #[tokio::test(flavor = "current_thread")]
-async fn arrival_order_commit_builds_the_request_order_graph_under_any_response_timing() {
+async fn arrival_order_commit_builds_the_request_order_graph_under_seeded_response_timings() {
     let request_order = resolve_order_sensitive_graph(0, false, ORDER_SENSITIVE_ROOTS)
         .await
         .expect("order-sensitive fixture resolves in request order");
@@ -10702,6 +10736,24 @@ async fn arrival_order_commit_builds_the_request_order_graph_under_any_response_
         request_order.applied_overrides
     );
 
+    for duplicated in ["gaining@1.0.0", "gaining@2.0.0"] {
+        assert!(
+            packages.iter().any(|package| package == duplicated),
+            "^1 keeps the first document's {duplicated}: {packages:?}"
+        );
+    }
+    assert!(packages.iter().any(|package| package == "tied@3.0.0"));
+
+    for seed in 1..5 {
+        let request_order = resolve_order_sensitive_graph(seed, false, ORDER_SENSITIVE_ROOTS)
+            .await
+            .unwrap_or_else(|error| panic!("seed {seed} failed in request order: {error}"));
+        assert_eq!(
+            resolved_graph_snapshot(&request_order),
+            expected,
+            "seed {seed}: request order changed the resolved graph"
+        );
+    }
     for seed in 0..24 {
         let arrival = resolve_order_sensitive_graph(seed, true, ORDER_SENSITIVE_ROOTS)
             .await
@@ -10720,7 +10772,7 @@ async fn selection_order_with_a_slow_first_root(arrival_order: bool) -> Vec<Stri
 
     let server = MockServer::start().await;
     for (name, dependencies, delay_ms) in [
-        ("a-slow", &[][..], 300),
+        ("a-slow", &[][..], 1000),
         ("b-ready", &[("c-child", "^1.0.0")][..], 0),
         ("c-child", &[][..], 0),
     ] {
@@ -10756,7 +10808,7 @@ async fn selection_order_with_a_slow_first_root(arrival_order: bool) -> Vec<Stri
         Some(selected_tx),
         None,
         None,
-        &mut AHashSet::new(),
+        &mut PassMemory::default(),
         arrival_order,
     )
     .await
@@ -10789,6 +10841,7 @@ async fn arrival_order_selects_a_ready_subtree_before_an_earlier_slow_answer() {
 /// can't be met, with their answers delayed as given, beside a root that
 /// answers at once and comes first in request order.
 async fn failure_with_root_delays(
+    fine_delay_ms: u64,
     first_failure_delay_ms: u64,
     second_failure_delay_ms: u64,
 ) -> (String, Vec<String>) {
@@ -10797,7 +10850,7 @@ async fn failure_with_root_delays(
 
     let server = MockServer::start().await;
     for (name, delay_ms) in [
-        ("a-fine", 0),
+        ("a-fine", fine_delay_ms),
         ("b-unsatisfiable", first_failure_delay_ms),
         ("c-unsatisfiable", second_failure_delay_ms),
     ] {
@@ -10847,8 +10900,8 @@ async fn failure_with_root_delays(
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_resolution_reports_the_failure_request_order_reaches_first_whichever_answers_first()
  {
-    let (first_answers_first, first_announced) = failure_with_root_delays(50, 250).await;
-    let (second_answers_first, second_announced) = failure_with_root_delays(250, 50).await;
+    let (first_answers_first, first_announced) = failure_with_root_delays(0, 50, 600).await;
+    let (second_answers_first, second_announced) = failure_with_root_delays(0, 600, 50).await;
 
     assert!(
         first_answers_first.contains("b-unsatisfiable"),
@@ -10865,6 +10918,85 @@ async fn a_failed_resolution_reports_the_failure_request_order_reaches_first_whi
             "the request-order rerun must not announce a selection again"
         );
     }
+    let (fine_answers_last, never_announced) = failure_with_root_delays(600, 0, 50).await;
+    assert_eq!(fine_answers_last, first_answers_first);
+    assert!(
+        never_announced.is_empty(),
+        "a-fine answered after the first pass failed, and the rerun announces nothing: \
+         {never_announced:?}"
+    );
+}
+
+/// The failure reported when `a-unsatisfiable` has no matching version and
+/// `b-missing` doesn't exist, with each answer delayed as given, and how many
+/// times `b-missing` was requested.
+async fn mixed_failure_with_root_delays(
+    unsatisfiable_delay_ms: u64,
+    missing_delay_ms: u64,
+) -> (String, usize) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/a-unsatisfiable"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(metadata_json("a-unsatisfiable", &[]))
+                .set_delay(Duration::from_millis(unsatisfiable_delay_ms)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/b-missing"))
+        .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_millis(missing_delay_ms)))
+        .mount(&server)
+        .await;
+    let failure = resolve_greedy_fused(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([
+            ("a-unsatisfiable".to_string(), "^9.0.0".to_string()),
+            ("b-missing".to_string(), "^1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        true,
+    )
+    .await
+    .err()
+    .expect("neither root resolves")
+    .to_string();
+    let missing_requests = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/b-missing")
+        .count();
+    (failure, missing_requests)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_request_order_rerun_replays_a_missing_package_instead_of_asking_again() {
+    for (unsatisfiable_delay_ms, missing_delay_ms) in [(600, 0), (0, 600)] {
+        let (failure, missing_requests) =
+            mixed_failure_with_root_delays(unsatisfiable_delay_ms, missing_delay_ms).await;
+        assert!(
+            failure.contains("a-unsatisfiable") || failure.contains("b-missing"),
+            "{failure}"
+        );
+        assert!(
+            missing_requests <= 1,
+            "unsatisfiable_delay={unsatisfiable_delay_ms}: the rerun replays the 404 instead of \
+             asking again: {missing_requests} requests"
+        );
+    }
 }
 
 #[test]
@@ -10873,17 +11005,32 @@ fn a_request_order_rerun_never_turns_a_failed_resolution_into_a_graph() {
     let request_order = ResolveError::NoSolution("request order".to_string());
 
     assert!(matches!(
-        failure_after_request_order_rerun(arrival(), Ok::<(), _>(())),
+        failure_after_request_order_rerun(arrival(), Ok::<(), _>(()), true),
         ResolveError::NoSolution(reported) if reported == "arrival order"
     ));
     assert!(matches!(
-        failure_after_request_order_rerun(arrival(), Err::<(), _>(request_order)),
+        failure_after_request_order_rerun(arrival(), Err::<(), _>(request_order.clone()), true),
         ResolveError::NoSolution(reported) if reported == "request order"
+    ));
+    assert!(
+        matches!(
+            failure_after_request_order_rerun(arrival(), Err::<(), _>(request_order), false),
+            ResolveError::NoSolution(reported) if reported == "arrival order"
+        ),
+        "a rerun that met a failure the first pass hadn't doesn't replace its failure"
+    );
+    assert!(matches!(
+        failure_after_request_order_rerun(
+            arrival(),
+            Err::<(), _>(ResolveError::Cancelled("interrupted".to_string())),
+            true
+        ),
+        ResolveError::NoSolution(reported) if reported == "arrival order"
     ));
 }
 
 #[test]
-fn only_failures_decided_from_arrived_metadata_rerun_in_request_order() {
+fn failures_that_can_follow_arrival_order_rerun_and_transient_or_fixed_point_ones_return_at_once() {
     let http = |status| ResolveError::Registry {
         package: "pkg".to_string(),
         edge: None,
@@ -10931,23 +11078,23 @@ fn only_failures_decided_from_arrived_metadata_rerun_in_request_order() {
             version: "1.0.0".to_string(),
             detail: "invalid range".to_string(),
         },
-        ResolveError::PeerConflict {
-            canonical: "peer".to_string(),
-            requirements: Vec::new(),
-        },
-    ] {
-        assert!(rerun_failure_in_request_order(&rerun), "{rerun:?}");
-    }
-    for immediate in [
-        resolution(ResolutionFailureKind::FetchFailed),
         ResolveError::PackageNotFound {
             package: "pkg".to_string(),
             detail: String::new(),
         },
-        ResolveError::Cancelled("interrupted".to_string()),
-        ResolveError::Internal("bug".to_string()),
+        resolution(ResolutionFailureKind::FetchFailed),
         http(403),
         http(404),
+    ] {
+        assert!(rerun_failure_in_request_order(&rerun), "{rerun:?}");
+    }
+    for immediate in [
+        ResolveError::PeerConflict {
+            canonical: "peer".to_string(),
+            requirements: Vec::new(),
+        },
+        ResolveError::Cancelled("interrupted".to_string()),
+        ResolveError::Internal("bug".to_string()),
         http(408),
         http(429),
         http(503),
@@ -10996,4 +11143,316 @@ async fn a_failed_resolution_refreshes_a_missing_range_once_across_its_request_o
         rerun_failure_in_request_order(&failure),
         "a missing range is decided from arrived metadata: {failure:?}"
     );
+}
+
+/// `a-optional-parent` lists `shared` under optionalDependencies and
+/// `b-required-parent` under dependencies; `shared` depends on `missing`,
+/// which the registry doesn't have. Resolves with the given commit order and
+/// with `a-optional-parent` answering after `delay_optional_ms`.
+async fn resolve_shared_dependency_reached_optionally_first(
+    arrival_order: bool,
+    delay_optional_ms: u64,
+    with_required_parent: bool,
+) -> Result<ResolveResult, ResolveError> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let manifests = [
+        (
+            "a-optional-parent",
+            serde_json::json!({ "optionalDependencies": { "shared": "1.0.0" } }),
+            delay_optional_ms,
+        ),
+        (
+            "b-required-parent",
+            serde_json::json!({ "dependencies": { "shared": "1.0.0" } }),
+            0,
+        ),
+        (
+            "shared",
+            serde_json::json!({ "dependencies": { "missing": "^1.0.0" } }),
+            0,
+        ),
+    ];
+    for (name, fields, delay_ms) in manifests {
+        let packument = seeded_packument(name, "1.0.0", &[("1.0.0", fields)]);
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(packument.clone())
+                    .set_delay(Duration::from_millis(delay_ms)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}/1.0.0")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(packument["versions"]["1.0.0"].clone())
+                    .set_delay(Duration::from_millis(delay_ms)),
+            )
+            .mount(&server)
+            .await;
+    }
+    resolve_fused_pass(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        crate::resolve::RootDependencies::required(
+            std::iter::once("a-optional-parent")
+                .chain(with_required_parent.then_some("b-required-parent"))
+                .map(|name| (name.to_string(), "^1.0.0".to_string()))
+                .collect(),
+        ),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+        None,
+        None,
+        None,
+        &mut PassMemory::default(),
+        arrival_order,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_required_package_reached_through_an_optional_parent_first_still_needs_its_dependencies()
+{
+    for (arrival_order, delay_optional_ms) in [(false, 0), (true, 0), (true, 150)] {
+        let failure = resolve_shared_dependency_reached_optionally_first(
+            arrival_order,
+            delay_optional_ms,
+            true,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "arrival_order={arrival_order} delay={delay_optional_ms}: `shared` is required \
+                 through b-required-parent, so its missing dependency must fail the resolution"
+            )
+        });
+        assert!(
+            failure.to_string().contains("missing"),
+            "arrival_order={arrival_order} delay={delay_optional_ms}: {failure}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_optional_subtree_that_stays_optional_still_tolerates_a_missing_dependency() {
+    for arrival_order in [false, true] {
+        let result = resolve_shared_dependency_reached_optionally_first(arrival_order, 0, false)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("arrival_order={arrival_order}: nothing requires `shared`: {error}")
+            });
+        let shared = result
+            .packages
+            .iter()
+            .find(|package| package.package.canonical_name() == "shared")
+            .expect("the optional subtree still resolves `shared`");
+        assert!(shared.optional, "`shared` stays optional");
+        assert!(
+            !result
+                .packages
+                .iter()
+                .any(|package| package.package.canonical_name() == "missing")
+        );
+    }
+}
+
+/// Answers `x` with only 1.0.0 the first time and with 1.0.0, 1.1.0 and
+/// 2.0.0 after, as a cached document and the registry's current one would.
+struct DocumentThatGainsVersions {
+    requests: AtomicUsize,
+}
+
+impl wiremock::Respond for DocumentThatGainsVersions {
+    fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let versions: &[&str] = if self.requests.fetch_add(1, Ordering::SeqCst) == 0 {
+            &["1.0.0"]
+        } else {
+            &["1.0.0", "1.1.0", "2.0.0"]
+        };
+        let latest = versions.last().copied().unwrap_or("1.0.0");
+        let versions: Vec<(&str, serde_json::Value)> = versions
+            .iter()
+            .map(|version| (*version, serde_json::json!({})))
+            .collect();
+        wiremock::ResponseTemplate::new(200).set_body_json(seeded_packument("x", latest, &versions))
+    }
+}
+
+async fn versions_of_x_after_a_refresh(
+    arrival_order: bool,
+    p1_delay_ms: u64,
+    p2_delay_ms: u64,
+) -> Vec<(String, String)> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x"))
+        .respond_with(DocumentThatGainsVersions {
+            requests: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    for (name, range, delay_ms) in [("p1", "^1.0.0", p1_delay_ms), ("p2", "^2.0.0", p2_delay_ms)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(metadata_json(name, &[("x", range)]))
+                    .set_delay(Duration::from_millis(delay_ms)),
+            )
+            .mount(&server)
+            .await;
+    }
+    let result = resolve_fused_pass(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        crate::resolve::RootDependencies::required(HashMap::from([
+            ("p1".to_string(), "^1.0.0".to_string()),
+            ("p2".to_string(), "^1.0.0".to_string()),
+        ])),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+        None,
+        None,
+        None,
+        &mut PassMemory::default(),
+        arrival_order,
+    )
+    .await
+    .expect("both ranges resolve once x is refreshed");
+    let mut edges: Vec<(String, String)> = result
+        .packages
+        .iter()
+        .filter(|package| matches!(package.package.canonical_name().as_str(), "p1" | "p2"))
+        .flat_map(|package| {
+            package
+                .dependencies
+                .iter()
+                .map(|(_, version)| (package.package.canonical_name(), version.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    edges.sort();
+    edges
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refresh_for_one_range_never_changes_the_version_another_range_already_had() {
+    let expected = vec![
+        ("p1".to_string(), "1.0.0".to_string()),
+        ("p2".to_string(), "2.0.0".to_string()),
+    ];
+    for arrival_order in [false, true] {
+        for (p1_delay_ms, p2_delay_ms) in [(0, 150), (150, 0)] {
+            assert_eq!(
+                versions_of_x_after_a_refresh(arrival_order, p1_delay_ms, p2_delay_ms).await,
+                expected,
+                "arrival_order={arrival_order} p1_delay={p1_delay_ms} p2_delay={p2_delay_ms}: \
+                 ^1 resolves against the document it was satisfied by, whoever triggered the refresh"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_promotion_reaches_dependencies_queued_through_an_optional_parent() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for arrival_order in [false, true] {
+        let server = MockServer::start().await;
+        let manifests = [
+            (
+                "a-optional-parent",
+                serde_json::json!({ "optionalDependencies": { "shared": "1.0.0" } }),
+                0,
+            ),
+            (
+                "b-required-parent",
+                serde_json::json!({ "dependencies": { "shared": "1.0.0" } }),
+                300,
+            ),
+            (
+                "shared",
+                serde_json::json!({ "dependencies": { "middle": "^1.0.0" } }),
+                0,
+            ),
+            (
+                "middle",
+                serde_json::json!({ "dependencies": { "missing": "^1.0.0" } }),
+                0,
+            ),
+        ];
+        for (name, fields, delay_ms) in manifests {
+            Mock::given(method("GET"))
+                .and(path(format!("/{name}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(seeded_packument(name, "1.0.0", &[("1.0.0", fields)]))
+                        .set_delay(Duration::from_millis(delay_ms)),
+                )
+                .mount(&server)
+                .await;
+        }
+        let failure = resolve_fused_pass(
+            Arc::new(
+                RegistryClient::new()
+                    .with_npm_registry_url(server.uri())
+                    .with_cache_dir(None),
+            ),
+            crate::resolve::RootDependencies::required(HashMap::from([
+                ("a-optional-parent".to_string(), "^1.0.0".to_string()),
+                ("b-required-parent".to_string(), "^1.0.0".to_string()),
+            ])),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(RouteMode::Direct),
+            8,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            ResolverPolicy::default(),
+            None,
+            None,
+            None,
+            &mut PassMemory::default(),
+            arrival_order,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "arrival_order={arrival_order}: `middle` is required through `shared`, so its \
+                 missing dependency must fail the resolution"
+            )
+        });
+        assert!(failure.to_string().contains("missing"), "{failure}");
+    }
 }

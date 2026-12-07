@@ -1522,6 +1522,14 @@ fn latest_version_from_metadata(metadata: &lpm_registry::PackageMetadata) -> Opt
         .and_then(|version| NpmVersion::parse(version).ok())
 }
 
+/// Packages one resolution fetched again because a range found no version in
+/// their document, with the documents they had before.
+#[derive(Default)]
+pub(crate) struct MissingRangeRefreshes {
+    refreshed: AHashSet<CanonicalKey>,
+    documents_before: AHashMap<CanonicalKey, Arc<CachedPackageInfo>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn refresh_missing_range(
     edge: &Edge,
@@ -1530,23 +1538,44 @@ pub(super) async fn refresh_missing_range(
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
-    refreshed: &mut AHashSet<CanonicalKey>,
+    refreshes: &mut MissingRangeRefreshes,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
-    // Dist-tags move without any version's age changing, so a tag never
-    // resolves against a document the release-age window kept past its
-    // registry lifetime.
-    let tag_on_expired_document =
-        info.expired_within_release_age_window && edge.range.dist_tag().is_some();
+    // A range the earlier document already answers keeps resolving against
+    // it, so another edge's refresh never changes this edge's version, in
+    // whichever order the edges arrive.
+    if let Some(before) = refreshes.documents_before.get(&edge.canonical)
+        && range_resolves_against(before, edge)
+    {
+        return Ok(Arc::clone(before));
+    }
     if !info.workspace_versions.is_empty()
-        || (!tag_on_expired_document
-            && super::version::versions_by_npm_preference(&info, &edge.range)
-                .next()
-                .is_some())
-        || !refreshed.insert(edge.canonical.clone())
+        || range_resolves_against(&info, edge)
+        || refreshes.refreshed.contains(&edge.canonical)
     {
         return Ok(info);
     }
-    revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await
+    // A failed refresh isn't recorded, so a later edge that needs the
+    // package (say a required one after an optional one) tries again.
+    let fresh =
+        revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await?;
+    refreshes.refreshed.insert(edge.canonical.clone());
+    refreshes
+        .documents_before
+        .insert(edge.canonical.clone(), info);
+    Ok(fresh)
+}
+
+/// Whether `edge`'s range finds a version in `info` without fetching it
+/// again. Dist-tags move without any version's age changing, so a tag never
+/// resolves against a document the release-age window kept past its registry
+/// lifetime.
+fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge) -> bool {
+    let tag_on_expired_document =
+        info.expired_within_release_age_window && edge.range.dist_tag().is_some();
+    !tag_on_expired_document
+        && super::version::versions_by_npm_preference(info, &edge.range)
+            .next()
+            .is_some()
 }
 
 /// Fetch `canonical` from the registry again, past any release-age window,
@@ -2502,11 +2531,15 @@ pub(super) fn propagate_fetch_error(
     err: &ResolveError,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
-    if edge.behavior.optional {
+    if super::edge::edge_is_optional_in_context(edge, state) {
         tracing::debug!(
             "optional dep {} fetch failed; skipping: {err}",
             edge.canonical,
         );
+        if !edge.behavior.optional && !edge.behavior.peer {
+            let error = fetch_failure_error(edge, err, state);
+            state.defer_optional_failure(edge.parent, edge.local_name.clone(), error);
+        }
         return Ok(());
     }
     if edge.behavior.peer {
@@ -2516,6 +2549,11 @@ pub(super) fn propagate_fetch_error(
         );
         return Ok(());
     }
+    Err(fetch_failure_error(edge, err, state))
+}
+
+/// The failure a required `edge` raises when its fetch failed with `err`.
+fn fetch_failure_error(edge: &Edge, err: &ResolveError, state: &ResolveState) -> ResolveError {
     // A registry's refusal isn't about the dependency's range: it keeps its
     // kind, so the user is told to sign in, wait, or what the registry said,
     // and names the edge that needed the fetch. A network failure keeps
@@ -2531,7 +2569,7 @@ pub(super) fn propagate_fetch_error(
             None,
             None,
         );
-        return Err(ResolveError::dependency_metadata_failure(
+        return ResolveError::dependency_metadata_failure(
             package.clone(),
             crate::resolve::dependency_edge_name(
                 &context.package,
@@ -2539,7 +2577,7 @@ pub(super) fn propagate_fetch_error(
                 context.required_by.as_deref(),
             ),
             failure.clone(),
-        ));
+        );
     }
     let detail = match err {
         ResolveError::DependencyFetch { detail, .. }
@@ -2547,8 +2585,12 @@ pub(super) fn propagate_fetch_error(
         ResolveError::Resolution(context) => context.reason.clone(),
         other => other.to_string(),
     };
-    Err(ResolveError::Resolution(Box::new(
-        state.edge_resolution_context(edge, ResolutionFailureKind::FetchFailed, detail, None, None),
+    ResolveError::Resolution(Box::new(state.edge_resolution_context(
+        edge,
+        ResolutionFailureKind::FetchFailed,
+        detail,
+        None,
+        None,
     )))
 }
 
@@ -2662,7 +2704,6 @@ mod tests {
             canonical: CanonicalKey::npm("react-dom"),
             range: NpmRange::parse("^18").unwrap(),
             behavior: super::super::types::DepBehavior {
-                required: true,
                 peer: false,
                 optional: false,
             },

@@ -533,7 +533,7 @@ where
             CanonicalKey::cmp_display(&left_consumer.canonical, &right_consumer.canonical)
                 .then_with(|| left_consumer.version.cmp(&right_consumer.version))
                 .then_with(|| left.peer_name.cmp(&right.peer_name))
-                .then_with(|| left.range.to_string().cmp(&right.range.to_string()))
+                .then_with(|| left.range.raw().cmp(right.range.raw()))
                 .then_with(|| left.optional.cmp(&right.optional))
         });
         apply_peer_overrides(state, &canonical, &mut reqs_owned, &mut fetch_manifest).await?;
@@ -740,7 +740,6 @@ fn synthesize_ambient_edge(
         canonical: canonical.clone(),
         range: exact_range,
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },

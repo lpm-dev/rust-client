@@ -202,6 +202,8 @@ mod shared_metadata_concurrency_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut jobs =
             MetadataFetchScheduler::new(Arc::clone(&metadata_sem), Arc::clone(&metadata_sem));
@@ -264,6 +266,8 @@ mod shared_metadata_concurrency_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut jobs =
             MetadataFetchScheduler::new(Arc::clone(&metadata_sem), Arc::clone(&metadata_sem));
@@ -316,6 +320,9 @@ struct MetadataFetchDispatch<'a> {
     route_table: &'a RouteTable,
     policy: &'a ResolverPolicy,
     trace_metadata_fetches: bool,
+    /// Requests that failed in an earlier pass of this resolution, answered
+    /// with the same failure instead of asked again.
+    replayed_failures: &'a AHashMap<MetadataFetchKey, ResolveError>,
 }
 
 #[derive(Default)]
@@ -406,9 +413,33 @@ fn commit_in_arrival_order(policy: &ResolverPolicy) -> bool {
 }
 
 pub(super) fn commit_in_arrival_order_with(policy: &ResolverPolicy, setting: Option<&str>) -> bool {
-    setting != Some("request")
+    !setting.is_some_and(|setting| setting.trim().eq_ignore_ascii_case("request"))
         && !policy.release_age_checks_all_packages()
         && !policy.requires_trust_history()
+}
+
+/// What the passes of one resolution share, so a request-order rerun works
+/// from the arrival-order pass's answers instead of asking again.
+#[derive(Default)]
+pub(crate) struct PassMemory {
+    pub(super) refreshes: super::manifest::MissingRangeRefreshes,
+    failed_fetches: AHashMap<MetadataFetchKey, ResolveError>,
+    exhausted_hydrations: AHashSet<MetadataFetchKey>,
+    /// Fetch failures the current pass met that no earlier pass had.
+    new_failures: usize,
+    /// The pass failed once the graph was complete (the peer drain, or a
+    /// dependency deferred through an optional parent), where the failure
+    /// no longer depends on the order answers arrived in.
+    failed_at_fixed_point: bool,
+}
+
+impl PassMemory {
+    fn record_failure(&mut self, request: &MetadataFetchKey, error: &ResolveError) {
+        if !self.failed_fetches.contains_key(request) {
+            self.new_failures += 1;
+            self.failed_fetches.insert(request.clone(), error.clone());
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1529,6 +1560,10 @@ impl MetadataFetchScheduler {
         info: Arc<CachedPackageInfo>,
         include_speculation: bool,
     ) {
+        if let Some(error) = dispatch.replayed_failures.get(&request) {
+            self.ready.push_back((request, Err(error.clone())));
+            return;
+        }
         let client = dispatch.client.clone();
         let route_table = dispatch.route_table.clone();
         let policy = dispatch.policy.clone();
@@ -1655,6 +1690,10 @@ impl MetadataFetchScheduler {
         self.prefetch_queued.remove(&canonical);
         self.stale_prefetch_queued.remove(&canonical);
         self.demanded.insert(canonical.clone());
+        if let Some(error) = dispatch.replayed_failures.get(&request_key) {
+            self.ready.push_back((request_key, Err(error.clone())));
+            return;
+        }
         if let Some(prefetched_result) = self
             .prefetched_ready
             .remove(&canonical)
@@ -2182,6 +2221,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler = MetadataFetchScheduler::new(
             Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2230,6 +2271,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler =
             MetadataFetchScheduler::new(Arc::clone(&semaphore), Arc::clone(&semaphore));
@@ -2257,6 +2300,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler = MetadataFetchScheduler::new(
             Arc::clone(&metadata_semaphore),
@@ -2311,6 +2356,8 @@ mod metadata_fetch_scheduler_tests {
                 route_table: &route_table,
                 policy: &policy,
                 trace_metadata_fetches: false,
+
+                replayed_failures: &AHashMap::new(),
             };
             let mut scheduler =
                 MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_semaphore);
@@ -2409,6 +2456,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler =
             MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_document_semaphore);
@@ -2488,6 +2537,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler =
             MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_document_semaphore);
@@ -2579,6 +2630,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler =
             MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_document_semaphore);
@@ -2693,6 +2746,8 @@ mod metadata_fetch_scheduler_tests {
             route_table: &route_table,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler =
             MetadataFetchScheduler::new(Arc::clone(&metadata_semaphore), exact_document_semaphore);
@@ -2812,6 +2867,8 @@ mod metadata_fetch_scheduler_tests {
             telemetry: &telemetry,
             policy: &policy,
             trace_metadata_fetches: false,
+
+            replayed_failures: &AHashMap::new(),
         };
         let metadata_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let exact_document_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
@@ -3455,7 +3512,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
 ) -> Result<ResolveResult, ResolveError> {
-    let mut refreshed_metadata = AHashSet::new();
+    let mut memory = PassMemory::default();
     if !commit_in_arrival_order(&policy) {
         return resolve_fused_pass(
             client,
@@ -3471,11 +3528,14 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
             selected_package_tx,
             shared_fact_cache,
             shared_metadata_concurrency,
-            &mut refreshed_metadata,
+            &mut memory,
             false,
         )
         .await;
     }
+    // Held until the outcome, so a failed first pass doesn't close the
+    // install's streams while the rerun decides which failure to report.
+    let _held_senders = (spec_tx.clone(), selected_package_tx.clone());
     let arrival = resolve_fused_pass(
         Arc::clone(&client),
         root_dependencies.clone(),
@@ -3490,20 +3550,23 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
         selected_package_tx,
         shared_fact_cache.clone(),
         shared_metadata_concurrency.clone(),
-        &mut refreshed_metadata,
+        &mut memory,
         true,
     )
     .await;
     let arrival_error = match arrival {
         Ok(result) => return Ok(result),
-        Err(error) if rerun_failure_in_request_order(&error) => error,
+        Err(error) if !memory.failed_at_fixed_point && rerun_failure_in_request_order(&error) => {
+            error
+        }
         Err(error) => return Err(error),
     };
     // Which failure commits first follows the order answers arrived in, so
-    // the pass runs again in request order, over the metadata the first pass
-    // cached and refreshed, and reports the failure that order reaches first.
-    // It announces nothing: the install has already acted on the first
-    // pass's announcements, and its streaming firewall check sees only those.
+    // the pass runs again in request order and reports the failure that
+    // order reaches first. It replays the first pass's failed requests and
+    // reads its cached and refreshed metadata; it announces nothing, since
+    // the install has already acted on the first pass's announcements and
+    // its streaming firewall check sees only those.
     let request_order = resolve_fused_pass(
         client,
         root_dependencies,
@@ -3518,60 +3581,114 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
         None,
         shared_fact_cache,
         shared_metadata_concurrency,
-        &mut refreshed_metadata,
+        &mut memory,
         false,
     )
     .await;
     Err(failure_after_request_order_rerun(
         arrival_error,
         request_order,
+        memory.new_failures == 0,
     ))
 }
 
+/// Like [`resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots`]
+/// for a caller that discards a failure and falls back to another
+/// resolution: a failed pass returns at once, without the request-order
+/// rerun that only decides which failure to report.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_greedy_fused_attempt_roots(
+    client: Arc<RegistryClient>,
+    root_dependencies: crate::resolve::RootDependencies,
+    overrides: OverrideSet,
+    route_table: RouteTable,
+    npm_fanout: usize,
+    shared_cache: SharedCache,
+    auto_install_peers: bool,
+    include_optional_dependencies: bool,
+    policy: ResolverPolicy,
+    shared_fact_cache: Option<SharedCache>,
+    shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
+) -> Result<ResolveResult, ResolveError> {
+    let arrival_order = commit_in_arrival_order(&policy);
+    resolve_fused_pass(
+        client,
+        root_dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        None,
+        shared_cache,
+        auto_install_peers,
+        include_optional_dependencies,
+        policy,
+        None,
+        shared_fact_cache,
+        shared_metadata_concurrency,
+        &mut PassMemory::default(),
+        arrival_order,
+    )
+    .await
+}
+
 /// The failure a failed arrival-order pass reports once request order has
-/// run. A request-order graph would mean an answer changed between the
-/// passes; it was never announced, so it never stands in for the failure.
+/// run. The rerun's failure counts only when it met no fetch failure the
+/// first pass hadn't, and isn't a cancellation or an internal error; a
+/// rerun that succeeds was never announced, so it never stands in for the
+/// failure.
 pub(super) fn failure_after_request_order_rerun<T>(
     arrival_error: ResolveError,
     request_order: Result<T, ResolveError>,
+    replayed_faithfully: bool,
 ) -> ResolveError {
     match request_order {
-        Err(request_order_error) => request_order_error,
-        Ok(_) => arrival_error,
+        Err(request_order_error)
+            if replayed_faithfully
+                && !matches!(
+                    request_order_error,
+                    ResolveError::Cancelled(_) | ResolveError::Internal(_)
+                ) =>
+        {
+            request_order_error
+        }
+        _ => arrival_error,
     }
 }
 
-/// Whether an arrival-order failure was decided from metadata that already
-/// arrived, so a request-order pass reads it back from the cache and reports
-/// the failure request order reaches first. A failed or refused fetch returns
-/// at once: a second pass would repeat the request, waiting out the same
-/// outage or asking a firewall again.
+/// Whether the failure of an arrival-order pass can depend on the order
+/// answers arrived in, and so runs again in request order. Transient network
+/// and session failures return at once, since a second pass would wait out
+/// the same outage or ask for credentials again; the peer drain's failures
+/// come from the complete graph in sorted order, and a cancellation or an
+/// internal error isn't about the graph.
 pub(super) fn rerun_failure_in_request_order(error: &ResolveError) -> bool {
     match error {
-        ResolveError::Resolution(context) => match context.kind {
-            ResolutionFailureKind::NoMatchingVersion
-            | ResolutionFailureKind::PlatformIncompatible
-            | ResolutionFailureKind::PolicyBlocked
-            | ResolutionFailureKind::NoSolution
-            | ResolutionFailureKind::PeerConflict => true,
-            ResolutionFailureKind::FetchFailed => false,
-        },
-        ResolveError::NoSolution(_)
+        ResolveError::Resolution(_)
+        | ResolveError::NoSolution(_)
         | ResolveError::DependencyFetch { .. }
-        | ResolveError::VersionChoice { .. }
-        | ResolveError::InvalidPeerRange { .. }
-        | ResolveError::PeerConflict { .. } => true,
-        ResolveError::Registry { .. }
         | ResolveError::PackageNotFound { .. }
+        | ResolveError::VersionChoice { .. } => true,
+        ResolveError::Registry { failure, .. } => match failure {
+            crate::RegistryFetchFailure::FirewallBlocked(_) => true,
+            crate::RegistryFetchFailure::Http(answer) => {
+                (400..500).contains(&answer.status) && !matches!(answer.status, 408 | 429)
+            }
+            crate::RegistryFetchFailure::AuthRequired
+            | crate::RegistryFetchFailure::SessionExpired
+            | crate::RegistryFetchFailure::EnvTokenRejected
+            | crate::RegistryFetchFailure::RateLimited { .. }
+            | crate::RegistryFetchFailure::Network(_) => false,
+        },
+        ResolveError::PeerConflict { .. }
+        | ResolveError::InvalidPeerRange { .. }
         | ResolveError::Cancelled(_)
         | ResolveError::Internal(_) => false,
     }
 }
 
 /// One resolution pass, committing metadata in arrival order when
-/// `arrival_order`, else in request order. `refreshed_metadata` holds the
-/// packages already fetched again for a missing range in this resolution, so
-/// a later pass reads their fresh copy instead of asking once more.
+/// `arrival_order`, else in request order, sharing `memory` with the other
+/// passes of the same resolution.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_fused_pass(
     client: Arc<RegistryClient>,
@@ -3587,7 +3704,7 @@ pub(super) async fn resolve_fused_pass(
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
-    refreshed_metadata: &mut AHashSet<CanonicalKey>,
+    memory: &mut PassMemory,
     arrival_order: bool,
 ) -> Result<ResolveResult, ResolveError> {
     let npm_fanout = npm_fanout.clamp(1, crate::MAX_NPM_FANOUT);
@@ -3653,6 +3770,9 @@ pub(super) async fn resolve_fused_pass(
     let metadata_fetch_telemetry = Arc::new(MetadataFetchTelemetry::default());
     let timeline = tracing::enabled!(target: "lpm_install_timeline", tracing::Level::TRACE)
         .then(|| Arc::new(MetadataTimeline::default()));
+    memory.new_failures = 0;
+    let replayed_failures = memory.failed_fetches.clone();
+    let replayed_exhausted_hydrations = memory.exhausted_hydrations.clone();
     let metadata_dispatch = MetadataFetchDispatch {
         timeline: timeline.as_deref(),
         telemetry: &metadata_fetch_telemetry,
@@ -3660,6 +3780,7 @@ pub(super) async fn resolve_fused_pass(
         route_table: &route_table,
         policy: &policy,
         trace_metadata_fetches,
+        replayed_failures: &replayed_failures,
     };
 
     // Counters. Declared here so the Worker root pre-batch below can
@@ -3948,8 +4069,9 @@ pub(super) async fn resolve_fused_pass(
                             counted_metadata_edge_misses.insert(request.clone());
                         }
                     }
-                    let defer_foreign_optional = edge.behavior.optional
-                        && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
+                    let defer_foreign_optional = super::edge::edge_is_optional_in_context(
+                        &edge, &state,
+                    ) && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
                     parked.entry(request).or_default().push(edge);
                     let worker_name = match &canonical {
                         CanonicalKey::Npm { name }
@@ -4015,7 +4137,10 @@ pub(super) async fn resolve_fused_pass(
                     if new_fetch {
                         let attempts = hydration_attempts.entry(request.clone()).or_insert(0);
                         *attempts += 1;
-                        if *attempts > MAX_HYDRATION_ATTEMPTS {
+                        if *attempts > MAX_HYDRATION_ATTEMPTS
+                            || replayed_exhausted_hydrations.contains(&request)
+                        {
+                            memory.exhausted_hydrations.insert(request.clone());
                             return Err(registry_fetch_error(
                                 &request.canonical,
                                 lpm_common::LpmError::Registry(format!(
@@ -4089,7 +4214,7 @@ pub(super) async fn resolve_fused_pass(
                     &route_table,
                     &shared_cache,
                     &policy,
-                    refreshed_metadata,
+                    &mut memory.refreshes,
                 )
                 .await
                 {
@@ -4869,7 +4994,8 @@ pub(super) async fn resolve_fused_pass(
                     }
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|_| memory.failed_at_fixed_point = true)?;
 
             if synthesized.is_empty() {
                 metadata_jobs.abort_unpromoted_prefetches();
@@ -4901,6 +5027,9 @@ pub(super) async fn resolve_fused_pass(
         {
             let (request, mut result) = joined
                 .map_err(|e| ResolveError::Internal(format!("metadata join failure: {e}")))?;
+            if let Err(error) = &result {
+                memory.record_failure(&request, error);
+            }
             // Tarball speculation does not select graph nodes, so it can start
             // while earlier metadata requests still await deterministic commit.
             if let Ok(fetched) = &mut result
@@ -4954,6 +5083,10 @@ pub(super) async fn resolve_fused_pass(
         }
     }
 
+    if let Some(error) = state.take_required_deferred_failure() {
+        memory.failed_at_fixed_point = true;
+        return Err(error);
+    }
     let resolver_ms = pass_start.elapsed().as_millis() as u64;
 
     let graph_finalization_started = trace_metadata_fetches.then(Instant::now);
@@ -5339,6 +5472,8 @@ mod metadata_timeline_bound_tests {
             trace_metadata_fetches: false,
             telemetry: &telemetry,
             timeline: None,
+
+            replayed_failures: &AHashMap::new(),
         };
 
         // Demand exact version 1.0.0 which is NOT covered by the 2.0.0 partial prefetch.
@@ -5399,6 +5534,8 @@ mod metadata_timeline_bound_tests {
             trace_metadata_fetches: false,
             telemetry: &telemetry,
             timeline: None,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut jobs = MetadataFetchScheduler::new(
             Arc::new(tokio::sync::Semaphore::new(4)),
@@ -5464,6 +5601,8 @@ mod metadata_timeline_bound_tests {
             trace_metadata_fetches: false,
             telemetry: &telemetry,
             timeline: None,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut jobs = MetadataFetchScheduler::new(
             Arc::new(tokio::sync::Semaphore::new(4)),
@@ -5671,6 +5810,8 @@ mod metadata_timeline_bound_tests {
             trace_metadata_fetches: false,
             telemetry: &telemetry,
             timeline: None,
+
+            replayed_failures: &AHashMap::new(),
         };
         let mut scheduler = MetadataFetchScheduler::new(
             Arc::new(tokio::sync::Semaphore::new(4)),

@@ -462,9 +462,8 @@ pub(super) async fn try_incremental_resolution(
         spec.delta_optional_roots.clone(),
     );
 
-    let delta_resolve = match workspace_resolution::coalesce_incremental_delta_resolve(
-        delta_key,
-        || {
+    let delta_resolve =
+        match workspace_resolution::coalesce_incremental_delta_resolve(delta_key, || {
             let client = Arc::clone(input.arc_client);
             let route_table = input.route_table.clone();
             let npm_fanout = input.npm_fanout;
@@ -479,35 +478,32 @@ pub(super) async fn try_incremental_resolution(
                     npm_fanout,
                 );
             async move {
-                lpm_resolver::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+                lpm_resolver::resolve_greedy_fused_attempt_roots(
                     client,
                     delta_root_dependencies,
                     OverrideSet::empty(),
                     route_table,
                     npm_fanout,
-                    None,
                     shared_cache,
                     auto_install_peers,
                     true,
                     policy,
-                    None,
                     fact_cache,
                     metadata_concurrency,
                 )
                 .await
                 .map_err(|_| ())
             }
-        },
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(()) => {
-            return Ok(IncrementalResolutionAttempt::Fallback {
-                reused_cache: Some(delta_shared_cache),
-            });
-        }
-    };
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(()) => {
+                return Ok(IncrementalResolutionAttempt::Fallback {
+                    reused_cache: Some(delta_shared_cache),
+                });
+            }
+        };
 
     if !delta_is_peer_isolated(&delta_resolve) {
         return Ok(IncrementalResolutionAttempt::Fallback {

@@ -98,9 +98,11 @@ pub struct PeerConflictReport {
 /// for the point where peer and required miss semantics diverge.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct DepBehavior {
-    #[allow(dead_code)] // retained for peer/required miss semantics once they diverge
-    pub(super) required: bool,
     pub(super) peer: bool,
+    /// The manifest lists the dependency under optionalDependencies (or it
+    /// is an optional root). Whether the edge is optional through its parent
+    /// is read from the parent when the edge is handled, since the parent can
+    /// become required after the edge was queued.
     pub(super) optional: bool,
 }
 
