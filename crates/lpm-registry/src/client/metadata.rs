@@ -1408,21 +1408,23 @@ impl RegistryClient {
             }
         }
         if !missing.is_empty() {
+            let sent_bearer = self.current_bearer(AuthPosture::PackageRead)?.is_some();
             metadata.extend(
                 self.batch_metadata_inner(&missing, false, &[], false, &[], None)
                     .await?,
             );
             // LPM.dev leaves out of a batch the packages it won't show this
-            // caller. A job with no credential may exchange its OIDC identity
-            // for one then, and ask once more; a caller that sent one, which
-            // the batch's own recovery has already refreshed if it could,
-            // keeps what it got.
+            // caller. A job that asked with no credential may exchange its
+            // OIDC identity for one then, or take the one another task got
+            // meanwhile, and ask once more; a caller that sent one, which the
+            // batch's own recovery has already refreshed if it could, keeps
+            // what it got.
             let omitted: Vec<String> = missing
                 .into_iter()
                 .filter(|name| name.starts_with("@lpm.dev/") && !metadata.contains_key(name))
                 .collect();
             if !omitted.is_empty()
-                && self.current_bearer(AuthPosture::PackageRead)?.is_none()
+                && !sent_bearer
                 && self
                     .obtain_ci_read_token(None, super::transport::PackageRefusal::Package)
                     .await

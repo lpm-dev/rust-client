@@ -186,9 +186,10 @@ async fn an_up_front_exchange_that_fails_is_the_error() {
     let error = client.obtain_ci_read_token_for_reads().await.unwrap_err();
 
     assert!(
-        error.to_string().contains("OIDC_ACCOUNT_NOT_LINKED"),
-        "{error}"
+        matches!(error, LpmError::CiReadExchangeFailed(ref reason) if reason.contains("OIDC_ACCOUNT_NOT_LINKED")),
+        "{error:?}"
     );
+    assert_eq!(error.error_code(), "auth_required");
 }
 
 #[tokio::test]
@@ -480,29 +481,36 @@ async fn a_refusal_that_arrives_after_another_renewal_uses_the_renewed_token() {
     );
 }
 
+/// An exchange that answers `ci-read-token-<n>` on its `n`th call, each
+/// valid for half an hour.
+fn half_hour_tokens() -> (
+    CiReadExchange,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<CiReadPurpose>>>,
+) {
+    counting_exchange(|call| {
+        Ok(CiReadToken {
+            token: format!("ci-read-token-{call}"),
+            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(1800)),
+        })
+    })
+}
+
+fn lapse_held_token(client: &RegistryClient) {
+    client.ci_read.as_ref().unwrap().lapse();
+}
+
 #[tokio::test]
 async fn a_token_nearing_expiry_is_not_sent_and_the_next_refused_read_renews_it() {
     let server = registry_taking_the_first_two_tokens().await;
-    let (exchange, calls, _) = counting_exchange(|call| {
-        Ok(CiReadToken {
-            token: format!("ci-read-token-{call}"),
-            expires_at: Some(
-                std::time::SystemTime::now()
-                    + if call == 0 {
-                        std::time::Duration::from_millis(61_500)
-                    } else {
-                        std::time::Duration::from_secs(1800)
-                    },
-            ),
-        })
-    });
+    let (exchange, calls, _) = half_hour_tokens();
     let client = client_for(&server).with_ci_read_exchange(exchange, true);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
         .unwrap();
 
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    lapse_held_token(&client);
     assert_eq!(
         client.current_bearer(AuthPosture::AuthRequired).unwrap(),
         None
@@ -540,4 +548,157 @@ fn a_client_with_the_ci_credential_is_pooled_apart_from_one_without() {
             .clone_with_config()
             .transport_cache_identity()
     );
+}
+
+#[tokio::test]
+async fn a_token_nearing_expiry_is_renewed_even_when_the_client_has_a_session_without_a_login() {
+    let _lock = super::auth_env_lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = super::ScopedAuthEnv::file_backed(home.path());
+    let server = registry_taking_the_first_two_tokens().await;
+    let (exchange, calls, _) = half_hour_tokens();
+    let client = client_for(&server)
+        .with_session(Arc::new(lpm_auth::SessionManager::new(server.uri(), None)))
+        .with_ci_read_exchange(exchange, true);
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap();
+    lapse_held_token(&client);
+
+    let renewed = client
+        .recover_package_read_session(
+            Some("ci-read-token-0"),
+            crate::client::transport::PackageRefusal::Credential,
+        )
+        .await
+        .unwrap();
+
+    assert!(renewed);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        client
+            .current_bearer(AuthPosture::AuthRequired)
+            .unwrap()
+            .as_deref(),
+        Some("ci-read-token-1")
+    );
+}
+
+#[tokio::test]
+async fn a_token_refused_with_a_coded_401_is_renewed_on_the_next_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .and(header("authorization", "Bearer ci-read-token-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(test_metadata_json(PRIVATE)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .and(header("authorization", "Bearer ci-read-token-0"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": "The token's creator no longer has access",
+            "code": "ORG_TOKEN_CREATOR_UNAUTHORIZED",
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            serde_json::json!({ "error": "Authentication required", "code": "AUTH_REQUIRED" }),
+        ))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) = numbered_tokens();
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    let refused = client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.http_status(), Some(401), "{refused:?}");
+    let renewed = client.get_package_metadata(&package(PRIVATE)).await;
+
+    assert_eq!(renewed.unwrap().name, PRIVATE);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+fn ndjson_line(name: &str) -> String {
+    let line = serde_json::json!({
+        "name": name,
+        "metadata": serde_json::from_str::<serde_json::Value>(&test_metadata_json(name)).unwrap(),
+    });
+    format!("{line}\n")
+}
+
+#[tokio::test]
+async fn an_anonymous_batch_answered_after_another_task_s_exchange_is_asked_again_with_its_token() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .and(header("authorization", "Bearer ci-read-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ndjson_line(OTHER_PRIVATE), "application/x-ndjson"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(300))
+                .set_body_raw("", "application/x-ndjson"),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    let (batched, read) = ([OTHER_PRIVATE.to_owned()], package(PRIVATE));
+    let (batch, read) = tokio::join!(
+        client.batch_metadata(&batched),
+        client.get_package_metadata(&read),
+    );
+
+    read.unwrap();
+    assert_eq!(batch.unwrap()[OTHER_PRIVATE].name, OTHER_PRIVATE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_batch_sent_with_an_exchanged_token_renews_nothing_when_it_leaves_a_package_out() {
+    let server = registry_taking_the_first_two_tokens().await;
+    let (exchange, calls, _) = half_hour_tokens();
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap();
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(300))
+                .set_body_raw("", "application/x-ndjson"),
+        )
+        .mount(&server)
+        .await;
+
+    let lapse = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        lapse_held_token(&client);
+    };
+    let batched = [OTHER_PRIVATE.to_owned()];
+    let (omitted, ()) = tokio::join!(client.batch_metadata(&batched), lapse);
+
+    assert!(omitted.unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

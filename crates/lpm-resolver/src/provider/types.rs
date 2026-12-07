@@ -124,6 +124,17 @@ impl SkippedDependencyReason {
         )
     }
 
+    pub(crate) fn ci_read_exchange_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Fetch {
+                warn_auth: true,
+                failure: Some(crate::RegistryFetchFailure::CiReadExchangeFailed(_)),
+                ..
+            }
+        )
+    }
+
     pub(crate) fn counts_as_platform_skip(&self) -> bool {
         matches!(self, Self::NoMatchingVersion { .. })
     }

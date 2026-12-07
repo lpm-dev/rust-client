@@ -305,12 +305,18 @@ fn validate_selected_dependency_skips(
 
     let mut platform_skipped = 0;
     for skipped in tolerated {
-        if skipped.reason.warns_about_auth() {
+        if skipped.reason.ci_read_exchange_failed() {
+            // The command reports the exchange's reason once, at its end.
             tracing::warn!(
-                "optional dep {} skipped: requires LPM authentication ({}); \
-                 run `lpm login` or set LPM_TOKEN to install this package",
+                "optional dep {} skipped: requires LPM authentication, and this CI job's \
+                 OIDC token couldn't be exchanged for a read token",
                 skipped.local_name,
-                skipped.reason.detail(),
+            );
+        } else if skipped.reason.warns_about_auth() {
+            tracing::warn!(
+                "optional dep {} skipped: requires LPM authentication \
+                 (run `lpm login` to install this package)",
+                skipped.local_name,
             );
         } else {
             tracing::debug!(
@@ -416,6 +422,12 @@ mod skipped_dependency_tests {
             ),
             (
                 crate::RegistryFetchFailure::AuthRequired,
+                "react-dom@^18 (required by ui-kit@2.1.0)",
+            ),
+            (
+                crate::RegistryFetchFailure::CiReadExchangeFailed(
+                    "OIDC_READ_POLICY_DISABLED: the read policy is turned off".into(),
+                ),
                 "react-dom@^18 (required by ui-kit@2.1.0)",
             ),
         ] {

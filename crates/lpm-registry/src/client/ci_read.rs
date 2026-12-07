@@ -115,6 +115,15 @@ impl CiReadCredential {
             .any(|token| token.expose_secret() == bearer)
     }
 
+    /// Makes the token at hand one about to expire.
+    #[cfg(test)]
+    pub(super) fn lapse(&self) {
+        let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, expires_at)) = held.token.as_mut() {
+            *expires_at = Some(SystemTime::now());
+        }
+    }
+
     /// Why the last exchange failed, if it did.
     pub(super) fn failure(&self) -> Option<String> {
         self.held

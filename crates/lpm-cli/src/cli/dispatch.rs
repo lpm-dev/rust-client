@@ -602,7 +602,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     client = client.with_session(session.clone());
     if command_may_exchange_for_reads(&command) && crate::oidc::registry_read_exchange_available() {
         client = client.with_ci_read_exchange(
-            crate::oidc::package_read_exchange(cli.json),
+            crate::oidc::package_read_exchange(),
             crate::oidc::refused_read_exchange_available(),
         );
     }
@@ -3651,6 +3651,14 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
     }
     .await;
+    if let Some(reason) = client.ci_read_failure()
+        && result
+            .as_ref()
+            .err()
+            .is_none_or(|error| !error.to_string().contains(&reason))
+    {
+        crate::oidc::report_read_exchange_failure(&reason, cli.json);
+    }
     commands::remote_cache::finish_background_work(cli.json).await;
 
     super::install_timeline::finish(if result.is_ok() { "success" } else { "error" });

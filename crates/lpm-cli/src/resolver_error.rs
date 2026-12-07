@@ -180,6 +180,16 @@ mod tests {
                 },
                 "auth_required",
             ),
+            (
+                ResolveError::Registry {
+                    package: "@lpm.dev/acme.secret".into(),
+                    edge: None,
+                    failure: lpm_resolver::RegistryFetchFailure::CiReadExchangeFailed(
+                        "OIDC_READ_POLICY_DISABLED: the read policy is turned off".into(),
+                    ),
+                },
+                "auth_required",
+            ),
         ];
 
         for (error, code) in cases {

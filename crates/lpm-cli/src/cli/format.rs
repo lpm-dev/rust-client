@@ -702,6 +702,9 @@ fn next_steps_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Valu
             "Authenticate with LPM",
             "lpm login",
         )),
+        lpm_common::LpmError::CiReadExchangeFailed(_) => Some(serde_json::json!([{
+            "description": "Fix what the reason names in the read policy under Settings → Tokens on lpm.dev, or set LPM_TOKEN to a token that can read these packages."
+        }])),
         lpm_common::LpmError::SessionExpired => Some(crate::json_contract::command_next_steps(
             "Re-authenticate with LPM",
             "lpm login",

@@ -434,15 +434,19 @@ async fn resolve_lpm_jwt(vercel_destination: Option<&reqwest::Url>) -> Result<St
         && vercel_oidc_signal_present()
     {
         if !vercel_jwt_may_go_to(destination) {
-            return Err(vercel_destination_refused(destination));
+            return Err(vercel_destination_refused(
+                destination,
+                "set LPM_OIDC_TOKEN to a token for this registry",
+            ));
         }
         return fetch_vercel_lpm_jwt().await;
     }
     Err(no_oidc_signal(vercel_destination.is_some()))
 }
 
-/// Why a Vercel build's token isn't sent to `destination`.
-fn vercel_destination_refused(destination: &reqwest::Url) -> LpmError {
+/// Why a Vercel build's token isn't sent to `destination`, and `otherwise`,
+/// the credential that request takes in its place.
+fn vercel_destination_refused(destination: &reqwest::Url, otherwise: &str) -> LpmError {
     let registry = if destination
         .host_str()
         .is_some_and(|host| host.eq_ignore_ascii_case("lpm.dev"))
@@ -456,8 +460,7 @@ fn vercel_destination_refused(destination: &reqwest::Url) -> LpmError {
     };
     LpmError::Oidc(format!(
         "LPM sends a Vercel build's OIDC token only to https://lpm.dev itself, and \
-         {registry}. Drop --registry or unset LPM_REGISTRY_URL, or set \
-         LPM_OIDC_TOKEN to a token for this registry."
+         {registry}. Drop --registry or unset LPM_REGISTRY_URL, or {otherwise}."
     ))
 }
 
@@ -530,7 +533,10 @@ async fn resolve_read_jwt(
             )));
         };
         if !vercel_jwt_may_go_to(destination) {
-            return Err(vercel_destination_refused(destination));
+            return Err(vercel_destination_refused(
+                destination,
+                "set LPM_TOKEN to a token that can read from this registry",
+            ));
         }
         return Ok(ReadJwt {
             token: fetch_vercel_lpm_jwt().await?,
@@ -775,41 +781,51 @@ pub fn refused_read_exchange_available() -> bool {
             || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some()))
 }
 
-/// Whether the job hands LPM a fixed assertion of its own, which also opts
-/// it out of the GitHub Actions runtime fetch.
+/// Whether the job hands LPM a fixed assertion that an exchange would take
+/// ahead of the GitHub Actions runtime: `LPM_OIDC_TOKEN` always is one, and
+/// opts the job out of the runtime fetch; the legacy `LPM_GITLAB_OIDC_TOKEN`
+/// only outside GitHub Actions, since the runtime comes before it.
 fn fixed_assertion_present() -> bool {
-    nonblank_env("LPM_OIDC_TOKEN").is_some() || nonblank_env("LPM_GITLAB_OIDC_TOKEN").is_some()
+    nonblank_env("LPM_OIDC_TOKEN").is_some()
+        || (nonblank_env("LPM_GITLAB_OIDC_TOKEN").is_some() && !github_runtime_signal_present())
 }
 
 /// The exchange a registry client runs for a read token from its own
 /// registry, over its own TLS settings: from any source when a caller asks
 /// up front, and only from one that mints a fresh assertion when a package
-/// read was refused. A failure is also a warning outside `--json`, since a
-/// command may go on without the read that needed it, as it does for an
-/// optional dependency.
-pub fn package_read_exchange(json_output: bool) -> lpm_registry::CiReadExchange {
-    std::sync::Arc::new(move |client, purpose| {
+/// read was refused. The client keeps a failure's reason for the error of
+/// the read that needed it, or for [`report_read_exchange_failure`].
+pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
+    std::sync::Arc::new(|client, purpose| {
         Box::pin(async move {
             let sources = match purpose {
                 lpm_registry::CiReadPurpose::RefusedRead => ReadSources::Fresh,
                 lpm_registry::CiReadPurpose::Upfront => ReadSources::Any,
             };
             let registry_url = client.base_url().to_owned();
-            let exchanged = exchange_read_oidc_token_from(&client, &registry_url, sources)
-                .await
-                .inspect_err(|error| {
-                    if !json_output {
-                        crate::output::warn(&format!(
-                            "this CI job's OIDC token couldn't be exchanged for a read token: {error}"
-                        ));
-                    }
-                })?;
+            let exchanged = exchange_read_oidc_token_from(&client, &registry_url, sources).await?;
             Ok(lpm_registry::CiReadToken {
                 token: exchanged.token,
                 expires_at: exchanged.expires_at.map(Into::into),
             })
         })
     })
+}
+
+/// Tells the user why this CI job's OIDC token couldn't be exchanged for a
+/// read token, once, at the end of a command that went on without the reads
+/// that needed it, as it does for an optional dependency, or that failed
+/// with an error that doesn't say so.
+pub fn report_read_exchange_failure(reason: &str, json_output: bool) {
+    let message = format!(
+        "this CI job's OIDC token couldn't be exchanged for a read token: {reason}. Fix what it \
+         names in the read policy under Settings → Tokens on lpm.dev, or set LPM_TOKEN"
+    );
+    if json_output {
+        tracing::warn!("{}", lpm_common::sanitize_for_terminal(&message));
+    } else {
+        crate::output::warn(&message);
+    }
 }
 
 async fn exchange_read_oidc_token_from(
@@ -2046,6 +2062,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_legacy_gitlab_assertion_leaves_refused_reads_to_the_github_runtime_ahead_of_it() {
+        let runtime = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": "gh-jwt" })),
+            )
+            .expect(1)
+            .mount(&runtime)
+            .await;
+        let runtime_url = format!("{}/token?api-version=2.0", runtime.uri());
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+        )
+        .await;
+        let _env = scoped(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", &runtime_url),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-request-token"),
+            ("LPM_GITLAB_OIDC_TOKEN", "fixed-gitlab-jwt"),
+        ]);
+
+        assert!(refused_read_exchange_available());
+        exchange_read_oidc_token_from(
+            &lpm_registry::RegistryClient::new(),
+            &registry.uri(),
+            ReadSources::Fresh,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sent_bodies(&registry).await,
+            vec![serde_json::json!({ "token": "gh-jwt" })]
+        );
+        runtime.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_gitlab_assertion_keeps_a_vercel_build_s_refused_reads_off() {
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (READ_POLICY_ID_ENV, READ_POLICY),
+            ("LPM_GITLAB_OIDC_TOKEN", "fixed-gitlab-jwt"),
+        ]);
+
+        assert!(registry_read_exchange_available());
+        assert!(!refused_read_exchange_available());
+    }
+
+    #[tokio::test]
     async fn a_job_s_own_assertion_keeps_refused_reads_off_the_github_runtime() {
         let runtime = MockServer::start().await;
         Mock::given(method("GET"))
@@ -2366,7 +2431,32 @@ mod tests {
             );
             assert!(message.contains(says), "{registry}: {message}");
             assert!(message.contains("--registry"), "{message}");
+            assert!(message.contains("set LPM_OIDC_TOKEN"), "{message}");
         }
+        assert!(sent_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_refuses_a_vercel_token_for_another_registry_and_points_at_lpm_token() {
+        let server = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", server.uri());
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            (READ_POLICY_ID_ENV, READ_POLICY),
+        ]);
+
+        let message = read_exchange("https://registry.example.com")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            message.contains("only to https://lpm.dev itself"),
+            "{message}"
+        );
+        assert!(message.contains("set LPM_TOKEN"), "{message}");
+        assert!(!message.contains("LPM_OIDC_TOKEN"), "{message}");
         assert!(sent_bodies(&server).await.is_empty());
     }
 

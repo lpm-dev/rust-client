@@ -542,7 +542,12 @@ pub enum LpmError {
     #[error(
         "authentication required: this CI job's OIDC token couldn't be exchanged for a read token: {0}"
     )]
-    #[diagnostic(code(lpm::auth_required))]
+    #[diagnostic(
+        code(lpm::auth_required),
+        help(
+            "Fix what the reason names in the read policy under Settings → Tokens on lpm.dev, or set the LPM_TOKEN environment variable."
+        )
+    )]
     CiReadExchangeFailed(String),
 
     #[error("the registry rejected LPM_TOKEN; it may be expired, revoked, or invalid")]
@@ -1409,6 +1414,14 @@ macro_rules! append_note {
                 },
                 None,
             ),
+            LpmError::PackageInstallDenied { package, version, reason } => (
+                LpmError::PackageInstallDenied {
+                    package,
+                    version,
+                    reason: format!("{reason}; {}", $note),
+                },
+                None,
+            ),
             // LPM's words, kept apart from what the registry said.
             LpmError::RegistryHttp(mut answer) => {
                 answer.note = Some(match answer.note.take() {
@@ -1430,7 +1443,9 @@ impl LpmError {
     /// status and the note joins its message. An error whose message can't
     /// carry the note (a child's exit status, a cancelled prompt, a declined
     /// confirmation, another structured or classified error) comes back
-    /// unchanged with the note, for the caller to report some other way.
+    /// unchanged with the note, for the caller to report some other way. A
+    /// package the registry wouldn't let this caller install carries it after
+    /// the registry's reason.
     #[must_use]
     pub fn with_note(self, note: impl fmt::Display) -> (Self, Option<String>) {
         append_note!(
@@ -2195,6 +2210,7 @@ mod tests {
             LpmError::SecurityApprovalStore("x".into()),
             LpmError::SudoNotSupported,
             LpmError::CredentialRequired("x".into()),
+            LpmError::CiReadExchangeFailed("x".into()),
             LpmError::BrowserApprovalUnavailable {
                 action: "publish".into(),
                 help: "x",
@@ -2723,6 +2739,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_ci_read_exchange_is_auth_required_naming_its_reason_and_the_fix() {
+        let error = LpmError::CiReadExchangeFailed(
+            "OIDC_READ_POLICY_DISABLED: the read policy is turned off".into(),
+        );
+
+        assert_eq!(error.error_code(), "auth_required");
+        assert!(error.is_credential_failure());
+        assert!(error.is_lpm_credential_failure());
+        assert_eq!(
+            error.to_string(),
+            "authentication required: this CI job's OIDC token couldn't be exchanged for a read token: OIDC_READ_POLICY_DISABLED: the read policy is turned off"
+        );
+        let help = error.help().unwrap().to_string();
+        assert!(help.contains("read policy"), "{help}");
+        assert!(help.contains("LPM_TOKEN"), "{help}");
+        assert!(!help.contains("lpm login"), "{help}");
+    }
+
+    #[test]
     fn a_one_time_password_request_carries_the_help_its_command_gives() {
         let lpm = LpmError::OtpRequired {
             command: "lpm publish",
@@ -2786,6 +2821,7 @@ mod tests {
             LpmError::BrowserAuth("x".into()),
             LpmError::Tidy("x".into()),
             LpmError::CredentialRequired("x".into()),
+            LpmError::CiReadExchangeFailed("x".into()),
         ] {
             let code = error.error_code();
             let (error, unreported) = error.with_note("cleanup also failed");
@@ -2863,6 +2899,23 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "@lpm.dev/acme.ui@1.0.0: lpm.dev answered 409 Conflict: Version 1.0.0 already exists; @lpm.dev/acme.ui@1.0.0 was not published"
+        );
+    }
+
+    #[test]
+    fn a_note_follows_the_registry_reason_a_package_install_was_denied() {
+        let (error, unreported) = LpmError::PackageInstallDenied {
+            package: "@lpm.dev/acme.ui".into(),
+            version: "1.0.0".into(),
+            reason: "Package access denied".into(),
+        }
+        .with_note("the read exchange failed");
+
+        assert!(unreported.is_none());
+        assert_eq!(error.error_code(), "package_install_denied");
+        assert_eq!(
+            error.to_string(),
+            "cannot install @lpm.dev/acme.ui@1.0.0: Package access denied; the read exchange failed"
         );
     }
 

@@ -360,6 +360,37 @@ async fn install_in_a_vercel_build_exchanges_when_only_the_tarball_is_refused() 
     vercel.verify().await;
 }
 
+/// lpm.dev's refusal of every read exchange, once: the read policy is off.
+async fn read_policy_turned_off(registry: &MockRegistry) {
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "code": "OIDC_READ_POLICY_DISABLED",
+            "error": "The read policy for acme/web is turned off. Save it again under Settings, Tokens on lpm.dev.",
+        })))
+        .expect(1)
+        .mount(registry.server())
+        .await;
+}
+
+/// `lpm` in a Vercel build whose token `vercel` re-issues, naming
+/// `READ_POLICY`.
+fn lpm_in_a_vercel_build(
+    project: &TempProject,
+    registry: &MockRegistry,
+    vercel: &wiremock::MockServer,
+) -> assert_cmd::Command {
+    let mut command = lpm_with_registry(project, &registry.url());
+    command
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY);
+    command
+}
+
 #[tokio::test]
 async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
     let registry = MockRegistry::start().await;
@@ -376,27 +407,13 @@ async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
         tarball_answer(tarball),
     )
     .await;
-    Mock::given(method("POST"))
-        .and(path("/api/registry/-/token/oidc"))
-        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-            "code": "OIDC_READ_POLICY_DISABLED",
-            "error": "The read policy for acme/web is turned off. Save it again under Settings, Tokens on lpm.dev.",
-        })))
-        .expect(1)
-        .mount(registry.server())
-        .await;
+    read_policy_turned_off(&registry).await;
     let vercel = vercel_reissuing(1).await;
     let project = TempProject::empty(&format!(
         r#"{{"name":"vercel-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
     ));
 
-    let output = lpm_with_registry(&project, &registry.url())
-        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
-        .env(
-            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
-            format!("{}/~token", vercel.uri()),
-        )
-        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+    let output = lpm_in_a_vercel_build(&project, &registry, &vercel)
         .args(["--json", "install", "--no-skills", "--no-security-summary"])
         .output()
         .expect("run install in a Vercel build");
@@ -410,6 +427,93 @@ async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
     assert!(
         stdout.contains(r#""error_code": "auth_required""#),
         "a refused exchange stays an authentication error: {stdout}"
+    );
+    assert!(
+        stdout.contains("read policy under Settings"),
+        "the JSON error must say what to fix: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("OIDC_READ_POLICY_DISABLED"),
+        "an error that says why the exchange failed isn't repeated: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn install_in_a_vercel_build_skips_an_optional_private_package_and_says_why_once() {
+    let registry = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(auth_required())
+        .mount(registry.server())
+        .await;
+    read_policy_turned_off(&registry).await;
+    let vercel = vercel_reissuing(1).await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"vercel-app","version":"1.0.0","optionalDependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_in_a_vercel_build(&project, &registry, &vercel)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a Vercel build");
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert_eq!(
+        text.matches("OIDC_READ_POLICY_DISABLED").count(),
+        1,
+        "why the exchange failed is said once: {text}"
+    );
+    assert!(text.contains("set LPM_TOKEN"), "{text}");
+}
+
+#[tokio::test]
+async fn audit_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
+    let registry = registry_with_a_private_package(1).await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"vercel-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+    let vercel = vercel_reissuing(1).await;
+    lpm_in_a_vercel_build(&project, &registry, &vercel)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    registry.server().reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("", "application/x-ndjson"))
+        .mount(registry.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(auth_required())
+        .mount(registry.server())
+        .await;
+    read_policy_turned_off(&registry).await;
+    registry.with_osv_querybatch(vec![vec![]]).await;
+    let vercel = vercel_reissuing(1).await;
+
+    let output = lpm_in_a_vercel_build(&project, &registry, &vercel)
+        .env("LPM_OSV_URL", format!("{}/v1/querybatch", registry.url()))
+        .args(["--json", "audit"])
+        .output()
+        .expect("run audit in a Vercel build");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("audit JSON must parse ({error}): {stdout}"));
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("OIDC_READ_POLICY_DISABLED")),
+        "{envelope}"
     );
 }
 

@@ -541,7 +541,8 @@ impl RegistryClient {
     /// Exchanges the CI job's OIDC identity for a read token, for a caller
     /// that needs one before any read is refused, as the npm firewall's
     /// checks do. Whether this client now sends one; never when it has a
-    /// credential of its own. An exchange that failed is the error.
+    /// credential of its own. An exchange that failed is
+    /// [`LpmError::CiReadExchangeFailed`], with its reason.
     pub async fn obtain_ci_read_token_for_reads(&self) -> Result<bool, LpmError> {
         if self.has_bearer_for_posture(AuthPosture::AuthRequired)? {
             return Ok(false);
@@ -562,9 +563,7 @@ impl RegistryClient {
             return Ok(true);
         }
         match self.ci_read_failure() {
-            Some(reason) => Err(LpmError::Oidc(format!(
-                "exchanging this CI job's OIDC token for a read token failed: {reason}"
-            ))),
+            Some(reason) => Err(LpmError::CiReadExchangeFailed(reason)),
             None => Ok(false),
         }
     }
@@ -606,7 +605,11 @@ impl RegistryClient {
             .is_some_and(|credential| credential.issued(bearer))
     }
 
-    fn ci_read_failure(&self) -> Option<String> {
+    /// Why exchanging the CI job's OIDC identity for a read token failed, if
+    /// this client or a clone tried and it did: for the caller to report once
+    /// when nothing it shows already says so, as when a read that needed the
+    /// token was tolerated.
+    pub fn ci_read_failure(&self) -> Option<String> {
         self.ci_read
             .as_ref()
             .filter(|credential| credential.serves(&self.base_url))
@@ -616,7 +619,8 @@ impl RegistryClient {
     /// `error`, the refusal of a read that recovery couldn't fix, with the
     /// reason an exchange of the CI job's OIDC identity failed, if one did:
     /// that reason, such as a read policy that is turned off, says what to
-    /// fix, where "authentication required" doesn't.
+    /// fix, where "authentication required" doesn't. An error that can't
+    /// carry it leaves it to [`Self::ci_read_failure`]'s caller.
     fn with_ci_read_failure(&self, error: LpmError) -> LpmError {
         let Some(reason) = self.ci_read_failure() else {
             return error;
@@ -624,13 +628,10 @@ impl RegistryClient {
         match error {
             LpmError::AuthRequired => LpmError::CiReadExchangeFailed(reason),
             error => {
-                let (error, unattached) = error.with_note(format_args!(
+                let note = format_args!(
                     "exchanging this CI job's OIDC token for a read token failed: {reason}"
-                ));
-                if let Some(note) = unattached {
-                    tracing::warn!("{note}");
-                }
-                error
+                );
+                error.with_note(note).0
             }
         }
     }
@@ -692,7 +693,9 @@ impl RegistryClient {
         {
             // lpm.dev answers a read it won't serve without a credential with
             // 401 AUTH_REQUIRED, and one a credential may not make with 403
-            // or 404.
+            // or 404. A token the CI job's OIDC identity was exchanged for is
+            // renewed on any 401, such as one whose read policy's owner lost
+            // access: the next exchange either works or says why it can't.
             Err(error)
                 if error.is_not_found()
                     || error.is_forbidden()
@@ -704,7 +707,11 @@ impl RegistryClient {
                                 status: 403 | 404,
                                 ..
                             }
-                    ) =>
+                    )
+                    || (error.http_status() == Some(401)
+                        && rejected_bearer
+                            .as_deref()
+                            .is_some_and(|bearer| self.ci_read_issued(bearer))) =>
             {
                 let refusal = if matches!(error, LpmError::AuthRequired)
                     || error.http_status() == Some(401)

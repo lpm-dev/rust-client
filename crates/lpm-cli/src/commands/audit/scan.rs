@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use futures::StreamExt;
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 
@@ -9,6 +10,9 @@ use super::osv::{OsvVulnerability, collect_osv_queries, run_osv_queries};
 use super::policy::{AuditLevel, min_severity_level, severity_level};
 use super::registry::{registry_audit_result, validate_registry_version};
 use super::types::AuditResult;
+
+/// How many packages a metadata batch left out are read again at once.
+const OMITTED_PACKAGE_READS: usize = 8;
 
 pub(super) struct AuditScan {
     pub(super) discovery: DiscoveryResult,
@@ -85,13 +89,27 @@ pub(super) async fn run_scan(
         let client = registry.client_for(project_dir, json_output)?;
         Some(tokio::spawn(async move {
             let mut metadata = client.batch_metadata(&names).await?;
-            // A package the batch left out gets a read of its own, whose
+            // A package the batch left out is read again on its own, past any
+            // copy cached before the registry stopped showing it, so its
             // refusal says why, as the batch can't.
-            for name in &names {
-                if !metadata.contains_key(name) {
-                    let package = lpm_common::PackageName::parse(name)?;
-                    metadata.insert(name.clone(), client.get_package_metadata(&package).await?);
-                }
+            let omitted: Vec<String> = names
+                .into_iter()
+                .filter(|name| !metadata.contains_key(name))
+                .collect();
+            let client = &client;
+            let mut reads = futures::stream::iter(omitted)
+                .map(|name| async move {
+                    let package = lpm_common::PackageName::parse(&name)?;
+                    let read = client
+                        .refetch_package_metadata(&package)
+                        .await
+                        .map_err(|error| error.with_registry_subject(name.as_str()))?;
+                    Ok::<_, LpmError>((name, read))
+                })
+                .buffer_unordered(OMITTED_PACKAGE_READS);
+            while let Some(read) = reads.next().await {
+                let (name, read) = read?;
+                metadata.insert(name, read);
             }
             Ok::<_, LpmError>(metadata)
         }))
