@@ -433,6 +433,20 @@ pub(super) async fn vars_oidc_allow(
         let mut canonical_envs = Vec::with_capacity(envs.len());
         for input in &envs {
             match lpm_env::resolver::resolve_checked(input, env_map, environments) {
+                // A Vercel build pulls the env named after its deployment
+                // environment, and an lpm.json script alias such as
+                // `"preview": ".env.production"` would turn that name into
+                // another env without anyone choosing it.
+                Ok(resolved)
+                    if provider == OidcProvider::Vercel && resolved.canonical != *input =>
+                {
+                    return Err(LpmError::Env(format!(
+                        "--env={input} names the env {} through lpm.json's env entries. A Vercel \
+                         policy takes envs by the names they're stored under: pass --env={} if \
+                         these builds should read it",
+                        resolved.canonical, resolved.canonical
+                    )));
+                }
                 Ok(resolved) => {
                     if resolved.canonical != *input && !json_output {
                         output::info(&format!(
@@ -1322,9 +1336,6 @@ pub(super) async fn vars_oidc_pull(
     Ok(())
 }
 
-/// The largest lpm.json `canonical_pull_env` reads.
-const PULL_ALIAS_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
-
 /// The env `input` names, as `lpm env oidc allow` and pushes store it: an
 /// alias in the checkout's lpm.json resolves to its canonical name. Only
 /// the `env` and `environments` fields are read, and loosely, so an lpm.json
@@ -1332,12 +1343,14 @@ const PULL_ALIAS_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 /// still pulls; a name it can't resolve stays as given, and the registry
 /// refuses a wrong one.
 fn canonical_pull_env(project_dir: &std::path::Path, input: &str) -> String {
-    let manifest = lpm_common::read_text_file_capped_nofollow(
+    let manifest = lpm_common::read_text_file_capped(
         &project_dir.join("lpm.json"),
-        PULL_ALIAS_MANIFEST_MAX_BYTES,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .ok()
-    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    .and_then(|text| {
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&text)).ok()
+    });
     let Some(manifest) = manifest else {
         return input.to_owned();
     };
@@ -1350,9 +1363,17 @@ fn canonical_pull_env(project_dir: &std::path::Path, input: &str) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    // Only the names of `environments` decide what a name resolves to, so
+    // an entry a newer CLI shaped differently still counts.
     let environments =
-        serde_json::from_value::<lpm_env::EnvironmentsConfig>(manifest["environments"].clone())
-            .ok();
+        manifest["environments"]
+            .as_object()
+            .map(|entries| lpm_env::EnvironmentsConfig {
+                envs: entries
+                    .keys()
+                    .map(|name| (name.clone(), lpm_env::EnvDefinition::File(String::new())))
+                    .collect(),
+            });
     lpm_env::resolver::resolve_checked(input, &env_map, environments.as_ref())
         .map_or_else(|_| input.to_owned(), |resolved| resolved.canonical)
 }

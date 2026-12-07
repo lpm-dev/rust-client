@@ -405,6 +405,11 @@ fn replace_generated_block(
 /// environment's name.
 const VERCEL_TARGET_ENV: &str = "$VERCEL_TARGET_ENV";
 
+/// [`VERCEL_TARGET_ENV`] as the build command passes it: a build without
+/// it stops, rather than pulling the registry's default env.
+const REQUIRED_VERCEL_TARGET_ENV: &str =
+    "\"${VERCEL_TARGET_ENV:?expose system environment variables to builds, or pass --env}\"";
+
 /// Prints the workflow that pulls an env through OIDC on `platform`, and the
 /// commands that authorize it. `requested_env` is the `--env` given; without
 /// one, a Vercel build pulls the env its deployment environment is named
@@ -483,9 +488,11 @@ pub(crate) fn run_ci_platform(
             "Store the policy ID returned by `lpm env oidc allow` as an LPM_OIDC_POLICY_ID CI/CD variable. Mark it protected only when every allowed ref is protected.".to_string(),
         ),
         CiWorkflowTarget::Vercel => {
-            let pulled_env = requested_env.unwrap_or(VERCEL_TARGET_ENV);
+            let pulled_env = requested_env.unwrap_or(REQUIRED_VERCEL_TARGET_ENV);
+            // The global install's own binary: Vercel puts the project's
+            // node_modules/.bin first on PATH, where an older LPM may be.
             let build_command = format!(
-                "npm install -g @lpm-registry/cli && lpm env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
+                "npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
             );
             let other_builds = match requested_env {
                 None => "Preview builds pull the env named preview, and each custom environment's builds the env named after it; each needs a policy of its own with its ID set in that environment. Preview's takes --vercel-env=preview --allow-preview --env=preview. Every push to any branch builds a preview, so give that policy only envs such builds may read.".to_owned(),

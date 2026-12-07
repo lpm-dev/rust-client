@@ -98,6 +98,11 @@ fn pick<'a>(
         (None, Some(_)) => Err(LpmError::Env(format!(
             "--{flag}-id must be a Vercel {what} ID: {prefix} followed by letters and digits"
         ))),
+        // A team slug can't hold an underscore, so a team ID given as the
+        // name is one.
+        (Some(name), None) if prefix == TEAM_ID_PREFIX && is_id(name, prefix) => {
+            Ok(Selector::Id(name))
+        }
         (Some(name), None) if is_name(name) => Ok(Selector::Name(name)),
         (Some(_), None) => Err(LpmError::Env(format!(
             "--{flag} must be the {what}'s name on Vercel: letters, digits, '.', '_' and '-'"
@@ -455,7 +460,11 @@ async fn resolve_with(
     let by_id =
         matches!(request.team, Selector::Id(_)) && matches!(request.project, Selector::Id(_));
     let what = format!("project {project_selector} of team {}", team_display(team));
-    let project = match found(looked_up, by_id, &what, source)? {
+    let missing = format!(
+        "Check the names or IDs; if they're right and {source} can't see the project, set {} to a token that can",
+        crate::vercel::TOKEN_ENV
+    );
+    let project = match found(looked_up, by_id, &what, source, &missing)? {
         Lookup::Found(project) => project,
         Lookup::Unanswered(why) => {
             let Some(mut target) = by_ids(&request) else {
@@ -509,8 +518,8 @@ async fn resolve_with(
         }
         Ok(found) => {
             if let Some(slug) = typed_slug
+                && is_name(&found.slug)
                 && !found.slug.eq_ignore_ascii_case(slug)
-                && found.id != slug
             {
                 let owner = labelled(is_name(&found.slug).then_some(&found.slug), &found.id);
                 return Err(LpmError::Env(format!(
@@ -565,7 +574,8 @@ async fn custom_environment(
         &project.account_id,
     )
     .await;
-    let environment = match found(looked_up, by_id, &what, credential.source())? {
+    let missing = "Check the custom environment's name or ID in the project's settings on Vercel";
+    let environment = match found(looked_up, by_id, &what, credential.source(), missing)? {
         Lookup::Found(environment) => environment,
         Lookup::Unanswered(why) => {
             warnings.push(unchecked_environment(&why));
@@ -621,18 +631,19 @@ enum Lookup<T> {
 }
 
 /// What a lookup found. A name has to be found, and so does an ID Vercel
-/// says it doesn't have, or answers for unusably.
+/// says it doesn't have (`missing` says what to check), or answers for
+/// unusably.
 fn found<T>(
     looked_up: Result<T, ApiError>,
     by_id: bool,
     what: &str,
     source: &str,
+    missing: &str,
 ) -> Result<Lookup<T>, LpmError> {
     match looked_up {
         Ok(found) => Ok(Lookup::Found(found)),
         Err(ApiError::NotFound(_)) => Err(LpmError::Env(format!(
-            "Vercel has no {what} that {source} can see. Check the names or IDs; if they're right and {source} can't see the project, set {} to a token that can",
-            crate::vercel::TOKEN_ENV
+            "Vercel has no {what} that {source} can see. {missing}"
         ))),
         Err(ApiError::Failed(reason)) => Err(LpmError::Env(format!(
             "LPM couldn't use Vercel's answer for the {what}: {reason}"
@@ -1162,13 +1173,8 @@ mod tests {
 
     #[tokio::test]
     async fn ids_are_taken_as_given_when_vercel_cant_be_reached() {
-        let closed = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", listener.local_addr().unwrap())
-        };
-
         let target = resolve_with(
-            &closed,
+            "http://127.0.0.1:1",
             &token(),
             Request::from_flags(&by_ids_flags(None)).unwrap(),
         )
@@ -1246,9 +1252,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_team_id_given_as_the_slug_is_accepted() {
+    async fn a_team_id_given_as_the_team_name_is_looked_up_as_an_id() {
         let server = wiremock::MockServer::start().await;
-        project_answer(&server, 200, web_of_acme()).await;
+        wiremock::Mock::given(wiremock::matchers::path("/v9/projects/web"))
+            .and(wiremock::matchers::query_param("teamId", "team_1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(web_of_acme()))
+            .expect(1)
+            .mount(&server)
+            .await;
         team_answer(&server, "acme").await;
 
         let target = resolved(

@@ -303,9 +303,9 @@ async fn get_json_with(
     credential: &ApiCredential,
 ) -> Result<serde_json::Value, ApiError> {
     let bearer = credential.bearer().await?;
-    match get_json_answer(base, path, &bearer).await? {
+    match get_json_answer(base, path, &bearer).await {
         Answer::Rejected(refusal) => match credential.refresh_after_rejection(&bearer).await? {
-            Some(fresh) => match get_json_answer(base, path, &fresh).await? {
+            Some(fresh) => match get_json_answer(base, path, &fresh).await {
                 Answer::Rejected(refusal) => Err(ApiError::Refused(refusal)),
                 Answer::Done(result) => result,
             },
@@ -447,16 +447,16 @@ enum Answer {
     Done(Result<serde_json::Value, ApiError>),
 }
 
-async fn get_json_answer(base: &str, path: &str, token: &str) -> Result<Answer, ApiError> {
+async fn get_json_answer(base: &str, path: &str, token: &str) -> Answer {
     match get_json_status(base, path, token).await {
-        Ok((status, json)) if status.is_success() => Ok(Answer::Done(Ok(json))),
-        Ok((status, json)) => Ok(classify(status, refusal(status, &json, &[token]), &json)),
+        Ok((status, json)) if status.is_success() => Answer::Done(Ok(json)),
+        Ok((status, json)) => classify(status, refusal(status, &json, &[token]), &json),
         // An answer whose body couldn't be read still says what its status
         // says: a missing project stays missing, and a refusal stays one.
         Err(BodyUnread {
             status: Some(status),
             error,
-        }) => Ok(match (status.is_success(), error) {
+        }) => match (status.is_success(), error) {
             (true, BodyReadError::TooLarge) => {
                 Answer::Done(Err(ApiError::Failed("Vercel's answer is too large".into())))
             }
@@ -465,14 +465,14 @@ async fn get_json_answer(base: &str, path: &str, token: &str) -> Result<Answer, 
             }
             (false, error) => classify(
                 status,
-                format!("HTTP {} ({error})", status.as_u16()),
+                format!("HTTP {}: {error}", status.as_u16()),
                 &serde_json::Value::Null,
             ),
-        }),
+        },
         Err(BodyUnread {
             status: None,
             error,
-        }) => Ok(Answer::Done(Err(ApiError::Unreachable(error.to_string())))),
+        }) => Answer::Done(Err(ApiError::Unreachable(error.to_string()))),
     }
 }
 
@@ -588,7 +588,7 @@ async fn scoped_team_outside_the_list(base: &str, token: &str, id: String) -> Te
 }
 
 async fn get_json(base: &str, path: &str, token: &str) -> Result<serde_json::Value, ApiError> {
-    match get_json_answer(base, path, token).await? {
+    match get_json_answer(base, path, token).await {
         Answer::Rejected(refusal) => Err(ApiError::Refused(refusal)),
         Answer::Done(result) => result,
     }
@@ -1135,6 +1135,180 @@ mod tests {
         };
         assert!(!reason.contains("vcp_secret_token_1234567890"), "{reason}");
         assert!(reason.starts_with("HTTP 403"), "{reason}");
+    }
+
+    /// A Vercel stand-in answering every project lookup with `status` and a
+    /// body too large to read.
+    async fn too_large(status: u16) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .set_body_string("x".repeat(MAX_RESPONSE_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_large_to_read_keeps_its_status_s_meaning() {
+        for (status, refused, failed) in
+            [(403, true, false), (400, false, true), (200, false, true)]
+        {
+            let server = too_large(status).await;
+
+            let error = project(
+                &server.uri(),
+                &ApiCredential::Variable("vcp_token".into()),
+                "web",
+                TeamSelector::Slug("acme"),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                matches!(error, ApiError::Refused(_)),
+                refused,
+                "{status}: {error:?}"
+            );
+            assert_eq!(
+                matches!(error, ApiError::Failed(_)),
+                failed,
+                "{status}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_login_turned_down_with_an_unreadable_401_is_refreshed_and_retried() {
+        let (_env, _home) = isolated_home(None);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/v9/projects/web"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer vca_old",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(401)
+                    .set_body_string("x".repeat(MAX_RESPONSE_BYTES + 1)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/v9/projects/web"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer vca_new",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "prj_1", "name": "web", "accountId": "team_1" }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "vca_new",
+                    "refresh_token": "vcr_new",
+                    "expires_in": 3600,
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let expires_at = fresh_until();
+        store_login(&StoredLogin::Oauth {
+            access_token: "vca_old".into(),
+            expires_at,
+            refresh_token: "vcr_old".into(),
+            client_id: "cl_test".into(),
+            account: Account {
+                username: "ada".into(),
+                team: None,
+            },
+        })
+        .unwrap();
+        let credential = ApiCredential::BrowserLogin(oauth::OauthSession::new(
+            server.uri(),
+            "vca_old".into(),
+            expires_at,
+        ));
+
+        project(
+            &server.uri(),
+            &credential,
+            "web",
+            TeamSelector::Slug("acme"),
+        )
+        .await
+        .unwrap();
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_off_mid_body_is_a_network_failure() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"id\":")
+                .await;
+        });
+
+        let error = project(
+            &base,
+            &ApiCredential::Variable("vcp_token".into()),
+            "web",
+            TeamSelector::Slug("acme"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, ApiError::Unreachable(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_description_tells_vercel_down_from_a_missing_route() {
+        for (status, unreachable) in [(503, true), (404, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+
+            let error = describe_token(&server.uri(), "vcp_token")
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                matches!(error, ApiError::Unreachable(_)),
+                unreachable,
+                "{status}: {error:?}"
+            );
+            assert_eq!(
+                matches!(error, ApiError::NotFound(_)),
+                !unreachable,
+                "{status}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_description_vercel_answers_too_large_is_unusable_not_refused() {
+        let server = too_large(200).await;
+
+        let error = describe_token(&server.uri(), "vcp_token")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ApiError::Failed(_)), "{error:?}");
     }
 
     #[tokio::test]

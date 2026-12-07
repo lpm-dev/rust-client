@@ -10740,6 +10740,41 @@ async fn env_oidc_allow_vercel_never_sends_a_stored_login_to_an_api_override() {
 }
 
 #[tokio::test]
+async fn env_oidc_allow_vercel_refuses_an_env_alias_that_names_another_env() {
+    let (project, mock) = personal_vercel_project("vault-vercel-alias").await;
+    let manifest = project.read_file("lpm.json");
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    manifest["env"] = serde_json::json!({ "preview": ".env.production" });
+    project.write_file("lpm.json", &manifest.to_string());
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args([
+            "env",
+            "oidc",
+            "allow",
+            "--allow-server-decryption",
+            "--provider=vercel",
+            "--team-id=team_abc",
+            "--project-id=prj_def",
+            "--vercel-env=preview",
+            "--allow-preview",
+            "--env=preview",
+        ])
+        .output()
+        .expect("run Vercel OIDC policy with an aliased env");
+
+    let combined = combined_output(&output);
+    assert!(!output.status.success());
+    assert!(
+        combined.contains("--env=preview names the env production")
+            && combined.contains("pass --env=production"),
+        "{combined}"
+    );
+    assert!(!wrote_a_policy(&mock).await);
+}
+
+#[tokio::test]
 async fn env_oidc_allow_github_and_gitlab_refuse_vercel_only_flags() {
     for (provider, identity) in [
         ("--provider=github", "--repo=acme/web"),
@@ -11067,5 +11102,43 @@ async fn env_pull_oidc_resolves_an_alias_from_an_lpm_json_it_cant_otherwise_read
     assert!(
         stderr.contains("resolved \"prod\" → canonical \"production\""),
         "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn env_pull_oidc_resolves_an_alias_from_an_lpm_json_saved_with_a_byte_order_mark() {
+    let project = TempProject::empty(r#"{"name":"vault-oidc-alias-bom","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        "\u{feff}{\"vault\":\"vault-alias-bom\",\"env\":{\"prod\":\".env.production\"}}",
+    );
+    let mock = MockRegistry::start().await;
+    mock.with_oidc_exchange(
+        "ci-oidc-token",
+        "vault-alias-bom",
+        Some("production"),
+        "lpm-ci-token",
+    )
+    .await;
+    mock.with_ci_pull(
+        "vault-alias-bom",
+        "lpm-ci-token",
+        Some("production"),
+        serde_json::json!({"FROM": "production"}),
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("LPM_OIDC_TOKEN", "ci-oidc-token")
+        .env("LPM_OIDC_POLICY_ID", TEST_OIDC_POLICY_ID)
+        .args(["env", "pull", "--oidc", "--env=prod"])
+        .output()
+        .expect("run OIDC pull by alias");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

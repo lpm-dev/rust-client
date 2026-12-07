@@ -485,9 +485,13 @@ fn ci_setup_vercel_pulls_each_deployment_environment_s_own_env_in_the_build_comm
     assert!(stdout.contains("vercel.json"), "{stdout}");
     assert!(
         stdout.contains(
-            "npm install -g @lpm-registry/cli && lpm env pull --oidc --env=$VERCEL_TARGET_ENV --output=.env.local"
+            r#"npm install -g @lpm-registry/cli && \"$(npm prefix -g)/bin/lpm\" env pull --oidc"#
         ),
-        "the build command must install LPM and pull the build's own env: {stdout}"
+        "the build command must run the LPM it just installed, not one in node_modules/.bin: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#"--env=\"${VERCEL_TARGET_ENV:?"#),
+        "a build without VERCEL_TARGET_ENV must stop rather than pull the default env: {stdout}"
     );
     assert!(
         !stdout.contains("LPM_INSTALL_VERSION"),
@@ -524,7 +528,7 @@ fn ci_setup_vercel_json_names_vercel_json_and_pulls_each_build_s_own_env() {
     assert!(
         workflow["buildCommand"]
             .as_str()
-            .is_some_and(|command| command.contains("--env=$VERCEL_TARGET_ENV")),
+            .is_some_and(|command| command.contains("--env=\"${VERCEL_TARGET_ENV:?")),
         "{workflow}"
     );
     assert_eq!(envelope["environment"], "$VERCEL_TARGET_ENV");
