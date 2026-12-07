@@ -364,6 +364,46 @@ pub(crate) async fn publish(
     }
 }
 
+/// Refuses, before any member's lifecycle scripts run, a release that would
+/// publish more LPM.dev packages than the job's fixed OIDC token covers:
+/// one, since the registry takes each token once.
+fn refuse_more_lpm_packages_than_a_fixed_token_covers(
+    initial_root: &SelectedReleaseWorkspaceRoot,
+    workspace: &lpm_workspace::Workspace,
+    publish_order: &[usize],
+    options: &ReleasePublishOptions,
+) -> Result<(), LpmError> {
+    if publish_order.len() < 2 {
+        return Ok(());
+    }
+    let Some(variable) = crate::oidc::fixed_publish_token_variable() else {
+        return Ok(());
+    };
+    let mut lpm_packages = 0;
+    for index in publish_order {
+        let member = &workspace.members[*index];
+        let directory = initial_root.open_member(&member.path)?;
+        let source = publish::PublishSource::from_open_directory(member.path.clone(), directory)?;
+        let intent = publish::plan_publish_intent_from_source(
+            source,
+            workspace,
+            options.npm,
+            options.lpm,
+            options.github,
+            options.gitlab,
+            options.publish_registry.as_deref(),
+        )?;
+        lpm_packages += usize::from(intent.has_lpm_target());
+    }
+    if lpm_packages > 1 {
+        return Err(crate::oidc::fixed_token_publishes_one_package(
+            variable,
+            lpm_packages,
+        ));
+    }
+    Ok(())
+}
+
 async fn plan_release_publish_under_workspace_lock(
     project_dir: &Path,
     selection: &ReleaseSelection,
@@ -396,6 +436,12 @@ async fn plan_release_publish_under_workspace_lock(
     let selected = release_plan::ensure_unique_selection(&selected);
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
     let mut publish_order = release_plan::sorted_selected_indices(&graph, &selected_set)?;
+    refuse_more_lpm_packages_than_a_fixed_token_covers(
+        &initial_root,
+        &workspace,
+        &publish_order,
+        options,
+    )?;
     let planned_paths: HashSet<PathBuf> = publish_order
         .iter()
         .map(|index| workspace.members[*index].path.clone())
@@ -516,7 +562,6 @@ async fn publish_intent_members(
         .filter(|member| member.intent.has_lpm_target())
         .count();
     if lpm_packages > 1
-        && crate::oidc::registry_exchange_jwt_available()
         && let Some(variable) = crate::oidc::fixed_publish_token_variable()
     {
         return Err(crate::oidc::fixed_token_publishes_one_package(

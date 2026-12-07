@@ -31,6 +31,10 @@ use lpm_common::LpmError;
 
 const REGISTRY_OIDC_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const REGISTRY_OIDC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest `Retry-After` an exchange LPM.dev rate-limited waits out,
+/// once. It counts exchanges before it records the provider token, so the
+/// same token can be sent again.
+const RATE_LIMITED_EXCHANGE_LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The audience LPM's exchanges verify.
 const LPM_OIDC_AUDIENCE: &str = "https://lpm.dev";
@@ -227,6 +231,27 @@ fn url_host_is_loopback(host: &str) -> bool {
 /// Reads `ACTIONS_ID_TOKEN_REQUEST_URL` + `ACTIONS_ID_TOKEN_REQUEST_TOKEN`,
 /// requires HTTPS or HTTP loopback, then requests the runtime endpoint with
 /// redirects disabled, an explicit timeout, and a capped response body.
+/// One client for the GitHub Actions runtime's token endpoint, which a
+/// release asks once per package.
+fn github_runtime_client() -> Result<&'static reqwest::Client, LpmError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let builder = lpm_http::client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(15));
+            // Each test runs its own runtime, and a later test's mock server
+            // can take an earlier one's port: an idle connection kept from a
+            // runtime that's gone would fail a request meant for it.
+            #[cfg(test)]
+            let builder = builder.pool_max_idle_per_host(0);
+            builder.build().map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| LpmError::Network(format!("GitHub OIDC client build failed: {error}")))
+}
+
 async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
         LpmError::Oidc(
@@ -251,11 +276,7 @@ async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
         .clear()
         .extend_pairs(parameters)
         .append_pair("audience", audience);
-    let client = lpm_http::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| LpmError::Network(format!("GitHub OIDC client build failed: {e}")))?;
+    let client = github_runtime_client()?;
     let response = client
         .get(url)
         .bearer_auth(&request_token)
@@ -477,22 +498,20 @@ pub(crate) fn fixed_publish_token_variable() -> Option<&'static str> {
 /// Why a release of `packages` LPM.dev packages can't run on `variable`, a
 /// fixed token LPM.dev exchanges for one package's publish only.
 pub(crate) fn fixed_token_publishes_one_package(variable: &str, packages: usize) -> LpmError {
-    let instead = if nonblank_env("GITHUB_ACTIONS").is_some() {
-        format!(
-            "leave {variable} unset in a job with `permissions: id-token: write`, so LPM asks the \
-             GitHub Actions runtime for a fresh token for each package, release them from jobs of \
-             their own, or unset {variable} and set LPM_TOKEN to a publish token"
-        )
-    } else {
-        format!(
-            "release them from jobs of their own, or unset {variable} and set LPM_TOKEN to a \
-             publish token"
-        )
-    };
+    let mut instead = format!(
+        "To release them all, release each from a job of its own with `lpm release publish \
+         --filter <package>`, or unset {variable} and set LPM_TOKEN to a publish token."
+    );
+    if nonblank_env("GITHUB_ACTIONS").is_some() {
+        instead.push_str(&format!(
+            " In GitHub Actions, leaving {variable} unset in a job with `permissions: id-token: \
+             write` also works: LPM then asks the runtime for a fresh token for each package."
+        ));
+    }
     LpmError::Publish(format!(
-        "this release publishes {packages} packages to LPM.dev, each through an OIDC exchange of \
-         its own, and LPM.dev takes each OIDC token once, so {variable} covers one of them. To \
-         publish them all, {instead}."
+        "this release has {packages} packages for the registry, and each needs an OIDC exchange \
+         of its own, even one already published, but the registry takes each OIDC token once, so \
+         {variable} covers one of them. {instead}"
     ))
 }
 
@@ -1294,12 +1313,26 @@ async fn send_registry_oidc_exchange(
         body["policyId"] = serde_json::json!(policy_id);
     }
 
-    let response = client.post(url).json(&body).send().await.map_err(|error| {
-        LpmError::Network(format!(
-            "OIDC exchange failed: {}",
-            lpm_http::display_error(&error)
-        ))
-    })?;
+    let mut waited = false;
+    let response = loop {
+        let response = client.post(url).json(&body).send().await.map_err(|error| {
+            LpmError::Network(format!(
+                "OIDC exchange failed: {}",
+                lpm_http::display_error(&error)
+            ))
+        })?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && !waited
+            && let Some(wait) = crate::outbound_http::retry_after_secs(response.headers())
+                .map(std::time::Duration::from_secs)
+                .filter(|wait| *wait <= RATE_LIMITED_EXCHANGE_LONGEST_WAIT)
+        {
+            waited = true;
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        break response;
+    };
 
     let status = response.status();
     let body = lpm_http::read_body_capped(response, REGISTRY_OIDC_RESPONSE_MAX_BYTES)
@@ -2944,6 +2977,101 @@ mod tests {
             error.contains("Leave LPM_OIDC_READ_TOKEN unset") && !error.contains("needs LPM_TOKEN"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_exchange_lpm_dev_rate_limited_waits_its_retry_after_once_and_sends_again() {
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_body_json(serde_json::json!({ "code": "RATE_LIMITED", "error": "Rate limit exceeded." })),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&registry)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+            )
+            .with_priority(2)
+            .mount(&registry)
+            .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "own-jwt")]);
+
+        let token = exchange_publish_oidc_token_with_client_and_jwt(
+            &reqwest::Client::new(),
+            &registry.uri(),
+            "@lpm.dev/acme.ui",
+            "own-jwt",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token.token, "t");
+        assert_eq!(
+            sent_bodies(&registry).await,
+            vec![serde_json::json!({ "token": "own-jwt", "package": "@lpm.dev/acme.ui" }); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exchange_lpm_dev_rate_limits_for_longer_than_a_minute_is_refused_at_once() {
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "120")
+                    .set_body_json(serde_json::json!({ "code": "RATE_LIMITED", "error": "Rate limit exceeded." })),
+            )
+            .mount(&registry)
+            .await;
+        let _env = scoped(&[]);
+
+        let error = exchange_publish_oidc_token_with_client_and_jwt(
+            &reqwest::Client::new(),
+            &registry.uri(),
+            "@lpm.dev/acme.ui",
+            "own-jwt",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("RATE_LIMITED"), "{error}");
+        assert_eq!(sent_bodies(&registry).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_release_too_big_for_a_fixed_token_names_the_runtime_in_github_actions() {
+        for (platform, says_runtime) in [(Some("GITHUB_ACTIONS"), true), (None, false)] {
+            let mut set = vec![("LPM_OIDC_TOKEN", "own-jwt")];
+            if let Some(platform) = platform {
+                set.push((platform, "true"));
+            }
+            let _env = scoped(&set);
+
+            let message = fixed_token_publishes_one_package("LPM_OIDC_TOKEN", 3).to_string();
+
+            assert!(
+                message.contains("3 packages") && message.contains("--filter <package>"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains(
+                    "leaving LPM_OIDC_TOKEN unset in a job with `permissions: id-token: write`"
+                ),
+                says_runtime,
+                "{platform:?}: {message}"
+            );
+        }
     }
 
     #[tokio::test]

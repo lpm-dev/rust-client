@@ -10,12 +10,17 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The read token a read exchange gives.
 pub const READ_TOKEN: &str = "exchanged-read-token";
-/// The publish token a publish exchange gives.
-pub const PUBLISH_TOKEN: &str = "exchanged-publish-token";
+
+/// The publish token a publish exchange for `package` gives.
+pub fn publish_token_for(package: &str) -> String {
+    format!("exchanged-publish-token:{package}")
+}
 
 #[derive(Clone, Default)]
 struct SingleUseExchange {
     exchanged: Arc<Mutex<HashSet<String>>>,
+    /// How long a publish token lasts, if not past the test.
+    publish_lifetime: Option<lpm_common::timestamp::Duration>,
 }
 
 impl Respond for SingleUseExchange {
@@ -35,26 +40,47 @@ impl Respond for SingleUseExchange {
             .url
             .query_pairs()
             .find_map(|(key, value)| (key == "scope").then(|| value.into_owned()));
-        let issued = match scope.as_deref() {
-            Some("read") => READ_TOKEN,
-            Some("publish") => PUBLISH_TOKEN,
+        let (issued, lifetime) = match scope.as_deref() {
+            Some("read") => (READ_TOKEN.to_owned(), None),
+            Some("publish") => (
+                publish_token_for(body["package"].as_str().unwrap_or_default()),
+                self.publish_lifetime,
+            ),
             _ => {
                 return ResponseTemplate::new(400)
                     .set_body_json(serde_json::json!({ "error": "unknown scope" }));
             }
         };
+        let expires_at = lifetime.map_or_else(
+            || "2030-01-01T00:00:00Z".to_owned(),
+            |lifetime| (lpm_common::Timestamp::now() + lifetime).to_rfc3339(),
+        );
         ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "token": issued,
-            "expiresAt": "2030-01-01T00:00:00Z",
+            "expiresAt": expires_at,
         }))
     }
 }
 
 /// Mounts the exchange on `server`.
 pub async fn mount(server: &MockServer) {
+    mount_exchange(server, SingleUseExchange::default()).await;
+}
+
+/// Mounts the exchange on `server`, with publish tokens that last
+/// `seconds`.
+pub async fn mount_with_publish_tokens_lasting(server: &MockServer, seconds: i64) {
+    let exchange = SingleUseExchange {
+        publish_lifetime: Some(lpm_common::timestamp::Duration::seconds(seconds)),
+        ..SingleUseExchange::default()
+    };
+    mount_exchange(server, exchange).await;
+}
+
+async fn mount_exchange(server: &MockServer, exchange: SingleUseExchange) {
     Mock::given(method("POST"))
         .and(path("/api/registry/-/token/oidc"))
-        .respond_with(SingleUseExchange::default())
+        .respond_with(exchange)
         .mount(server)
         .await;
 }

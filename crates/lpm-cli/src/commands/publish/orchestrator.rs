@@ -99,9 +99,10 @@ pub(crate) struct ReleasePublishClients {
     npm_preflight: Option<publish_npm::NpmRegistryClients>,
     registry_oidc: Option<reqwest::Client>,
     npm_oidc: Option<publish_npm::NpmRegistryClients>,
-    /// The publish token each package's preflight exchanged, which its upload
-    /// takes: LPM.dev takes each provider token once.
-    registry_publish_tokens: std::sync::Mutex<HashMap<String, oidc::OidcToken>>,
+    /// The publish token each package's preflight exchanged, by registry and
+    /// package, which its upload takes: the registry takes each provider
+    /// token once.
+    registry_publish_tokens: std::sync::Mutex<HashMap<(String, String), oidc::OidcToken>>,
     npm_provider_jwt: tokio::sync::OnceCell<oidc::NpmTrustedPublishJwt>,
     lpm_whoami: tokio::sync::OnceCell<lpm_registry::WhoamiResponse>,
     npm_publish: Option<publish_npm::NpmRegistryClients>,
@@ -162,7 +163,7 @@ impl ReleasePublishClients {
         Some(async move {
             oidc::validate_registry_exchange_url(registry_url)?;
             if publication_wait_timeout.is_none()
-                && let Some(token) = self.preflight_publish_token(package_name)
+                && let Some(token) = self.preflight_publish_token(registry_url, package_name)?
             {
                 return Ok(token);
             }
@@ -178,31 +179,68 @@ impl ReleasePublishClients {
         })
     }
 
-    /// Keeps the publish token `package_name`'s preflight exchanged for its
-    /// upload.
-    fn keep_preflight_publish_token(&self, package_name: &str, token: &oidc::OidcToken) {
+    /// Keeps the publish token `package_name`'s preflight on `registry_url`
+    /// exchanged, for its upload.
+    fn keep_preflight_publish_token(
+        &self,
+        registry_url: &str,
+        package_name: &str,
+        token: &oidc::OidcToken,
+    ) {
         self.registry_publish_tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(package_name.to_owned(), token.clone());
+            .insert(
+                (registry_url.to_owned(), package_name.to_owned()),
+                token.clone(),
+            );
     }
 
-    /// The publish token `package_name`'s preflight exchanged, unless it
-    /// expires within a minute, when an upload would race it.
-    fn preflight_publish_token(&self, package_name: &str) -> Option<oidc::OidcToken> {
-        let token = self
+    /// The publish token `package_name`'s preflight on `registry_url`
+    /// exchanged, for its upload. Where a fresh exchange is free, as with
+    /// the GitHub Actions runtime, one that expires within five minutes is
+    /// left for a fresh exchange, so an upload never races it. A job's fixed
+    /// OIDC token can't be exchanged again, so with one the upload takes the
+    /// preflight's token while it is good at all, and one that expired is
+    /// the error.
+    fn preflight_publish_token(
+        &self,
+        registry_url: &str,
+        package_name: &str,
+    ) -> Result<Option<oidc::OidcToken>, LpmError> {
+        let Some(token) = self
             .registry_publish_tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(package_name)?;
-        let usable_until =
-            lpm_common::Timestamp::now().checked_add(lpm_common::timestamp::Duration::MINUTE)?;
-        token
-            .expires_at
-            .is_none_or(|expires_at| expires_at > usable_until)
-            .then_some(token)
+            .remove(&(registry_url.to_owned(), package_name.to_owned()))
+        else {
+            return Ok(None);
+        };
+        let fixed = oidc::fixed_publish_token_variable();
+        let margin = if fixed.is_some() {
+            lpm_common::timestamp::Duration::ZERO
+        } else {
+            FRESH_EXCHANGE_MARGIN
+        };
+        let usable = lpm_common::Timestamp::now()
+            .checked_add(margin)
+            .is_some_and(|at| token.expires_at.is_none_or(|expires_at| expires_at > at));
+        match (usable, fixed) {
+            (true, _) => Ok(Some(token)),
+            (false, None) => Ok(None),
+            (false, Some(variable)) => Err(LpmError::Publish(format!(
+                "the publish token this release's preflight got for {package_name} expired \
+                 before its upload, and the registry takes {variable} once; run the release \
+                 again"
+            ))),
+        }
     }
 }
+
+/// How long a preflight's publish token must still last for its upload to
+/// take it, where a fresh exchange is free instead.
+const FRESH_EXCHANGE_MARGIN: lpm_common::timestamp::Duration =
+    lpm_common::timestamp::Duration::minutes(5);
 
 struct PublishTransactionRoot {
     path: PathBuf,
@@ -391,7 +429,11 @@ impl PublishIntent {
                     let oidc_token = exchange.await.map_err(|error| {
                         trusted_publisher_exchange_failed(error, &resolved.name)
                     })?;
-                    clients.keep_preflight_publish_token(&resolved.name, &oidc_token);
+                    clients.keep_preflight_publish_token(
+                        client.base_url(),
+                        &resolved.name,
+                        &oidc_token,
+                    );
                     oidc_client = client
                         .clone_with_config()
                         .with_token_override(oidc_token.token);

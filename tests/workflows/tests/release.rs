@@ -1851,19 +1851,10 @@ fn release_workspace(packages: &[&str]) -> TempProject {
     project
 }
 
-/// LPM.dev answering a release's preflights and uploads for whatever
-/// publish token its single-use exchange gave.
-async fn mount_lpm_release_uploads(server: &MockServer, uploads: u64) {
-    support::single_use_oidc::mount(server).await;
-    Mock::given(method("GET"))
-        .and(path("/api/registry/-/package/publish-preflight"))
-        .and(header(
-            "authorization",
-            format!("Bearer {}", support::single_use_oidc::PUBLISH_TOKEN).as_str(),
-        ))
-        .respond_with(AvailableLpmPublishPreflight)
-        .mount(server)
-        .await;
+/// LPM.dev answering the preflight and the upload of each of `packages` only
+/// for the publish token its single-use exchange gave for that package. The
+/// exchange is mounted on its own.
+async fn mount_lpm_release_uploads(server: &MockServer, packages: &[&str]) {
     Mock::given(method("GET"))
         .and(path("/api/registry/-/whoami"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1880,19 +1871,51 @@ async fn mount_lpm_release_uploads(server: &MockServer, uploads: u64) {
         .mount(server)
         .await;
     mount_tarball_uploads(server).await;
-    Mock::given(method("PUT"))
-        .and(path_regex("/api/registry/.*"))
-        .and(header(
-            "authorization",
-            format!("Bearer {}", support::single_use_oidc::PUBLISH_TOKEN).as_str(),
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true,
-            "message": "Package published"
-        })))
-        .expect(uploads)
-        .mount(server)
-        .await;
+    for package in packages {
+        let bearer = format!(
+            "Bearer {}",
+            support::single_use_oidc::publish_token_for(package)
+        );
+        Mock::given(method("GET"))
+            .and(path("/api/registry/-/package/publish-preflight"))
+            .and(query_param("name", *package))
+            .and(header("authorization", bearer.as_str()))
+            .respond_with(AvailableLpmPublishPreflight)
+            .mount(server)
+            .await;
+        let member = package.rsplit('.').next().expect("member name");
+        Mock::given(method("PUT"))
+            .and(path_regex(format!(r"^/api/registry/.*\.{member}$")))
+            .and(header("authorization", bearer.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "message": "Package published"
+            })))
+            .mount(server)
+            .await;
+    }
+}
+
+/// The publishes `server` took.
+async fn lpm_uploads(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "PUT" && request.url.path().starts_with("/api/registry/")
+        })
+        .count()
+}
+
+fn assert_release_succeeded(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "release publish failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[tokio::test]
@@ -1952,10 +1975,12 @@ async fn release_publish_lpm_oidc_preflights_each_package_with_its_scoped_token(
 
 #[tokio::test]
 async fn release_publish_in_github_actions_exchanges_a_fresh_runtime_token_for_each_package() {
-    let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+    let packages = ["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"];
+    let project = release_workspace(&packages);
     let server = MockServer::start().await;
     mount_fresh_runtime_jwt(&server).await;
-    mount_lpm_release_uploads(&server, 2).await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &packages).await;
 
     let mut command = lpm_with_registry(&project, &server.uri());
     in_github_actions(&mut command, &server);
@@ -1964,12 +1989,7 @@ async fn release_publish_in_github_actions_exchanges_a_fresh_runtime_token_for_e
         .output()
         .expect("run a GitHub Actions release through OIDC");
 
-    assert!(
-        output.status.success(),
-        "release publish failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    assert_release_succeeded(&output);
     let exchanges = support::single_use_oidc::exchanges(&server).await;
     assert_eq!(
         exchanges.len(),
@@ -1977,14 +1997,45 @@ async fn release_publish_in_github_actions_exchanges_a_fresh_runtime_token_for_e
         "one exchange per package: {exchanges:?}"
     );
     assert_ne!(exchanges[0].1, exchanges[1].1, "{exchanges:?}");
-    server.verify().await;
+    assert_eq!(
+        lpm_uploads(&server).await,
+        2,
+        "each upload took its own package's token"
+    );
 }
 
 #[tokio::test]
-async fn release_publish_of_one_package_with_a_job_s_own_token_exchanges_it_once() {
+async fn release_publish_in_github_actions_exchanges_again_for_an_upload_its_preflight_token_wont_cover()
+ {
     let project = release_workspace(&["@lpm.dev/acme.alpha"]);
     let server = MockServer::start().await;
-    mount_lpm_release_uploads(&server, 1).await;
+    mount_fresh_runtime_jwt(&server).await;
+    support::single_use_oidc::mount_with_publish_tokens_lasting(&server, 30).await;
+    mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
+
+    let mut command = lpm_with_registry(&project, &server.uri());
+    in_github_actions(&mut command, &server);
+    let output = command
+        .args(["release", "publish", "--all", "--lpm", "--yes", "--json"])
+        .output()
+        .expect("run a GitHub Actions release through OIDC");
+
+    assert_release_succeeded(&output);
+    let tokens: Vec<String> = support::single_use_oidc::exchanges(&server)
+        .await
+        .into_iter()
+        .map(|(_, token)| token)
+        .collect();
+    assert_eq!(tokens, ["runtime-jwt-0", "runtime-jwt-1"]);
+    assert_eq!(lpm_uploads(&server).await, 1);
+}
+
+#[tokio::test]
+async fn release_publish_of_one_package_through_a_fixed_oidc_token_exchanges_it_once() {
+    let project = release_workspace(&["@lpm.dev/acme.alpha"]);
+    let server = MockServer::start().await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
 
     let output = lpm_with_registry(&project, &server.uri())
         .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
@@ -1992,25 +2043,44 @@ async fn release_publish_of_one_package_with_a_job_s_own_token_exchanges_it_once
         .output()
         .expect("run a GitLab release through OIDC");
 
-    assert!(
-        output.status.success(),
-        "release publish failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    assert_release_succeeded(&output);
     assert_eq!(
         support::single_use_oidc::exchanges(&server).await,
         [("publish".to_owned(), "gitlab-own-jwt".to_owned())]
     );
-    server.verify().await;
+    assert_eq!(lpm_uploads(&server).await, 1);
 }
 
 #[tokio::test]
-async fn release_publish_of_several_packages_with_a_job_s_own_token_is_refused_before_any_exchange()
-{
-    let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+async fn release_publish_through_a_fixed_oidc_token_uploads_with_a_preflight_token_near_expiry() {
+    let project = release_workspace(&["@lpm.dev/acme.alpha"]);
     let server = MockServer::start().await;
-    mount_lpm_release_uploads(&server, 0).await;
+    support::single_use_oidc::mount_with_publish_tokens_lasting(&server, 30).await;
+    mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args(["release", "publish", "--all", "--lpm", "--yes", "--json"])
+        .output()
+        .expect("run a GitLab release through OIDC");
+
+    assert_release_succeeded(&output);
+    assert_eq!(support::single_use_oidc::exchanges(&server).await.len(), 1);
+    assert_eq!(lpm_uploads(&server).await, 1);
+}
+
+#[tokio::test]
+async fn release_publish_of_several_packages_through_a_fixed_oidc_token_is_refused_before_anything_runs()
+ {
+    let packages = ["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"];
+    let project = release_workspace(&packages);
+    project.write_file(
+        "packages/alpha/package.json",
+        r#"{"name":"@lpm.dev/acme.alpha","version":"1.0.0","scripts":{"prepack":"echo ran > prepack-ran.txt"}}"#,
+    );
+    let server = MockServer::start().await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &packages).await;
 
     let output = lpm_with_registry(&project, &server.uri())
         .env("GITLAB_CI", "true")
@@ -2024,6 +2094,7 @@ async fn release_publish_of_several_packages_with_a_job_s_own_token_is_refused_b
     assert!(
         stdout.contains("2 packages")
             && stdout.contains("covers one of them")
+            && stdout.contains("--filter")
             && stdout.contains("unset LPM_OIDC_TOKEN and set LPM_TOKEN"),
         "the refusal must say why the job's token can't cover the release: {stdout}"
     );
@@ -2033,14 +2104,59 @@ async fn release_publish_of_several_packages_with_a_job_s_own_token_is_refused_b
             .is_empty(),
         "nothing may be exchanged before the refusal"
     );
+    assert!(
+        !project
+            .path()
+            .join("packages/alpha/prepack-ran.txt")
+            .exists(),
+        "the refusal comes before any member's lifecycle scripts"
+    );
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_counts_only_packages_for_lpm_dev() {
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/alpha/package.json",
+        r#"{"name":"@lpm.dev/acme.alpha","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/plain/package.json",
+        r#"{"name":"acme-plain-npm","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/plain/lpm.json",
+        r#"{"publish":{"registries":["npm"]}}"#,
+    );
+    let server = MockServer::start().await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args(["release", "publish", "--all", "--dry-run", "--json"])
+        .output()
+        .expect("run a GitLab release of one LPM.dev and one npm package");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("covers one of them"), "{stdout}");
+    assert_eq!(
+        support::single_use_oidc::exchanges(&server).await,
+        [("publish".to_owned(), "gitlab-own-jwt".to_owned())],
+        "{stdout}"
+    );
 }
 
 #[tokio::test]
 async fn release_publish_fetches_a_fresh_lpm_provider_jwt_for_each_exchange() {
-    let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+    let packages = ["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"];
+    let project = release_workspace(&packages);
     let server = MockServer::start().await;
     mount_fresh_runtime_jwt(&server).await;
-    mount_lpm_release_uploads(&server, 0).await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &packages).await;
 
     let mut command = lpm_with_registry(&project, &server.uri());
     in_github_actions(&mut command, &server);
@@ -2056,12 +2172,7 @@ async fn release_publish_fetches_a_fresh_lpm_provider_jwt_for_each_exchange() {
         .output()
         .expect("run release with GitHub runtime LPM OIDC");
 
-    assert!(
-        output.status.success(),
-        "LPM OIDC release failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    assert_release_succeeded(&output);
     let mut tokens: Vec<String> = support::single_use_oidc::exchanges(&server)
         .await
         .into_iter()

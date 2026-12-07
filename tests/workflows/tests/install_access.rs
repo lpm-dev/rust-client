@@ -612,7 +612,11 @@ async fn registry_for_a_gitlab_job_with_the_firewall_on() -> MockRegistry {
         .and(path("/api/registry/-/package/publish-preflight"))
         .and(wiremock::matchers::header(
             "authorization",
-            format!("Bearer {}", support::single_use_oidc::PUBLISH_TOKEN).as_str(),
+            format!(
+                "Bearer {}",
+                support::single_use_oidc::publish_token_for(GITLAB_PUBLISHED)
+            )
+            .as_str(),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true,
