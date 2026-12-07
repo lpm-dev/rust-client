@@ -83,9 +83,18 @@ pub(super) async fn run_scan(
     } else {
         let names: Vec<String> = lpm_packages.iter().map(|(name, _)| name.clone()).collect();
         let client = registry.client_for(project_dir, json_output)?;
-        Some(tokio::spawn(
-            async move { client.batch_metadata(&names).await },
-        ))
+        Some(tokio::spawn(async move {
+            let mut metadata = client.batch_metadata(&names).await?;
+            // A package the batch left out gets a read of its own, whose
+            // refusal says why, as the batch can't.
+            for name in &names {
+                if !metadata.contains_key(name) {
+                    let package = lpm_common::PackageName::parse(name)?;
+                    metadata.insert(name.clone(), client.get_package_metadata(&package).await?);
+                }
+            }
+            Ok::<_, LpmError>(metadata)
+        }))
     };
     let osv_task = tokio::spawn(run_osv_queries(
         collect_osv_queries(&discovery.packages),

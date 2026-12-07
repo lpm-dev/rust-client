@@ -969,6 +969,13 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::CredentialRequired(reason) => {
             diagnostic_lines("Authentication required", Some(reason), error)
         }
+        lpm_common::LpmError::CiReadExchangeFailed(reason) => diagnostic_lines(
+            "Authentication required",
+            Some(&format!(
+                "this CI job's OIDC token couldn't be exchanged for a read token: {reason}"
+            )),
+            error,
+        ),
         lpm_common::LpmError::EnvTokenRejected => {
             diagnostic_lines("LPM_TOKEN was rejected", None, error)
         }

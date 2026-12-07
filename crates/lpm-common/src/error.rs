@@ -536,6 +536,15 @@ pub enum LpmError {
     #[diagnostic(code(lpm::auth_required))]
     CredentialRequired(String),
 
+    /// LPM.dev needs a credential for a package, and this CI job's OIDC
+    /// identity, its way to one, couldn't be exchanged for a read token. The
+    /// message says why, such as a read policy that is turned off.
+    #[error(
+        "authentication required: this CI job's OIDC token couldn't be exchanged for a read token: {0}"
+    )]
+    #[diagnostic(code(lpm::auth_required))]
+    CiReadExchangeFailed(String),
+
     #[error("the registry rejected LPM_TOKEN; it may be expired, revoked, or invalid")]
     #[diagnostic(
         code(lpm::env_token_rejected),
@@ -1486,6 +1495,7 @@ impl LpmError {
                 BrowserAuth,
                 Tidy,
                 CredentialRequired,
+                CiReadExchangeFailed,
                 SelfUpdatePaused,
                 SelfUpdateRateLimited,
                 ProvenanceVerification,
@@ -1526,6 +1536,7 @@ impl LpmError {
             self,
             LpmError::AuthRequired
                 | LpmError::CredentialRequired(_)
+                | LpmError::CiReadExchangeFailed(_)
                 | LpmError::SessionExpired
                 | LpmError::EnvTokenRejected
         ) || matches!(self, LpmError::RegistryHttp(answer) if answer.status == 401)
@@ -1537,7 +1548,10 @@ impl LpmError {
     /// holds its own credential.
     pub fn is_lpm_credential_failure(&self) -> bool {
         match self {
-            LpmError::AuthRequired | LpmError::SessionExpired | LpmError::EnvTokenRejected => true,
+            LpmError::AuthRequired
+            | LpmError::CiReadExchangeFailed(_)
+            | LpmError::SessionExpired
+            | LpmError::EnvTokenRejected => true,
             LpmError::RegistryHttp(answer) => {
                 answer.status == 401 && answer.registry_kind == crate::RegistryKind::Lpm
             }
@@ -1658,7 +1672,9 @@ impl LpmError {
                 429 => "rate_limited",
                 _ => "http",
             },
-            LpmError::AuthRequired | LpmError::CredentialRequired(_) => "auth_required",
+            LpmError::AuthRequired
+            | LpmError::CredentialRequired(_)
+            | LpmError::CiReadExchangeFailed(_) => "auth_required",
             LpmError::EnvTokenRejected => "env_token_rejected",
             LpmError::CredentialStorage(_) => "credential_storage",
             LpmError::CredentialStorageLocked(_) => "credential_storage_locked",

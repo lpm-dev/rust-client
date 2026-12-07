@@ -3354,6 +3354,9 @@ where
 /// new one can't bring its kind into these warnings unnoticed.
 pub(crate) fn warning_detail(error: &LpmError) -> String {
     match error {
+        LpmError::CiReadExchangeFailed(reason) => {
+            format!("this CI job's OIDC token couldn't be exchanged for a read token: {reason}")
+        }
         LpmError::Registry(message)
         | LpmError::PublicationUnavailable(message)
         | LpmError::PeerDependency(message)

@@ -307,9 +307,10 @@ fn validate_selected_dependency_skips(
     for skipped in tolerated {
         if skipped.reason.warns_about_auth() {
             tracing::warn!(
-                "optional dep {} skipped: requires LPM authentication \
-                 (run `lpm login` to install this package)",
+                "optional dep {} skipped: requires LPM authentication ({}); \
+                 run `lpm login` or set LPM_TOKEN to install this package",
                 skipped.local_name,
+                skipped.reason.detail(),
             );
         } else {
             tracing::debug!(

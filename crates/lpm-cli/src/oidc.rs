@@ -506,6 +506,9 @@ async fn resolve_read_jwt(
     sources: ReadSources,
 ) -> Result<ReadJwt, LpmError> {
     let any = sources == ReadSources::Any;
+    if !any && fixed_assertion_present() {
+        return Err(no_oidc_signal(false));
+    }
     let plain = |token| ReadJwt {
         token,
         read_policy_id: None,
@@ -767,23 +770,40 @@ pub async fn exchange_read_oidc_token(
 /// a job's fixed assertion: in GitHub Actions, or in a Vercel build with a
 /// read policy named.
 pub fn refused_read_exchange_available() -> bool {
-    github_runtime_signal_present()
-        || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some())
+    !fixed_assertion_present()
+        && (github_runtime_signal_present()
+            || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some()))
+}
+
+/// Whether the job hands LPM a fixed assertion of its own, which also opts
+/// it out of the GitHub Actions runtime fetch.
+fn fixed_assertion_present() -> bool {
+    nonblank_env("LPM_OIDC_TOKEN").is_some() || nonblank_env("LPM_GITLAB_OIDC_TOKEN").is_some()
 }
 
 /// The exchange a registry client runs for a read token from its own
 /// registry, over its own TLS settings: from any source when a caller asks
 /// up front, and only from one that mints a fresh assertion when a package
-/// read was refused.
-pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
-    std::sync::Arc::new(|client, purpose| {
+/// read was refused. A failure is also a warning outside `--json`, since a
+/// command may go on without the read that needed it, as it does for an
+/// optional dependency.
+pub fn package_read_exchange(json_output: bool) -> lpm_registry::CiReadExchange {
+    std::sync::Arc::new(move |client, purpose| {
         Box::pin(async move {
             let sources = match purpose {
                 lpm_registry::CiReadPurpose::RefusedRead => ReadSources::Fresh,
                 lpm_registry::CiReadPurpose::Upfront => ReadSources::Any,
             };
             let registry_url = client.base_url().to_owned();
-            let exchanged = exchange_read_oidc_token_from(&client, &registry_url, sources).await?;
+            let exchanged = exchange_read_oidc_token_from(&client, &registry_url, sources)
+                .await
+                .inspect_err(|error| {
+                    if !json_output {
+                        crate::output::warn(&format!(
+                            "this CI job's OIDC token couldn't be exchanged for a read token: {error}"
+                        ));
+                    }
+                })?;
             Ok(lpm_registry::CiReadToken {
                 token: exchanged.token,
                 expires_at: exchanged.expires_at.map(Into::into),
@@ -802,9 +822,10 @@ async fn exchange_read_oidc_token_from(
     let destination = reqwest::Url::parse(&url)
         .map_err(|error| LpmError::Config(format!("OIDC registry URL is invalid: {error}")))?;
     let jwt = resolve_read_jwt(&destination, sources).await?;
-    // A Vercel build's token goes over LPM's own TLS settings: a project's
-    // .npmrc, which a fork's preview build controls, mustn't loosen the
-    // request that carries it.
+    // A Vercel build's token, which can be exchanged for more until it
+    // expires, goes over LPM's own TLS settings: a project's .npmrc, which a
+    // fork's preview build controls, mustn't loosen the request that carries
+    // it. The read token it gets back is sent like any other credential.
     let builder = if jwt.read_policy_id.is_some() {
         let builder = lpm_http::client_builder();
         if destination
@@ -2022,6 +2043,36 @@ mod tests {
             assert!(!refused_read_exchange_available(), "{name}");
         }
         assert!(sent_bodies(&registry).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_s_own_assertion_keeps_refused_reads_off_the_github_runtime() {
+        let runtime = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": "gh-jwt" })),
+            )
+            .expect(0)
+            .mount(&runtime)
+            .await;
+        let runtime_url = format!("{}/token?api-version=2.0", runtime.uri());
+        let _env = scoped(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", &runtime_url),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-request-token"),
+            ("LPM_OIDC_TOKEN", "self-hosted-jwt"),
+        ]);
+
+        assert!(!refused_read_exchange_available());
+        let error = exchange_read_oidc_token_from(
+            &lpm_registry::RegistryClient::new(),
+            "http://127.0.0.1:1",
+            ReadSources::Fresh,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("no OIDC signal"), "{error}");
+        runtime.verify().await;
     }
 
     #[tokio::test]

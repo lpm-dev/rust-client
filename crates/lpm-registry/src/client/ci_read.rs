@@ -41,8 +41,9 @@ pub type CiReadExchange = Arc<
 >;
 
 /// The most exchanges one process makes: the first, and renewals of a token
-/// that expired or that the registry stopped taking. Vercel lets one
-/// deployment exchange 60 tokens an hour.
+/// that expired or that the registry stopped taking. LPM.dev takes 10
+/// exchanges a minute for one repository or Vercel project environment, and
+/// 60 an hour for one Vercel deployment, which a CI matrix shares.
 const MAX_EXCHANGES: u32 = 3;
 
 /// How long before its expiry a token is no longer sent, so a request can't
@@ -64,6 +65,8 @@ pub(super) struct CiReadCredential {
 #[derive(Default)]
 struct Held {
     token: Option<(SecretString, Option<SystemTime>)>,
+    /// Every token an exchange got, the current one included.
+    issued: Vec<SecretString>,
     exchanges: u32,
     failure: Option<String>,
 }
@@ -103,12 +106,13 @@ impl CiReadCredential {
         Some(token.expose_secret().to_owned())
     }
 
-    /// Whether `bearer` is the token this credential got, sendable or not.
-    pub(super) fn holds(&self, bearer: &str) -> bool {
+    /// Whether `bearer` is a token this credential got, now or before a
+    /// renewal, sendable or not.
+    pub(super) fn issued(&self, bearer: &str) -> bool {
         let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
-        held.token
-            .as_ref()
-            .is_some_and(|(token, _)| token.expose_secret() == bearer)
+        held.issued
+            .iter()
+            .any(|token| token.expose_secret() == bearer)
     }
 
     /// Why the last exchange failed, if it did.
@@ -167,6 +171,8 @@ impl CiReadCredential {
         let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
         match exchanged {
             Ok(exchanged) => {
+                held.issued
+                    .push(SecretString::from(exchanged.token.clone()));
                 held.token = Some((SecretString::from(exchanged.token), exchanged.expires_at));
                 true
             }

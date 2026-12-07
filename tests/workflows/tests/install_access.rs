@@ -407,4 +407,69 @@ async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
         stdout.contains("OIDC_READ_POLICY_DISABLED") && stdout.contains("Save it again"),
         "the JSON error must carry the exchange's reason: {stdout}"
     );
+    assert!(
+        stdout.contains(r#""error_code": "auth_required""#),
+        "a refused exchange stays an authentication error: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_in_github_actions_exchanges_over_the_npmrc_tls_of_its_registry() {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"gha-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+    let registry = MockRegistry::start().await;
+    let front = support::tls_front::TlsFront::start(&registry, project.home());
+    front.write_user_npmrc(project.home(), "");
+    let (metadata, tarball) = private_package(&registry);
+    only_for_the_exchanged_token(
+        &registry,
+        format!("/api/registry/{PRIVATE}"),
+        ResponseTemplate::new(200).set_body_json(front.advertise(&registry, metadata)),
+    )
+    .await;
+    only_for_the_exchanged_token(
+        &registry,
+        MockRegistry::tarball_path(PRIVATE, "1.0.0"),
+        tarball_answer(tarball),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({ "token": "gh-runtime-jwt" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "exchanged-read-token",
+            "expiresAt": "2030-01-01T00:00:00Z",
+        })))
+        .expect(1)
+        .mount(registry.server())
+        .await;
+    let runtime = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "value": "gh-runtime-jwt" })),
+        )
+        .mount(&runtime)
+        .await;
+
+    let output = lpm_with_registry(&project, &front.url)
+        .env(
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            format!("{}/token?api-version=2.0", runtime.uri()),
+        )
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-request-token")
+        .args(["info", PRIVATE, "--json"])
+        .output()
+        .expect("run lpm info in GitHub Actions");
+
+    assert!(
+        output.status.success(),
+        "a read through a registry only .npmrc's cafile trusts failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(PRIVATE));
 }
