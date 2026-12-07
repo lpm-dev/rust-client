@@ -321,10 +321,16 @@ pub(super) fn decode_registry_error(
                 status_phrase(status)
             ),
         },
-        _ => format!(
-            "{host} answered HTTP {status} {} without saying why.",
-            status_phrase(status)
-        ),
+        _ => match &code {
+            Some(code) => format!(
+                "{host} answered HTTP {status} {} with the code {code} and no message.",
+                status_phrase(status)
+            ),
+            None => format!(
+                "{host} answered HTTP {status} {} without saying why.",
+                status_phrase(status)
+            ),
+        },
     });
 
     RegistryHttpError {
@@ -659,6 +665,23 @@ mod tests {
         assert_eq!(
             answer.message,
             "npm.example.com answered HTTP 404 Not Found without saying why."
+        );
+    }
+
+    #[test]
+    fn names_the_code_of_an_answer_that_gave_only_a_code() {
+        let answer = decode_registry_error(
+            503,
+            &json(),
+            r#"{"error":"npm_firewall_kv_error","requestId":"r"}"#,
+            &lpm(),
+            NOTHING,
+        );
+        assert_eq!(answer.code.as_deref(), Some("npm_firewall_kv_error"));
+        assert!(!answer.message_from_registry);
+        assert_eq!(
+            answer.message,
+            "lpm.dev answered HTTP 503 Service Unavailable with the code npm_firewall_kv_error and no message."
         );
     }
 

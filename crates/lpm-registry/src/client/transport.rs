@@ -1054,7 +1054,7 @@ impl RegistryClient {
         failed: FailedAnswer,
     ) -> Result<Answered, LpmError>
     where
-        P: lpm_http::ReplayableHttpClientProvider<Error = LpmError> + Sync,
+        P: super::http::RetriedClientProvider,
     {
         let mut request = request;
         let routed_to_npm_transport = self.route_to_npm_transport(&mut request);
@@ -1065,6 +1065,7 @@ impl RegistryClient {
         let mut waited_long = false;
         let mut first_attempt_req = request.try_clone();
         let can_reselect_redirect_clients = first_attempt_req.is_some();
+        let attempts_use_provider = client_override.is_none() && can_reselect_redirect_clients;
 
         for attempt in 0..=MAX_RETRIES {
             tracing::event!(name: "request_attempt", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
@@ -1122,6 +1123,9 @@ impl RegistryClient {
                     }
                     let retried = matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
                         && attempt < MAX_RETRIES;
+                    if attempts_use_provider && matches!(status, 408 | 500 | 502 | 503 | 504) {
+                        provider.attempt_failed();
+                    }
                     let credentials = SentCredentials::of(request.headers());
                     let secrets = credentials.secrets();
                     let facts = AnswerFacts::from_headers(response.headers(), &secrets);
@@ -1201,6 +1205,9 @@ impl RegistryClient {
                     let error = LpmError::Network(lpm_http::error_chain(&error));
                     if permanent {
                         return Err(error);
+                    }
+                    if attempts_use_provider {
+                        provider.attempt_failed();
                     }
                     last_error = Some(error);
                     if attempt < MAX_RETRIES {

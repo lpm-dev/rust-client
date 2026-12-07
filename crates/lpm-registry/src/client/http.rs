@@ -10,7 +10,8 @@ pub(super) enum ClientPool {
     /// its flagged-package index per isolate and a connection keeps reaching
     /// the same isolate, so verdicts on one connection pay one cold index load
     /// per command, and no tarball stream holds back their small responses.
-    Firewall,
+    /// Carries the [`FirewallConnection`] generation the client is for.
+    Firewall(u64),
 }
 
 /// Lets an LPM Firewall warm-up open the connection verdict requests share.
@@ -18,10 +19,15 @@ pub(super) enum ClientPool {
 /// A request sent while the warm-up is still connecting would open a
 /// connection of its own and reach an isolate whose index is cold, so it waits
 /// for the warm-up's answer. Without a warm-up in flight nothing waits.
+///
+/// A connection that reached a failing server isolate keeps reaching it, so a
+/// failed answer retires the connection: the next request builds a client of
+/// its own, on a new connection.
 #[derive(Default)]
 pub(super) struct FirewallConnection {
     used: std::sync::atomic::AtomicBool,
     warming: tokio::sync::Mutex<()>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl FirewallConnection {
@@ -50,6 +56,58 @@ impl FirewallConnection {
     pub(super) fn try_warm(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.warming.try_lock().ok()?;
         (!self.used.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(guard)
+    }
+
+    /// The generation of the connection requests use now.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop using the connection of `generation` after a failed answer on it.
+    /// Requests that failed on one connection together retire it once.
+    pub(super) fn retire(&self, generation: u64) {
+        let _ = self.generation.compare_exchange(
+            generation,
+            generation.wrapping_add(1),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
+/// The client for one origin's LPM Firewall connection, built again for a
+/// newer [`FirewallConnection`] generation.
+#[derive(Default)]
+pub(super) struct FirewallClientSlot(std::sync::Mutex<Option<(u64, reqwest::Client)>>);
+
+impl FirewallClientSlot {
+    /// The client for `generation`, built by `build` unless the slot already
+    /// holds one at least that new.
+    pub(super) fn get_or_build(
+        &self,
+        generation: u64,
+        build: impl FnOnce() -> reqwest::Client,
+    ) -> reqwest::Client {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((built_for, client)) if *built_for >= generation => client.clone(),
+            _ => {
+                let client = build();
+                *slot = Some((generation, client.clone()));
+                client
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_built(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -437,9 +495,17 @@ impl HttpClients {
     }
 
     /// Resolve the redirect-disabled client that carries every LPM Firewall
-    /// verdict request to `url`'s origin over one connection.
-    pub(super) async fn for_firewall_url(&self, url: &str) -> Result<reqwest::Client, LpmError> {
-        self.for_url_pool(url, ClientPool::Firewall).await
+    /// verdict request to `url`'s origin over one connection, with the
+    /// generation of that connection.
+    pub(super) async fn for_firewall_url(
+        &self,
+        url: &str,
+    ) -> Result<(reqwest::Client, u64), LpmError> {
+        let generation = self.firewall_connection.generation();
+        let client = self
+            .for_url_pool(url, ClientPool::Firewall(generation))
+            .await?;
+        Ok((client, generation))
     }
 
     async fn for_url_pool(&self, url: &str, pool: ClientPool) -> Result<reqwest::Client, LpmError> {
@@ -767,18 +833,52 @@ impl lpm_http::ReplayableHttpClientProvider for PolicyMetadataClientProvider<'_>
     }
 }
 
-pub(super) struct FirewallClientProvider<'a>(pub(super) &'a HttpClients);
+/// Hands out LPM Firewall's connection and retires it once an attempt fails
+/// on it.
+pub(super) struct FirewallClientProvider<'a> {
+    http: &'a HttpClients,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl<'a> FirewallClientProvider<'a> {
+    pub(super) fn new(http: &'a HttpClients) -> Self {
+        Self {
+            http,
+            generation: std::sync::atomic::AtomicU64::new(http.firewall_connection.generation()),
+        }
+    }
+}
 
 impl lpm_http::ReplayableHttpClientProvider for FirewallClientProvider<'_> {
     type Error = LpmError;
 
-    fn client_for_url(
-        &self,
-        url: &reqwest::Url,
-    ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
-        self.0.for_firewall_url(url.as_str())
+    async fn client_for_url(&self, url: &reqwest::Url) -> Result<reqwest::Client, Self::Error> {
+        let (client, generation) = self.http.for_firewall_url(url.as_str()).await?;
+        self.generation
+            .store(generation, std::sync::atomic::Ordering::Release);
+        Ok(client)
     }
 }
+
+impl RetriedClientProvider for FirewallClientProvider<'_> {
+    fn attempt_failed(&self) {
+        self.http
+            .firewall_connection
+            .retire(self.generation.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
+/// A client provider the retry loop tells when an attempt failed with a
+/// network error or a server error it retries.
+pub(super) trait RetriedClientProvider:
+    lpm_http::ReplayableHttpClientProvider<Error = LpmError> + Sync
+{
+    fn attempt_failed(&self) {}
+}
+
+impl RetriedClientProvider for HttpClients {}
+
+impl RetriedClientProvider for PolicyMetadataClientProvider<'_> {}
 
 pub(super) struct TransferClientProvider<'a>(pub(super) &'a HttpClients);
 
