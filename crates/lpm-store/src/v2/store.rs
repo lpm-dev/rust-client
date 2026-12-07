@@ -567,6 +567,14 @@ pub struct LinkEntryTimings {
     pub sidecar_ms: u128,
     pub rename_ms: u128,
     pub collision_recovery_ms: u128,
+    /// Waiting for another populate of the same entry to release its build
+    /// lock.
+    pub build_lock_wait_ns: u128,
+    /// Waiting for a slot among the volume's concurrent populate writers.
+    pub populate_gate_wait_ns: u128,
+    /// Holding a populate writer slot, from admission through the final
+    /// rename.
+    pub populate_ns: u128,
 }
 
 /// I/O front-end for the v2 store.
@@ -2543,7 +2551,9 @@ impl Store {
             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
         }
 
+        let build_lock_wait_start = std::time::Instant::now();
         let _entry_lock = self.acquire_build_entry_lock(&graph_key.digest_hex())?;
+        timings.build_lock_wait_ns = build_lock_wait_start.elapsed().as_nanos();
 
         // Mirrors the v1 store's "incomplete-on-disk → remove and
         // re-populate" recovery (lib.rs:303-315). Without it, a crash
@@ -2587,12 +2597,15 @@ impl Store {
             })?;
         }
 
+        let populate_gate_wait_start = std::time::Instant::now();
         #[cfg(target_os = "macos")]
         let _volume_populate_permit = acquire_volume_populate_permit();
         #[cfg(target_os = "linux")]
         let _volume_populate_permit = self
             .needs_linux_populate_cap()
             .then(acquire_volume_populate_permit);
+        timings.populate_gate_wait_ns = populate_gate_wait_start.elapsed().as_nanos();
+        let populate_start = std::time::Instant::now();
         let materialize_dir = self
             .file_cas
             .as_ref()
@@ -2675,6 +2688,7 @@ impl Store {
         let rename_start = std::time::Instant::now();
         let rename_result = std::fs::rename(&tmp_dir, &final_dir);
         timings.rename_ms = rename_start.elapsed().as_millis();
+        timings.populate_ns = populate_start.elapsed().as_nanos();
         match rename_result {
             Ok(()) => Ok(LinkEntry {
                 link_dir: final_dir,

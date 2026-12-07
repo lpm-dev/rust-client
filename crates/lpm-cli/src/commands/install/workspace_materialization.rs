@@ -253,6 +253,7 @@ pub(super) struct LinkMaterialization {
     pub(super) freshly_populated: bool,
     pub(super) ms: u128,
     pub(super) timings: lpm_store::v2::LinkEntryTimings,
+    pub(super) waits: super::timing::LinkTaskWaits,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -969,18 +970,26 @@ impl WorkspaceMaterializationCoordinator {
                             "virtual-store link semaphore closed".to_string(),
                         ))
                     })?;
+                    let permit_ns = started.elapsed().as_nanos();
                     tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
                     let worker_span = tracing::Span::current();
                     tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    let enqueued = std::time::Instant::now();
                     tokio::task::spawn_blocking(move || {
                         let _entered = worker_span.enter();
                         tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                        let waits = super::timing::LinkTaskWaits {
+                            permit_ns,
+                            blocking_queue_ns: enqueued.elapsed().as_nanos(),
+                            batch_queue_ns: 0,
+                        };
                         let result = lpm_linker::v2::link_v2_one_with_timings(&plan, &target, &store).map(
                             |(materialized, freshly_populated, timings)| LinkMaterialization {
                                 materialized,
                                 freshly_populated,
                                 ms: started.elapsed().as_millis(),
                                 timings,
+                                waits,
                             },
                         );
                         tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
@@ -1049,6 +1058,7 @@ impl WorkspaceMaterializationCoordinator {
             let mut work_iter = work_items.into_iter();
             let seeded: Vec<_> = work_iter.by_ref().take(worker_count).collect();
             let work_queue = Arc::new(StdMutex::new(work_iter));
+            let dispatched_at = std::time::Instant::now();
             for (first_target, first_operation) in seeded {
                 let work_queue = Arc::clone(&work_queue);
                 let semaphore = Arc::clone(&self.v2_link_task_semaphore);
@@ -1115,6 +1125,12 @@ impl WorkspaceMaterializationCoordinator {
                                     .next()
                             }) {
                                 let started = std::time::Instant::now();
+                                let waits = super::timing::LinkTaskWaits {
+                                    batch_queue_ns: started
+                                        .duration_since(dispatched_at)
+                                        .as_nanos(),
+                                    ..super::timing::LinkTaskWaits::default()
+                                };
                                 let result = lpm_linker::v2::link_v2_one_with_timings(
                                     &plan, &target, &store,
                                 )
@@ -1124,6 +1140,7 @@ impl WorkspaceMaterializationCoordinator {
                                         freshly_populated,
                                         ms: started.elapsed().as_millis(),
                                         timings,
+                                        waits,
                                     }
                                 })
                                 .map_err(SharedMaterializationError::from);
