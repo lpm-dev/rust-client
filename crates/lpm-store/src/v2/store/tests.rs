@@ -1571,6 +1571,176 @@ fn populate_link_entry_copies_bytes_without_sharing_object_inode() {
     );
 }
 
+#[cfg(unix)]
+fn precopied_store(dir: &Path, name: &str) -> (Store, PathBuf, String) {
+    let store = Store::at(dir).with_link_preclones_on_any_volume();
+    store.start_link_preclones().unwrap();
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\"}}").as_bytes(),
+        ),
+        ("index.js", b"module.exports = 'precopied';"),
+    ]);
+    let (object_dir, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+    store
+        .link_preclones()
+        .expect("copying started")
+        .wait_until_ready(&object_dir);
+    (store, object_dir, sri)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_entry_that_takes_a_copy_made_at_publish_reports_it_and_keeps_its_own_inodes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "precopied");
+    let request = || LinkEntryRequest {
+        graph_key: arc_key("precopied", "1.0.0"),
+        source_sri: sri.clone(),
+        object_dir: object_dir.clone(),
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    };
+
+    let entry = store.populate_link_entry(request()).unwrap();
+
+    assert!(entry.freshly_populated);
+    assert!(
+        entry.timings.adopted_preclone,
+        "the entry reports that it took the copy made at publish"
+    );
+    let linked = entry.link_dir.join("node_modules/precopied/index.js");
+    assert_eq!(
+        std::fs::read(&linked).unwrap(),
+        b"module.exports = 'precopied';"
+    );
+    assert_ne!(
+        std::fs::metadata(&linked).unwrap().ino(),
+        std::fs::metadata(object_dir.join("index.js"))
+            .unwrap()
+            .ino(),
+        "an adopted copy never shares inodes with the object"
+    );
+    let reused = store.populate_link_entry(request()).unwrap();
+    assert!(
+        !reused.freshly_populated,
+        "the snapshot written from the copy's digests still matches the published entry"
+    );
+    store.finish_link_preclones();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scoped_package_entry_takes_its_copy_and_is_reused_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "@scope/precopied");
+    let request = || LinkEntryRequest {
+        graph_key: arc_key("@scope/precopied", "1.0.0"),
+        source_sri: sri.clone(),
+        object_dir: object_dir.clone(),
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    };
+
+    let entry = store.populate_link_entry(request()).unwrap();
+
+    assert!(entry.timings.adopted_preclone);
+    assert_eq!(
+        std::fs::read(
+            entry
+                .link_dir
+                .join("node_modules/@scope/precopied/index.js")
+        )
+        .unwrap(),
+        b"module.exports = 'precopied';"
+    );
+    assert!(
+        !store
+            .populate_link_entry(request())
+            .unwrap()
+            .freshly_populated
+    );
+    store.finish_link_preclones();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_source_object_never_takes_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "local-precopied");
+    let sentinel = local_source_sentinel_path(&object_dir).unwrap();
+    std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    std::fs::write(sentinel, b"").unwrap();
+
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: arc_key("local-precopied", "1.0.0"),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    assert!(
+        !entry.timings.adopted_preclone,
+        "a local source changes under one integrity, so it is copied when linked"
+    );
+    store.finish_link_preclones();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cas_backed_store_copies_nothing_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_v3(dir.path()).with_link_preclones_on_any_volume();
+
+    store.start_link_preclones().unwrap();
+
+    assert!(store.link_preclones().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_removes_copies_an_interrupted_install_left_once_it_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let left = store
+        .paths()
+        .root()
+        .join("link-staging/install.tmp.00000000000000c1");
+    std::fs::create_dir_all(left.join("0")).unwrap();
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"sweeps\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"module.exports = 'sweeps';"),
+    ]);
+
+    store.extract_object_from_bytes(&tarball, None).unwrap();
+
+    assert!(!left.exists(), "the copies are set aside at once");
+    let staging = store.paths().root().join("link-staging");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read_dir(&staging).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("trash.")
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the set-aside copies are removed in the background"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn populate_link_entry_rebuilds_stale_existing_entry() {
     let dir = tempfile::tempdir().unwrap();

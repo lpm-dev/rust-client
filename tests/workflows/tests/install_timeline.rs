@@ -40,7 +40,7 @@ fn assert_link_materialization_timeline(records: &[serde_json::Value]) {
     let materialize = records
         .iter()
         .find(|record| record["name"] == "link_materialize" && record["parent"] == link["id"])
-        .expect("materialization must expose its wall-time span");
+        .unwrap_or_else(|| adopted_copy_materialization(records, link));
     assert!(
         records
             .iter()
@@ -55,6 +55,137 @@ fn assert_link_materialization_timeline(records: &[serde_json::Value]) {
         assert!(records.iter().any(|record| record["name"] == "clone_result"
             && record["parent"] == clone["id"]
             && record["fields"]["success"].as_u64().is_some()));
+    }
+}
+
+/// An entry that took a copy made when its object was published has no
+/// materialization of its own; the copy's span, found by the sequence its
+/// queueing, copying and adoption share, carries it.
+fn adopted_copy_materialization<'a>(
+    records: &'a [serde_json::Value],
+    link: &serde_json::Value,
+) -> &'a serde_json::Value {
+    let adopt = records
+        .iter()
+        .find(|record| record["name"] == "link_preclone_adopt" && record["parent"] == link["id"])
+        .expect("materialization must expose its wall-time span, or the copy the entry took");
+    assert!(
+        records.iter().any(|record| record["name"] == "adopt_result"
+            && record["parent"] == adopt["id"]
+            && record["fields"]["success"] == 1),
+        "an entry without its own materialization took its copy"
+    );
+    let sequence = &adopt["fields"]["sequence"];
+    assert!(sequence.is_u64(), "adoption names its copy: {adopt}");
+    let spans: std::collections::HashMap<u64, &serde_json::Value> = records
+        .iter()
+        .filter(|record| record["kind"] == "span_open")
+        .map(|record| (record["id"].as_u64().unwrap(), record))
+        .collect();
+    let queued = records
+        .iter()
+        .find(|record| {
+            record["name"] == "link_preclone_queued" && record["fields"]["sequence"] == *sequence
+        })
+        .expect("the copy's queueing is on the timeline");
+    let publish = spans[&queued["parent"].as_u64().expect("queued under a span")];
+    assert_eq!(
+        publish["name"], "publish_object",
+        "a copy is queued by the publish of its object"
+    );
+    let copy = spans
+        .values()
+        .find(|span| span["name"] == "link_preclone" && span["fields"]["sequence"] == *sequence)
+        .expect("the copy is on the timeline");
+    records
+        .iter()
+        .find(|record| record["name"] == "link_materialize" && record["parent"] == copy["id"])
+        .expect("the copy exposes its materialization")
+}
+
+/// Objects are copied early only on APFS and native btrfs; the fixture's
+/// temporary directories are on APFS on macOS hosts.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_link_entry_that_takes_a_copy_made_while_resolving_traces_it_to_its_publish() {
+    let FetchFixtureRun { stdout, records } = run_fetch_fixture("normal").await;
+    let spans: std::collections::HashMap<u64, &serde_json::Value> = records
+        .iter()
+        .filter(|record| record["kind"] == "span_open")
+        .map(|record| (record["id"].as_u64().unwrap(), record))
+        .collect();
+    let closed_at: std::collections::HashMap<u64, u64> = records
+        .iter()
+        .filter(|record| record["kind"] == "span_close")
+        .map(|record| {
+            (
+                record["id"].as_u64().unwrap(),
+                record["at_us"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let adopted: Vec<&serde_json::Value> = spans
+        .values()
+        .copied()
+        .filter(|span| {
+            span["name"] == "link_preclone_adopt"
+                && records.iter().any(|record| {
+                    record["name"] == "adopt_result"
+                        && record["parent"] == span["id"]
+                        && record["fields"]["success"] == 1
+                })
+        })
+        .collect();
+    assert_eq!(
+        stdout["timing"]["detail"]["link"]["v2_one"]["preclone_adopted_count"],
+        adopted.len(),
+        "the JSON report counts every entry published from a copy"
+    );
+    for adopt in &adopted {
+        let link = spans[&adopt["parent"].as_u64().expect("adoption is under a span")];
+        assert_eq!(link["name"], "link_one");
+        adopted_copy_materialization(&records, link);
+    }
+    assert!(
+        records
+            .iter()
+            .any(|record| record["name"] == "link_preclone_queued"),
+        "objects published while the install resolves are queued for copying"
+    );
+    // On a busy machine every fetch can land after resolution, leaving no
+    // copy ready in time; any copy that succeeded before linking began must
+    // have been taken by its entry.
+    let copied = |copy: &serde_json::Value| {
+        records.iter().any(|record| {
+            record["name"] == "copy_result"
+                && record["parent"] == copy["id"]
+                && record["fields"]["success"] == 1
+        })
+    };
+    let first_link = spans
+        .values()
+        .filter(|span| span["name"] == "link_one")
+        .map(|span| span["at_us"].as_u64().unwrap())
+        .min()
+        .expect("the install links its packages");
+    let adopted_sequences: std::collections::HashSet<u64> = adopted
+        .iter()
+        .map(|adopt| adopt["fields"]["sequence"].as_u64().unwrap())
+        .collect();
+    for copy in spans
+        .values()
+        .filter(|span| span["name"] == "link_preclone")
+    {
+        if copied(copy)
+            && closed_at
+                .get(&copy["id"].as_u64().unwrap())
+                .is_some_and(|closed| *closed < first_link)
+        {
+            assert!(
+                adopted_sequences.contains(&copy["fields"]["sequence"].as_u64().unwrap()),
+                "a copy ready before linking began is taken by its entry: {copy}"
+            );
+        }
     }
 }
 
@@ -343,7 +474,12 @@ async fn metadata_timeline_correlates_retries_blocking_parse_and_ordered_commit(
     }
 }
 
-async fn assert_install_fetch_ancestry(route: &str) {
+struct FetchFixtureRun {
+    stdout: serde_json::Value,
+    records: Vec<serde_json::Value>,
+}
+
+async fn run_fetch_fixture(route: &str) -> FetchFixtureRun {
     let workspace = route == "workspace";
     let policy = matches!(route, "policy" | "policy-foreground");
     use wiremock::{
@@ -451,9 +587,21 @@ async fn assert_install_fetch_ancestry(route: &str) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let files = artifacts(&directory);
+    let mut files = artifacts(&directory);
     assert_eq!(files.len(), 1);
-    let records = files[0]["records"].as_array().unwrap();
+    let serde_json::Value::Array(records) = files.remove(0)["records"].take() else {
+        panic!("the timeline artifact lists its records");
+    };
+    FetchFixtureRun {
+        stdout: serde_json::from_slice(&output.stdout).unwrap(),
+        records,
+    }
+}
+
+async fn assert_install_fetch_ancestry(route: &str) {
+    let policy = matches!(route, "policy" | "policy-foreground");
+    let FetchFixtureRun { stdout, records } = run_fetch_fixture(route).await;
+    let records = records.as_slice();
     if route == "ready-files" {
         assert!(
             records
@@ -481,7 +629,6 @@ async fn assert_install_fetch_ancestry(route: &str) {
         .map(|r| (r["id"].as_u64().unwrap(), r))
         .collect();
     if policy {
-        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(stdout["timing"]["policy_extensions"]["ran_count"], 1);
         assert!(!spans.values().any(|r| r["name"] == "speculative_tarball"));
         assert_eq!(

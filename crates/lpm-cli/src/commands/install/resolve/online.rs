@@ -668,6 +668,15 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             } else {
                                 None
                             };
+                            // Objects fetched while resolution runs are stored long
+                            // before their link entries; copying them now keeps that
+                            // copy out of the link phase.
+                            if fetch_overlap_join.is_some()
+                                && let Some(store) = store_v2_handle.as_ref()
+                                && let Err(error) = store.start_link_preclones()
+                            {
+                                tracing::debug!("link entry preclones unavailable: {error}");
+                            }
                             // The selected versions' channel stays open until the
                             // outcome is known, and a failed resolution stops the
                             // gate before it closes: the guard drops first.

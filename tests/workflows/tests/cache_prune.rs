@@ -529,6 +529,46 @@ fn prune_back_to_back_apply_invocations_release_the_store_lock() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn prune_apply_removes_link_copies_an_interrupted_install_left_and_keeps_a_running_installs() {
+    let project = TempProject::empty(r#"{"name":"prune-link-staging","version":"1.0.0"}"#);
+    let store = lpm_store::v2::Store::from_lpm_root_for_version(
+        &prune_root(&project),
+        lpm_store::StoreVersion::V2,
+    );
+    let staging = store.paths().root().join("link-staging");
+    let abandoned = staging.join("install.tmp.00000000000000b1");
+    std::fs::create_dir_all(abandoned.join("0/lib")).unwrap();
+    std::fs::write(abandoned.join("0/lib/index.js"), b"copied").unwrap();
+    let running = staging.join("install.tmp.00000000000000b2");
+    std::fs::create_dir_all(running.join("0")).unwrap();
+    let _running_lock = lpm_common::acquire_single_file_exclusive_lock(
+        staging.join("install.tmp.00000000000000b2.lock"),
+    )
+    .unwrap();
+
+    let output = lpm_v2(&project)
+        .args(["cache", "prune", "--apply", "--json"])
+        .output()
+        .expect("failed to run lpm cache prune --apply");
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        !abandoned.exists(),
+        "copies whose install no longer holds their lock are removed"
+    );
+    assert!(
+        running.join("0").exists(),
+        "copies an install still holds are kept"
+    );
+}
+
 fn prune_root(project: &TempProject) -> lpm_common::LpmRoot {
     lpm_common::LpmRoot::from_dir(project.home().join(".lpm"))
 }
@@ -998,6 +1038,32 @@ fn prune_rejects_nested_cas_redirection_before_mutating_other_stores() {
     );
     assert!(blob.is_file());
     assert!(!output.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_rejects_a_redirected_link_staging_dir_before_deleting_anything() {
+    let project = TempProject::empty(r#"{"name":"prune-staging","version":"1.0.0"}"#);
+    let root = prune_root(&project);
+    let store = lpm_store::v2::Store::from_lpm_root(&root);
+    let key = seed_prune_package(&store, "v2-orphan", Vec::new());
+    let outside = project.path().join("outside");
+    let copies = outside.join("install.tmp.elsewhere/0");
+    std::fs::create_dir_all(&copies).unwrap();
+    std::os::unix::fs::symlink(&outside, store.paths().root().join("link-staging")).unwrap();
+
+    let output = lpm(&project)
+        .args(["cache", "prune", "--apply", "--json", "--project"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        store.paths().link_dir(&key).is_dir(),
+        "a redirected staging dir stops prune before any deletion"
+    );
+    assert!(copies.is_dir(), "nothing behind the link is touched");
 }
 
 #[cfg(unix)]

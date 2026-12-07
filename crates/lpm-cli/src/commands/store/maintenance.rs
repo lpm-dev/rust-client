@@ -81,6 +81,7 @@ pub(super) fn verify_roots(root: &Path) -> Result<(), LpmError> {
         "v3",
         "v2/links",
         "v2/objects",
+        "v2/link-staging",
         "v3/links",
         "v3/objects",
         "v3/blobs/blake3",
