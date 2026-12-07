@@ -673,6 +673,51 @@ async fn publish_in_a_vercel_build_uses_its_token_and_never_asks_vercel() {
 }
 
 #[tokio::test]
+async fn publish_in_a_vercel_build_without_a_token_never_exchanges_or_asks_vercel() {
+    let mock = MockRegistry::start().await;
+    mock.with_publish_endpoint().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+    let vercel = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&vercel)
+        .await;
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.vercel-no-token","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("CI", "1")
+        .env("VERCEL", "1")
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env(
+            "LPM_OIDC_READ_POLICY_ID",
+            "0b9f6c1e-3d2a-4c8b-9e7f-5a6b7c8d9e0f",
+        )
+        .args(["publish", "--yes", "--lpm"])
+        .output()
+        .expect("run publish");
+
+    assert!(
+        !output.status.success(),
+        "publish without a credential must fail: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    vercel.verify().await;
+}
+
+#[tokio::test]
 async fn publish_refuses_a_tarball_too_large_inline_for_an_lpm_dev_registry_without_uploads() {
     // 80 MiB of tarball is 107 MiB in base64, past what a request takes.
     let mock = MockRegistry::start().await;

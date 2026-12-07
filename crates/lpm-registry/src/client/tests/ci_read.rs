@@ -5,42 +5,64 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PRIVATE: &str = "@lpm.dev/acme.secret";
+const OTHER_PRIVATE: &str = "@lpm.dev/acme.other";
 
-/// An exchange that counts its calls and answers `answer`.
+/// What a counting exchange answers on its `n`th call (from 0).
+type Answer = fn(usize) -> Result<CiReadToken, &'static str>;
+
+/// An exchange that counts its calls, records each purpose, yields before
+/// answering so concurrent callers really overlap, and answers `answer`.
 fn counting_exchange(
-    answer: Result<&'static str, &'static str>,
-) -> (CiReadExchange, Arc<AtomicUsize>) {
+    answer: Answer,
+) -> (
+    CiReadExchange,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<CiReadPurpose>>>,
+) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let exchange: CiReadExchange = Arc::new(move || {
-        counted.fetch_add(1, Ordering::SeqCst);
+    let purposes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (counted, recorded) = (Arc::clone(&calls), Arc::clone(&purposes));
+    let exchange: CiReadExchange = Arc::new(move |_client, purpose| {
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        recorded.lock().unwrap().push(purpose);
         Box::pin(async move {
-            answer
-                .map(ToOwned::to_owned)
-                .map_err(|reason| LpmError::Registry(reason.to_owned()))
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            answer(call).map_err(|reason| LpmError::Registry(reason.to_owned()))
         })
     });
-    (exchange, calls)
+    (exchange, calls, purposes)
 }
 
-/// A registry that shows `PRIVATE` only to the bearer `ci-read-token`.
-async fn registry_hiding_the_package() -> MockServer {
+fn token(value: &str) -> CiReadToken {
+    CiReadToken {
+        token: value.to_owned(),
+        expires_at: None,
+    }
+}
+
+/// A registry that answers an anonymous read of each of `names` with 401
+/// AUTH_REQUIRED, as lpm.dev does, and shows it to the bearer
+/// `ci-read-token`.
+async fn registry_hiding(names: &[&str]) -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/registry/{PRIVATE}")))
-        .and(header("authorization", "Bearer ci-read-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(test_metadata_json(PRIVATE)))
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/registry/{PRIVATE}")))
-        .respond_with(
-            ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "Not found" })),
-        )
-        .with_priority(2)
-        .mount(&server)
-        .await;
+    for name in names {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/registry/{name}")))
+            .and(header("authorization", "Bearer ci-read-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(test_metadata_json(name)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/registry/{name}")))
+            .respond_with(ResponseTemplate::new(401).set_body_json(
+                serde_json::json!({ "error": "Authentication required", "code": "AUTH_REQUIRED" }),
+            ))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+    }
     server
 }
 
@@ -48,22 +70,27 @@ fn client_for(server: &MockServer) -> RegistryClient {
     RegistryClient::new().with_base_url(server.uri())
 }
 
-#[tokio::test]
-async fn a_private_package_refused_without_a_credential_is_read_with_one_exchanged_token() {
-    let server = registry_hiding_the_package().await;
-    let (exchange, calls) = counting_exchange(Ok("ci-read-token"));
-    let client = client_for(&server).with_ci_read_exchange(exchange);
-    let name = PackageName::parse(PRIVATE).unwrap();
+fn package(name: &str) -> PackageName {
+    PackageName::parse(name).unwrap()
+}
 
+#[tokio::test]
+async fn concurrent_reads_refused_without_a_credential_share_one_exchanged_token() {
+    let server = registry_hiding(&[PRIVATE, OTHER_PRIVATE]).await;
+    let (exchange, calls, purposes) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
     let clone = client.clone_with_config();
+
+    let (private, other) = (package(PRIVATE), package(OTHER_PRIVATE));
     let (first, second) = tokio::join!(
-        client.get_package_metadata(&name),
-        clone.get_package_metadata(&name),
+        client.get_package_metadata(&private),
+        clone.get_package_metadata(&other),
     );
 
     assert_eq!(first.unwrap().name, PRIVATE);
-    assert_eq!(second.unwrap().name, PRIVATE);
+    assert_eq!(second.unwrap().name, OTHER_PRIVATE);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*purposes.lock().unwrap(), [CiReadPurpose::RefusedRead]);
 }
 
 #[tokio::test]
@@ -76,11 +103,11 @@ async fn a_public_package_is_read_without_an_exchange() {
         )
         .mount(&server)
         .await;
-    let (exchange, calls) = counting_exchange(Ok("ci-read-token"));
-    let client = client_for(&server).with_ci_read_exchange(exchange);
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
 
     client
-        .get_package_metadata(&PackageName::parse("@lpm.dev/acme.public").unwrap())
+        .get_package_metadata(&package("@lpm.dev/acme.public"))
         .await
         .unwrap();
 
@@ -88,15 +115,21 @@ async fn a_public_package_is_read_without_an_exchange() {
 }
 
 #[tokio::test]
-async fn a_failed_exchange_leaves_the_refusal_as_it_was_and_is_not_tried_again() {
-    let server = registry_hiding_the_package().await;
-    let (exchange, calls) = counting_exchange(Err("no read policy"));
-    let client = client_for(&server).with_ci_read_exchange(exchange);
-    let name = PackageName::parse(PRIVATE).unwrap();
+async fn a_failed_exchange_says_why_and_is_not_tried_again() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, calls, _) =
+        counting_exchange(|_| Err("OIDC_READ_POLICY_DISABLED: the read policy is turned off"));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
 
     for _ in 0..2 {
-        let error = client.get_package_metadata(&name).await.unwrap_err();
-        assert!(error.is_not_found(), "{error:?}");
+        let error = client
+            .get_package_metadata(&package(PRIVATE))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, LpmError::Oidc(ref message) if message.contains("the read policy is turned off")),
+            "{error:?}"
+        );
     }
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -104,28 +137,144 @@ async fn a_failed_exchange_leaves_the_refusal_as_it_was_and_is_not_tried_again()
 
 #[tokio::test]
 async fn a_credential_the_registry_refuses_is_never_swapped_for_an_exchanged_one() {
-    let server = registry_hiding_the_package().await;
-    let (exchange, calls) = counting_exchange(Ok("ci-read-token"));
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
     let client = client_for(&server)
         .with_token("user-token")
-        .with_ci_read_exchange(exchange);
+        .with_ci_read_exchange(exchange, true);
 
-    let error = client
-        .get_package_metadata(&PackageName::parse(PRIVATE).unwrap())
+    client
+        .get_package_metadata(&package(PRIVATE))
         .await
         .unwrap_err();
 
-    assert!(error.is_not_found(), "{error:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn the_exchanged_token_goes_only_to_the_registry_it_came_from() {
-    let server = registry_hiding_the_package().await;
-    let (exchange, _) = counting_exchange(Ok("ci-read-token"));
-    let client = client_for(&server).with_ci_read_exchange(exchange);
+async fn a_refused_read_exchanges_nothing_when_only_up_front_exchanges_are_allowed() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, calls, purposes) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, false);
+
     client
-        .get_package_metadata(&PackageName::parse(PRIVATE).unwrap())
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
+    assert_eq!(*purposes.lock().unwrap(), [CiReadPurpose::Upfront]);
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_up_front_exchange_that_fails_is_the_error() {
+    let (exchange, _, _) = counting_exchange(|_| Err("OIDC_ACCOUNT_NOT_LINKED"));
+    let client = RegistryClient::new()
+        .with_base_url("http://127.0.0.1:1")
+        .with_ci_read_exchange(exchange, true);
+
+    let error = client.obtain_ci_read_token_for_reads().await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("OIDC_ACCOUNT_NOT_LINKED"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_expires_too_soon_to_use_is_reported() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, _, _) = counting_exchange(|_| {
+        Ok(CiReadToken {
+            token: "ci-read-token".into(),
+            expires_at: Some(std::time::SystemTime::now()),
+        })
+    });
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    let error = client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("expires within a minute"),
+        "{error}"
+    );
+    assert_eq!(
+        client.current_bearer(AuthPosture::AuthRequired).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_token_the_registry_stops_taking_is_renewed_on_the_next_refused_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .and(header("authorization", "Bearer ci-read-token-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(test_metadata_json(PRIVATE)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            serde_json::json!({ "error": "Authentication required", "code": "AUTH_REQUIRED" }),
+        ))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) =
+        counting_exchange(|call| Ok(token(&format!("ci-read-token-{call}"))));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+    let renewed = client.get_package_metadata(&package(PRIVATE)).await;
+
+    assert_eq!(renewed.unwrap().name, PRIVATE);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_token_the_registry_stops_taking_is_renewed_at_most_up_to_the_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            serde_json::json!({ "error": "Authentication required", "code": "AUTH_REQUIRED" }),
+        ))
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) =
+        counting_exchange(|call| Ok(token(&format!("ci-read-token-{call}"))));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    for _ in 0..5 {
+        client
+            .get_package_metadata(&package(PRIVATE))
+            .await
+            .unwrap_err();
+    }
+
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn the_exchanged_token_goes_only_to_the_registry_it_came_from() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, _, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    client
+        .get_package_metadata(&package(PRIVATE))
         .await
         .unwrap();
 
@@ -148,4 +297,72 @@ async fn the_exchanged_token_goes_only_to_the_registry_it_came_from() {
         client.current_bearer(AuthPosture::SessionRequired).unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn an_empty_exchanged_token_counts_as_a_failure() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, _, _) = counting_exchange(|_| Ok(token("")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        client.current_bearer(AuthPosture::AuthRequired).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_batch_that_leaves_out_a_private_package_is_asked_again_after_one_exchange() {
+    let server = MockServer::start().await;
+    let line = serde_json::json!({
+        "name": PRIVATE,
+        "metadata": serde_json::from_str::<serde_json::Value>(&test_metadata_json(PRIVATE)).unwrap(),
+    })
+    .to_string();
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .and(header("authorization", "Bearer ci-read-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(format!("{line}\n"), "application/x-ndjson"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("", "application/x-ndjson"))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+
+    let metadata = client.batch_metadata(&[PRIVATE.to_owned()]).await.unwrap();
+
+    assert_eq!(metadata[PRIVATE].name, PRIVATE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_exchanged_token_never_counts_as_the_client_s_own_bearer() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap();
+
+    assert!(
+        !client
+            .has_bearer_for_posture(AuthPosture::AuthRequired)
+            .unwrap()
+    );
+    assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

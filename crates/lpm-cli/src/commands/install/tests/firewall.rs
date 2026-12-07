@@ -200,6 +200,7 @@ async fn enforce_firewall_preflight_exchanges_ci_oidc_token_when_no_bearer_exist
     let _env = crate::test_env::ScopedEnv::update([
         ("LPM_OIDC_TOKEN", Some(OsString::from("ci-oidc-jwt"))),
         ("LPM_GITLAB_OIDC_TOKEN", None),
+        ("LPM_OIDC_READ_POLICY_ID", None),
         ("ACTIONS_ID_TOKEN_REQUEST_URL", None),
         ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", None),
         ("LPM_TOKEN", None),
@@ -207,8 +208,7 @@ async fn enforce_firewall_preflight_exchanges_ci_oidc_token_when_no_bearer_exist
     let server = MockServer::start().await;
     let client = {
         let base = lpm_registry::RegistryClient::new().with_base_url(server.uri());
-        let exchange = crate::oidc::package_read_exchange(&base, true);
-        Arc::new(base.with_ci_read_exchange(exchange))
+        Arc::new(base.with_ci_read_exchange(crate::oidc::package_read_exchange(), true))
     };
 
     Mock::given(method("POST"))
@@ -272,6 +272,7 @@ async fn enforce_firewall_preflight_prefers_existing_bearer_over_ci_oidc() {
     let _env = crate::test_env::ScopedEnv::update([
         ("LPM_OIDC_TOKEN", Some(OsString::from("ci-oidc-jwt"))),
         ("LPM_GITLAB_OIDC_TOKEN", None),
+        ("LPM_OIDC_READ_POLICY_ID", None),
         ("ACTIONS_ID_TOKEN_REQUEST_URL", None),
         ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", None),
         ("LPM_TOKEN", None),
@@ -280,8 +281,15 @@ async fn enforce_firewall_preflight_prefers_existing_bearer_over_ci_oidc() {
     let client = Arc::new(
         lpm_registry::RegistryClient::new()
             .with_base_url(server.uri())
-            .with_token("existing-firewall-token"),
+            .with_token("existing-firewall-token")
+            .with_ci_read_exchange(crate::oidc::package_read_exchange(), true),
     );
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
 
     Mock::given(method("POST"))
         .and(path("/api/registry/-/npm-firewall/verdicts"))
@@ -334,6 +342,7 @@ async fn chunked_enforce_firewall_preflight_exchanges_ci_oidc_token_once() {
     let _env = crate::test_env::ScopedEnv::update([
         ("LPM_OIDC_TOKEN", Some(OsString::from("ci-oidc-jwt"))),
         ("LPM_GITLAB_OIDC_TOKEN", None),
+        ("LPM_OIDC_READ_POLICY_ID", None),
         ("ACTIONS_ID_TOKEN_REQUEST_URL", None),
         ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", None),
         ("LPM_TOKEN", None),
@@ -341,8 +350,7 @@ async fn chunked_enforce_firewall_preflight_exchanges_ci_oidc_token_once() {
     let server = MockServer::start().await;
     let client = {
         let base = lpm_registry::RegistryClient::new().with_base_url(server.uri());
-        let exchange = crate::oidc::package_read_exchange(&base, true);
-        Arc::new(base.with_ci_read_exchange(exchange))
+        Arc::new(base.with_ci_read_exchange(crate::oidc::package_read_exchange(), true))
     };
 
     Mock::given(method("POST"))

@@ -1047,6 +1047,7 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("VERCEL_OIDC_TOKEN");
     cmd.remove_env("VERCEL_OIDC_TOKEN_FILE");
     cmd.remove_env("LPM_INTERNAL_TEST_VERCEL_OIDC_URL");
+    cmd.remove_env("LPM_OIDC_READ_POLICY_ID");
     cmd.remove_env("HTTP_PROXY");
     cmd.remove_env("HTTPS_PROXY");
     cmd.remove_env("ALL_PROXY");

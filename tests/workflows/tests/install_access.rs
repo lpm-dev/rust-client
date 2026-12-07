@@ -153,50 +153,40 @@ async fn vercel_reissuing(times: u64) -> wiremock::MockServer {
     vercel
 }
 
-/// A registry that shows `PRIVATE` only to the bearer an exchange through
-/// `READ_POLICY` gives, `exchanges` times.
-async fn registry_with_a_private_package(exchanges: u64) -> MockRegistry {
-    let registry = MockRegistry::start().await;
-    let tarball = make_tarball(PRIVATE, "1.0.0");
-    let integrity = support::mock_registry::compute_integrity(&tarball);
-    registry.register_tarball_integrity(PRIVATE, "1.0.0", integrity.clone());
-    let metadata = serde_json::json!({
-        "name": PRIVATE,
-        "dist-tags": { "latest": "1.0.0" },
-        "versions": { "1.0.0": {
-            "name": PRIVATE,
-            "version": "1.0.0",
-            "dist": { "tarball": registry.tarball_url(PRIVATE, "1.0.0"), "integrity": integrity },
-        } },
-        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" },
-    });
+/// lpm.dev's answer to a read it won't serve without a credential.
+fn auth_required() -> ResponseTemplate {
+    ResponseTemplate::new(401).set_body_json(
+        serde_json::json!({ "error": "Authentication required", "code": "AUTH_REQUIRED" }),
+    )
+}
+
+/// Answers `route` with `ok` for the bearer an exchange gives, and with
+/// lpm.dev's 401 otherwise.
+async fn only_for_the_exchanged_token(
+    registry: &MockRegistry,
+    route: String,
+    ok: ResponseTemplate,
+) {
     Mock::given(method("GET"))
-        .and(path(format!("/api/registry/{PRIVATE}")))
+        .and(path(route.clone()))
         .and(wiremock::matchers::header(
             "authorization",
             "Bearer exchanged-read-token",
         ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
+        .respond_with(ok)
         .with_priority(1)
         .mount(registry.server())
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/api/registry/{PRIVATE}")))
-        .respond_with(
-            ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "Not found" })),
-        )
+        .and(path(route))
+        .respond_with(auth_required())
         .with_priority(2)
         .mount(registry.server())
         .await;
-    Mock::given(method("GET"))
-        .and(path(MockRegistry::tarball_path(PRIVATE, "1.0.0")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_bytes(tarball)
-                .insert_header("content-type", "application/octet-stream"),
-        )
-        .mount(registry.server())
-        .await;
+}
+
+/// The read exchange through `READ_POLICY`, which answers `exchanges` times.
+async fn read_exchange_answering(registry: &MockRegistry, exchanges: u64) {
     Mock::given(method("POST"))
         .and(path("/api/registry/-/token/oidc"))
         .and(wiremock::matchers::query_param("scope", "read"))
@@ -211,6 +201,50 @@ async fn registry_with_a_private_package(exchanges: u64) -> MockRegistry {
         .expect(exchanges)
         .mount(registry.server())
         .await;
+}
+
+/// `PRIVATE`'s metadata and tarball, the tarball's integrity registered.
+fn private_package(registry: &MockRegistry) -> (serde_json::Value, Vec<u8>) {
+    let tarball = make_tarball(PRIVATE, "1.0.0");
+    let integrity = support::mock_registry::compute_integrity(&tarball);
+    registry.register_tarball_integrity(PRIVATE, "1.0.0", integrity.clone());
+    let metadata = serde_json::json!({
+        "name": PRIVATE,
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": {
+            "name": PRIVATE,
+            "version": "1.0.0",
+            "dist": { "tarball": registry.tarball_url(PRIVATE, "1.0.0"), "integrity": integrity },
+        } },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" },
+    });
+    (metadata, tarball)
+}
+
+fn tarball_answer(tarball: Vec<u8>) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_bytes(tarball)
+        .insert_header("content-type", "application/octet-stream")
+}
+
+/// A registry that shows `PRIVATE`, metadata and tarball, only to the bearer
+/// an exchange through `READ_POLICY` gives, `exchanges` times.
+async fn registry_with_a_private_package(exchanges: u64) -> MockRegistry {
+    let registry = MockRegistry::start().await;
+    let (metadata, tarball) = private_package(&registry);
+    only_for_the_exchanged_token(
+        &registry,
+        format!("/api/registry/{PRIVATE}"),
+        ResponseTemplate::new(200).set_body_json(metadata),
+    )
+    .await;
+    only_for_the_exchanged_token(
+        &registry,
+        MockRegistry::tarball_path(PRIVATE, "1.0.0"),
+        tarball_answer(tarball),
+    )
+    .await;
+    read_exchange_answering(&registry, exchanges).await;
     registry
 }
 
@@ -283,4 +317,94 @@ async fn install_in_a_vercel_build_without_a_private_package_exchanges_nothing()
         String::from_utf8_lossy(&output.stderr)
     );
     vercel.verify().await;
+}
+
+#[tokio::test]
+async fn install_in_a_vercel_build_exchanges_when_only_the_tarball_is_refused() {
+    let registry = MockRegistry::start().await;
+    let (metadata, tarball) = private_package(&registry);
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
+        .mount(registry.server())
+        .await;
+    only_for_the_exchanged_token(
+        &registry,
+        MockRegistry::tarball_path(PRIVATE, "1.0.0"),
+        tarball_answer(tarball),
+    )
+    .await;
+    read_exchange_answering(&registry, 1).await;
+    let vercel = vercel_reissuing(1).await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"vercel-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a Vercel build");
+
+    assert!(
+        output.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    vercel.verify().await;
+}
+
+#[tokio::test]
+async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
+    let registry = MockRegistry::start().await;
+    let (metadata, tarball) = private_package(&registry);
+    only_for_the_exchanged_token(
+        &registry,
+        format!("/api/registry/{PRIVATE}"),
+        ResponseTemplate::new(200).set_body_json(metadata),
+    )
+    .await;
+    only_for_the_exchanged_token(
+        &registry,
+        MockRegistry::tarball_path(PRIVATE, "1.0.0"),
+        tarball_answer(tarball),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "code": "OIDC_READ_POLICY_DISABLED",
+            "error": "The read policy for acme/web is turned off. Save it again under Settings, Tokens on lpm.dev.",
+        })))
+        .expect(1)
+        .mount(registry.server())
+        .await;
+    let vercel = vercel_reissuing(1).await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"vercel-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("VERCEL_OIDC_TOKEN", "vercel-build-jwt")
+        .env(
+            "LPM_INTERNAL_TEST_VERCEL_OIDC_URL",
+            format!("{}/~token", vercel.uri()),
+        )
+        .env("LPM_OIDC_READ_POLICY_ID", READ_POLICY)
+        .args(["--json", "install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a Vercel build");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(
+        stdout.contains("OIDC_READ_POLICY_DISABLED") && stdout.contains("Save it again"),
+        "the JSON error must carry the exchange's reason: {stdout}"
+    );
 }

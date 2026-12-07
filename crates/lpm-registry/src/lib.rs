@@ -12,8 +12,8 @@ pub mod types;
 
 pub use client::{
     AdaptiveDownloadedTarball, BatchMetadataEntryStream, BufferedTarball, CachedPlatformMetadata,
-    CachedPlatformVersion, CachedVersionManifestSummary, CiReadExchange,
-    CompressedTarballSpoolReservation, DownloadedTarball, FanOutStats, GateDecision,
+    CachedPlatformVersion, CachedVersionManifestSummary, CiReadExchange, CiReadPurpose,
+    CiReadToken, CompressedTarballSpoolReservation, DownloadedTarball, FanOutStats, GateDecision,
     HostedMcpAnswer, HostedMcpRequest, InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER,
     MANAGED_INSTALL_ACCOUNTING_VERSION, MAX_COMPRESSED_TARBALL_SIZE,
     MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_HOSTED_MCP_RESPONSE_BYTES, MAX_IN_MEMORY_TARBALL_BYTES,

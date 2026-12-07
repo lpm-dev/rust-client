@@ -406,30 +406,26 @@ pub(super) fn adds_no_secrets_to_the_lpm_home(cmd: &Commands) -> bool {
     }
 }
 
-/// Whether `cmd` reads dependencies' packages from the registry, so a CI job
-/// with no token of its own may exchange its OIDC identity for a read token
-/// when a private package is refused. Publishing and the commands that
-/// exchange on purpose, such as `lpm env pull --oidc` and `lpm setup ci
-/// npmrc --oidc`, are left out: a 404 for a package not yet published must
-/// not cost an exchange.
-pub(super) fn command_reads_dependencies(cmd: &Commands) -> bool {
-    matches!(
+/// Whether `cmd` may exchange the CI job's OIDC identity for a read token:
+/// every command but the ones that publish, change what a version says, or
+/// exchange or sign in on purpose. A 404 while publishing a package that
+/// doesn't exist yet mustn't cost an exchange, and `lpm env pull --oidc`
+/// and `lpm setup ci npmrc --oidc` run their own.
+pub(super) fn command_may_exchange_for_reads(cmd: &Commands) -> bool {
+    !matches!(
         cmd,
-        Commands::Install(_)
-            | Commands::Add(_)
-            | Commands::Ci(_)
-            | Commands::Upgrade(_)
-            | Commands::Outdated(_)
-            | Commands::Fetch(_)
-            | Commands::Resolve(_)
-            | Commands::Tidy(_)
-            | Commands::Remove(_)
-            | Commands::Uninstall(_)
-            | Commands::Dlx(_)
-            | Commands::Info(_)
-            | Commands::Download(_)
-            | Commands::Why(_)
-            | Commands::Audit(_)
+        Commands::Publish(_)
+            | Commands::Unpublish(_)
+            | Commands::Deprecate(_)
+            | Commands::Undeprecate(_)
+            | Commands::Version(_)
+            | Commands::Release(_)
+            | Commands::Stage(_)
+            | Commands::Env(_)
+            | Commands::Setup(_)
+            | Commands::Login(_)
+            | Commands::Logout(_)
+            | Commands::TokenRotate(_)
     )
 }
 

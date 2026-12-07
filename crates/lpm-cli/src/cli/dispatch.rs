@@ -25,8 +25,8 @@ use super::format::{
 use super::helpers::{
     adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm, argv_fast_internal_ts_transform,
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
-    cli_script_policy_override, command_allows_background_update, command_needs_global_state,
-    command_reads_dependencies, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
+    cli_script_policy_override, command_allows_background_update, command_may_exchange_for_reads,
+    command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
     npmrc_project_dir, package_root_for, print_version_with_notice, project_relative_path,
     project_root_for, project_root_for_state, resolve_install_project_dir, resolve_tunnel_bearer,
     should_suppress_update_banner, spawn_background_update_check, tunnel_action_requires_session,
@@ -600,9 +600,11 @@ async fn async_main(cli: Cli) -> Result<()> {
         client = client.with_npm_transport_url(npm_transport_url);
     }
     client = client.with_session(session.clone());
-    if command_reads_dependencies(&command) && crate::oidc::registry_read_exchange_available() {
-        let exchange = crate::oidc::package_read_exchange(&client, cli.json);
-        client = client.with_ci_read_exchange(exchange);
+    if command_may_exchange_for_reads(&command) && crate::oidc::registry_read_exchange_available() {
+        client = client.with_ci_read_exchange(
+            crate::oidc::package_read_exchange(),
+            crate::oidc::refused_read_exchange_available(),
+        );
     }
 
     // Step 3 transition bridge: until Step 4 wires posture-aware

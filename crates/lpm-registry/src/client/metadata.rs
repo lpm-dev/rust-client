@@ -1408,10 +1408,24 @@ impl RegistryClient {
             }
         }
         if !missing.is_empty() {
+            let bearer = self.current_bearer(AuthPosture::PackageRead)?;
             metadata.extend(
                 self.batch_metadata_inner(&missing, false, &[], false, &[], None)
                     .await?,
             );
+            // LPM.dev leaves out of a batch the packages it won't show this
+            // caller, so an omitted LPM package gets the recovery a refused
+            // read gets, and one more batch.
+            let omitted: Vec<String> = missing
+                .into_iter()
+                .filter(|name| name.starts_with("@lpm.dev/") && !metadata.contains_key(name))
+                .collect();
+            if !omitted.is_empty() && self.recover_package_read_session(bearer.as_deref()).await? {
+                metadata.extend(
+                    self.batch_metadata_inner(&omitted, false, &[], false, &[], None)
+                        .await?,
+                );
+            }
         }
         Ok(metadata)
     }

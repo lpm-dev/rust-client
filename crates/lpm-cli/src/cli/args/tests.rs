@@ -3541,3 +3541,34 @@ fn setup_ci_requires_a_target_while_parsing() {
         clap::error::ErrorKind::MissingRequiredArgument
     );
 }
+
+#[test]
+fn only_publishing_signing_in_and_explicit_exchanges_skip_the_ci_read_exchange() {
+    for (argv, may_exchange) in [
+        (&["lpm", "install"][..], true),
+        (&["lpm", "ci"][..], true),
+        (&["lpm", "add", "@lpm.dev/acme.pkg"][..], true),
+        (&["lpm", "deploy", "--filter", "app", "out"][..], true),
+        (&["lpm", "migrate"][..], true),
+        (&["lpm", "dlx", "@lpm.dev/acme.tool"][..], true),
+        (&["lpm", "create", "@lpm.dev/acme.template"][..], true),
+        (&["lpm", "audit"][..], true),
+        (&["lpm", "info", "@lpm.dev/acme.pkg"][..], true),
+        (&["lpm", "publish"][..], false),
+        (&["lpm", "unpublish", "@lpm.dev/acme.pkg@1.0.0"][..], false),
+        (&["lpm", "version", "patch"][..], false),
+        (&["lpm", "env", "pull", "--oidc"][..], false),
+        (&["lpm", "setup", "ci", "npmrc", "--oidc"][..], false),
+        (&["lpm", "login"][..], false),
+        (&["lpm", "logout"][..], false),
+    ] {
+        let cli = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("{argv:?} must parse: {error}"));
+        let command = cli.command.expect("a command");
+        assert_eq!(
+            crate::cli::helpers::command_may_exchange_for_reads(&command),
+            may_exchange,
+            "{argv:?}"
+        );
+    }
+}

@@ -531,22 +531,79 @@ impl RegistryClient {
     /// Exchanges the CI job's OIDC identity for a read token, for a caller
     /// that needs one before any read is refused, as the npm firewall's
     /// checks do. Whether this client now sends one; never when it has a
-    /// credential of its own.
+    /// credential of its own. An exchange that failed is the error.
     pub async fn obtain_ci_read_token_for_reads(&self) -> Result<bool, LpmError> {
         if self.has_bearer_for_posture(AuthPosture::AuthRequired)? {
             return Ok(false);
         }
-        Ok(self.obtain_ci_read_token(None).await)
+        let upfront = match self
+            .ci_read
+            .as_ref()
+            .filter(|credential| credential.serves(&self.base_url))
+        {
+            Some(credential) => {
+                credential
+                    .obtain(self, None, super::ci_read::CiReadPurpose::Upfront)
+                    .await
+            }
+            None => false,
+        };
+        if upfront {
+            return Ok(true);
+        }
+        match self.ci_read_failure() {
+            Some(reason) => Err(LpmError::Oidc(format!(
+                "exchanging this CI job's OIDC token for a read token failed: {reason}"
+            ))),
+            None => Ok(false),
+        }
     }
 
-    /// Exchanges the CI job's OIDC identity for a read token, when a package
-    /// read was refused with no credential at all. Whether one is now at hand.
+    /// Exchanges the CI job's OIDC identity for a read token after a package
+    /// read was refused: with no credential at all, or with the token an
+    /// earlier exchange got, which it renews. Whether one is now at hand.
     async fn obtain_ci_read_token(&self, rejected_bearer: Option<&str>) -> bool {
-        match &self.ci_read {
-            Some(credential) if rejected_bearer.is_none() && credential.serves(&self.base_url) => {
-                credential.obtain().await
+        let Some(credential) = self.ci_read.as_ref().filter(|credential| {
+            credential.serves(&self.base_url) && credential.exchanges_on_refused_reads()
+        }) else {
+            return false;
+        };
+        let refused_read = super::ci_read::CiReadPurpose::RefusedRead;
+        match rejected_bearer {
+            None => credential.obtain(self, None, refused_read).await,
+            Some(rejected) if credential.holds(rejected) => {
+                credential.obtain(self, Some(rejected), refused_read).await
             }
-            _ => false,
+            Some(_) => false,
+        }
+    }
+
+    fn ci_read_failure(&self) -> Option<String> {
+        self.ci_read
+            .as_ref()
+            .filter(|credential| credential.serves(&self.base_url))
+            .and_then(|credential| credential.failure())
+    }
+
+    /// `error`, the refusal of a read that recovery couldn't fix, with the
+    /// reason an exchange of the CI job's OIDC identity failed, if one did:
+    /// that reason, such as a read policy that is turned off, says what to
+    /// fix, where "authentication required" doesn't.
+    fn with_ci_read_failure(&self, error: LpmError) -> LpmError {
+        let Some(reason) = self.ci_read_failure() else {
+            return error;
+        };
+        match error {
+            LpmError::AuthRequired => LpmError::Oidc(format!(
+                "this package needs a credential, and exchanging this CI job's OIDC token for a read token failed: {reason}"
+            )),
+            error => {
+                error
+                    .with_note(format_args!(
+                        "exchanging this CI job's OIDC token for a read token failed: {reason}"
+                    ))
+                    .0
+            }
         }
     }
 
@@ -596,12 +653,16 @@ impl RegistryClient {
             })
             .await
         {
+            // lpm.dev answers a read it won't serve without a credential with
+            // 401 AUTH_REQUIRED, and one a credential may not make with 403
+            // or 404.
             Err(error)
                 if error.is_not_found()
                     || error.is_forbidden()
                     || matches!(
                         error,
-                        LpmError::PackageInstallDenied { .. }
+                        LpmError::AuthRequired
+                            | LpmError::PackageInstallDenied { .. }
                             | LpmError::Http {
                                 status: 403 | 404,
                                 ..
@@ -615,7 +676,7 @@ impl RegistryClient {
                 {
                     op().await
                 } else {
-                    Err(error)
+                    Err(self.with_ci_read_failure(error))
                 }
             }
             result => result,

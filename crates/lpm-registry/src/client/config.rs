@@ -529,7 +529,10 @@ impl RegistryClient {
         self.cache_dir.as_deref()
     }
 
-    /// Return whether this client can attach or recover a bearer for `posture`.
+    /// Return whether this client can attach or recover a bearer of its own
+    /// for `posture`. A read token the CI job's OIDC identity was exchanged
+    /// for isn't one: callers that keep state per principal, such as the npm
+    /// firewall's verdict cache, treat that token as short-lived.
     pub fn has_bearer_for_posture(&self, posture: AuthPosture) -> Result<bool, LpmError> {
         if !posture.attaches_bearer() {
             return Ok(false);
@@ -1064,14 +1067,21 @@ impl RegistryClient {
         self
     }
 
-    /// Lets a package read that is refused while there is no credential
-    /// exchange the CI job's OIDC identity, through `exchange`, for a read
-    /// token from this client's registry. Every clone shares the one
-    /// exchange, and the token is sent only to that registry.
-    pub fn with_ci_read_exchange(mut self, exchange: super::CiReadExchange) -> Self {
+    /// Gives this client the CI job's OIDC identity to exchange, through
+    /// `exchange`, for a read token from this client's registry: when a
+    /// caller asks before anything is refused, and, if `on_refused_reads`,
+    /// when a package read is refused while there is no credential. Every
+    /// clone shares the one credential, and its token is sent only to that
+    /// registry.
+    pub fn with_ci_read_exchange(
+        mut self,
+        exchange: super::CiReadExchange,
+        on_refused_reads: bool,
+    ) -> Self {
         self.ci_read = Some(Arc::new(super::ci_read::CiReadCredential::new(
             self.base_url.clone(),
             exchange,
+            on_refused_reads,
         )));
         self
     }
@@ -1175,6 +1185,13 @@ impl RegistryClient {
                 hasher.update([1u8]);
                 hasher.update((bytes.len() as u64).to_le_bytes());
                 hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        }
+        match self.ci_read.as_ref() {
+            Some(credential) => {
+                hasher.update([1u8]);
+                hasher.update((Arc::as_ptr(credential) as usize as u64).to_le_bytes());
             }
             None => hasher.update([0u8]),
         }

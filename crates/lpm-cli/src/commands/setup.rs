@@ -495,7 +495,7 @@ pub(crate) fn run_ci_platform(
             let lpm = "\"$(npm prefix -g)/bin/lpm\"";
             let install_command = format!("npm install -g @lpm-registry/cli && {lpm} install");
             let build_command = format!(
-                "{lpm} env pull --oidc --env={pulled_env} --output=.env.local && {lpm} run build"
+                "{lpm} env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
             );
             let other_builds = match requested_env {
                 None => "Preview builds pull the env named preview, and each custom environment's builds the env named after it; each needs a policy of its own with its ID set in that environment. Preview's takes --vercel-env=preview --allow-preview --env=preview. Every push to any branch builds a preview, so give that policy only envs such builds may read.".to_owned(),
