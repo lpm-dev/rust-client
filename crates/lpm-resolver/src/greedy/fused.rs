@@ -3455,6 +3455,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
 ) -> Result<ResolveResult, ResolveError> {
+    let mut refreshed_metadata = AHashSet::new();
     if !commit_in_arrival_order(&policy) {
         return resolve_fused_pass(
             client,
@@ -3470,6 +3471,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
             selected_package_tx,
             shared_fact_cache,
             shared_metadata_concurrency,
+            &mut refreshed_metadata,
             false,
         )
         .await;
@@ -3488,6 +3490,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
         selected_package_tx,
         shared_fact_cache.clone(),
         shared_metadata_concurrency.clone(),
+        &mut refreshed_metadata,
         true,
     )
     .await;
@@ -3498,9 +3501,9 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     };
     // Which failure commits first follows the order answers arrived in, so
     // the pass runs again in request order, over the metadata the first pass
-    // cached, and reports the failure that order reaches first. It announces
-    // nothing: the install has already acted on the first pass's
-    // announcements, and its streaming firewall check sees only those.
+    // cached and refreshed, and reports the failure that order reaches first.
+    // It announces nothing: the install has already acted on the first
+    // pass's announcements, and its streaming firewall check sees only those.
     let request_order = resolve_fused_pass(
         client,
         root_dependencies,
@@ -3515,6 +3518,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
         None,
         shared_fact_cache,
         shared_metadata_concurrency,
+        &mut refreshed_metadata,
         false,
     )
     .await;
@@ -3565,7 +3569,9 @@ pub(super) fn rerun_failure_in_request_order(error: &ResolveError) -> bool {
 }
 
 /// One resolution pass, committing metadata in arrival order when
-/// `arrival_order`, else in request order.
+/// `arrival_order`, else in request order. `refreshed_metadata` holds the
+/// packages already fetched again for a missing range in this resolution, so
+/// a later pass reads their fresh copy instead of asking once more.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_fused_pass(
     client: Arc<RegistryClient>,
@@ -3581,6 +3587,7 @@ pub(super) async fn resolve_fused_pass(
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
+    refreshed_metadata: &mut AHashSet<CanonicalKey>,
     arrival_order: bool,
 ) -> Result<ResolveResult, ResolveError> {
     let npm_fanout = npm_fanout.clamp(1, crate::MAX_NPM_FANOUT);
@@ -3612,7 +3619,6 @@ pub(super) async fn resolve_fused_pass(
     };
     let release_age_cutoff_unix = policy.release_age_cutoff_unix();
     let mut tree_status_cache = super::tree_policy::TreeStatusCache::default();
-    let mut refreshed_metadata = AHashSet::new();
     // Hydration runs once per request, and once more when other answers merge
     // in versions it hadn't seen; a request that still lacks the metadata a
     // policy needs after that would only read the same answer forever.
@@ -4083,7 +4089,7 @@ pub(super) async fn resolve_fused_pass(
                     &route_table,
                     &shared_cache,
                     &policy,
-                    &mut refreshed_metadata,
+                    refreshed_metadata,
                 )
                 .await
                 {

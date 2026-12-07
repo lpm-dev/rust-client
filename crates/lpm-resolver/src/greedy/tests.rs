@@ -10567,6 +10567,7 @@ async fn resolve_order_sensitive_graph(
         None,
         None,
         None,
+        &mut AHashSet::new(),
         arrival_order,
     )
     .await
@@ -10755,6 +10756,7 @@ async fn selection_order_with_a_slow_first_root(arrival_order: bool) -> Vec<Stri
         Some(selected_tx),
         None,
         None,
+        &mut AHashSet::new(),
         arrival_order,
     )
     .await
@@ -10957,4 +10959,41 @@ fn only_failures_decided_from_arrived_metadata_rerun_in_request_order() {
     ] {
         assert!(!rerun_failure_in_request_order(&immediate), "{immediate:?}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_resolution_refreshes_a_missing_range_once_across_its_request_order_rerun() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/stale-range"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(metadata_json("stale-range", &[])))
+        // The first read, then one refresh past the cache for the missing range.
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let failure = resolve_greedy_fused(
+        Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([("stale-range".to_string(), "^2.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        true,
+    )
+    .await
+    .err()
+    .expect("no published version satisfies ^2.0.0");
+
+    assert!(
+        rerun_failure_in_request_order(&failure),
+        "a missing range is decided from arrived metadata: {failure:?}"
+    );
 }
