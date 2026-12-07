@@ -1436,10 +1436,19 @@ impl Lockfile {
     /// itself.
     pub(crate) fn root_importer_from_shared(shared: Arc<Self>) -> Result<Self, LockfileError> {
         if shared.has_workspace_projections() {
-            shared.project_root_importer()
+            shared.project_validated_root_importer()
         } else {
             Ok(Arc::unwrap_or_clone(shared))
         }
+    }
+
+    /// [`Self::project_root_importer`] for a lockfile already validated on
+    /// load, without checking its rows again.
+    fn project_validated_root_importer(&self) -> Result<Self, LockfileError> {
+        if self.importers.contains_key(".") {
+            return self.project_validated_importer(".");
+        }
+        Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
     }
 
     pub(crate) fn project_root_importer(&self) -> Result<Self, LockfileError> {
