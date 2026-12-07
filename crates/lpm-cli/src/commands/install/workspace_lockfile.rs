@@ -704,6 +704,14 @@ impl WorkspaceLockfileCoordinator {
                     )));
                 }
             }
+            // The preflight above already refused importers that are no longer
+            // members, so every staged projection matching what the lockfile
+            // already projects leaves the union as it is; only otherwise is
+            // the union rebuilt to compare. Building it clones the whole
+            // lockfile.
+            if staged_projections_unchanged(existing, staged) {
+                return Ok(());
+            }
             let replacements = staged
                 .iter()
                 .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
@@ -812,6 +820,31 @@ impl WorkspaceLockfileCoordinator {
             )));
         }
 
+        // With nothing to migrate, upgrade, drop or prune, staged projections
+        // that match the lockfile's own would rebuild it unchanged; take the
+        // unchanged outcome directly instead of cloning the union to find out.
+        if !self.migration_pending
+            && !schema_upgrade
+            && !self.exact_graph_migration_pending
+            && let Some(existing) = &self.existing
+            && !holds_unrecordable_tarball_hint(existing.as_lockfile())
+            && existing
+                .as_lockfile()
+                .importers
+                .keys()
+                .all(|importer| self.valid_importers.contains(importer))
+            && staged_projections_unchanged(existing, &staged)
+        {
+            let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
+            lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+            *self
+                .committed_sync_noop_flags
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(lockfile_sync_noop_flags(existing.as_lockfile()));
+            return Ok(true);
+        }
+
         let union = if let Some(existing) = &self.existing
             && !self.migration_pending
         {
@@ -893,6 +926,17 @@ impl WorkspaceLockfileCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
         Ok(true)
     }
+}
+
+/// Whether every staged projection is exactly what `existing` already
+/// projects for its importer, so absorbing them would leave it unchanged.
+fn staged_projections_unchanged(
+    existing: &lpm_lockfile::ValidatedLockfile,
+    staged: &BTreeMap<String, Arc<lpm_lockfile::Lockfile>>,
+) -> bool {
+    staged
+        .iter()
+        .all(|(importer, lockfile)| existing.projects_importer_as(importer, lockfile))
 }
 
 fn lockfile_sync_noop_flags(lockfile: &lpm_lockfile::Lockfile) -> (bool, bool) {
@@ -1821,10 +1865,8 @@ pub(crate) fn active_lockfile_path(project_dir: &Path) -> PathBuf {
     {
         return path;
     }
-    lpm_lockfile::Lockfile::read_for_project(project_dir).map_or_else(
-        |_| project_dir.join(lpm_lockfile::LOCKFILE_NAME),
-        |project| project.path,
-    )
+    lpm_lockfile::Lockfile::locate_for_project(project_dir)
+        .unwrap_or_else(|_| project_dir.join(lpm_lockfile::LOCKFILE_NAME))
 }
 
 fn read_standalone_lockfile_snapshot(project_dir: &Path) -> Option<ActiveLockfileSnapshot> {
@@ -2847,6 +2889,192 @@ mod tests {
             std::fs::read(&lockfile_path).unwrap(),
             bytes_before,
             "frozen commit must preserve lpm.lock byte-for-byte"
+        );
+    }
+
+    /// A union lockfile with a root and `packages/a`, frozen, with `packages/a`
+    /// as a legacy importer; returns the coordinator, the lockfile path and
+    /// its bytes.
+    fn frozen_union_with_one_member(
+        dir: &std::path::Path,
+    ) -> (WorkspaceLockfileCoordinator, std::path::PathBuf, Vec<u8>) {
+        union_with_one_member(dir, true)
+    }
+
+    fn union_with_one_member(
+        dir: &std::path::Path,
+        frozen: bool,
+    ) -> (WorkspaceLockfileCoordinator, std::path::PathBuf, Vec<u8>) {
+        let member_dir = dir.join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "member-pkg",
+            "1.0.0",
+            exact_package("member-pkg", "1.0.0", "member-pkg@1"),
+        );
+        let mut union = lpm_lockfile::Lockfile::new();
+        union
+            .absorb_importer(".", lpm_lockfile::Lockfile::new())
+            .unwrap();
+        union.absorb_importer("packages/a", member_lock).unwrap();
+        let lockfile_path = dir.join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lockfile_path).unwrap();
+        let bytes = std::fs::read(&lockfile_path).unwrap();
+        let legacy_importers = vec![("packages/a".to_string(), member_dir)];
+        let coordinator = WorkspaceLockfileCoordinator::new(dir, &legacy_importers).unwrap();
+        if frozen {
+            coordinator.mark_frozen();
+            coordinator.validate_frozen_preflight().unwrap();
+        }
+        (coordinator, lockfile_path, bytes)
+    }
+
+    fn projection_on_disk(
+        lockfile_path: &std::path::Path,
+        importer: &str,
+    ) -> lpm_lockfile::Lockfile {
+        lpm_lockfile::ValidatedLockfile::read_fast(lockfile_path)
+            .unwrap()
+            .project_importer(importer)
+            .unwrap()
+    }
+
+    fn changed_projection(
+        lockfile_path: &std::path::Path,
+        importer: &str,
+    ) -> lpm_lockfile::Lockfile {
+        let mut changed = projection_on_disk(lockfile_path, importer);
+        changed.packages[0].tarball =
+            Some("https://registry.example.test/member-pkg-elsewhere.tgz".to_string());
+        changed
+    }
+
+    #[test]
+    fn frozen_commit_accepts_a_member_staged_as_the_lockfile_already_projects_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = frozen_union_with_one_member(dir.path());
+
+        coordinator.stage(
+            "packages/a",
+            projection_on_disk(&lockfile_path, "packages/a"),
+        );
+        let written = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("an unchanged projection passes frozen mode");
+
+        assert!(!written);
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn frozen_commit_rejects_a_member_staged_with_a_changed_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = frozen_union_with_one_member(dir.path());
+
+        coordinator.stage(
+            "packages/a",
+            changed_projection(&lockfile_path, "packages/a"),
+        );
+        let error = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect_err("a changed projection can't pass frozen mode");
+
+        assert!(error.to_string().contains("out of date"), "{error}");
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn frozen_commit_rejects_a_changed_member_staged_beside_an_unchanged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, _) = frozen_union_with_one_member(dir.path());
+
+        coordinator.stage(".", projection_on_disk(&lockfile_path, "."));
+        coordinator.stage(
+            "packages/a",
+            changed_projection(&lockfile_path, "packages/a"),
+        );
+        let error = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect_err("one changed projection is enough to fail frozen mode");
+
+        assert!(error.to_string().contains("out of date"), "{error}");
+    }
+
+    #[test]
+    fn commit_of_an_unchanged_member_keeps_the_lockfile_and_records_its_sync_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = union_with_one_member(dir.path(), false);
+
+        coordinator.stage(
+            "packages/a",
+            projection_on_disk(&lockfile_path, "packages/a"),
+        );
+        let committed = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("an unchanged projection commits");
+
+        assert!(committed);
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+        assert!(
+            coordinator
+                .committed_sync_noop_flags
+                .lock()
+                .unwrap()
+                .is_some(),
+            "the unchanged lockfile's sync flags are recorded as if it had been rebuilt"
+        );
+    }
+
+    #[test]
+    fn commit_of_a_changed_member_rewrites_the_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = union_with_one_member(dir.path(), false);
+
+        coordinator.stage(
+            "packages/a",
+            changed_projection(&lockfile_path, "packages/a"),
+        );
+        coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("a changed projection commits");
+
+        assert_ne!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn frozen_commit_of_a_standalone_root_keeps_the_exact_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut standalone = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut standalone,
+            "root-pkg",
+            "1.0.0",
+            exact_package("root-pkg", "1.0.0", "root-pkg@1"),
+        );
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        standalone.write_to_file(&lockfile_path).unwrap();
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        coordinator.mark_frozen();
+        coordinator.validate_frozen_preflight().unwrap();
+        let on_disk = lpm_lockfile::ValidatedLockfile::read_fast(&lockfile_path).unwrap();
+
+        coordinator.stage(".", on_disk.as_lockfile().clone());
+        let staged = coordinator.staged.lock().unwrap().clone();
+        let exact = coordinator.validate_frozen_commit_locked(
+            &[".".to_string()],
+            &staged,
+            &std::collections::BTreeSet::new(),
+        );
+
+        assert!(
+            !on_disk.projects_importer_as(".", on_disk.as_lockfile()),
+            "a standalone layout never takes the shortcut"
+        );
+        assert!(
+            exact.is_err(),
+            "rebuilding the union changes a standalone layout, so the exact comparison decides"
         );
     }
 

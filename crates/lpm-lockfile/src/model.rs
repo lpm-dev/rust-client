@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -612,7 +613,7 @@ pub struct Lockfile {
 /// operations so trusted importer projections can avoid re-hashing package
 /// rows that were already checked while loading the lockfile.
 #[derive(Debug)]
-pub struct ValidatedLockfile(pub(crate) Lockfile);
+pub struct ValidatedLockfile(pub(crate) Arc<Lockfile>);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LockfileMetadata {
@@ -1423,6 +1424,33 @@ impl Lockfile {
         self.project_importer_impl(importer, true)
     }
 
+    /// Whether this lockfile keeps a workspace union with per-importer
+    /// projections, rather than one standalone importer.
+    pub(crate) fn has_workspace_projections(&self) -> bool {
+        self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
+            && !(self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == "."))
+    }
+
+    /// The root importer's view of a shared lockfile: projected from a
+    /// workspace union without copying the union, or the standalone lockfile
+    /// itself.
+    pub(crate) fn root_importer_from_shared(shared: Arc<Self>) -> Result<Self, LockfileError> {
+        if shared.has_workspace_projections() {
+            shared.project_validated_root_importer()
+        } else {
+            Ok(Arc::unwrap_or_clone(shared))
+        }
+    }
+
+    /// [`Self::project_root_importer`] for a lockfile already validated on
+    /// load, without checking its rows again.
+    fn project_validated_root_importer(&self) -> Result<Self, LockfileError> {
+        if self.importers.contains_key(".") {
+            return self.project_validated_importer(".");
+        }
+        Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
+    }
+
     pub(crate) fn project_root_importer(&self) -> Result<Self, LockfileError> {
         if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
             || self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == ".")
@@ -1431,15 +1459,6 @@ impl Lockfile {
             return self.project_importer(".");
         }
         Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
-    }
-
-    pub(crate) fn into_root_importer(self) -> Result<Self, LockfileError> {
-        if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
-            || self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == ".")
-        {
-            return Ok(self);
-        }
-        self.project_root_importer()
     }
 
     fn project_validated_importer(&self, importer: &str) -> Result<Self, LockfileError> {
@@ -2500,12 +2519,12 @@ impl Lockfile {
 impl ValidatedLockfile {
     /// Create an empty validated lockfile with the default resolver marker.
     pub fn new() -> Self {
-        Self(Lockfile::new())
+        Self(Arc::new(Lockfile::new()))
     }
 
     /// Create an empty validated lockfile with an explicit resolver marker.
     pub fn new_with_resolver(resolver: &str) -> Self {
-        Self(Lockfile::new_with_resolver(resolver))
+        Self(Arc::new(Lockfile::new_with_resolver(resolver)))
     }
 
     /// Borrow the validated lockfile without permitting mutation.
@@ -2519,7 +2538,7 @@ impl ValidatedLockfile {
         importer: &str,
         standalone: Self,
     ) -> Result<(), LockfileError> {
-        self.0.absorb_importer(importer, standalone.0)
+        Arc::make_mut(&mut self.0).absorb_importer(importer, Arc::unwrap_or_clone(standalone.0))
     }
 
     /// Materialize an importer after reusing validation performed at load time.
@@ -2530,6 +2549,50 @@ impl ValidatedLockfile {
     /// Materialize importer metadata without cloning its package rows.
     pub fn project_importer_metadata(&self, importer: &str) -> Result<Lockfile, LockfileError> {
         self.0.project_validated_importer_metadata(importer)
+    }
+
+    /// Whether `standalone` is exactly this workspace lockfile's projection of
+    /// `importer`, compared row by row without copying the rows. Always false
+    /// for a standalone layout, which a rebuilt union wouldn't keep as it is.
+    pub fn projects_importer_as(&self, importer: &str, standalone: &Lockfile) -> bool {
+        if !self.0.has_workspace_projections() {
+            return false;
+        }
+        let Ok(packages) = self.0.validated_importer_packages(importer) else {
+            return false;
+        };
+        if packages.len() != standalone.packages.len()
+            || packages
+                .iter()
+                .zip(&standalone.packages)
+                .any(|(current, staged)| *current != staged)
+        {
+            return false;
+        }
+        let Ok(projected) = self.0.project_validated_importer_metadata(importer) else {
+            return false;
+        };
+        let Lockfile {
+            metadata,
+            importers,
+            patches,
+            catalogs,
+            provenance,
+            packages: _,
+            workspace_packages,
+            root_aliases,
+            root_resolutions,
+            ambient_peer_installs,
+        } = &projected;
+        *metadata == standalone.metadata
+            && *importers == standalone.importers
+            && *patches == standalone.patches
+            && *catalogs == standalone.catalogs
+            && *provenance == standalone.provenance
+            && *workspace_packages == standalone.workspace_packages
+            && *root_aliases == standalone.root_aliases
+            && *root_resolutions == standalone.root_resolutions
+            && *ambient_peer_installs == standalone.ambient_peer_installs
     }
 
     /// Borrow validated package rows in standalone package identity order.
@@ -2578,7 +2641,7 @@ impl ValidatedLockfile {
         retained_importers: &BTreeSet<String>,
         replacements: BTreeMap<String, Lockfile>,
     ) -> Result<Lockfile, LockfileError> {
-        let mut updated = self.0.clone();
+        let mut updated = Lockfile::clone(&self.0);
         updated
             .importers
             .retain(|importer, _| retained_importers.contains(importer));

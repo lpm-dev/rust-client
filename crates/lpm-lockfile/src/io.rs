@@ -18,8 +18,10 @@ fn read_authoritative_toml(path: &Path) -> Result<String, LockfileError> {
 
 impl ValidatedLockfile {
     /// Deserialize and validate the authoritative TOML lockfile.
+    /// Shares the parsed value with any earlier read of the same text instead
+    /// of copying it.
     pub fn from_toml(input: &str) -> Result<Self, LockfileError> {
-        Lockfile::from_toml(input).map(Self)
+        Lockfile::from_toml_shared(input).map(Self)
     }
 
     /// Read and validate the authoritative TOML lockfile from disk.
@@ -66,7 +68,7 @@ impl Lockfile {
             })
             .transpose()?;
         let lockfile = if selected.importer == "." {
-            selected.lockfile.0.into_root_importer()?
+            Lockfile::root_importer_from_shared(selected.lockfile.0)?
         } else {
             selected.lockfile.project_importer(&selected.importer)?
         };
@@ -95,7 +97,7 @@ impl Lockfile {
         };
         let selected = read_project_document(project_root)?;
         let lockfile = if selected.importer == "." {
-            selected.lockfile.0.into_root_importer()?
+            Lockfile::root_importer_from_shared(selected.lockfile.0)?
         } else {
             selected.lockfile.project_importer(&selected.importer)?
         };
@@ -122,7 +124,8 @@ impl Lockfile {
                 ancestor.join("package.json").is_file() || ancestor.join(LOCKFILE_NAME).exists()
             })
             .unwrap_or(project_dir);
-        read_project_document(project_root).map(|selected| selected.lockfile.0)
+        read_project_document(project_root)
+            .map(|selected| Arc::unwrap_or_clone(selected.lockfile.0))
     }
 
     /// Atomically write a standalone project view back to its owning
@@ -141,7 +144,7 @@ impl Lockfile {
         };
         match read_project_document(project_root) {
             Ok(selected) => {
-                let mut owner = selected.lockfile.0;
+                let mut owner = Arc::unwrap_or_clone(selected.lockfile.0);
                 owner.replace_importer(&selected.importer, lockfile)?;
                 owner.write_all(&selected.path)?;
                 Ok(selected.path)

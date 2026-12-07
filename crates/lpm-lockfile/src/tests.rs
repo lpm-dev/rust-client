@@ -5538,3 +5538,59 @@ fn header_version_is_unknown_unless_metadata_leads() {
         "a version line inside an inline table is not the version"
     );
 }
+
+#[test]
+fn a_workspace_lockfile_recognizes_its_own_projection_of_an_importer() {
+    let mut union = Lockfile::new();
+    union
+        .absorb_importer("packages/app", exact_lockfile_with_ambient_peer(true))
+        .expect("absorb app");
+    union
+        .absorb_importer("packages/other", exact_lockfile_with_ambient_peer(true))
+        .expect("absorb other");
+    let validated = ValidatedLockfile::from_toml(&union.to_toml().unwrap()).unwrap();
+    let projection = validated.project_importer("packages/app").unwrap();
+
+    assert!(validated.projects_importer_as("packages/app", &projection));
+
+    let mut changed_row = projection.clone();
+    changed_row.packages[0].version = "9.9.9".to_string();
+    assert!(!validated.projects_importer_as("packages/app", &changed_row));
+
+    let mut changed_metadata = projection;
+    changed_metadata.metadata.auto_isolated_peer_conflicts = true;
+    assert!(!validated.projects_importer_as("packages/app", &changed_metadata));
+}
+
+#[test]
+fn a_standalone_lockfile_never_counts_as_its_own_workspace_projection() {
+    let standalone = exact_lockfile_with_ambient_peer(true);
+    let validated = ValidatedLockfile::from_toml(&standalone.to_toml().unwrap()).unwrap();
+
+    assert!(
+        !validated.projects_importer_as(".", validated.as_lockfile()),
+        "a rebuilt union wouldn't keep a standalone layout as it is"
+    );
+}
+
+#[test]
+fn mutating_one_validated_lockfile_leaves_a_later_read_of_the_same_text_unchanged() {
+    let text = exact_lockfile_with_ambient_peer(true).to_toml().unwrap();
+    let original = Lockfile::from_toml(&text).unwrap();
+    let mut first = ValidatedLockfile::from_toml(&text).unwrap();
+    first
+        .absorb_importer(
+            "packages/extra",
+            ValidatedLockfile::from_toml(&text).unwrap(),
+        )
+        .expect("absorb an importer into the first read");
+
+    let second = ValidatedLockfile::from_toml(&text).unwrap();
+
+    assert_ne!(first.as_lockfile(), &original);
+    assert_eq!(
+        second.as_lockfile(),
+        &original,
+        "a read shares the parsed lockfile, so a mutation must copy it first"
+    );
+}
