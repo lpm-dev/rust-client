@@ -1488,6 +1488,7 @@ async fn concurrent_complete_and_preferred_history_share_one_abbreviated_flight(
     let complete_fut = client.get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
         "pkg",
         PublicNpmAccess::ANONYMOUS,
+        MetadataFreshness::Registry,
     );
     let preferred_fut = async {
         tokio::time::sleep(Duration::from_millis(15)).await;

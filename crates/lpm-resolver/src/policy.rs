@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use crate::npm_version::NpmVersion;
 use crate::package::CanonicalKey;
@@ -146,6 +147,14 @@ impl TrustPolicyMode {
     }
 }
 
+/// The longest a cached package document may go without the registry
+/// validating it and still answer under a release age.
+pub const MAX_RELEASE_AGE_CACHE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Room for the local clock to run ahead of the registry's, which dates the
+/// releases the cutoff is compared with.
+const RELEASE_AGE_CACHE_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
@@ -154,6 +163,8 @@ pub struct ResolverPolicy {
     minimum_release_age_packages: Option<HashSet<CanonicalKey>>,
     ignore_missing_release_time: bool,
     trust_policy: TrustPolicyMode,
+    /// Whether [`Self::cached_metadata_window`] may grant a window.
+    cached_metadata_reuse: bool,
 }
 
 impl Default for ResolverPolicy {
@@ -165,6 +176,7 @@ impl Default for ResolverPolicy {
             minimum_release_age_packages: None,
             ignore_missing_release_time: true,
             trust_policy: TrustPolicyMode::Off,
+            cached_metadata_reuse: true,
         }
     }
 }
@@ -292,6 +304,7 @@ impl ResolverPolicy {
             minimum_release_age_packages: packages,
             ignore_missing_release_time: true,
             trust_policy,
+            cached_metadata_reuse: true,
         }
     }
 
@@ -308,6 +321,7 @@ impl ResolverPolicy {
             minimum_release_age_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
+            cached_metadata_reuse: true,
         }
     }
 
@@ -325,6 +339,7 @@ impl ResolverPolicy {
             minimum_release_age_packages: Some(packages.into_iter().collect()),
             ignore_missing_release_time: true,
             trust_policy,
+            cached_metadata_reuse: true,
         }
     }
 
@@ -342,6 +357,7 @@ impl ResolverPolicy {
             minimum_release_age_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
+            cached_metadata_reuse: true,
         }
     }
 
@@ -386,6 +402,44 @@ impl ResolverPolicy {
                 .minimum_release_age_packages
                 .as_ref()
                 .is_none_or(|packages| packages.contains(package))
+    }
+
+    /// How long ago a cached document of `package` may show the registry
+    /// for it to still answer: the time since the release-age cutoff less a
+    /// clock margin, capped at [`MAX_RELEASE_AGE_CACHE_WINDOW`]. A version
+    /// the document lacks was published after that, so after the cutoff, and
+    /// would be refused anyway. A takedown, deprecation or `latest` move still
+    /// takes up to the window to reach installs, which the cap bounds. `None`
+    /// where the age doesn't apply, where a version exclusion could admit a
+    /// version younger than it, or where no time is left past the margin.
+    pub fn cached_metadata_window(&self, package: &CanonicalKey) -> Option<Duration> {
+        let cutoff_unix = self.cutoff_unix?;
+        if !self.cached_metadata_reuse || !self.release_age_applies_to_package(package) {
+            return None;
+        }
+        let version_excluded = self.minimum_release_age_exclude.iter().any(|exclusion| {
+            matches!(exclusion, ReleaseAgeExclusion::Version { package: excluded, .. } if excluded == package)
+        });
+        if version_excluded {
+            return None;
+        }
+        let since_cutoff = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .checked_sub(cutoff_unix)
+            .and_then(|seconds| u64::try_from(seconds).ok())?;
+        Duration::from_secs(since_cutoff)
+            .min(MAX_RELEASE_AGE_CACHE_WINDOW)
+            .checked_sub(RELEASE_AGE_CACHE_CLOCK_MARGIN)
+            .filter(|window| !window.is_zero())
+    }
+
+    /// This policy with cached documents answering only within the
+    /// registry's own cache lifetime, for callers that can't refresh a kept
+    /// document's dist-tags.
+    #[must_use]
+    pub fn without_cached_metadata_reuse(mut self) -> Self {
+        self.cached_metadata_reuse = false;
+        self
     }
 
     #[inline]
@@ -609,6 +663,90 @@ mod tests {
 
         assert!(policy.release_age_applies_to_package(&included));
         assert!(!policy.release_age_applies_to_package(&CanonicalKey::npm("transitive")));
+    }
+
+    #[test]
+    fn cached_metadata_window_matches_the_release_age_up_to_a_day_where_the_age_applies() {
+        let direct = CanonicalKey::npm("direct");
+        let hour = ResolverPolicy::new_with_release_age_excludes_and_packages(
+            3_600,
+            TrustPolicyMode::Off,
+            [],
+            [direct.clone()],
+        );
+        let week =
+            ResolverPolicy::new_with_release_age_excludes(7 * 86_400, TrustPolicyMode::Off, []);
+
+        let hour_window = hour.cached_metadata_window(&direct).unwrap();
+        assert!(
+            (Duration::from_secs(3_290)..=Duration::from_secs(3_300)).contains(&hour_window),
+            "{hour_window:?}"
+        );
+        assert_eq!(
+            hour.cached_metadata_window(&CanonicalKey::npm("transitive")),
+            None
+        );
+        assert_eq!(
+            week.cached_metadata_window(&direct),
+            Some(MAX_RELEASE_AGE_CACHE_WINDOW - RELEASE_AGE_CACHE_CLOCK_MARGIN)
+        );
+        assert_eq!(
+            ResolverPolicy::default().cached_metadata_window(&direct),
+            None
+        );
+        assert_eq!(
+            week.without_cached_metadata_reuse()
+                .cached_metadata_window(&direct),
+            None
+        );
+        let minutes = ResolverPolicy::new_with_release_age_excludes(200, TrustPolicyMode::Off, []);
+        assert_eq!(
+            minutes.cached_metadata_window(&direct),
+            None,
+            "no room past the clock margin"
+        );
+    }
+
+    #[test]
+    fn cached_metadata_window_never_reaches_past_the_release_age_cutoff() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let package = CanonicalKey::npm("pkg");
+        let future_cutoff =
+            ResolverPolicy::with_cutoff_unix(86_400, now + 60, TrustPolicyMode::Off);
+        let recent_cutoff =
+            ResolverPolicy::with_cutoff_unix(86_400, now - 1_800, TrustPolicyMode::Off);
+
+        assert_eq!(future_cutoff.cached_metadata_window(&package), None);
+        let window = recent_cutoff.cached_metadata_window(&package).unwrap();
+        assert!(window <= Duration::from_secs(1_500), "{window:?}");
+    }
+
+    #[test]
+    fn cached_metadata_window_is_off_for_a_package_an_exclusion_names() {
+        let version_excluded: ReleaseAgeExclusion = "pinned@1.2.3".parse().unwrap();
+        let policy = ResolverPolicy::new_with_release_age_excludes_at_unix(
+            86_400,
+            TrustPolicyMode::Off,
+            [
+                version_excluded,
+                ReleaseAgeExclusion::Package(CanonicalKey::npm("excluded")),
+            ],
+            1_000_000,
+        );
+
+        assert_eq!(
+            policy.cached_metadata_window(&CanonicalKey::npm("pinned")),
+            None
+        );
+        assert_eq!(
+            policy.cached_metadata_window(&CanonicalKey::npm("excluded")),
+            None
+        );
+        assert!(
+            policy
+                .cached_metadata_window(&CanonicalKey::npm("other"))
+                .is_some()
+        );
     }
 
     #[test]

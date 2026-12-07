@@ -421,6 +421,7 @@ impl CachedPackageInfo {
             }),
             trust,
             trust_timeline,
+            expired_within_release_age_window: false,
         })
     }
 }

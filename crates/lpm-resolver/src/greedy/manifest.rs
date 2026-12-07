@@ -340,10 +340,17 @@ async fn fetch_metadata_for_resolver_inner(
     let (mut info, dist_tags, latest_version, version_count, projection_hit, projection_slot) =
         if let Some((name, access)) = public_npm {
             let raw_start = capture_timings.then(Instant::now);
+            let freshness = policy.cached_metadata_window(canonical).map_or(
+                lpm_registry::MetadataFreshness::Registry,
+                lpm_registry::MetadataFreshness::ValidatedWithin,
+            );
             let resolved = client
-                .get_npm_metadata_direct_resolution_with_timings::<ManifestProjection>(name, access)
+                .get_npm_metadata_direct_resolution_with_timings::<ManifestProjection>(
+                    name, access, freshness,
+                )
                 .await
                 .map_err(|error| metadata_fetch_error(canonical, error))?;
+            let expired_within_window = resolved.expired_within_window;
             if let Some(start) = raw_start {
                 timings.raw_fetch_ms = start.elapsed().as_millis();
                 timings.route = "npm_direct";
@@ -378,6 +385,8 @@ async fn fetch_metadata_for_resolver_inner(
                 timings.version_count = version_count;
                 timings.projection_hit = projection_hit;
             }
+            let mut info = info;
+            info.expired_within_release_age_window = expired_within_window;
             let latest_version = capture_timings
                 .then(|| info.latest_version.clone())
                 .flatten();
@@ -1520,21 +1529,39 @@ pub(super) async fn refresh_missing_range(
     policy: &ResolverPolicy,
     refreshed: &mut AHashSet<CanonicalKey>,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    // Dist-tags move without any version's age changing, so a tag never
+    // resolves against a document the release-age window kept past its
+    // registry lifetime.
+    let tag_on_expired_document =
+        info.expired_within_release_age_window && edge.range.dist_tag().is_some();
     if !info.workspace_versions.is_empty()
-        || super::version::versions_by_npm_preference(&info, &edge.range)
-            .next()
-            .is_some()
+        || (!tag_on_expired_document
+            && super::version::versions_by_npm_preference(&info, &edge.range)
+                .next()
+                .is_some())
         || !refreshed.insert(edge.canonical.clone())
     {
         return Ok(info);
     }
-    let metadata = crate::provider::revalidate_metadata(client, route_table, &edge.canonical)
+    revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await
+}
+
+/// Fetch `canonical` from the registry again, past any release-age window,
+/// and replace the importer's copy with the answer.
+async fn revalidate_manifest(
+    canonical: &CanonicalKey,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    shared_cache: &SharedCache,
+    policy: &ResolverPolicy,
+) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    let metadata = crate::provider::revalidate_metadata(client, route_table, canonical)
         .await
-        .map_err(|error| metadata_fetch_error(&edge.canonical, error))?;
+        .map_err(|error| metadata_fetch_error(canonical, error))?;
     let fresh = Arc::new(parse_owned_metadata_to_cache_info(metadata));
-    shared_cache.insert(edge.canonical.clone(), fresh.clone());
+    shared_cache.insert(canonical.clone(), fresh.clone());
     ensure_policy_metadata_for_cached_manifest(
-        &edge.canonical,
+        canonical,
         fresh,
         client,
         route_table,
@@ -1543,6 +1570,26 @@ pub(super) async fn refresh_missing_range(
         lpm_registry::timing::metadata_fetch_detail_enabled(),
     )
     .await
+}
+
+/// `fetched` as peer requirements on `canonical` can use it: a document the
+/// release-age window kept is fetched again when one of them names a
+/// dist-tag, since tags move without any version aging.
+pub(super) async fn peer_manifest_with_current_tags(
+    canonical: &CanonicalKey,
+    fetched: Result<Arc<CachedPackageInfo>, ResolveError>,
+    requirements_name_a_tag: bool,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    shared_cache: &SharedCache,
+    policy: &ResolverPolicy,
+) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    match fetched {
+        Ok(info) if requirements_name_a_tag && info.expired_within_release_age_window => {
+            revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
+        }
+        other => other,
+    }
 }
 
 pub(super) async fn ensure_policy_metadata_for_cached_manifest(
@@ -2130,6 +2177,11 @@ pub(super) fn publish_direct_base_fact(
     else {
         return;
     };
+    // Another importer's policy may not grant the window this fact was
+    // accepted under.
+    if fact.expired_within_release_age_window {
+        return;
+    }
     if !matches!(
         route_table.route_for_package(name),
         UpstreamRoute::NpmDirect
@@ -2497,6 +2549,30 @@ pub(super) fn propagate_fetch_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_the_release_age_window_kept_is_never_shared_with_other_importers() {
+        let shared_fact_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let mut kept = CachedPackageInfo::empty();
+        kept.expired_within_release_age_window = true;
+
+        publish_direct_base_fact(
+            Some(&shared_fact_cache),
+            &route_table,
+            &CanonicalKey::npm("kept"),
+            Some(Arc::new(kept)),
+        );
+        publish_direct_base_fact(
+            Some(&shared_fact_cache),
+            &route_table,
+            &CanonicalKey::npm("current"),
+            Some(Arc::new(CachedPackageInfo::empty())),
+        );
+
+        assert!(!shared_fact_cache.contains_key(&CanonicalKey::npm("kept")));
+        assert!(shared_fact_cache.contains_key(&CanonicalKey::npm("current")));
+    }
 
     fn firewall_block() -> lpm_common::LpmError {
         lpm_common::LpmError::NpmFirewallBlocked(Box::new(

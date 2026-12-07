@@ -483,14 +483,15 @@ impl RegistryClient {
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .unwrap_or(0);
         let cache_directive = match Self::metadata_cache_directive(response.headers()) {
-            MetadataCacheDirective::Unspecified => {
+            MetadataCacheDirective::Unspecified | MetadataCacheDirective::UnspecifiedUntilStale => {
                 if age_secs > 0 {
                     NpmFirewallCacheDirective::Store { max_age_secs: 0 }
                 } else {
                     NpmFirewallCacheDirective::Unspecified
                 }
             }
-            MetadataCacheDirective::Store { fresh_for } => {
+            MetadataCacheDirective::Store { fresh_for }
+            | MetadataCacheDirective::StoreUntilStale { fresh_for } => {
                 let remaining = fresh_for.as_secs().saturating_sub(age_secs);
                 if remaining == 0 {
                     NpmFirewallCacheDirective::NoStore

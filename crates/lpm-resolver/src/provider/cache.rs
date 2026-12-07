@@ -55,10 +55,63 @@ pub(crate) fn activate_workspace_fallback(
     Some(fallback)
 }
 
+/// A current, complete version list taking what a list the release-age
+/// window kept knows about the versions they share. The kept list's tags,
+/// `latest` and `modified` are older and never replace the current ones, and
+/// a version only the kept list has was unpublished since.
+fn current_list_with_kept_overlays(
+    current: &CachedPackageInfo,
+    kept: &CachedPackageInfo,
+) -> CachedPackageInfo {
+    let mut merged = current.clone();
+    let kept_adds_versions = kept.versions.iter().any(|version| {
+        current
+            .versions
+            .binary_search_by(|candidate| version.cmp(candidate))
+            .is_err()
+    });
+    if !kept_adds_versions {
+        let diff = current.analyze_subset_merge(kept);
+        if !diff.core_changed
+            && (diff.release_changed || diff.platform_changed || diff.trust_changed)
+        {
+            merged.merge_overlays_from(kept, diff);
+        }
+    }
+    merged
+}
+
+/// A merge can still lack recently published versions unless one side is a
+/// complete version list the registry vouches for now.
+fn merged_expired_within_release_age_window(
+    existing: &CachedPackageInfo,
+    incoming: &CachedPackageInfo,
+) -> bool {
+    let current_and_complete = |info: &CachedPackageInfo| {
+        !info.expired_within_release_age_window && info.versions_complete
+    };
+    (existing.expired_within_release_age_window || incoming.expired_within_release_age_window)
+        && !current_and_complete(existing)
+        && !current_and_complete(incoming)
+}
+
 pub(crate) fn merge_cached_package_info(
     existing: &CachedPackageInfo,
     incoming: &CachedPackageInfo,
 ) -> CachedPackageInfo {
+    if incoming.expired_within_release_age_window
+        && !existing.expired_within_release_age_window
+        && existing.versions_complete
+    {
+        return current_list_with_kept_overlays(existing, incoming);
+    }
+    if existing.expired_within_release_age_window
+        && !incoming.expired_within_release_age_window
+        && incoming.versions_complete
+        && existing.workspace_versions.is_empty()
+    {
+        return current_list_with_kept_overlays(incoming, existing);
+    }
     let latest_version_hint = if incoming.latest_version.is_some() {
         incoming.latest_version_hint.clone()
     } else {
@@ -137,6 +190,8 @@ pub(crate) fn merge_cached_package_info(
                 release_metadata_complete || merged.has_complete_release_records();
             merged.latest_version_hint = latest_version_hint;
             merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
+            merged.expired_within_release_age_window =
+                merged_expired_within_release_age_window(existing, incoming);
             return merged;
         }
     }
@@ -213,6 +268,8 @@ pub(crate) fn merge_cached_package_info(
     merged.release_metadata_complete |= release_metadata_complete;
     merged.latest_version_hint = latest_version_hint;
     merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
+    merged.expired_within_release_age_window =
+        merged_expired_within_release_age_window(existing, incoming);
     merged
 }
 
@@ -772,6 +829,73 @@ mod preferred_provenance_tests {
         }))
         .unwrap();
         super::super::parse::parse_owned_partial_metadata_to_cache_info(metadata)
+    }
+
+    fn complete_history(versions: &[&str]) -> CachedPackageInfo {
+        let latest = versions.last().expect("at least one version");
+        let versions: serde_json::Map<_, _> = versions
+            .iter()
+            .map(|version| {
+                (
+                    (*version).to_string(),
+                    serde_json::json!({ "name": "pkg", "version": version }),
+                )
+            })
+            .collect();
+        let metadata = serde_json::from_value(serde_json::json!({
+            "name": "pkg", "dist-tags": { "latest": latest }, "versions": versions
+        }))
+        .unwrap();
+        super::super::parse::parse_owned_metadata_to_cache_info(metadata)
+    }
+
+    #[test]
+    fn a_current_list_arriving_after_a_kept_one_drops_what_the_registry_removed_since() {
+        let mut kept = complete_history(&["0.9.0", "1.0.0"]);
+        let mut tags = kept.dist_tags().clone();
+        tags.insert("next".to_string(), NpmVersion::parse("0.9.0").unwrap());
+        kept.set_dist_tags(tags);
+        kept.expired_within_release_age_window = true;
+        let current = complete_history(&["1.0.0", "2.0.0"]);
+
+        let merged = merge_cached_package_info(&kept, &current);
+
+        assert!(!merged.expired_within_release_age_window);
+        assert!(
+            !merged
+                .versions
+                .contains(&NpmVersion::parse("0.9.0").unwrap()),
+            "0.9.0 was unpublished since the kept list"
+        );
+        assert_eq!(
+            merged.dist_tags().get("next"),
+            None,
+            "the `next` tag was deleted since"
+        );
+    }
+
+    #[test]
+    fn a_merge_keeps_the_release_age_window_mark_until_a_current_complete_list_joins() {
+        let mut kept = complete_history(&["1.0.0"]);
+        kept.expired_within_release_age_window = true;
+        let current = complete_history(&["1.0.0", "2.0.0"]);
+        let mut current_partial = partial("2.0.0");
+        current_partial.versions_complete = false;
+        let two = NpmVersion::parse("2.0.0").unwrap();
+
+        for merged in [
+            merge_cached_package_info(&kept, &current),
+            merge_cached_package_info(&current, &kept),
+        ] {
+            assert!(!merged.expired_within_release_age_window);
+            assert_eq!(merged.latest_version.as_ref(), Some(&two));
+            assert_eq!(merged.dist_tags().get("latest"), Some(&two));
+        }
+        assert!(
+            merge_cached_package_info(&kept, &current_partial).expired_within_release_age_window,
+            "a partial list can't vouch for versions outside what it covers"
+        );
+        assert!(merge_cached_package_info(&kept, &kept.clone()).expired_within_release_age_window);
     }
 
     #[test]

@@ -9,8 +9,9 @@ use super::manifest::{
     fetch_metadata_for_resolver_with_trace_detail, fetch_preferred_metadata_for_resolver,
     fetch_preferred_prefetch_metadata_for_resolver, hydrate_cached_manifest_for_edge,
     parse_borrowed_fetched_metadata, parse_cached_metadata_for_resolver, parse_fetched_metadata,
-    parse_partial_fetched_metadata, publish_direct_base_fact, read_stale_seed_view,
-    reads_public_npm, stale_seed_dependencies, try_fetch_exact_metadata_for_resolver,
+    parse_partial_fetched_metadata, peer_manifest_with_current_tags, publish_direct_base_fact,
+    read_stale_seed_view, reads_public_npm, stale_seed_dependencies,
+    try_fetch_exact_metadata_for_resolver,
 };
 use super::peer::{drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from};
 use super::prelude::*;
@@ -4445,6 +4446,14 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                 AHashMap<CanonicalKey, Result<Arc<CachedPackageInfo>, ResolveError>>;
             let prefetched_peer_results: Arc<parking_lot::Mutex<PrefetchedPeerMap>> =
                 Arc::new(parking_lot::Mutex::new(AHashMap::new()));
+            let peers_named_by_tag: Arc<AHashSet<CanonicalKey>> = Arc::new(
+                state
+                    .peer_requirements
+                    .iter()
+                    .filter(|requirement| requirement.range.dist_tag().is_some())
+                    .map(|requirement| requirement.canonical.clone())
+                    .collect(),
+            );
             if !state.peer_requirements.is_empty() {
                 let mut missing_peer_canonicals: Vec<CanonicalKey> = Vec::new();
                 let mut seen_peers: AHashSet<&CanonicalKey> = AHashSet::new();
@@ -4476,6 +4485,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                         info.versions_complete
                             && !info.needs_policy_metadata(&req.canonical, &policy)
                             && !info.needs_platform_metadata()
+                            && !(needs_dist_tag && info.expired_within_release_age_window)
                     });
                     if !already_ready {
                         missing_peer_canonicals.push(req.canonical.clone());
@@ -4493,6 +4503,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                             let shared_cache = shared_cache.clone();
                             let shared_fact_cache = shared_fact_cache.clone();
                             let policy = policy.clone();
+                            let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                             async move {
                                 let res = if let Some(info_arc) =
                                     cached_manifest_from_importer_or_facts(
@@ -4551,6 +4562,16 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                                         }
                                     }
                                 };
+                                let res = peer_manifest_with_current_tags(
+                                    &canonical,
+                                    res,
+                                    requirements_name_a_tag,
+                                    &client,
+                                    &route_table,
+                                    &shared_cache,
+                                    &policy,
+                                )
+                                .await;
                                 (canonical, res)
                             }
                         })
@@ -4581,63 +4602,77 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                     let shared_fact_cache = shared_fact_cache_drain.clone();
                     let policy = policy_drain.clone();
                     let prefetched = Arc::clone(&prefetched_drain);
+                    let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                     async move {
-                        if let Some(result) = prefetched.lock().remove(&canonical) {
-                            return result;
-                        }
-                        if let Some(info_arc) = cached_manifest_from_importer_or_facts(
-                            &shared_cache,
-                            shared_fact_cache.as_ref(),
-                            &canonical,
-                        ) && info_arc.versions_complete
-                        {
-                            return ensure_policy_metadata_for_cached_manifest(
+                        let fetched = async {
+                            if let Some(result) = prefetched.lock().remove(&canonical) {
+                                return result;
+                            }
+                            if let Some(info_arc) = cached_manifest_from_importer_or_facts(
+                                &shared_cache,
+                                shared_fact_cache.as_ref(),
                                 &canonical,
-                                info_arc,
+                            ) && info_arc.versions_complete
+                            {
+                                return ensure_policy_metadata_for_cached_manifest(
+                                    &canonical,
+                                    info_arc,
+                                    &client,
+                                    &route_table,
+                                    &shared_cache,
+                                    &policy,
+                                    trace_metadata_fetches,
+                                )
+                                .await;
+                            }
+                            let fetched = match fetch_metadata_for_resolver_with_trace_detail(
                                 &client,
                                 &route_table,
-                                &shared_cache,
+                                &canonical,
                                 &policy,
+                                false,
                                 trace_metadata_fetches,
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(fetched) => fetched,
+                                Err(error) => {
+                                    if matches!(error, ResolveError::PackageNotFound { .. })
+                                        && let Some(workspace) =
+                                            crate::provider::activate_workspace_fallback(
+                                                &shared_cache,
+                                                &canonical,
+                                            )
+                                    {
+                                        return Ok(workspace);
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            publish_direct_base_fact(
+                                shared_fact_cache.as_ref(),
+                                &route_table,
+                                &canonical,
+                                fetched.shared_fact,
+                            );
+                            let info_arc = fetched.info;
+                            Ok(insert_or_merge_cached_package_info(
+                                &shared_cache,
+                                canonical.clone(),
+                                info_arc,
+                            ))
                         }
-                        let fetched = match fetch_metadata_for_resolver_with_trace_detail(
+                        .await;
+                        peer_manifest_with_current_tags(
+                            &canonical,
+                            fetched,
+                            requirements_name_a_tag,
                             &client,
                             &route_table,
-                            &canonical,
+                            &shared_cache,
                             &policy,
-                            false,
-                            trace_metadata_fetches,
                         )
                         .await
-                        {
-                            Ok(fetched) => fetched,
-                            Err(error) => {
-                                if matches!(error, ResolveError::PackageNotFound { .. })
-                                    && let Some(workspace) =
-                                        crate::provider::activate_workspace_fallback(
-                                            &shared_cache,
-                                            &canonical,
-                                        )
-                                {
-                                    return Ok(workspace);
-                                }
-                                return Err(error);
-                            }
-                        };
-                        publish_direct_base_fact(
-                            shared_fact_cache.as_ref(),
-                            &route_table,
-                            &canonical,
-                            fetched.shared_fact,
-                        );
-                        let info_arc = fetched.info;
-                        Ok(insert_or_merge_cached_package_info(
-                            &shared_cache,
-                            canonical.clone(),
-                            info_arc,
-                        ))
                     }
                 },
             )

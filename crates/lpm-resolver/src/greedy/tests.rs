@@ -9508,6 +9508,435 @@ async fn stale_cache_wave_failure_leaves_demand_to_fetch_on_its_own() {
     drop(arrivals);
 }
 
+fn now_unix() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// Make the registry's last validation of every cached entry two hours old.
+fn validated_two_hours_ago(cache: &std::path::Path) {
+    lpm_registry::set_metadata_cache_validation_time(
+        cache,
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+    );
+}
+
+/// A release age of `secs` whose cutoff is `secs` before now, as a command
+/// starting now would have.
+fn release_age_ending_now(secs: u64) -> ResolverPolicy {
+    ResolverPolicy::with_cutoff_unix(secs, now_unix() - secs as i64, TrustPolicyMode::Off)
+}
+
+/// Resolve `root` (depending on `child` with `range`) under `policy` so the
+/// cache holds what that policy reads, expire the cache two hours ago, and
+/// leave the registry serving `root` and `child_now` (the child's document as
+/// it stands now).
+async fn cache_pair_under_policy_then_expire(
+    server: &wiremock::MockServer,
+    cache: &std::path::Path,
+    (root, child, range): (&str, &str, &str),
+    policy: &ResolverPolicy,
+    child_now: Option<serde_json::Value>,
+) {
+    let root_document = single_version_packument(root, &[(child, range)]);
+    let child_document = single_version_packument(child, &[]);
+    mount_packument(server, root, &root_document, "\"root-1\"").await;
+    mount_packument(server, child, &child_document, "\"child-1\"").await;
+    resolve_with_cache_options(server, cache, root, 8, OverrideSet::empty(), policy.clone()).await;
+    validated_two_hours_ago(cache);
+    server.reset().await;
+    mount_packument(server, root, &root_document, "\"root-1\"").await;
+    let (child_document, child_etag) =
+        child_now.map_or((child_document, "\"child-1\""), |now| (now, "\"child-2\""));
+    mount_packument(server, child, &child_document, child_etag).await;
+}
+
+/// `name` with 1.0.0 published in 2025 and 1.1.0 published at `published_at`,
+/// `latest` on 1.1.0, and `modified` at the later publication.
+fn packument_with_a_second_release(name: &str, published_at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "modified": published_at,
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": {
+            "1.0.0": version_document_json(name, "1.0.0", &[]),
+            "1.1.0": version_document_json(name, "1.1.0", &[])
+        },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z", "1.1.0": published_at }
+    })
+}
+
+async fn packument_requests(server: &wiremock::MockServer, name: &str) -> usize {
+    let path = format!("/{name}");
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == path)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_resolves_from_a_cache_the_registry_validated_within_its_window_without_requests()
+ {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = release_age_ending_now(86_400);
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("window-root", "window-child", "^1.0.0"),
+        &policy,
+        None,
+    )
+    .await;
+
+    let resolved = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "window-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(resolved, ["window-child@1.0.0", "window-root@1.0.0"]);
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "a version missing from documents validated two hours ago would be inside a one-day release age"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_age_revalidates_a_cache_the_registry_validated_before_its_window() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = release_age_ending_now(3_600);
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("hour-root", "hour-child", "^1.0.0"),
+        &policy,
+        None,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "hour-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(packument_requests(&server, "hour-root").await, 1);
+    assert_eq!(packument_requests(&server, "hour-child").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_release_age_keeps_transitive_packages_on_the_registry_lifetime() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = ResolverPolicy::with_cutoff_unix_and_release_age_packages(
+        86_400,
+        now_unix() - 86_400,
+        TrustPolicyMode::Off,
+        [CanonicalKey::npm("scoped-root")],
+    );
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("scoped-root", "scoped-child", "^1.0.0"),
+        &policy,
+        None,
+    )
+    .await;
+
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "scoped-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(packument_requests(&server, "scoped-root").await, 0);
+    assert_eq!(
+        packument_requests(&server, "scoped-child").await,
+        1,
+        "the release age doesn't cover a transitive package, so neither does its window"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dist_tag_never_resolves_against_a_document_the_release_age_window_kept() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = release_age_ending_now(86_400);
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("tagging-root", "tagged-child", "latest"),
+        &policy,
+        Some(packument_with_a_second_release(
+            "tagged-child",
+            "2025-02-01T00:00:00.000Z",
+        )),
+    )
+    .await;
+
+    let resolved = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "tagging-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(
+        resolved,
+        ["tagged-child@1.1.0", "tagging-root@1.0.0"],
+        "dist-tags move without any version aging, so `latest` follows the registry"
+    );
+    assert_eq!(packument_requests(&server, "tagging-root").await, 0);
+    assert_eq!(packument_requests(&server, "tagged-child").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_named_by_dist_tag_never_resolves_against_a_document_the_release_age_window_kept() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let policy = release_age_ending_now(86_400);
+    let mut host = single_version_packument("peer-host", &[]);
+    host["versions"]["1.0.0"]["peerDependencies"] = serde_json::json!({ "tagged-peer": "latest" });
+    mount_packument(&server, "peer-host", &host, "\"host-1\"").await;
+    mount_packument(
+        &server,
+        "tagged-peer",
+        &single_version_packument("tagged-peer", &[]),
+        "\"peer-1\"",
+    )
+    .await;
+    resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "peer-host",
+        8,
+        OverrideSet::empty(),
+        policy.clone(),
+    )
+    .await;
+    validated_two_hours_ago(cache.path());
+    server.reset().await;
+    mount_packument(&server, "peer-host", &host, "\"host-1\"").await;
+    mount_packument(
+        &server,
+        "tagged-peer",
+        &packument_with_a_second_release("tagged-peer", "2025-02-01T00:00:00.000Z"),
+        "\"peer-2\"",
+    )
+    .await;
+
+    let resolved = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "peer-host",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(resolved, ["peer-host@1.0.0", "tagged-peer@1.1.0"]);
+    assert_eq!(packument_requests(&server, "peer-host").await, 0);
+    assert_eq!(packument_requests(&server, "tagged-peer").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_document_picks_what_a_fresh_one_would_when_a_release_is_inside_the_age() {
+    const CUTOFF: i64 = 1_748_736_000;
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, CUTOFF, TrustPolicyMode::Off);
+    let child_now = packument_with_a_second_release("young-child", "2025-07-01T00:00:00.000Z");
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    cache_pair_under_policy_then_expire(
+        &server,
+        cache.path(),
+        ("young-root", "young-child", "^1.0.0"),
+        &policy,
+        Some(child_now.clone()),
+    )
+    .await;
+
+    let kept = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "young-root",
+        8,
+        OverrideSet::empty(),
+        policy.clone(),
+    )
+    .await;
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let fresh_server = wiremock::MockServer::start().await;
+    mount_packument(
+        &fresh_server,
+        "young-root",
+        &single_version_packument("young-root", &[("young-child", "^1.0.0")]),
+        "\"root-1\"",
+    )
+    .await;
+    mount_packument(&fresh_server, "young-child", &child_now, "\"child-2\"").await;
+    let fresh_cache = tempfile::tempdir().unwrap();
+    let fresh = resolve_with_cache_options(
+        &fresh_server,
+        fresh_cache.path(),
+        "young-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(kept, fresh, "1.1.0 is inside the release age either way");
+    assert_eq!(kept, ["young-child@1.0.0", "young-root@1.0.0"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_latest_move_reaches_a_kept_document_only_once_its_window_ends() {
+    let policy = release_age_ending_now(86_400);
+    let root = single_version_packument("rollback-root", &[("rollback-child", "^1.0.0")]);
+    let before = packument_with_a_second_release("rollback-child", "2025-02-01T00:00:00.000Z");
+    let mut rolled_back = before.clone();
+    rolled_back["dist-tags"]["latest"] = serde_json::json!("1.0.0");
+    let mut picks = Vec::with_capacity(2);
+    for validated_ago in [2 * 3600, 2 * 24 * 3600] {
+        let server = wiremock::MockServer::start().await;
+        let cache = tempfile::tempdir().unwrap();
+        mount_packument(&server, "rollback-root", &root, "\"root-1\"").await;
+        mount_packument(&server, "rollback-child", &before, "\"child-1\"").await;
+        resolve_with_cache_options(
+            &server,
+            cache.path(),
+            "rollback-root",
+            8,
+            OverrideSet::empty(),
+            policy.clone(),
+        )
+        .await;
+        lpm_registry::set_metadata_cache_validation_time(
+            cache.path(),
+            std::time::SystemTime::now() - std::time::Duration::from_secs(validated_ago),
+        );
+        server.reset().await;
+        mount_packument(&server, "rollback-root", &root, "\"root-1\"").await;
+        mount_packument(&server, "rollback-child", &rolled_back, "\"child-2\"").await;
+        picks.push(
+            resolve_with_cache_options(
+                &server,
+                cache.path(),
+                "rollback-root",
+                8,
+                OverrideSet::empty(),
+                policy.clone(),
+            )
+            .await,
+        );
+    }
+
+    assert_eq!(
+        picks,
+        [
+            ["rollback-child@1.1.0", "rollback-root@1.0.0"],
+            ["rollback-child@1.0.0", "rollback-root@1.0.0"],
+        ],
+        "within its window a kept document still prefers the `latest` it recorded"
+    );
+}
+
+/// Serve `document` the way registry.npmjs.org does: the abbreviated
+/// document carries no `time`, the full one does.
+async fn mount_npm_documents(server: &wiremock::MockServer, document: &serde_json::Value) {
+    let name = document["name"].as_str().unwrap();
+    let mut abbreviated = document.clone();
+    abbreviated.as_object_mut().unwrap().remove("time");
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{name}")))
+        .and(wiremock::matchers::header(
+            "accept",
+            "application/vnd.npm.install-v1+json",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(abbreviated),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{name}")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(document),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_document_dates_its_versions_from_the_expired_release_times_of_the_same_revision() {
+    const CUTOFF: i64 = 1_748_736_000;
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, CUTOFF, TrustPolicyMode::Off);
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    mount_npm_documents(
+        &server,
+        &packument_with_a_second_release("dated-root", "2025-07-01T00:00:00.000Z"),
+    )
+    .await;
+    let cold = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "dated-root",
+        8,
+        OverrideSet::empty(),
+        policy.clone(),
+    )
+    .await;
+    assert!(
+        packument_requests(&server, "dated-root").await > 1,
+        "the abbreviated document carries no publish times, so the cold resolve reads them"
+    );
+    validated_two_hours_ago(cache.path());
+    server.reset().await;
+
+    let kept = resolve_with_cache_options(
+        &server,
+        cache.path(),
+        "dated-root",
+        8,
+        OverrideSet::empty(),
+        policy,
+    )
+    .await;
+
+    assert_eq!(cold, ["dated-root@1.0.0"]);
+    assert_eq!(kept, cold, "1.1.0 stays inside the release age");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "release times recorded for the kept document's revision answer without a request"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_cache_wave_leaves_release_age_packages_to_demand() {
     let server = wiremock::MockServer::start().await;

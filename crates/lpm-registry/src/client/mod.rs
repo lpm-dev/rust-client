@@ -52,7 +52,7 @@ pub use self::auth::AuthPosture;
 pub use self::body::parse_capped_api_json;
 pub use self::cache::{
     CachedPlatformMetadata, CachedPlatformVersion, CachedVersionManifestSummary,
-    ensure_private_metadata_cache_dir,
+    ensure_private_metadata_cache_dir, set_metadata_cache_validation_time,
 };
 pub use self::firewall::{
     NpmFirewallAction, NpmFirewallBatchPackage, NpmFirewallBatchResponse,
@@ -77,7 +77,7 @@ pub use self::public_npm::PublicNpmAccess;
 pub use self::second_factor::SecondFactorProof;
 pub use self::state::{
     AdaptiveDownloadedTarball, BufferedTarball, CompressedTarballSpoolReservation,
-    DownloadedTarball, FanOutStats, HttpClients, PackageMetadataFetchError,
+    DownloadedTarball, FanOutStats, HttpClients, MetadataFreshness, PackageMetadataFetchError,
     PackageMetadataFetchTimings, RegistryClient, TimedDirectResolution, TimedPackageMetadata,
     TimedPreferredMetadata, TimedPreferredResolution, TimedReleaseTimeMetadata,
 };
