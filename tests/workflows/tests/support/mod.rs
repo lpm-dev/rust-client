@@ -47,6 +47,7 @@ pub mod lpm_dependency_advisory;
 pub mod mock_registry;
 pub mod platform_skipped_optional;
 pub mod request_gate;
+pub mod single_use_oidc;
 pub mod source_recovery;
 pub mod terminal;
 pub mod tls_front;

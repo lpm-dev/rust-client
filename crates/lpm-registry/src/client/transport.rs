@@ -579,24 +579,33 @@ impl RegistryClient {
         rejected_bearer: Option<&str>,
         refusal: PackageRefusal,
     ) -> bool {
-        let Some(credential) = self.ci_read.as_ref().filter(|credential| {
-            credential.serves(&self.base_url) && credential.exchanges_on_refused_reads()
-        }) else {
+        let Some(credential) = self
+            .ci_read
+            .as_ref()
+            .filter(|credential| credential.serves(&self.base_url))
+        else {
             return false;
         };
-        let refused_read = super::ci_read::CiReadPurpose::RefusedRead;
-        match rejected_bearer {
-            None => credential.obtain(self, None, refused_read).await,
+        let needs_exchange = match rejected_bearer {
+            None => true,
             Some(rejected) if credential.issued(rejected) => {
                 // Another task may have renewed it since this request left.
                 if credential.token().is_some_and(|token| token != rejected) {
                     return true;
                 }
                 refusal == PackageRefusal::Credential
-                    && credential.obtain(self, Some(rejected), refused_read).await
             }
             Some(_) => false,
-        }
+        };
+        needs_exchange
+            && credential.may_exchange_on_refused_read()
+            && credential
+                .obtain(
+                    self,
+                    rejected_bearer,
+                    super::ci_read::CiReadPurpose::RefusedRead,
+                )
+                .await
     }
 
     fn ci_read_issued(&self, bearer: &str) -> bool {

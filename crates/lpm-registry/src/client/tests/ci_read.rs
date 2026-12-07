@@ -5,6 +5,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PRIVATE: &str = "@lpm.dev/acme.secret";
+const KEPT_FOR_PUBLISH: &str = "this job's own OIDC token is kept for `lpm publish`";
 const OTHER_PRIVATE: &str = "@lpm.dev/acme.other";
 
 /// What a counting exchange answers on its `n`th call (from 0).
@@ -82,7 +83,7 @@ fn package(name: &str) -> PackageName {
 async fn concurrent_reads_refused_without_a_credential_share_one_exchanged_token() {
     let server = registry_hiding(&[PRIVATE, OTHER_PRIVATE]).await;
     let (exchange, calls, purposes) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     let clone = client.clone_with_config();
 
     let (private, other) = (package(PRIVATE), package(OTHER_PRIVATE));
@@ -108,7 +109,7 @@ async fn a_public_package_is_read_without_an_exchange() {
         .mount(&server)
         .await;
     let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     client
         .get_package_metadata(&package("@lpm.dev/acme.public"))
@@ -123,7 +124,7 @@ async fn a_failed_exchange_says_why_and_is_not_tried_again() {
     let server = registry_hiding(&[PRIVATE]).await;
     let (exchange, calls, _) =
         counting_exchange(|_| Err("OIDC_READ_POLICY_DISABLED: the read policy is turned off"));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     for _ in 0..2 {
         let error = client
@@ -146,7 +147,7 @@ async fn a_credential_the_registry_refuses_is_never_swapped_for_an_exchanged_one
     let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
     let client = client_for(&server)
         .with_token("user-token")
-        .with_ci_read_exchange(exchange, true);
+        .with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     client
         .get_package_metadata(&package(PRIVATE))
@@ -160,13 +161,18 @@ async fn a_credential_the_registry_refuses_is_never_swapped_for_an_exchanged_one
 async fn a_refused_read_exchanges_nothing_when_only_up_front_exchanges_are_allowed() {
     let server = registry_hiding(&[PRIVATE]).await;
     let (exchange, calls, purposes) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, false);
+    let client = client_for(&server)
+        .with_ci_read_exchange(exchange, CiRefusedReads::Decline(KEPT_FOR_PUBLISH.into()));
 
-    client
+    let declined = client
         .get_package_metadata(&package(PRIVATE))
         .await
         .unwrap_err();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(declined, LpmError::CiReadExchangeFailed(ref reason) if reason == KEPT_FOR_PUBLISH),
+        "{declined:?}"
+    );
 
     assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
     assert_eq!(*purposes.lock().unwrap(), [CiReadPurpose::Upfront]);
@@ -181,7 +187,7 @@ async fn an_up_front_exchange_that_fails_is_the_error() {
     let (exchange, _, _) = counting_exchange(|_| Err("OIDC_ACCOUNT_NOT_LINKED"));
     let client = RegistryClient::new()
         .with_base_url("http://127.0.0.1:1")
-        .with_ci_read_exchange(exchange, true);
+        .with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     let error = client.obtain_ci_read_token_for_reads().await.unwrap_err();
 
@@ -201,7 +207,7 @@ async fn a_token_that_expires_too_soon_to_use_is_reported() {
             expires_at: Some(std::time::SystemTime::now()),
         })
     });
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     let error = client
         .get_package_metadata(&package(PRIVATE))
@@ -238,7 +244,7 @@ async fn a_token_the_registry_stops_taking_is_renewed_on_the_next_refused_read()
         .await;
     let (exchange, calls, _) =
         counting_exchange(|call| Ok(token(&format!("ci-read-token-{call}"))));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     client
         .get_package_metadata(&package(PRIVATE))
@@ -262,7 +268,7 @@ async fn a_token_the_registry_stops_taking_is_renewed_at_most_up_to_the_limit() 
         .await;
     let (exchange, calls, _) =
         counting_exchange(|call| Ok(token(&format!("ci-read-token-{call}"))));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     for _ in 0..5 {
         client
@@ -278,7 +284,7 @@ async fn a_token_the_registry_stops_taking_is_renewed_at_most_up_to_the_limit() 
 async fn the_exchanged_token_goes_only_to_the_registry_it_came_from() {
     let server = registry_hiding(&[PRIVATE]).await;
     let (exchange, _, _) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -309,7 +315,7 @@ async fn the_exchanged_token_goes_only_to_the_registry_it_came_from() {
 async fn an_empty_exchanged_token_counts_as_a_failure() {
     let server = registry_hiding(&[PRIVATE]).await;
     let (exchange, _, _) = counting_exchange(|_| Ok(token("")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     client
         .get_package_metadata(&package(PRIVATE))
@@ -346,7 +352,7 @@ async fn a_batch_that_leaves_out_a_private_package_is_asked_again_after_one_exch
         .mount(&server)
         .await;
     let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     let metadata = client.batch_metadata(&[PRIVATE.to_owned()]).await.unwrap();
 
@@ -358,7 +364,7 @@ async fn a_batch_that_leaves_out_a_private_package_is_asked_again_after_one_exch
 async fn an_exchanged_token_never_counts_as_the_client_s_own_bearer() {
     let server = registry_hiding(&[PRIVATE]).await;
     let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -423,7 +429,7 @@ fn numbered_tokens() -> (
 async fn a_refusal_of_one_package_leaves_a_working_token_alone() {
     let server = registry_taking_the_first_two_tokens().await;
     let (exchange, calls, _) = numbered_tokens();
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -447,7 +453,7 @@ async fn a_refusal_of_one_package_leaves_a_working_token_alone() {
 async fn a_refusal_that_arrives_after_another_renewal_uses_the_renewed_token() {
     let server = registry_taking_the_first_two_tokens().await;
     let (exchange, calls, _) = numbered_tokens();
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -504,7 +510,7 @@ fn lapse_held_token(client: &RegistryClient) {
 async fn a_token_nearing_expiry_is_not_sent_and_the_next_refused_read_renews_it() {
     let server = registry_taking_the_first_two_tokens().await;
     let (exchange, calls, _) = half_hour_tokens();
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -536,7 +542,7 @@ fn a_client_with_the_ci_credential_is_pooled_apart_from_one_without() {
     let plain = RegistryClient::new().with_base_url("https://lpm.dev");
     let with_credential = plain
         .clone_with_config()
-        .with_ci_read_exchange(exchange, true);
+        .with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     assert_ne!(
         plain.transport_cache_identity(),
@@ -559,7 +565,7 @@ async fn a_token_nearing_expiry_is_renewed_even_when_the_client_has_a_session_wi
     let (exchange, calls, _) = half_hour_tokens();
     let client = client_for(&server)
         .with_session(Arc::new(lpm_auth::SessionManager::new(server.uri(), None)))
-        .with_ci_read_exchange(exchange, true);
+        .with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -614,7 +620,7 @@ async fn a_token_refused_with_a_coded_401_is_renewed_on_the_next_read() {
         .mount(&server)
         .await;
     let (exchange, calls, _) = numbered_tokens();
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     let refused = client
         .get_package_metadata(&package(PRIVATE))
@@ -659,7 +665,7 @@ async fn an_anonymous_batch_answered_after_another_task_s_exchange_is_asked_agai
         .mount(&server)
         .await;
     let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
 
     let (batched, read) = ([OTHER_PRIVATE.to_owned()], package(PRIVATE));
     let (batch, read) = tokio::join!(
@@ -676,7 +682,7 @@ async fn an_anonymous_batch_answered_after_another_task_s_exchange_is_asked_agai
 async fn a_batch_sent_with_an_exchanged_token_renews_nothing_when_it_leaves_a_package_out() {
     let server = registry_taking_the_first_two_tokens().await;
     let (exchange, calls, _) = half_hour_tokens();
-    let client = client_for(&server).with_ci_read_exchange(exchange, true);
+    let client = client_for(&server).with_ci_read_exchange(exchange, CiRefusedReads::Exchange);
     client
         .get_package_metadata(&package(PRIVATE))
         .await
@@ -701,4 +707,22 @@ async fn a_batch_sent_with_an_exchanged_token_renews_nothing_when_it_leaves_a_pa
 
     assert!(omitted.unwrap().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_of_one_package_with_an_exchanged_token_never_blames_declined_reads() {
+    let server = registry_taking_the_first_two_tokens().await;
+    let (exchange, _, _) = numbered_tokens();
+    let client = client_for(&server)
+        .with_ci_read_exchange(exchange, CiRefusedReads::Decline(KEPT_FOR_PUBLISH.into()));
+    assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
+
+    let missing = client
+        .get_package_metadata(&package("@lpm.dev/acme.missing"))
+        .await
+        .unwrap_err();
+
+    assert!(missing.is_not_found(), "{missing:?}");
+    assert!(!missing.to_string().contains(KEPT_FOR_PUBLISH), "{missing}");
+    assert_eq!(client.ci_read_failure(), None);
 }

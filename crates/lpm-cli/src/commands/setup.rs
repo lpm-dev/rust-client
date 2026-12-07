@@ -475,8 +475,11 @@ pub(crate) fn run_ci_platform(
             format!(
                 "deploy:
   id_tokens:
+    # For `lpm env pull --oidc` and `lpm publish`.
     LPM_OIDC_TOKEN:
       aud: https://lpm.dev
+    # For reading private @lpm.dev packages. LPM.dev takes each token once,
+    # so one LPM command in this job can read with it.
     LPM_OIDC_READ_TOKEN:
       aud: https://lpm.dev
   script:
@@ -487,7 +490,7 @@ pub(crate) fn run_ci_platform(
             format!(
                 "lpm env oidc allow --allow-server-decryption --provider=gitlab --project-id=<numeric-project-id> --branch=main --env={env_mode}"
             ),
-            "Store the policy ID returned by `lpm env oidc allow` as an LPM_OIDC_POLICY_ID CI/CD variable. Mark it protected only when every allowed ref is protected. LPM.dev takes each OIDC token once: LPM reads private @lpm.dev packages with LPM_OIDC_READ_TOKEN and keeps LPM_OIDC_TOKEN for the env pull and `lpm publish`.".to_string(),
+            "Store the policy ID returned by `lpm env oidc allow` as an LPM_OIDC_POLICY_ID CI/CD variable. Mark it protected only when every allowed ref is protected.".to_string(),
         ),
         CiWorkflowTarget::Vercel => {
             let pulled_env = requested_env.unwrap_or(REQUIRED_VERCEL_TARGET_ENV);

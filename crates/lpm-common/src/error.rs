@@ -544,9 +544,7 @@ pub enum LpmError {
     )]
     #[diagnostic(
         code(lpm::auth_required),
-        help(
-            "Fix what the reason names in the read policy under Settings → Tokens on lpm.dev, or set the LPM_TOKEN environment variable."
-        )
+        help("Fix what the reason names, or set the LPM_TOKEN environment variable.")
     )]
     CiReadExchangeFailed(String),
 
@@ -2752,7 +2750,7 @@ mod tests {
             "authentication required: this CI job's OIDC token couldn't be exchanged for a read token: OIDC_READ_POLICY_DISABLED: the read policy is turned off"
         );
         let help = error.help().unwrap().to_string();
-        assert!(help.contains("read policy"), "{help}");
+        assert!(help.contains("Fix what the reason names"), "{help}");
         assert!(help.contains("LPM_TOKEN"), "{help}");
         assert!(!help.contains("lpm login"), "{help}");
     }

@@ -1069,19 +1069,19 @@ impl RegistryClient {
 
     /// Gives this client the CI job's OIDC identity to exchange, through
     /// `exchange`, for a read token from this client's registry: when a
-    /// caller asks before anything is refused, and, if `on_refused_reads`,
+    /// caller asks before anything is refused, and, as `refused_reads` says,
     /// when a package read is refused while there is no credential. Every
     /// clone shares the one credential, and its token is sent only to that
     /// registry.
     pub fn with_ci_read_exchange(
         mut self,
         exchange: super::CiReadExchange,
-        on_refused_reads: bool,
+        refused_reads: super::CiRefusedReads,
     ) -> Self {
         self.ci_read = Some(Arc::new(super::ci_read::CiReadCredential::new(
             self.base_url.clone(),
             exchange,
-            on_refused_reads,
+            refused_reads,
         )));
         self
     }

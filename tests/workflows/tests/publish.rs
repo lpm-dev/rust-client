@@ -673,6 +673,38 @@ async fn publish_in_a_vercel_build_uses_its_token_and_never_asks_vercel() {
 }
 
 #[tokio::test]
+async fn publish_never_exchanges_a_token_minted_for_reads() {
+    let mock = MockRegistry::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(
+        r#"{"name":"@lpm.dev/testuser.read-token-only","version":"1.0.0","main":"index.js","license":"MIT"}"#,
+    );
+    project.write_file("index.js", "module.exports = {}");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("GITLAB_CI", "true")
+        .env("LPM_OIDC_READ_TOKEN", "gitlab-read-jwt")
+        .env("LPM_INTERNAL_TEST_READ_TOKEN_LOOPBACK", "1")
+        .args(["publish", "--yes", "--lpm", "--dry-run"])
+        .output()
+        .expect("run publish");
+
+    let requests = mock.server().received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.url.path() == "/api/registry/-/token/oidc"),
+        "publish must not exchange LPM_OIDC_READ_TOKEN: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
 async fn publish_in_a_vercel_build_without_a_token_never_exchanges_or_asks_vercel() {
     let mock = MockRegistry::start().await;
     mock.with_publish_endpoint().await;

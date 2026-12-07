@@ -429,7 +429,7 @@ async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
         "a refused exchange stays an authentication error: {stdout}"
     );
     assert!(
-        stdout.contains("read policy under Settings"),
+        stdout.contains("Fix what the reason names"),
         "the JSON error must say what to fix: {stdout}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -517,6 +517,185 @@ async fn audit_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
     );
 }
 
+/// `lpm` in a GitLab job whose `id_tokens` give it `LPM_OIDC_TOKEN` and, if
+/// `read_token`, `LPM_OIDC_READ_TOKEN` too.
+fn lpm_in_a_gitlab_job(
+    project: &TempProject,
+    registry_url: &str,
+    read_token: bool,
+) -> assert_cmd::Command {
+    let mut command = lpm_with_registry(project, registry_url);
+    command
+        .env("GITLAB_CI", "true")
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt");
+    if read_token {
+        command
+            .env("LPM_OIDC_READ_TOKEN", "gitlab-read-jwt")
+            .env("LPM_INTERNAL_TEST_READ_TOKEN_LOOPBACK", "1");
+    }
+    command
+}
+
+const FIREWALL_CHECKED: &str = "firewall-checked";
+
+/// A registry that serves `FIREWALL_CHECKED`, lets it past LPM Firewall only
+/// for the read token an exchange gives, exchanges each provider token
+/// once, and takes a publish preflight with the publish token one gives.
+async fn registry_for_a_gitlab_job_with_the_firewall_on() -> MockRegistry {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package(
+            FIREWALL_CHECKED,
+            "1.0.0",
+            &make_tarball(FIREWALL_CHECKED, "1.0.0"),
+        )
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {}", support::single_use_oidc::READ_TOKEN).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "requestId": "gitlab-firewall",
+            "policyMode": "monitor",
+            "summary": { "total": 1, "allow": 1, "warn": 0, "block": 0, "unknown": 0, "matched": 1 },
+            "decisions": [{
+                "decisionId": "dec_gitlab",
+                "name": FIREWALL_CHECKED,
+                "version": "1.0.0",
+                "action": "allow",
+                "verdict": "clean",
+                "reason": "test allowed package",
+                "matchSource": "package",
+                "policyMode": "monitor",
+                "enqueueScan": false
+            }]
+        })))
+        .mount(registry.server())
+        .await;
+    support::single_use_oidc::mount(registry.server()).await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/package/publish-preflight"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {}", support::single_use_oidc::PUBLISH_TOKEN).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "name": GITLAB_PUBLISHED,
+            "version": "1.0.0",
+            "packageExists": true
+        })))
+        .mount(registry.server())
+        .await;
+    registry
+}
+
+const GITLAB_PUBLISHED: &str = "@lpm.dev/acme.gitlab-app";
+
+fn gitlab_job_project() -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"{GITLAB_PUBLISHED}","version":"1.0.0","license":"MIT","dependencies":{{"{FIREWALL_CHECKED}":"1.0.0"}}}}"#
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    support::write_npm_firewall_global_config(&project, "monitor");
+    project
+}
+
+#[tokio::test]
+async fn a_gitlab_job_with_the_firewall_on_checks_with_its_read_token_and_still_publishes() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = gitlab_job_project();
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), true)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+    let publish = lpm_in_a_gitlab_job(&project, &registry.url(), true)
+        .args(["publish", "--yes", "--lpm", "--dry-run"])
+        .output()
+        .expect("run publish in a GitLab job");
+
+    for (step, output) in [("install", &install), ("publish", &publish)] {
+        assert!(
+            output.status.success(),
+            "{step} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        support::single_use_oidc::exchanges(registry.server()).await,
+        [
+            ("read".to_owned(), "gitlab-read-jwt".to_owned()),
+            ("publish".to_owned(), "gitlab-own-jwt".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_is_told_why_its_publish_failed() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = gitlab_job_project();
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+    let publish = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["publish", "--yes", "--lpm", "--dry-run"])
+        .output()
+        .expect("run publish in a GitLab job");
+
+    assert!(install.status.success());
+    let stderr = String::from_utf8_lossy(&publish.stderr);
+    assert!(!publish.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("OIDC_ASSERTION_REUSED")
+            && stderr.contains("npm firewall check")
+            && stderr.contains("`id_tokens` entry of their own, LPM_OIDC_READ_TOKEN"),
+        "the refused publish must say what spent its token and what to add: {stderr}"
+    );
+    assert!(!stderr.contains("gitlab-own-jwt"), "{stderr}");
+}
+
+#[tokio::test]
+async fn install_in_a_gitlab_job_without_a_read_token_says_how_to_give_reads_one() {
+    let registry = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(auth_required())
+        .mount(registry.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/token/oidc"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(registry.server())
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"gitlab-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["--json", "install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("install JSON must parse ({error}): {stdout}"));
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("LPM_OIDC_TOKEN, is kept for `lpm publish`")
+            && error.contains("`id_tokens` entry of their own, LPM_OIDC_READ_TOKEN"),
+        "{envelope}"
+    );
+}
+
 #[tokio::test]
 async fn install_in_a_gitlab_job_reads_a_private_package_with_its_read_token_and_keeps_its_own() {
     let registry = MockRegistry::start().await;
@@ -562,9 +741,7 @@ async fn install_in_a_gitlab_job_reads_a_private_package_with_its_read_token_and
         r#"{{"name":"gitlab-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
     ));
 
-    let output = lpm_with_registry(&project, &registry.url())
-        .env("LPM_OIDC_READ_TOKEN", "gitlab-read-jwt")
-        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+    let output = lpm_in_a_gitlab_job(&project, &registry.url(), true)
         .args(["install", "--no-skills", "--no-security-summary"])
         .output()
         .expect("run install in a GitLab job");

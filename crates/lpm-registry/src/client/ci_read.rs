@@ -6,6 +6,7 @@
 use futures::future::BoxFuture;
 use lpm_common::LpmError;
 use secrecy::{ExposeSecret, SecretString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -20,13 +21,22 @@ pub struct CiReadToken {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CiReadPurpose {
     /// A package read was refused while the job had no credential. Only an
-    /// OIDC source that mints a fresh assertion each time may serve it: a
-    /// job's fixed assertion, such as a GitLab `id_tokens` one, is spent by
-    /// its first exchange, and a later `lpm publish` needs it.
+    /// OIDC source a read may spend serves it: one minted for reads, or one
+    /// that mints a fresh assertion each time. The job's own fixed assertion,
+    /// such as a GitLab `id_tokens` one, is spent by its first exchange, and
+    /// a later `lpm publish` needs it.
     RefusedRead,
     /// A caller needs a token before anything is refused, as the npm
     /// firewall's checks do.
     Upfront,
+}
+
+/// Whether a package read the registry refused may start an exchange, or why
+/// it may not, which the refusal then reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CiRefusedReads {
+    Exchange,
+    Decline(String),
 }
 
 /// Exchanges the job's OIDC token for an LPM read token from the registry of
@@ -55,8 +65,10 @@ pub(super) struct CiReadCredential {
     /// The registry the exchange asks, and the only one its token is sent to.
     registry_url: String,
     exchange: CiReadExchange,
-    /// Whether a refused package read may start an exchange.
-    on_refused_reads: bool,
+    refused_reads: CiRefusedReads,
+    /// Whether a refused package read was turned away for the reason
+    /// `refused_reads` gives.
+    declined: AtomicBool,
     held: RwLock<Held>,
     /// Serializes exchanges, so callers that need one together share it.
     exchanging: tokio::sync::Mutex<()>,
@@ -75,12 +87,13 @@ impl CiReadCredential {
     pub(super) fn new(
         registry_url: String,
         exchange: CiReadExchange,
-        on_refused_reads: bool,
+        refused_reads: CiRefusedReads,
     ) -> Self {
         Self {
             registry_url,
             exchange,
-            on_refused_reads,
+            refused_reads,
+            declined: AtomicBool::new(false),
             held: RwLock::new(Held::default()),
             exchanging: tokio::sync::Mutex::new(()),
         }
@@ -91,9 +104,14 @@ impl CiReadCredential {
         self.registry_url == base_url
     }
 
-    /// Whether a refused package read may start an exchange.
-    pub(super) fn exchanges_on_refused_reads(&self) -> bool {
-        self.on_refused_reads
+    /// Whether a refused package read that needs an exchange may start one.
+    /// One that may not is remembered, so [`Self::failure`] says why.
+    pub(super) fn may_exchange_on_refused_read(&self) -> bool {
+        let exchanges = self.refused_reads == CiRefusedReads::Exchange;
+        if !exchanges {
+            self.declined.store(true, Ordering::Relaxed);
+        }
+        exchanges
     }
 
     /// The token to send, unless it expires within the margin.
@@ -124,13 +142,21 @@ impl CiReadCredential {
         }
     }
 
-    /// Why the last exchange failed, if it did.
+    /// Why the last exchange failed, if it did, or else why a refused
+    /// package read didn't start one, if one was turned away.
     pub(super) fn failure(&self) -> Option<String> {
-        self.held
+        let failure = self
+            .held
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .failure
-            .clone()
+            .clone();
+        failure.or_else(|| match &self.refused_reads {
+            CiRefusedReads::Decline(why) if self.declined.load(Ordering::Relaxed) => {
+                Some(why.clone())
+            }
+            _ => None,
+        })
     }
 
     /// Gets a token through `client` for `purpose`, unless one is at hand
