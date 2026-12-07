@@ -364,6 +364,72 @@ pub(crate) async fn publish(
     }
 }
 
+/// Refuses, before any member's lifecycle scripts run, a release that would
+/// publish more LPM.dev packages than the job's fixed OIDC token covers:
+/// one, since the registry takes each token once. It counts only on what
+/// those scripts can't change, and never a member publishing would refuse
+/// as private: the target flags, or, when no member runs a script before
+/// packing, each member's `lpm.json` `publish.registries`, read as
+/// publishing reads it. Otherwise, and for a member whose files can't be
+/// read, the count after the scripts decides.
+fn refuse_more_lpm_packages_than_a_fixed_token_covers(
+    initial_root: &SelectedReleaseWorkspaceRoot,
+    workspace: &lpm_workspace::Workspace,
+    publish_order: &[usize],
+    options: &ReleasePublishOptions,
+) -> Result<(), LpmError> {
+    if publish_order.len() < 2 {
+        return Ok(());
+    }
+    let Some(variable) = crate::oidc::fixed_publish_token_variable() else {
+        return Ok(());
+    };
+    let target_flags = options.npm
+        || options.lpm
+        || options.github
+        || options.gitlab
+        || options.publish_registry.is_some();
+    if target_flags && !options.lpm {
+        return Ok(());
+    }
+    let scripts_can_change_targets = !target_flags && !options.ignore_scripts;
+    let mut lpm_packages = 0;
+    for index in publish_order {
+        let path = &workspace.members[*index].path;
+        let read = initial_root.open_member(path).ok().and_then(|directory| {
+            publish::manifest_before_scripts(path, &directory)
+                .ok()
+                .map(|manifest| (directory, manifest))
+        });
+        let Some((directory, manifest)) = read else {
+            if scripts_can_change_targets {
+                return Ok(());
+            }
+            continue;
+        };
+        if scripts_can_change_targets && manifest.runs_scripts_before_pack {
+            return Ok(());
+        }
+        if manifest.publishable && (target_flags || publishes_to_lpm_dev(directory, path)) {
+            lpm_packages += 1;
+        }
+    }
+    if lpm_packages > 1 {
+        return Err(crate::oidc::fixed_token_publishes_one_package(
+            variable,
+            lpm_packages,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the member in `directory` publishes to LPM.dev without target
+/// flags, as far as its `lpm.json` can be read.
+fn publishes_to_lpm_dev(directory: cap_std::fs::Dir, path: &Path) -> bool {
+    publish::configured_publish_targets(&Arc::new(directory), path)
+        .is_ok_and(|targets| targets.contains(&publish::PublishTarget::Lpm))
+}
+
 async fn plan_release_publish_under_workspace_lock(
     project_dir: &Path,
     selection: &ReleaseSelection,
@@ -396,6 +462,12 @@ async fn plan_release_publish_under_workspace_lock(
     let selected = release_plan::ensure_unique_selection(&selected);
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
     let mut publish_order = release_plan::sorted_selected_indices(&graph, &selected_set)?;
+    refuse_more_lpm_packages_than_a_fixed_token_covers(
+        &initial_root,
+        &workspace,
+        &publish_order,
+        options,
+    )?;
     let planned_paths: HashSet<PathBuf> = publish_order
         .iter()
         .map(|index| workspace.members[*index].path.clone())
@@ -511,7 +583,19 @@ async fn publish_intent_members(
     let has_npm_compatible_targets = members
         .iter()
         .any(|member| member.intent.has_npm_compatible_targets());
-    let has_lpm_target = members.iter().any(|member| member.intent.has_lpm_target());
+    let lpm_packages = members
+        .iter()
+        .filter(|member| member.intent.has_lpm_target())
+        .count();
+    if lpm_packages > 1
+        && let Some(variable) = crate::oidc::fixed_publish_token_variable()
+    {
+        return Err(crate::oidc::fixed_token_publishes_one_package(
+            variable,
+            lpm_packages,
+        ));
+    }
+    let has_lpm_target = lpm_packages > 0;
     let has_npm_target = members.iter().any(|member| member.intent.has_npm_target());
     let publish_clients = publish::ReleasePublishClients::new(
         client,

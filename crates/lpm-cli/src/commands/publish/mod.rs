@@ -15,7 +15,7 @@ mod upload_lpm;
 mod version_data;
 mod wait;
 
-pub(crate) use lifecycle::PublishLifecycle;
+pub(crate) use lifecycle::{PublishLifecycle, manifest_before_scripts};
 pub(crate) use npm_artifact::prepare_npm_target_artifact;
 pub use orchestrator::run;
 pub(crate) use orchestrator::{
@@ -27,9 +27,9 @@ pub(crate) use orchestrator::{
 };
 pub(crate) use output::format_failure_help;
 pub(crate) use prepare::{
-    PublishManifest, PublishSource, bundled_lpm_json, lpm_json_refusal, prepare_publish_project,
-    read_publish_manifest_from_source, select_publish_projection, shipped_lpm_json,
-    validate_publish_tarball_size, validate_publish_version,
+    PublishManifest, PublishSource, bundled_lpm_json, configured_publish_targets, lpm_json_refusal,
+    prepare_publish_project, read_publish_manifest_from_source, select_publish_projection,
+    shipped_lpm_json, validate_publish_tarball_size, validate_publish_version,
 };
 pub(crate) use provenance::{
     ProvenanceRequest, materialize_provenance_request,
