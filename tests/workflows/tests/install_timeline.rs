@@ -204,7 +204,29 @@ fn timeline_export_failure_does_not_fail_install_or_corrupt_json() {
 }
 
 #[tokio::test]
-async fn metadata_timeline_correlates_retries_blocking_parse_and_ordered_commit() {
+async fn metadata_timeline_correlates_retries_blocking_parse_and_commits_the_fast_answer_first() {
+    let commits = assert_metadata_timeline_correlation(None).await;
+    assert_eq!(
+        commits,
+        [1, 0],
+        "timeline-b answers first and commits before the retried timeline-a"
+    );
+}
+
+#[tokio::test]
+async fn metadata_timeline_commits_in_request_order_when_asked() {
+    let commits = assert_metadata_timeline_correlation(Some("request")).await;
+    assert_eq!(
+        commits,
+        [0, 1],
+        "request order holds timeline-b behind the retried timeline-a"
+    );
+}
+
+/// Installs `timeline-a` (a 503, then a slow, large packument) beside
+/// `timeline-b`, checks the timeline ties each retry, blocking parse and graph
+/// commit to its request, and returns the request sequences in commit order.
+async fn assert_metadata_timeline_correlation(commit_order: Option<&str>) -> Vec<u64> {
     use support::mock_registry::compute_integrity;
     use wiremock::{
         Mock, ResponseTemplate,
@@ -241,7 +263,11 @@ async fn metadata_timeline_correlates_retries_blocking_parse_and_ordered_commit(
         .mount(registry.server()).await;
     project.write_file(".npmrc", &format!("registry={}/\n", registry.url()));
     let directory = project.path().join("timeline");
-    let output = lpm_with_registry(&project, &registry.url())
+    let mut command = lpm_with_registry(&project, &registry.url());
+    if let Some(order) = commit_order {
+        command.env("LPM_RESOLVER_COMMIT_ORDER", order);
+    }
+    let output = command
         .env("LPM_INSTALL_TIMELINE_DIR", &directory)
         .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "1")
         .env("RUST_LOG", "off")
@@ -320,8 +346,11 @@ async fn metadata_timeline_correlates_retries_blocking_parse_and_ordered_commit(
         .filter(|r| r["name"] == "graph_commit_start")
         .map(|r| operations[&r["parent"].as_u64().unwrap()])
         .collect();
-    assert!(commits.len() >= 2);
-    assert!(commits.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        commits.len(),
+        2,
+        "one graph commit per package: {commits:?}"
+    );
     for id in operations.keys() {
         let events: Vec<_> = records
             .iter()
@@ -341,6 +370,7 @@ async fn metadata_timeline_correlates_retries_blocking_parse_and_ordered_commit(
             .unwrap();
         assert!(finished < observed && observed < committed);
     }
+    commits
 }
 
 async fn assert_install_fetch_ancestry(route: &str) {

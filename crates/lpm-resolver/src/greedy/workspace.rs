@@ -887,11 +887,7 @@ fn project_importer(
             }
         }
     }
-    applied_overrides.sort_by(|left, right| {
-        left.package
-            .cmp(&right.package)
-            .then(left.raw_key.cmp(&right.raw_key))
-    });
+    crate::overrides::sort_override_hits(&mut applied_overrides);
 
     Ok(ImporterProjection::Projected(Box::new(ResolveResult {
         packages,

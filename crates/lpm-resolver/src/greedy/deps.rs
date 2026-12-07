@@ -61,18 +61,22 @@ pub(super) fn enqueue_child_deps(
                     "invalid range for {local_name}@{range_str}: registry-published packages \
                      cannot declare workspace dependencies"
                 );
+                let error = ResolveError::DependencyFetch {
+                    package: parent_canonical.to_string(),
+                    version: ver_str.clone(),
+                    detail: detail.clone(),
+                };
                 if optional {
                     tracing::warn!(
                         "optional dependency {local_name}@{range_str} from \
                          {parent_canonical}@{ver_str} is invalid: {detail}"
                     );
+                    if !dependency.optional {
+                        state.defer_optional_failure(parent_id, local_name.to_string(), error);
+                    }
                     continue;
                 }
-                return Err(ResolveError::DependencyFetch {
-                    package: parent_canonical.to_string(),
-                    version: ver_str,
-                    detail,
-                });
+                return Err(error);
             }
 
             let range = match NpmRange::parse_registry_spec(range_str) {
@@ -101,9 +105,8 @@ pub(super) fn enqueue_child_deps(
                 canonical,
                 range,
                 behavior: DepBehavior {
-                    required: !optional,
                     peer: false,
-                    optional,
+                    optional: dependency.optional,
                 },
             });
             state.work_stats.child_edge_enqueued_count =

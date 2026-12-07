@@ -37,16 +37,25 @@ pub(super) enum PolicyBlock {
 pub(super) fn handle_policy_blocked(
     edge: &Edge,
     block: PolicyBlock,
-    state: &ResolveState,
+    state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
-    if edge.behavior.optional {
+    if super::edge::edge_is_optional_in_context(edge, state) {
         tracing::debug!(
             "optional dep {} skipped by resolver policy (range={})",
             edge.canonical,
             edge.range,
         );
+        if !edge.behavior.optional {
+            let error = policy_blocked_error(edge, block, state);
+            state.defer_optional_failure(edge.parent, edge.local_name.clone(), error);
+        }
         return Ok(());
     }
+    Err(policy_blocked_error(edge, block, state))
+}
+
+/// The failure a required `edge` raises when the policy blocks it.
+fn policy_blocked_error(edge: &Edge, block: PolicyBlock, state: &ResolveState) -> ResolveError {
     let detail = match block {
         PolicyBlock::ReleaseAge {
             version,
@@ -59,14 +68,12 @@ pub(super) fn handle_policy_blocked(
             format!("{version} blocked by trust-policy no-downgrade: {reason}")
         }
     };
-    Err(ResolveError::Resolution(Box::new(
-        state.edge_resolution_context(
-            edge,
-            ResolutionFailureKind::PolicyBlocked,
-            detail,
-            None,
-            None,
-        ),
+    ResolveError::Resolution(Box::new(state.edge_resolution_context(
+        edge,
+        ResolutionFailureKind::PolicyBlocked,
+        detail,
+        None,
+        None,
     )))
 }
 
@@ -76,11 +83,15 @@ pub(super) fn handle_no_version(
     platform_filtered: bool,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
-    if edge.behavior.optional {
+    if super::edge::edge_is_optional_in_context(edge, state) {
         // Optional dep with no satisfying or platform-compatible
         // version: skip silently.
         if platform_filtered {
             state.platform_skipped += 1;
+        }
+        if !edge.behavior.optional && !edge.behavior.peer {
+            let error = no_version_error(edge, info, platform_filtered, state);
+            state.defer_optional_failure(edge.parent, edge.local_name.clone(), error);
         }
         tracing::debug!(
             "optional dep {} skipped (range={}, platform_filtered={})",
@@ -101,6 +112,16 @@ pub(super) fn handle_no_version(
         );
         return Ok(());
     }
+    Err(no_version_error(edge, info, platform_filtered, state))
+}
+
+/// The failure a required `edge` raises when no version fits.
+fn no_version_error(
+    edge: &Edge,
+    info: &CachedPackageInfo,
+    platform_filtered: bool,
+    state: &ResolveState,
+) -> ResolveError {
     let available_versions = Some(info.versions.len());
     let newest_version = info.versions.first().map(ToString::to_string);
     let (kind, detail) = if platform_filtered {
@@ -117,7 +138,11 @@ pub(super) fn handle_no_version(
             format!("no published version satisfies {}", edge.range),
         )
     };
-    Err(ResolveError::Resolution(Box::new(
-        state.edge_resolution_context(edge, kind, detail, available_versions, newest_version),
+    ResolveError::Resolution(Box::new(state.edge_resolution_context(
+        edge,
+        kind,
+        detail,
+        available_versions,
+        newest_version,
     )))
 }

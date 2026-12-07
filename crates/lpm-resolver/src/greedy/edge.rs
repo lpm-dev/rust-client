@@ -91,8 +91,14 @@ pub(super) fn process_edge_with_preferred(
     }
 }
 
-fn edge_is_optional_in_context(edge: &Edge, state: &ResolveState) -> bool {
-    edge.behavior.optional || state.nodes[edge.parent as usize].optional
+/// Whether `edge` is optional as the graph stands now: its manifest marks it
+/// optional, or its parent is still optional.
+pub(super) fn edge_is_optional_in_context(edge: &Edge, state: &ResolveState) -> bool {
+    edge.behavior.optional
+        || state
+            .nodes
+            .get(edge.parent as usize)
+            .is_some_and(|parent| parent.optional)
 }
 
 pub(super) fn mark_node_required_closure(state: &mut ResolveState, node_id: NodeId) {
@@ -364,6 +370,8 @@ fn process_edge_inner(
         .children
         .iter()
         .any(|(_, existing)| *existing == child_id);
+    // Only an edge its manifest marks optional stops required promotion; one
+    // optional through its parent becomes required with that parent.
     if !edge.behavior.optional {
         state.optional_edges.remove(&(edge.parent, child_id));
     } else if !had_existing_edge {

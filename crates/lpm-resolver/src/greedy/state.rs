@@ -432,6 +432,10 @@ pub(super) struct ResolveState {
     /// prints a single warning per entry. Empty when no peer group needed
     /// best-effort fallback.
     pub(super) peer_conflicts: Vec<PeerConflictReport>,
+    /// Failures on edges that were optional only through their parent,
+    /// held until the graph is complete because a required path can still
+    /// reach that parent.
+    deferred_optional_failures: Vec<DeferredOptionalFailure>,
     /// Per-run peer resolution cache. Keyed by peer canonical plus a
     /// stable hash of the sorted parent peer context so repeated peer-drain
     /// passes don't recompute the same manifest decision.
@@ -530,6 +534,7 @@ impl ResolveState {
             // Typically 0 (most installs have a clean peer graph).
             // Allocated lazily on first conflict.
             peer_conflicts: Vec::new(),
+            deferred_optional_failures: Vec::new(),
             peer_resolution_cache: dashmap::DashMap::with_capacity(64),
             include_optional_dependencies,
             policy,
@@ -730,7 +735,6 @@ impl ResolveState {
                 canonical,
                 range,
                 behavior: DepBehavior {
-                    required: !optional,
                     peer: false,
                     optional,
                 },
@@ -966,6 +970,51 @@ impl ResolveState {
     }
 }
 
+struct DeferredOptionalFailure {
+    parent: NodeId,
+    local_name: String,
+    error: ResolveError,
+}
+
+impl ResolveState {
+    /// Keeps the failure of a dependency that is optional only because
+    /// `parent` was optional when it was queued.
+    pub(super) fn defer_optional_failure(
+        &mut self,
+        parent: NodeId,
+        local_name: String,
+        error: ResolveError,
+    ) {
+        self.deferred_optional_failures
+            .push(DeferredOptionalFailure {
+                parent,
+                local_name,
+                error,
+            });
+    }
+
+    /// The failure, first by parent and dependency name, of a deferred
+    /// dependency whose parent the finished graph requires.
+    pub(super) fn take_required_deferred_failure(&mut self) -> Option<ResolveError> {
+        let nodes = &self.nodes;
+        std::mem::take(&mut self.deferred_optional_failures)
+            .into_iter()
+            .filter(|failure| {
+                nodes
+                    .get(failure.parent as usize)
+                    .is_some_and(|parent| !parent.optional)
+            })
+            .min_by(|left, right| {
+                let left_parent = &nodes[left.parent as usize];
+                let right_parent = &nodes[right.parent as usize];
+                CanonicalKey::cmp_display(&left_parent.canonical, &right_parent.canonical)
+                    .then_with(|| left_parent.version.cmp(&right_parent.version))
+                    .then_with(|| left.local_name.cmp(&right.local_name))
+            })
+            .map(|failure| failure.error)
+    }
+}
+
 pub(super) fn selected_package_cardinality(packages: &[ResolvedPackage]) -> (u64, u64, u64) {
     let mut unique = HashSet::with_capacity(packages.len());
     for package in packages {
@@ -1034,7 +1083,6 @@ mod tests {
             canonical: CanonicalKey::npm(name),
             range: NpmRange::parse("*").expect("valid range"),
             behavior: DepBehavior {
-                required: true,
                 peer: false,
                 optional: false,
             },

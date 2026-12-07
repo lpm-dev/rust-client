@@ -524,6 +524,18 @@ where
     for canonical in canonicals {
         state.peer_work_stats.record_group();
         let mut reqs_owned = grouped.remove(&canonical).expect("just collected key");
+        // Requirements arrive in the order their consumers committed, which
+        // follows the order metadata answered; sort them by consumer so the
+        // bindings, conflicts and errors below don't depend on it.
+        reqs_owned.sort_by(|left, right| {
+            let left_consumer = &state.nodes[left.consumer as usize];
+            let right_consumer = &state.nodes[right.consumer as usize];
+            CanonicalKey::cmp_display(&left_consumer.canonical, &right_consumer.canonical)
+                .then_with(|| left_consumer.version.cmp(&right_consumer.version))
+                .then_with(|| left.peer_name.cmp(&right.peer_name))
+                .then_with(|| left.range.raw().cmp(right.range.raw()))
+                .then_with(|| left.optional.cmp(&right.optional))
+        });
         apply_peer_overrides(state, &canonical, &mut reqs_owned, &mut fetch_manifest).await?;
         let any_host_materializable = reqs_owned
             .iter()
@@ -728,7 +740,6 @@ fn synthesize_ambient_edge(
         canonical: canonical.clone(),
         range: exact_range,
         behavior: DepBehavior {
-            required: true,
             peer: false,
             optional: false,
         },
