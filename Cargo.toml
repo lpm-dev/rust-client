@@ -115,7 +115,7 @@ rmcp = { version = "=3.12.1", default-features = false, features = ["server", "t
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 serde_yaml = "0.9"
 schemars = { version = "1", default-features = false, features = ["std", "derive"] }
 proptest = "1"
