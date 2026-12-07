@@ -614,7 +614,7 @@ async fn registry_for_a_gitlab_job_with_the_firewall_on() -> MockRegistry {
             "authorization",
             format!(
                 "Bearer {}",
-                support::single_use_oidc::publish_token_for(GITLAB_PUBLISHED)
+                support::single_use_oidc::publish_token_for(GITLAB_PUBLISHED, 0)
             )
             .as_str(),
         ))

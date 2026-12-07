@@ -11,14 +11,33 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 /// The read token a read exchange gives.
 pub const READ_TOKEN: &str = "exchanged-read-token";
 
-/// The publish token a publish exchange for `package` gives.
-pub fn publish_token_for(package: &str) -> String {
-    format!("exchanged-publish-token:{package}")
+/// The publish token the `nth` publish exchange (from 0) for `package` gives.
+pub fn publish_token_for(package: &str, nth: usize) -> String {
+    format!("exchanged-publish-token:{package}:{nth}")
+}
+
+/// A regex matching the bearer of any publish token for `package`.
+pub fn any_publish_bearer_for(package: &str) -> String {
+    format!(
+        "^Bearer {}:[0-9]+$",
+        regex_escape(&format!("exchanged-publish-token:{package}"))
+    )
+}
+
+fn regex_escape(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escape = "\\.+*?()|[]{}^$".contains(c);
+            escape.then_some('\\').into_iter().chain(Some(c))
+        })
+        .collect()
 }
 
 #[derive(Clone, Default)]
 struct SingleUseExchange {
     exchanged: Arc<Mutex<HashSet<String>>>,
+    /// How many publish tokens each package has got so far.
+    issued: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     /// How long a publish token lasts, if not past the test.
     publish_lifetime: Option<lpm_common::timestamp::Duration>,
 }
@@ -42,10 +61,14 @@ impl Respond for SingleUseExchange {
             .find_map(|(key, value)| (key == "scope").then(|| value.into_owned()));
         let (issued, lifetime) = match scope.as_deref() {
             Some("read") => (READ_TOKEN.to_owned(), None),
-            Some("publish") => (
-                publish_token_for(body["package"].as_str().unwrap_or_default()),
-                self.publish_lifetime,
-            ),
+            Some("publish") => {
+                let package = body["package"].as_str().unwrap_or_default().to_owned();
+                let mut issued = self.issued.lock().unwrap();
+                let nth = issued.entry(package.clone()).or_default();
+                let token = publish_token_for(&package, *nth);
+                *nth += 1;
+                (token, self.publish_lifetime)
+            }
             _ => {
                 return ResponseTemplate::new(400)
                     .set_body_json(serde_json::json!({ "error": "unknown scope" }));

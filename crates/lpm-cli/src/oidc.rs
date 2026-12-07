@@ -31,10 +31,14 @@ use lpm_common::LpmError;
 
 const REGISTRY_OIDC_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const REGISTRY_OIDC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// The longest `Retry-After` an exchange LPM.dev rate-limited waits out,
-/// once. It counts exchanges before it records the provider token, so the
-/// same token can be sent again.
+/// The longest `Retry-After` an exchange LPM.dev rate-limited waits out.
+/// It counts exchanges before it records the provider token, so the same
+/// token can be sent again.
 const RATE_LIMITED_EXCHANGE_LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How many rate limits one exchange waits out. LPM.dev's window is fixed,
+/// so one wait lands in a fresh one; a second covers another job of the
+/// same repository taking that window first.
+const RATE_LIMITED_EXCHANGE_WAITS: u32 = 2;
 
 /// The audience LPM's exchanges verify.
 const LPM_OIDC_AUDIENCE: &str = "https://lpm.dev";
@@ -226,11 +230,6 @@ fn url_host_is_loopback(host: &str) -> bool {
     false
 }
 
-/// Fetch a fresh JWT from the GitHub Actions runtime with the requested audience.
-///
-/// Reads `ACTIONS_ID_TOKEN_REQUEST_URL` + `ACTIONS_ID_TOKEN_REQUEST_TOKEN`,
-/// requires HTTPS or HTTP loopback, then requests the runtime endpoint with
-/// redirects disabled, an explicit timeout, and a capped response body.
 /// One client for the GitHub Actions runtime's token endpoint, which a
 /// release asks once per package.
 fn github_runtime_client() -> Result<&'static reqwest::Client, LpmError> {
@@ -252,6 +251,11 @@ fn github_runtime_client() -> Result<&'static reqwest::Client, LpmError> {
         .map_err(|error| LpmError::Network(format!("GitHub OIDC client build failed: {error}")))
 }
 
+/// Fetch a fresh JWT from the GitHub Actions runtime with the requested audience.
+///
+/// Reads `ACTIONS_ID_TOKEN_REQUEST_URL` + `ACTIONS_ID_TOKEN_REQUEST_TOKEN`,
+/// requires HTTPS or HTTP loopback, then requests the runtime endpoint with
+/// redirects disabled, an explicit timeout, and a capped response body.
 async fn fetch_github_runtime_jwt(audience: &str) -> Result<String, LpmError> {
     let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
         LpmError::Oidc(
@@ -1313,7 +1317,7 @@ async fn send_registry_oidc_exchange(
         body["policyId"] = serde_json::json!(policy_id);
     }
 
-    let mut waited = false;
+    let mut waits = 0;
     let response = loop {
         let response = client.post(url).json(&body).send().await.map_err(|error| {
             LpmError::Network(format!(
@@ -1322,12 +1326,16 @@ async fn send_registry_oidc_exchange(
             ))
         })?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && !waited
+            && waits < RATE_LIMITED_EXCHANGE_WAITS
             && let Some(wait) = crate::outbound_http::retry_after_secs(response.headers())
                 .map(std::time::Duration::from_secs)
                 .filter(|wait| *wait <= RATE_LIMITED_EXCHANGE_LONGEST_WAIT)
         {
-            waited = true;
+            waits += 1;
+            tracing::warn!(
+                "the registry rate-limited an OIDC exchange; sending it again in {} s",
+                wait.as_secs()
+            );
             tokio::time::sleep(wait).await;
             continue;
         }
@@ -3002,6 +3010,7 @@ mod tests {
             .mount(&registry)
             .await;
         let _env = scoped(&[("LPM_OIDC_TOKEN", "own-jwt")]);
+        let started = std::time::Instant::now();
 
         let token = exchange_publish_oidc_token_with_client_and_jwt(
             &reqwest::Client::new(),
@@ -3014,9 +3023,45 @@ mod tests {
         .unwrap();
 
         assert_eq!(token.token, "t");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the retry waits out Retry-After"
+        );
         assert_eq!(
             sent_bodies(&registry).await,
             vec![serde_json::json!({ "token": "own-jwt", "package": "@lpm.dev/acme.ui" }); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exchange_lpm_dev_keeps_rate_limiting_waits_out_two_limits_at_most() {
+        let registry = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(REGISTRY_OIDC_EXCHANGE_PATH))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_body_json(serde_json::json!({ "code": "RATE_LIMITED", "error": "Rate limit exceeded." })),
+            )
+            .mount(&registry)
+            .await;
+        let _env = scoped(&[]);
+
+        let error = exchange_publish_oidc_token_with_client_and_jwt(
+            &reqwest::Client::new(),
+            &registry.uri(),
+            "@lpm.dev/acme.ui",
+            "own-jwt",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("RATE_LIMITED"), "{error}");
+        assert_eq!(
+            sent_bodies(&registry).await.len(),
+            1 + RATE_LIMITED_EXCHANGE_WAITS as usize
         );
     }
 

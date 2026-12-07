@@ -77,7 +77,8 @@ pub(crate) fn rate_limit_error(retry_after_secs: Option<u64>, message: String) -
 }
 
 /// The seconds `Retry-After` asks to wait, given in seconds or as
-/// an HTTP date, or None when it has neither.
+/// an HTTP date, rounded up so a wait never ends before the time it names,
+/// or None when it has neither.
 pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
@@ -88,7 +89,9 @@ pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u
         let at = httpdate::parse_http_date(value).ok()?;
         Some(
             at.duration_since(std::time::SystemTime::now())
-                .map_or(1, |wait| wait.as_secs().max(1)),
+                .map_or(1, |wait| {
+                    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+                }),
         )
     })
 }
