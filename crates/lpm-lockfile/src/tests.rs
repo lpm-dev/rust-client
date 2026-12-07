@@ -5572,3 +5572,25 @@ fn a_standalone_lockfile_never_counts_as_its_own_workspace_projection() {
         "a rebuilt union wouldn't keep a standalone layout as it is"
     );
 }
+
+#[test]
+fn mutating_one_validated_lockfile_leaves_a_later_read_of_the_same_text_unchanged() {
+    let text = exact_lockfile_with_ambient_peer(true).to_toml().unwrap();
+    let original = Lockfile::from_toml(&text).unwrap();
+    let mut first = ValidatedLockfile::from_toml(&text).unwrap();
+    first
+        .absorb_importer(
+            "packages/extra",
+            ValidatedLockfile::from_toml(&text).unwrap(),
+        )
+        .expect("absorb an importer into the first read");
+
+    let second = ValidatedLockfile::from_toml(&text).unwrap();
+
+    assert_ne!(first.as_lockfile(), &original);
+    assert_eq!(
+        second.as_lockfile(),
+        &original,
+        "a read shares the parsed lockfile, so a mutation must copy it first"
+    );
+}

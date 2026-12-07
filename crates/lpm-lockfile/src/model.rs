@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -612,7 +613,7 @@ pub struct Lockfile {
 /// operations so trusted importer projections can avoid re-hashing package
 /// rows that were already checked while loading the lockfile.
 #[derive(Debug)]
-pub struct ValidatedLockfile(pub(crate) std::sync::Arc<Lockfile>);
+pub struct ValidatedLockfile(pub(crate) Arc<Lockfile>);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LockfileMetadata {
@@ -1433,13 +1434,11 @@ impl Lockfile {
     /// The root importer's view of a shared lockfile: projected from a
     /// workspace union without copying the union, or the standalone lockfile
     /// itself.
-    pub(crate) fn root_importer_from_shared(
-        shared: std::sync::Arc<Self>,
-    ) -> Result<Self, LockfileError> {
+    pub(crate) fn root_importer_from_shared(shared: Arc<Self>) -> Result<Self, LockfileError> {
         if shared.has_workspace_projections() {
             shared.project_root_importer()
         } else {
-            Ok(std::sync::Arc::unwrap_or_clone(shared))
+            Ok(Arc::unwrap_or_clone(shared))
         }
     }
 
@@ -2511,12 +2510,12 @@ impl Lockfile {
 impl ValidatedLockfile {
     /// Create an empty validated lockfile with the default resolver marker.
     pub fn new() -> Self {
-        Self(std::sync::Arc::new(Lockfile::new()))
+        Self(Arc::new(Lockfile::new()))
     }
 
     /// Create an empty validated lockfile with an explicit resolver marker.
     pub fn new_with_resolver(resolver: &str) -> Self {
-        Self(std::sync::Arc::new(Lockfile::new_with_resolver(resolver)))
+        Self(Arc::new(Lockfile::new_with_resolver(resolver)))
     }
 
     /// Borrow the validated lockfile without permitting mutation.
@@ -2530,8 +2529,7 @@ impl ValidatedLockfile {
         importer: &str,
         standalone: Self,
     ) -> Result<(), LockfileError> {
-        std::sync::Arc::make_mut(&mut self.0)
-            .absorb_importer(importer, std::sync::Arc::unwrap_or_clone(standalone.0))
+        Arc::make_mut(&mut self.0).absorb_importer(importer, Arc::unwrap_or_clone(standalone.0))
     }
 
     /// Materialize an importer after reusing validation performed at load time.

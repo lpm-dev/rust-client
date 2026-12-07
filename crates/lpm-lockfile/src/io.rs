@@ -125,7 +125,7 @@ impl Lockfile {
             })
             .unwrap_or(project_dir);
         read_project_document(project_root)
-            .map(|selected| std::sync::Arc::unwrap_or_clone(selected.lockfile.0))
+            .map(|selected| Arc::unwrap_or_clone(selected.lockfile.0))
     }
 
     /// Atomically write a standalone project view back to its owning
@@ -144,7 +144,7 @@ impl Lockfile {
         };
         match read_project_document(project_root) {
             Ok(selected) => {
-                let mut owner = std::sync::Arc::unwrap_or_clone(selected.lockfile.0);
+                let mut owner = Arc::unwrap_or_clone(selected.lockfile.0);
                 owner.replace_importer(&selected.importer, lockfile)?;
                 owner.write_all(&selected.path)?;
                 Ok(selected.path)

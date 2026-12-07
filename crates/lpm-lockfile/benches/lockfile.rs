@@ -176,7 +176,7 @@ fn bench_workspace_union(c: &mut Criterion) {
     let validated = ValidatedLockfile::from_toml(&encoded).unwrap();
     let mut group = c.benchmark_group("workspace_union_78_importers");
     group.sample_size(10);
-    group.bench_function("parse_and_validate_4570_unique_packages", |b| {
+    group.bench_function("read_cached_4570_unique_packages", |b| {
         b.iter(|| {
             let lockfile = ValidatedLockfile::from_toml(black_box(&encoded)).unwrap();
             black_box(lockfile);
