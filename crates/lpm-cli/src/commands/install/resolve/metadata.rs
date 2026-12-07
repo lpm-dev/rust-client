@@ -816,7 +816,7 @@ pub(in crate::commands::install) async fn metadata_for_package(
     let queued_at_ms = metadata_stats.elapsed_ms();
     let name = context.package.clone();
     let canonical = lpm_resolver::CanonicalKey::from_dep_name(&name);
-    let version_doc_policy_eligible = !resolver_policy.release_age_applies_to_package(&canonical)
+    let version_doc_policy_eligible = !resolver_policy.release_times_needed_for_package(&canonical)
         && !resolver_policy.requires_trust_history();
     let version_doc_eligible = client
         .public_npm_access(&route_table.route_for_package(&name))

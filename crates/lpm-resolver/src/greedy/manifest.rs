@@ -970,8 +970,9 @@ pub(super) async fn fetch_exact_metadata_for_resolver_with_timings(
 )]
 enum ExactFetched {
     Metadata(FetchedMetadata, ExperimentalMetadataFetchTimings),
-    /// The release-age policy applies and no `time` map listing the pinned
-    /// version was found; read the history as without the version document.
+    /// The policy needs the pin's release time and no `time` map listing the
+    /// pinned version was found; read the history as without the version
+    /// document.
     ReleaseAgeUnproven,
 }
 
@@ -1030,9 +1031,11 @@ async fn fetch_exact_metadata_with_source(
         route: "npm_direct_version_doc",
         ..ExperimentalMetadataFetchTimings::default()
     };
-    let release_age_applies = policy.release_age_applies_to_package(canonical);
+    // Times are read wherever they're needed, including for a workspace
+    // union's per-member check, which the union itself doesn't enforce.
+    let release_times_needed = policy.release_times_needed_for_package(canonical);
     // The anonymous `time` map can't vouch for a version seen with credentials.
-    if release_age_applies && !access.is_anonymous() {
+    if release_times_needed && !access.is_anonymous() {
         return Ok(ExactFetched::ReleaseAgeUnproven);
     }
     let raw_start = Instant::now();
@@ -1052,7 +1055,7 @@ async fn fetch_exact_metadata_with_source(
     // policy it stands only beside a `time` map that lists this version. When
     // none does, the history is read as without the version document, so that
     // fetch is dropped unawaited.
-    let ((raw, raw_fetch_elapsed), release_times) = if release_age_applies {
+    let ((raw, raw_fetch_elapsed), release_times) = if release_times_needed {
         tokio::pin!(version_document);
         let listing = async {
             let _policy_permit = match policy_semaphore {
@@ -1132,7 +1135,7 @@ async fn fetch_exact_metadata_with_source(
     }
     timings.cache_info_parse_ms = parse_start.elapsed().as_millis();
     if info.needs_supplemental_metadata(canonical, policy) {
-        if policy.release_age_applies_to_package(canonical) {
+        if release_times_needed {
             return Ok(ExactFetched::ReleaseAgeUnproven);
         }
         let policy_start = Instant::now();
@@ -1177,14 +1180,14 @@ pub(super) fn exact_metadata_fast_path_eligible(
     policy: &ResolverPolicy,
 ) -> bool {
     !policy.requires_trust_history()
-        && !policy.release_age_applies_to_package(canonical)
+        && !policy.release_times_needed_for_package(canonical)
         && reads_public_npm(client, route_table, canonical)
 }
 
 /// Whether an exact pin of `canonical` may start from its version document.
 /// Beyond [`exact_metadata_fast_path_eligible`], this includes anonymous public
-/// npm packages under the release-age policy: their exact fetch also reads the
-/// version's release time from a `time` map that lists it
+/// npm packages whose release times the policy needs: their exact fetch also
+/// reads the version's release time from a `time` map that lists it
 /// ([`RegistryClient::npm_release_times_listing_version`]), and reads the whole
 /// history when none does.
 pub(super) fn exact_document_lane_eligible(
@@ -1202,15 +1205,15 @@ pub(super) fn exact_document_lane_eligible(
     client
         .public_npm_access(&route_table.route_for_package(name))
         .is_some_and(|access| {
-            access.is_anonymous() || !policy.release_age_applies_to_package(canonical)
+            access.is_anonymous() || !policy.release_times_needed_for_package(canonical)
         })
 }
 
 pub(super) enum ExactMetadataFetchOutcome {
     Hit(FetchedMetadata),
     Fallback,
-    /// The release-age policy applies and no `time` map listing the pinned
-    /// version was found: fetch the history with the exact version as a hint,
+    /// The policy needs the pin's release time and no `time` map listing the
+    /// pinned version was found: fetch the history with the exact version as a hint,
     /// under the metadata and policy permits, as for a package without the
     /// version document.
     ReleaseAgeUnproven,

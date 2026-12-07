@@ -1856,7 +1856,7 @@ impl MetadataFetchScheduler {
                     && (pending.policy.requires_trust_history()
                         || pending
                             .policy
-                            .release_age_applies_to_package(&pending.canonical))
+                            .release_times_needed_for_package(&pending.canonical))
                 {
                     lpm_registry::timing::record_exact_document_policy_bypass();
                 }
@@ -2952,6 +2952,9 @@ fn release_age_names_from_root_deps(
             let candidate = crate::ranges::parse_npm_alias(range)
                 .map_or_else(|| name.clone(), |alias| alias.target);
             let canonical = CanonicalKey::from_dep_name(&candidate);
+            // The Worker answers range-aware batches with documents trimmed to
+            // versions past the cutoff for the packages named here, so only
+            // packages the age is enforced on may be named.
             if matches!(&canonical, CanonicalKey::Npm { .. })
                 && policy.release_age_applies_to_package(&canonical)
             {
@@ -4958,6 +4961,27 @@ mod release_age_hint_tests {
         let names = release_age_names_from_root_deps(&root_deps, &policy);
 
         assert_eq!(names, vec!["@scope/real".to_string(), "plain".to_string()]);
+    }
+
+    #[test]
+    fn release_age_names_from_root_deps_leaves_out_packages_a_workspace_union_only_loads_times_for()
+    {
+        let root_deps = HashMap::from_iter([("plain".to_string(), "^1.0.0".to_string())]);
+        let importer = ResolverPolicy::with_cutoff_unix_and_release_age_packages(
+            86_400,
+            1_735_776_000,
+            TrustPolicyMode::Off,
+            [CanonicalKey::npm("plain")],
+        );
+        let union = importer.for_workspace_union([&importer]);
+        assert!(union.release_times_needed_for_package(&CanonicalKey::npm("plain")));
+
+        let names = release_age_names_from_root_deps(&root_deps, &union);
+
+        assert!(
+            names.is_empty(),
+            "the Worker trims named packages to versions past the cutoff: {names:?}"
+        );
     }
 
     #[test]

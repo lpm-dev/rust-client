@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::npm_version::NpmVersion;
@@ -161,6 +162,11 @@ pub struct ResolverPolicy {
     cutoff_unix: Option<i64>,
     minimum_release_age_exclude: HashSet<ReleaseAgeExclusion>,
     minimum_release_age_packages: Option<HashSet<CanonicalKey>>,
+    /// Packages whose release times the resolver loads although the release
+    /// age doesn't apply to them, so a caller can judge their versions
+    /// against another policy afterwards. Shared, since the resolver clones
+    /// its policy for every metadata fetch.
+    release_time_only_packages: Option<Arc<HashSet<CanonicalKey>>>,
     ignore_missing_release_time: bool,
     trust_policy: TrustPolicyMode,
     /// Whether [`Self::cached_metadata_window`] may grant a window.
@@ -174,6 +180,7 @@ impl Default for ResolverPolicy {
             cutoff_unix: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
+            release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy: TrustPolicyMode::Off,
             cached_metadata_reuse: true,
@@ -209,10 +216,30 @@ impl ResolverPolicy {
         )
     }
 
-    pub(crate) fn for_workspace_union(&self) -> Self {
+    /// The policy a workspace union resolves under, for the `importers` in it,
+    /// which share this policy's grouping key.
+    ///
+    /// Under direct scope the release age applies to no package in the union:
+    /// a package one importer depends on directly can be transitive in
+    /// another, where its age doesn't count. The union still loads release
+    /// times for every importer's direct dependencies, because each
+    /// importer's picks are checked against its own policy afterwards and a
+    /// pick without a release time would pass that check unseen.
+    pub(crate) fn for_workspace_union<'a>(
+        &self,
+        importers: impl IntoIterator<Item = &'a ResolverPolicy>,
+    ) -> Self {
         let mut policy = self.clone();
         if let Some(packages) = policy.minimum_release_age_packages.as_mut() {
             packages.clear();
+            let release_time_only_packages: HashSet<CanonicalKey> = importers
+                .into_iter()
+                .filter_map(|importer| importer.minimum_release_age_packages.as_ref())
+                .flatten()
+                .cloned()
+                .collect();
+            policy.release_time_only_packages = (!release_time_only_packages.is_empty())
+                .then(|| Arc::new(release_time_only_packages));
         }
         policy
     }
@@ -302,6 +329,7 @@ impl ResolverPolicy {
             cutoff_unix,
             minimum_release_age_exclude: excludes.into_iter().collect(),
             minimum_release_age_packages: packages,
+            release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
             cached_metadata_reuse: true,
@@ -319,6 +347,7 @@ impl ResolverPolicy {
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
+            release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
             cached_metadata_reuse: true,
@@ -337,6 +366,7 @@ impl ResolverPolicy {
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: Some(packages.into_iter().collect()),
+            release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
             cached_metadata_reuse: true,
@@ -355,6 +385,7 @@ impl ResolverPolicy {
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
             minimum_release_age_exclude: excludes.into_iter().map(Into::into).collect(),
             minimum_release_age_packages: None,
+            release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
             cached_metadata_reuse: true,
@@ -440,6 +471,19 @@ impl ResolverPolicy {
     pub fn without_cached_metadata_reuse(mut self) -> Self {
         self.cached_metadata_reuse = false;
         self
+    }
+
+    /// Whether the resolver loads `package`'s release times: wherever the
+    /// release age applies, and for the packages a caller judges afterwards.
+    #[inline]
+    pub fn release_times_needed_for_package(&self, package: &CanonicalKey) -> bool {
+        self.release_age_applies_to_package(package)
+            || (self.cutoff_unix.is_some()
+                && self
+                    .release_time_only_packages
+                    .as_ref()
+                    .is_some_and(|packages| packages.contains(package))
+                && !self.release_age_excluded(package))
     }
 
     #[inline]
@@ -566,7 +610,7 @@ impl ResolverPolicy {
         modified: Option<&str>,
         modified_unix: Option<i64>,
     ) -> bool {
-        if !self.release_age_applies_to_package(package) {
+        if !self.release_times_needed_for_package(package) {
             return false;
         }
         self.metadata_modified_after_cutoff(modified, modified_unix)
@@ -663,6 +707,69 @@ mod tests {
 
         assert!(policy.release_age_applies_to_package(&included));
         assert!(!policy.release_age_applies_to_package(&CanonicalKey::npm("transitive")));
+    }
+
+    fn direct_scope_importer(packages: &[&str]) -> ResolverPolicy {
+        ResolverPolicy::new_with_release_age_excludes_and_packages_at_unix(
+            600,
+            TrustPolicyMode::Off,
+            [ReleaseAgeExclusion::Package(CanonicalKey::npm("excluded"))],
+            packages.iter().map(|name| CanonicalKey::npm(name)),
+            2_000,
+        )
+    }
+
+    #[test]
+    fn workspace_union_under_direct_scope_enforces_no_age_but_loads_every_importers_direct_release_times()
+     {
+        let importers = [
+            direct_scope_importer(&["first-direct", "excluded"]),
+            direct_scope_importer(&["second-direct"]),
+        ];
+        let union = importers[0].for_workspace_union(&importers);
+
+        for name in ["first-direct", "second-direct"] {
+            let package = CanonicalKey::npm(name);
+            assert!(!union.release_age_applies_to_package(&package), "{name}");
+            assert!(union.release_times_needed_for_package(&package), "{name}");
+        }
+        for name in ["transitive", "excluded"] {
+            assert!(
+                !union.release_times_needed_for_package(&CanonicalKey::npm(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            union.workspace_resolution_key(),
+            importers[0].workspace_resolution_key()
+        );
+    }
+
+    #[test]
+    fn workspace_union_under_all_scope_keeps_enforcing_the_age_everywhere() {
+        let importer = ResolverPolicy::new_with_release_age_excludes_at_unix(
+            600,
+            TrustPolicyMode::Off,
+            [],
+            2_000,
+        );
+        let union = importer.for_workspace_union(std::slice::from_ref(&importer));
+        let package = CanonicalKey::npm("anything");
+
+        assert!(union.release_age_applies_to_package(&package));
+        assert!(union.release_times_needed_for_package(&package));
+    }
+
+    #[test]
+    fn release_times_are_needed_only_where_the_age_applies_without_a_workspace_union() {
+        let importer = direct_scope_importer(&["direct"]);
+
+        assert!(importer.release_times_needed_for_package(&CanonicalKey::npm("direct")));
+        assert!(!importer.release_times_needed_for_package(&CanonicalKey::npm("transitive")));
+        assert!(
+            !ResolverPolicy::default()
+                .release_times_needed_for_package(&CanonicalKey::npm("direct"))
+        );
     }
 
     #[test]
