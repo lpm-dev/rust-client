@@ -3588,7 +3588,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     Err(failure_after_request_order_rerun(
         arrival_error,
         request_order,
-        memory.new_failures == 0,
+        memory.new_failures == 0 && memory.refreshes.new_failures == 0,
     ))
 }
 
@@ -3771,6 +3771,7 @@ pub(super) async fn resolve_fused_pass(
     let timeline = tracing::enabled!(target: "lpm_install_timeline", tracing::Level::TRACE)
         .then(|| Arc::new(MetadataTimeline::default()));
     memory.new_failures = 0;
+    memory.refreshes.begin_pass();
     let replayed_failures = memory.failed_fetches.clone();
     let replayed_exhausted_hydrations = memory.exhausted_hydrations.clone();
     let metadata_dispatch = MetadataFetchDispatch {

@@ -1523,11 +1523,34 @@ fn latest_version_from_metadata(metadata: &lpm_registry::PackageMetadata) -> Opt
 }
 
 /// Packages one resolution fetched again because a range found no version in
-/// their document, with the documents they had before.
+/// their document, with the documents they had before, and the refreshes
+/// that failed.
 #[derive(Default)]
 pub(crate) struct MissingRangeRefreshes {
     refreshed: AHashSet<CanonicalKey>,
     documents_before: AHashMap<CanonicalKey, Arc<CachedPackageInfo>>,
+    /// Failed refreshes in the current pass, with how many were tried.
+    failed: AHashMap<CanonicalKey, (u8, ResolveError)>,
+    /// Failures from earlier passes, answered again instead of retried.
+    replayed: AHashMap<CanonicalKey, ResolveError>,
+    /// Refresh failures the current pass met that no earlier pass had.
+    pub(crate) new_failures: usize,
+}
+
+/// Refresh attempts one pass makes for a package, so a required edge can try
+/// again after an optional one's refresh failed, but no more.
+const MAX_REFRESH_ATTEMPTS_PER_PASS: u8 = 2;
+
+impl MissingRangeRefreshes {
+    /// Starts a later pass: failures so far are replayed, not retried.
+    pub(crate) fn begin_pass(&mut self) {
+        self.replayed.extend(
+            self.failed
+                .drain()
+                .map(|(canonical, (_, error))| (canonical, error)),
+        );
+        self.new_failures = 0;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1554,15 +1577,36 @@ pub(super) async fn refresh_missing_range(
     {
         return Ok(info);
     }
-    // A failed refresh isn't recorded, so a later edge that needs the
-    // package (say a required one after an optional one) tries again.
-    let fresh =
-        revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await?;
-    refreshes.refreshed.insert(edge.canonical.clone());
-    refreshes
-        .documents_before
-        .insert(edge.canonical.clone(), info);
-    Ok(fresh)
+    if let Some(error) = refreshes.replayed.get(&edge.canonical) {
+        return Err(error.clone());
+    }
+    if let Some((attempts, error)) = refreshes.failed.get(&edge.canonical)
+        && *attempts >= MAX_REFRESH_ATTEMPTS_PER_PASS
+    {
+        return Err(error.clone());
+    }
+    match revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await {
+        Ok(fresh) => {
+            refreshes.failed.remove(&edge.canonical);
+            refreshes.refreshed.insert(edge.canonical.clone());
+            refreshes
+                .documents_before
+                .insert(edge.canonical.clone(), info);
+            Ok(fresh)
+        }
+        Err(error) => {
+            let entry = refreshes
+                .failed
+                .entry(edge.canonical.clone())
+                .or_insert_with(|| (0, error.clone()));
+            if entry.0 == 0 {
+                refreshes.new_failures += 1;
+            }
+            entry.0 += 1;
+            entry.1 = error.clone();
+            Err(error)
+        }
+    }
 }
 
 /// Whether `edge`'s range finds a version in `info` without fetching it
