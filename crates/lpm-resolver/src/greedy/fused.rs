@@ -1015,6 +1015,10 @@ struct MetadataFetchScheduler {
     /// Packages the wave has revalidated or tried to, so a failed attempt
     /// isn't repeated for every seed that names the package again.
     stale_revalidation_attempted: AHashSet<CanonicalKey>,
+    prefetch_walk_context: Option<Arc<PrefetchWalkContext>>,
+    /// The range each walk prefetch was reached with, so the walk goes on
+    /// from the version that range picks once the manifest lands.
+    prefetch_walk_ranges: AHashMap<CanonicalKey, NpmRange>,
 }
 
 /// What every stale-cache seed and the revalidations it starts share.
@@ -1034,6 +1038,22 @@ struct StaleSeedContext {
     /// Each package's expired view, read once and asked again for every
     /// range the package appears with; None when it has no expired entry.
     views: std::sync::Mutex<AHashMap<CanonicalKey, Option<Arc<StaleSeedView>>>>,
+}
+
+/// What a walk warming the metadata cache behind a blocked commit head needs
+/// to go on by itself from each manifest it prefetched.
+struct PrefetchWalkContext {
+    client: Arc<RegistryClient>,
+    route_table: RouteTable,
+    policy: ResolverPolicy,
+    telemetry: Arc<MetadataFetchTelemetry>,
+    trace_metadata_fetches: bool,
+    include_speculation: bool,
+    shared_cache: SharedCache,
+    shared_fact_cache: Option<SharedCache>,
+    /// Packages an override may redirect, whose manifest can't say what
+    /// demand will ask for.
+    override_targets: Arc<std::collections::HashSet<String>>,
 }
 
 /// What one stale-cache seed found for a package and range.
@@ -1112,6 +1132,8 @@ impl MetadataFetchScheduler {
             stale_prefetch_inflight: AHashSet::new(),
             stale_prefetched_ready: AHashMap::new(),
             stale_revalidation_attempted: AHashSet::new(),
+            prefetch_walk_context: None,
+            prefetch_walk_ranges: AHashMap::new(),
         }
     }
 
@@ -1417,6 +1439,7 @@ impl MetadataFetchScheduler {
         }
     }
 
+    #[cfg(test)]
     fn enqueue_prefetch(
         &mut self,
         dispatch: &MetadataFetchDispatch<'_>,
@@ -1425,11 +1448,36 @@ impl MetadataFetchScheduler {
         preferred_range: Option<NpmRange>,
         include_speculation: bool,
     ) -> bool {
+        self.try_enqueue_prefetch(canonical, dispatch.route_table, |canonical| {
+            PendingPrefetch {
+                canonical,
+                client: dispatch.client.clone(),
+                route_table: dispatch.route_table.clone(),
+                policy: dispatch.policy.clone(),
+                exact_version,
+                preferred_range,
+                include_speculation,
+                trace_metadata_fetches: dispatch.trace_metadata_fetches,
+                telemetry: Arc::clone(dispatch.telemetry),
+                revalidates_stale_entry: false,
+            }
+        })
+    }
+
+    /// Spawn or queue the prefetch `build` describes for `canonical`, unless
+    /// it isn't a public npm package, is already prefetched or on its way,
+    /// or the prefetch cache or queue is full. False when nothing started.
+    fn try_enqueue_prefetch(
+        &mut self,
+        canonical: CanonicalKey,
+        route_table: &RouteTable,
+        build: impl FnOnce(CanonicalKey) -> PendingPrefetch,
+    ) -> bool {
         let CanonicalKey::Npm { name } = &canonical else {
             return false;
         };
         if !matches!(
-            dispatch.route_table.route_for_package(name),
+            route_table.route_for_package(name),
             UpstreamRoute::NpmDirect
         ) {
             return false;
@@ -1444,43 +1492,215 @@ impl MetadataFetchScheduler {
         let can_spawn_now = self.pending.is_empty()
             && self.prefetch_inflight.len() < self.prefetch_cap
             && self.semaphore.available_permits() > 1;
-        if !can_spawn_now && self.prefetch_pending.len() >= MAX_PREFETCH_PENDING {
-            if self.prefetch_pending.len() > self.prefetch_queued.len() {
-                self.prefetch_pending
-                    .retain(|entry| self.prefetch_queued.contains(&entry.canonical));
-            }
-            if self.prefetch_pending.len() >= MAX_PREFETCH_PENDING {
-                return false;
-            }
+        if !can_spawn_now && !self.prefetch_queue_has_room() {
+            return false;
         }
-        let pending = PendingPrefetch {
-            canonical: canonical.clone(),
-            client: dispatch.client.clone(),
-            route_table: dispatch.route_table.clone(),
-            policy: dispatch.policy.clone(),
-            exact_version,
-            preferred_range,
-            include_speculation,
-            trace_metadata_fetches: dispatch.trace_metadata_fetches,
-            telemetry: Arc::clone(dispatch.telemetry),
-            revalidates_stale_entry: false,
-        };
+        let pending = build(canonical.clone());
         if can_spawn_now && let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
             self.spawn_prefetch(pending, permit);
             return true;
         }
-        if self.prefetch_pending.len() >= MAX_PREFETCH_PENDING {
-            if self.prefetch_pending.len() > self.prefetch_queued.len() {
-                self.prefetch_pending
-                    .retain(|entry| self.prefetch_queued.contains(&entry.canonical));
-            }
-            if self.prefetch_pending.len() >= MAX_PREFETCH_PENDING {
-                return false;
-            }
+        if !self.prefetch_queue_has_room() {
+            return false;
         }
         self.prefetch_queued.insert(canonical);
         self.prefetch_pending.push_back(pending);
         true
+    }
+
+    /// Whether the prefetch queue can take another entry, after dropping
+    /// entries demand has taken over.
+    fn prefetch_queue_has_room(&mut self) -> bool {
+        if self.prefetch_pending.len() >= MAX_PREFETCH_PENDING
+            && self.prefetch_pending.len() > self.prefetch_queued.len()
+        {
+            self.prefetch_pending
+                .retain(|entry| self.prefetch_queued.contains(&entry.canonical));
+        }
+        self.prefetch_pending.len() < MAX_PREFETCH_PENDING
+    }
+
+    /// Warm the metadata of the likely children of `canonical`, a manifest
+    /// that arrived while an earlier one holds the commit order back: from
+    /// the version each of `edges` would pick, through manifests already
+    /// cached or prefetched, prefetching the missing ones. Each such
+    /// prefetch goes on walking from its own manifest when it lands, so the
+    /// whole subtree is warm when the commit order reaches it, not one level
+    /// per commit.
+    #[allow(clippy::too_many_arguments)]
+    fn warm_children_of_blocked_manifest(
+        &mut self,
+        dispatch: &MetadataFetchDispatch<'_>,
+        edges: &[Edge],
+        canonical: &CanonicalKey,
+        info: &Arc<CachedPackageInfo>,
+        overrides: &OverrideSet,
+        shared_cache: &SharedCache,
+        shared_fact_cache: Option<&SharedCache>,
+        include_speculation: bool,
+    ) {
+        let context = Arc::clone(self.prefetch_walk_context.get_or_insert_with(|| {
+            Arc::new(PrefetchWalkContext {
+                client: dispatch.client.clone(),
+                route_table: dispatch.route_table.clone(),
+                policy: dispatch.policy.clone(),
+                telemetry: Arc::clone(dispatch.telemetry),
+                trace_metadata_fetches: dispatch.trace_metadata_fetches,
+                include_speculation,
+                shared_cache: Arc::clone(shared_cache),
+                shared_fact_cache: shared_fact_cache.map(Arc::clone),
+                override_targets: Arc::new(overrides.target_names().clone()),
+            })
+        }));
+        let versions = edges.iter().filter_map(|edge| {
+            match super::version::find_best_version_with_policy_unprofiled(
+                canonical,
+                info,
+                &edge.range,
+                &context.policy,
+            ) {
+                super::version::VersionPick::Picked(version) => Some(version),
+                _ => None,
+            }
+        });
+        self.warm_from(&context, canonical, info, versions);
+    }
+
+    /// Go on warming from a walk prefetch of `canonical` that landed as
+    /// `info`, from the version the range it was reached with picks.
+    fn continue_warming(
+        &mut self,
+        canonical: &CanonicalKey,
+        info: Option<Arc<CachedPackageInfo>>,
+        range: Option<NpmRange>,
+    ) {
+        let (Some(info), Some(range), Some(context)) =
+            (info, range, self.prefetch_walk_context.clone())
+        else {
+            return;
+        };
+        if let super::version::VersionPick::Picked(version) =
+            super::version::find_best_version_with_policy_unprofiled(
+                canonical,
+                &info,
+                &range,
+                &context.policy,
+            )
+        {
+            self.warm_from(&context, canonical, &info, [version]);
+        }
+    }
+
+    /// Walk the dependencies of `versions` of `canonical` breadth first,
+    /// through manifests already cached or prefetched, and prefetch the
+    /// missing ones demand hasn't asked for, noting the range each was
+    /// reached with.
+    fn warm_from(
+        &mut self,
+        context: &PrefetchWalkContext,
+        canonical: &CanonicalKey,
+        info: &Arc<CachedPackageInfo>,
+        versions: impl IntoIterator<Item = NpmVersion>,
+    ) {
+        const MAX_PREFETCH_WALK_NODES: usize = 64;
+        const MAX_PREFETCH_WALK_EDGES: usize = 256;
+        let mut queue: VecDeque<(Arc<CachedPackageInfo>, NpmVersion, u8)> = VecDeque::new();
+        let mut visited: AHashSet<(CanonicalKey, NpmVersion)> = AHashSet::new();
+        for version in versions {
+            if visited.insert((canonical.clone(), version.clone())) {
+                queue.push_back((Arc::clone(info), version, 0));
+            }
+        }
+        let mut dispatched = 0usize;
+        let mut walked_nodes = 0usize;
+        let mut walked_edges = 0usize;
+        while let Some((current_info, current_version, depth)) = queue.pop_front() {
+            if dispatched >= MAX_PREFETCH_PER_BLOCKED_CALL
+                || walked_nodes >= MAX_PREFETCH_WALK_NODES
+                || walked_edges >= MAX_PREFETCH_WALK_EDGES
+            {
+                break;
+            }
+            walked_nodes += 1;
+            let Some(dependencies) = current_info.dependencies(&current_version.to_string()) else {
+                continue;
+            };
+            for dep in dependencies {
+                if dispatched >= MAX_PREFETCH_PER_BLOCKED_CALL
+                    || walked_edges >= MAX_PREFETCH_WALK_EDGES
+                {
+                    break;
+                }
+                walked_edges += 1;
+                if dep.bundled || dep.optional || super::version::is_workspace_specifier(dep.range)
+                {
+                    continue;
+                }
+                let Ok(range) = NpmRange::parse_registry_spec(dep.range) else {
+                    continue;
+                };
+                let child = CanonicalKey::from_dep_name(dep.alias.unwrap_or(dep.name));
+                if context.override_targets.contains(&child.to_string()) {
+                    continue;
+                }
+                let known = cached_manifest_from_importer_or_facts(
+                    &context.shared_cache,
+                    context.shared_fact_cache.as_ref(),
+                    &child,
+                )
+                .or_else(|| match self.prefetched_ready.get(&child) {
+                    Some(Ok(fetched)) => Some(Arc::clone(&fetched.info)),
+                    _ => None,
+                });
+                if let Some(child_info) = known {
+                    if depth + 1 < MAX_PREFETCH_DEPTH
+                        && let super::version::VersionPick::Picked(child_version) =
+                            super::version::find_best_version_with_policy_unprofiled(
+                                &child,
+                                &child_info,
+                                &range,
+                                &context.policy,
+                            )
+                        && visited.insert((child.clone(), child_version.clone()))
+                    {
+                        queue.push_back((child_info, child_version, depth + 1));
+                    }
+                    continue;
+                }
+                if self.demanded.contains(&child) {
+                    continue;
+                }
+                let exact_version = range.exact_version_ref().map(|version| version.to_string());
+                let preferred_range = (exact_version.is_none()
+                    && exact_metadata_fast_path_eligible(
+                        &context.client,
+                        &context.route_table,
+                        &child,
+                        &context.policy,
+                    )
+                    && range.dist_tag().is_none_or(|tag| tag == "latest"))
+                .then(|| range.clone());
+                let started =
+                    self.try_enqueue_prefetch(child.clone(), &context.route_table, |canonical| {
+                        PendingPrefetch {
+                            canonical,
+                            client: Arc::clone(&context.client),
+                            route_table: context.route_table.clone(),
+                            policy: context.policy.clone(),
+                            exact_version,
+                            preferred_range,
+                            include_speculation: context.include_speculation,
+                            trace_metadata_fetches: context.trace_metadata_fetches,
+                            telemetry: Arc::clone(&context.telemetry),
+                            revalidates_stale_entry: false,
+                        }
+                    });
+                if started {
+                    dispatched += 1;
+                    self.prefetch_walk_ranges.insert(child, range);
+                }
+            }
+        }
     }
 
     fn enqueue_hydration(
@@ -1987,6 +2207,7 @@ impl MetadataFetchScheduler {
                     match joined {
                         Ok((canonical, result, is_plain_packument_prefetch)) => {
                             self.prefetch_inflight.remove(&canonical);
+                            let walk_range = self.prefetch_walk_ranges.remove(&canonical);
                             let revalidated_stale_entry =
                                 self.stale_prefetch_inflight.remove(&canonical);
                             if let Some(promoted) = self.promoted_prefetches.remove(&canonical) {
@@ -2031,7 +2252,9 @@ impl MetadataFetchScheduler {
                             } else if result.is_ok()
                                 && self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE
                             {
-                                self.prefetched_ready.insert(canonical, result);
+                                let landed = result.as_ref().ok().map(|fetched| Arc::clone(&fetched.info));
+                                self.prefetched_ready.insert(canonical.clone(), result);
+                                self.continue_warming(&canonical, landed, walk_range);
                             }
                         }
                         Err(join_error) => {
@@ -2824,119 +3047,6 @@ fn spawn_metadata_fetch_job(
     include_speculation: bool,
 ) {
     metadata_jobs.enqueue(dispatch, canonical, exact_version, include_speculation);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prefetch_children_of_blocked_manifest(
-    edges: &[Edge],
-    canonical: &CanonicalKey,
-    info: &Arc<CachedPackageInfo>,
-    overrides: &OverrideSet,
-    policy: &ResolverPolicy,
-    shared_cache: &SharedCache,
-    shared_fact_cache: Option<&SharedCache>,
-    ordered_metadata: &OrderedMetadataFetches,
-    metadata_jobs: &mut MetadataFetchScheduler,
-    dispatch: &MetadataFetchDispatch<'_>,
-    include_speculation: bool,
-) {
-    let mut queue: VecDeque<(CanonicalKey, Arc<CachedPackageInfo>, NpmVersion, u8)> =
-        VecDeque::new();
-    let mut visited: AHashSet<(CanonicalKey, NpmVersion)> = AHashSet::new();
-    for edge in edges {
-        let super::version::VersionPick::Picked(version) =
-            super::version::find_best_version_with_policy_unprofiled(
-                canonical,
-                info,
-                &edge.range,
-                policy,
-            )
-        else {
-            continue;
-        };
-        if visited.insert((canonical.clone(), version.clone())) {
-            queue.push_back((canonical.clone(), Arc::clone(info), version, 0));
-        }
-    }
-
-    const MAX_PREFETCH_WALK_NODES: usize = 64;
-    const MAX_PREFETCH_WALK_EDGES: usize = 256;
-    let mut dispatched = 0usize;
-    let mut walked_nodes = 0usize;
-    let mut walked_edges = 0usize;
-    while let Some((_, current_info, current_version, depth)) = queue.pop_front() {
-        if dispatched >= MAX_PREFETCH_PER_BLOCKED_CALL
-            || walked_nodes >= MAX_PREFETCH_WALK_NODES
-            || walked_edges >= MAX_PREFETCH_WALK_EDGES
-        {
-            break;
-        }
-        walked_nodes += 1;
-        let Some(dependencies) = current_info.dependencies(&current_version.to_string()) else {
-            continue;
-        };
-        for dep in dependencies {
-            if dispatched >= MAX_PREFETCH_PER_BLOCKED_CALL
-                || walked_edges >= MAX_PREFETCH_WALK_EDGES
-            {
-                break;
-            }
-            walked_edges += 1;
-            if dep.bundled || dep.optional || super::version::is_workspace_specifier(dep.range) {
-                continue;
-            }
-            let Ok(parsed_range) = NpmRange::parse_registry_spec(dep.range) else {
-                continue;
-            };
-            let child_canonical = CanonicalKey::from_dep_name(dep.alias.unwrap_or(dep.name));
-            if !overrides.is_empty() && overrides.may_match_package(&child_canonical.to_string()) {
-                continue;
-            }
-            if let Some(child_info) = cached_manifest_from_importer_or_facts(
-                shared_cache,
-                shared_fact_cache,
-                &child_canonical,
-            ) {
-                if depth + 1 < MAX_PREFETCH_DEPTH
-                    && let super::version::VersionPick::Picked(child_version) =
-                        super::version::find_best_version_with_policy_unprofiled(
-                            &child_canonical,
-                            &child_info,
-                            &parsed_range,
-                            policy,
-                        )
-                    && visited.insert((child_canonical.clone(), child_version.clone()))
-                {
-                    queue.push_back((child_canonical, child_info, child_version, depth + 1));
-                }
-                continue;
-            }
-            if ordered_metadata.inflight().contains(&child_canonical)
-                || ordered_metadata.has_committed(&child_canonical)
-            {
-                continue;
-            }
-            let child_exact = parsed_range.exact_version_ref().map(|v| v.to_string());
-            let child_preferred = (child_exact.is_none()
-                && exact_metadata_fast_path_eligible(
-                    dispatch.client,
-                    dispatch.route_table,
-                    &child_canonical,
-                    policy,
-                )
-                && parsed_range.dist_tag().is_none_or(|tag| tag == "latest"))
-            .then_some(parsed_range);
-            if metadata_jobs.enqueue_prefetch(
-                dispatch,
-                child_canonical,
-                child_exact,
-                child_preferred,
-                include_speculation,
-            ) {
-                dispatched += 1;
-            }
-        }
-    }
 }
 
 fn release_age_names_from_root_deps(
@@ -3891,17 +4001,14 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                         if ordered_metadata.is_blocked_behind_earlier(&request)
                             && let Some(edges) = parked.get(&request)
                         {
-                            prefetch_children_of_blocked_manifest(
+                            metadata_jobs.warm_children_of_blocked_manifest(
+                                &metadata_dispatch,
                                 edges,
                                 &canonical,
                                 &info_arc,
                                 &state.overrides,
-                                &policy,
                                 &shared_cache,
                                 shared_fact_cache.as_ref(),
-                                &ordered_metadata,
-                                &mut metadata_jobs,
-                                &metadata_dispatch,
                                 spec_tx.is_some(),
                             );
                         }
@@ -4748,17 +4855,14 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                 && ordered_metadata.is_blocked_behind_earlier(&request)
                 && let Some(edges) = parked.get(&request)
             {
-                prefetch_children_of_blocked_manifest(
+                metadata_jobs.warm_children_of_blocked_manifest(
+                    &metadata_dispatch,
                     edges,
                     &request.canonical,
                     &fetched.info,
                     &state.overrides,
-                    &policy,
                     &shared_cache,
                     shared_fact_cache.as_ref(),
-                    &ordered_metadata,
-                    &mut metadata_jobs,
-                    &metadata_dispatch,
                     spec_tx.is_some(),
                 );
             }

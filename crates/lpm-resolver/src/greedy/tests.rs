@@ -10233,3 +10233,192 @@ async fn release_age_blocks_a_version_missing_from_a_time_map_when_the_packument
         "with no modified to compare, a version the map can't date is still too new"
     );
 }
+
+/// Serve `document` for `/{name}` after `delay`, noting when each request
+/// arrived.
+async fn mount_timed_packument(
+    server: &wiremock::MockServer,
+    name: &'static str,
+    document: serde_json::Value,
+    delay: std::time::Duration,
+    arrivals: &Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>,
+) {
+    let arrivals = Arc::clone(arrivals);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{name}")))
+        .respond_with(move |_: &wiremock::Request| {
+            arrivals
+                .lock()
+                .unwrap()
+                .push((name, std::time::Instant::now()));
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(document.clone())
+                .set_delay(delay)
+        })
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_manifest_ahead_in_commit_order_leaves_its_siblings_whole_subtree_warming() {
+    let server = wiremock::MockServer::start().await;
+    let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let quick = std::time::Duration::ZERO;
+    let slow = std::time::Duration::from_millis(1500);
+    for (name, deps, delay) in [
+        (
+            "commit-root",
+            &[("a-slow", "^1.0.0"), ("b-quick", "^1.0.0")][..],
+            quick,
+        ),
+        ("a-slow", &[][..], slow),
+        ("b-quick", &[("c-child", "^1.0.0")][..], quick),
+        ("c-child", &[("d-grandchild", "^1.0.0")][..], quick),
+        ("d-grandchild", &[("e-leaf", "^1.0.0")][..], quick),
+        ("e-leaf", &[][..], quick),
+    ] {
+        mount_timed_packument(
+            &server,
+            name,
+            single_version_packument(name, deps),
+            delay,
+            &arrivals,
+        )
+        .await;
+    }
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([("commit-root".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("the tree resolves");
+
+    let mut resolved: Vec<String> = result
+        .packages
+        .iter()
+        .map(|package| format!("{}@{}", package.package, package.version))
+        .collect();
+    resolved.sort();
+    assert_eq!(
+        resolved,
+        [
+            "a-slow@1.0.0",
+            "b-quick@1.0.0",
+            "c-child@1.0.0",
+            "commit-root@1.0.0",
+            "d-grandchild@1.0.0",
+            "e-leaf@1.0.0",
+        ]
+    );
+    // a-slow holds every later manifest back from commit; the subtree behind
+    // its sibling is fetched meanwhile, not one level per commit after it.
+    let slow_requested = first_arrival(&arrivals, "a-slow");
+    for name in ["c-child", "d-grandchild", "e-leaf"] {
+        let after_slow = first_arrival(&arrivals, name).saturating_duration_since(slow_requested);
+        assert!(
+            after_slow < std::time::Duration::from_millis(750),
+            "{name} waited {after_slow:?} for a-slow, which answers after {slow:?}"
+        );
+    }
+}
+
+/// Packument `name` with versions 1.0.0 and 1.1.0, each depending on `deps`.
+fn two_version_packument(name: &str, deps: &[(&str, &str)]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": {
+            "1.0.0": version_document_json(name, "1.0.0", deps),
+            "1.1.0": version_document_json(name, "1.1.0", deps)
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolution_is_the_same_whichever_manifests_answer_slowly() {
+    // `shared` is reached by an exact pin and by a range: which edge reaches
+    // it first decides whether the range reuses 1.0.0 or adds 1.1.0, so only
+    // the deterministic commit order keeps the answer stable.
+    let graph: [(&'static str, Vec<(&'static str, &'static str)>); 6] = [
+        (
+            "order-root",
+            vec![
+                ("left", "^1.0.0"),
+                ("right", "^1.0.0"),
+                ("middle", "^1.0.0"),
+            ],
+        ),
+        ("left", vec![("shared", "1.0.0")]),
+        ("right", vec![("shared", "^1.0.0"), ("deep", "^1.0.0")]),
+        ("middle", vec![("deep", "^1.0.0")]),
+        ("deep", vec![("shared", "^1.0.0")]),
+        ("shared", vec![]),
+    ];
+    let mut answers = Vec::new();
+    for slow in ["left", "right", "middle", "deep", "shared"] {
+        let server = wiremock::MockServer::start().await;
+        let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for (name, deps) in &graph {
+            let delay = if *name == slow {
+                std::time::Duration::from_millis(400)
+            } else {
+                std::time::Duration::ZERO
+            };
+            mount_timed_packument(
+                &server,
+                name,
+                two_version_packument(name, deps),
+                delay,
+                &arrivals,
+            )
+            .await;
+        }
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let result = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("order-root".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(RouteMode::Direct),
+            8,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("the tree resolves");
+        let mut resolved: Vec<String> = result
+            .packages
+            .iter()
+            .map(|package| format!("{}@{}", package.package, package.version))
+            .collect();
+        resolved.sort();
+        answers.push((slow, resolved));
+    }
+    let (_, first) = &answers[0];
+    for (slow, resolved) in &answers[1..] {
+        assert_eq!(
+            resolved, first,
+            "resolution changed when {slow} answered slowly"
+        );
+    }
+}
