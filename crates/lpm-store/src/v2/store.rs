@@ -1731,17 +1731,15 @@ impl Store {
                     continue;
                 }
                 let lock_path = locks_root.join(format!("{name}.lock"));
-                let lock_file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&lock_path)
-                    .map_err(|error| {
-                        LpmError::Store(format!(
-                            "failed to open streamed-object staging lock: {error}"
-                        ))
-                    })?;
+                let lock_file = match lpm_common::open_lock_file_nofollow(&lock_path) {
+                    Ok(lock_file) => lock_file,
+                    Err(error) => {
+                        tracing::debug!(
+                            "left streamed-object staging {name} in place, its lock is unusable: {error}"
+                        );
+                        continue;
+                    }
+                };
                 let Some(lock) =
                     lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)?
                 else {

@@ -3373,6 +3373,38 @@ fn streamed_object_ingest_removes_unlocked_staging_from_a_crashed_process() {
     assert!(!stale.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn streamed_object_cleanup_never_follows_a_link_at_a_staging_lock_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let planted = store
+        .paths()
+        .objects_root()
+        .join(".stream.tmp.0000000000000002");
+    std::fs::create_dir_all(&planted).unwrap();
+    let locks_root = store.paths().root().join(STREAM_STAGING_LOCKS_DIR);
+    std::fs::create_dir_all(&locks_root).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("lock-target"),
+        locks_root.join(".stream.tmp.0000000000000002.lock"),
+    )
+    .unwrap();
+
+    let staging = store.create_stream_object_staging_dir();
+
+    assert!(
+        staging.is_ok(),
+        "a lock path that can't be used safely only skips its staging dir"
+    );
+    assert!(!outside.path().join("lock-target").exists());
+    assert!(
+        planted.exists(),
+        "a staging dir whose lock can't be checked is kept"
+    );
+}
+
 #[test]
 fn streamed_object_cleanup_preserves_a_locked_live_staging_dir() {
     let dir = tempfile::tempdir().unwrap();
