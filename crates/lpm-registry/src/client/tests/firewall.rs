@@ -154,20 +154,68 @@ struct FirewallTestServer {
     events: Arc<std::sync::Mutex<Vec<FirewallEvent>>>,
 }
 
+/// What a [`FirewallTestServer`] answers instead of verdicts.
+#[derive(Clone, Copy)]
+struct ServerFaults {
+    /// Every request on the first this many connections gets
+    /// `failing_status`, or with `None` the connection closes unanswered.
+    failing_connections: usize,
+    failing_status: Option<u16>,
+    /// What an empty batch, the warm-up's, gets instead of a summary.
+    warm_up_status: Option<u16>,
+}
+
+impl Default for ServerFaults {
+    fn default() -> Self {
+        Self {
+            failing_connections: 0,
+            failing_status: Some(503),
+            warm_up_status: None,
+        }
+    }
+}
+
 impl FirewallTestServer {
     /// `first_answer_delay` holds back the answer to the first request.
     async fn start(first_answer_delay: Duration) -> Self {
-        Self::serve(first_answer_delay, 0).await
+        Self::serve(first_answer_delay, ServerFaults::default()).await
     }
 
     /// Answers every request on its first `failing` connections with the
     /// 503 a server instance that lost its flagged-package index sends, as
     /// LPM Firewall's does for every request a connection brings it.
     async fn start_failing_connections(failing: usize) -> Self {
-        Self::serve(Duration::ZERO, failing).await
+        Self::start_failing_connections_with(failing, 503).await
     }
 
-    async fn serve(first_answer_delay: Duration, failing_connections: usize) -> Self {
+    async fn start_failing_connections_with(failing: usize, status: u16) -> Self {
+        let faults = ServerFaults {
+            failing_connections: failing,
+            failing_status: Some(status),
+            ..ServerFaults::default()
+        };
+        Self::serve(Duration::ZERO, faults).await
+    }
+
+    /// Closes its first `failing` connections without answering.
+    async fn start_dropping_connections(failing: usize) -> Self {
+        let faults = ServerFaults {
+            failing_connections: failing,
+            failing_status: None,
+            ..ServerFaults::default()
+        };
+        Self::serve(Duration::ZERO, faults).await
+    }
+
+    async fn start_refusing_warm_ups(status: u16) -> Self {
+        let faults = ServerFaults {
+            warm_up_status: Some(status),
+            ..ServerFaults::default()
+        };
+        Self::serve(Duration::ZERO, faults).await
+    }
+
+    async fn serve(first_answer_delay: Duration, faults: ServerFaults) -> Self {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -187,7 +235,7 @@ impl FirewallTestServer {
                 let (socket, _) = listener.accept().await.unwrap();
                 let connection = accepted.fetch_add(1, Ordering::SeqCst);
                 carried.lock().unwrap().push(0);
-                let failing = connection < failing_connections;
+                let failing = connection < faults.failing_connections;
                 let events = Arc::clone(&recorded);
                 let carried = Arc::clone(&carried);
                 let first_answered = Arc::clone(&first_answered);
@@ -215,10 +263,20 @@ impl FirewallTestServer {
                         let total = body["packages"].as_array().map_or(0, Vec::len);
                         events.lock().unwrap().push(FirewallEvent::Request(body));
                         carried.lock().unwrap()[connection] += 1;
-                        if failing {
+                        let refusal = if failing {
+                            let Some(status) = faults.failing_status else {
+                                return;
+                            };
+                            Some(status)
+                        } else if total == 0 {
+                            faults.warm_up_status
+                        } else {
+                            None
+                        };
+                        if let Some(status) = refusal {
                             let response = r#"{"error":"npm_firewall_kv_error","requestId":"r"}"#;
                             let head = format!(
-                                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nretry-after: 5\r\ncontent-length: {}\r\n\r\n",
+                                "HTTP/1.1 {status} Refused\r\ncontent-type: application/json\r\nretry-after: 5\r\ncontent-length: {}\r\n\r\n",
                                 response.len()
                             );
                             events.lock().unwrap().push(FirewallEvent::Answer);
@@ -366,6 +424,61 @@ async fn a_verdict_request_retries_on_a_new_connection_after_its_connection_fail
     );
 }
 
+#[test]
+fn requests_that_failed_on_one_firewall_connection_retire_it_once() {
+    let connection = super::super::http::FirewallConnection::default();
+
+    connection.retire(0);
+    connection.retire(0);
+
+    assert_eq!(
+        connection.generation(),
+        1,
+        "a second failure on the retired connection must not retire its replacement"
+    );
+}
+
+#[tokio::test]
+async fn a_firewall_client_comes_with_the_generation_it_was_built_for() {
+    let server = FirewallTestServer::start(Duration::ZERO).await;
+    let client = server.client();
+    let url = format!("{}/api/registry/-/npm-firewall/verdicts", server.url);
+    client.http.firewall_connection.retire(0);
+    client
+        .http
+        .for_firewall_url_from(&url, 1)
+        .await
+        .expect("client for the new generation");
+
+    // A request that read the generation before the retirement gets the
+    // newer client, and must retire that one if it fails on it.
+    let (_, generation) = client
+        .http
+        .for_firewall_url_from(&url, 0)
+        .await
+        .expect("client");
+
+    assert_eq!(generation, 1);
+}
+
+#[tokio::test]
+async fn a_verdict_request_that_loses_its_connection_retires_it() {
+    let server = FirewallTestServer::start_dropping_connections(1).await;
+    let client = server.client();
+
+    client
+        .npm_firewall_batch_verdicts(&kleur())
+        .await
+        .expect("the retry reaches a server instance that answers");
+
+    assert_eq!(server.requests_per_connection(), [1, 1]);
+    assert_eq!(
+        client.http.firewall_connection.generation(),
+        1,
+        "a connection that failed mid-exchange is not used again"
+    );
+}
+
 #[tokio::test]
 async fn verdict_requests_after_a_failed_firewall_warm_up_open_a_new_connection() {
     let server = FirewallTestServer::start_failing_connections(1).await;
@@ -385,6 +498,44 @@ async fn verdict_requests_after_a_failed_firewall_warm_up_open_a_new_connection(
         server.requests_per_connection(),
         [1, 1],
         "the verdict request skips the connection the warm-up saw fail, without a retry"
+    );
+}
+
+#[tokio::test]
+async fn a_verdict_request_after_a_server_error_it_does_not_retry_opens_a_new_connection() {
+    let server = FirewallTestServer::start_failing_connections_with(1, 520).await;
+    let client = server.client();
+
+    client
+        .npm_firewall_batch_verdicts(&kleur())
+        .await
+        .expect_err("a 520 is not retried");
+    client
+        .npm_firewall_batch_verdicts(&kleur())
+        .await
+        .expect("the next request reaches a server instance that answers");
+
+    assert_eq!(server.requests_per_connection(), [1, 1]);
+}
+
+#[tokio::test]
+async fn a_rate_limited_firewall_warm_up_keeps_its_connection() {
+    let server = FirewallTestServer::start_refusing_warm_ups(429).await;
+    let client = server.client();
+
+    client
+        .warm_npm_firewall_connection(AuthPosture::AuthRequired)
+        .await
+        .expect_err("the warm-up was rate limited");
+    client
+        .npm_firewall_batch_verdicts(&kleur())
+        .await
+        .expect("verdict request");
+
+    assert_eq!(
+        server.requests_per_connection(),
+        [2],
+        "a rate limit is the service's answer, not a failing server instance's"
     );
 }
 

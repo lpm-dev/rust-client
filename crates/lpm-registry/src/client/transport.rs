@@ -1123,7 +1123,7 @@ impl RegistryClient {
                     }
                     let retried = matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
                         && attempt < MAX_RETRIES;
-                    if attempts_use_provider && matches!(status, 408 | 500 | 502 | 503 | 504) {
+                    if attempts_use_provider && answer_fails_its_connection(status) {
                         provider.attempt_failed();
                     }
                     let credentials = SentCredentials::of(request.headers());
@@ -1494,6 +1494,13 @@ impl FailedResponse {
 /// `LPM_RETRY_BACKOFF_MS_OVERRIDE` is set AND we're in a debug build,
 /// the override value (in ms) is returned instead of the exponential
 /// schedule. Production retry policy is immune.
+/// Whether an answer with `status` shows the server instance its connection
+/// reaches failing: a timeout or any server error. A rate limit or a refusal
+/// is the service's answer, which a new connection doesn't change.
+pub(super) fn answer_fails_its_connection(status: u16) -> bool {
+    status == 408 || (500..=599).contains(&status)
+}
+
 pub(super) fn backoff_delay(attempt: u32) -> Duration {
     if let Some(d) = backoff_override() {
         return d;
@@ -1655,6 +1662,16 @@ mod tests {
         let _env = ScopedEnv::set(&[("LPM_RETRY_BACKOFF_MS_OVERRIDE", "10")]);
 
         assert_eq!(backoff_override(), Some(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn only_timeouts_and_server_errors_fail_their_connection() {
+        for status in [408, 500, 502, 503, 504, 520, 599] {
+            assert!(answer_fails_its_connection(status), "{status}");
+        }
+        for status in [200, 304, 400, 401, 403, 404, 429] {
+            assert!(!answer_fails_its_connection(status), "{status}");
+        }
     }
 
     #[test]

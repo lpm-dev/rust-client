@@ -322,7 +322,7 @@ impl RegistryClient {
         let Some(_warming) = self.http.firewall_connection.try_warm() else {
             return Ok(());
         };
-        let warmed = async {
+        let answered = async {
             let mut response = client
                 .post(&url)
                 .header("Accept", "application/json")
@@ -347,19 +347,24 @@ impl RegistryClient {
                     break;
                 }
             }
-            if status.is_success() {
-                Ok(())
-            } else {
-                Err(LpmError::Network(format!(
-                    "LPM Firewall warm-up answered {status}"
-                )))
-            }
+            Ok::<_, LpmError>(status)
         }
         .await;
-        if warmed.is_err() {
+        let failed_connection = match &answered {
+            Ok(status) => super::transport::answer_fails_its_connection(status.as_u16()),
+            Err(_) => true,
+        };
+        if failed_connection {
             self.http.firewall_connection.retire(generation);
         }
-        warmed
+        let status = answered?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(LpmError::Network(format!(
+                "LPM Firewall warm-up answered {status}"
+            )))
+        }
     }
 
     pub async fn npm_firewall_batch_verdicts(

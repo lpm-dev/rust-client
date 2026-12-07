@@ -501,11 +501,31 @@ impl HttpClients {
         &self,
         url: &str,
     ) -> Result<(reqwest::Client, u64), LpmError> {
-        let generation = self.firewall_connection.generation();
-        let client = self
-            .for_url_pool(url, ClientPool::Firewall(generation))
-            .await?;
-        Ok((client, generation))
+        self.for_firewall_url_from(url, self.firewall_connection.generation())
+            .await
+    }
+
+    /// [`Self::for_firewall_url`] for a caller that read `generation`
+    /// earlier. The slot may already hold a newer client, and the generation
+    /// returned is the one the client was built for.
+    pub(super) async fn for_firewall_url_from(
+        &self,
+        url: &str,
+        mut generation: u64,
+    ) -> Result<(reqwest::Client, u64), LpmError> {
+        loop {
+            let client = self
+                .for_url_pool(url, ClientPool::Firewall(generation))
+                .await?;
+            // A slot holds a client newer than `generation` only after the
+            // generation has moved past it, and it never moves back, so an
+            // unchanged generation is the client's own.
+            let current = self.firewall_connection.generation();
+            if current == generation {
+                return Ok((client, generation));
+            }
+            generation = current;
+        }
     }
 
     async fn for_url_pool(&self, url: &str, pool: ClientPool) -> Result<reqwest::Client, LpmError> {
@@ -868,8 +888,8 @@ impl RetriedClientProvider for FirewallClientProvider<'_> {
     }
 }
 
-/// A client provider the retry loop tells when an attempt failed with a
-/// network error or a server error it retries.
+/// A client provider the retry loop tells when an attempt failed on its
+/// connection: a network error, or a 408 or 5xx answer, retried or not.
 pub(super) trait RetriedClientProvider:
     lpm_http::ReplayableHttpClientProvider<Error = LpmError> + Sync
 {
