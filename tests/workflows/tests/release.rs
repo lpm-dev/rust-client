@@ -2201,6 +2201,10 @@ async fn release_publish_through_a_fixed_oidc_token_whose_preflight_token_expire
         stdout.contains("expired before its upload") && stdout.contains("from a new job"),
         "{stdout}"
     );
+    assert!(
+        !stdout.contains("exchange failed"),
+        "no exchange was tried: {stdout}"
+    );
     assert_eq!(support::single_use_oidc::exchanges(&server).await.len(), 1);
     assert_eq!(lpm_uploads(&server).await, 0);
 }
@@ -2331,14 +2335,18 @@ async fn release_publish_through_a_fixed_oidc_token_counts_the_targets_a_prepack
 }
 
 /// Runs a release of the two packages `project` has through a fixed OIDC
-/// token, with no target flags, and returns its JSON output after asserting
-/// it exchanged nothing.
-async fn fixed_token_release_exchanging_nothing(project: &TempProject) -> (bool, String) {
+/// token, with `flags`, and returns its JSON output after asserting it
+/// exchanged nothing.
+async fn fixed_token_release_exchanging_nothing(
+    project: &TempProject,
+    flags: &[&str],
+) -> (bool, String) {
     let server = MockServer::start().await;
     support::single_use_oidc::mount(&server).await;
     let output = lpm_with_registry(project, &server.uri())
         .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
         .args(["release", "publish", "--all", "--yes", "--json"])
+        .args(flags)
         .output()
         .expect("run a GitLab release of two packages through OIDC");
     assert!(
@@ -2386,7 +2394,7 @@ async fn release_publish_through_a_fixed_oidc_token_refuses_by_lpm_json_targets_
             project.write_file("packages/beta/lpm.json", beta);
         }
 
-        let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project).await;
+        let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project, &[]).await;
 
         assert!(!succeeded, "{case}: {stdout}");
         assert!(
@@ -2394,6 +2402,113 @@ async fn release_publish_through_a_fixed_oidc_token_refuses_by_lpm_json_targets_
             "{case}: the refusal counts both packages from their lpm.json: {stdout}"
         );
     }
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_with_ignore_scripts_refuses_by_lpm_json_targets_before_planning()
+ {
+    let project = release_workspace(&["@lpm.dev/acme.alpha", "@lpm.dev/acme.beta"]);
+    project.write_file(
+        "packages/alpha/package.json",
+        r#"{"name":"@lpm.dev/acme.alpha","version":"1.0.0","scripts":{"prepack":"node -e \"require('fs').writeFileSync('prepack-ran.txt','')\""}}"#,
+    );
+    // Planning beta fails, so only a count made before planning refuses.
+    project.write_file(
+        "packages/beta/package.json",
+        r#"{"name":"@lpm.dev/acme.beta","version":"1.0.0","publishConfig":{"directory":"dist"}}"#,
+    );
+
+    let (succeeded, stdout) =
+        fixed_token_release_exchanging_nothing(&project, &["--ignore-scripts"]).await;
+
+    assert!(!succeeded, "{stdout}");
+    assert!(
+        stdout.contains("2 packages") && stdout.contains("covers one of them"),
+        "with scripts ignored, lpm.json alone decides: {stdout}"
+    );
+    assert!(
+        !project
+            .path()
+            .join("packages/alpha/prepack-ran.txt")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_leaves_npm_only_packages_out_of_its_early_count()
+ {
+    let project = release_workspace(&["@lpm.dev/acme.alpha"]);
+    let npm_package = "acme-plain-npm";
+    project.write_file(
+        "packages/plain/package.json",
+        r#"{"name":"acme-plain-npm","version":"1.0.0"}"#,
+    );
+    let server = MockServer::start().await;
+    project.write_file("packages/plain/lpm.json", &npm_only_lpm_json(&server));
+    serve_new_npm_package(&project, &server, npm_package).await;
+    support::single_use_oidc::mount(&server).await;
+    mount_lpm_release_uploads(&server, &["@lpm.dev/acme.alpha"]).await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args([
+            "release",
+            "publish",
+            "--all",
+            "--dry-run",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("run a GitLab release of one LPM.dev and one npm package");
+
+    assert_release_succeeded(&output);
+    assert_eq!(
+        support::single_use_oidc::exchanges(&server).await,
+        [("publish".to_owned(), "gitlab-own-jwt".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_of_npm_packages_only_is_never_refused() {
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,
+    );
+    let server = MockServer::start().await;
+    for package in ["acme-alpha-npm", "acme-beta-npm"] {
+        let member = package.split('-').nth(1).expect("member name");
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(r#"{{"name":"{package}","version":"1.0.0"}}"#),
+        );
+        project.write_file(
+            &format!("packages/{member}/lpm.json"),
+            &npm_only_lpm_json(&server),
+        );
+        serve_new_npm_package(&project, &server, package).await;
+    }
+    support::single_use_oidc::mount(&server).await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args([
+            "release",
+            "publish",
+            "--all",
+            "--npm",
+            "--dry-run",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .expect("run a GitLab release of two npm packages");
+
+    assert_release_succeeded(&output);
+    assert!(
+        support::single_use_oidc::exchanges(&server)
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -2405,7 +2520,7 @@ async fn release_publish_through_a_fixed_oidc_token_refuses_after_scripts_that_c
         r#"{"name":"@lpm.dev/acme.alpha","version":"1.0.0","scripts":{"prepack":"node -e \"require('fs').writeFileSync('prepack-ran.txt','')\""}}"#,
     );
 
-    let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project).await;
+    let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project, &[]).await;
 
     assert!(!succeeded, "{stdout}");
     assert!(
@@ -2429,7 +2544,7 @@ async fn release_publish_through_a_fixed_oidc_token_reports_a_private_package_be
         r#"{"name":"@lpm.dev/acme.beta","version":"1.0.0","private":true}"#,
     );
 
-    let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project).await;
+    let (succeeded, stdout) = fixed_token_release_exchanging_nothing(&project, &[]).await;
 
     assert!(!succeeded, "{stdout}");
     assert!(stdout.contains("marked as private"), "{stdout}");

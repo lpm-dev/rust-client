@@ -1343,6 +1343,7 @@ async fn send_registry_oidc_exchange(
                 "the registry rate-limited an OIDC exchange; sending it again in {} s",
                 wait.as_secs()
             );
+            drop(response);
             tokio::time::sleep(wait).await;
             continue;
         }

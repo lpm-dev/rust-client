@@ -346,7 +346,8 @@ pub(crate) fn manifest_before_scripts(
     let content = read_lifecycle_manifest_text(project_dir, directory)?;
     let manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))?;
-    let package = <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(&manifest)?;
+    let package =
+        lpm_workspace::package_json_from_value(&manifest).map_err(LpmError::PackageJson)?;
     Ok(ManifestBeforeScripts {
         runs_scripts_before_pack: BEFORE_PACK_PHASES
             .iter()

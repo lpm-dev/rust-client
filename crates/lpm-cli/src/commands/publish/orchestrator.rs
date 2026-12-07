@@ -152,24 +152,31 @@ impl ReleasePublishClients {
     /// CI identity to exchange. A package's preflight exchanges, and its
     /// upload takes the token the preflight got while it is still good. Each
     /// exchange sends a provider token of its own, since LPM.dev takes each
-    /// once: the GitHub Actions runtime mints a fresh one every time.
+    /// once: the GitHub Actions runtime mints a fresh one every time. An
+    /// upload whose kept token expired, where a job's fixed OIDC token can't
+    /// be exchanged again, is the error, before any exchange.
     fn registry_publish_token_exchange<'a>(
         &'a self,
         registry_url: &'a str,
         package_name: &'a str,
         publication_wait_timeout: Option<std::time::Duration>,
-    ) -> Option<impl std::future::Future<Output = Result<oidc::OidcToken, LpmError>> + 'a> {
-        let client = self.registry_oidc.as_ref()?;
-        Some(async move {
-            oidc::validate_registry_exchange_url(registry_url)?;
-            let fallback = if publication_wait_timeout.is_none() {
-                match self.preflight_publish_token(registry_url, package_name)? {
-                    KeptPublishToken::Take(token) => return Ok(token),
-                    KeptPublishToken::Refresh { fallback } => fallback,
-                }
-            } else {
-                None
+    ) -> Result<
+        Option<impl std::future::Future<Output = Result<oidc::OidcToken, LpmError>> + 'a>,
+        LpmError,
+    > {
+        let Some(client) = self.registry_oidc.as_ref() else {
+            return Ok(None);
+        };
+        let kept = match publication_wait_timeout {
+            None => self.preflight_publish_token(registry_url, package_name)?,
+            Some(_) => KeptPublishToken::Refresh { fallback: None },
+        };
+        Ok(Some(async move {
+            let fallback = match kept {
+                KeptPublishToken::Take(token) => return Ok(token),
+                KeptPublishToken::Refresh { fallback } => fallback,
             };
+            oidc::validate_registry_exchange_url(registry_url)?;
             let exchanged = async {
                 let provider_jwt = oidc::resolve_registry_exchange_jwt().await?;
                 oidc::exchange_publish_oidc_token_with_client_and_jwt(
@@ -188,7 +195,7 @@ impl ReleasePublishClients {
                 package_name,
                 lpm_common::Timestamp::now(),
             )
-        })
+        }))
     }
 
     /// Keeps the publish token `package_name`'s preflight on `registry_url`
@@ -502,9 +509,11 @@ impl PublishIntent {
             PublishTarget::Lpm => {
                 let light_permit = permits.acquire_light().await?;
                 let oidc_client;
-                let client = if let Some(exchange) =
-                    clients.registry_publish_token_exchange(client.base_url(), &resolved.name, None)
-                {
+                let client = if let Some(exchange) = clients.registry_publish_token_exchange(
+                    client.base_url(),
+                    &resolved.name,
+                    None,
+                )? {
                     let oidc_token = exchange.await.map_err(|error| {
                         trusted_publisher_exchange_failed(error, &resolved.name)
                     })?;
@@ -1748,13 +1757,14 @@ async fn execute_prepared_inner(
         let resolved_lpm_name = target_names.get("lpm").ok_or_else(|| {
             LpmError::Internal("no resolved LPM.dev package name for OIDC exchange".into())
         })?;
-        let release_exchange = release_clients.and_then(|clients| {
-            clients.registry_publish_token_exchange(
+        let release_exchange = match release_clients {
+            Some(clients) => clients.registry_publish_token_exchange(
                 client.base_url(),
                 resolved_lpm_name,
                 publication_wait_timeout,
-            )
-        });
+            )?,
+            None => None,
+        };
         let oidc_token = match release_exchange {
             Some(exchange) => exchange.await,
             None => {
@@ -4034,11 +4044,32 @@ mod kept_publish_token_tests {
 
     #[test]
     fn an_upload_whose_fresh_exchange_outlasted_its_fallback_reports_the_exchange_failure() {
-        let error =
-            upload_token_after_refresh(refresh_failed(), Some(lasting(90)), PACKAGE, later(31))
-                .unwrap_err()
-                .to_string();
-        assert!(error.contains("rate-limited an OIDC exchange"), "{error}");
+        for at in [later(30), later(31)] {
+            let error =
+                upload_token_after_refresh(refresh_failed(), Some(lasting(90)), PACKAGE, at)
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("rate-limited an OIDC exchange"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_upload_takes_a_preflight_token_that_never_expires() {
+        let forever = || OidcToken {
+            token: "forever".into(),
+            expires_at: None,
+            publication_status: None,
+        };
+        for fixed in [None, Some("LPM_OIDC_TOKEN")] {
+            assert!(matches!(
+                kept(forever(), fixed),
+                KeptPublishToken::Take(token) if token.token == "forever"
+            ));
+        }
+        let token =
+            upload_token_after_refresh(refresh_failed(), Some(forever()), PACKAGE, later(3600))
+                .unwrap();
+        assert_eq!(token.token, "forever");
     }
 
     #[test]

@@ -619,6 +619,54 @@ async fn release_publish_handles_many_members_with_a_bounded_file_descriptor_bud
     assert_eq!(json["results"].as_array().unwrap().len(), 300);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn release_publish_through_a_fixed_oidc_token_counts_many_members_with_a_bounded_file_descriptor_budget()
+ {
+    use crate::support::lpm_spawnable;
+    use std::os::unix::process::CommandExt;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    for index in 0..300 {
+        project.write_file(
+            &format!("packages/p{index}/package.json"),
+            &serde_json::json!({"name":format!("@lpm.dev/acme.p{index}"),"version":"1.0.0"})
+                .to_string(),
+        );
+    }
+    // Planning this member fails, so only a count made before planning refuses.
+    project.write_file(
+        "packages/p299/package.json",
+        &serde_json::json!({"name":"@lpm.dev/acme.p299","version":"1.0.0","publishConfig":{"directory":"dist"}})
+            .to_string(),
+    );
+    let registry = MockRegistry::start().await;
+    let mut cmd = lpm_spawnable(&project);
+    cmd.env("LPM_REGISTRY_URL", registry.url())
+        .env("LPM_OIDC_TOKEN", "gitlab-own-jwt")
+        .args(["release", "publish", "--all", "--dry-run", "--json"]);
+    // SAFETY: only the child process limit changes; setrlimit is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 256,
+                rlim_max: 256,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("this release has 300 packages for the registry"),
+        "the count read every member within the descriptor budget: {stdout}"
+    );
+}
+
 #[tokio::test]
 async fn release_publish_ships_member_skills_without_rewriting_member_manifests() {
     let project =

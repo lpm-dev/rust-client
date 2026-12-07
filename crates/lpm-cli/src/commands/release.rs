@@ -392,8 +392,8 @@ fn refuse_more_lpm_packages_than_a_fixed_token_covers(
     if target_flags && !options.lpm {
         return Ok(());
     }
-    let mut publishable = Vec::with_capacity(publish_order.len());
-    let mut scripts_may_change_targets = false;
+    let scripts_can_change_targets = !target_flags && !options.ignore_scripts;
+    let mut lpm_packages = 0;
     for index in publish_order {
         let path = &workspace.members[*index].path;
         let read = initial_root.open_member(path).ok().and_then(|directory| {
@@ -402,24 +402,18 @@ fn refuse_more_lpm_packages_than_a_fixed_token_covers(
                 .map(|manifest| (directory, manifest))
         });
         let Some((directory, manifest)) = read else {
-            scripts_may_change_targets = true;
+            if scripts_can_change_targets {
+                return Ok(());
+            }
             continue;
         };
-        scripts_may_change_targets |= manifest.runs_scripts_before_pack;
-        if manifest.publishable {
-            publishable.push((path, Arc::new(directory)));
+        if scripts_can_change_targets && manifest.runs_scripts_before_pack {
+            return Ok(());
+        }
+        if manifest.publishable && (target_flags || publishes_to_lpm_dev(directory, path)) {
+            lpm_packages += 1;
         }
     }
-    let lpm_packages = if target_flags {
-        publishable.len()
-    } else if scripts_may_change_targets && !options.ignore_scripts {
-        return Ok(());
-    } else {
-        publishable
-            .into_iter()
-            .filter(|(path, directory)| publishes_to_lpm_dev(directory, path))
-            .count()
-    };
     if lpm_packages > 1 {
         return Err(crate::oidc::fixed_token_publishes_one_package(
             variable,
@@ -431,8 +425,8 @@ fn refuse_more_lpm_packages_than_a_fixed_token_covers(
 
 /// Whether the member in `directory` publishes to LPM.dev without target
 /// flags, as far as its `lpm.json` can be read.
-fn publishes_to_lpm_dev(directory: &Arc<cap_std::fs::Dir>, path: &Path) -> bool {
-    publish::configured_publish_targets(directory, path)
+fn publishes_to_lpm_dev(directory: cap_std::fs::Dir, path: &Path) -> bool {
+    publish::configured_publish_targets(&Arc::new(directory), path)
         .is_ok_and(|targets| targets.contains(&publish::PublishTarget::Lpm))
 }
 
