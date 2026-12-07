@@ -179,7 +179,7 @@ impl MetadataFetchKey {
         policy: &ResolverPolicy,
     ) -> Self {
         let exact_version = exact_version
-            .filter(|_| exact_metadata_fast_path_eligible(client, route_table, &canonical, policy));
+            .filter(|_| exact_document_lane_eligible(client, route_table, &canonical, policy));
         Self {
             canonical,
             exact_version,
@@ -799,7 +799,7 @@ pub(super) async fn fetch_exact_metadata_for_resolver_with_timings(
     policy: &ResolverPolicy,
     include_speculation: bool,
 ) -> Result<(FetchedMetadata, ExperimentalMetadataFetchTimings), ResolveError> {
-    fetch_exact_metadata_with_source(
+    match fetch_exact_metadata_with_source(
         client,
         route_table,
         canonical,
@@ -809,15 +809,55 @@ pub(super) async fn fetch_exact_metadata_for_resolver_with_timings(
             include_speculation,
             prefer_history: false,
             trace_metadata_fetches: false,
+            policy_semaphore: None,
         },
     )
-    .await
+    .await?
+    {
+        ExactFetched::Metadata(fetched, timings) => Ok((fetched, timings)),
+        ExactFetched::ReleaseAgeUnproven => {
+            fetch_metadata_for_resolver_inner(
+                client,
+                route_table,
+                canonical,
+                policy,
+                include_speculation,
+                true,
+                None,
+                None,
+                Some(version),
+            )
+            .await
+        }
+    }
 }
 
-struct ExactMetadataFetchOptions {
+/// What an exact-version fetch produced.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matched as soon as it is returned; boxing would add one allocation per exact pin"
+)]
+enum ExactFetched {
+    Metadata(FetchedMetadata, ExperimentalMetadataFetchTimings),
+    /// The release-age policy applies and no `time` map listing the pinned
+    /// version was found; read the history as without the version document.
+    ReleaseAgeUnproven,
+}
+
+struct ExactMetadataFetchOptions<'a> {
     include_speculation: bool,
     prefer_history: bool,
     trace_metadata_fetches: bool,
+    policy_semaphore: Option<&'a Arc<tokio::sync::Semaphore>>,
+}
+
+/// How a metadata scheduler runs one exact-version fetch.
+pub(super) struct ExactLaneOptions<'a> {
+    pub(super) include_speculation: bool,
+    pub(super) trace_metadata_fetches: bool,
+    /// Held while the fetch reads the pin's release time, which is a whole
+    /// packument when the registry ignores ranges.
+    pub(super) policy_semaphore: Option<&'a Arc<tokio::sync::Semaphore>>,
 }
 
 async fn fetch_exact_metadata_with_source(
@@ -826,12 +866,13 @@ async fn fetch_exact_metadata_with_source(
     canonical: &CanonicalKey,
     version: &str,
     policy: &ResolverPolicy,
-    options: ExactMetadataFetchOptions,
-) -> Result<(FetchedMetadata, ExperimentalMetadataFetchTimings), ResolveError> {
+    options: ExactMetadataFetchOptions<'_>,
+) -> Result<ExactFetched, ResolveError> {
     let ExactMetadataFetchOptions {
         include_speculation,
         prefer_history,
         trace_metadata_fetches,
+        policy_semaphore,
     } = options;
     let route = match canonical {
         CanonicalKey::Npm { name } => Some((name, route_table.route_for_package(name))),
@@ -848,7 +889,8 @@ async fn fetch_exact_metadata_with_source(
             policy,
             include_speculation,
         )
-        .await;
+        .await
+        .map(|(fetched, timings)| ExactFetched::Metadata(fetched, timings));
     };
 
     let total_start = Instant::now();
@@ -857,17 +899,59 @@ async fn fetch_exact_metadata_with_source(
         route: "npm_direct_version_doc",
         ..ExperimentalMetadataFetchTimings::default()
     };
-    let raw_start = Instant::now();
-    let raw = if prefer_history {
-        client
-            .get_npm_version_from_history_attempt(name, version, access)
-            .await
-    } else {
-        client
-            .get_npm_version_metadata_direct_attempt(name, version, access)
-            .await
+    let release_age_applies = policy.release_age_applies_to_package(canonical);
+    // The anonymous `time` map can't vouch for a version seen with credentials.
+    if release_age_applies && !access.is_anonymous() {
+        return Ok(ExactFetched::ReleaseAgeUnproven);
     }
-    .map_err(|failure| {
+    let raw_start = Instant::now();
+    let version_document = async {
+        let fetched = if prefer_history {
+            client
+                .get_npm_version_from_history_attempt(name, version, access)
+                .await
+        } else {
+            client
+                .get_npm_version_metadata_direct_attempt(name, version, access)
+                .await
+        };
+        (fetched, raw_start.elapsed())
+    };
+    // A version document carries no publication time, so under the release-age
+    // policy it stands only beside a `time` map that lists this version. When
+    // none does, the history is read as without the version document, so that
+    // fetch is dropped unawaited.
+    let ((raw, raw_fetch_elapsed), release_times) = if release_age_applies {
+        tokio::pin!(version_document);
+        let listing = async {
+            let _policy_permit = match policy_semaphore {
+                Some(semaphore) => Arc::clone(semaphore).acquire_owned().await.ok(),
+                None => None,
+            };
+            client
+                .npm_release_times_listing_version(name, version)
+                .await
+        };
+        tokio::pin!(listing);
+        let mut document = None;
+        let release_times = loop {
+            tokio::select! {
+                fetched = &mut version_document, if document.is_none() => document = Some(fetched),
+                listing = &mut listing => break listing,
+            }
+        };
+        let Some(release_times) = release_times else {
+            return Ok(ExactFetched::ReleaseAgeUnproven);
+        };
+        let document = match document {
+            Some(document) => document,
+            None => version_document.await,
+        };
+        (document, Some(release_times))
+    } else {
+        (version_document.await, None)
+    };
+    let raw = raw.map_err(|failure| {
         if trace_metadata_fetches {
             let failed = failure.timings;
             lpm_registry::timing::record_metadata_fetch_detail(
@@ -875,7 +959,7 @@ async fn fetch_exact_metadata_with_source(
                     package: name.clone(),
                     route: "npm_direct_version_doc",
                     total_ms: total_start.elapsed().as_millis(),
-                    raw_fetch_ms: raw_start.elapsed().as_millis(),
+                    raw_fetch_ms: raw_fetch_elapsed.as_millis(),
                     cache_read_ms: failed.cache_read_ms,
                     validator_read_ms: failed.validator_read_ms,
                     http_ms: failed.http_ms,
@@ -893,7 +977,7 @@ async fn fetch_exact_metadata_with_source(
     if raw.timings.selected_from_history {
         timings.route = "npm_direct_selected_history";
     }
-    timings.raw_fetch_ms = raw_start.elapsed().as_millis();
+    timings.raw_fetch_ms = raw_fetch_elapsed.as_millis();
     timings.version_count = raw.metadata.versions.len() as u64;
     timings.cache_hit = raw.timings.cache_hit;
     timings.not_modified = raw.timings.not_modified;
@@ -912,8 +996,14 @@ async fn fetch_exact_metadata_with_source(
     info.platform_metadata_complete = true;
     info.covered_ranges.insert(version.to_string());
     info.covered_ranges.insert(format!("={version}"));
+    if let Some(release_times) = release_times {
+        merge_release_times_into_cache_info(&mut info, &release_times);
+    }
     timings.cache_info_parse_ms = parse_start.elapsed().as_millis();
     if info.needs_supplemental_metadata(canonical, policy) {
+        if policy.release_age_applies_to_package(canonical) {
+            return Ok(ExactFetched::ReleaseAgeUnproven);
+        }
         let policy_start = Instant::now();
         let fetched = fetch_metadata_for_resolver(
             client,
@@ -925,13 +1015,13 @@ async fn fetch_exact_metadata_with_source(
         .await?;
         timings.policy_full_metadata_ms = policy_start.elapsed().as_millis();
         timings.total_ms = total_start.elapsed().as_millis();
-        return Ok((fetched, timings));
+        return Ok(ExactFetched::Metadata(fetched, timings));
     }
 
     let mut fetched = fetched_metadata_from_info(None, dist_tags, info, include_speculation);
     fetched.shared_fact = Some(Arc::clone(&fetched.info));
     timings.total_ms = total_start.elapsed().as_millis();
-    Ok((fetched, timings))
+    Ok(ExactFetched::Metadata(fetched, timings))
 }
 
 /// Whether `canonical` is read from the public npm registry, anonymously or
@@ -960,9 +1050,39 @@ pub(super) fn exact_metadata_fast_path_eligible(
         && reads_public_npm(client, route_table, canonical)
 }
 
+/// Whether an exact pin of `canonical` may start from its version document.
+/// Beyond [`exact_metadata_fast_path_eligible`], this includes anonymous public
+/// npm packages under the release-age policy: their exact fetch also reads the
+/// version's release time from a `time` map that lists it
+/// ([`RegistryClient::npm_release_times_listing_version`]), and reads the whole
+/// history when none does.
+pub(super) fn exact_document_lane_eligible(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    canonical: &CanonicalKey,
+    policy: &ResolverPolicy,
+) -> bool {
+    if policy.requires_trust_history() {
+        return false;
+    }
+    let CanonicalKey::Npm { name } = canonical else {
+        return false;
+    };
+    client
+        .public_npm_access(&route_table.route_for_package(name))
+        .is_some_and(|access| {
+            access.is_anonymous() || !policy.release_age_applies_to_package(canonical)
+        })
+}
+
 pub(super) enum ExactMetadataFetchOutcome {
     Hit(FetchedMetadata),
     Fallback,
+    /// The release-age policy applies and no `time` map listing the pinned
+    /// version was found: fetch the history with the exact version as a hint,
+    /// under the metadata and policy permits, as for a package without the
+    /// version document.
+    ReleaseAgeUnproven,
     /// LPM Firewall refused the version; the packument would only be refused
     /// or name nothing better, so the refusal is the answer.
     Refused(ResolveError),
@@ -974,9 +1094,13 @@ pub(super) async fn try_fetch_exact_metadata_for_resolver(
     canonical: &CanonicalKey,
     version: &str,
     policy: &ResolverPolicy,
-    include_speculation: bool,
-    trace_metadata_fetches: bool,
+    options: ExactLaneOptions<'_>,
 ) -> ExactMetadataFetchOutcome {
+    let ExactLaneOptions {
+        include_speculation,
+        trace_metadata_fetches,
+        policy_semaphore,
+    } = options;
     lpm_registry::timing::record_exact_document_attempt();
     match fetch_exact_metadata_with_source(
         client,
@@ -988,11 +1112,15 @@ pub(super) async fn try_fetch_exact_metadata_for_resolver(
             include_speculation,
             prefer_history: false,
             trace_metadata_fetches,
+            policy_semaphore,
         },
     )
     .await
     {
-        Ok((fetched, timings)) => {
+        Ok(ExactFetched::ReleaseAgeUnproven) => {
+            return ExactMetadataFetchOutcome::ReleaseAgeUnproven;
+        }
+        Ok(ExactFetched::Metadata(fetched, timings)) => {
             let exact_candidate_is_installable = fetched.info.versions_complete
                 || (fetched.info.tarball_url(version).is_some()
                     && fetched.info.integrity(version).is_some());

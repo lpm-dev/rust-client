@@ -46,6 +46,18 @@ pub(super) fn parse_suffix_content_range(header: &str) -> Option<(u64, u64, u64)
     Some((start, end, total))
 }
 
+/// Whether a whole packument names `expected` at its top level, the check the
+/// streamed whole-document read makes before trusting its `time` map.
+pub(super) fn whole_packument_names(raw: &[u8], expected: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Named<'a> {
+        #[serde(borrow, default)]
+        name: Option<std::borrow::Cow<'a, str>>,
+    }
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    serde_json::from_slice::<Named<'_>>(raw).is_ok_and(|doc| doc.name.as_deref() == Some(expected))
+}
+
 struct SuffixTailDoc {
     time: Option<HashMap<String, String>>,
 }
@@ -118,7 +130,30 @@ pub(super) fn extract_verified_time_from_packument_suffix_with_optional_modified
     expected_modified: Option<&str>,
     known_versions: &[&str],
 ) -> Option<HashMap<String, String>> {
-    if known_versions.is_empty() || raw_suffix.is_empty() {
+    if known_versions.is_empty() {
+        return None;
+    }
+    verified_time_map_from_packument_suffix(raw_suffix, starts_at_zero, expected_modified)
+        .filter(|time| time_map_lists(time, known_versions))
+}
+
+/// Whether `time` holds a non-empty entry for every one of `versions`.
+pub(super) fn time_map_lists(time: &HashMap<String, String>, versions: &[&str]) -> bool {
+    versions
+        .iter()
+        .all(|version| time.get(*version).is_some_and(|value| !value.is_empty()))
+}
+
+/// The top-level `"time"` object of a `206` packument suffix, verified as for
+/// [`extract_verified_time_from_packument_suffix`] except for which versions
+/// it lists. Only the document's top-level member can parse through to EOF,
+/// so the first candidate that verifies, searching from the end, is the one.
+pub(super) fn verified_time_map_from_packument_suffix(
+    raw_suffix: &[u8],
+    starts_at_zero: bool,
+    expected_modified: Option<&str>,
+) -> Option<HashMap<String, String>> {
+    if raw_suffix.is_empty() {
         return None;
     }
     let suffix = if starts_at_zero {
@@ -196,12 +231,6 @@ pub(super) fn extract_verified_time_from_packument_suffix_with_optional_modified
                     continue;
                 }
             }
-        }
-        if !known_versions
-            .iter()
-            .all(|ver| time.get(*ver).is_some_and(|value| !value.is_empty()))
-        {
-            continue;
         }
         return Some(time);
     }

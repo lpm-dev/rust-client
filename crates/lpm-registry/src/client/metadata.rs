@@ -17,30 +17,52 @@ pub struct ReleaseTimeSuffixHint<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum SuffixRangeStrategy<'a> {
+pub(super) enum SuffixRangeStrategy<'a> {
     FromAbbreviated(ReleaseTimeSuffixHint<'a>),
     ForRequestedVersions {
         expected_modified: Option<&'a str>,
         required_versions: &'a [&'a str],
         range_bytes: usize,
     },
+    /// The release times of the pinned `versions`, for the release-age
+    /// policy: suffixes widen until one holds the top-level `time` map, a map
+    /// that omits a version settles the lookup, and the whole document is
+    /// read only when the registry sends it unasked.
+    ListingVersions {
+        versions: &'a [&'a str],
+    },
 }
 
+/// Suffix sizes for [`SuffixRangeStrategy::ListingVersions`]: most `time` maps
+/// begin within 64 KiB of the packument's end, those of packages with
+/// thousands of versions within 256 KiB, with room to grow before 1 MiB.
+const LISTING_VERSIONS_RANGE_BYTES: usize = 64 * 1024;
+const LISTING_VERSIONS_WIDER_RANGE_BYTES: &[usize] = &[256 * 1024, 1024 * 1024];
+
 impl<'a> SuffixRangeStrategy<'a> {
-    fn range_bytes(&self) -> Option<usize> {
+    /// The suffix to read first, and the wider ones to read in turn while a
+    /// suffix starts after the document's `time` map begins.
+    fn range_bytes(&self) -> Option<(usize, &'static [usize])> {
         match *self {
             Self::FromAbbreviated(hint) => (hint.known_versions.len()
                 >= super::release_time_stream::SUFFIX_RANGE_MIN_VERSIONS)
                 .then(|| {
-                    super::release_time_stream::compute_suffix_range_bytes(
-                        hint.known_versions.len(),
+                    (
+                        super::release_time_stream::compute_suffix_range_bytes(
+                            hint.known_versions.len(),
+                        ),
+                        &[][..],
                     )
                 }),
             Self::ForRequestedVersions {
                 required_versions,
                 range_bytes,
                 ..
-            } => (!required_versions.is_empty()).then_some(range_bytes),
+            } => (!required_versions.is_empty()).then_some((range_bytes, &[][..])),
+            Self::ListingVersions { versions } => (!versions.is_empty()).then_some((
+                LISTING_VERSIONS_RANGE_BYTES,
+                LISTING_VERSIONS_WIDER_RANGE_BYTES,
+            )),
         }
     }
 
@@ -50,6 +72,7 @@ impl<'a> SuffixRangeStrategy<'a> {
             Self::ForRequestedVersions {
                 expected_modified, ..
             } => expected_modified,
+            Self::ListingVersions { .. } => None,
         }
     }
 
@@ -59,7 +82,27 @@ impl<'a> SuffixRangeStrategy<'a> {
             Self::ForRequestedVersions {
                 required_versions, ..
             } => required_versions,
+            Self::ListingVersions { versions } => versions,
         }
+    }
+
+    /// Whether a verified `time` map that omits a required version answers
+    /// the lookup, instead of sending it on to the whole document.
+    fn settled_by_any_verified_map(&self) -> bool {
+        matches!(self, Self::ListingVersions { .. })
+    }
+
+    /// Whether the whole document is requested when no suffix answered. A
+    /// version lookup has a cheaper fallback in the package's history.
+    fn requests_whole_document(&self) -> bool {
+        !matches!(self, Self::ListingVersions { .. })
+    }
+
+    /// Whether a suffix's answer is on disk before the lookup returns. Each
+    /// pinned version of a package runs its own lookup, and without a command
+    /// memory cache the next one finds the first one's answer only there.
+    fn writes_answer_before_returning(&self) -> bool {
+        matches!(self, Self::ListingVersions { .. })
     }
 }
 
@@ -3881,7 +3924,7 @@ impl RegistryClient {
         .await
     }
 
-    async fn get_npm_release_times_direct_full_inner_with_strategy(
+    pub(super) async fn get_npm_release_times_direct_full_inner_with_strategy(
         &self,
         name: &str,
         use_cache: bool,
@@ -4040,155 +4083,206 @@ impl RegistryClient {
         // into ~35 ms tail reads. Any mismatch or non-206 falls back cleanly.
         let mut full_response_override: Option<reqwest::Response> = None;
         if let Some(strategy) = suffix_strategy
-            && let Some(range_bytes) = strategy.range_bytes()
+            && let Some((first_range_bytes, wider_range_bytes)) = strategy.range_bytes()
         {
-            let suffix_req = self
-                .http
-                .for_policy_metadata_url_lane(&npm_url, lane)
-                .await?
-                .get(&npm_url)
-                .header("Accept", "application/json")
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .header(reqwest::header::RANGE, format!("bytes=-{range_bytes}"));
-            let suffix_req = Self::apply_cached_etag(suffix_req, cache_validator.as_ref());
-            let suffix_http_start = std::time::Instant::now();
-            match self
-                .send_policy_metadata_request_on_lane(suffix_req, lane)
-                .await
-            {
-                Ok(resp) if use_cache && resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
-                    timings.http_ms = timings
-                        .http_ms
-                        .saturating_add(suffix_http_start.elapsed().as_millis());
-                    timings.not_modified = true;
-                    let cache_304_start = std::time::Instant::now();
-                    if let Some(cached) = self
-                        .cached_metadata_after_304_as::<ReleaseTimeMetadata, _>(
-                            &cache_key,
-                            &resp,
-                            cache_validator.as_ref(),
-                            |metadata| {
-                                metadata.matches_package(name)
-                                    && Self::release_times_match_expected_modified(
-                                        metadata,
-                                        expected_modified,
-                                    )
-                            },
-                        )
-                        .await
-                    {
-                        timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
-                        let metadata = Arc::new(cached.value);
-                        self.remember_release_times_for_command(
-                            &memory_cache_key,
-                            Arc::clone(&metadata),
-                            cached.remaining_freshness,
-                        );
-                        return finish!(Ok(TimedReleaseTimeMetadata { metadata, timings }));
-                    }
-                    timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
-                }
-                Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
-                    timings.http_ms = timings
-                        .http_ms
-                        .saturating_add(suffix_http_start.elapsed().as_millis());
-                    let etag = Self::response_etag(&resp);
-                    let cache_directive = Self::metadata_cache_directive(resp.headers());
-                    let parsed_range = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(super::release_time_stream::parse_suffix_content_range);
-                    if let Some((start, end, _total)) = parsed_range {
-                        let expected_len = end.saturating_sub(start).saturating_add(1);
-                        let body_cap = range_bytes.saturating_add(4096);
-                        if expected_len <= body_cap as u64 {
-                            let body_start = std::time::Instant::now();
-                            if let Ok(suffix_bytes) = super::body::read_capped_body(
-                                resp,
-                                body_cap,
-                                &format!("get_npm_release_times_suffix {name}"),
+            let mut wider_range_bytes = wider_range_bytes
+                .iter()
+                .copied()
+                .filter(|wider| *wider > first_range_bytes);
+            let mut next_range_bytes = Some(first_range_bytes);
+            while let Some(range_bytes) = next_range_bytes.take() {
+                let suffix_req = self
+                    .http
+                    .for_policy_metadata_url_lane(&npm_url, lane)
+                    .await?
+                    .get(&npm_url)
+                    .header("Accept", "application/json")
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .header(reqwest::header::RANGE, format!("bytes=-{range_bytes}"));
+                let suffix_req = Self::apply_cached_etag(suffix_req, cache_validator.as_ref());
+                let suffix_http_start = std::time::Instant::now();
+                match self
+                    .send_policy_metadata_request_on_lane(suffix_req, lane)
+                    .await
+                {
+                    Ok(resp) if use_cache && resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+                        timings.http_ms = timings
+                            .http_ms
+                            .saturating_add(suffix_http_start.elapsed().as_millis());
+                        timings.not_modified = true;
+                        let cache_304_start = std::time::Instant::now();
+                        if let Some(cached) = self
+                            .cached_metadata_after_304_as::<ReleaseTimeMetadata, _>(
+                                &cache_key,
+                                &resp,
+                                cache_validator.as_ref(),
+                                |metadata| {
+                                    metadata.matches_package(name)
+                                        && Self::release_times_match_expected_modified(
+                                            metadata,
+                                            expected_modified,
+                                        )
+                                },
                             )
                             .await
-                            {
-                                timings.body_read_ms = timings
-                                    .body_read_ms
-                                    .saturating_add(body_start.elapsed().as_millis());
-                                timings.body_bytes = suffix_bytes.len() as u64;
-                                if suffix_bytes.len() as u64 == expected_len {
-                                    let parse_start = std::time::Instant::now();
-                                    let extracted = super::release_time_stream::extract_verified_time_from_packument_suffix_with_optional_modified(
-                                        &suffix_bytes,
-                                        start == 0,
-                                        strategy.expected_modified(),
-                                        strategy.required_versions(),
-                                    );
-                                    timings.json_decode_ms = parse_start.elapsed().as_millis();
-                                    if let Some(time) = extracted {
-                                        let metadata = ReleaseTimeMetadata {
-                                            name: Some(name.to_string()),
-                                            time,
-                                            versions: None,
-                                        };
-                                        let cache_write_start = std::time::Instant::now();
-                                        self.write_metadata_cache_with_directive(
-                                            &cache_key,
-                                            &metadata,
-                                            etag.as_deref(),
-                                            cache_directive,
-                                        );
-                                        timings.cache_write_dispatch_ms =
-                                            cache_write_start.elapsed().as_millis();
-                                        let metadata = Arc::new(metadata);
-                                        self.remember_release_times_for_command(
-                                            &memory_cache_key,
-                                            Arc::clone(&metadata),
-                                            cache_directive.local_freshness().unwrap_or_default(),
-                                        );
-                                        return finish!(Ok(TimedReleaseTimeMetadata {
-                                            metadata,
-                                            timings,
-                                        }));
+                        {
+                            timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+                            let metadata = Arc::new(cached.value);
+                            self.remember_release_times_for_command(
+                                &memory_cache_key,
+                                Arc::clone(&metadata),
+                                cached.remaining_freshness,
+                            );
+                            return finish!(Ok(TimedReleaseTimeMetadata { metadata, timings }));
+                        }
+                        timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+                    }
+                    Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                        timings.http_ms = timings
+                            .http_ms
+                            .saturating_add(suffix_http_start.elapsed().as_millis());
+                        let etag = Self::response_etag(&resp);
+                        let cache_directive = Self::metadata_cache_directive(resp.headers());
+                        let parsed_range = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(super::release_time_stream::parse_suffix_content_range);
+                        if let Some((start, end, _total)) = parsed_range {
+                            let expected_len = end.saturating_sub(start).saturating_add(1);
+                            let body_cap = range_bytes.saturating_add(4096);
+                            if expected_len <= body_cap as u64 {
+                                let body_start = std::time::Instant::now();
+                                if let Ok(suffix_bytes) = super::body::read_capped_body(
+                                    resp,
+                                    body_cap,
+                                    &format!("get_npm_release_times_suffix {name}"),
+                                )
+                                .await
+                                {
+                                    timings.body_read_ms = timings
+                                        .body_read_ms
+                                        .saturating_add(body_start.elapsed().as_millis());
+                                    timings.body_bytes = timings
+                                        .body_bytes
+                                        .saturating_add(suffix_bytes.len() as u64);
+                                    if suffix_bytes.len() as u64 == expected_len {
+                                        let parse_start = std::time::Instant::now();
+                                        let extracted = super::release_time_stream::verified_time_map_from_packument_suffix(
+                                            &suffix_bytes,
+                                            start == 0,
+                                            strategy.expected_modified(),
+                                        )
+                                        .filter(|time| {
+                                            (strategy.settled_by_any_verified_map()
+                                                || super::release_time_stream::time_map_lists(
+                                                    time,
+                                                    strategy.required_versions(),
+                                                ))
+                                                && (start != 0
+                                                    || super::release_time_stream::whole_packument_names(
+                                                        &suffix_bytes,
+                                                        name,
+                                                    ))
+                                        });
+                                        timings.json_decode_ms = timings
+                                            .json_decode_ms
+                                            .saturating_add(parse_start.elapsed().as_millis());
+                                        if let Some(time) = extracted {
+                                            let metadata = ReleaseTimeMetadata {
+                                                name: Some(name.to_string()),
+                                                time,
+                                                versions: None,
+                                            };
+                                            let cache_write_start = std::time::Instant::now();
+                                            let metadata =
+                                                if strategy.writes_answer_before_returning() {
+                                                    match self
+                                                        .write_metadata_cache_entry_on_disk_async(
+                                                            &cache_key,
+                                                            metadata,
+                                                            etag.as_deref(),
+                                                            cache_directive,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok((metadata, _written)) => metadata,
+                                                        Err(error) => return finish!(Err(error)),
+                                                    }
+                                                } else {
+                                                    self.write_metadata_cache_with_directive(
+                                                        &cache_key,
+                                                        &metadata,
+                                                        etag.as_deref(),
+                                                        cache_directive,
+                                                    );
+                                                    metadata
+                                                };
+                                            timings.cache_write_dispatch_ms =
+                                                cache_write_start.elapsed().as_millis();
+                                            let metadata = Arc::new(metadata);
+                                            self.remember_release_times_for_command(
+                                                &memory_cache_key,
+                                                Arc::clone(&metadata),
+                                                cache_directive
+                                                    .local_freshness()
+                                                    .unwrap_or_default(),
+                                            );
+                                            return finish!(Ok(TimedReleaseTimeMetadata {
+                                                metadata,
+                                                timings,
+                                            }));
+                                        }
                                     }
                                 }
                             }
                         }
+                        if parsed_range.is_some_and(|(start, _, _)| start > 0)
+                            && let Some(wider) = wider_range_bytes.next()
+                        {
+                            next_range_bytes = Some(wider);
+                            continue;
+                        }
+                        tracing::debug!(
+                            package = name,
+                            range_bytes,
+                            "suffix 206 release-time response did not verify cleanly; falling back to full packument"
+                        );
                     }
-                    tracing::debug!(
-                        package = name,
-                        range_bytes,
-                        "suffix 206 release-time response did not verify cleanly; falling back to full packument"
-                    );
+                    Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
+                        // Server ignored Range and returned the full packument —
+                        // consume it directly with zero extra round trip.
+                        timings.http_ms = timings
+                            .http_ms
+                            .saturating_add(suffix_http_start.elapsed().as_millis());
+                        full_response_override = Some(resp);
+                    }
+                    Ok(_) => {
+                        timings.http_ms = timings
+                            .http_ms
+                            .saturating_add(suffix_http_start.elapsed().as_millis());
+                    }
+                    Err(LpmError::RegistryHttp(ref ans)) if ans.status == 416 => {
+                        timings.http_ms = timings
+                            .http_ms
+                            .saturating_add(suffix_http_start.elapsed().as_millis());
+                        tracing::debug!(
+                            package = name,
+                            range_bytes,
+                            "registry returned 416 for suffix release-time range; falling back to full packument"
+                        );
+                    }
+                    Err(err) => return finish!(Err(err)),
                 }
-                Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
-                    // Server ignored Range and returned the full packument —
-                    // consume it directly with zero extra round trip.
-                    timings.http_ms = timings
-                        .http_ms
-                        .saturating_add(suffix_http_start.elapsed().as_millis());
-                    full_response_override = Some(resp);
-                }
-                Ok(_) => {
-                    timings.http_ms = timings
-                        .http_ms
-                        .saturating_add(suffix_http_start.elapsed().as_millis());
-                }
-                Err(LpmError::RegistryHttp(ref ans)) if ans.status == 416 => {
-                    timings.http_ms = timings
-                        .http_ms
-                        .saturating_add(suffix_http_start.elapsed().as_millis());
-                    tracing::debug!(
-                        package = name,
-                        range_bytes,
-                        "registry returned 416 for suffix release-time range; falling back to full packument"
-                    );
-                }
-                Err(err) => return finish!(Err(err)),
             }
         }
 
         let mut response = if let Some(resp) = full_response_override {
             resp
+        } else if suffix_strategy.is_some_and(|strategy| !strategy.requests_whole_document()) {
+            return finish!(Err(LpmError::Registry(format!(
+                "no packument suffix held the release times of '{name}'"
+            ))));
         } else {
             let req = self
                 .http
@@ -4270,9 +4364,13 @@ impl RegistryClient {
                 Ok(parsed) => parsed,
                 Err(err) => return finish!(Err(err)),
             };
-        timings.body_read_ms = body_timings.body_read_ms;
-        timings.json_decode_ms = body_timings.json_parse_ms;
-        timings.body_bytes = body_timings.body_bytes;
+        timings.body_read_ms = timings
+            .body_read_ms
+            .saturating_add(body_timings.body_read_ms);
+        timings.json_decode_ms = timings
+            .json_decode_ms
+            .saturating_add(body_timings.json_parse_ms);
+        timings.body_bytes = timings.body_bytes.saturating_add(body_timings.body_bytes);
         let metadata = match Self::validate_full_packument_release_time_metadata(name, metadata) {
             Ok(metadata) => metadata,
             Err(err) => return finish!(Err(err)),

@@ -4750,49 +4750,104 @@ async fn fusion_exact_document_without_distribution_falls_back_to_the_packument(
     server.verify().await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn fusion_release_age_policy_skips_the_exact_document_and_uses_complete_metadata() {
+/// `name`'s full packument reduced to its `time` map listing `times`, served
+/// the way npm serves suffix reads: `206` with the whole (short) document for
+/// a ranged request when `ranges` is true, `200` otherwise.
+fn full_packument_time_map(
+    name: &str,
+    times: &[(&str, &str)],
+    ranges: bool,
+) -> impl Fn(&wiremock::Request) -> wiremock::ResponseTemplate + Send + Sync + 'static {
+    let mut time = serde_json::Map::new();
+    time.insert("created".into(), "2024-12-31T00:00:00.000Z".into());
+    let modified = times
+        .iter()
+        .map(|(_, published)| *published)
+        .max()
+        .unwrap_or("2024-12-31T00:00:00.000Z");
+    time.insert("modified".into(), modified.into());
+    for (version, published) in times {
+        time.insert((*version).into(), (*published).into());
+    }
+    let body = serde_json::to_vec(&serde_json::json!({ "name": name, "time": time })).unwrap();
+    move |request: &wiremock::Request| {
+        let total = body.len();
+        if ranges && request.headers.contains_key("range") {
+            wiremock::ResponseTemplate::new(206)
+                .insert_header("content-range", format!("bytes 0-{}/{total}", total - 1))
+                .set_body_raw(body.clone(), "application/json")
+        } else {
+            wiremock::ResponseTemplate::new(200).set_body_raw(body.clone(), "application/json")
+        }
+    }
+}
+
+/// Mount the version document of `name@pinned`, `name`'s full packument
+/// answering with `time`, and its abbreviated packument listing `versions`
+/// with `modified`, expected `abbreviated_requests` times.
+async fn mount_release_age_exact_routes(
+    server: &wiremock::MockServer,
+    name: &str,
+    pinned: &str,
+    time: impl Fn(&wiremock::Request) -> wiremock::ResponseTemplate + Send + Sync + 'static,
+    (versions, modified): (&[&str], &str),
+    abbreviated_requests: u64,
+) {
+    use wiremock::Mock;
     use wiremock::matchers::{header, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/policy-root/1.2.3"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&server)
+        .and(path(format!("/{name}/{pinned}")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(version_document_json(
+                name,
+                pinned,
+                &[],
+            )),
+        )
+        .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/policy-root"))
-        .and(header("accept", "application/vnd.npm.install-v1+json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "name": "policy-root",
-            "dist-tags": { "latest": "1.2.3" },
-            "versions": {
-                "1.2.3": version_document_json("policy-root", "1.2.3", &[])
-            }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/policy-root"))
+        .and(path(format!("/{name}")))
         .and(header("accept", "application/json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "name": "policy-root",
-            "time": { "1.2.3": "2025-01-01T00:00:00.000Z" }
-        })))
-        .expect(1)
-        .mount(&server)
+        .respond_with(time)
+        .mount(server)
         .await;
+    let listed: serde_json::Map<String, serde_json::Value> = versions
+        .iter()
+        .map(|version| {
+            (
+                (*version).to_owned(),
+                version_document_json(name, version, &[]),
+            )
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("/{name}")))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": name,
+                "modified": modified,
+                "dist-tags": { "latest": versions.last().copied().unwrap_or(pinned) },
+                "versions": listed,
+            })),
+        )
+        .expect(abbreviated_requests)
+        .mount(server)
+        .await;
+}
 
-    let result = resolve_greedy_fused_with_cache_options_and_policy(
-        Arc::new(
-            RegistryClient::new()
-                .with_npm_registry_url(server.uri())
-                .with_cache_dir(None),
-        ),
-        HashMap::from([("policy-root".to_string(), "1.2.3".to_string())]),
+/// Resolve `name@pinned` under a one-day release age with a cutoff of
+/// 2025-06-14T14:13:20Z.
+async fn resolve_exact_pin_under_one_day_release_age(
+    client: impl Into<Arc<RegistryClient>>,
+    name: &str,
+    pinned: &str,
+) -> Result<String, ResolveError> {
+    resolve_greedy_fused_with_cache_options_and_policy(
+        client.into(),
+        HashMap::from([(name.to_string(), pinned.to_string())]),
         OverrideSet::empty(),
         RouteTable::from_mode_only(RouteMode::Direct),
         8,
@@ -4803,10 +4858,422 @@ async fn fusion_release_age_policy_skips_the_exact_document_and_uses_complete_me
         ResolverPolicy::with_cutoff_unix(86_400, 1_750_000_000, TrustPolicyMode::Off),
     )
     .await
-    .expect("release-age policy should resolve from complete metadata");
+    .map(|result| result.packages[0].version.to_string())
+}
 
-    assert_eq!(result.packages[0].version.to_string(), "1.2.3");
+fn uncached_client(server: &wiremock::MockServer) -> RegistryClient {
+    RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None)
+}
+
+async fn full_packument_reads(server: &wiremock::MockServer, name: &str) -> Vec<bool> {
+    let wanted = format!("/{name}");
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request.url.path() == wanted
+                && request
+                    .headers
+                    .get("accept")
+                    .is_some_and(|accept| accept == "application/json")
+        })
+        .map(|request| request.headers.contains_key("range"))
+        .collect()
+}
+
+fn assert_release_age_blocked(result: Result<String, ResolveError>, name: &str) {
+    match result {
+        Err(ResolveError::Resolution(context)) => {
+            assert_eq!(context.package, name);
+            assert_eq!(context.kind, ResolutionFailureKind::PolicyBlocked);
+        }
+        other => panic!("expected a release-age block for {name}, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exact_pin_under_release_age_reads_its_version_document_and_listed_release_time_only() {
+    let server = wiremock::MockServer::start().await;
+    mount_release_age_exact_routes(
+        &server,
+        "aged-pin",
+        "1.2.3",
+        full_packument_time_map("aged-pin", &[("1.2.3", "2025-01-01T00:00:00.000Z")], true),
+        (&["1.2.3"], "2025-01-01T00:00:00.000Z"),
+        0,
+    )
+    .await;
+
+    let resolved =
+        resolve_exact_pin_under_one_day_release_age(uncached_client(&server), "aged-pin", "1.2.3")
+            .await
+            .expect("a pin released before the cutoff resolves");
+
+    assert_eq!(resolved, "1.2.3");
+    assert_eq!(
+        full_packument_reads(&server, "aged-pin").await,
+        [true],
+        "the release time comes from one suffix read of the full packument"
+    );
     server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exact_pin_under_release_age_is_blocked_when_its_listed_release_time_is_inside_the_window()
+{
+    let server = wiremock::MockServer::start().await;
+    mount_release_age_exact_routes(
+        &server,
+        "young-pin",
+        "1.2.3",
+        full_packument_time_map("young-pin", &[("1.2.3", "2025-06-30T00:00:00.000Z")], true),
+        (&["1.2.3"], "2025-06-30T00:00:00.000Z"),
+        0,
+    )
+    .await;
+
+    assert_release_age_blocked(
+        resolve_exact_pin_under_one_day_release_age(uncached_client(&server), "young-pin", "1.2.3")
+            .await,
+        "young-pin",
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exact_pin_under_release_age_reads_the_packument_when_no_time_map_lists_it() {
+    let server = wiremock::MockServer::start().await;
+    mount_release_age_exact_routes(
+        &server,
+        "unlisted-pin",
+        "1.2.3",
+        full_packument_time_map(
+            "unlisted-pin",
+            &[("1.2.2", "2025-01-01T00:00:00.000Z")],
+            true,
+        ),
+        (&["1.2.2", "1.2.3"], "2025-01-01T00:00:00.000Z"),
+        1,
+    )
+    .await;
+
+    let resolved = resolve_exact_pin_under_one_day_release_age(
+        uncached_client(&server),
+        "unlisted-pin",
+        "1.2.3",
+    )
+    .await
+    .expect("the packument decides a pin no time map lists");
+
+    assert_eq!(resolved, "1.2.3");
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exact_pin_under_release_age_reads_the_whole_time_map_when_the_registry_ignores_ranges() {
+    let server = wiremock::MockServer::start().await;
+    mount_release_age_exact_routes(
+        &server,
+        "no-range-pin",
+        "1.2.3",
+        full_packument_time_map(
+            "no-range-pin",
+            &[("1.2.3", "2025-01-01T00:00:00.000Z")],
+            false,
+        ),
+        (&["1.2.3"], "2025-01-01T00:00:00.000Z"),
+        0,
+    )
+    .await;
+
+    let resolved = resolve_exact_pin_under_one_day_release_age(
+        uncached_client(&server),
+        "no-range-pin",
+        "1.2.3",
+    )
+    .await
+    .expect("the whole document lists the pin's release time");
+
+    assert_eq!(resolved, "1.2.3");
+    assert_eq!(full_packument_reads(&server, "no-range-pin").await, [true]);
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn credentialed_npm_exact_pin_under_release_age_reads_its_packument_with_the_token() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/token-pin"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .and(header("authorization", "Bearer npm-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "token-pin",
+            "modified": "2025-01-01T00:00:00.000Z",
+            "dist-tags": { "latest": "1.2.3" },
+            "versions": { "1.2.3": version_document_json("token-pin", "1.2.3", &[]) }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token-pin"))
+        .and(header("accept", "application/json"))
+        .respond_with(full_packument_time_map(
+            "token-pin",
+            &[("1.2.3", "2025-01-01T00:00:00.000Z")],
+            true,
+        ))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token-pin/1.2.3"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(version_document_json(
+                "token-pin",
+                "1.2.3",
+                &[],
+            )),
+        )
+        .expect(0)
+        .mount(&server)
+        .await;
+    let origin = server.uri();
+    let host = origin.trim_start_matches("http://");
+    let npmrc = lpm_registry::NpmrcConfig::parse(
+        &format!("registry={origin}/\n//{host}/:_authToken=npm-token\n"),
+        "test",
+        &|_| None,
+    );
+
+    let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(uncached_client(&server)),
+        HashMap::from([("token-pin".to_string(), "1.2.3".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::new(RouteMode::Direct, npmrc).expect("valid npm registry route"),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::with_cutoff_unix(86_400, 1_750_000_000, TrustPolicyMode::Off),
+    )
+    .await
+    .expect("the credentialed packument decides the pin");
+
+    assert_eq!(resolved.packages[0].version.to_string(), "1.2.3");
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unproven_exact_pins_of_one_package_share_one_history_fetch_and_keep_each_libc() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    for (parent, dep_ver) in [("pin-a", "1.0.0"), ("pin-b", "2.0.0")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{parent}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": parent,
+                "modified": "2020-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": parent,
+                        "version": "1.0.0",
+                        "optionalDependencies": { "unlisted-native": dep_ver },
+                        "dist": {
+                            "tarball": format!("https://example.invalid/{parent}-1.0.0.tgz"),
+                            "integrity": "sha512-parent"
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+    }
+    // No full packument answers, so no `time` map proves either pin and both
+    // read the package's history.
+    Mock::given(method("GET"))
+        .and(path("/unlisted-native"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "unlisted-native",
+            "modified": "2020-01-01T00:00:00.000Z",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "unlisted-native", "version": "1.0.0",
+                    "os": ["linux"], "cpu": ["x64"],
+                    "dist": { "tarball": "https://example.invalid/un-1.tgz", "integrity": "sha512-1" }
+                },
+                "2.0.0": {
+                    "name": "unlisted-native", "version": "2.0.0",
+                    "os": ["linux"], "cpu": ["x64"],
+                    "dist": { "tarball": "https://example.invalid/un-2.tgz", "integrity": "sha512-2" }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (version, libc) in [("1.0.0", "glibc"), ("2.0.0", "musl")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/unlisted-native/{version}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "unlisted-native", "version": version,
+                "os": ["linux"], "cpu": ["x64"], "libc": [libc],
+                "dist": {
+                    "tarball": format!("https://example.invalid/un-{version}.tgz"),
+                    "integrity": "sha512-x"
+                }
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    let result = resolve_greedy_fused_with_cache_options_policy_and_selected_events(
+        Arc::new(uncached_client(&server)),
+        HashMap::from([
+            ("pin-a".to_string(), "^1.0.0".to_string()),
+            ("pin-b".to_string(), "^1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        ResolverPolicy::with_cutoff_unix(7 * 86_400, 1_900_000_000, TrustPolicyMode::Off),
+        None,
+    )
+    .await
+    .expect("unproven pins resolve from the shared history");
+
+    let info = result
+        .cache
+        .get(&CanonicalKey::npm("unlisted-native"))
+        .expect("unlisted-native cached");
+    assert_eq!(
+        info.platform("1.0.0").unwrap().libc,
+        vec!["glibc".to_string()]
+    );
+    assert_eq!(
+        info.platform("2.0.0").unwrap().libc,
+        vec!["musl".to_string()]
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exact_pin_release_time_lookup_waits_for_a_policy_permit() {
+    let server = wiremock::MockServer::start().await;
+    mount_release_age_exact_routes(
+        &server,
+        "permit-pin",
+        "1.2.3",
+        full_packument_time_map("permit-pin", &[("1.2.3", "2025-01-01T00:00:00.000Z")], true),
+        (&["1.2.3"], "2025-01-01T00:00:00.000Z"),
+        0,
+    )
+    .await;
+    let client = uncached_client(&server);
+    let routes = RouteTable::from_mode_only(RouteMode::Direct);
+    let canonical = CanonicalKey::npm("permit-pin");
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_750_000_000, TrustPolicyMode::Off);
+    let policy_permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = Arc::clone(&policy_permits).acquire_owned().await.unwrap();
+
+    let fetch = try_fetch_exact_metadata_for_resolver(
+        &client,
+        &routes,
+        &canonical,
+        "1.2.3",
+        &policy,
+        ExactLaneOptions {
+            include_speculation: false,
+            trace_metadata_fetches: false,
+            policy_semaphore: Some(&policy_permits),
+        },
+    );
+    tokio::pin!(fetch);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut fetch)
+            .await
+            .is_err(),
+        "the release-time read waits for a policy permit"
+    );
+    assert!(
+        full_packument_reads(&server, "permit-pin").await.is_empty(),
+        "no full packument is read without a policy permit"
+    );
+
+    drop(held);
+    assert!(matches!(fetch.await, ExactMetadataFetchOutcome::Hit(_)));
+    assert_eq!(full_packument_reads(&server, "permit-pin").await, [true]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn release_age_blocks_an_exact_pin_published_after_a_cached_release_time_map() {
+    let server = wiremock::MockServer::start().await;
+    let cache = tempfile::tempdir().unwrap();
+    let cached_client = || {
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+    };
+    mount_release_age_exact_routes(
+        &server,
+        "republished",
+        "1.2.3",
+        full_packument_time_map(
+            "republished",
+            &[("1.2.3", "2025-01-01T00:00:00.000Z")],
+            true,
+        ),
+        (&["1.2.3"], "2025-01-01T00:00:00.000Z"),
+        0,
+    )
+    .await;
+    let first = Arc::new(cached_client());
+    let first_resolved =
+        resolve_exact_pin_under_one_day_release_age(Arc::clone(&first), "republished", "1.2.3")
+            .await;
+    assert_eq!(first_resolved.unwrap(), "1.2.3");
+    first.flush_pending_cache_writes().await;
+
+    // 1.2.4 is published inside the window while that map is still fresh.
+    server.reset().await;
+    mount_release_age_exact_routes(
+        &server,
+        "republished",
+        "1.2.4",
+        full_packument_time_map(
+            "republished",
+            &[
+                ("1.2.3", "2025-01-01T00:00:00.000Z"),
+                ("1.2.4", "2025-06-30T00:00:00.000Z"),
+            ],
+            true,
+        ),
+        (&["1.2.3", "1.2.4"], "2025-06-30T00:00:00.000Z"),
+        1,
+    )
+    .await;
+
+    assert_release_age_blocked(
+        resolve_exact_pin_under_one_day_release_age(cached_client(), "republished", "1.2.4").await,
+        "republished",
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -5245,7 +5712,7 @@ async fn exact_version_linux_platform_hydration_uses_version_doc_under_release_a
                 }
             }
         })))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -5266,12 +5733,15 @@ async fn exact_version_linux_platform_hydration_uses_version_doc_under_release_a
         .mount(&server)
         .await;
 
-    // Must NOT request the full packument when the exact version doc supplies libc.
+    // The full packument is read only for the pin's release time, by suffix.
     Mock::given(method("GET"))
         .and(path("/linux-native"))
         .and(header("accept", "application/json"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
+        .respond_with(full_packument_time_map(
+            "linux-native",
+            &[("1.0.0", "2020-01-01T00:00:00.000Z")],
+            true,
+        ))
         .mount(&server)
         .await;
 
@@ -5307,6 +5777,7 @@ async fn exact_version_linux_platform_hydration_uses_version_doc_under_release_a
         info.platform("1.0.0").expect("platform metadata").libc,
         vec!["glibc".to_string()]
     );
+    assert_eq!(full_packument_reads(&server, "linux-native").await, [true]);
     server.verify().await;
 }
 
@@ -5373,7 +5844,21 @@ async fn fusion_hydrates_multiple_exact_platform_versions_concurrently() {
                 }
             }
         })))
-        .expect(1)
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/linux-multi"))
+        .and(header("accept", "application/json"))
+        .respond_with(full_packument_time_map(
+            "linux-multi",
+            &[
+                ("1.0.0", "2020-01-01T00:00:00.000Z"),
+                ("2.0.0", "2020-01-01T00:00:00.000Z"),
+                ("3.0.0", "2020-01-01T00:00:00.000Z"),
+            ],
+            true,
+        ))
         .mount(&server)
         .await;
 
@@ -7948,7 +8433,16 @@ async fn trace_metadata_keeps_failed_exact_attempts_before_packument_recovery() 
     let policy = ResolverPolicy::default();
     assert!(matches!(
         try_fetch_exact_metadata_for_resolver(
-            &client, &routes, &canonical, "1.0.0", &policy, false, true
+            &client,
+            &routes,
+            &canonical,
+            "1.0.0",
+            &policy,
+            ExactLaneOptions {
+                include_speculation: false,
+                trace_metadata_fetches: true,
+                policy_semaphore: None,
+            },
         )
         .await,
         ExactMetadataFetchOutcome::Fallback
@@ -8010,8 +8504,11 @@ async fn cold_exact_pin_fetches_version_document_without_full_history() {
         &canonical,
         "2.3.4",
         &ResolverPolicy::default(),
-        false,
-        false,
+        ExactLaneOptions {
+            include_speculation: false,
+            trace_metadata_fetches: false,
+            policy_semaphore: None,
+        },
     )
     .await;
     let ExactMetadataFetchOutcome::Hit(fetched) = outcome else {
@@ -8334,8 +8831,11 @@ async fn exact_metadata_fast_path_reports_a_firewall_refusal_instead_of_falling_
         &CanonicalKey::npm("blocked-exact"),
         "1.0.0",
         &ResolverPolicy::default(),
-        false,
-        false,
+        ExactLaneOptions {
+            include_speculation: false,
+            trace_metadata_fetches: false,
+            policy_semaphore: None,
+        },
     )
     .await;
 

@@ -378,6 +378,18 @@ pub fn record_exact_document_policy_bypass() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether an exact pin under the release-age policy proved its version's
+/// release time from the `time` map of a packument that lists it.
+pub fn record_exact_release_time_lookup(proven: bool) {
+    let detail = metadata_fetch_detail();
+    let counter = if proven {
+        &detail.exact_release_time_proven_count
+    } else {
+        &detail.exact_release_time_unproven_count
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn record_exact_document_fallback(reason: ExactDocumentFallbackReason) {
     let counter = match reason {
         ExactDocumentFallbackReason::FetchError => {
@@ -619,6 +631,8 @@ struct MetadataFetchDetailCounters {
     exact_document_attempt_count: AtomicU64,
     exact_document_hit_count: AtomicU64,
     exact_document_policy_bypass_count: AtomicU64,
+    exact_release_time_proven_count: AtomicU64,
+    exact_release_time_unproven_count: AtomicU64,
     exact_document_oversized_history_count: AtomicU64,
     exact_document_oversized_history_skip_count: AtomicU64,
     exact_document_fetch_error_count: AtomicU64,
@@ -702,6 +716,10 @@ impl MetadataFetchDetailCounters {
             .store(0, Ordering::Relaxed);
         self.exact_document_hit_count.store(0, Ordering::Relaxed);
         self.exact_document_policy_bypass_count
+            .store(0, Ordering::Relaxed);
+        self.exact_release_time_proven_count
+            .store(0, Ordering::Relaxed);
+        self.exact_release_time_unproven_count
             .store(0, Ordering::Relaxed);
         self.exact_document_oversized_history_count
             .store(0, Ordering::Relaxed);
@@ -1030,6 +1048,12 @@ impl MetadataFetchDetailCounters {
                 policy_bypass_count: self
                     .exact_document_policy_bypass_count
                     .load(Ordering::Relaxed),
+                release_time_proven_count: self
+                    .exact_release_time_proven_count
+                    .load(Ordering::Relaxed),
+                release_time_unproven_count: self
+                    .exact_release_time_unproven_count
+                    .load(Ordering::Relaxed),
                 oversized_history_count: self
                     .exact_document_oversized_history_count
                     .load(Ordering::Relaxed),
@@ -1117,6 +1141,12 @@ pub struct ExactDocumentSnapshot {
     pub attempt_count: u64,
     pub hit_count: u64,
     pub policy_bypass_count: u64,
+    /// Exact pins under the release-age policy whose version release time
+    /// came from the `time` map of a packument listing that version.
+    pub release_time_proven_count: u64,
+    /// Exact pins under that policy whose release time couldn't be proven
+    /// that way, which read the package's history instead.
+    pub release_time_unproven_count: u64,
     /// Full histories found over the size cap for selecting one version.
     pub oversized_history_count: u64,
     /// Lookups that skipped a history already known to be over that cap.

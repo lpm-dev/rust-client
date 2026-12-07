@@ -47,6 +47,15 @@ pub(super) const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 pub(super) const METADATA_CACHE_MAGIC: &[u8] = b"LPM-MD-V9\n";
 const METADATA_CACHE_CONTENT_ID_LEN: u64 = 32;
 
+/// When an asynchronous cache write hands the caller its answer back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheWriteAnswer {
+    /// As soon as the entry is encoded; the file lands in the background.
+    Encoded,
+    /// Once the entry is on disk.
+    OnDisk,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MetadataCacheDirective {
     Unspecified,
@@ -1842,6 +1851,29 @@ impl RegistryClient {
         .await
     }
 
+    /// [`Self::write_metadata_cache_entry_async`], answering only once the
+    /// entry is on disk, for a caller whose next read has to find it.
+    pub(super) async fn write_metadata_cache_entry_on_disk_async<
+        T: serde::Serialize + Send + 'static,
+    >(
+        &self,
+        key: &str,
+        metadata: T,
+        etag: Option<&str>,
+        directive: MetadataCacheDirective,
+    ) -> Result<(T, Option<MetadataCacheWrite>), LpmError> {
+        self.write_metadata_cache_entry_async_answering(
+            key,
+            metadata,
+            etag,
+            directive,
+            None,
+            || {},
+            CacheWriteAnswer::OnDisk,
+        )
+        .await
+    }
+
     pub(super) async fn write_metadata_cache_entry_async_with_hook<
         T: serde::Serialize + Send + 'static,
     >(
@@ -1852,6 +1884,29 @@ impl RegistryClient {
         directive: MetadataCacheDirective,
         history_generation: Option<u64>,
         before_finish: impl FnOnce() + Send + 'static,
+    ) -> Result<(T, Option<MetadataCacheWrite>), LpmError> {
+        self.write_metadata_cache_entry_async_answering(
+            key,
+            metadata,
+            etag,
+            directive,
+            history_generation,
+            before_finish,
+            CacheWriteAnswer::Encoded,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_metadata_cache_entry_async_answering<T: serde::Serialize + Send + 'static>(
+        &self,
+        key: &str,
+        metadata: T,
+        etag: Option<&str>,
+        directive: MetadataCacheDirective,
+        history_generation: Option<u64>,
+        before_finish: impl FnOnce() + Send + 'static,
+        answer: CacheWriteAnswer,
     ) -> Result<(T, Option<MetadataCacheWrite>), LpmError> {
         let runtime_handle = tokio::runtime::Handle::try_current();
         let (mut prepared, written) =
@@ -1966,16 +2021,28 @@ impl RegistryClient {
             match encoded {
                 Ok(Ok((content, prefix_len, used_json_fallback))) => {
                     prepared.handed_out_projection_source = true;
-                    let _ = tx.send((metadata, Some(written)));
-                    before_finish();
-                    finish_metadata_cache_write(
-                        &key_owned,
-                        content,
-                        prefix_len,
-                        used_json_fallback,
-                        &budget,
-                        &mut prepared,
-                    );
+                    let written = (metadata, Some(written));
+                    let finish = || {
+                        before_finish();
+                        finish_metadata_cache_write(
+                            &key_owned,
+                            content,
+                            prefix_len,
+                            used_json_fallback,
+                            &budget,
+                            &mut prepared,
+                        );
+                    };
+                    match answer {
+                        CacheWriteAnswer::Encoded => {
+                            let _ = tx.send(written);
+                            finish();
+                        }
+                        CacheWriteAnswer::OnDisk => {
+                            finish();
+                            let _ = tx.send(written);
+                        }
+                    }
                 }
                 Ok(Err(Some(BufferLimit::Budget))) => {
                     tracing::debug!(
