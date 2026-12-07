@@ -1,5 +1,6 @@
-//! Vercel's REST API as `lpm login --vercel` and the `vercel` remote cache
-//! provider use it, and the login `lpm login --vercel` stores.
+//! Vercel's REST API as `lpm login --vercel`, the `vercel` remote cache
+//! provider and `lpm env oidc allow --provider=vercel` use it, and the login
+//! `lpm login --vercel` stores.
 
 pub(crate) mod oauth;
 
@@ -155,11 +156,17 @@ pub(crate) struct TokenDescription {
 }
 
 static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    lpm_http::client_builder()
+    let builder = lpm_http::client_builder()
         .user_agent(lpm_http::USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
+    // Each test runs its own runtime, and a later test's mock server can take
+    // an earlier one's port: an idle connection kept from a runtime that's
+    // gone would then fail a request that should have reached it.
+    #[cfg(test)]
+    let builder = builder.pool_max_idle_per_host(0);
+    builder
         .build()
         .map_err(|error| format!("failed to initialize the Vercel HTTP client: {error}"))
 });
@@ -171,20 +178,25 @@ pub(crate) fn client() -> Result<&'static reqwest::Client, String> {
 /// Why a request to Vercel's API failed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApiError {
-    /// The request never got an answer.
+    /// The request never got a usable answer: the network failed, or Vercel
+    /// was down or busy.
     Unreachable(String),
-    /// Vercel answered with a refusal, such as a token it doesn't take.
+    /// Vercel turned the credential down (401 or 403).
     Refused(String),
-    /// Vercel has nothing at that path for this credential.
+    /// Vercel has nothing at that path for this credential (404).
     NotFound(String),
+    /// Vercel answered something else, such as another refusal or an answer
+    /// without the fields asked for.
+    Failed(String),
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(message) | Self::Refused(message) | Self::NotFound(message) => {
-                f.write_str(message)
-            }
+            Self::Unreachable(message)
+            | Self::Refused(message)
+            | Self::NotFound(message)
+            | Self::Failed(message) => f.write_str(message),
         }
     }
 }
@@ -193,11 +205,17 @@ impl std::fmt::Display for ApiError {
 /// Vercel's REST API, as it does Vercel's own CLI.
 pub(crate) const TOKEN_ENV: &str = "VERCEL_TOKEN";
 
+/// What messages call the login `lpm login --vercel` stored.
+pub(crate) const STORED_LOGIN: &str = "your `lpm login --vercel` login";
+
 /// A credential for Vercel's REST API: an access token sent as it is, or a
 /// browser login's session, whose access token is refreshed shortly before
 /// it expires and once more after Vercel turns it down.
 pub(crate) enum ApiCredential {
-    Token(String),
+    /// `VERCEL_TOKEN`.
+    Variable(String),
+    /// An access token `lpm login --vercel` stored.
+    StoredToken(String),
     BrowserLogin(oauth::OauthSession),
 }
 
@@ -205,7 +223,7 @@ impl ApiCredential {
     /// The credential `login` holds, for Vercel's own API only.
     pub(crate) fn from_login(login: StoredLogin) -> Self {
         match login {
-            StoredLogin::Token { token, .. } => Self::Token(token),
+            StoredLogin::Token { token, .. } => Self::StoredToken(token),
             StoredLogin::Oauth {
                 access_token,
                 expires_at,
@@ -218,16 +236,24 @@ impl ApiCredential {
         }
     }
 
+    /// What messages call it.
+    pub(crate) fn source(&self) -> &'static str {
+        match self {
+            Self::Variable(_) => TOKEN_ENV,
+            Self::StoredToken(_) | Self::BrowserLogin(_) => STORED_LOGIN,
+        }
+    }
+
     async fn bearer(&self) -> Result<String, ApiError> {
         match self {
-            Self::Token(token) => Ok(token.clone()),
+            Self::Variable(token) | Self::StoredToken(token) => Ok(token.clone()),
             Self::BrowserLogin(session) => session.bearer().await.map_err(ApiError::Refused),
         }
     }
 
     async fn refresh_after_rejection(&self, rejected: &str) -> Result<Option<String>, ApiError> {
         match self {
-            Self::Token(_) => Ok(None),
+            Self::Variable(_) | Self::StoredToken(_) => Ok(None),
             Self::BrowserLogin(session) => session
                 .refresh_after_rejection(rejected)
                 .await
@@ -236,31 +262,42 @@ impl ApiCredential {
     }
 }
 
+/// Why no credential for Vercel's API could be had.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CredentialError {
+    /// `VERCEL_TOKEN` holds something that isn't a token.
+    Invalid(String),
+    /// The login `lpm login --vercel` stored can't be read.
+    UnreadableLogin(String),
+}
+
 /// `VERCEL_TOKEN` for `base`, else the login `lpm login --vercel` stored,
 /// which goes only to Vercel's own API; `None` when there is neither, or
 /// only a stored login while `LPM_VERCEL_API_URL` points elsewhere.
-pub(crate) fn api_credential(base: &str) -> Result<Option<ApiCredential>, String> {
+pub(crate) fn api_credential(base: &str) -> Result<Option<ApiCredential>, CredentialError> {
     if let Some(token) = std::env::var(TOKEN_ENV)
         .ok()
         .map(|token| token.trim().to_owned())
         .filter(|token| !token.is_empty())
     {
         if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(format!(
+            return Err(CredentialError::Invalid(format!(
                 "{TOKEN_ENV} must be a Vercel access token: printable ASCII with no spaces"
-            ));
+            )));
         }
-        return Ok(Some(ApiCredential::Token(token)));
+        return Ok(Some(ApiCredential::Variable(token)));
     }
     if takes_stored_login(base).is_err() {
         return Ok(None);
     }
-    Ok(stored_login()?.map(|(login, _)| ApiCredential::from_login(login)))
+    stored_login()
+        .map(|login| login.map(|(login, _)| ApiCredential::from_login(login)))
+        .map_err(CredentialError::UnreadableLogin)
 }
 
 /// GETs `path` from Vercel's API at `base` with `credential`, and once more
 /// with a fresh access token when Vercel turns down a browser login's.
-pub(crate) async fn get_json_with(
+async fn get_json_with(
     base: &str,
     path: &str,
     credential: &ApiCredential,
@@ -324,11 +361,29 @@ pub(crate) async fn project(
     })
 }
 
+/// The team `team_id`, for its slug.
+pub(crate) async fn team(
+    base: &str,
+    credential: &ApiCredential,
+    team_id: &str,
+) -> Result<Team, ApiError> {
+    let path = format!("/v2/teams/{}", urlencoding::encode(team_id));
+    let answer = get_json_with(base, &path, credential).await?;
+    Ok(Team {
+        id: answer_field(&answer, "id", "team")?,
+        slug: answer_field(&answer, "slug", "team")?,
+    })
+}
+
 /// A custom environment of a project as Vercel's API describes it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CustomEnvironment {
     pub(crate) id: String,
     pub(crate) slug: String,
+    /// The branches whose pushes build in it, when it tracks any: Vercel's
+    /// `branchMatcher` type (`equals`, `startsWith` or `endsWith`) and
+    /// pattern.
+    pub(crate) branch_matcher: Option<(String, String)>,
 }
 
 /// The custom environment `environment`, an ID or a name, of the project
@@ -347,9 +402,14 @@ pub(crate) async fn custom_environment(
         TeamSelector::Id(team_id).query()
     );
     let answer = get_json_with(base, &path, credential).await?;
+    let matcher = &answer["branchMatcher"];
     Ok(CustomEnvironment {
         id: answer_field(&answer, "id", "custom environment")?,
         slug: answer_field(&answer, "slug", "custom environment")?,
+        branch_matcher: matcher["type"]
+            .as_str()
+            .zip(matcher["pattern"].as_str())
+            .map(|(kind, pattern)| (kind.to_owned(), pattern.to_owned())),
     })
 }
 
@@ -357,7 +417,7 @@ fn answer_field(answer: &serde_json::Value, field: &str, what: &str) -> Result<S
     answer[field]
         .as_str()
         .map(ToOwned::to_owned)
-        .ok_or_else(|| ApiError::Refused(format!("Vercel's answer for the {what} has no {field}")))
+        .ok_or_else(|| ApiError::Failed(format!("Vercel's answer for the {what} has no {field}")))
 }
 
 /// Vercel's answer to one request: a bearer it rejected, which a fresh one
@@ -368,23 +428,39 @@ enum Answer {
 }
 
 async fn get_json_answer(base: &str, path: &str, token: &str) -> Result<Answer, ApiError> {
-    let (status, json) = get_json_status(base, path, token).await?;
+    let (status, json) = match get_json_status(base, path, token).await {
+        Ok(answer) => answer,
+        // An answer whose body couldn't be read still says what its status
+        // says: a missing project stays missing.
+        Err(BodyUnread { status, reason }) => {
+            return Ok(Answer::Done(Err(match status {
+                Some(reqwest::StatusCode::NOT_FOUND) => {
+                    ApiError::NotFound(format!("HTTP 404 ({reason})"))
+                }
+                Some(status) if status.is_success() => {
+                    ApiError::Failed(format!("Vercel's answer couldn't be read: {reason}"))
+                }
+                _ => ApiError::Unreachable(reason),
+            })));
+        }
+    };
     if status.is_success() {
         return Ok(Answer::Done(Ok(json)));
     }
-    let refusal = refusal(status, &json);
+    let refusal = refusal(status, &json, &[token]);
     if status == reqwest::StatusCode::UNAUTHORIZED
         || json["error"]["invalidToken"].as_bool() == Some(true)
     {
         return Ok(Answer::Rejected(refusal));
     }
-    Ok(Answer::Done(Err(
-        if status == reqwest::StatusCode::NOT_FOUND {
-            ApiError::NotFound(refusal)
-        } else {
-            ApiError::Refused(refusal)
-        },
-    )))
+    Ok(Answer::Done(Err(match status {
+        reqwest::StatusCode::NOT_FOUND => ApiError::NotFound(refusal),
+        reqwest::StatusCode::FORBIDDEN => ApiError::Refused(refusal),
+        status if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            ApiError::Unreachable(format!("Vercel is unavailable ({refusal})"))
+        }
+        _ => ApiError::Failed(refusal),
+    })))
 }
 
 /// Asks Vercel about `token`, as `lpm login --vercel` does before it stores
@@ -479,42 +555,65 @@ async fn scoped_team_outside_the_list(base: &str, token: &str, id: String) -> Te
 }
 
 async fn get_json(base: &str, path: &str, token: &str) -> Result<serde_json::Value, ApiError> {
-    let (status, json) = get_json_status(base, path, token).await?;
+    let (status, json) = get_json_status(base, path, token)
+        .await
+        .map_err(|unread| ApiError::Unreachable(unread.reason))?;
     if status.is_success() {
         return Ok(json);
     }
-    Err(ApiError::Refused(refusal(status, &json)))
+    Err(ApiError::Refused(refusal(status, &json, &[token])))
+}
+
+/// A request whose answer couldn't be read: its status, if one arrived,
+/// and why.
+struct BodyUnread {
+    status: Option<reqwest::StatusCode>,
+    reason: String,
 }
 
 async fn get_json_status(
     base: &str,
     path: &str,
     token: &str,
-) -> Result<(reqwest::StatusCode, serde_json::Value), ApiError> {
+) -> Result<(reqwest::StatusCode, serde_json::Value), BodyUnread> {
+    let unread = |status, reason| BodyUnread { status, reason };
     let response = client()
-        .map_err(ApiError::Unreachable)?
+        .map_err(|reason| unread(None, reason))?
         .get(format!("{base}{path}"))
         .bearer_auth(token)
         .send()
         .await
         .map_err(|error| {
-            ApiError::Unreachable(format!(
-                "Vercel can't be reached: {}",
-                lpm_http::display_error(&error)
-            ))
+            unread(
+                None,
+                format!(
+                    "Vercel can't be reached: {}",
+                    lpm_http::display_error(&error)
+                ),
+            )
         })?;
     let status = response.status();
-    let body = read_capped(response).await.map_err(ApiError::Unreachable)?;
+    let body = read_capped(response)
+        .await
+        .map_err(|reason| unread(Some(status), reason))?;
     Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
 }
 
 /// Vercel's reason for refusing a request, from `{"error": {"message",
-/// "invalidToken"}}`.
-pub(crate) fn refusal(status: reqwest::StatusCode, body: &serde_json::Value) -> String {
+/// "invalidToken"}}`, with any text that repeats one of `secrets` cut out.
+pub(crate) fn refusal(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    secrets: &[&str],
+) -> String {
     if body["error"]["invalidToken"].as_bool() == Some(true) {
         return "the token isn't valid or has expired".into();
     }
-    match body["error"]["message"].as_str() {
+    let message = body["error"]["message"]
+        .as_str()
+        .map(|message| crate::outbound_http::server_text(message, secrets))
+        .filter(|message| !message.is_empty());
+    match message {
         Some(message) => format!("HTTP {}: {message}", status.as_u16()),
         None => format!("HTTP {}", status.as_u16()),
     }
@@ -714,7 +813,7 @@ mod tests {
 
     fn token_of(credential: Option<ApiCredential>) -> Option<String> {
         match credential {
-            Some(ApiCredential::Token(token)) => Some(token),
+            Some(ApiCredential::Variable(token) | ApiCredential::StoredToken(token)) => Some(token),
             Some(ApiCredential::BrowserLogin(_)) => Some("browser login".into()),
             None => None,
         }
@@ -768,7 +867,9 @@ mod tests {
     fn a_vercel_token_a_header_cant_carry_is_refused() {
         let (_env, _home) = isolated_home(Some("vcp_a\u{7}b"));
 
-        let error = api_credential(API).err().unwrap();
+        let Err(CredentialError::Invalid(error)) = api_credential(API) else {
+            panic!("a token a header can't carry must be refused");
+        };
 
         assert!(error.contains(TOKEN_ENV), "{error}");
     }
@@ -790,7 +891,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let credential = ApiCredential::Token("vcp_token".into());
+        let credential = ApiCredential::Variable("vcp_token".into());
 
         for team in [TeamSelector::Slug("acme"), TeamSelector::Id("team_1")] {
             assert_eq!(
@@ -823,7 +924,7 @@ mod tests {
 
         let environment = custom_environment(
             &server.uri(),
-            &ApiCredential::Token("vcp_token".into()),
+            &ApiCredential::Variable("vcp_token".into()),
             "prj_1",
             "staging",
             "team_1",
@@ -836,6 +937,7 @@ mod tests {
             CustomEnvironment {
                 id: "env_9".into(),
                 slug: "staging".into(),
+                branch_matcher: None,
             }
         );
     }
@@ -852,7 +954,7 @@ mod tests {
 
         let error = project(
             &server.uri(),
-            &ApiCredential::Token("vcp_token".into()),
+            &ApiCredential::Variable("vcp_token".into()),
             "web",
             TeamSelector::Slug("acme"),
         )
@@ -878,7 +980,7 @@ mod tests {
 
         let error = project(
             &server.uri(),
-            &ApiCredential::Token("vcp_revoked".into()),
+            &ApiCredential::Variable("vcp_revoked".into()),
             "web",
             TeamSelector::Slug("acme"),
         )
@@ -954,6 +1056,34 @@ mod tests {
 
         assert_eq!(found.id, "prj_1");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_repeats_the_token_is_cut_before_anyone_sees_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                    "error": { "message": "Bearer vcp_secret_token_1234567890 may not read team_1" }
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let error = project(
+            &server.uri(),
+            &ApiCredential::Variable("vcp_secret_token_1234567890".into()),
+            "web",
+            TeamSelector::Slug("acme"),
+        )
+        .await
+        .unwrap_err();
+
+        let ApiError::Refused(reason) = error else {
+            panic!("a 403 is a refusal: {error:?}");
+        };
+        assert!(!reason.contains("vcp_secret_token_1234567890"), "{reason}");
+        assert!(reason.starts_with("HTTP 403"), "{reason}");
     }
 
     #[tokio::test]

@@ -483,11 +483,17 @@ fn ci_setup_vercel_pulls_each_deployment_environment_s_own_env_in_the_build_comm
         String::from_utf8_lossy(&output.stderr),
     );
     assert!(stdout.contains("vercel.json"), "{stdout}");
+    let version = lpm(&project).arg("--version").output().unwrap();
+    let version = String::from_utf8_lossy(&version.stdout)
+        .split_whitespace()
+        .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
+        .expect("lpm --version names a version")
+        .to_owned();
     assert!(
-        stdout.contains(
-            "curl -fsSL https://cli.lpm.dev/install | sh && ~/.lpm/bin/lpm env pull --oidc --env=$VERCEL_TARGET_ENV --output=.env.local"
-        ),
-        "the build command must install LPM and pull the build's own env: {stdout}"
+        stdout.contains(&format!(
+            "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_VERSION=v{version} sh && ~/.lpm/bin/lpm env pull --oidc --env=$VERCEL_TARGET_ENV --output=.env.local"
+        )),
+        "the build command must install this LPM version and pull the build's own env: {stdout}"
     );
     assert!(
         stdout.contains("--provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env=production"),
@@ -502,7 +508,7 @@ fn ci_setup_vercel_pulls_each_deployment_environment_s_own_env_in_the_build_comm
 }
 
 #[test]
-fn ci_setup_vercel_json_envelope() {
+fn ci_setup_vercel_json_names_vercel_json_and_pulls_each_build_s_own_env() {
     let project = TempProject::empty(r#"{"name":"ci-vercel-json","version":"1.0.0"}"#);
 
     let output = lpm(&project)
@@ -523,7 +529,33 @@ fn ci_setup_vercel_json_envelope() {
             .is_some_and(|command| command.contains("--env=$VERCEL_TARGET_ENV")),
         "{workflow}"
     );
-    insta::assert_json_snapshot!("setup_ci_vercel_json", envelope);
+    assert_eq!(envelope["environment"], "$VERCEL_TARGET_ENV");
+    insta::with_settings!({ filters => vec![(r"LPM_INSTALL_VERSION=v[0-9][^ ]*", "LPM_INSTALL_VERSION=v[VERSION]")] }, {
+        insta::assert_json_snapshot!("setup_ci_vercel_json", envelope);
+    });
+}
+
+#[test]
+fn ci_setup_vercel_with_an_explicit_env_never_suggests_giving_preview_builds_that_env() {
+    let project = TempProject::empty(r#"{"name":"ci-vercel-env","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["setup", "ci", "vercel", "--env=production", "--json"])
+        .output()
+        .expect("failed to run lpm setup ci vercel --env=production");
+
+    assert!(output.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let instruction = envelope["policy_instruction"].as_str().unwrap();
+    assert!(
+        !instruction.contains("--allow-preview --env=production"),
+        "{instruction}"
+    );
+    assert!(
+        instruction.contains("pulls the env production in every deployment environment"),
+        "{instruction}"
+    );
+    assert_eq!(envelope["environment"], "production");
 }
 
 #[test]

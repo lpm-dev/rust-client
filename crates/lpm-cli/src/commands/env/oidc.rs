@@ -45,6 +45,14 @@ enum PolicyIdentity {
     Vercel(vercel::Target),
 }
 
+/// A policy's identity as the flags give it. A Vercel project's is looked
+/// up once the checkout's env project binding is known to be usable, so a
+/// command that can't save anything sends nothing to Vercel.
+enum PendingIdentity<'a> {
+    Ready(PolicyIdentity),
+    Vercel(vercel::Request<'a>),
+}
+
 impl PolicyIdentity {
     fn subject(&self) -> String {
         match self {
@@ -202,6 +210,7 @@ fn print_oidc_help() {
 }
 
 fn print_oidc_allow_help() {
+    use vercel::PREVIEW_BUILDS_WARNING;
     println!(
         r#"Usage:
   lpm env oidc allow --allow-server-decryption --provider=github --repo=<owner/repo> [--repository-id=<numeric-id>] --workflow=.github/workflows/<file>.yml --branch=<list> --env=<list> [--events=<list>] [--allow-forks]
@@ -212,11 +221,11 @@ fn print_oidc_allow_help() {
 
 The CLI looks up the immutable ID for a public GitHub repository. For a private repository, set GITHUB_TOKEN or GH_TOKEN, or pass --repository-id.
 
-A Vercel policy names one deployment environment of one project: production builds by default, preview builds with --vercel-env=preview and --allow-preview, or a custom environment by its name or env_ ID. The CLI looks up team, project and custom environment names with the login from `lpm login --vercel`, or VERCEL_TOKEN. Pass --team-id and --project-id to skip the lookup. Every push to any branch builds a preview, and so does an approved pull request from a fork.
+A Vercel policy names one deployment environment of one project: production builds by default, preview builds with --vercel-env=preview and --allow-preview, or a custom environment by its name or env_ ID. The CLI looks up team, project and custom environment names with VERCEL_TOKEN or the login from `lpm login --vercel`. Without either, pass --team-id, --project-id and, for a custom environment, its env_ ID; with one, the CLI checks those IDs with Vercel too. Preview builds: {PREVIEW_BUILDS_WARNING}
 
 All projects require --allow-server-decryption. Personal projects share an independent project key. Run `lpm env oidc disable` to rotate that key and revoke CI access. For organization projects, add --org=<slug>. An owner or admin must first share or pull the project. The server receives only this project's current content key. Key rotation disables CI access until you enable it again. Use `lpm env oidc disable --org=<slug>` to disable decryption and revoke CI credentials.
 
-Adding or changing an organization project's policy asks you to confirm it's you, so run it in an interactive terminal. Running it again with the policy the project already has asks for nothing.
+Adding or changing an organization project's policy asks you to confirm it's you, so run it in an interactive terminal. Running it again with the policy the project already has asks for nothing, unless the policy is paused.
 
 This command replaces the policy's complete allowlists. Run `lpm env oidc list` first, then supply every branch, environment, workflow, and event that should remain allowed.
 
@@ -316,7 +325,7 @@ pub(super) async fn vars_oidc_allow(
         }
     }
 
-    let identity = match provider {
+    let pending = match provider {
         OidcProvider::Github => {
             if project_id.is_some() {
                 return Err(LpmError::Env(
@@ -354,10 +363,10 @@ pub(super) async fn vars_oidc_allow(
                 events.push("push".to_string());
             }
             let repository = resolve_github_repository_identity(repo, repository_id).await?;
-            PolicyIdentity::Github {
+            PendingIdentity::Ready(PolicyIdentity::Github {
                 full_name: repository.full_name,
                 repository_id: repository.id,
-            }
+            })
         }
         OidcProvider::Gitlab => {
             if repo.is_some()
@@ -386,9 +395,9 @@ pub(super) async fn vars_oidc_allow(
                     "--project-id must be a positive numeric GitLab project ID".into(),
                 ));
             }
-            PolicyIdentity::Gitlab {
+            PendingIdentity::Ready(PolicyIdentity::Gitlab {
                 project_id: project_id.to_owned(),
-            }
+            })
         }
         OidcProvider::Vercel => {
             let refused: Vec<&str> = [
@@ -411,19 +420,9 @@ pub(super) async fn vars_oidc_allow(
                 )));
             }
             vercel_flags.project_id = project_id;
-            let request = vercel::Request::from_flags(&vercel_flags)?;
-            let target = vercel::resolve(request, json_output).await?;
-            if !target.checked && !json_output {
-                output::warn(
-                    "LPM didn't check these IDs with Vercel; a policy with a wrong ID matches no build",
-                );
-            }
-            branches.clear();
-            allow_forks = target.allows_preview();
-            PolicyIdentity::Vercel(target)
+            PendingIdentity::Vercel(vercel::Request::from_flags(&vercel_flags)?)
         }
     };
-    let identity_label = identity.label();
 
     if !envs.is_empty() {
         let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
@@ -472,6 +471,21 @@ pub(super) async fn vars_oidc_allow(
         .map_err(LpmError::Env)?
         .ok_or_else(|| LpmError::Env("no env project configured".into()))?
         .to_owned();
+    let identity = match pending {
+        PendingIdentity::Ready(identity) => identity,
+        PendingIdentity::Vercel(request) => {
+            let target = vercel::resolve(request).await?;
+            if !json_output {
+                for warning in &target.warnings {
+                    output::warn(warning);
+                }
+            }
+            branches.clear();
+            allow_forks = target.allows_preview();
+            PolicyIdentity::Vercel(target)
+        }
+    };
+    let identity_label = identity.label();
     let mut policy_body = serde_json::json!({
         "vaultId": vault_id,
         "provider": provider.as_str(),
@@ -588,7 +602,7 @@ pub(super) async fn vars_oidc_allow(
         access.push(("Events", events.join(", ")));
         access.push(("Forks", forks.to_string()));
     }
-    let result = write_policy_with_confirmation(write_policy, |scope| async move {
+    let mut result = write_policy_with_confirmation(write_policy, |scope| async move {
         confirm_ci_access(registry_client, &scope, &access, &approval_policy).await
     })
     .await?;
@@ -606,6 +620,15 @@ pub(super) async fn vars_oidc_allow(
     }
 
     if json_output {
+        if let PolicyIdentity::Vercel(target) = &identity {
+            let mut warnings = target.warnings.clone();
+            if target.allows_preview() {
+                warnings.push(vercel::PREVIEW_BUILDS_WARNING.to_owned());
+            }
+            if !warnings.is_empty() {
+                result["warnings"] = serde_json::json!(warnings);
+            }
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&result).unwrap_or_default()
@@ -1137,6 +1160,17 @@ pub(super) async fn vars_oidc_pull(
             return Err(LpmError::Env(format!("unknown OIDC pull argument: {arg}")));
         }
     }
+    if env_mode == Some("") {
+        return Err(LpmError::Env(
+            "--env is empty; name the env to pull. In a Vercel build, VERCEL_TARGET_ENV is \
+             empty unless the project exposes system environment variables to its builds."
+                .into(),
+        ));
+    }
+    let canonical_env = env_mode
+        .map(|input| canonical_pull_env(project_dir, input))
+        .transpose()?;
+    let env_mode = canonical_env.as_deref();
     let policy_id = resolve_oidc_policy_id(explicit_policy_id)?;
 
     // The exchange is parsed once: the URL a Vercel token is checked against
@@ -1279,6 +1313,22 @@ pub(super) async fn vars_oidc_pull(
     }
 
     Ok(())
+}
+
+/// The env `input` names, as `lpm env oidc allow` and pushes store it: an
+/// alias in the checkout's lpm.json resolves to its canonical name, and a
+/// name lpm.json doesn't know stays as given.
+fn canonical_pull_env(project_dir: &std::path::Path, input: &str) -> Result<String, LpmError> {
+    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let empty = std::collections::HashMap::new();
+    let env_map = config.as_ref().map_or(&empty, |config| &config.env);
+    let environments = config
+        .as_ref()
+        .and_then(|config| config.environments.as_ref());
+    Ok(
+        lpm_env::resolver::resolve_checked(input, env_map, environments)
+            .map_or_else(|_| input.to_owned(), |resolved| resolved.canonical),
+    )
 }
 
 fn format_oidc_dotenv(vars: &std::collections::HashMap<String, String>, env_name: &str) -> String {

@@ -484,30 +484,41 @@ pub(crate) fn run_ci_platform(
         ),
         CiWorkflowTarget::Vercel => {
             let pulled_env = requested_env.unwrap_or(VERCEL_TARGET_ENV);
+            // Pinned: without a version the installer asks GitHub's API for
+            // the latest release, which allows 60 unauthenticated requests
+            // an hour per IP, and Vercel's builders share theirs.
             let build_command = format!(
-                "curl -fsSL https://cli.lpm.dev/install | sh && ~/.lpm/bin/lpm env pull --oidc --env={pulled_env} --output=.env.local && npm run build"
+                "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_VERSION=v{} sh && ~/.lpm/bin/lpm env pull --oidc --env={pulled_env} --output=.env.local && npm run build",
+                env!("CARGO_PKG_VERSION")
             );
-            let preview_env = requested_env.unwrap_or("preview");
+            let other_builds = match requested_env {
+                None => "Preview builds pull the env named preview, and each custom environment's builds the env named after it; each needs a policy of its own with its ID set in that environment. Preview's takes --vercel-env=preview --allow-preview --env=preview. Every push to any branch builds a preview, so give that policy only envs such builds may read.".to_owned(),
+                Some(env) => format!(
+                    "This build command pulls the env {env} in every deployment environment, so a preview build would need a policy that lets preview builds read {env}. Every push to any branch builds a preview: allow that only if {env} holds nothing more than such builds may read, or leave out --env so each environment pulls the env named after it."
+                ),
+            };
             (
                 "Vercel OIDC Setup",
                 "vercel.json",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({ "buildCommand": build_command }),
-                )?,
+                serde_json::to_string_pretty(&serde_json::json!({ "buildCommand": build_command }))?,
                 format!(
                     "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env={env_mode}"
                 ),
                 format!(
-                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. Preview builds need a policy of their own: run the command again with --vercel-env=preview --allow-preview --env={preview_env}, and set its ID in Preview. Every push to any branch builds a preview, so give that policy only envs such builds may read."
+                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables. To update LPM, change LPM_INSTALL_VERSION."
                 ),
             )
         }
     };
     if json_output {
+        let environment = match (platform, requested_env) {
+            (CiWorkflowTarget::Vercel, None) => VERCEL_TARGET_ENV,
+            _ => env_mode,
+        };
         let json = serde_json::json!({
             "success": true,
             "platform": platform.canonical_name(),
-            "environment": env_mode,
+            "environment": environment,
             "workflow_path": workflow_path,
             "workflow": workflow,
             "authorization_command": authorization_command,
