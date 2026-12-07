@@ -645,6 +645,7 @@ pub(crate) async fn run_recursive_workspace_install(
                             Arc::clone(&shared_managed_policy),
                             Arc::clone(&socket_scope),
                             Arc::clone(&firewall_live_verdicts),
+                            root_target_index.is_some(),
                             &mut outcomes,
                         );
                     }
@@ -982,6 +983,7 @@ fn spawn_workspace_target_install(
     shared_managed_policy: Arc<crate::security_approval::ManagedPolicyCache>,
     socket_scope: Arc<super::socket_firewall::SocketScope>,
     firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
+    root_target_in_run: bool,
     outcomes: &mut [Option<WorkspaceInstallOutcome>],
 ) {
     outcomes[index] = Some(WorkspaceInstallOutcome {
@@ -1045,6 +1047,13 @@ fn spawn_workspace_target_install(
                             .await
                     }
                     None => install.await,
+                }
+            };
+            let install = async {
+                if root_target_in_run && !is_root {
+                    super::workspace::with_root_target_owning_root_node_modules(install).await
+                } else {
+                    install.await
                 }
             };
             let install = workspace_materialization::scope(materialization_coordinator, install);

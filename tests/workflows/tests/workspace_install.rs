@@ -3835,3 +3835,116 @@ fn recursive_install_stays_up_to_date_after_member_and_root_script_edits() {
         assert_eq!(target["up_to_date"], true, "{target}");
     }
 }
+
+#[tokio::test]
+async fn recursive_install_leaves_the_root_node_modules_to_the_root_target() {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(
+        &mock,
+        &[
+            ("root-one", "1.0.0"),
+            ("root-two", "1.0.0"),
+            ("root-three", "1.0.0"),
+            ("app-only", "1.0.0"),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-owned-node-modules",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": {
+    "root-one": "1.0.0",
+    "root-two": "1.0.0",
+    "root-three": "1.0.0"
+  }
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@fixture/core": "workspace:*",
+    "app-only": "1.0.0"
+  }
+}"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@fixture/tokens": "workspace:*"
+  }
+}"#,
+    );
+    project.write_file(
+        "packages/tokens/package.json",
+        r#"{
+  "name": "@fixture/tokens",
+  "version": "1.0.0",
+  "private": true
+}"#,
+    );
+    let targets = ["", "packages/app", "packages/core", "packages/tokens"];
+    let root_scope = project.path().join("node_modules/@fixture");
+    let assert_layout = |context: &str| {
+        assert!(
+            !root_scope.exists(),
+            "{context}: members link their transitive workspace dependencies into their own \
+             node_modules only, leaving the root's to the root target",
+        );
+        for link in [
+            "packages/app/node_modules/@fixture/core",
+            "packages/app/node_modules/@fixture/tokens",
+            "packages/core/node_modules/@fixture/tokens",
+        ] {
+            assert!(
+                project.path().join(link).join("package.json").is_file(),
+                "{context}: {link} must resolve",
+            );
+        }
+    };
+
+    let fresh = lpm_with_registry(&project, &mock.url())
+        .arg("install")
+        .arg("--recursive")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run fresh recursive install");
+    assert_install_succeeded(&fresh, "fresh recursive install should succeed");
+    assert_layout("fresh recursive install");
+
+    // One target at a time, the root installs first: it has the most packages.
+    for concurrency in ["1", "4"] {
+        remove_installed_trees(&project, &targets);
+        let replay = lpm_with_registry(&project, &mock.url())
+            .env("LPM_WORKSPACE_CONCURRENCY", concurrency)
+            .arg("install")
+            .arg("--recursive")
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run recursive lockfile replay");
+        assert_install_succeeded(&replay, "recursive lockfile replay should succeed");
+        assert_layout(&format!("replay with {concurrency} targets at once"));
+    }
+}
+
+fn remove_installed_trees(project: &TempProject, targets: &[&str]) {
+    for target in targets {
+        for installed in ["node_modules", ".lpm"] {
+            let path = project.path().join(target).join(installed);
+            if path.exists() {
+                std::fs::remove_dir_all(&path)
+                    .unwrap_or_else(|error| panic!("remove {}: {error}", path.display()));
+            }
+        }
+    }
+}

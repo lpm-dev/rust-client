@@ -666,6 +666,45 @@ fn link_workspace_members_is_idempotent_across_repeated_calls() {
     assert_eq!(resolved, core_dir.canonicalize().unwrap());
 }
 
+#[tokio::test]
+async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/core", "packages/core"),
+        ],
+    );
+    let app_dir = root.join("packages/app");
+    let core_dir = root.join("packages/core");
+    let members = vec![WorkspaceMemberLink {
+        name: "@test/core".to_string(),
+        link_name: "@test/core".to_string(),
+        version: "0.0.0".to_string(),
+        package_dir: core_dir.clone(),
+        source_dir: core_dir.clone(),
+        optional: false,
+    }];
+
+    let linked = super::super::workspace::with_root_target_owning_root_node_modules(async {
+        link_workspace_members(&app_dir, &members)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(linked, 1);
+    assert_eq!(
+        std::fs::canonicalize(app_dir.join("node_modules/@test/core")).unwrap(),
+        core_dir.canonicalize().unwrap(),
+    );
+    assert!(
+        !root.join("node_modules").exists(),
+        "the root target links the root's node_modules itself",
+    );
+}
+
 #[test]
 fn link_workspace_members_from_member_also_populates_workspace_root() {
     let dir = tempfile::tempdir().unwrap();

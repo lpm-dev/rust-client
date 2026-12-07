@@ -1255,7 +1255,31 @@ pub(super) fn filter_optional_workspace_member_links(
     original_len - workspace_member_deps.len()
 }
 
-/// Symlink workspace member dependencies into `<project_dir>/node_modules/<name>`.
+tokio::task_local! {
+    static ROOT_TARGET_OWNS_ROOT_NODE_MODULES: ();
+}
+
+/// Run a member's install as part of a recursive install that also
+/// installs the workspace root. The root's own install owns the root's
+/// `node_modules` and reconciles away links it doesn't declare, possibly
+/// while the member writes there, so the member links only into its own
+/// `node_modules`, which every member of the install has.
+pub(super) async fn with_root_target_owning_root_node_modules<F: std::future::Future>(
+    future: F,
+) -> F::Output {
+    ROOT_TARGET_OWNS_ROOT_NODE_MODULES.scope((), future).await
+}
+
+fn root_target_owns_root_node_modules() -> bool {
+    ROOT_TARGET_OWNS_ROOT_NODE_MODULES.try_with(|()| ()).is_ok()
+}
+
+/// Symlink workspace member dependencies into `<project_dir>/node_modules/<name>`
+/// and, for a member, into the workspace root's `node_modules` as well, so
+/// code reached through a member's real path still resolves its workspace
+/// siblings. A recursive install that also installs the root leaves the
+/// root's `node_modules` to the root target; see
+/// [`with_root_target_owning_root_node_modules`].
 ///
 /// Called AFTER `link_packages` (or `link_packages_hoisted`) so that the
 /// linker's stale-symlink cleanup pass — which removes any
@@ -1266,13 +1290,7 @@ pub(super) fn filter_optional_workspace_member_links(
 /// linker. The post-link order also means the helper has to be idempotent
 /// across re-runs (it cleans any pre-existing entry at the link path).
 ///
-/// Convert one
-/// [`patch_engine::AppliedPatch`] into the persisted state-file shape,
-/// rewriting absolute paths to project-dir-relative for portability.
-/// Pulls `original_integrity` straight from the engine result so the
-/// state file (and `lpm graph --why`) carries the actual hash, not a
-/// placeholder.
-/// Returns the number of symlinks created.
+/// Returns the number of members linked.
 pub(super) fn link_workspace_members(
     project_dir: &Path,
     members: &[WorkspaceMemberLink],
@@ -1282,7 +1300,9 @@ pub(super) fn link_workspace_members(
     }
 
     let mut node_modules_roots = vec![project_dir.join("node_modules")];
-    if let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+    if !root_target_owns_root_node_modules()
+        && let Ok(Some(workspace)) =
+            crate::workspace_discovery_cache::discover_workspace(project_dir)
         && workspace.root != project_dir
     {
         node_modules_roots.push(workspace.root.join("node_modules"));
