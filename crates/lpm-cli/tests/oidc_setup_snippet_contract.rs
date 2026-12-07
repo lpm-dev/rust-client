@@ -52,6 +52,7 @@ fn lpm(cwd: &Path, home: &Path) -> Command {
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .env_remove("LPM_OIDC_TOKEN")
         .env_remove("LPM_OIDC_READ_TOKEN")
+        .env_remove("LPM_INTERNAL_TEST_READ_TOKEN_LOOPBACK")
         .env_remove("LPM_GITLAB_OIDC_TOKEN")
         .env_remove("SIGSTORE_ID_TOKEN")
         .env_remove("LPM_TOKEN")

@@ -478,8 +478,8 @@ pub(crate) fn run_ci_platform(
     # For `lpm env pull --oidc` and `lpm publish`.
     LPM_OIDC_TOKEN:
       aud: https://lpm.dev
-    # For reading private @lpm.dev packages. LPM.dev takes each token once,
-    # so one LPM command in this job can read with it.
+    # For reading private @lpm.dev packages and npm firewall checks. LPM.dev
+    # takes each token once, so one LPM command in this job can read with it.
     LPM_OIDC_READ_TOKEN:
       aud: https://lpm.dev
   script:

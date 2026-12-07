@@ -6,8 +6,7 @@
 use futures::future::BoxFuture;
 use lpm_common::LpmError;
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 /// A read token an exchange got, and when the registry stops taking it.
@@ -36,7 +35,13 @@ pub enum CiReadPurpose {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CiRefusedReads {
     Exchange,
-    Decline(String),
+    Decline {
+        /// Why a read refused for want of a credential doesn't exchange.
+        refused: String,
+        /// Why the read token an up-front exchange got isn't renewed once
+        /// the registry stops taking it.
+        renewal: String,
+    },
 }
 
 /// Exchanges the job's OIDC token for an LPM read token from the registry of
@@ -66,9 +71,9 @@ pub(super) struct CiReadCredential {
     registry_url: String,
     exchange: CiReadExchange,
     refused_reads: CiRefusedReads,
-    /// Whether a refused package read was turned away for the reason
-    /// `refused_reads` gives.
-    declined: AtomicBool,
+    /// Why the first refused read the command couldn't get past didn't
+    /// exchange.
+    unresolved_decline: Mutex<Option<String>>,
     held: RwLock<Held>,
     /// Serializes exchanges, so callers that need one together share it.
     exchanging: tokio::sync::Mutex<()>,
@@ -93,7 +98,7 @@ impl CiReadCredential {
             registry_url,
             exchange,
             refused_reads,
-            declined: AtomicBool::new(false),
+            unresolved_decline: Mutex::new(None),
             held: RwLock::new(Held::default()),
             exchanging: tokio::sync::Mutex::new(()),
         }
@@ -104,14 +109,24 @@ impl CiReadCredential {
         self.registry_url == base_url
     }
 
-    /// Whether a refused package read that needs an exchange may start one.
-    /// One that may not is remembered, so [`Self::failure`] says why.
-    pub(super) fn may_exchange_on_refused_read(&self) -> bool {
-        let exchanges = self.refused_reads == CiRefusedReads::Exchange;
-        if !exchanges {
-            self.declined.store(true, Ordering::Relaxed);
+    /// Why a refused package read that needs an exchange may not start one,
+    /// if it may not: a `renewal` of a token an earlier exchange got, or a
+    /// first one.
+    pub(super) fn declined(&self, renewal: bool) -> Option<&str> {
+        match &self.refused_reads {
+            CiRefusedReads::Exchange => None,
+            CiRefusedReads::Decline { renewal: why, .. } if renewal => Some(why),
+            CiRefusedReads::Decline { refused: why, .. } => Some(why),
         }
-        exchanges
+    }
+
+    /// Remembers why a refused read the command couldn't get past didn't
+    /// exchange, for [`Self::unresolved_failure`].
+    pub(super) fn record_unresolved_decline(&self, why: &str) {
+        self.unresolved_decline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| why.to_owned());
     }
 
     /// The token to send, unless it expires within the margin.
@@ -142,21 +157,32 @@ impl CiReadCredential {
         }
     }
 
-    /// Why the last exchange failed, if it did, or else why a refused
-    /// package read didn't start one, if one was turned away.
+    /// Why the last exchange failed, if it did.
     pub(super) fn failure(&self) -> Option<String> {
-        let failure = self
-            .held
+        self.held
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .failure
-            .clone();
-        failure.or_else(|| match &self.refused_reads {
-            CiRefusedReads::Decline(why) if self.declined.load(Ordering::Relaxed) => {
-                Some(why.clone())
-            }
-            _ => None,
+            .clone()
+    }
+
+    /// [`Self::failure`], or else why the first refused read the command
+    /// couldn't get past didn't exchange.
+    pub(super) fn unresolved_failure(&self) -> Option<String> {
+        self.failure().or_else(|| {
+            self.unresolved_decline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         })
+    }
+
+    /// Whether a token other than `rejected` is at hand once any exchange
+    /// under way, such as the npm firewall check's, has settled.
+    pub(super) async fn settled_token_other_than(&self, rejected: Option<&str>) -> bool {
+        let _settled = self.exchanging.lock().await;
+        self.token()
+            .is_some_and(|token| Some(token.as_str()) != rejected)
     }
 
     /// Gets a token through `client` for `purpose`, unless one is at hand

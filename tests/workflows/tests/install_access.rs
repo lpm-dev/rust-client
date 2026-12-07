@@ -440,6 +440,38 @@ async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why() {
 }
 
 #[tokio::test]
+async fn install_in_a_vercel_build_whose_read_policy_is_refused_says_why_once() {
+    let registry = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(auth_required())
+        .mount(registry.server())
+        .await;
+    read_policy_turned_off(&registry).await;
+    let vercel = vercel_reissuing(1).await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"vercel-app","version":"1.0.0","dependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+
+    let output = lpm_in_a_vercel_build(&project, &registry, &vercel)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a Vercel build");
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    assert_eq!(
+        text.matches("OIDC_READ_POLICY_DISABLED").count(),
+        1,
+        "an error that says why the exchange failed isn't repeated at the end: {text}"
+    );
+}
+
+#[tokio::test]
 async fn install_in_a_vercel_build_skips_an_optional_private_package_and_says_why_once() {
     let registry = MockRegistry::start().await;
     Mock::given(method("GET"))
@@ -572,6 +604,7 @@ async fn registry_for_a_gitlab_job_with_the_firewall_on() -> MockRegistry {
                 "enqueueScan": false
             }]
         })))
+        .expect(1)
         .mount(registry.server())
         .await;
     support::single_use_oidc::mount(registry.server()).await;
@@ -661,6 +694,42 @@ async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_is_told_why_its_p
 }
 
 #[tokio::test]
+async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_skips_an_optional_private_package_and_says_why()
+ {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(auth_required())
+        .mount(registry.server())
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"gitlab-app","version":"1.0.0","dependencies":{{"{FIREWALL_CHECKED}":"1.0.0"}},"optionalDependencies":{{"{PRIVATE}":"1.0.0"}}}}"#
+    ));
+    support::write_npm_firewall_global_config(&project, "monitor");
+
+    let output = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert_eq!(
+        support::single_use_oidc::exchanges(registry.server()).await,
+        [("read".to_owned(), "gitlab-own-jwt".to_owned())]
+    );
+    assert!(
+        text.contains("LPM_OIDC_TOKEN, is the one `lpm publish` needs")
+            && text.contains("`id_tokens` entry of their own, LPM_OIDC_READ_TOKEN"),
+        "the skipped optional package must say how to give reads a token: {text}"
+    );
+}
+
+#[tokio::test]
 async fn install_in_a_gitlab_job_without_a_read_token_says_how_to_give_reads_one() {
     let registry = MockRegistry::start().await;
     Mock::given(method("GET"))
@@ -690,7 +759,7 @@ async fn install_in_a_gitlab_job_without_a_read_token_says_how_to_give_reads_one
     assert_eq!(envelope["error_code"], "auth_required", "{envelope}");
     let error = envelope["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("LPM_OIDC_TOKEN, is kept for `lpm publish`")
+        error.contains("LPM_OIDC_TOKEN, is the one `lpm publish` needs")
             && error.contains("`id_tokens` entry of their own, LPM_OIDC_READ_TOKEN"),
         "{envelope}"
     );

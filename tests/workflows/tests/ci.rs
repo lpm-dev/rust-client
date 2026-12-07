@@ -247,7 +247,7 @@ fn ci_setup_gitlab_emits_id_tokens_block_and_authorization_command() {
         stdout.contains(
             "  id_tokens:\n    # For `lpm env pull --oidc` and `lpm publish`.\n    LPM_OIDC_TOKEN:\n      aud: https://lpm.dev\n"
         ) && stdout.contains(
-            "    # so one LPM command in this job can read with it.\n    LPM_OIDC_READ_TOKEN:\n      aud: https://lpm.dev\n  script:"
+            "    # takes each token once, so one LPM command in this job can read with it.\n    LPM_OIDC_READ_TOKEN:\n      aud: https://lpm.dev\n  script:"
         ),
         "setup snippet must declare each id_tokens entry with LPM's audience and say what it's for, got:\n{stdout}"
     );

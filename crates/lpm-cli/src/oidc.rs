@@ -547,7 +547,7 @@ async fn resolve_read_jwt(
                 return Err(LpmError::Oidc(format!(
                     "{READ_TOKEN_ENV} holds the same token as {variable}, and LPM.dev takes \
                      each OIDC token once. {}",
-                    own_read_token_advice()
+                    own_read_token_advice(READ_TOKEN_ENV)
                 )));
             }
         }
@@ -627,24 +627,23 @@ impl SpentAssertions {
     }
 }
 
-/// How a job gives its reads a token of their own, for the CI system it
-/// runs in.
-fn own_read_token_advice() -> String {
+/// How a job whose reads can't spend `variable` gives them a token of their
+/// own, for the CI system it runs in, ending in a sentence.
+fn own_read_token_advice(variable: &str) -> String {
     if nonblank_env("GITLAB_CI").is_some() {
         format!(
             "Give reads an `id_tokens` entry of their own, {READ_TOKEN_ENV}, with \
-             `aud: {LPM_OIDC_AUDIENCE}`, as `lpm setup ci gitlab` prints"
+             `aud: {LPM_OIDC_AUDIENCE}`, as `lpm setup ci gitlab` prints. {ONE_READING_COMMAND}"
         )
     } else if nonblank_env("GITHUB_ACTIONS").is_some() {
         format!(
-            "Leave LPM_OIDC_TOKEN unset in a job with `permissions: id-token: write`, so LPM \
-             asks the GitHub Actions runtime for a fresh token each time, or set \
-             {READ_TOKEN_ENV} to a token of its own for reads"
+            "Leave {variable} unset in a job with `permissions: id-token: write`, so LPM asks the \
+             GitHub Actions runtime for a fresh token each time."
         )
     } else {
         format!(
             "Set {READ_TOKEN_ENV} to an OIDC token of its own for reads, with the audience \
-             {LPM_OIDC_AUDIENCE}"
+             {LPM_OIDC_AUDIENCE}. {ONE_READING_COMMAND}"
         )
     }
 }
@@ -652,28 +651,39 @@ fn own_read_token_advice() -> String {
 /// Only one LPM command in a job can read with a fixed token, since each
 /// exchanges its own.
 const ONE_READING_COMMAND: &str = "Only one LPM command in a job can read with that token, \
-     counting each install that checks the npm firewall, so a job with more needs LPM_TOKEN";
+     counting each install that checks the npm firewall, so a job with more needs LPM_TOKEN, \
+     which `lpm setup ci npmrc` takes without --oidc.";
 
 /// Why a read LPM.dev refused doesn't exchange `variable`, the job's own
 /// fixed token.
 fn kept_for_publish(variable: &str) -> String {
     format!(
-        "this job's own OIDC token, {variable}, is kept for `lpm publish`, so a read LPM.dev \
-         refused doesn't exchange it. {}. {ONE_READING_COMMAND}",
-        own_read_token_advice()
+        "this job's own OIDC token, {variable}, is the one `lpm publish` needs, so a read \
+         LPM.dev refused doesn't exchange it. {}",
+        own_read_token_advice(variable)
+    )
+}
+
+/// Why the read token this command's npm firewall check got through
+/// `variable`, the job's own fixed token, isn't renewed.
+fn spent_up_front(variable: &str) -> String {
+    format!(
+        "this command exchanged {variable} once already, for its npm firewall check, and LPM.dev \
+         takes each OIDC token once, so the read token it gave can't be renewed. {}",
+        own_read_token_advice(variable)
     )
 }
 
 /// What a refusal of an already-exchanged `variable` adds for a read.
 fn read_reuse_hint(variable: &str) -> String {
-    let advice = if variable == READ_TOKEN_ENV {
-        String::new()
+    let advice = if variable == READ_TOKEN_ENV && nonblank_env("GITHUB_ACTIONS").is_none() {
+        ONE_READING_COMMAND.to_owned()
     } else {
-        format!("{}. ", own_read_token_advice())
+        own_read_token_advice(variable)
     };
     format!(
         "LPM.dev takes each OIDC token once, and an earlier LPM command in this job exchanged \
-         {variable}. {advice}{ONE_READING_COMMAND}"
+         {variable}. {advice}"
     )
 }
 
@@ -691,12 +701,12 @@ fn publish_reuse_hint() -> Option<String> {
     let reads = if nonblank_env(READ_TOKEN_ENV).is_some() {
         String::new()
     } else {
-        format!(" {}.", own_read_token_advice())
+        format!(" {}", own_read_token_advice(variable))
     };
     Some(format!(
         "LPM.dev takes each OIDC token once, and an earlier LPM command in this job exchanged \
          {variable}: {spent_by}.{reads} A job can publish once with {variable}: publish from jobs \
-         of their own, or set LPM_TOKEN to a publish token"
+         of their own, or unset {variable} and set LPM_TOKEN to a publish token"
     ))
 }
 
@@ -957,16 +967,21 @@ pub fn refused_reads() -> lpm_registry::CiRefusedReads {
         return lpm_registry::CiRefusedReads::Exchange;
     }
     if let Some((variable, _)) = fixed_lpm_assertion() {
-        return lpm_registry::CiRefusedReads::Decline(kept_for_publish(variable));
+        return lpm_registry::CiRefusedReads::Decline {
+            refused: kept_for_publish(variable),
+            renewal: spent_up_front(variable),
+        };
     }
     if github_runtime_signal_present()
         || (vercel_oidc_signal_present() && nonblank_env(READ_POLICY_ID_ENV).is_some())
     {
         lpm_registry::CiRefusedReads::Exchange
     } else {
-        lpm_registry::CiRefusedReads::Decline(
-            "this job has no OIDC token a read may exchange".into(),
-        )
+        let none = "this job has no OIDC token a read may exchange".to_owned();
+        lpm_registry::CiRefusedReads::Decline {
+            refused: none.clone(),
+            renewal: none,
+        }
     }
 }
 
@@ -1001,10 +1016,14 @@ pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
 /// that needed it, as it does for an optional dependency, or that failed
 /// with an error that doesn't say so.
 pub fn report_read_exchange_failure(reason: &str, json_output: bool) {
-    let message = format!(
-        "this CI job's OIDC token couldn't be exchanged for a read token: {reason}. Fix what it \
-         names, or set LPM_TOKEN"
-    );
+    let fix = if reason.contains("LPM_TOKEN") {
+        "Fix what it names"
+    } else {
+        "Fix what it names, or set LPM_TOKEN"
+    };
+    let reason = reason.trim_end_matches('.');
+    let message =
+        format!("this CI job's OIDC token couldn't be exchanged for a read token: {reason}. {fix}");
     if json_output {
         tracing::warn!("{}", lpm_common::sanitize_for_terminal(&message));
     } else {
@@ -2273,7 +2292,7 @@ mod tests {
             .unwrap_err();
 
             assert!(
-                error.to_string().contains("kept for `lpm publish`")
+                error.to_string().contains("is the one `lpm publish` needs")
                     && error.to_string().contains(READ_TOKEN_ENV),
                 "{name}: {error}"
             );
@@ -2554,6 +2573,7 @@ mod tests {
                 && error.contains("needs LPM_TOKEN"),
             "{error}"
         );
+        assert!(!error.contains("of its own for reads"), "{error}");
         assert!(!error.contains("read-jwt"), "{error}");
     }
 
@@ -2624,7 +2644,8 @@ mod tests {
 
         assert!(
             error.contains("an `lpm publish` or `lpm release`, dry runs included.")
-                && error.contains("A job can publish once with LPM_OIDC_TOKEN"),
+                && error.contains("A job can publish once with LPM_OIDC_TOKEN")
+                && error.contains("unset LPM_OIDC_TOKEN and set LPM_TOKEN"),
             "{error}"
         );
         assert!(!error.contains("npm firewall"), "{error}");
@@ -2718,13 +2739,19 @@ mod tests {
             }
             let _env = scoped(&set);
 
-            let lpm_registry::CiRefusedReads::Decline(why) = refused_reads() else {
-                panic!("{platform:?}: a job's own token is kept for publish");
+            let lpm_registry::CiRefusedReads::Decline { refused, renewal } = refused_reads() else {
+                panic!("{platform:?}: refused reads leave a job's own token to publish");
             };
 
             assert!(
-                why.contains("LPM_OIDC_TOKEN, is kept for `lpm publish`") && why.contains(advice),
-                "{platform:?}: {why}"
+                refused.contains("LPM_OIDC_TOKEN, is the one `lpm publish` needs")
+                    && refused.contains(advice),
+                "{platform:?}: {refused}"
+            );
+            assert!(
+                renewal.contains("this command exchanged LPM_OIDC_TOKEN once already")
+                    && renewal.contains(advice),
+                "{platform:?}: {renewal}"
             );
         }
     }
@@ -2795,6 +2822,47 @@ mod tests {
 
         assert!(!registry_read_exchange_available());
         assert!(!refused_reads_exchange());
+    }
+
+    #[tokio::test]
+    async fn publish_takes_the_github_runtime_ahead_of_the_legacy_gitlab_token() {
+        let runtime = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": "gh-jwt" })),
+            )
+            .expect(1)
+            .mount(&runtime)
+            .await;
+        let runtime_url = format!("{}/token?api-version=2.0", runtime.uri());
+        let _env = scoped(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", &runtime_url),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime-request-token"),
+            ("LPM_GITLAB_OIDC_TOKEN", "legacy-jwt"),
+        ]);
+
+        assert_eq!(resolve_registry_exchange_jwt().await.unwrap(), "gh-jwt");
+        runtime.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_spent_read_token_in_github_actions_points_at_the_runtime() {
+        let registry = registry_that_exchanged_every_token_before("read", "read-jwt").await;
+        let _env = scoped(&[
+            (READ_TOKEN_ENV, "read-jwt"),
+            (READ_TOKEN_TEST_LOOPBACK_ENV, "1"),
+            ("GITHUB_ACTIONS", "true"),
+        ]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("Leave LPM_OIDC_READ_TOKEN unset") && !error.contains("needs LPM_TOKEN"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

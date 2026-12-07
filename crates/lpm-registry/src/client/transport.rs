@@ -15,6 +15,17 @@ enum PublishReconciliation {
     Matched(serde_json::Value),
 }
 
+/// What recovering a refused package read came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReadRecovery {
+    /// A credential that wasn't the refused one is at hand: read again.
+    Retry,
+    GiveUp,
+    /// The read needed a CI read token, and may not exchange for one, for
+    /// this reason.
+    Declined(String),
+}
+
 /// What a package read's refusal says about the credential it carried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PackageRefusal {
@@ -23,6 +34,22 @@ pub(super) enum PackageRefusal {
     /// A refusal of this package alone: a 403 or 404, a denial, or a
     /// version or package an answer left out.
     Package,
+}
+
+/// `error`, the refusal of a read that needed a CI read token, with `reason`,
+/// why there was none: that reason, such as a read policy that is turned off,
+/// says what to fix, where "authentication required" doesn't. An error that
+/// can't carry it leaves it to [`RegistryClient::ci_read_failure`]'s caller.
+fn with_ci_read_reason(error: LpmError, reason: &str) -> LpmError {
+    match error {
+        LpmError::AuthRequired => LpmError::CiReadExchangeFailed(reason.to_owned()),
+        error => {
+            let note = format_args!(
+                "exchanging this CI job's OIDC token for a read token failed: {reason}"
+            );
+            error.with_note(note).0
+        }
+    }
 }
 
 fn ambiguous_publish_reconciliation_error(error: LpmError) -> LpmError {
@@ -562,7 +589,7 @@ impl RegistryClient {
         if upfront {
             return Ok(true);
         }
-        match self.ci_read_failure() {
+        match self.ci_read_exchange_failure() {
             Some(reason) => Err(LpmError::CiReadExchangeFailed(reason)),
             None => Ok(false),
         }
@@ -573,39 +600,52 @@ impl RegistryClient {
     /// a token an earlier exchange got, which it renews only when the
     /// registry refused that token itself. A refusal of one package, such as
     /// a 404, leaves a token that works for others alone. Whether a token is
-    /// now at hand that wasn't the one refused.
+    /// now at hand that wasn't the one refused, or why the read may not
+    /// exchange.
     pub(super) async fn obtain_ci_read_token(
         &self,
         rejected_bearer: Option<&str>,
         refusal: PackageRefusal,
-    ) -> bool {
+    ) -> ReadRecovery {
         let Some(credential) = self
             .ci_read
             .as_ref()
             .filter(|credential| credential.serves(&self.base_url))
         else {
-            return false;
+            return ReadRecovery::GiveUp;
         };
-        let needs_exchange = match rejected_bearer {
-            None => true,
+        let renewal = match rejected_bearer {
+            None => false,
             Some(rejected) if credential.issued(rejected) => {
                 // Another task may have renewed it since this request left.
                 if credential.token().is_some_and(|token| token != rejected) {
-                    return true;
+                    return ReadRecovery::Retry;
                 }
-                refusal == PackageRefusal::Credential
+                if refusal != PackageRefusal::Credential {
+                    return ReadRecovery::GiveUp;
+                }
+                true
             }
-            Some(_) => false,
+            Some(_) => return ReadRecovery::GiveUp,
         };
-        needs_exchange
-            && credential.may_exchange_on_refused_read()
-            && credential
-                .obtain(
-                    self,
-                    rejected_bearer,
-                    super::ci_read::CiReadPurpose::RefusedRead,
-                )
-                .await
+        if let Some(why) = credential.declined(renewal) {
+            if credential.settled_token_other_than(rejected_bearer).await {
+                return ReadRecovery::Retry;
+            }
+            // A 404 or 403 without a credential is most often a package
+            // that doesn't exist; only a request for one says a token would
+            // have helped.
+            if refusal != PackageRefusal::Credential {
+                return ReadRecovery::GiveUp;
+            }
+            return ReadRecovery::Declined(why.to_owned());
+        }
+        let refused_read = super::ci_read::CiReadPurpose::RefusedRead;
+        if credential.obtain(self, rejected_bearer, refused_read).await {
+            ReadRecovery::Retry
+        } else {
+            ReadRecovery::GiveUp
+        }
     }
 
     fn ci_read_issued(&self, bearer: &str) -> bool {
@@ -614,11 +654,19 @@ impl RegistryClient {
             .is_some_and(|credential| credential.issued(bearer))
     }
 
-    /// Why exchanging the CI job's OIDC identity for a read token failed, if
-    /// this client or a clone tried and it did: for the caller to report once
-    /// when nothing it shows already says so, as when a read that needed the
-    /// token was tolerated.
+    /// Why this client or a clone couldn't get a CI read token a read
+    /// needed: the exchange failed, or a refused read the command couldn't
+    /// get past may not exchange. For the caller to report once when nothing
+    /// it shows already says so, as when the read was tolerated.
     pub fn ci_read_failure(&self) -> Option<String> {
+        self.ci_read
+            .as_ref()
+            .filter(|credential| credential.serves(&self.base_url))
+            .and_then(|credential| credential.unresolved_failure())
+    }
+
+    /// Why an exchange of the CI job's OIDC identity failed, if one did.
+    fn ci_read_exchange_failure(&self) -> Option<String> {
         self.ci_read
             .as_ref()
             .filter(|credential| credential.serves(&self.base_url))
@@ -631,17 +679,9 @@ impl RegistryClient {
     /// fix, where "authentication required" doesn't. An error that can't
     /// carry it leaves it to [`Self::ci_read_failure`]'s caller.
     fn with_ci_read_failure(&self, error: LpmError) -> LpmError {
-        let Some(reason) = self.ci_read_failure() else {
-            return error;
-        };
-        match error {
-            LpmError::AuthRequired => LpmError::CiReadExchangeFailed(reason),
-            error => {
-                let note = format_args!(
-                    "exchanging this CI job's OIDC token for a read token failed: {reason}"
-                );
-                error.with_note(note).0
-            }
+        match self.ci_read_exchange_failure() {
+            Some(reason) => with_ci_read_reason(error, &reason),
+            None => error,
         }
     }
 
@@ -649,7 +689,7 @@ impl RegistryClient {
         &self,
         rejected_bearer: Option<&str>,
         refusal: PackageRefusal,
-    ) -> Result<bool, LpmError> {
+    ) -> Result<ReadRecovery, LpmError> {
         // A token the CI job's OIDC identity was exchanged for is renewed or
         // replaced on its own terms: once it nears expiry the session's bearer
         // differs from it without anyone having refreshed anything.
@@ -663,10 +703,10 @@ impl RegistryClient {
         };
         let mut attempted = self.package_read_recovery.lock().await;
         if self.current_bearer(AuthPosture::PackageRead)?.as_deref() != rejected_bearer {
-            return Ok(true);
+            return Ok(ReadRecovery::Retry);
         }
         if *attempted {
-            return Ok(false);
+            return Ok(ReadRecovery::GiveUp);
         }
         if !session
             .current_source()?
@@ -677,9 +717,9 @@ impl RegistryClient {
         }
         *attempted = true;
         match session.refresh_now().await {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(ReadRecovery::Retry),
             Err(error) if error.is_credential_storage_failure() => Err(error),
-            Err(_) => Ok(false),
+            Err(_) => Ok(ReadRecovery::GiveUp),
         }
     }
 
@@ -729,14 +769,23 @@ impl RegistryClient {
                 } else {
                     PackageRefusal::Package
                 };
-                if attempts.load(std::sync::atomic::Ordering::Relaxed) == 1
-                    && self
-                        .recover_package_read_session(rejected_bearer.as_deref(), refusal)
-                        .await?
+                if attempts.load(std::sync::atomic::Ordering::Relaxed) != 1 {
+                    return Err(self.with_ci_read_failure(error));
+                }
+                match self
+                    .recover_package_read_session(rejected_bearer.as_deref(), refusal)
+                    .await?
                 {
-                    op().await
-                } else {
-                    Err(self.with_ci_read_failure(error))
+                    ReadRecovery::Retry => op().await,
+                    ReadRecovery::Declined(why) if self.ci_read_exchange_failure().is_none() => {
+                        if let Some(credential) = &self.ci_read {
+                            credential.record_unresolved_decline(&why);
+                        }
+                        Err(with_ci_read_reason(error, &why))
+                    }
+                    ReadRecovery::Declined(_) | ReadRecovery::GiveUp => {
+                        Err(self.with_ci_read_failure(error))
+                    }
                 }
             }
             result => result,

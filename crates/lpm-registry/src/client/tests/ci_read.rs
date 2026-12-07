@@ -5,7 +5,19 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PRIVATE: &str = "@lpm.dev/acme.secret";
-const KEPT_FOR_PUBLISH: &str = "this job's own OIDC token is kept for `lpm publish`";
+const KEPT_FOR_PUBLISH: &str = "this job's own OIDC token is the one `lpm publish` needs";
+const SPENT_UP_FRONT: &str = "this command exchanged the job's own OIDC token once already";
+
+/// Refused reads that may not exchange, as in a job whose only OIDC token is
+/// its own.
+fn declined() -> CiRefusedReads {
+    CiRefusedReads::Decline {
+        refused: KEPT_FOR_PUBLISH.into(),
+        renewal: SPENT_UP_FRONT.into(),
+    }
+}
+
+use crate::client::transport::ReadRecovery;
 const OTHER_PRIVATE: &str = "@lpm.dev/acme.other";
 
 /// What a counting exchange answers on its `n`th call (from 0).
@@ -161,8 +173,7 @@ async fn a_credential_the_registry_refuses_is_never_swapped_for_an_exchanged_one
 async fn a_refused_read_exchanges_nothing_when_only_up_front_exchanges_are_allowed() {
     let server = registry_hiding(&[PRIVATE]).await;
     let (exchange, calls, purposes) = counting_exchange(|_| Ok(token("ci-read-token")));
-    let client = client_for(&server)
-        .with_ci_read_exchange(exchange, CiRefusedReads::Decline(KEPT_FOR_PUBLISH.into()));
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
 
     let declined = client
         .get_package_metadata(&package(PRIVATE))
@@ -463,7 +474,7 @@ async fn a_refusal_that_arrives_after_another_renewal_uses_the_renewed_token() {
         Some("ci-read-token-0"),
         crate::client::transport::PackageRefusal::Credential,
     );
-    assert!(renewed.await.unwrap());
+    assert_eq!(renewed.await.unwrap(), ReadRecovery::Retry);
 
     let late = client
         .recover_package_read_session(
@@ -473,8 +484,9 @@ async fn a_refusal_that_arrives_after_another_renewal_uses_the_renewed_token() {
         .await
         .unwrap();
 
-    assert!(
+    assert_eq!(
         late,
+        ReadRecovery::Retry,
         "a refusal of the old token must retry with the new one"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -580,7 +592,7 @@ async fn a_token_nearing_expiry_is_renewed_even_when_the_client_has_a_session_wi
         .await
         .unwrap();
 
-    assert!(renewed);
+    assert_eq!(renewed, ReadRecovery::Retry);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         client
@@ -713,8 +725,7 @@ async fn a_batch_sent_with_an_exchanged_token_renews_nothing_when_it_leaves_a_pa
 async fn a_refusal_of_one_package_with_an_exchanged_token_never_blames_declined_reads() {
     let server = registry_taking_the_first_two_tokens().await;
     let (exchange, _, _) = numbered_tokens();
-    let client = client_for(&server)
-        .with_ci_read_exchange(exchange, CiRefusedReads::Decline(KEPT_FOR_PUBLISH.into()));
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
     assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
 
     let missing = client
@@ -725,4 +736,120 @@ async fn a_refusal_of_one_package_with_an_exchanged_token_never_blames_declined_
     assert!(missing.is_not_found(), "{missing:?}");
     assert!(!missing.to_string().contains(KEPT_FOR_PUBLISH), "{missing}");
     assert_eq!(client.ci_read_failure(), None);
+}
+
+#[tokio::test]
+async fn a_package_a_batch_left_out_that_its_own_read_shows_reports_no_decline() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/registry/batch-metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("", "application/x-ndjson"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(test_metadata_json(PRIVATE)))
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+
+    let batch = client.batch_metadata(&[PRIVATE.to_owned()]).await.unwrap();
+    client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap();
+
+    assert!(batch.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(client.ci_read_failure(), None);
+}
+
+#[tokio::test]
+async fn a_declined_read_never_taints_a_later_refusal_of_one_package() {
+    let server = registry_taking_the_first_two_tokens().await;
+    let (exchange, _, _) = numbered_tokens();
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+
+    let refused = client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+    assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
+    let missing = client
+        .get_package_metadata(&package("@lpm.dev/acme.missing"))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(refused, LpmError::CiReadExchangeFailed(ref why) if why == KEPT_FOR_PUBLISH),
+        "{refused:?}"
+    );
+    assert!(missing.is_not_found(), "{missing:?}");
+    assert!(!missing.to_string().contains(KEPT_FOR_PUBLISH), "{missing}");
+    assert_eq!(
+        client.ci_read_failure().as_deref(),
+        Some(KEPT_FOR_PUBLISH),
+        "the read the command couldn't get past is reported, whatever came after"
+    );
+}
+
+#[tokio::test]
+async fn a_declined_read_takes_the_token_an_up_front_exchange_is_getting() {
+    let server = registry_hiding(&[PRIVATE]).await;
+    let (exchange, calls, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+    let clone = client.clone_with_config();
+    let private = package(PRIVATE);
+
+    let (upfront, read) = tokio::join!(
+        client.obtain_ci_read_token_for_reads(),
+        clone.get_package_metadata(&private),
+    );
+
+    assert!(upfront.unwrap());
+    assert_eq!(read.unwrap().name, PRIVATE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.ci_read_failure(), None);
+}
+
+#[tokio::test]
+async fn a_404_without_a_credential_never_blames_declined_reads() {
+    let server = MockServer::start().await;
+    let (exchange, _, _) = counting_exchange(|_| Ok(token("ci-read-token")));
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+
+    let missing = client
+        .get_package_metadata(&package("@lpm.dev/acme.typo"))
+        .await
+        .unwrap_err();
+
+    assert!(!missing.to_string().contains(KEPT_FOR_PUBLISH), "{missing}");
+    assert_eq!(client.ci_read_failure(), None);
+}
+
+#[tokio::test]
+async fn a_token_from_an_up_front_exchange_that_may_not_renew_says_it_was_spent() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/registry/{PRIVATE}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            serde_json::json!({ "error": "Authentication required", "code": "AUTH_REQUIRED" }),
+        ))
+        .mount(&server)
+        .await;
+    let (exchange, calls, _) = numbered_tokens();
+    let client = client_for(&server).with_ci_read_exchange(exchange, declined());
+    assert!(client.obtain_ci_read_token_for_reads().await.unwrap());
+
+    let refused = client
+        .get_package_metadata(&package(PRIVATE))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(refused, LpmError::CiReadExchangeFailed(ref why) if why == SPENT_UP_FRONT),
+        "{refused:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

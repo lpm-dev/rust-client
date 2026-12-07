@@ -695,12 +695,16 @@ async fn publish_never_exchanges_a_token_minted_for_reads() {
         .expect("run publish");
 
     let requests = mock.server().received_requests().await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !requests
             .iter()
             .any(|request| request.url.path() == "/api/registry/-/token/oidc"),
-        "publish must not exchange LPM_OIDC_READ_TOKEN: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "publish must not exchange LPM_OIDC_READ_TOKEN: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Trusted Publisher") && !stderr.contains("no OIDC signal"),
+        "publish must not take the OIDC path for a read token: {stderr}"
     );
 }
 

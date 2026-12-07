@@ -90,6 +90,7 @@ impl RegistryClient {
                     super::transport::PackageRefusal::Package,
                 )
                 .await?
+                == super::transport::ReadRecovery::Retry
         {
             return self.fetch_package_manifest_metadata(name).await;
         }

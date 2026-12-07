@@ -1397,6 +1397,7 @@ fn npm_firewall_preflight_report_error(error: LpmError) -> String {
 fn npm_firewall_preflight_enforce_error(error: LpmError) -> LpmError {
     match normalize_npm_firewall_preflight_error(error) {
         error @ (LpmError::AuthRequired
+        | LpmError::CiReadExchangeFailed(_)
         | LpmError::EnvTokenRejected
         | LpmError::SessionExpired
         | LpmError::NpmFirewallEntitlementRequired { .. }) => error,
@@ -1417,6 +1418,19 @@ fn npm_firewall_preflight_enforce_error(error: LpmError) -> LpmError {
 #[cfg(test)]
 mod error_tests {
     use super::*;
+
+    #[test]
+    fn enforced_preflight_keeps_a_failed_ci_read_exchange_an_authentication_error() {
+        let error = npm_firewall_preflight_enforce_error(LpmError::CiReadExchangeFailed(
+            "OIDC_ASSERTION_REUSED: already exchanged".into(),
+        ));
+
+        assert!(
+            matches!(error, LpmError::CiReadExchangeFailed(ref reason) if reason.contains("OIDC_ASSERTION_REUSED")),
+            "{error:?}"
+        );
+        assert_eq!(error.error_code(), "auth_required");
+    }
 
     #[test]
     fn enforced_preflight_preserves_environment_token_recovery() {
