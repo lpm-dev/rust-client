@@ -11100,6 +11100,9 @@ fn failures_that_can_follow_arrival_order_rerun_and_transient_or_fixed_point_one
         http(503),
         registry(crate::RegistryFetchFailure::Network("reset".to_string())),
         registry(crate::RegistryFetchFailure::AuthRequired),
+        registry(crate::RegistryFetchFailure::CiReadExchangeFailed(
+            "token audience mismatch".to_string(),
+        )),
         registry(crate::RegistryFetchFailure::RateLimited {
             retry_after_secs: 1,
         }),

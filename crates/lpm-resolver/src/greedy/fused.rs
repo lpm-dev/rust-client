@@ -3674,6 +3674,7 @@ pub(super) fn rerun_failure_in_request_order(error: &ResolveError) -> bool {
                 (400..500).contains(&answer.status) && !matches!(answer.status, 408 | 429)
             }
             crate::RegistryFetchFailure::AuthRequired
+            | crate::RegistryFetchFailure::CiReadExchangeFailed(_)
             | crate::RegistryFetchFailure::SessionExpired
             | crate::RegistryFetchFailure::EnvTokenRejected
             | crate::RegistryFetchFailure::RateLimited { .. }
