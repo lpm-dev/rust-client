@@ -10261,6 +10261,9 @@ async fn mount_timed_packument(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_manifest_ahead_in_commit_order_leaves_its_siblings_whole_subtree_warming() {
+    // Long resolutions record metadata fetches; the tests that count them
+    // must not see these.
+    let _timing_guard = crate::metadata_fetch_detail_test_lock().lock().await;
     let server = wiremock::MockServer::start().await;
     let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
     let quick = std::time::Duration::ZERO;
@@ -10350,10 +10353,12 @@ fn two_version_packument(name: &str, deps: &[(&str, &str)]) -> serde_json::Value
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolution_is_the_same_whichever_manifests_answer_slowly() {
-    // `shared` is reached by an exact pin and by a range: which edge reaches
-    // it first decides whether the range reuses 1.0.0 or adds 1.1.0, so only
-    // the deterministic commit order keeps the answer stable.
-    let graph: [(&'static str, Vec<(&'static str, &'static str)>); 6] = [
+    // Long resolutions record metadata fetches; the tests that count them
+    // must not see these.
+    let _timing_guard = crate::metadata_fetch_detail_test_lock().lock().await;
+    // `deeper` sits two levels below `right`, so a slow `left` exercises the
+    // warm walk; every run must resolve the same graph, edges included.
+    let graph: [(&'static str, Vec<(&'static str, &'static str)>); 7] = [
         (
             "order-root",
             vec![
@@ -10365,16 +10370,18 @@ async fn resolution_is_the_same_whichever_manifests_answer_slowly() {
         ("left", vec![("shared", "1.0.0")]),
         ("right", vec![("shared", "^1.0.0"), ("deep", "^1.0.0")]),
         ("middle", vec![("deep", "^1.0.0")]),
-        ("deep", vec![("shared", "^1.0.0")]),
+        ("deep", vec![("shared", "^1.0.0"), ("deeper", "^1.0.0")]),
+        ("deeper", vec![]),
         ("shared", vec![]),
     ];
+    let slow_delay = std::time::Duration::from_millis(600);
     let mut answers = Vec::new();
-    for slow in ["left", "right", "middle", "deep", "shared"] {
+    for slow in ["left", "right", "middle", "deep", "deeper", "shared"] {
         let server = wiremock::MockServer::start().await;
         let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
         for (name, deps) in &graph {
             let delay = if *name == slow {
-                std::time::Duration::from_millis(400)
+                slow_delay
             } else {
                 std::time::Duration::ZERO
             };
@@ -10406,18 +10413,40 @@ async fn resolution_is_the_same_whichever_manifests_answer_slowly() {
         )
         .await
         .expect("the tree resolves");
-        let mut resolved: Vec<String> = result
+        // Every package with the versions its dependencies resolved to.
+        let mut edges: Vec<String> = result
             .packages
             .iter()
-            .map(|package| format!("{}@{}", package.package, package.version))
+            .map(|package| {
+                let mut dependencies: Vec<String> = package
+                    .dependencies
+                    .iter()
+                    .map(|(name, version)| format!("{name}@{version}"))
+                    .collect();
+                dependencies.sort();
+                format!(
+                    "{}@{} -> [{}]",
+                    package.package,
+                    package.version,
+                    dependencies.join(", ")
+                )
+            })
             .collect();
-        resolved.sort();
-        answers.push((slow, resolved));
+        edges.sort();
+        if slow == "left" {
+            let after_left = first_arrival(&arrivals, "deeper")
+                .saturating_duration_since(first_arrival(&arrivals, "left"));
+            assert!(
+                after_left < slow_delay,
+                "deeper, two levels behind right, waited {after_left:?} for left"
+            );
+        }
+        answers.push((slow, edges));
     }
     let (_, first) = &answers[0];
-    for (slow, resolved) in &answers[1..] {
+    for (slow, edges) in &answers[1..] {
         assert_eq!(
-            resolved, first,
+            edges, first,
             "resolution changed when {slow} answered slowly"
         );
     }

@@ -386,6 +386,28 @@ pub fn record_stale_revalidation_prefetch() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// The resolver's warm walk started a metadata prefetch while an earlier
+/// manifest held the commit order back.
+pub fn record_warm_walk_prefetch() {
+    metadata_fetch_detail()
+        .warm_walk_prefetch_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Demand used a metadata prefetch the warm walk started.
+pub fn record_warm_walk_prefetch_used() {
+    metadata_fetch_detail()
+        .warm_walk_used_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// A warm walk prefetch answered with no room left to keep it.
+pub fn record_warm_walk_prefetch_dropped() {
+    metadata_fetch_detail()
+        .warm_walk_dropped_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 /// An expired cache entry answered a lookup because the registry validated
 /// it within the caller's window.
 pub fn record_metadata_expired_within_window_hit() {
@@ -626,6 +648,9 @@ struct MetadataFetchDetailCounters {
     route_unknown_count: AtomicU64,
     stale_revalidation_expired_view_count: AtomicU64,
     stale_revalidation_prefetch_count: AtomicU64,
+    warm_walk_prefetch_count: AtomicU64,
+    warm_walk_used_count: AtomicU64,
+    warm_walk_dropped_count: AtomicU64,
     expired_within_window_hit_count: AtomicU64,
     total_sum_ms: AtomicU64,
     total_max_ms: AtomicU64,
@@ -703,6 +728,9 @@ impl MetadataFetchDetailCounters {
             .store(0, Ordering::Relaxed);
         self.stale_revalidation_prefetch_count
             .store(0, Ordering::Relaxed);
+        self.warm_walk_prefetch_count.store(0, Ordering::Relaxed);
+        self.warm_walk_used_count.store(0, Ordering::Relaxed);
+        self.warm_walk_dropped_count.store(0, Ordering::Relaxed);
         self.expired_within_window_hit_count
             .store(0, Ordering::Relaxed);
         self.total_sum_ms.store(0, Ordering::Relaxed);
@@ -1023,6 +1051,9 @@ impl MetadataFetchDetailCounters {
             stale_revalidation_prefetch_count: self
                 .stale_revalidation_prefetch_count
                 .load(Ordering::Relaxed),
+            warm_walk_prefetch_count: self.warm_walk_prefetch_count.load(Ordering::Relaxed),
+            warm_walk_used_count: self.warm_walk_used_count.load(Ordering::Relaxed),
+            warm_walk_dropped_count: self.warm_walk_dropped_count.load(Ordering::Relaxed),
             expired_within_window_hit_count: self
                 .expired_within_window_hit_count
                 .load(Ordering::Relaxed),
@@ -1174,6 +1205,13 @@ pub struct MetadataFetchDetailSnapshot {
     pub stale_revalidation_expired_view_count: u64,
     /// Revalidations the stale-cache wave started ahead of demand.
     pub stale_revalidation_prefetch_count: u64,
+    /// Metadata prefetches the resolver's warm walk started while an
+    /// earlier manifest held the commit order back.
+    pub warm_walk_prefetch_count: u64,
+    /// Of those, the ones demand used.
+    pub warm_walk_used_count: u64,
+    /// Of those, the ones that answered with no room left to keep them.
+    pub warm_walk_dropped_count: u64,
     /// Expired cache entries that answered because the registry validated
     /// them within the caller's window.
     pub expired_within_window_hit_count: u64,

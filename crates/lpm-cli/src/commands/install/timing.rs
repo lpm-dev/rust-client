@@ -1509,6 +1509,11 @@ pub(super) fn metadata_fetch_detail_json_from_snapshot(
             "expired_view_count": snapshot.stale_revalidation_expired_view_count,
             "prefetch_count": snapshot.stale_revalidation_prefetch_count,
         },
+        "warm_walk": {
+            "prefetch_count": snapshot.warm_walk_prefetch_count,
+            "used_count": snapshot.warm_walk_used_count,
+            "dropped_count": snapshot.warm_walk_dropped_count,
+        },
         "release_age_cache_window": {
             "hit_count": snapshot.expired_within_window_hit_count,
         },
@@ -2307,6 +2312,9 @@ mod tests {
             route_npm_direct_version_document_count: 2,
             stale_revalidation_expired_view_count: 9,
             stale_revalidation_prefetch_count: 4,
+            warm_walk_prefetch_count: 7,
+            warm_walk_used_count: 5,
+            warm_walk_dropped_count: 1,
             expired_within_window_hit_count: 3,
             attribution: lpm_registry::timing::MetadataFetchAttributionSnapshot {
                 total_sum_ms: 21,
@@ -2377,6 +2385,10 @@ mod tests {
         assert_eq!(
             json["stale_revalidation"],
             serde_json::json!({ "expired_view_count": 9, "prefetch_count": 4 })
+        );
+        assert_eq!(
+            json["warm_walk"],
+            serde_json::json!({ "prefetch_count": 7, "used_count": 5, "dropped_count": 1 })
         );
         assert_eq!(
             json["release_age_cache_window"],

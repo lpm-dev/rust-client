@@ -923,6 +923,9 @@ fn is_likely_foreign_platform_package(name: &str) -> bool {
 }
 
 const MAX_PREFETCHED_READY_CACHE: usize = 256;
+/// How many guesses deep the warm walk goes past the manifest that started
+/// it; each landing guesses one level further from what resolution chose.
+const MAX_WARM_WALK_HOPS: u8 = 8;
 const MAX_PREFETCH_PENDING: usize = 64;
 const MAX_PREFETCH_DEPTH: u8 = 3;
 const MAX_PREFETCH_PER_BLOCKED_CALL: usize = 64;
@@ -974,6 +977,28 @@ struct PendingPrefetch {
     /// make, so the entry's validator applies, rather than the cheaper
     /// speculative path, which sends a complete-history request without one.
     revalidates_stale_entry: bool,
+    /// For a prefetch the warm walk started, where it goes on from once it
+    /// lands.
+    walk: Option<WalkStep>,
+}
+
+/// A warm walk prefetch's place in the walk.
+struct WalkStep {
+    /// The range it was reached with; the walk goes on from the version
+    /// that range picks.
+    range: NpmRange,
+    /// Guesses between it and the manifest that started the walk.
+    hops: u8,
+}
+
+/// A prefetch's answer, as its job hands it back.
+struct CompletedPrefetch {
+    canonical: CanonicalKey,
+    result: FetchResult,
+    /// Whether the prefetch ran the plain packument endpoint, the request a
+    /// promoted plain demand would make itself.
+    plain_packument: bool,
+    walk: Option<WalkStep>,
 }
 
 struct PromotedPrefetch {
@@ -989,7 +1014,7 @@ struct MetadataFetchScheduler {
     /// needs.
     revalidation_semaphore: Arc<tokio::sync::Semaphore>,
     jobs: tokio::task::JoinSet<(MetadataFetchKey, FetchResult)>,
-    prefetch_jobs: tokio::task::JoinSet<(CanonicalKey, FetchResult, bool)>,
+    prefetch_jobs: tokio::task::JoinSet<CompletedPrefetch>,
     prefetch_inflight: AHashSet<CanonicalKey>,
     prefetch_pending: VecDeque<PendingPrefetch>,
     prefetch_queued: AHashSet<CanonicalKey>,
@@ -1016,9 +1041,27 @@ struct MetadataFetchScheduler {
     /// isn't repeated for every seed that names the package again.
     stale_revalidation_attempted: AHashSet<CanonicalKey>,
     prefetch_walk_context: Option<Arc<PrefetchWalkContext>>,
-    /// The range each walk prefetch was reached with, so the walk goes on
-    /// from the version that range picks once the manifest lands.
-    prefetch_walk_ranges: AHashMap<CanonicalKey, NpmRange>,
+    /// Walk prefetches that go on from a prefetched manifest. They start
+    /// only once the queued first-level ones have, which are surer guesses.
+    walk_continuation_pending: VecDeque<PendingPrefetch>,
+    /// Manifest versions whose every dependency the warm walk has found
+    /// known or started, so a later walk doesn't read them again.
+    warm_expanded: AHashSet<(CanonicalKey, NpmVersion)>,
+    /// Packages whose prefetch the warm walk started, to count the ones
+    /// demand uses.
+    warm_prefetched: AHashSet<CanonicalKey>,
+}
+
+/// What became of a prefetch a caller asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PrefetchAdmission {
+    Started,
+    /// Already prefetched, on its way, or left to the stale-cache wave.
+    Covered,
+    /// Not a public npm package.
+    Ineligible,
+    /// The prefetch cache or queue is full.
+    NoRoom,
 }
 
 /// What every stale-cache seed and the revalidations it starts share.
@@ -1133,7 +1176,9 @@ impl MetadataFetchScheduler {
             stale_prefetched_ready: AHashMap::new(),
             stale_revalidation_attempted: AHashSet::new(),
             prefetch_walk_context: None,
-            prefetch_walk_ranges: AHashMap::new(),
+            walk_continuation_pending: VecDeque::new(),
+            warm_expanded: AHashSet::new(),
+            warm_prefetched: AHashSet::new(),
         }
     }
 
@@ -1151,9 +1196,7 @@ impl MetadataFetchScheduler {
                 &pending.canonical,
                 &pending.policy,
             );
-        // A failed stale-cache revalidation is a guess gone wrong; demand
-        // retries on its own rather than inheriting the error.
-        let is_plain_packument_prefetch = pending.exact_version.is_none()
+        let plain_packument = pending.exact_version.is_none()
             && pending.preferred_range.is_none()
             && !pending.revalidates_stale_entry;
         self.prefetch_jobs.spawn(async move {
@@ -1248,7 +1291,12 @@ impl MetadataFetchScheduler {
                 )
                 .await
             };
-            (pending.canonical, result, is_plain_packument_prefetch)
+            CompletedPrefetch {
+                canonical: pending.canonical,
+                result,
+                plain_packument,
+                walk: pending.walk,
+            }
         });
     }
 
@@ -1407,6 +1455,7 @@ impl MetadataFetchScheduler {
                     trace_metadata_fetches: context.trace_metadata_fetches,
                     telemetry: Arc::clone(&context.telemetry),
                     revalidates_stale_entry: true,
+                    walk: None,
                 },
                 permit,
             );
@@ -1416,11 +1465,15 @@ impl MetadataFetchScheduler {
     fn drain_prefetch_pending(&mut self) {
         while self.pending.is_empty()
             && self.prefetch_inflight.len() < self.prefetch_cap
-            && self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE
+            && !self.prefetch_cache_full()
             && self.semaphore.available_permits() > 1
         {
-            let Some(pending) = self.prefetch_pending.pop_front() else {
-                break;
+            let (pending, continuation) = match self.prefetch_pending.pop_front() {
+                Some(pending) => (pending, false),
+                None => match self.walk_continuation_pending.pop_front() {
+                    Some(pending) => (pending, true),
+                    None => break,
+                },
             };
             if !self.prefetch_queued.remove(&pending.canonical)
                 || self.prefetch_inflight.contains(&pending.canonical)
@@ -1432,7 +1485,11 @@ impl MetadataFetchScheduler {
                 Ok(permit) => self.spawn_prefetch(pending, permit),
                 Err(_) => {
                     self.prefetch_queued.insert(pending.canonical.clone());
-                    self.prefetch_pending.push_front(pending);
+                    if continuation {
+                        self.walk_continuation_pending.push_front(pending);
+                    } else {
+                        self.prefetch_pending.push_front(pending);
+                    }
                     break;
                 }
             }
@@ -1448,7 +1505,7 @@ impl MetadataFetchScheduler {
         preferred_range: Option<NpmRange>,
         include_speculation: bool,
     ) -> bool {
-        self.try_enqueue_prefetch(canonical, dispatch.route_table, |canonical| {
+        self.try_enqueue_prefetch(canonical, dispatch.route_table, false, |canonical| {
             PendingPrefetch {
                 canonical,
                 client: dispatch.client.clone(),
@@ -1460,73 +1517,101 @@ impl MetadataFetchScheduler {
                 trace_metadata_fetches: dispatch.trace_metadata_fetches,
                 telemetry: Arc::clone(dispatch.telemetry),
                 revalidates_stale_entry: false,
+                walk: None,
             }
-        })
+        }) == PrefetchAdmission::Started
     }
 
     /// Spawn or queue the prefetch `build` describes for `canonical`, unless
-    /// it isn't a public npm package, is already prefetched or on its way,
-    /// or the prefetch cache or queue is full. False when nothing started.
+    /// it isn't a public npm package, is already prefetched, on its way or
+    /// left to the stale-cache wave, or the prefetch cache or queue is full.
+    /// A `continuation` waits behind every queued first-level prefetch.
     fn try_enqueue_prefetch(
         &mut self,
         canonical: CanonicalKey,
         route_table: &RouteTable,
+        continuation: bool,
         build: impl FnOnce(CanonicalKey) -> PendingPrefetch,
-    ) -> bool {
+    ) -> PrefetchAdmission {
         let CanonicalKey::Npm { name } = &canonical else {
-            return false;
+            return PrefetchAdmission::Ineligible;
         };
         if !matches!(
             route_table.route_for_package(name),
             UpstreamRoute::NpmDirect
         ) {
-            return false;
+            return PrefetchAdmission::Ineligible;
         }
-        if self.prefetched_ready.len() >= MAX_PREFETCHED_READY_CACHE
-            || self.prefetch_inflight.contains(&canonical)
+        // A package the stale-cache wave queued or revalidated is its to
+        // answer: its conditional request costs a 304 where this would read
+        // the whole document again.
+        if self.prefetch_inflight.contains(&canonical)
             || self.prefetched_ready.contains_key(&canonical)
             || self.prefetch_queued.contains(&canonical)
+            || self.stale_prefetch_queued.contains(&canonical)
+            || self.stale_prefetched_ready.contains_key(&canonical)
         {
-            return false;
+            return PrefetchAdmission::Covered;
+        }
+        if self.prefetch_cache_full() {
+            return PrefetchAdmission::NoRoom;
         }
         let can_spawn_now = self.pending.is_empty()
+            && (!continuation || self.prefetch_pending.is_empty())
             && self.prefetch_inflight.len() < self.prefetch_cap
             && self.semaphore.available_permits() > 1;
-        if !can_spawn_now && !self.prefetch_queue_has_room() {
-            return false;
+        if !can_spawn_now && !self.prefetch_queue_has_room(continuation) {
+            return PrefetchAdmission::NoRoom;
         }
         let pending = build(canonical.clone());
         if can_spawn_now && let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
             self.spawn_prefetch(pending, permit);
-            return true;
+            return PrefetchAdmission::Started;
         }
-        if !self.prefetch_queue_has_room() {
-            return false;
+        if !self.prefetch_queue_has_room(continuation) {
+            return PrefetchAdmission::NoRoom;
         }
         self.prefetch_queued.insert(canonical);
-        self.prefetch_pending.push_back(pending);
-        true
+        if continuation {
+            self.walk_continuation_pending.push_back(pending);
+        } else {
+            self.prefetch_pending.push_back(pending);
+        }
+        PrefetchAdmission::Started
     }
 
-    /// Whether the prefetch queue can take another entry, after dropping
-    /// entries demand has taken over.
-    fn prefetch_queue_has_room(&mut self) -> bool {
-        if self.prefetch_pending.len() >= MAX_PREFETCH_PENDING
-            && self.prefetch_pending.len() > self.prefetch_queued.len()
-        {
-            self.prefetch_pending
-                .retain(|entry| self.prefetch_queued.contains(&entry.canonical));
+    /// Whether the prefetch cache has no room for another answer, counting
+    /// the prefetches on their way to it.
+    fn prefetch_cache_full(&self) -> bool {
+        let landing = self
+            .prefetch_inflight
+            .len()
+            .saturating_sub(self.stale_prefetch_inflight.len());
+        self.prefetched_ready.len() + landing >= MAX_PREFETCHED_READY_CACHE
+    }
+
+    /// Whether the first-level or the `continuation` prefetch queue can take
+    /// another entry, after dropping entries demand has taken over.
+    fn prefetch_queue_has_room(&mut self, continuation: bool) -> bool {
+        let queue = if continuation {
+            &mut self.walk_continuation_pending
+        } else {
+            &mut self.prefetch_pending
+        };
+        if queue.len() >= MAX_PREFETCH_PENDING {
+            let queued = &self.prefetch_queued;
+            queue.retain(|entry| queued.contains(&entry.canonical));
         }
-        self.prefetch_pending.len() < MAX_PREFETCH_PENDING
+        queue.len() < MAX_PREFETCH_PENDING
     }
 
     /// Warm the metadata of the likely children of `canonical`, a manifest
     /// that arrived while an earlier one holds the commit order back: from
     /// the version each of `edges` would pick, through manifests already
     /// cached or prefetched, prefetching the missing ones. Each such
-    /// prefetch goes on walking from its own manifest when it lands, so the
-    /// whole subtree is warm when the commit order reaches it, not one level
-    /// per commit.
+    /// prefetch goes on walking from its own manifest when it lands, within
+    /// the prefetch cache and queue limits, rather than leaving each deeper
+    /// level to wait for the commit order.
     #[allow(clippy::too_many_arguments)]
     fn warm_children_of_blocked_manifest(
         &mut self,
@@ -1563,7 +1648,7 @@ impl MetadataFetchScheduler {
                 _ => None,
             }
         });
-        self.warm_from(&context, canonical, info, versions);
+        self.warm_from(&context, canonical, info, versions, 1);
     }
 
     /// Go on warming from a walk prefetch of `canonical` that landed as
@@ -1572,10 +1657,10 @@ impl MetadataFetchScheduler {
         &mut self,
         canonical: &CanonicalKey,
         info: Option<Arc<CachedPackageInfo>>,
-        range: Option<NpmRange>,
+        walk: Option<WalkStep>,
     ) {
-        let (Some(info), Some(range), Some(context)) =
-            (info, range, self.prefetch_walk_context.clone())
+        let (Some(info), Some(step), Some(context)) =
+            (info, walk, self.prefetch_walk_context.clone())
         else {
             return;
         };
@@ -1583,52 +1668,62 @@ impl MetadataFetchScheduler {
             super::version::find_best_version_with_policy_unprofiled(
                 canonical,
                 &info,
-                &range,
+                &step.range,
                 &context.policy,
             )
         {
-            self.warm_from(&context, canonical, &info, [version]);
+            self.warm_from(&context, canonical, &info, [version], step.hops + 1);
         }
     }
 
     /// Walk the dependencies of `versions` of `canonical` breadth first,
     /// through manifests already cached or prefetched, and prefetch the
-    /// missing ones demand hasn't asked for, noting the range each was
-    /// reached with.
+    /// missing ones demand hasn't asked for, each carrying the range it was
+    /// reached with and `hops`, its guesses from the manifest that started
+    /// the walk. Guesses past the first queue behind first-level ones.
     fn warm_from(
         &mut self,
         context: &PrefetchWalkContext,
         canonical: &CanonicalKey,
         info: &Arc<CachedPackageInfo>,
         versions: impl IntoIterator<Item = NpmVersion>,
+        hops: u8,
     ) {
+        let continuation = hops > 1;
         const MAX_PREFETCH_WALK_NODES: usize = 64;
         const MAX_PREFETCH_WALK_EDGES: usize = 256;
-        let mut queue: VecDeque<(Arc<CachedPackageInfo>, NpmVersion, u8)> = VecDeque::new();
+        let mut queue: VecDeque<(CanonicalKey, Arc<CachedPackageInfo>, NpmVersion, u8)> =
+            VecDeque::new();
         let mut visited: AHashSet<(CanonicalKey, NpmVersion)> = AHashSet::new();
         for version in versions {
             if visited.insert((canonical.clone(), version.clone())) {
-                queue.push_back((Arc::clone(info), version, 0));
+                queue.push_back((canonical.clone(), Arc::clone(info), version, 0));
             }
         }
         let mut dispatched = 0usize;
         let mut walked_nodes = 0usize;
         let mut walked_edges = 0usize;
-        while let Some((current_info, current_version, depth)) = queue.pop_front() {
+        while let Some((node, current_info, current_version, depth)) = queue.pop_front() {
             if dispatched >= MAX_PREFETCH_PER_BLOCKED_CALL
                 || walked_nodes >= MAX_PREFETCH_WALK_NODES
                 || walked_edges >= MAX_PREFETCH_WALK_EDGES
             {
                 break;
             }
+            let node_key = (node, current_version);
+            if self.warm_expanded.contains(&node_key) {
+                continue;
+            }
             walked_nodes += 1;
-            let Some(dependencies) = current_info.dependencies(&current_version.to_string()) else {
+            let Some(dependencies) = current_info.dependencies(&node_key.1.to_string()) else {
                 continue;
             };
+            let mut expanded = true;
             for dep in dependencies {
                 if dispatched >= MAX_PREFETCH_PER_BLOCKED_CALL
                     || walked_edges >= MAX_PREFETCH_WALK_EDGES
                 {
+                    expanded = false;
                     break;
                 }
                 walked_edges += 1;
@@ -1648,9 +1743,15 @@ impl MetadataFetchScheduler {
                     context.shared_fact_cache.as_ref(),
                     &child,
                 )
-                .or_else(|| match self.prefetched_ready.get(&child) {
-                    Some(Ok(fetched)) => Some(Arc::clone(&fetched.info)),
-                    _ => None,
+                .or_else(|| {
+                    match self
+                        .prefetched_ready
+                        .get(&child)
+                        .or_else(|| self.stale_prefetched_ready.get(&child))
+                    {
+                        Some(Ok(fetched)) => Some(Arc::clone(&fetched.info)),
+                        _ => None,
+                    }
                 });
                 if let Some(child_info) = known {
                     if depth + 1 < MAX_PREFETCH_DEPTH
@@ -1663,11 +1764,15 @@ impl MetadataFetchScheduler {
                             )
                         && visited.insert((child.clone(), child_version.clone()))
                     {
-                        queue.push_back((child_info, child_version, depth + 1));
+                        queue.push_back((child, child_info, child_version, depth + 1));
                     }
                     continue;
                 }
                 if self.demanded.contains(&child) {
+                    continue;
+                }
+                if hops > MAX_WARM_WALK_HOPS {
+                    expanded = false;
                     continue;
                 }
                 let exact_version = range.exact_version_ref().map(|version| version.to_string());
@@ -1680,25 +1785,36 @@ impl MetadataFetchScheduler {
                     )
                     && range.dist_tag().is_none_or(|tag| tag == "latest"))
                 .then(|| range.clone());
-                let started =
-                    self.try_enqueue_prefetch(child.clone(), &context.route_table, |canonical| {
-                        PendingPrefetch {
-                            canonical,
-                            client: Arc::clone(&context.client),
-                            route_table: context.route_table.clone(),
-                            policy: context.policy.clone(),
-                            exact_version,
-                            preferred_range,
-                            include_speculation: context.include_speculation,
-                            trace_metadata_fetches: context.trace_metadata_fetches,
-                            telemetry: Arc::clone(&context.telemetry),
-                            revalidates_stale_entry: false,
-                        }
-                    });
-                if started {
-                    dispatched += 1;
-                    self.prefetch_walk_ranges.insert(child, range);
+                let admission = self.try_enqueue_prefetch(
+                    child.clone(),
+                    &context.route_table,
+                    continuation,
+                    |canonical| PendingPrefetch {
+                        canonical,
+                        client: Arc::clone(&context.client),
+                        route_table: context.route_table.clone(),
+                        policy: context.policy.clone(),
+                        exact_version,
+                        preferred_range,
+                        include_speculation: context.include_speculation,
+                        trace_metadata_fetches: context.trace_metadata_fetches,
+                        telemetry: Arc::clone(&context.telemetry),
+                        revalidates_stale_entry: false,
+                        walk: Some(WalkStep { range, hops }),
+                    },
+                );
+                match admission {
+                    PrefetchAdmission::Started => {
+                        dispatched += 1;
+                        self.warm_prefetched.insert(child);
+                        lpm_registry::timing::record_warm_walk_prefetch();
+                    }
+                    PrefetchAdmission::NoRoom => expanded = false,
+                    PrefetchAdmission::Covered | PrefetchAdmission::Ineligible => {}
                 }
+            }
+            if expanded {
+                self.warm_expanded.insert(node_key);
             }
         }
     }
@@ -1836,6 +1952,7 @@ impl MetadataFetchScheduler {
         self.prefetch_queued.remove(&canonical);
         self.stale_prefetch_queued.remove(&canonical);
         self.demanded.insert(canonical.clone());
+        let warm_walk_prefetched = self.warm_prefetched.remove(&canonical);
         if let Some(prefetched_result) = self
             .prefetched_ready
             .remove(&canonical)
@@ -1846,6 +1963,9 @@ impl MetadataFetchScheduler {
                 preferred_range.as_ref(),
             )
         {
+            if warm_walk_prefetched {
+                lpm_registry::timing::record_warm_walk_prefetch_used();
+            }
             self.ready.push_back((request_key, prefetched_result));
             return;
         }
@@ -2205,19 +2325,18 @@ impl MetadataFetchScheduler {
                 Some(joined) = self.prefetch_jobs.join_next(), if !self.prefetch_jobs.is_empty() => {
                     self.fill_available();
                     match joined {
-                        Ok((canonical, result, is_plain_packument_prefetch)) => {
+                        Ok(CompletedPrefetch { canonical, result, plain_packument, walk }) => {
                             self.prefetch_inflight.remove(&canonical);
-                            let walk_range = self.prefetch_walk_ranges.remove(&canonical);
                             let revalidated_stale_entry =
                                 self.stale_prefetch_inflight.remove(&canonical);
                             if let Some(promoted) = self.promoted_prefetches.remove(&canonical) {
                                 let mut first_ready = None;
                                 for item in promoted {
-                                    // Deliver a failed speculative prefetch directly ONLY when
-                                    // the prefetch itself ran the plain packument endpoint AND
-                                    // the promoted demand is also a plain packument demand;
-                                    // otherwise fall back to the demand's own fetch path so a
-                                    // failing `/latest` or exact prefetch never fails resolution.
+                                    // A failed prefetch answers a promoted demand only when it
+                                    // ran the plain packument request that demand would make
+                                    // and the registry said the package doesn't exist. Any other
+                                    // failure, such as a network error that outlasted the
+                                    // prefetch's retries, leaves demand to fetch with its own.
                                     let can_deliver = if result.is_ok() {
                                         prefetched_result_usable(
                                             &result,
@@ -2225,11 +2344,18 @@ impl MetadataFetchScheduler {
                                             item.pending.preferred_range.as_ref(),
                                         )
                                     } else {
-                                        is_plain_packument_prefetch
+                                        plain_packument
+                                            && matches!(result, Err(ResolveError::PackageNotFound { .. }))
                                             && item.pending.exact_version.is_none()
                                             && item.pending.preferred_range.is_none()
                                     };
                                     if can_deliver {
+                                        if walk.is_some()
+                                            && result.is_ok()
+                                            && first_ready.is_none()
+                                        {
+                                            lpm_registry::timing::record_warm_walk_prefetch_used();
+                                        }
                                         if first_ready.is_none() {
                                             first_ready = Some(item.request_key);
                                         } else {
@@ -2249,12 +2375,14 @@ impl MetadataFetchScheduler {
                                 {
                                     self.stale_prefetched_ready.insert(canonical, result);
                                 }
-                            } else if result.is_ok()
-                                && self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE
-                            {
-                                let landed = result.as_ref().ok().map(|fetched| Arc::clone(&fetched.info));
-                                self.prefetched_ready.insert(canonical.clone(), result);
-                                self.continue_warming(&canonical, landed, walk_range);
+                            } else if result.is_ok() {
+                                if self.prefetched_ready.len() < MAX_PREFETCHED_READY_CACHE {
+                                    let landed = result.as_ref().ok().map(|fetched| Arc::clone(&fetched.info));
+                                    self.prefetched_ready.insert(canonical.clone(), result);
+                                    self.continue_warming(&canonical, landed, walk);
+                                } else if walk.is_some() {
+                                    lpm_registry::timing::record_warm_walk_prefetch_dropped();
+                                }
                             }
                         }
                         Err(join_error) => {
@@ -4848,9 +4976,8 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
                 }
             }
-            // When this manifest is blocked from deterministic commit behind an
-            // earlier in-flight sequence, warm its likely direct children's
-            // metadata concurrently without mutating resolution state or cache.
+            // Warming only fetches: the commit order alone decides the tree, so
+            // it can run while this manifest waits behind an earlier one.
             if let Ok(fetched) = &result
                 && ordered_metadata.is_blocked_behind_earlier(&request)
                 && let Some(edges) = parked.get(&request)
@@ -5414,6 +5541,175 @@ mod metadata_timeline_bound_tests {
             result.is_err(),
             "promoted plain demand must receive the packument error without retrying the same URL"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_speculative_packument_that_isnt_a_missing_package_leaves_demand_to_fetch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The prefetch's answer can't be read; the registry answers demand.
+        Mock::given(method("GET"))
+            .and(path("/flaky-plain"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("{ not json")
+                    .set_delay(std::time::Duration::from_millis(40)),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/flaky-plain"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "flaky-plain",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "flaky-plain",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": format!("{}/flaky-plain/-/flaky-plain-1.0.0.tgz", server.uri()),
+                            "integrity": "sha512-AAAA"
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let route_table = RouteTable::from_mode_only(RouteMode::Direct);
+        let policy = ResolverPolicy::default();
+        let telemetry = Arc::new(MetadataFetchTelemetry::default());
+        let dispatch = MetadataFetchDispatch {
+            client: &client,
+            route_table: &route_table,
+            policy: &policy,
+            trace_metadata_fetches: false,
+            telemetry: &telemetry,
+            timeline: None,
+        };
+        let mut jobs = MetadataFetchScheduler::new(
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            Arc::new(tokio::sync::Semaphore::new(4)),
+        );
+        let canonical = CanonicalKey::npm("flaky-plain");
+
+        assert!(jobs.enqueue_prefetch(&dispatch, canonical.clone(), None, None, false));
+        jobs.enqueue_preferred(&dispatch, canonical.clone(), None, false, None);
+
+        let (key, result) = jobs
+            .join_next()
+            .await
+            .expect("promoted plain demand must complete")
+            .expect("join must succeed");
+        assert_eq!(key.canonical, canonical);
+        assert!(
+            result.is_ok(),
+            "demand fetches for itself when the prefetch failed for another reason than a missing package"
+        );
+    }
+
+    #[test]
+    fn a_full_continuation_queue_leaves_room_for_first_level_warm_prefetches() {
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+        let route_table = RouteTable::from_mode_only(RouteMode::Direct);
+        let policy = ResolverPolicy::default();
+        let telemetry = Arc::new(MetadataFetchTelemetry::default());
+        let mut jobs = MetadataFetchScheduler::new(
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+        let pending = |canonical: CanonicalKey| PendingPrefetch {
+            canonical,
+            client: Arc::clone(&client),
+            route_table: route_table.clone(),
+            policy: policy.clone(),
+            exact_version: None,
+            preferred_range: None,
+            include_speculation: false,
+            trace_metadata_fetches: false,
+            telemetry: Arc::clone(&telemetry),
+            revalidates_stale_entry: false,
+            walk: Some(WalkStep {
+                range: NpmRange::parse("^1.0.0").unwrap(),
+                hops: 2,
+            }),
+        };
+        for index in 0..MAX_PREFETCH_PENDING {
+            assert_eq!(
+                jobs.try_enqueue_prefetch(
+                    CanonicalKey::npm(&format!("deep-{index}")),
+                    &route_table,
+                    true,
+                    pending,
+                ),
+                PrefetchAdmission::Started
+            );
+        }
+        assert_eq!(
+            jobs.try_enqueue_prefetch(
+                CanonicalKey::npm("deep-overflow"),
+                &route_table,
+                true,
+                pending
+            ),
+            PrefetchAdmission::NoRoom
+        );
+
+        assert_eq!(
+            jobs.try_enqueue_prefetch(
+                CanonicalKey::npm("first-level"),
+                &route_table,
+                false,
+                pending
+            ),
+            PrefetchAdmission::Started,
+            "deeper guesses must not crowd out a blocked manifest's own children"
+        );
+        assert_eq!(
+            jobs.prefetch_pending
+                .front()
+                .map(|entry| entry.canonical.clone()),
+            Some(CanonicalKey::npm("first-level"))
+        );
+    }
+
+    #[test]
+    fn a_speculative_prefetch_leaves_a_package_to_its_stale_cache_revalidation() {
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+        let route_table = RouteTable::from_mode_only(RouteMode::Direct);
+        let policy = ResolverPolicy::default();
+        let telemetry = Arc::new(MetadataFetchTelemetry::default());
+        let dispatch = MetadataFetchDispatch {
+            client: &client,
+            route_table: &route_table,
+            policy: &policy,
+            trace_metadata_fetches: false,
+            telemetry: &telemetry,
+            timeline: None,
+        };
+        let mut jobs = MetadataFetchScheduler::new(
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+        let queued = CanonicalKey::npm("queued-for-revalidation");
+        let revalidated = CanonicalKey::npm("already-revalidated");
+        jobs.stale_prefetch_queued.insert(queued.clone());
+        jobs.stale_prefetched_ready.insert(
+            revalidated.clone(),
+            Err(ResolveError::Internal("placeholder answer".into())),
+        );
+
+        assert!(!jobs.enqueue_prefetch(&dispatch, queued, None, None, false));
+        assert!(!jobs.enqueue_prefetch(&dispatch, revalidated, None, None, false));
+        assert!(jobs.prefetch_pending.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
