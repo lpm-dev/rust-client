@@ -203,6 +203,7 @@ fn setup_ci_target_aliases_parse_to_their_setup_target() {
             "gitlab-ci",
             CiSetupTarget::Workflow(CiWorkflowTarget::Gitlab),
         ),
+        ("vercel", CiSetupTarget::Workflow(CiWorkflowTarget::Vercel)),
     ] {
         let cli = Cli::try_parse_from(["lpm", "setup", "ci", typed])
             .unwrap_or_else(|error| panic!("`setup ci {typed}` must parse: {error}"));

@@ -10398,3 +10398,299 @@ async fn env_share_reports_metadata_warnings_without_changing_success() {
         }
     }
 }
+
+// ─── Vercel OIDC policies ─────────────────────────────────────────────
+
+fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+async fn personal_vercel_project(vault_id: &str) -> (TempProject, MockRegistry) {
+    let project = TempProject::empty(r#"{"name":"vercel-oidc","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    write_personal_bound_manifest(&project, &mock.url(), vault_id);
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    mount_personal_ci_project(&project, &mock, vault_id, "session-access-token").await;
+    (project, mock)
+}
+
+#[tokio::test]
+async fn env_oidc_allow_vercel_by_ids_binds_one_deployment_environment_without_git_fields() {
+    let (project, mock) = personal_vercel_project("vault-vercel-ids").await;
+    mock.with_vercel_oidc_policy_create(
+        "session-access-token",
+        "vault-vercel-ids",
+        "team:team_abc:project:prj_def:environment:production",
+        &["production"],
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args([
+            "env",
+            "oidc",
+            "allow",
+            "--allow-server-decryption",
+            "--provider=vercel",
+            "--team-id=team_abc",
+            "--project-id=prj_def",
+            "--env=production",
+        ])
+        .output()
+        .expect("run Vercel OIDC policy creation");
+
+    let combined = combined_output(&output);
+    assert!(output.status.success(), "Vercel policy failed: {combined}");
+    assert!(
+        combined.contains("prj_def of team team_abc") && combined.contains("production builds"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("didn't check these IDs with Vercel"),
+        "IDs nobody checked must be called out: {combined}"
+    );
+    assert!(
+        combined.contains("for the Production environment only")
+            && combined.contains("lpm setup ci vercel"),
+        "the output must say where the policy ID goes: {combined}"
+    );
+    assert!(
+        !combined.contains("branches") && !combined.contains("workflows"),
+        "Vercel output must not describe git fields: {combined}"
+    );
+}
+
+#[tokio::test]
+async fn env_oidc_allow_vercel_looks_up_names_with_vercel_token_and_needs_the_preview_opt_in() {
+    let (project, mock) = personal_vercel_project("vault-vercel-names").await;
+    let vercel = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v9/projects/web"))
+        .and(query_param("slug", "acme"))
+        .and(header("authorization", "Bearer vcp_test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "prj_web",
+            "name": "web",
+            "accountId": "team_acme",
+        })))
+        .expect(1)
+        .mount(&vercel)
+        .await;
+    mock.with_vercel_oidc_policy_create(
+        "session-access-token",
+        "vault-vercel-names",
+        "team:team_acme:project:prj_web:environment:preview",
+        &["preview"],
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("LPM_VERCEL_API_URL", vercel.uri())
+        .env("VERCEL_TOKEN", "vcp_test")
+        .args([
+            "env",
+            "oidc",
+            "allow",
+            "--allow-server-decryption",
+            "--provider=vercel",
+            "--team=acme",
+            "--project=web",
+            "--vercel-env=preview",
+            "--allow-preview",
+            "--env=preview",
+        ])
+        .output()
+        .expect("run Vercel OIDC policy creation by name");
+
+    let combined = combined_output(&output);
+    assert!(output.status.success(), "Vercel policy failed: {combined}");
+    assert!(
+        combined.contains("web (prj_web) of team acme (team_acme)"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("pull request from a fork"),
+        "a preview policy must name what it lets in: {combined}"
+    );
+    assert!(!combined.contains("didn't check these IDs"), "{combined}");
+    vercel.verify().await;
+}
+
+#[tokio::test]
+async fn env_oidc_allow_vercel_refuses_risky_or_foreign_flags_before_network() {
+    for (extra, expected) in [
+        (vec!["--vercel-env=preview"], "--allow-preview"),
+        (vec!["--branch=main"], "do not accept --branch"),
+        (
+            vec!["--workflow=.github/workflows/deploy.yml"],
+            "--workflow",
+        ),
+        (vec!["--repo=acme/web"], "--repo"),
+        (vec!["--allow-forks"], "--allow-forks"),
+        (vec!["--vercel-env=development"], "development tokens"),
+        (vec!["--team=acme"], "not both"),
+    ] {
+        let project = TempProject::empty(r#"{"name":"vercel-oidc","version":"1.0.0"}"#);
+        let mock = MockRegistry::start().await;
+        let mut args = vec![
+            "env",
+            "oidc",
+            "allow",
+            "--allow-server-decryption",
+            "--provider=vercel",
+            "--team-id=team_abc",
+            "--project-id=prj_def",
+            "--env=production",
+        ];
+        args.extend(extra.iter().copied());
+        let output = lpm(&project)
+            .env("LPM_REGISTRY_URL", mock.url())
+            .args(&args)
+            .output()
+            .expect("run refused Vercel OIDC policy");
+
+        let combined = combined_output(&output);
+        assert!(!output.status.success(), "{extra:?} must be refused");
+        assert!(combined.contains(expected), "{extra:?}: {combined}");
+        assert!(mock.server().received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn env_oidc_allow_vercel_names_without_a_vercel_login_say_how_to_pass_ids() {
+    let project = TempProject::empty(r#"{"name":"vercel-oidc","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args([
+            "env",
+            "oidc",
+            "allow",
+            "--allow-server-decryption",
+            "--provider=vercel",
+            "--team=acme",
+            "--project=web",
+            "--env=production",
+        ])
+        .output()
+        .expect("run Vercel OIDC policy without a login");
+
+    let combined = combined_output(&output);
+    assert!(!output.status.success());
+    assert!(
+        combined.contains("lpm login --vercel") && combined.contains("--team-id=team_…"),
+        "{combined}"
+    );
+    assert!(mock.server().received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn env_oidc_allow_github_and_gitlab_refuse_vercel_only_flags() {
+    for (provider, identity) in [
+        ("--provider=github", "--repo=acme/web"),
+        ("--provider=gitlab", "--project-id=12345"),
+    ] {
+        let project = TempProject::empty(r#"{"name":"oidc","version":"1.0.0"}"#);
+        let mock = MockRegistry::start().await;
+        let output = lpm(&project)
+            .env("LPM_REGISTRY_URL", mock.url())
+            .args([
+                "env",
+                "oidc",
+                "allow",
+                "--allow-server-decryption",
+                provider,
+                identity,
+                "--workflow=.github/workflows/deploy.yml",
+                "--env=production",
+                "--vercel-env=production",
+            ])
+            .output()
+            .expect("run OIDC policy with a Vercel flag");
+
+        let combined = combined_output(&output);
+        assert!(!output.status.success(), "{provider}");
+        assert!(
+            combined.contains("--vercel-env applies only to Vercel"),
+            "{provider}: {combined}"
+        );
+        assert!(mock.server().received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn env_oidc_list_shows_vercel_builds_and_a_paused_policy_with_how_to_resume() {
+    let project = TempProject::empty(r#"{"name":"vercel-oidc-list","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    project.write_file("lpm.json", r#"{"vault":"vault-vercel-list"}"#);
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &mock.url(),
+            access_token: Some("session-access-token"),
+            refresh_token: Some("refresh-token"),
+            session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+        }],
+    );
+    mock.with_oidc_policy_list(
+        "session-access-token",
+        "vault-vercel-list",
+        serde_json::json!([
+            {
+                "id": TEST_OIDC_POLICY_ID,
+                "provider": "vercel",
+                "subject": "team:team_acme:project:prj_web:environment:preview",
+                "subjectLabel": "acme/web",
+                "allowedBranches": [],
+                "allowedEnvironments": ["preview"],
+                "allowedWorkflows": [],
+                "allowedEvents": [],
+                "allowForks": true,
+                "disabledAt": "2026-12-01T00:00:00Z",
+                "disabledReason": "account_recovery",
+            }
+        ]),
+    )
+    .await;
+
+    let output = lpm(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["env", "oidc", "list"])
+        .output()
+        .expect("run oidc list");
+
+    let combined = combined_output(&output);
+    assert!(output.status.success(), "oidc list failed: {combined}");
+    assert!(
+        combined.contains("acme/web (team team_acme, project prj_web)"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("builds:    preview (every branch, and approved forks)"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("paused by an account recovery")
+            && combined.contains("with the same settings to resume"),
+        "{combined}"
+    );
+    assert!(
+        !combined.contains("branches:") && !combined.contains("workflows:"),
+        "{combined}"
+    );
+}

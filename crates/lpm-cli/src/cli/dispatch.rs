@@ -1953,8 +1953,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         commands::setup::run_ci_platform(
                             platform,
                             &project_root_for(&cwd, cli.json),
-                            env.as_deref()
-                                .unwrap_or(commands::setup::DEFAULT_CI_ENVIRONMENT),
+                            env.as_deref(),
                             cli.json,
                         )
                     }

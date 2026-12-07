@@ -1,0 +1,13 @@
+---
+source: tests/workflows/tests/ci.rs
+expression: envelope
+---
+{
+  "success": true,
+  "platform": "vercel",
+  "environment": "production",
+  "workflow_path": "vercel.json",
+  "workflow": "{\n  \"buildCommand\": \"curl -fsSL https://cli.lpm.dev/install | sh && ~/.lpm/bin/lpm env pull --oidc --env=$VERCEL_TARGET_ENV --output=.env.local && npm run build\"\n}",
+  "authorization_command": "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env=production",
+  "policy_instruction": "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. Preview builds need a policy of their own: run the command again with --vercel-env=preview --allow-preview --env=preview, and set its ID in Preview. Every push to any branch builds a preview, so give that policy only envs such builds may read."
+}

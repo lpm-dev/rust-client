@@ -175,14 +175,216 @@ pub(crate) enum ApiError {
     Unreachable(String),
     /// Vercel answered with a refusal, such as a token it doesn't take.
     Refused(String),
+    /// Vercel has nothing at that path for this credential.
+    NotFound(String),
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(message) | Self::Refused(message) => f.write_str(message),
+            Self::Unreachable(message) | Self::Refused(message) | Self::NotFound(message) => {
+                f.write_str(message)
+            }
         }
     }
+}
+
+/// The environment variable that hands LPM a Vercel access token for
+/// Vercel's REST API, as it does Vercel's own CLI.
+pub(crate) const TOKEN_ENV: &str = "VERCEL_TOKEN";
+
+/// A credential for Vercel's REST API: an access token sent as it is, or a
+/// browser login's session, whose access token is refreshed shortly before
+/// it expires and once more after Vercel turns it down.
+pub(crate) enum ApiCredential {
+    Token(String),
+    BrowserLogin(oauth::OauthSession),
+}
+
+impl ApiCredential {
+    /// The credential `login` holds, for Vercel's own API only.
+    pub(crate) fn from_login(login: StoredLogin) -> Self {
+        match login {
+            StoredLogin::Token { token, .. } => Self::Token(token),
+            StoredLogin::Oauth {
+                access_token,
+                expires_at,
+                ..
+            } => Self::BrowserLogin(oauth::OauthSession::new(
+                API.to_owned(),
+                access_token,
+                expires_at,
+            )),
+        }
+    }
+
+    async fn bearer(&self) -> Result<String, ApiError> {
+        match self {
+            Self::Token(token) => Ok(token.clone()),
+            Self::BrowserLogin(session) => session.bearer().await.map_err(ApiError::Refused),
+        }
+    }
+
+    async fn refresh_after_rejection(&self, rejected: &str) -> Result<Option<String>, ApiError> {
+        match self {
+            Self::Token(_) => Ok(None),
+            Self::BrowserLogin(session) => session
+                .refresh_after_rejection(rejected)
+                .await
+                .map_err(ApiError::Refused),
+        }
+    }
+}
+
+/// `VERCEL_TOKEN` for `base`, else the login `lpm login --vercel` stored,
+/// which goes only to Vercel's own API; `None` when there is neither, or
+/// only a stored login while `LPM_VERCEL_API_URL` points elsewhere.
+pub(crate) fn api_credential(base: &str) -> Result<Option<ApiCredential>, String> {
+    if let Some(token) = std::env::var(TOKEN_ENV)
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+    {
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(format!(
+                "{TOKEN_ENV} must be a Vercel access token: printable ASCII with no spaces"
+            ));
+        }
+        return Ok(Some(ApiCredential::Token(token)));
+    }
+    if takes_stored_login(base).is_err() {
+        return Ok(None);
+    }
+    Ok(stored_login()?.map(|(login, _)| ApiCredential::from_login(login)))
+}
+
+/// GETs `path` from Vercel's API at `base` with `credential`, and once more
+/// with a fresh access token when Vercel turns down a browser login's.
+pub(crate) async fn get_json_with(
+    base: &str,
+    path: &str,
+    credential: &ApiCredential,
+) -> Result<serde_json::Value, ApiError> {
+    let bearer = credential.bearer().await?;
+    match get_json_answer(base, path, &bearer).await? {
+        Answer::Rejected(refusal) => match credential.refresh_after_rejection(&bearer).await? {
+            Some(fresh) => match get_json_answer(base, path, &fresh).await? {
+                Answer::Rejected(refusal) => Err(ApiError::Refused(refusal)),
+                Answer::Done(result) => result,
+            },
+            None => Err(ApiError::Refused(refusal)),
+        },
+        Answer::Done(result) => result,
+    }
+}
+
+/// How a request names the team it acts for: by ID, or by the slug people
+/// know it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TeamSelector<'a> {
+    Id(&'a str),
+    Slug(&'a str),
+}
+
+impl TeamSelector<'_> {
+    fn query(self) -> String {
+        match self {
+            Self::Id(id) => format!("teamId={}", urlencoding::encode(id)),
+            Self::Slug(slug) => format!("slug={}", urlencoding::encode(slug)),
+        }
+    }
+}
+
+/// A project as Vercel's API describes it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Project {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// The ID of the team that owns it.
+    pub(crate) account_id: String,
+}
+
+/// The project `project`, an ID or a name, of `team`.
+pub(crate) async fn project(
+    base: &str,
+    credential: &ApiCredential,
+    project: &str,
+    team: TeamSelector<'_>,
+) -> Result<Project, ApiError> {
+    let path = format!(
+        "/v9/projects/{}?{}",
+        urlencoding::encode(project),
+        team.query()
+    );
+    let answer = get_json_with(base, &path, credential).await?;
+    Ok(Project {
+        id: answer_field(&answer, "id", "project")?,
+        name: answer_field(&answer, "name", "project")?,
+        account_id: answer_field(&answer, "accountId", "project")?,
+    })
+}
+
+/// A custom environment of a project as Vercel's API describes it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CustomEnvironment {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+}
+
+/// The custom environment `environment`, an ID or a name, of the project
+/// `project_id` that `team_id` owns.
+pub(crate) async fn custom_environment(
+    base: &str,
+    credential: &ApiCredential,
+    project_id: &str,
+    environment: &str,
+    team_id: &str,
+) -> Result<CustomEnvironment, ApiError> {
+    let path = format!(
+        "/v9/projects/{}/custom-environments/{}?{}",
+        urlencoding::encode(project_id),
+        urlencoding::encode(environment),
+        TeamSelector::Id(team_id).query()
+    );
+    let answer = get_json_with(base, &path, credential).await?;
+    Ok(CustomEnvironment {
+        id: answer_field(&answer, "id", "custom environment")?,
+        slug: answer_field(&answer, "slug", "custom environment")?,
+    })
+}
+
+fn answer_field(answer: &serde_json::Value, field: &str, what: &str) -> Result<String, ApiError> {
+    answer[field]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| ApiError::Refused(format!("Vercel's answer for the {what} has no {field}")))
+}
+
+/// Vercel's answer to one request: a bearer it rejected, which a fresh one
+/// may fix, or what the request comes to.
+enum Answer {
+    Rejected(String),
+    Done(Result<serde_json::Value, ApiError>),
+}
+
+async fn get_json_answer(base: &str, path: &str, token: &str) -> Result<Answer, ApiError> {
+    let (status, json) = get_json_status(base, path, token).await?;
+    if status.is_success() {
+        return Ok(Answer::Done(Ok(json)));
+    }
+    let refusal = refusal(status, &json);
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || json["error"]["invalidToken"].as_bool() == Some(true)
+    {
+        return Ok(Answer::Rejected(refusal));
+    }
+    Ok(Answer::Done(Err(
+        if status == reqwest::StatusCode::NOT_FOUND {
+            ApiError::NotFound(refusal)
+        } else {
+            ApiError::Refused(refusal)
+        },
+    )))
 }
 
 /// Asks Vercel about `token`, as `lpm login --vercel` does before it stores
@@ -277,6 +479,18 @@ async fn scoped_team_outside_the_list(base: &str, token: &str, id: String) -> Te
 }
 
 async fn get_json(base: &str, path: &str, token: &str) -> Result<serde_json::Value, ApiError> {
+    let (status, json) = get_json_status(base, path, token).await?;
+    if status.is_success() {
+        return Ok(json);
+    }
+    Err(ApiError::Refused(refusal(status, &json)))
+}
+
+async fn get_json_status(
+    base: &str,
+    path: &str,
+    token: &str,
+) -> Result<(reqwest::StatusCode, serde_json::Value), ApiError> {
     let response = client()
         .map_err(ApiError::Unreachable)?
         .get(format!("{base}{path}"))
@@ -291,11 +505,7 @@ async fn get_json(base: &str, path: &str, token: &str) -> Result<serde_json::Val
         })?;
     let status = response.status();
     let body = read_capped(response).await.map_err(ApiError::Unreachable)?;
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    if status.is_success() {
-        return Ok(json);
-    }
-    Err(ApiError::Refused(refusal(status, &json)))
+    Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
 }
 
 /// Vercel's reason for refusing a request, from `{"error": {"message",
@@ -480,6 +690,270 @@ mod tests {
                 slug: "saml".into()
             })
         );
+    }
+
+    /// An LPM home of its own, with file-backed credentials, and `VERCEL_TOKEN`
+    /// set to `token` or unset.
+    fn isolated_home(token: Option<&str>) -> (crate::test_env::ScopedEnv, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+            (TOKEN_ENV, token.map(Into::into)),
+        ]);
+        (env, home)
+    }
+
+    fn fresh_until() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600
+    }
+
+    fn token_of(credential: Option<ApiCredential>) -> Option<String> {
+        match credential {
+            Some(ApiCredential::Token(token)) => Some(token),
+            Some(ApiCredential::BrowserLogin(_)) => Some("browser login".into()),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn vercel_token_comes_before_the_stored_login_for_any_api() {
+        let (_env, _home) = isolated_home(Some(" vcp_env "));
+        store_login(&StoredLogin::Token {
+            token: "vcp_stored".into(),
+            account: Account {
+                username: "ada".into(),
+                team: None,
+            },
+        })
+        .unwrap();
+
+        assert_eq!(
+            token_of(api_credential(API).unwrap()).as_deref(),
+            Some("vcp_env")
+        );
+        assert_eq!(
+            token_of(api_credential("http://127.0.0.1:9").unwrap()).as_deref(),
+            Some("vcp_env")
+        );
+    }
+
+    #[test]
+    fn a_stored_login_goes_only_to_vercel_s_own_api() {
+        let (_env, _home) = isolated_home(None);
+        store_login(&StoredLogin::Token {
+            token: "vcp_stored".into(),
+            account: Account {
+                username: "ada".into(),
+                team: None,
+            },
+        })
+        .unwrap();
+
+        assert_eq!(
+            token_of(api_credential(API).unwrap()).as_deref(),
+            Some("vcp_stored")
+        );
+        assert_eq!(
+            token_of(api_credential("http://127.0.0.1:9").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_vercel_token_a_header_cant_carry_is_refused() {
+        let (_env, _home) = isolated_home(Some("vcp_a\u{7}b"));
+
+        let error = api_credential(API).err().unwrap();
+
+        assert!(error.contains(TOKEN_ENV), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_project_is_looked_up_for_the_team_its_slug_or_id_names() {
+        let server = wiremock::MockServer::start().await;
+        for (query, value) in [("slug", "acme"), ("teamId", "team_1")] {
+            wiremock::Mock::given(wiremock::matchers::path("/v9/projects/web"))
+                .and(wiremock::matchers::query_param(query, value))
+                .and(wiremock::matchers::header(
+                    "authorization",
+                    "Bearer vcp_token",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "id": "prj_1", "name": "web", "accountId": "team_1" }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let credential = ApiCredential::Token("vcp_token".into());
+
+        for team in [TeamSelector::Slug("acme"), TeamSelector::Id("team_1")] {
+            assert_eq!(
+                project(&server.uri(), &credential, "web", team)
+                    .await
+                    .unwrap(),
+                Project {
+                    id: "prj_1".into(),
+                    name: "web".into(),
+                    account_id: "team_1".into(),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_custom_environment_is_looked_up_by_name_under_its_project_and_team() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/v9/projects/prj_1/custom-environments/staging",
+        ))
+        .and(wiremock::matchers::query_param("teamId", "team_1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "id": "env_9", "slug": "staging" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+        let environment = custom_environment(
+            &server.uri(),
+            &ApiCredential::Token("vcp_token".into()),
+            "prj_1",
+            "staging",
+            "team_1",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            environment,
+            CustomEnvironment {
+                id: "env_9".into(),
+                slug: "staging".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_vercel_doesnt_have_is_not_found_rather_than_refused() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(
+                serde_json::json!({ "error": { "code": "not_found", "message": "Project not found" } }),
+            ))
+            .mount(&server)
+            .await;
+
+        let error = project(
+            &server.uri(),
+            &ApiCredential::Token("vcp_token".into()),
+            "web",
+            TeamSelector::Slug("acme"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ApiError::NotFound("HTTP 404: Project not found".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_vercel_turns_down_is_reported_after_one_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": { "code": "forbidden", "message": "Not authorized", "invalidToken": true }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = project(
+            &server.uri(),
+            &ApiCredential::Token("vcp_revoked".into()),
+            "web",
+            TeamSelector::Slug("acme"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ApiError::Refused("the token isn't valid or has expired".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_login_vercel_turns_down_is_refreshed_and_the_request_sent_again() {
+        let (_env, _home) = isolated_home(None);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/v9/projects/web"))
+            .and(wiremock::matchers::header("authorization", "Bearer vca_old"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": { "code": "forbidden", "message": "Not authorized", "invalidToken": true }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/v9/projects/web"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer vca_new",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "prj_1", "name": "web", "accountId": "team_1" }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "vca_new",
+                    "refresh_token": "vcr_new",
+                    "expires_in": 3600,
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let expires_at = fresh_until();
+        store_login(&StoredLogin::Oauth {
+            access_token: "vca_old".into(),
+            expires_at,
+            refresh_token: "vcr_old".into(),
+            client_id: "cl_test".into(),
+            account: Account {
+                username: "ada".into(),
+                team: None,
+            },
+        })
+        .unwrap();
+        let credential = ApiCredential::BrowserLogin(oauth::OauthSession::new(
+            server.uri(),
+            "vca_old".into(),
+            expires_at,
+        ));
+
+        let found = project(
+            &server.uri(),
+            &credential,
+            "web",
+            TeamSelector::Slug("acme"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found.id, "prj_1");
+        server.verify().await;
     }
 
     #[tokio::test]

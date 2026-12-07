@@ -1,7 +1,67 @@
 mod organization;
+mod vercel;
 
 use super::github::{github_api_url, validate_repository, validate_repository_id};
 use super::prelude::*;
+
+/// The CI provider whose identity tokens a policy accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OidcProvider {
+    Github,
+    Gitlab,
+    Vercel,
+}
+
+impl OidcProvider {
+    fn parse(value: &str) -> Result<Self, LpmError> {
+        match value {
+            "github" => Ok(Self::Github),
+            "gitlab" => Ok(Self::Gitlab),
+            "vercel" => Ok(Self::Vercel),
+            unknown => Err(LpmError::Env(format!(
+                "unsupported OIDC provider '{unknown}'; available providers: github, gitlab, vercel"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+            Self::Vercel => "vercel",
+        }
+    }
+}
+
+/// What a policy lets in, by the IDs its subject binds.
+enum PolicyIdentity {
+    Github {
+        full_name: String,
+        repository_id: String,
+    },
+    Gitlab {
+        project_id: String,
+    },
+    Vercel(vercel::Target),
+}
+
+impl PolicyIdentity {
+    fn subject(&self) -> String {
+        match self {
+            Self::Github { full_name, .. } => format!("repo:{full_name}"),
+            Self::Gitlab { project_id } => format!("project:{project_id}"),
+            Self::Vercel(target) => target.subject(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Github { full_name, .. } => format!("repository {full_name}"),
+            Self::Gitlab { project_id } => format!("project ID {project_id}"),
+            Self::Vercel(target) => target.describe(),
+        }
+    }
+}
 
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_OIDC_USER_AGENT: &str = "lpm-env-oidc";
@@ -110,7 +170,8 @@ pub(super) async fn vars_oidc(
         return Err(LpmError::Env(
             "usage: lpm env oidc allow --allow-server-decryption --provider=github --repo=<owner/repo> \
              --workflow=.github/workflows/<file>.yml --branch=<branch> --env=<env> \
-             [--events=push,workflow_dispatch] [--allow-forks]"
+             [--events=push,workflow_dispatch] [--allow-forks]. Run `lpm env oidc allow --help` \
+             for GitLab and Vercel policies"
                 .into(),
         ));
     }
@@ -147,13 +208,19 @@ fn print_oidc_allow_help() {
 
   lpm env oidc allow --allow-server-decryption --provider=gitlab --project-id=<numeric-project-id> --branch=<list> --env=<list>
 
+  lpm env oidc allow --allow-server-decryption --provider=vercel --team=<slug> | --team-id=<team_…> --project=<name> | --project-id=<prj_…> [--vercel-env=production|preview|<custom environment>] [--allow-preview] --env=<list>
+
 The CLI looks up the immutable ID for a public GitHub repository. For a private repository, set GITHUB_TOKEN or GH_TOKEN, or pass --repository-id.
+
+A Vercel policy names one deployment environment of one project: production builds by default, preview builds with --vercel-env=preview and --allow-preview, or a custom environment by its name or env_ ID. The CLI looks up team, project and custom environment names with the login from `lpm login --vercel`, or VERCEL_TOKEN. Pass --team-id and --project-id to skip the lookup. Every push to any branch builds a preview, and so does an approved pull request from a fork.
 
 All projects require --allow-server-decryption. Personal projects share an independent project key. Run `lpm env oidc disable` to rotate that key and revoke CI access. For organization projects, add --org=<slug>. An owner or admin must first share or pull the project. The server receives only this project's current content key. Key rotation disables CI access until you enable it again. Use `lpm env oidc disable --org=<slug>` to disable decryption and revoke CI credentials.
 
 Adding or changing an organization project's policy asks you to confirm it's you, so run it in an interactive terminal. Running it again with the policy the project already has asks for nothing.
 
-This command replaces the policy's complete allowlists. Run `lpm env oidc list` first, then supply every branch, environment, workflow, and event that should remain allowed."#
+This command replaces the policy's complete allowlists. Run `lpm env oidc list` first, then supply every branch, environment, workflow, and event that should remain allowed.
+
+A paused policy, which an account recovery leaves behind, resumes when you run this command again with the same settings."#
     );
 }
 
@@ -164,11 +231,13 @@ pub(super) async fn vars_oidc_allow(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let mut provider = "github";
+    let mut provider = OidcProvider::Github;
     let mut repo: Option<&str> = None;
     let mut repository_id: Option<&str> = None;
     let mut project_id: Option<&str> = None;
+    let mut vercel_flags = vercel::Flags::default();
     let mut branches: Vec<String> = vec!["main".to_string()];
+    let mut branches_supplied = false;
     let mut envs: Vec<String> = Vec::new();
     let mut workflows: Vec<String> = Vec::new();
     let mut events: Vec<String> = Vec::new();
@@ -186,15 +255,26 @@ pub(super) async fn vars_oidc_allow(
         } else if *arg == "--allow-server-decryption" {
             allow_server_decryption = true;
         } else if let Some(v) = arg.strip_prefix("--provider=") {
-            provider = v;
+            provider = OidcProvider::parse(v)?;
         } else if let Some(v) = arg.strip_prefix("--repo=") {
             repo = Some(v);
         } else if let Some(v) = arg.strip_prefix("--repository-id=") {
             repository_id = Some(v);
         } else if let Some(v) = arg.strip_prefix("--project-id=") {
             project_id = Some(v);
+        } else if let Some(v) = arg.strip_prefix("--team=") {
+            vercel_flags.team = Some(v);
+        } else if let Some(v) = arg.strip_prefix("--team-id=") {
+            vercel_flags.team_id = Some(v);
+        } else if let Some(v) = arg.strip_prefix("--project=") {
+            vercel_flags.project = Some(v);
+        } else if let Some(v) = arg.strip_prefix("--vercel-env=") {
+            vercel_flags.environment = Some(v);
+        } else if *arg == "--allow-preview" {
+            vercel_flags.allow_preview = true;
         } else if let Some(v) = arg.strip_prefix("--branch=") {
             branches = v.split(',').map(|s| s.trim().to_string()).collect();
+            branches_supplied = true;
         } else if let Some(v) = arg.strip_prefix("--env=") {
             envs = v.split(',').map(|s| s.trim().to_string()).collect();
         } else if let Some(v) = arg.strip_prefix("--workflow=") {
@@ -221,11 +301,26 @@ pub(super) async fn vars_oidc_allow(
         ));
     }
 
-    let (subject, identity_label, repository_id) = match provider {
-        "github" => {
+    if provider != OidcProvider::Vercel {
+        let vercel_only = vercel_flags.vercel_only();
+        if !vercel_only.is_empty() {
+            return Err(LpmError::Env(format!(
+                "{} {} only to Vercel OIDC policies (--provider=vercel)",
+                vercel_only.join(", "),
+                if vercel_only.len() == 1 {
+                    "applies"
+                } else {
+                    "apply"
+                },
+            )));
+        }
+    }
+
+    let identity = match provider {
+        OidcProvider::Github => {
             if project_id.is_some() {
                 return Err(LpmError::Env(
-                    "--project-id applies only to GitLab OIDC policies".into(),
+                    "--project-id applies only to GitLab and Vercel OIDC policies".into(),
                 ));
             }
             let repo = repo.ok_or_else(|| {
@@ -258,14 +353,13 @@ pub(super) async fn vars_oidc_allow(
             if !events_supplied {
                 events.push("push".to_string());
             }
-            let identity = resolve_github_repository_identity(repo, repository_id).await?;
-            (
-                format!("repo:{}", identity.full_name),
-                format!("repository {}", identity.full_name),
-                Some(identity.id),
-            )
+            let repository = resolve_github_repository_identity(repo, repository_id).await?;
+            PolicyIdentity::Github {
+                full_name: repository.full_name,
+                repository_id: repository.id,
+            }
         }
-        "gitlab" => {
+        OidcProvider::Gitlab => {
             if repo.is_some()
                 || repository_id.is_some()
                 || !workflows.is_empty()
@@ -292,18 +386,44 @@ pub(super) async fn vars_oidc_allow(
                     "--project-id must be a positive numeric GitLab project ID".into(),
                 ));
             }
-            (
-                format!("project:{project_id}"),
-                format!("project ID {project_id}"),
-                None,
-            )
+            PolicyIdentity::Gitlab {
+                project_id: project_id.to_owned(),
+            }
         }
-        unknown => {
-            return Err(LpmError::Env(format!(
-                "unsupported OIDC provider '{unknown}'; available providers: github, gitlab"
-            )));
+        OidcProvider::Vercel => {
+            let refused: Vec<&str> = [
+                (repo.is_some(), "--repo"),
+                (repository_id.is_some(), "--repository-id"),
+                (!workflows.is_empty(), "--workflow"),
+                (branches_supplied, "--branch"),
+                (events_supplied, "--events"),
+                (allow_forks, "--allow-forks"),
+            ]
+            .into_iter()
+            .filter_map(|(given, flag)| given.then_some(flag))
+            .collect();
+            if !refused.is_empty() {
+                return Err(LpmError::Env(format!(
+                    "Vercel OIDC policies do not accept {}: a Vercel build token names no \
+                     repository, branch, workflow or event, so a policy names one deployment \
+                     environment (--vercel-env) of one project instead",
+                    refused.join(", ")
+                )));
+            }
+            vercel_flags.project_id = project_id;
+            let request = vercel::Request::from_flags(&vercel_flags)?;
+            let target = vercel::resolve(request, json_output).await?;
+            if !target.checked && !json_output {
+                output::warn(
+                    "LPM didn't check these IDs with Vercel; a policy with a wrong ID matches no build",
+                );
+            }
+            branches.clear();
+            allow_forks = target.allows_preview();
+            PolicyIdentity::Vercel(target)
         }
     };
+    let identity_label = identity.label();
 
     if !envs.is_empty() {
         let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
@@ -354,8 +474,8 @@ pub(super) async fn vars_oidc_allow(
         .to_owned();
     let mut policy_body = serde_json::json!({
         "vaultId": vault_id,
-        "provider": provider,
-        "subject": subject,
+        "provider": provider.as_str(),
+        "subject": identity.subject(),
         "allowedBranches": branches,
         "allowedEnvironments": envs,
         "allowedWorkflows": workflows,
@@ -366,7 +486,7 @@ pub(super) async fn vars_oidc_allow(
     if let Some(org) = org {
         policy_body["org"] = serde_json::Value::String(org.to_owned());
     }
-    if let Some(repository_id) = &repository_id {
+    if let PolicyIdentity::Github { repository_id, .. } = &identity {
         policy_body["repositoryId"] = serde_json::Value::String(repository_id.clone());
     }
     let approval_policy = policy_for_approval(&policy_body);
@@ -434,20 +554,31 @@ pub(super) async fn vars_oidc_allow(
         ("Organization", org.unwrap_or_default().to_string()),
         ("Env project", vault_id.clone()),
     ];
-    if provider == "github" {
-        access.push((
-            "Repository",
-            match &repository_id {
-                Some(id) => format!("github {identity_label} (ID {id})"),
-                None => format!("github {identity_label}"),
-            },
-        ));
-    } else {
-        access.push(("GitLab project", identity_label.clone()));
+    match &identity {
+        PolicyIdentity::Github { repository_id, .. } => {
+            access.push((
+                "Repository",
+                format!("github {identity_label} (ID {repository_id})"),
+            ));
+            access.push(("Branches", branches.join(", ")));
+        }
+        PolicyIdentity::Gitlab { .. } => {
+            access.push(("GitLab project", identity_label.clone()));
+            access.push(("Branches", branches.join(", ")));
+        }
+        PolicyIdentity::Vercel(target) => {
+            access.push(("Vercel team", target.team()));
+            access.push(("Vercel project", target.project()));
+            access.push(("Vercel builds", target.environment.builds()));
+        }
     }
-    access.push(("Branches", branches.join(", ")));
     access.push(("Environments", envs.join(", ")));
-    if provider == "github" {
+    if let PolicyIdentity::Vercel(target) = &identity
+        && target.allows_preview()
+    {
+        access.push(("Preview builds", vercel::PREVIEW_BUILDS_WARNING.to_string()));
+    }
+    if provider == OidcProvider::Github {
         let forks = if allow_forks {
             "allowed"
         } else {
@@ -481,33 +612,49 @@ pub(super) async fn vars_oidc_allow(
         );
     } else {
         let environment_label = envs.join(", ");
-        if provider == "gitlab" {
-            output::success_line(install_ui::terminal_line!(
-                "OIDC policy set: gitlab {} on branches [{}] for envs [{}]",
-                install_ui::bold(&identity_label),
-                branches.join(", "),
-                environment_label,
-            ));
-        } else {
-            output::success_line(install_ui::terminal_line!(
-                "OIDC policy set: github {} on branches [{}] for envs [{}] via workflows [{}] events [{}]",
-                install_ui::bold(&identity_label),
-                branches.join(", "),
-                environment_label,
-                workflows.join(", "),
-                events.join(", "),
-            ));
+        match &identity {
+            PolicyIdentity::Vercel(target) => {
+                output::success_line(install_ui::terminal_line!(
+                    "OIDC policy set: vercel {} for {} with envs [{}]",
+                    install_ui::bold(&identity_label),
+                    target.environment.builds(),
+                    environment_label,
+                ));
+                if target.allows_preview() {
+                    output::warn(vercel::PREVIEW_BUILDS_WARNING);
+                }
+            }
+            PolicyIdentity::Gitlab { .. } => {
+                output::success_line(install_ui::terminal_line!(
+                    "OIDC policy set: gitlab {} on branches [{}] for envs [{}]",
+                    install_ui::bold(&identity_label),
+                    branches.join(", "),
+                    environment_label,
+                ));
+            }
+            PolicyIdentity::Github { .. } => {
+                output::success_line(install_ui::terminal_line!(
+                    "OIDC policy set: github {} on branches [{}] for envs [{}] via workflows [{}] events [{}]",
+                    install_ui::bold(&identity_label),
+                    branches.join(", "),
+                    environment_label,
+                    workflows.join(", "),
+                    events.join(", "),
+                ));
+            }
         }
         output::info("CI escrow enabled — secrets will be decrypted server-side for OIDC pulls");
         output::info(&format!("policy ID: {policy_id}"));
-        if provider == "gitlab" {
-            output::info(&format!(
+        match &identity {
+            PolicyIdentity::Vercel(target) => {
+                output::info(&target.policy_id_instruction(OIDC_POLICY_ID_ENV, &policy_id));
+            }
+            PolicyIdentity::Gitlab { .. } => output::info(&format!(
                 "Store {OIDC_POLICY_ID_ENV}={policy_id} as a GitLab CI/CD variable. Mark it protected only when every allowed ref is protected."
-            ));
-        } else {
-            output::info(&format!(
+            )),
+            PolicyIdentity::Github { .. } => output::info(&format!(
                 "Store {OIDC_POLICY_ID_ENV}={policy_id} as a GitHub Actions repository variable before running `lpm env pull --oidc`."
-            ));
+            )),
         }
     }
 
@@ -868,24 +1015,37 @@ pub(super) async fn vars_oidc_list(
     for (policy, policy_id) in policies.iter().zip(&policy_ids) {
         let provider = policy["provider"].as_str().unwrap_or("?");
         let subject = policy["subject"].as_str().unwrap_or("?");
+        let envs = render_strings(&policy["allowedEnvironments"]);
+        let ee = if envs.is_empty() { "-" } else { &envs };
+        let status = listed_status(policy);
+        if provider == "vercel" {
+            let (identity, builds) = vercel::listed(subject, policy["subjectLabel"].as_str())
+                .unwrap_or_else(|| (format!("{subject} (unrecognized subject)"), "-".to_string()));
+            println!(
+                "{}",
+                install_ui::terminal_line!(
+                    "  {} {}\n      policy ID: {}\n      status:    {}\n      builds:    {}\n      envs:      [{}]",
+                    install_ui::bold(provider),
+                    identity,
+                    policy_id,
+                    status,
+                    builds,
+                    ee,
+                )
+            );
+            continue;
+        }
         let identity = match (provider, policy["repositoryId"].as_str()) {
             ("github", Some(id)) => format!("{subject} (repository ID {id})"),
             ("github", None) => format!("{subject} (repository ID missing, update required)"),
             _ => subject.to_string(),
         };
         let branches = render_strings(&policy["allowedBranches"]);
-        let envs = render_strings(&policy["allowedEnvironments"]);
         let workflows = render_strings(&policy["allowedWorkflows"]);
         let events = render_strings(&policy["allowedEvents"]);
         let forks = policy["allowForks"].as_bool().unwrap_or(false);
-        let status = if policy["disabledAt"].is_null() {
-            "active"
-        } else {
-            "disabled"
-        };
 
         let bb = if branches.is_empty() { "-" } else { &branches };
-        let ee = if envs.is_empty() { "-" } else { &envs };
         let ww = if workflows.is_empty() {
             "-"
         } else {
@@ -915,6 +1075,18 @@ pub(super) async fn vars_oidc_list(
     println!();
 
     Ok(())
+}
+
+/// A listed policy's status. A policy an account recovery paused keeps its
+/// settings, and running `allow` with them again resumes it.
+fn listed_status(policy: &serde_json::Value) -> &'static str {
+    if policy["disabledAt"].is_null() {
+        "active"
+    } else if policy["disabledReason"].as_str() == Some("account_recovery") {
+        "paused by an account recovery; run `lpm env oidc allow` with the same settings to resume it"
+    } else {
+        "disabled"
+    }
 }
 
 fn policy_id_from_response_for_list(policy: &serde_json::Value) -> Result<String, LpmError> {
