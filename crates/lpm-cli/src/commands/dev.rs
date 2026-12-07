@@ -7031,10 +7031,11 @@ mod tests {
         // With the shim format and store key schema this release links with,
         // as the install writes them.
         let file = format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
-            lpm_security::INSTALL_SCRIPT_RULES
+            lpm_security::INSTALL_SCRIPT_RULES,
+            crate::install_state::WORKSPACE_LINK_LAYOUT
         );
         fs::write(dir.path().join(".lpm/install-hash"), file).unwrap();
 

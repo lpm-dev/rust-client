@@ -1819,7 +1819,8 @@ fn root_workspace_install_packages(
     let mut deps = super::manifest_install_deps(package);
     let optional_names = package.optional_dependencies.keys().cloned().collect();
     let context =
-        super::prepare_workspace_install_context(root_dir, package, &mut deps, true, true).ok()?;
+        super::prepare_workspace_install_context(root_dir, package, &mut deps, true, false, true)
+            .ok()?;
     super::pre_resolve_v2_direct_workspace_member_deps(
         root_dir,
         &mut deps,

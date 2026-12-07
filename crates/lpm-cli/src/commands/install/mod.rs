@@ -1724,6 +1724,7 @@ async fn run_with_options_under_store_lock(
         workspace,
         mut workspace_member_deps,
         direct_workspace_member_deps,
+        own_workspace_peer_links,
         all_workspace_members,
         mut catalog_resolutions,
     } = prepare_workspace_install_context(
@@ -1731,6 +1732,7 @@ async fn run_with_options_under_store_lock(
         &pkg,
         &mut deps,
         requested_v2_mode,
+        auto_install_peers,
         json_output,
     )?;
     reject_remote_tarball_url_deps_with_policy_extensions(&policy_extension_configs, &deps)?;
@@ -1819,7 +1821,7 @@ async fn run_with_options_under_store_lock(
         }
     }
 
-    if deps.is_empty() && workspace_member_deps.is_empty() {
+    if deps.is_empty() && workspace_member_deps.is_empty() && own_workspace_peer_links.is_empty() {
         if let Some(key) = current_patches.keys().min() {
             return Err(LpmError::NotFound(format!(
                 "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
@@ -1916,6 +1918,7 @@ async fn run_with_options_under_store_lock(
     if requested_v2_mode {
         workspace_member_deps.retain(WorkspaceMemberLink::needs_publish_projection_link);
     }
+    merge_workspace_member_links(&mut workspace_member_deps, own_workspace_peer_links);
 
     let resolver_excludes = minimum_release_age_exclude.iter().cloned();
     let release_age_reference_unix = workspace_resolution::release_age_reference_unix();

@@ -3836,11 +3836,9 @@ fn recursive_install_stays_up_to_date_after_member_and_root_script_edits() {
     }
 }
 
-#[tokio::test]
-async fn recursive_install_leaves_the_root_node_modules_to_the_root_target() {
-    let mock = MockRegistry::start().await;
+async fn mount_peer_workspace(mock: &MockRegistry) -> TempProject {
     mount_registry_packages(
-        &mock,
+        mock,
         &[
             ("root-one", "1.0.0"),
             ("root-two", "1.0.0"),
@@ -3849,69 +3847,137 @@ async fn recursive_install_leaves_the_root_node_modules_to_the_root_target() {
         ],
     )
     .await;
+    // The root has the most packages, so a replay at one target at a time
+    // installs it first and every member links after its reconcile.
     let project = TempProject::empty(
         r#"{
-  "name": "root-owned-node-modules",
+  "name": "peer-workspace",
   "version": "1.0.0",
   "private": true,
   "workspaces": ["packages/*"],
   "dependencies": {
+    "@fixture/config": "workspace:*",
     "root-one": "1.0.0",
     "root-two": "1.0.0",
     "root-three": "1.0.0"
   }
 }"#,
     );
-    project.write_file(
-        "packages/app/package.json",
-        r#"{
-  "name": "@fixture/app",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "@fixture/core": "workspace:*",
-    "app-only": "1.0.0"
-  }
-}"#,
-    );
+    for (dir, value) in [("config", "config"), ("tokens", "tokens")] {
+        project.write_file(
+            &format!("packages/{dir}/package.json"),
+            &format!(r#"{{ "name": "@fixture/{dir}", "version": "1.0.0" }}"#),
+        );
+        project.write_file(
+            &format!("packages/{dir}/index.js"),
+            &format!("module.exports = '{value}';\n"),
+        );
+    }
     project.write_file(
         "packages/core/package.json",
         r#"{
   "name": "@fixture/core",
   "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "@fixture/tokens": "workspace:*"
-  }
+  "peerDependencies": { "@fixture/tokens": "workspace:*" }
 }"#,
     );
     project.write_file(
-        "packages/tokens/package.json",
+        "packages/core/index.js",
+        "module.exports = 'core+' + require('@fixture/tokens');\n",
+    );
+    project.write_file(
+        "packages/library/package.json",
         r#"{
-  "name": "@fixture/tokens",
+  "name": "@fixture/library",
   "version": "1.0.0",
-  "private": true
+  "publishConfig": { "directory": "build" },
+  "peerDependencies": { "@fixture/core": "workspace:*" }
 }"#,
     );
-    let targets = ["", "packages/app", "packages/core", "packages/tokens"];
-    let root_scope = project.path().join("node_modules/@fixture");
-    let assert_layout = |context: &str| {
-        assert!(
-            !root_scope.exists(),
-            "{context}: members link their transitive workspace dependencies into their own \
-             node_modules only, leaving the root's to the root target",
-        );
-        for link in [
-            "packages/app/node_modules/@fixture/core",
-            "packages/app/node_modules/@fixture/tokens",
-            "packages/core/node_modules/@fixture/tokens",
-        ] {
-            assert!(
-                project.path().join(link).join("package.json").is_file(),
-                "{context}: {link} must resolve",
-            );
-        }
-    };
+    project.write_file(
+        "packages/library/build/index.js",
+        "module.exports = 'library+' + require('@fixture/core');\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": {
+    "@fixture/core": "workspace:*",
+    "@fixture/library": "workspace:*",
+    "@fixture/tokens": "workspace:*",
+    "app-only": "1.0.0"
+  }
+}"#,
+    );
+    project
+}
+
+const PEER_WORKSPACE_TARGETS: &[&str] = &[
+    "",
+    "packages/app",
+    "packages/config",
+    "packages/core",
+    "packages/library",
+    "packages/tokens",
+];
+
+fn node_require(project: &TempProject, dir: &str, specifier: &str) -> String {
+    let output = std::process::Command::new("node")
+        .current_dir(project.path().join(dir))
+        .arg("-e")
+        .arg(format!("process.stdout.write(require('{specifier}'))"))
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "require('{specifier}') from {dir:?} failed\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn scope_entries(dir: &std::path::Path) -> Vec<String> {
+    let mut entries: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort();
+    entries
+}
+
+fn assert_peer_workspace_layout(project: &TempProject, context: &str) {
+    assert_eq!(
+        scope_entries(&project.path().join("node_modules/@fixture")),
+        ["config"],
+        "{context}: the root's node_modules holds the root's own links and no member's",
+    );
+    assert_eq!(
+        node_require(project, "packages/core", "@fixture/tokens"),
+        "tokens",
+        "{context}: a member resolves its own workspace peer",
+    );
+    assert_eq!(
+        node_require(project, "packages/app", "@fixture/core"),
+        "core+tokens",
+        "{context}",
+    );
+    assert_eq!(
+        node_require(project, "packages/app", "@fixture/library"),
+        "library+core+tokens",
+        "{context}: a publish directory finds its peer from its real path",
+    );
+}
+
+#[tokio::test]
+async fn workspace_members_resolve_their_own_workspace_peers_and_leave_the_root_to_the_root() {
+    let mock = MockRegistry::start().await;
+    let project = mount_peer_workspace(&mock).await;
 
     let fresh = lpm_with_registry(&project, &mock.url())
         .arg("install")
@@ -3920,21 +3986,117 @@ async fn recursive_install_leaves_the_root_node_modules_to_the_root_target() {
         .output()
         .expect("run fresh recursive install");
     assert_install_succeeded(&fresh, "fresh recursive install should succeed");
-    assert_layout("fresh recursive install");
+    assert_peer_workspace_layout(&project, "fresh recursive install");
 
-    // One target at a time, the root installs first: it has the most packages.
-    for concurrency in ["1", "4"] {
-        remove_installed_trees(&project, &targets);
+    for (label, extra) in [
+        ("replay, one target at a time", &["--recursive"][..]),
+        ("replay, four targets at once", &["--recursive"][..]),
+        ("offline replay", &["--recursive", "--offline"][..]),
+    ] {
+        remove_installed_trees(&project, PEER_WORKSPACE_TARGETS);
+        let concurrency = if label.contains("one target") {
+            "1"
+        } else {
+            "4"
+        };
         let replay = lpm_with_registry(&project, &mock.url())
             .env("LPM_WORKSPACE_CONCURRENCY", concurrency)
+            .arg("install")
+            .args(extra)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run recursive lockfile replay");
+        assert_install_succeeded(&replay, label);
+        assert_peer_workspace_layout(&project, label);
+    }
+}
+
+#[tokio::test]
+async fn member_and_filtered_installs_leave_the_workspace_root_node_modules_alone() {
+    let mock = MockRegistry::start().await;
+    let project = mount_peer_workspace(&mock).await;
+    let root_node_modules = project.path().join("node_modules");
+
+    let member = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/core"))
+        .arg("install")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run member install");
+    assert_install_succeeded(&member, "a member's own install should succeed");
+    assert!(
+        !root_node_modules.exists(),
+        "a member's own install writes nothing into the workspace root",
+    );
+    assert_eq!(
+        node_require(&project, "packages/core", "@fixture/tokens"),
+        "tokens"
+    );
+
+    let filtered = lpm_with_registry(&project, &mock.url())
+        .arg("install")
+        .arg("--recursive")
+        .args(["--filter", "@fixture/app"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run filtered recursive install");
+    assert_install_succeeded(&filtered, "a filtered recursive install should succeed");
+    assert!(
+        !root_node_modules.exists(),
+        "a filtered recursive install leaves the excluded root alone",
+    );
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/library"),
+        "library+core+tokens",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_up_to_date_workspace_linked_under_the_earlier_layout_is_relinked_once() {
+    let mock = MockRegistry::start().await;
+    let project = mount_peer_workspace(&mock).await;
+    let install = || {
+        let output = lpm_with_registry(&project, &mock.url())
             .arg("install")
             .arg("--recursive")
             .args(INSTALL_FLAGS)
             .output()
-            .expect("run recursive lockfile replay");
-        assert_install_succeeded(&replay, "recursive lockfile replay should succeed");
-        assert_layout(&format!("replay with {concurrency} targets at once"));
+            .expect("run recursive install");
+        assert_install_succeeded(&output, "recursive install should succeed");
+    };
+    install();
+
+    // What an earlier release left behind: member links in the root's
+    // node_modules, one of them over a link the root declares, and install
+    // records that don't name the workspace link layout.
+    let root_scope = project.path().join("node_modules/@fixture");
+    std::fs::remove_file(root_scope.join("config")).unwrap();
+    std::os::unix::fs::symlink("../../packages/tokens", root_scope.join("config")).unwrap();
+    std::os::unix::fs::symlink("../../packages/core", root_scope.join("core")).unwrap();
+    for target in PEER_WORKSPACE_TARGETS {
+        let hash_file = project.path().join(target).join(".lpm/install-hash");
+        let recorded = std::fs::read_to_string(&hash_file).unwrap();
+        let earlier: String = recorded
+            .lines()
+            .filter(|line| !line.starts_with("w:"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&hash_file, earlier).unwrap();
     }
+    let sync_noop = project.path().join(".lpm/workspace-sync-noop.json");
+    if let Ok(raw) = std::fs::read(&sync_noop) {
+        let mut state: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        state
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_link_layout");
+        std::fs::write(&sync_noop, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    install();
+    assert_peer_workspace_layout(&project, "after relinking an earlier layout");
+    assert_eq!(node_require(&project, "", "@fixture/config"), "config");
 }
 
 fn remove_installed_trees(project: &TempProject, targets: &[&str]) {

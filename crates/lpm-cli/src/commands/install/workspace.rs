@@ -51,6 +51,7 @@ pub(super) struct WorkspaceInstallContext {
     pub(super) workspace: Option<Arc<lpm_workspace::Workspace>>,
     pub(super) workspace_member_deps: Vec<WorkspaceMemberLink>,
     pub(super) direct_workspace_member_deps: Vec<WorkspaceMemberLink>,
+    pub(super) own_workspace_peer_links: Vec<WorkspaceMemberLink>,
     pub(super) all_workspace_members: Vec<WorkspaceMemberLink>,
     pub(super) catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
 }
@@ -60,6 +61,7 @@ pub(super) fn prepare_workspace_install_context(
     pkg: &lpm_workspace::PackageJson,
     deps: &mut HashMap<String, String>,
     requested_v2_mode: bool,
+    auto_install_peers: bool,
     json_output: bool,
 ) -> Result<WorkspaceInstallContext, LpmError> {
     let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
@@ -117,14 +119,58 @@ pub(super) fn prepare_workspace_install_context(
     } else {
         Vec::new()
     };
+    let own_workspace_peer_links = match workspace.as_deref() {
+        Some(workspace) if auto_install_peers => {
+            own_workspace_peer_links(pkg, workspace, &all_workspace_members)?
+        }
+        _ => Vec::new(),
+    };
 
     Ok(WorkspaceInstallContext {
         workspace,
         workspace_member_deps,
         direct_workspace_member_deps,
+        own_workspace_peer_links,
         all_workspace_members,
         catalog_resolutions,
     })
+}
+
+/// The project's own non-optional peers that name a workspace member, by
+/// `workspace:` or by a range the member's version satisfies, and that it
+/// doesn't also declare as a dependency. Its install links them into its
+/// own `node_modules`, as pnpm and Bun install a project's own missing
+/// peers, so its code resolves them whether it runs from the project or is
+/// reached through the project's real path.
+pub(super) fn own_workspace_peer_links(
+    pkg: &lpm_workspace::PackageJson,
+    workspace: &lpm_workspace::Workspace,
+    all_workspace_members: &[WorkspaceMemberLink],
+) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
+    let mut peers: HashMap<String, String> = pkg
+        .peer_dependencies
+        .iter()
+        .filter(|(name, _)| {
+            pkg.name.as_deref() != Some(name.as_str())
+                && !pkg.dependencies.contains_key(*name)
+                && !pkg.dev_dependencies.contains_key(*name)
+                && !pkg.optional_dependencies.contains_key(*name)
+                && !pkg
+                    .peer_dependencies_meta
+                    .get(*name)
+                    .is_some_and(|meta| meta.optional)
+        })
+        .map(|(name, range)| (name.clone(), range.clone()))
+        .collect();
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut links = extract_workspace_protocol_deps(&mut peers, workspace)?;
+    links.extend(extract_matching_workspace_semver_deps(
+        &mut peers,
+        all_workspace_members,
+    ));
+    Ok(links)
 }
 
 fn resolve_install_catalogs(
@@ -1255,31 +1301,13 @@ pub(super) fn filter_optional_workspace_member_links(
     original_len - workspace_member_deps.len()
 }
 
-tokio::task_local! {
-    static ROOT_TARGET_OWNS_ROOT_NODE_MODULES: ();
-}
-
-/// Run a member's install as part of a recursive install that also
-/// installs the workspace root. The root's own install owns the root's
-/// `node_modules` and reconciles away links it doesn't declare, possibly
-/// while the member writes there, so the member links only into its own
-/// `node_modules`, which every member of the install has.
-pub(super) async fn with_root_target_owning_root_node_modules<F: std::future::Future>(
-    future: F,
-) -> F::Output {
-    ROOT_TARGET_OWNS_ROOT_NODE_MODULES.scope((), future).await
-}
-
-fn root_target_owns_root_node_modules() -> bool {
-    ROOT_TARGET_OWNS_ROOT_NODE_MODULES.try_with(|()| ()).is_ok()
-}
-
-/// Symlink workspace member dependencies into `<project_dir>/node_modules/<name>`
-/// and, for a member, into the workspace root's `node_modules` as well, so
-/// code reached through a member's real path still resolves its workspace
-/// siblings. A recursive install that also installs the root leaves the
-/// root's `node_modules` to the root target; see
-/// [`with_root_target_owning_root_node_modules`].
+/// Symlink workspace member dependencies into `<project_dir>/node_modules/<name>`.
+///
+/// A project links only into its own `node_modules`, never into the
+/// workspace root's, which the root's own install owns: a member's own
+/// workspace peers are linked here too (see [`own_workspace_peer_links`]),
+/// so code reached through a member's real path resolves them from the
+/// member itself.
 ///
 /// Called AFTER `link_packages` (or `link_packages_hoisted`) so that the
 /// linker's stale-symlink cleanup pass — which removes any
@@ -1299,31 +1327,16 @@ pub(super) fn link_workspace_members(
         return Ok(0);
     }
 
-    let mut node_modules_roots = vec![project_dir.join("node_modules")];
-    if !root_target_owns_root_node_modules()
-        && let Ok(Some(workspace)) =
-            crate::workspace_discovery_cache::discover_workspace(project_dir)
-        && workspace.root != project_dir
-    {
-        node_modules_roots.push(workspace.root.join("node_modules"));
-    }
-
-    for node_modules in &node_modules_roots {
-        std::fs::create_dir_all(node_modules).map_err(LpmError::Io)?;
-    }
-
-    let mut linked = 0usize;
+    let node_modules = project_dir.join("node_modules");
+    std::fs::create_dir_all(&node_modules).map_err(LpmError::Io)?;
     for member in members {
-        for node_modules in &node_modules_roots {
-            lpm_linker::link_workspace_member(node_modules, &member.link_name, &member.source_dir)
-                .map_err(|e| {
-                    LpmError::Workspace(format!(
-                        "failed to link workspace member {}: {e}",
-                        member.link_name
-                    ))
-                })?;
-        }
-        linked += 1;
+        lpm_linker::link_workspace_member(&node_modules, &member.link_name, &member.source_dir)
+            .map_err(|e| {
+                LpmError::Workspace(format!(
+                    "failed to link workspace member {}: {e}",
+                    member.link_name
+                ))
+            })?;
     }
-    Ok(linked)
+    Ok(members.len())
 }

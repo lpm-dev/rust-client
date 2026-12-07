@@ -666,8 +666,8 @@ fn link_workspace_members_is_idempotent_across_repeated_calls() {
     assert_eq!(resolved, core_dir.canonicalize().unwrap());
 }
 
-#[tokio::test]
-async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_install() {
+#[test]
+fn link_workspace_members_links_only_into_the_projects_own_node_modules() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_workspace_for_install_tests(
@@ -688,73 +688,71 @@ async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_ins
         optional: false,
     }];
 
-    let linked = super::super::workspace::with_root_target_owning_root_node_modules(async {
-        link_workspace_members(&app_dir, &members)
-    })
-    .await
-    .unwrap();
+    assert_eq!(link_workspace_members(&app_dir, &members).unwrap(), 1);
 
-    assert_eq!(linked, 1);
     assert_eq!(
         std::fs::canonicalize(app_dir.join("node_modules/@test/core")).unwrap(),
         core_dir.canonicalize().unwrap(),
     );
     assert!(
         !root.join("node_modules").exists(),
-        "the root target links the root's node_modules itself",
+        "a member never writes into the workspace root's node_modules",
     );
 }
 
 #[test]
-fn link_workspace_members_from_member_also_populates_workspace_root() {
+fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_declare() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_workspace_for_install_tests(
         root,
         &[
-            ("@test/app", "packages/app"),
-            ("@test/core", "packages/core"),
+            ("@test/ui", "packages/ui"),
+            ("@test/theme", "packages/theme"),
+            ("@test/icons", "packages/icons"),
             ("@test/tokens", "packages/tokens"),
+            ("@test/extra", "packages/extra"),
         ],
     );
-
-    let app_dir = root.join("packages/app");
-    let core_dir = root.join("packages/core");
-    let tokens_dir = root.join("packages/tokens");
-
-    let members = vec![
-        WorkspaceMemberLink {
-            name: "@test/core".to_string(),
-            link_name: "@test/core".to_string(),
-            version: "0.0.0".to_string(),
-            package_dir: core_dir.clone(),
-            source_dir: core_dir.clone(),
-            optional: false,
+    let ui_manifest = root.join("packages/ui/package.json");
+    std::fs::write(
+        &ui_manifest,
+        serde_json::json!({
+        "name": "@test/ui",
+        "version": "0.0.0",
+        "dependencies": { "@test/tokens": "workspace:*" },
+        "peerDependencies": {
+            "@test/theme": "workspace:*",
+            "@test/icons": "^0.0.0",
+            "@test/tokens": "workspace:*",
+            "@test/extra": "workspace:*",
+            "@test/ui": "workspace:*",
+            "react": "^19.0.0"
         },
-        WorkspaceMemberLink {
-            name: "@test/tokens".to_string(),
-            link_name: "@test/tokens".to_string(),
-            version: "0.0.0".to_string(),
-            package_dir: tokens_dir.clone(),
-            source_dir: tokens_dir.clone(),
-            optional: false,
-        },
-    ];
+        "peerDependenciesMeta": { "@test/extra": { "optional": true } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let pkg = lpm_workspace::read_package_json(&ui_manifest).unwrap();
+    let workspace = lpm_workspace::discover_workspace(&root.join("packages/ui"))
+        .unwrap()
+        .unwrap();
+    let all_members = super::super::workspace::all_workspace_members(Some(&workspace)).unwrap();
 
-    link_workspace_members(&app_dir, &members).unwrap();
-
-    let root_core_link = root.join("node_modules").join("@test").join("core");
-    let root_tokens_link = root.join("node_modules").join("@test").join("tokens");
+    let mut links =
+        super::super::workspace::own_workspace_peer_links(&pkg, &workspace, &all_members).unwrap();
+    links.sort_by(|a, b| a.link_name.cmp(&b.link_name));
 
     assert_eq!(
-        std::fs::canonicalize(&root_core_link).unwrap(),
-        core_dir.canonicalize().unwrap(),
-        "workspace-root node_modules must expose @test/core for realpath-based transitive imports"
-    );
-    assert_eq!(
-        std::fs::canonicalize(&root_tokens_link).unwrap(),
-        tokens_dir.canonicalize().unwrap(),
-        "workspace-root node_modules must expose @test/tokens for realpath-based transitive imports"
+        links
+            .iter()
+            .map(|link| link.link_name.as_str())
+            .collect::<Vec<_>>(),
+        ["@test/icons", "@test/theme"],
+        "required peers naming members, by workspace: or a matching range; \
+         not a declared dependency, an optional peer, the project itself or a \
+         registry package",
     );
 }
 
