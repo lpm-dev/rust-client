@@ -21,13 +21,15 @@ const VERSION: &str = "1.0.0";
 
 type Bodies = Arc<Mutex<Vec<serde_json::Value>>>;
 
-/// Answers each verdict request for every package it names, and an empty
-/// batch with `warm_up_status`.
+/// Answers each verdict request for every package it names, or with
+/// `verdict_status` when that is an error, and an empty batch with
+/// `warm_up_status`.
 #[derive(Clone)]
 struct VerdictEndpoint {
     bodies: Bodies,
     action: &'static str,
     warm_up_status: u16,
+    verdict_status: u16,
 }
 
 impl Respond for VerdictEndpoint {
@@ -54,6 +56,14 @@ impl Respond for VerdictEndpoint {
                 "summary": { "total": 0, "allow": 0, "warn": 0, "block": 0, "unknown": 0, "matched": 0 },
                 "decisions": []
             }));
+        }
+        if self.verdict_status != 200 {
+            return ResponseTemplate::new(self.verdict_status)
+                .insert_header("retry-after", "5")
+                .set_body_json(serde_json::json!({
+                    "error": "npm_firewall_kv_error",
+                    "requestId": "verdict"
+                }));
         }
         let total = names.len();
         let flagged = if self.action == "allow" { 0 } else { total };
@@ -98,6 +108,15 @@ struct FirewallProject {
 
 impl FirewallProject {
     async fn start(mode: &str, action: &'static str, warm_up_status: u16) -> Self {
+        Self::serve(mode, action, warm_up_status, 200).await
+    }
+
+    async fn serve(
+        mode: &str,
+        action: &'static str,
+        warm_up_status: u16,
+        verdict_status: u16,
+    ) -> Self {
         let project = TempProject::empty(&format!(
             r#"{{"name":"firewall-connection","version":"1.0.0","dependencies":{{"{PACKAGE}":"{VERSION}"}}}}"#
         ));
@@ -112,6 +131,7 @@ impl FirewallProject {
                 bodies: Arc::clone(&bodies),
                 action,
                 warm_up_status,
+                verdict_status,
             })
             .with_priority(1)
             .mount(mock.server())
@@ -126,6 +146,7 @@ impl FirewallProject {
     fn install(&self) -> std::process::Output {
         lpm_with_registry(&self.project, &self.mock.url())
             .env("LPM_TOKEN", "lpm_firewall_connection_test_token")
+            .env("LPM_RETRY_BACKOFF_MS_OVERRIDE", "10")
             .args([
                 "install",
                 "--json",
@@ -196,6 +217,23 @@ async fn failed_firewall_warm_up_leaves_the_monitor_report_unchanged() {
         );
     }
     assert_eq!(failed_report["timing"]["firewall"]["warn_count"], 1);
+}
+
+#[tokio::test]
+async fn monitor_install_reports_why_its_verdict_request_failed() {
+    let project = FirewallProject::serve("monitor", "allow", 200, 503).await;
+
+    let report = succeeded(&project.install());
+
+    let firewall = &report["security"]["firewall"];
+    assert_eq!(firewall["rpc_failed"], true, "{report:#}");
+    let reason = firewall["monitor_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the failure has no reason: {report:#}"));
+    assert!(
+        reason.contains("503") && reason.contains("npm_firewall_kv_error"),
+        "{reason}"
+    );
 }
 
 #[tokio::test]

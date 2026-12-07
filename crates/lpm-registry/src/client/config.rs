@@ -194,7 +194,7 @@ impl RegistryClient {
             policy_metadata_lanes: std::sync::OnceLock::new(),
             request_lanes: std::sync::OnceLock::new(),
             transfer_client: std::sync::OnceLock::new(),
-            firewall_client: std::sync::OnceLock::new(),
+            firewall_client: super::http::FirewallClientSlot::default(),
         };
         if set.identity.is_some() {
             // Validate client identity credentials eagerly by building the first
@@ -226,7 +226,7 @@ impl RegistryClient {
             super::http::ClientPool::PolicyMetadata(_) => {
                 (Some(set.read_timeout), HttpRedirectMode::Manual, true)
             }
-            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall => {
+            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall(_) => {
                 (Some(set.read_timeout), HttpRedirectMode::Manual, false)
             }
             super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),
@@ -448,7 +448,7 @@ impl RegistryClient {
             super::http::ClientPool::PolicyMetadata(_) => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Manual, true)
             }
-            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall => {
+            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall(_) => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Manual, false)
             }
             super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),

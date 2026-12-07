@@ -317,35 +317,47 @@ impl RegistryClient {
         };
         self.validate_base_url()?;
         let url = format!("{}/api/registry/-/npm-firewall/verdicts", self.base_url);
-        let client = self.http.for_firewall_url(&url).await?;
+        let (client, generation) = self.http.for_firewall_url(&url).await?;
         // Held only while the request is on the wire, which the timeout bounds.
         let Some(_warming) = self.http.firewall_connection.try_warm() else {
             return Ok(());
         };
-        let mut response = client
-            .post(&url)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .bearer_auth(bearer)
-            .body(r#"{"packages":[],"decisionDetail":"actionable"}"#)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?;
-        let status = response.status();
-        // Reading the answer to its end leaves the connection reusable; an
-        // oversized one is dropped instead of buffered.
-        let mut read = 0usize;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?
-        {
-            read = read.saturating_add(chunk.len());
-            if read > FIREWALL_WARM_UP_MAX_ANSWER_BYTES {
-                break;
+        let answered = async {
+            let mut response = client
+                .post(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .bearer_auth(bearer)
+                .body(r#"{"packages":[],"decisionDetail":"actionable"}"#)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?;
+            let status = response.status();
+            // Reading the answer to its end leaves the connection reusable; an
+            // oversized one is dropped instead of buffered.
+            let mut read = 0usize;
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| LpmError::Network(lpm_http::error_chain(&error)))?
+            {
+                read = read.saturating_add(chunk.len());
+                if read > FIREWALL_WARM_UP_MAX_ANSWER_BYTES {
+                    break;
+                }
             }
+            Ok::<_, LpmError>(status)
         }
+        .await;
+        let failed_connection = match &answered {
+            Ok(status) => super::transport::answer_fails_its_connection(status.as_u16()),
+            Err(_) => true,
+        };
+        if failed_connection {
+            self.http.firewall_connection.retire(generation);
+        }
+        let status = answered?;
         if status.is_success() {
             Ok(())
         } else {
@@ -442,6 +454,7 @@ impl RegistryClient {
                         .http
                         .for_firewall_url(&url)
                         .await?
+                        .0
                         .post(&url)
                         .header("Accept", "application/json")
                         .header("Content-Type", "application/json")
@@ -452,7 +465,7 @@ impl RegistryClient {
                     let request = req.build().map_err(|error| {
                         LpmError::Network(format!("failed to build request: {error}"))
                     })?;
-                    let provider = super::http::FirewallClientProvider(self.http.as_ref());
+                    let provider = super::http::FirewallClientProvider::new(self.http.as_ref());
                     let (answered, waited) = self
                         .http
                         .firewall_connection

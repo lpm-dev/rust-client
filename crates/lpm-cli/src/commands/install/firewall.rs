@@ -261,6 +261,8 @@ pub(super) struct NpmFirewallPreflightStats {
     pub(super) matched_count: u64,
     pub(super) cache_hit_count: u64,
     pub(super) rpc_failed: bool,
+    /// Why monitor mode went on without some verdicts, as the warning says.
+    pub(super) monitor_error: Option<String>,
     pub(super) offline_skipped: bool,
     pub(super) worker_diagnostics: Option<NpmFirewallDiagnostics>,
     pub(super) client_timing: Option<NpmFirewallClientTiming>,
@@ -356,6 +358,9 @@ impl NpmFirewallPreflightStats {
         });
         if self.mode.is_enabled() || self.cache_hit_count > 0 {
             json["cache_hit_count"] = serde_json::json!(self.cache_hit_count);
+        }
+        if let Some(monitor_error) = &self.monitor_error {
+            json["monitor_error"] = serde_json::Value::String(monitor_error.clone());
         }
         if self.mode.is_enabled() {
             json["join_wait_ms"] = serde_json::json!(self.join_wait_ms);
@@ -3136,10 +3141,11 @@ fn report_npm_firewall_preflight(
     }
     // A failed request in monitor mode still leaves what the requests before
     // it found, which is reported below.
-    if let Some(error) = &result.report_error
-        && !json_output
-    {
-        output::warn(&lpm_common::sanitize_terminal_inline(error));
+    if let Some(error) = &result.report_error {
+        if !json_output {
+            output::warn(&lpm_common::sanitize_terminal_inline(error));
+        }
+        stats.monitor_error = Some(error.clone());
     }
 
     let blocked = distinct_decisions(&result.decisions, NpmFirewallAction::Block);
