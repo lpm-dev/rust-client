@@ -519,6 +519,83 @@ fn a_union_with_an_optional_peer_edge_stays_valid_through_every_schema_change() 
 }
 
 #[test]
+fn moving_a_union_from_13_on_without_optional_edges_computes_no_address() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![("packages/app", exact_lockfile_with_ambient_peer(true))],
+    )
+    .as_lockfile()
+    .clone();
+    let addresses: Vec<String> = union.workspace_packages.keys().cloned().collect();
+
+    crate::model::reset_workspace_package_id_call_count();
+    for version in [
+        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    ] {
+        union.set_lockfile_version(version).unwrap();
+    }
+
+    assert_eq!(crate::model::workspace_package_id_call_count(), 0);
+    assert_eq!(
+        union.workspace_packages.keys().cloned().collect::<Vec<_>>(),
+        addresses
+    );
+    rewritten_union(&union);
+}
+
+#[test]
+fn moving_a_union_with_an_optional_edge_below_15_readdresses_its_rows() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION,
+        vec![("packages/app", lockfile_with_an_optional_peer_edge())],
+    )
+    .as_lockfile()
+    .clone();
+
+    crate::model::reset_workspace_package_id_call_count();
+    union
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        .unwrap();
+
+    assert_eq!(
+        crate::model::workspace_package_id_call_count(),
+        union.workspace_packages.len()
+    );
+    rewritten_union(&union);
+}
+
+#[test]
+fn absorbing_an_older_importer_without_optional_edges_addresses_only_its_rows() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION,
+        vec![("packages/one", exact_lockfile_with_ambient_peer(true))],
+    )
+    .as_lockfile()
+    .clone();
+    let older = at_version(
+        without_peer_edges(exact_lockfile_with_ambient_peer(true)),
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    );
+    let incoming = older.packages.len();
+
+    crate::model::reset_workspace_package_id_call_count();
+    union.absorb_importer("packages/two", older).unwrap();
+
+    assert_eq!(
+        union.metadata.lockfile_version,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+    );
+    assert_eq!(
+        crate::model::workspace_package_id_call_count(),
+        incoming,
+        "the union's own rows keep their addresses"
+    );
+    rewritten_union(&union);
+}
+
+#[test]
 fn an_older_union_absorbs_a_current_importer_without_its_optional_peer_edges() {
     let mut union = workspace_union(
         LOCKFILE_VERSION_WITH_VERIFIED_LIBC,

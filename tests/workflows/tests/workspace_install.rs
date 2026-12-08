@@ -6482,6 +6482,19 @@ async fn a_project_with_a_lockfile_becomes_a_workspace_with_a_valid_lockfile() {
     }
 }
 
+/// Remove what earlier installs left in `dirs`, so the next install replays
+/// the lockfile instead of finding the tree up to date.
+fn clear_install_state(project: &TempProject, dirs: &[&str]) {
+    for dir in dirs {
+        for state in ["node_modules", ".lpm"] {
+            let path = project.path().join(dir).join(state);
+            if path.exists() {
+                std::fs::remove_dir_all(&path).expect("remove install state");
+            }
+        }
+    }
+}
+
 async fn mount_package_for_another_os(mock: &MockRegistry) {
     mock.with_manifest_package(
         serde_json::json!({
@@ -6519,6 +6532,7 @@ async fn an_optional_workspace_peer_stays_linked_when_an_unrelated_optional_depe
                     "{store_version} {step}, publish directory: {lib_publish_directory}, \
                      app declares the peer: {app_declares_the_peer}"
                 );
+                clear_install_state(&project, &[".", "packages/app"]);
                 let output = lpm_with_registry(&project, &mock.url())
                     .current_dir(project.path().join("packages/app"))
                     .env("LPM_STORE_VERSION", store_version)
@@ -6610,8 +6624,16 @@ async fn a_members_optional_peer_keeps_the_workspace_roots_provider() {
             if omit_optional {
                 args.extend(["--omit", "optional"]);
             }
-            for attempt in ["cold", "warm"] {
-                let output = install_output(&project, &mock, "", &args);
+            for (attempt, replay) in [
+                ("cold", &[][..]),
+                ("warm", &[][..]),
+                ("frozen", &["--frozen-lockfile"][..]),
+                ("offline", &["--offline"][..]),
+            ] {
+                if attempt != "cold" {
+                    clear_install_state(&project, &[".", "packages/app"]);
+                }
+                let output = install_output(&project, &mock, "", &[&args[..], replay].concat());
                 assert_install_succeeded(&output, &format!("{context}, {attempt}"));
                 assert_eq!(
                     node_require(&project, "packages/app", "zz-opt-consumer"),
@@ -6685,10 +6707,19 @@ async fn an_unchanged_workspace_with_an_older_lockfile_is_up_to_date_on_the_next
         age_workspace_lockfile(&project, aged_version);
         // Relabelling schema 13 as 14 changes the projections the first
         // install recorded, so the second records them again.
-        for _ in 0..2 {
+        let settling_installs = if aged_version == 13 { 2 } else { 1 };
+        for _ in 0..settling_installs {
             install_in(&project, &mock, ".", &["--recursive"]);
         }
         let settled = project.read_file(lpm_lockfile::LOCKFILE_NAME);
+        assert_eq!(
+            lpm_lockfile::Lockfile::from_toml(&settled)
+                .unwrap()
+                .metadata
+                .lockfile_version,
+            lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+            "version {aged_version}: packages/one's peer edges hold the union at 14"
+        );
 
         for (dir, args) in [
             (".", &["--recursive"][..]),
@@ -6790,6 +6821,20 @@ async fn frozen_and_offline_installs_accept_an_older_union_after_the_root_resolv
 }"#,
     );
     install_in(&project, &mock, ".", &["--recursive"]);
+    let lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+    assert_eq!(
+        lockfile.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        "packages/one's peer edges hold the union at 14"
+    );
+    assert!(
+        lockfile.importers["packages/two"]
+            .workspace_root_peer_providers_fingerprint
+            .is_some(),
+        "packages/two borrows the root's provider"
+    );
 
     for args in [&["--frozen-lockfile"][..], &["--offline"][..]] {
         let output = install_output(&project, &mock, ".", &[&["--recursive"][..], args].concat());
@@ -6952,4 +6997,246 @@ async fn a_members_older_lockfile_without_peer_edges_keeps_the_unions_optional_p
         (lpm_lockfile::LOCKFILE_VERSION, true),
         "the member's own lockfile has no peer edge, so it doesn't hold the union back"
     );
+}
+
+#[tokio::test]
+async fn a_workspace_without_dependencies_keeps_its_lockfile_and_installs_frozen() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "workspace-without-dependencies",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    install_in(&project, &mock, ".", &[]);
+    let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let written = std::fs::metadata(&path).expect("the install writes lpm.lock");
+
+    install_in(&project, &mock, ".", &[]);
+    install_in(&project, &mock, ".", &["--frozen-lockfile"]);
+
+    let after = std::fs::metadata(&path).expect("lpm.lock stays");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(after.ino(), written.ino(), "nothing rewrote lpm.lock");
+    }
+    assert_eq!(after.modified().ok(), written.modified().ok());
+}
+
+#[tokio::test]
+async fn strict_peers_report_an_optional_peers_mismatch_with_a_workspace_member_provider() {
+    let mock = MockRegistry::start().await;
+    mount_manifests(
+        &mock,
+        vec![
+            serde_json::json!({
+                "name": "zz-pulls-member",
+                "version": "1.0.0",
+                "dependencies": { "@fixture/prov": "^1.0.0" }
+            }),
+            serde_json::json!({
+                "name": "zz-member-peer-consumer",
+                "version": "1.0.0",
+                "peerDependencies": { "@fixture/prov": "^2.0.0" },
+                "peerDependenciesMeta": { "@fixture/prov": { "optional": true } }
+            }),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "member-provider-mismatch",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "prov",
+                r#"{ "name": "@fixture/prov", "version": "1.0.0" }"#,
+                "module.exports = 'prov';\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "zz-pulls-member": "1.0.0", "zz-member-peer-consumer": "1.0.0" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    let output = install_output(
+        &project,
+        &mock,
+        "packages/app",
+        &["--strict-peer-dependencies"],
+    );
+
+    assert!(
+        !output.status.success(),
+        "the member provides @fixture/prov 1.0.0, outside the optional peer's range\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("@fixture/prov"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_members_older_lockfile_with_peer_edges_leaves_the_roots_flags_once_the_member_resolves_again()
+ {
+    let mock = MockRegistry::start().await;
+    mount_manifests(
+        &mock,
+        vec![
+            serde_json::json!({ "name": "zz-host", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-plugin",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-host": "^1.0.0" }
+            }),
+            serde_json::json!({ "name": "zz-extra", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-peer-consumer",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-root-optional": "^1.0.0" },
+                "peerDependenciesMeta": { "zz-root-optional": { "optional": true } }
+            }),
+            serde_json::json!({ "name": "zz-root-optional", "version": "1.0.0" }),
+        ],
+    )
+    .await;
+    let legacy = TempProject::empty(
+        r#"{ "name": "@fixture/legacy", "version": "1.0.0", "dependencies": { "zz-plugin": "1.0.0", "zz-host": "1.0.0" } }"#,
+    );
+    install_in(&legacy, &mock, ".", &[]);
+    let mut legacy_lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&legacy.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+    legacy_lockfile
+        .set_lockfile_version(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        .unwrap();
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "workspace-gains-a-legacy-member-with-peers",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": { "zz-peer-consumer": "1.0.0" },
+  "optionalDependencies": { "zz-root-optional": "1.0.0" }
+}"#,
+    );
+    write_members(
+        &project,
+        &[(
+            "app",
+            r#"{ "name": "@fixture/app", "version": "1.0.0" }"#,
+            "",
+        )],
+    );
+    install_in(&project, &mock, ".", &["--recursive"]);
+    assert_eq!(
+        workspace_peer_consumer_edge(&project),
+        (lpm_lockfile::LOCKFILE_VERSION, true)
+    );
+
+    project.write_file(
+        "packages/legacy/package.json",
+        r#"{ "name": "@fixture/legacy", "version": "1.0.0", "dependencies": { "zz-plugin": "1.0.0", "zz-host": "1.0.0", "zz-extra": "1.0.0" } }"#,
+    );
+    project.write_file(
+        &format!("packages/legacy/{}", lpm_lockfile::LOCKFILE_NAME),
+        &legacy_lockfile.to_toml().unwrap(),
+    );
+    install_in(&project, &mock, ".", &["--recursive"]);
+
+    assert_eq!(
+        workspace_peer_consumer_edge(&project),
+        (lpm_lockfile::LOCKFILE_VERSION, true),
+        "the member's older lockfile gave way to a fresh resolution, so no row needs schema 14"
+    );
+}
+
+#[tokio::test]
+async fn a_skipped_package_leaves_the_dependency_it_shares_with_a_kept_optional_peer() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-shared", "version": "1.0.0" }),
+        &[("index.js", b"module.exports = 'shared';\n")],
+    )
+    .await;
+    mount_manifests(
+        &mock,
+        vec![
+            serde_json::json!({
+                "name": "zz-other-os-shared",
+                "version": "1.0.0",
+                "os": ["__lpm_no_such_os__"],
+                "dependencies": { "zz-shared": "1.0.0" }
+            }),
+            serde_json::json!({
+                "name": "zz-newer-node-shared",
+                "version": "1.0.0",
+                "engines": { "node": ">=99.0.0" },
+                "dependencies": { "zz-shared": "1.0.0" }
+            }),
+        ],
+    )
+    .await;
+    for store_version in ["v2", "v3"] {
+        for skipped in ["zz-other-os-shared", "zz-newer-node-shared"] {
+            let project = optional_peer_workspace(false, false);
+            project.write_file(
+                "packages/theme/package.json",
+                r#"{ "name": "@fixture/theme", "version": "1.0.0", "dependencies": { "zz-shared": "1.0.0" } }"#,
+            );
+            project.write_file(
+                "packages/theme/index.js",
+                "module.exports = 'theme+' + require('zz-shared');\n",
+            );
+            let path = project.path().join("packages/app/package.json");
+            let mut app: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            app["optionalDependencies"] = serde_json::json!({ skipped: "1.0.0" });
+            project.write_file("packages/app/package.json", &app.to_string());
+            for (step, args) in [
+                ("cold", &[][..]),
+                ("warm", &[][..]),
+                ("frozen", &["--frozen-lockfile"][..]),
+                ("offline", &["--offline"][..]),
+            ] {
+                let context = format!("{store_version}, skipping {skipped}, {step}");
+                clear_install_state(&project, &[".", "packages/app"]);
+                let mut command = lpm_with_registry(&project, &mock.url());
+                support::configure_fake_node(&mut command, &project, "20.0.0");
+                let output = command
+                    .current_dir(project.path().join("packages/app"))
+                    .env("LPM_STORE_VERSION", store_version)
+                    .arg("install")
+                    .args(args)
+                    .args(INSTALL_FLAGS)
+                    .output()
+                    .expect("run install");
+                assert_install_succeeded(&output, &context);
+                assert_eq!(
+                    node_require(&project, "packages/app", "@fixture/lib"),
+                    "lib+theme+shared",
+                    "{context}: the kept optional peer keeps what it requires"
+                );
+            }
+        }
+    }
 }

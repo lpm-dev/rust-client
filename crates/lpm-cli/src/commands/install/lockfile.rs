@@ -2577,8 +2577,11 @@ fn retain_reachable_edges(
 }
 
 /// Drop the `skipped` packages and what only they kept: a package a required
-/// path reached before the skip and none reaches after it. A package only an
-/// optional peer edge ever reached stays, as it does when nothing is skipped.
+/// path reached before the skip and none reaches after it. An optional peer
+/// edge still reaches whatever the skip didn't orphan, as it does when
+/// nothing is skipped, and what a kept package requires stays. So a
+/// provider only optional peers reach goes when a skipped package also
+/// depended on it, as the omit filter decides, and stays otherwise.
 fn prune_after_skipping(
     packages: &mut Vec<InstallPackage>,
     skipped: &[bool],
@@ -2586,38 +2589,57 @@ fn prune_after_skipping(
 ) {
     let traversal = PackageTraversalIndex::new(packages);
     let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
-    let reachable = |excluded: Option<&[bool]>, through_optional_peers: bool| {
-        let included = |index: usize| excluded.is_none_or(|excluded| !excluded[index]);
-        let mut reached = vec![false; packages.len()];
-        let mut queue = VecDeque::new();
-        for (index, package) in packages.iter().enumerate() {
-            let has_non_ambient_root_link = package.root_link_names.as_ref().is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| !ambient_names.contains(name.as_str()))
-            });
-            if included(index)
-                && (package.is_direct || (has_non_ambient_root_link && !package.optional))
-            {
-                reached[index] = true;
-                queue.push_back(index);
-            }
-        }
-        while let Some(index) = queue.pop_front() {
-            let package = &packages[index];
+    // Each package's edges as (target, whether an optional peer edge), and
+    // the roots, resolved once for the three passes.
+    let edges: Vec<Vec<(usize, bool)>> = packages
+        .iter()
+        .map(|package| {
             let dependencies = package
                 .dependencies
                 .iter()
                 .filter_map(|(local_name, version)| {
                     traversal.dependency(package, local_name, version)
-                });
-            let peers = package
-                .peers
-                .iter()
-                .filter(|peer| through_optional_peers || !peer.optional)
-                .filter_map(|peer| traversal.peer(package, peer));
-            for next in dependencies.chain(peers) {
-                if included(next) && !reached[next] {
+                })
+                .map(|next| (next, false));
+            let peers = package.peers.iter().filter_map(|peer| {
+                traversal
+                    .peer(package, peer)
+                    .map(|next| (next, peer.optional))
+            });
+            dependencies.chain(peers).collect()
+        })
+        .collect();
+    let roots: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| {
+            package.is_direct
+                || !package.optional
+                    && package.root_link_names.as_ref().is_some_and(|names| {
+                        names
+                            .iter()
+                            .any(|name| !ambient_names.contains(name.as_str()))
+                    })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let closure = |included: &dyn Fn(usize) -> bool,
+                   enters_through_optional_peer: &dyn Fn(usize) -> bool| {
+        let mut reached = vec![false; packages.len()];
+        let mut queue: VecDeque<usize> = roots
+            .iter()
+            .copied()
+            .filter(|root| included(*root))
+            .collect();
+        for &root in &queue {
+            reached[root] = true;
+        }
+        while let Some(index) = queue.pop_front() {
+            for &(next, optional_peer) in &edges[index] {
+                if !reached[next]
+                    && included(next)
+                    && (!optional_peer || enters_through_optional_peer(next))
+                {
                     reached[next] = true;
                     queue.push_back(next);
                 }
@@ -2625,16 +2647,12 @@ fn prune_after_skipping(
         }
         reached
     };
-    let required_before = reachable(None, false);
-    let required_after = reachable(Some(skipped), false);
-    let reachable_after = reachable(Some(skipped), true);
-    let keep: Vec<bool> = (0..packages.len())
-        .map(|index| {
-            !skipped[index]
-                && reachable_after[index]
-                && (required_after[index] || !required_before[index])
-        })
-        .collect();
+    let kept = |index: usize| !skipped[index];
+    let required_before = closure(&|_| true, &|_| false);
+    let required_after = closure(&kept, &|_| false);
+    let keep = closure(&kept, &|index| {
+        required_after[index] || !required_before[index]
+    });
     retain_packages(packages, &keep);
 }
 

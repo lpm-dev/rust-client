@@ -1223,6 +1223,123 @@ fn platform_filter_leaves_out_a_skipped_packages_peer_that_a_required_package_pe
     );
 }
 
+/// Packages linked by `edges` as `(from, to, kind)`, where kind is `dep`,
+/// `peer` or `optional-peer`; `roots` get a root link, `skipped` a platform
+/// this host doesn't have and the optional flag.
+fn skip_fixture(
+    names: &[&str],
+    roots: &[&str],
+    skipped: &[&str],
+    edges: &[(&str, &str, &str)],
+) -> Vec<InstallPackage> {
+    let source = "registry+https://registry.npmjs.org";
+    let id = |name: &str| {
+        lpm_common::PackageInstanceId::derive(name, "1.0.0", source, &format!("root/{name}"))
+    };
+    names
+        .iter()
+        .map(|name| {
+            let root = roots.contains(name).then_some(*name);
+            let mut package = filter_fixture_package(name, source, root, skipped.contains(name));
+            package.instance_id = Some(id(name));
+            if skipped.contains(name) {
+                package.platform = Some(lpm_resolver::PlatformMeta {
+                    os: vec!["__lpm_no_such_os__".to_string()],
+                    cpu: Vec::new(),
+                    libc: Vec::new(),
+                });
+            }
+            for (from, to, kind) in edges.iter().filter(|(from, _, _)| from == name) {
+                let _ = from;
+                if *kind == "dep" {
+                    package
+                        .dependencies
+                        .push(((*to).to_string(), "1.0.0".to_string()));
+                    package.dependency_targets.insert((*to).to_string(), id(to));
+                } else {
+                    package.peers.push(
+                        lpm_common::PeerEdge::registry(*to, *to, "1.0.0")
+                            .optional(*kind == "optional-peer"),
+                    );
+                    package.peer_targets.insert((*to).to_string(), id(to));
+                }
+            }
+            package
+        })
+        .collect()
+}
+
+fn names_of(packages: &[InstallPackage]) -> Vec<&str> {
+    packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect()
+}
+
+#[test]
+fn platform_filter_keeps_the_dependency_a_kept_optional_peer_shares_with_a_skipped_package() {
+    let mut packages = skip_fixture(
+        &["lib", "theme", "shared", "skipped"],
+        &["lib", "skipped"],
+        &["skipped"],
+        &[
+            ("lib", "theme", "optional-peer"),
+            ("theme", "shared", "dep"),
+            ("skipped", "shared", "dep"),
+        ],
+    );
+
+    filter_platform_packages_for_install(&mut packages, &[]).unwrap();
+
+    assert_eq!(
+        names_of(&packages),
+        ["lib", "theme", "shared"],
+        "the optional peer stays as without the skip, and so does what it requires"
+    );
+}
+
+#[test]
+fn platform_filter_keeps_an_optional_peers_provider_when_an_unrelated_package_is_skipped() {
+    let mut packages = skip_fixture(
+        &["consumer", "provider", "unrelated"],
+        &["consumer", "unrelated"],
+        &["unrelated"],
+        &[("consumer", "provider", "optional-peer")],
+    );
+
+    filter_platform_packages_for_install(&mut packages, &[]).unwrap();
+
+    assert_eq!(
+        names_of(&packages),
+        ["consumer", "provider"],
+        "the skip didn't orphan the provider, so it stays as without the skip"
+    );
+    assert_eq!(packages[0].peers.len(), 1);
+}
+
+#[test]
+fn platform_filter_drops_what_hangs_only_behind_a_dropped_packages_optional_peer() {
+    let mut packages = skip_fixture(
+        &["consumer", "mid", "orphan", "leaf", "skipped"],
+        &["consumer", "skipped"],
+        &["skipped"],
+        &[
+            ("consumer", "mid", "optional-peer"),
+            ("skipped", "mid", "dep"),
+            ("mid", "orphan", "optional-peer"),
+            ("orphan", "leaf", "dep"),
+        ],
+    );
+
+    filter_platform_packages_for_install(&mut packages, &[]).unwrap();
+
+    assert_eq!(
+        names_of(&packages),
+        ["consumer"],
+        "mid goes with the package that required it, and nothing reaches what hung behind it"
+    );
+}
+
 #[test]
 fn engine_independent_registry_packages_skip_an_optional_peer_edge() {
     let mut packages = ambient_peer_of_a_left_out_package_with_an_optional_consumer(|opt_host| {

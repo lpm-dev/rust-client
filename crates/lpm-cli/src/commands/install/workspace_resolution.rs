@@ -2024,13 +2024,17 @@ fn package_graph_matches(left: &InstallPackage, right: &InstallPackage) -> bool 
     let mut right_dependencies = right.dependencies.clone();
     left_dependencies.sort_unstable();
     right_dependencies.sort_unstable();
-    let mut left_peers = left.peers.clone();
-    let mut right_peers = right.peers.clone();
+    let mut left_peers: Vec<&lpm_common::PeerEdge> = left.peers.iter().collect();
+    let mut right_peers: Vec<&lpm_common::PeerEdge> = right.peers.iter().collect();
     left_peers.sort_unstable();
     right_peers.sort_unstable();
     left_dependencies == right_dependencies
         && left.aliases == right.aliases
-        && left_peers == right_peers
+        && left_peers.len() == right_peers.len()
+        && left_peers
+            .iter()
+            .zip(&right_peers)
+            .all(|(left, right)| left.links_same_provider(right))
         && left.integrity == right.integrity
 }
 
@@ -2475,6 +2479,21 @@ mod tests {
             fingerprint(false),
             "the flag follows from the consumer's manifest, and a lockfile below version 15 drops it, \
              so a member's recorded fingerprint must not change with it"
+        );
+    }
+
+    #[test]
+    fn a_root_package_matches_a_members_copy_whose_peer_edges_differ_only_in_optionality() {
+        let source = "registry+https://registry.npmjs.org";
+        let mut root = install_package("plugin", source, false);
+        root.peers =
+            vec![lpm_common::PeerEdge::registry("react", "react", "18.2.0").optional(true)];
+        let mut member = root.clone();
+        member.peers[0].optional = false;
+
+        assert!(
+            package_graph_matches(&root, &member),
+            "both copies link the same provider"
         );
     }
 

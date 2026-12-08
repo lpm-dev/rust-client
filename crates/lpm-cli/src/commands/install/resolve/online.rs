@@ -290,6 +290,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     let mut applied_overrides: Vec<OverrideHit> = Vec::new();
     let mut peer_conflicts: Vec<lpm_resolver::PeerConflictReport> = Vec::new();
     let mut peer_warnings: Vec<PeerWarning> = Vec::new();
+    // The packages the resolver produced, by `install_pkg_key`: the only
+    // providers its peer warnings can name.
+    let mut resolver_providers: HashSet<String> = HashSet::new();
     let mut ambient_peer_installs_for_lockfile: Vec<String>;
     let mut auto_isolated_peer_conflicts = auto_isolated_peer_conflicts;
     let mut linker_mode = linker_mode;
@@ -952,6 +955,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             all_workspace_members,
                             project_dir,
                         )?;
+                        if !peer_warnings.is_empty() {
+                            resolver_providers.extend(packages.iter().map(install_pkg_key));
+                        }
                         super::incremental::record_resolved_manifest_summaries(
                             arc_client.as_ref(),
                             &route_table,
@@ -1080,7 +1086,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         engine_check_timing,
         &ambient_peer_installs_for_lockfile,
     )?;
-    retain_peer_issues_for_packages(&mut peer_warnings, &mut peer_conflicts, &packages);
+    retain_peer_issues_for_packages(
+        &mut peer_warnings,
+        &mut peer_conflicts,
+        &packages,
+        &resolver_providers,
+    );
 
     if !used_lockfile && peer_conflict_auto_isolation_allowed {
         auto_isolated_peer_conflicts = !peer_conflicts.is_empty();
