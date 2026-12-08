@@ -604,7 +604,11 @@ pub(super) async fn run_install_freshness_phase(
                     .as_deref()
                     .map_or(&[], |lf| lf.ambient_peer_installs.as_slice());
                 if input.omit_policy.dev {
-                    filter_dev_packages(&mut packages, input.production_dependency_names);
+                    filter_dev_packages_for_install(
+                        &mut packages,
+                        input.production_dependency_names,
+                        input.omit_policy.optional,
+                    );
                 }
                 if input.omit_policy.optional {
                     filter_optional_packages_for_install(

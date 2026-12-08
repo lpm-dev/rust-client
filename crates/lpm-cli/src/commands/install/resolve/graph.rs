@@ -417,6 +417,7 @@ pub(super) fn merge_node_into_packages(
                 root_link_names: None,
                 is_direct: node.request.direct,
                 is_lpm,
+                optional_dependencies: None,
                 peers: Vec::new(),
                 integrity: node.info.integrity(&version).map(str::to_owned),
                 unpacked_size: node.info.unpacked_size(&version),
@@ -440,6 +441,23 @@ pub(super) fn merge_node_into_packages(
         }
     }
     outcome
+}
+
+/// The draft's package, recording which of its dependency slots its
+/// manifest declares optional.
+pub(super) fn install_package_from_draft(draft: PackageDraft) -> InstallPackage {
+    let PackageDraft { mut package, info } = draft;
+    let optional = info.optional_dependency_names(&package.version);
+    let mut optional_dependencies: Vec<String> = package
+        .dependencies
+        .iter()
+        .filter(|(local_name, _)| optional.contains(local_name))
+        .map(|(local_name, _)| local_name.clone())
+        .collect();
+    optional_dependencies.sort_unstable();
+    optional_dependencies.dedup();
+    package.optional_dependencies = Some(optional_dependencies);
+    package
 }
 
 fn append_root_link(package: &mut InstallPackage, local_name: &str) {

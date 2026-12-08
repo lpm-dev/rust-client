@@ -71,6 +71,14 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
     for (local, target) in src.peer_targets {
         dst.peer_targets.entry(local).or_insert(target);
     }
+    match (&mut dst.optional_dependencies, src.optional_dependencies) {
+        (Some(dst_names), Some(src_names)) => {
+            append_unique_strings(dst_names, src_names);
+            dst_names.sort_unstable();
+        }
+        (dst_names @ None, src_names) => *dst_names = src_names,
+        (Some(_), None) => {}
+    }
 
     dst.is_direct |= src.is_direct;
     dst.is_lpm |= src.is_lpm;
@@ -341,6 +349,10 @@ pub(super) struct InstallPackage {
     pub(super) dependency_targets: HashMap<String, lpm_common::PackageInstanceId>,
     /// npm alias edges declared by this package: local dep name -> canonical target name.
     pub(super) aliases: HashMap<String, String>,
+    /// Local names of the dependency slots this package declares in
+    /// `optionalDependencies`, sorted; `None` for a row of a lockfile that
+    /// predates the record.
+    pub(super) optional_dependencies: Option<Vec<String>>,
     pub(super) root_link_names: Option<Vec<String>>,
     /// Whether this is a direct dependency of the root project
     pub(super) is_direct: bool,

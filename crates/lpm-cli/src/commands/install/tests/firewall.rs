@@ -28,6 +28,7 @@ fn package_with_source(name: &str, source: &str) -> InstallPackage {
         root_link_names: None,
         is_direct: false,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: Some("sha512-test".to_string()),
         unpacked_size: None,

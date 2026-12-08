@@ -1412,7 +1412,11 @@ impl RootProviderSnapshot {
         let manifest = root_manifest_bytes(root_dir);
         let fingerprint = root_provider_fingerprint(&manifest, &direct, &rows, &local, omit_policy);
         if omit_policy.dev {
-            super::filter_dev_packages(&mut packages, production_dependency_names);
+            super::filter_dev_packages_for_install(
+                &mut packages,
+                production_dependency_names,
+                omit_policy.optional,
+            );
         }
         if omit_policy.optional {
             super::filter_optional_packages(&mut packages, root_optional_dependency_names);
@@ -2286,6 +2290,7 @@ mod tests {
             root_link_names: is_direct.then(|| vec![name.to_string()]),
             is_direct,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,

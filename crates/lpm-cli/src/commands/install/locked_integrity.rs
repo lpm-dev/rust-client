@@ -334,6 +334,7 @@ mod tests {
             root_link_names: None,
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: integrity.map(str::to_owned),
             unpacked_size: None,

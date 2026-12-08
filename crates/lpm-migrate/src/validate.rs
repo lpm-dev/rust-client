@@ -333,6 +333,7 @@ mod tests {
 
                 dependencies: vec!["accepts@1.3.8".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -357,6 +358,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -395,6 +397,7 @@ mod tests {
 
             dependencies: vec!["missing-dep@1.0.0".to_string()],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,
@@ -434,6 +437,7 @@ mod tests {
 
             dependencies: vec![],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,
@@ -501,6 +505,7 @@ mod tests {
 
             dependencies: vec![],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,
@@ -535,6 +540,7 @@ mod tests {
 
             dependencies: vec![],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,
@@ -582,6 +588,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -620,6 +627,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -644,6 +652,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -668,6 +677,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -711,6 +721,7 @@ mod tests {
 
             dependencies: vec![],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,
@@ -765,6 +776,7 @@ mod tests {
 
                 dependencies: vec!["b@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -789,6 +801,7 @@ mod tests {
 
                 dependencies: vec!["a@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -828,6 +841,7 @@ mod tests {
 
                 dependencies: vec!["b@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -852,6 +866,7 @@ mod tests {
 
                 dependencies: vec!["c@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -876,6 +891,7 @@ mod tests {
 
                 dependencies: vec!["a@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -915,6 +931,7 @@ mod tests {
 
                 dependencies: vec!["b@1.0.0".to_string(), "c@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -939,6 +956,7 @@ mod tests {
 
                 dependencies: vec!["c@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -963,6 +981,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -999,6 +1018,7 @@ mod tests {
             optional: false,
             dependencies: vec![dep.to_string()],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,

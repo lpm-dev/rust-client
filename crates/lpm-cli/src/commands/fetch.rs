@@ -1222,6 +1222,7 @@ mod tests {
             optional: false,
             dependencies: Vec::new(),
             alias_dependencies: Vec::new(),
+            optional_dependencies: Vec::new(),
             peers: Vec::new(),
             peer_edges: Vec::new(),
             tarball: Some("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz".to_string()),

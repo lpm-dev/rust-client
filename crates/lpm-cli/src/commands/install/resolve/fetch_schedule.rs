@@ -355,6 +355,7 @@ mod tests {
             root_link_names: None,
             is_direct: false,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             peer_targets: HashMap::new(),
             integrity: Some("sha512-test".to_string()),

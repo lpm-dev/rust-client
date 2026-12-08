@@ -75,6 +75,7 @@ fn lockfile_round_trips_through_write_all() {
                 vec![]
             },
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,
@@ -122,6 +123,7 @@ fn lockfile_read_ignores_a_leftover_binary_lockfile() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,

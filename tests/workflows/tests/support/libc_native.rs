@@ -220,23 +220,24 @@ pub async fn project_with_a_version_13_lockfile_missing_libc(
         String::from_utf8_lossy(&seed.stdout),
         String::from_utf8_lossy(&seed.stderr),
     );
-    let current = project.read_file("lpm.lock");
-    assert!(
-        current.contains(&format!(
-            "lockfile-version = {}",
-            lpm_lockfile::LOCKFILE_VERSION
-        )),
-        "{current}"
+    let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock"))
+        .expect("lockfile parses");
+    assert_eq!(
+        lockfile.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION
     );
-    let libc_line = format!("libc = [\"{LIBC_VALUE}\"]\n");
-    assert_eq!(current.matches(&libc_line).count(), 1, "{current}");
-    let aged = current
-        .replace(
-            &format!("lockfile-version = {}", lpm_lockfile::LOCKFILE_VERSION),
-            "lockfile-version = 13",
-        )
-        .replace(&libc_line, "");
-    project.write_file("lpm.lock", &aged);
+    lockfile.set_lockfile_version(13).expect("age the lockfile");
+    let native = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == LIBC_NATIVE)
+        .expect("the native build is locked");
+    assert_eq!(native.libc, [LIBC_VALUE]);
+    native.libc.clear();
+    project.write_file(
+        "lpm.lock",
+        &lockfile.to_toml().expect("serialize the aged lockfile"),
+    );
     std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
     std::fs::remove_dir_all(project.cache_dir()).expect("drop cached registry metadata");
 

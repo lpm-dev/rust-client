@@ -250,6 +250,7 @@ fn filter_fixture_package(
         root_link_names: root_link_name.map(|name| vec![name.to_string()]),
         is_direct: root_link_name.is_some(),
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -1405,6 +1406,101 @@ fn omitting_dev_and_optional_leaves_out_a_provider_only_a_dev_package_required()
     );
 }
 
+/// `consumer`, a required root, requires a peer on `host`, a root optional
+/// dependency that depends on `child` and optionally on `opt-child`.
+/// `recorded` says whether the packages record their optional slots.
+fn promoted_host_with_children(recorded: bool) -> Vec<InstallPackage> {
+    let source = "registry+https://registry.npmjs.org";
+    let id = |name: &str| {
+        lpm_common::PackageInstanceId::derive(name, "1.0.0", source, &format!("root/{name}"))
+    };
+    let mut consumer = filter_fixture_package("consumer", source, Some("consumer"), false);
+    consumer
+        .peers
+        .push(lpm_common::PeerEdge::registry("host", "host", "1.0.0"));
+    consumer.peer_targets.insert("host".to_string(), id("host"));
+    let mut host = filter_fixture_package("host", source, Some("host"), true);
+    for child in ["child", "opt-child"] {
+        host.dependencies
+            .push((child.to_string(), "1.0.0".to_string()));
+        host.dependency_targets.insert(child.to_string(), id(child));
+    }
+    let mut packages = vec![
+        consumer,
+        host,
+        filter_fixture_package("child", source, None, true),
+        filter_fixture_package("opt-child", source, None, true),
+    ];
+    for package in &mut packages {
+        package.instance_id = Some(id(&package.name));
+        package.optional_dependencies = recorded.then(Vec::new);
+    }
+    packages[1].optional_dependencies = recorded.then(|| vec!["opt-child".to_string()]);
+    packages
+}
+
+#[test]
+fn optional_filter_leaves_out_the_optional_slot_of_a_package_a_required_peer_keeps() {
+    let mut packages = promoted_host_with_children(true);
+
+    filter_optional_packages_for_install(&mut packages, &HashSet::from(["host".to_string()]), &[]);
+
+    assert_eq!(names_of(&packages), ["consumer", "host", "child"]);
+}
+
+#[test]
+fn optional_filter_keeps_a_promoted_packages_children_when_its_slots_arent_recorded() {
+    let mut packages = promoted_host_with_children(false);
+
+    filter_optional_packages_for_install(&mut packages, &HashSet::from(["host".to_string()]), &[]);
+
+    assert_eq!(
+        names_of(&packages),
+        ["consumer", "host", "child", "opt-child"],
+        "an older lockfile doesn't say which of host's edges are optional"
+    );
+}
+
+#[test]
+fn omitting_dev_and_optional_drops_a_dev_root_an_optional_peer_alone_reaches() {
+    let source = "registry+https://registry.npmjs.org";
+    let id = |name: &str| {
+        lpm_common::PackageInstanceId::derive(name, "1.0.0", source, &format!("root/{name}"))
+    };
+    let fixture = || {
+        let mut consumer = filter_fixture_package("consumer", source, Some("consumer"), false);
+        consumer
+            .peers
+            .push(lpm_common::PeerEdge::registry("provider", "provider", "1.0.0").optional(true));
+        consumer
+            .peer_targets
+            .insert("provider".to_string(), id("provider"));
+        let mut packages = vec![
+            consumer,
+            filter_fixture_package("provider", source, Some("provider"), false),
+        ];
+        for package in &mut packages {
+            package.instance_id = Some(id(&package.name));
+            package.optional_dependencies = Some(Vec::new());
+        }
+        packages
+    };
+    let production = HashSet::from(["consumer".to_string()]);
+
+    let mut dev_only = fixture();
+    filter_dev_packages_for_install(&mut dev_only, &production, false);
+    assert_eq!(
+        names_of(&dev_only),
+        ["consumer", "provider"],
+        "npm clears dev through a production package's optional peer"
+    );
+
+    let mut both = fixture();
+    filter_dev_packages_for_install(&mut both, &production, true);
+    filter_optional_packages_for_install(&mut both, &HashSet::new(), &[]);
+    assert_eq!(names_of(&both), ["consumer"]);
+}
+
 #[test]
 fn engine_independent_registry_packages_excludes_ambient_peer_of_optional_engine_package() {
     let source = "registry+https://registry.npmjs.org";
@@ -2390,6 +2486,7 @@ fn locked_directory_package(name: &str, version: &str, path: &str) -> lpm_lockfi
         optional: false,
         dependencies: Vec::new(),
         alias_dependencies: Vec::new(),
+        optional_dependencies: Vec::new(),
         peers: Vec::new(),
         peer_edges: Vec::new(),
         tarball: None,
@@ -2653,6 +2750,7 @@ fn accepted_gate_url_populates_tarball_url() {
         optional: false,
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some(canonical_url.to_string()),
@@ -2717,6 +2815,7 @@ fn try_lockfile_fast_path_restores_registry_signature_metadata() {
         optional: false,
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -2782,6 +2881,7 @@ fn rejected_gate_urls_downgrade_to_none_with_telemetry() {
             optional: false,
             dependencies: vec![],
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: Some(tarball.to_string()),
@@ -2839,6 +2939,7 @@ fn omit_dev_package(name: &str, source: &str) -> InstallPackage {
         root_link_names: None,
         is_direct: false,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -2936,6 +3037,7 @@ fn lockfile_package_without_stored_tarball_has_no_install_url() {
         optional: false,
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,

@@ -2754,6 +2754,7 @@ mod tests {
 
                 dependencies: vec!["body-parser@1.20.0".into(), "debug@4.3.4".into()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -2778,6 +2779,7 @@ mod tests {
 
                 dependencies: vec!["debug@4.3.4".into()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -2802,6 +2804,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -2826,6 +2829,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -3410,6 +3414,7 @@ mod tests {
 
                 dependencies: vec!["qs@1.0.0".to_string()],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,
@@ -3434,6 +3439,7 @@ mod tests {
 
                 dependencies: vec![],
                 alias_dependencies: vec![],
+                optional_dependencies: Vec::new(),
                 peers: vec![],
                 peer_edges: Vec::new(),
                 tarball: None,

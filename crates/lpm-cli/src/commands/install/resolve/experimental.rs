@@ -494,8 +494,10 @@ pub(in crate::commands::install) async fn run(
                 &mut stats,
             )?;
             attach_peer_edges_to_drafts(&mut packages)?;
-            let mut install_packages: Vec<InstallPackage> =
-                packages.into_values().map(|draft| draft.package).collect();
+            let mut install_packages: Vec<InstallPackage> = packages
+                .into_values()
+                .map(super::graph::install_package_from_draft)
+                .collect();
             install_packages
                 .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
             dedupe_install_packages_by_identity(&mut install_packages)?;
