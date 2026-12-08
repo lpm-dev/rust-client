@@ -4012,43 +4012,74 @@ async fn workspace_members_resolve_their_own_workspace_peers_and_leave_the_root_
 }
 
 #[tokio::test]
-async fn member_and_filtered_installs_leave_the_workspace_root_node_modules_alone() {
+async fn installs_without_the_root_link_members_at_the_root_but_never_over_the_roots_own() {
     let mock = MockRegistry::start().await;
-    let project = mount_peer_workspace(&mock).await;
-    let root_node_modules = project.path().join("node_modules");
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-declares-tokens",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": { "@fixture/tokens": "file:./vendor/tokens" }
+}"#,
+    );
+    project.write_file(
+        "vendor/tokens/package.json",
+        r#"{ "name": "@fixture/tokens", "version": "2.0.0" }"#,
+    );
+    project.write_file("vendor/tokens/index.js", "module.exports = 'vendor';\n");
+    project.write_file(
+        "packages/tokens/package.json",
+        r#"{ "name": "@fixture/tokens", "version": "1.0.0" }"#,
+    );
+    project.write_file("packages/tokens/index.js", "module.exports = 'tokens';\n");
+    project.write_file(
+        "packages/core/package.json",
+        r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/tokens": "workspace:*" }
+}"#,
+    );
+    project.write_file(
+        "packages/core/index.js",
+        "module.exports = 'core+' + require('@fixture/tokens');\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/core": "workspace:*" }
+}"#,
+    );
+    let install = |dir: &str, args: &[&str]| {
+        let output = lpm_with_registry(&project, &mock.url())
+            .current_dir(project.path().join(dir))
+            .arg("install")
+            .args(args)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, &format!("install in {dir:?} with {args:?}"));
+    };
 
-    let member = lpm_with_registry(&project, &mock.url())
-        .current_dir(project.path().join("packages/core"))
-        .arg("install")
-        .args(INSTALL_FLAGS)
-        .output()
-        .expect("run member install");
-    assert_install_succeeded(&member, "a member's own install should succeed");
-    assert!(
-        !root_node_modules.exists(),
-        "a member's own install writes nothing into the workspace root",
-    );
-    assert_eq!(
-        node_require(&project, "packages/core", "@fixture/tokens"),
-        "tokens"
-    );
+    install("", &["--recursive"]);
+    assert_eq!(node_require(&project, "", "@fixture/tokens"), "vendor");
 
-    let filtered = lpm_with_registry(&project, &mock.url())
-        .arg("install")
-        .arg("--recursive")
-        .args(["--filter", "@fixture/app"])
-        .args(INSTALL_FLAGS)
-        .output()
-        .expect("run filtered recursive install");
-    assert_install_succeeded(&filtered, "a filtered recursive install should succeed");
-    assert!(
-        !root_node_modules.exists(),
-        "a filtered recursive install leaves the excluded root alone",
-    );
+    // Without the root in the install, app's workspace dependency core is
+    // reached through its real path and finds its own tokens at the root;
+    // the root's own @fixture/tokens stays the root's.
+    remove_installed_trees(&project, &["packages/core"]);
+    install("packages/app", &["--force"]);
     assert_eq!(
-        node_require(&project, "packages/app", "@fixture/library"),
-        "library+core+tokens",
+        node_require(&project, "packages/app", "@fixture/core"),
+        "core+tokens"
     );
+    assert_eq!(node_require(&project, "", "@fixture/tokens"), "vendor");
+
+    install("", &["--recursive", "--filter", "@fixture/app", "--force"]);
+    assert_eq!(node_require(&project, "", "@fixture/tokens"), "vendor");
 }
 
 #[cfg(unix)]

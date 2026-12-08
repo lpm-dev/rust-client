@@ -1301,13 +1301,48 @@ pub(super) fn filter_optional_workspace_member_links(
     original_len - workspace_member_deps.len()
 }
 
+tokio::task_local! {
+    static ROOT_TARGET_OWNS_ROOT_NODE_MODULES: ();
+}
+
+/// Run a member's install as part of a recursive install that also
+/// installs the workspace root. The root's own install owns the root's
+/// `node_modules` and reconciles away links it doesn't declare, possibly
+/// while the member writes there, so the member links only into its own
+/// `node_modules`. Every member of such an install has one, with its own
+/// workspace dependencies and peers.
+pub(super) async fn with_root_target_owning_root_node_modules<F: std::future::Future>(
+    future: F,
+) -> F::Output {
+    ROOT_TARGET_OWNS_ROOT_NODE_MODULES.scope((), future).await
+}
+
+fn root_target_owns_root_node_modules() -> bool {
+    ROOT_TARGET_OWNS_ROOT_NODE_MODULES.try_with(|()| ()).is_ok()
+}
+
+/// Whether the workspace root's manifest declares `name`, as a dependency of
+/// any kind or a peer: its own install links that name.
+fn root_declares(workspace: &lpm_workspace::Workspace, name: &str) -> bool {
+    let root = &workspace.root_package;
+    root.dependencies.contains_key(name)
+        || root.dev_dependencies.contains_key(name)
+        || root.optional_dependencies.contains_key(name)
+        || root.peer_dependencies.contains_key(name)
+}
+
 /// Symlink workspace member dependencies into `<project_dir>/node_modules/<name>`.
 ///
-/// A project links only into its own `node_modules`, never into the
-/// workspace root's, which the root's own install owns: a member's own
-/// workspace peers are linked here too (see [`own_workspace_peer_links`]),
-/// so code reached through a member's real path resolves them from the
-/// member itself.
+/// A member installed without the workspace root, on its own or in a
+/// filtered recursive install, also links them into the root's
+/// `node_modules`: its workspace dependencies may not be installed
+/// themselves, and their code, reached through its real path, resolves
+/// its own workspace dependencies from the root. It never replaces a name
+/// the root declares. When the root installs in the same recursive
+/// install, the root's `node_modules` is left to it (see
+/// [`with_root_target_owning_root_node_modules`]); a member's own
+/// workspace peers are linked into its own `node_modules` instead (see
+/// [`own_workspace_peer_links`]).
 ///
 /// Called AFTER `link_packages` (or `link_packages_hoisted`) so that the
 /// linker's stale-symlink cleanup pass — which removes any
@@ -1329,14 +1364,37 @@ pub(super) fn link_workspace_members(
 
     let node_modules = project_dir.join("node_modules");
     std::fs::create_dir_all(&node_modules).map_err(LpmError::Io)?;
-    for member in members {
-        lpm_linker::link_workspace_member(&node_modules, &member.link_name, &member.source_dir)
+    let workspace_root = if root_target_owns_root_node_modules() {
+        None
+    } else {
+        crate::workspace_discovery_cache::discover_workspace(project_dir)
+            .ok()
+            .flatten()
+            .filter(|workspace| workspace.root != project_dir)
+    };
+    let root_node_modules = workspace_root
+        .as_ref()
+        .map(|workspace| workspace.root.join("node_modules"));
+    if let Some(root_node_modules) = &root_node_modules {
+        std::fs::create_dir_all(root_node_modules).map_err(LpmError::Io)?;
+    }
+
+    let link = |node_modules: &Path, member: &WorkspaceMemberLink| {
+        lpm_linker::link_workspace_member(node_modules, &member.link_name, &member.source_dir)
             .map_err(|e| {
                 LpmError::Workspace(format!(
                     "failed to link workspace member {}: {e}",
                     member.link_name
                 ))
-            })?;
+            })
+    };
+    for member in members {
+        link(&node_modules, member)?;
+        if let (Some(workspace), Some(root_node_modules)) = (&workspace_root, &root_node_modules)
+            && !root_declares(workspace, &member.link_name)
+        {
+            link(root_node_modules, member)?;
+        }
     }
     Ok(members.len())
 }

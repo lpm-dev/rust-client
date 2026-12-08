@@ -666,8 +666,8 @@ fn link_workspace_members_is_idempotent_across_repeated_calls() {
     assert_eq!(resolved, core_dir.canonicalize().unwrap());
 }
 
-#[test]
-fn link_workspace_members_links_only_into_the_projects_own_node_modules() {
+#[tokio::test]
+async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_install() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_workspace_for_install_tests(
@@ -688,15 +688,117 @@ fn link_workspace_members_links_only_into_the_projects_own_node_modules() {
         optional: false,
     }];
 
-    assert_eq!(link_workspace_members(&app_dir, &members).unwrap(), 1);
+    let linked = super::super::workspace::with_root_target_owning_root_node_modules(async {
+        link_workspace_members(&app_dir, &members)
+    })
+    .await
+    .unwrap();
 
+    assert_eq!(linked, 1);
     assert_eq!(
         std::fs::canonicalize(app_dir.join("node_modules/@test/core")).unwrap(),
         core_dir.canonicalize().unwrap(),
     );
     assert!(
         !root.join("node_modules").exists(),
-        "a member never writes into the workspace root's node_modules",
+        "the root target links the root's node_modules itself",
+    );
+}
+
+#[test]
+fn link_workspace_members_from_member_also_populates_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/core", "packages/core"),
+            ("@test/tokens", "packages/tokens"),
+        ],
+    );
+
+    let app_dir = root.join("packages/app");
+    let core_dir = root.join("packages/core");
+    let tokens_dir = root.join("packages/tokens");
+
+    let members = vec![
+        WorkspaceMemberLink {
+            name: "@test/core".to_string(),
+            link_name: "@test/core".to_string(),
+            version: "0.0.0".to_string(),
+            package_dir: core_dir.clone(),
+            source_dir: core_dir.clone(),
+            optional: false,
+        },
+        WorkspaceMemberLink {
+            name: "@test/tokens".to_string(),
+            link_name: "@test/tokens".to_string(),
+            version: "0.0.0".to_string(),
+            package_dir: tokens_dir.clone(),
+            source_dir: tokens_dir.clone(),
+            optional: false,
+        },
+    ];
+
+    link_workspace_members(&app_dir, &members).unwrap();
+
+    let root_core_link = root.join("node_modules").join("@test").join("core");
+    let root_tokens_link = root.join("node_modules").join("@test").join("tokens");
+
+    assert_eq!(
+        std::fs::canonicalize(&root_core_link).unwrap(),
+        core_dir.canonicalize().unwrap(),
+        "workspace-root node_modules must expose @test/core for realpath-based transitive imports"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&root_tokens_link).unwrap(),
+        tokens_dir.canonicalize().unwrap(),
+        "workspace-root node_modules must expose @test/tokens for realpath-based transitive imports"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn link_workspace_members_never_replaces_a_name_the_workspace_root_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/core", "packages/core"),
+        ],
+    );
+    let mut root_manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+    root_manifest["dependencies"] = serde_json::json!({ "@test/core": "file:./vendor/core" });
+    std::fs::write(root.join("package.json"), root_manifest.to_string()).unwrap();
+    let vendor_core = root.join("vendor/core");
+    std::fs::create_dir_all(&vendor_core).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/@test")).unwrap();
+    std::os::unix::fs::symlink(&vendor_core, root.join("node_modules/@test/core")).unwrap();
+
+    let app_dir = root.join("packages/app");
+    let core_dir = root.join("packages/core");
+    let members = vec![WorkspaceMemberLink {
+        name: "@test/core".to_string(),
+        link_name: "@test/core".to_string(),
+        version: "0.0.0".to_string(),
+        package_dir: core_dir.clone(),
+        source_dir: core_dir.clone(),
+        optional: false,
+    }];
+    link_workspace_members(&app_dir, &members).unwrap();
+
+    assert_eq!(
+        std::fs::canonicalize(app_dir.join("node_modules/@test/core")).unwrap(),
+        core_dir.canonicalize().unwrap(),
+    );
+    assert_eq!(
+        std::fs::canonicalize(root.join("node_modules/@test/core")).unwrap(),
+        vendor_core.canonicalize().unwrap(),
+        "the root's own link stays the root's",
     );
 }
 
