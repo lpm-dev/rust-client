@@ -1902,8 +1902,13 @@ async fn env_pull_overwrites_local_state_with_remote_environments() {
         String::from_utf8_lossy(&live_list.stdout),
         String::from_utf8_lossy(&live_list.stderr),
     );
+    let live_list = parse_json_output(&live_list.stdout);
     assert_eq!(
-        parse_json_output(&live_list.stdout)["values"],
+        live_list["env"], "live",
+        "the envelope names the environment read"
+    );
+    assert_eq!(
+        live_list["values"],
         serde_json::json!({
             "LIVE_ONLY": "remote-live"
         })
