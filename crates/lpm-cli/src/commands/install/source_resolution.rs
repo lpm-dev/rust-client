@@ -2582,9 +2582,26 @@ fn source_dep_specs_from_value_with_bundled(
                     .map(|specifier| (name.clone(), specifier.to_string()))
             })
             .collect::<HashMap<_, _>>();
-        lpm_workspace::resolve_catalog_protocol(&mut resolved_specs, catalogs)
-            .map_err(catalog_protocol_error_to_lpm)?;
-        for (local_name, raw) in deps {
+        if field == "peerDependencies" {
+            // A peer the catalogs can't resolve is an unmet peer, which the
+            // declaring package's own install reports.
+            resolved_specs.retain(
+                |name, specifier| match lpm_workspace::resolve_catalog_reference(
+                    name, specifier, catalogs,
+                ) {
+                    Ok(Some(resolved)) => {
+                        *specifier = resolved.to_string();
+                        true
+                    }
+                    Ok(None) => true,
+                    Err(_) => false,
+                },
+            );
+        } else {
+            lpm_workspace::resolve_catalog_protocol(&mut resolved_specs, catalogs)
+                .map_err(catalog_protocol_error_to_lpm)?;
+        }
+        for local_name in deps.keys() {
             if field == "dependencies" && optional_names.contains(local_name.as_str()) {
                 continue;
             }
@@ -2593,12 +2610,9 @@ fn source_dep_specs_from_value_with_bundled(
             {
                 continue;
             }
-            let Some(original_raw) = raw.as_str() else {
+            let Some(raw_str) = resolved_specs.get(local_name).map(String::as_str) else {
                 continue;
             };
-            let raw_str = resolved_specs
-                .get(local_name)
-                .map_or(original_raw, String::as_str);
             let normalized_spec = lpm_resolver::normalize_jsr_dependency(local_name, raw_str)
                 .map_err(|e| {
                     LpmError::DependencySource(format!(

@@ -869,6 +869,8 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
     pub(super) warnings: &'a [String],
+    pub(super) project_name: Option<&'a str>,
+    pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
 }
 
 pub(super) async fn run_empty_dependency_install_phase(
@@ -896,6 +898,8 @@ pub(super) async fn run_empty_dependency_install_phase(
         dependency_engine_policy,
         current_importer_snapshot,
         warnings,
+        project_name,
+        own_workspace_peers,
     } = input;
 
     if cleanup_catalogs_in_pipeline {
@@ -920,6 +924,14 @@ pub(super) async fn run_empty_dependency_install_phase(
                 lpm_linker::link_packages_hoisted(project_dir, &[], false, None)?;
             }
         }
+    }
+    let workspace_links = link_workspace_members(project_dir, &[], own_workspace_peers)?;
+    workspace_links.report(project_name, project_dir, json_output);
+    if workspace_links.linked > 0 && emit_install_report && !json_output {
+        output::info_line(crate::install_ui::terminal_line!(
+            "Linked {} workspace member(s)",
+            install_ui::bold(&workspace_links.linked.to_string())
+        ));
     }
     let link_ms = link_start.elapsed().as_millis();
     let elapsed = start.elapsed();
@@ -1139,7 +1151,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) npm_firewall_bypass: &'a crate::firewall_bypass::FirewallBypassRules,
     pub(super) policy_extension_configs: &'a [policy_extensions::PolicyExtensionConfig],
     pub(super) workspace_member_deps: &'a mut Vec<WorkspaceMemberLink>,
-    pub(super) own_workspace_peer_links: &'a [WorkspaceMemberLink],
+    pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
     pub(super) all_workspace_members: &'a [WorkspaceMemberLink],
     pub(super) v2_workspace_root_pre_resolve: &'a V2WorkspaceRootPreResolveResult,
     pub(super) start: Instant,
@@ -1196,7 +1208,7 @@ pub(super) async fn run_offline_install_phase(
         npm_firewall_bypass,
         policy_extension_configs,
         workspace_member_deps,
-        own_workspace_peer_links,
+        own_workspace_peers,
         all_workspace_members,
         v2_workspace_root_pre_resolve,
         start,
@@ -1389,7 +1401,12 @@ pub(super) async fn run_offline_install_phase(
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);
     }
-    if !requested_v2_mode {
+    if requested_v2_mode {
+        skip_optional_workspace_members_with_rejected_engines(
+            workspace_member_deps,
+            dependency_engine_policy,
+        )?;
+    } else {
         enforce_required_workspace_member_engines(workspace_member_deps, dependency_engine_policy)?;
     }
     if !strict_integrity {
@@ -1481,7 +1498,7 @@ pub(super) async fn run_offline_install_phase(
         linker_mode,
         force,
         workspace_member_deps,
-        own_workspace_peer_links,
+        own_workspace_peers,
         current_lockfile_patches,
         &omitted_patch_targets,
         script_policy_override,

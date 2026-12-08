@@ -1183,13 +1183,17 @@ async fn run_workspace_target_install(
     ));
     let completion = match &capture {
         Some(capture) => {
-            crate::workspace_discovery_cache::scope(
+            let completion = crate::workspace_discovery_cache::scope(
                 Arc::clone(&scoped_workspace),
                 root_provider_fingerprint.as_ref().map(Arc::clone),
                 Arc::clone(&workspace_freshness_cache),
                 report_capture::scope(Arc::clone(capture), install),
             )
-            .await?
+            .await;
+            if completion.is_err() {
+                report_capture::print_unreported_warnings(capture);
+            }
+            completion?
         }
         None => {
             crate::workspace_discovery_cache::scope(

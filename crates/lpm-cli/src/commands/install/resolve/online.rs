@@ -256,7 +256,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);
     }
-    if !requested_v2_mode {
+    if requested_v2_mode {
+        skip_optional_workspace_members_with_rejected_engines(
+            workspace_member_deps,
+            dependency_engine_policy.as_ref(),
+        )?;
+    } else {
         enforce_required_workspace_member_engines(
             workspace_member_deps,
             dependency_engine_policy.as_ref(),

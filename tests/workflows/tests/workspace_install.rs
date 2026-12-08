@@ -4440,10 +4440,28 @@ async fn a_workspace_peer_naming_no_member_is_reported_and_fails_no_install() {
         node_require(&project, "packages/app", "@fixture/core"),
         "core"
     );
+
+    let member_json = install_output(&project, &mock, "packages/core", &["--force", "--json"]);
+    assert_install_succeeded(&member_json, "a member-only --json install");
+    let report: serde_json::Value = serde_json::from_slice(&member_json.stdout)
+        .unwrap_or_else(|error| panic!("stdout is one JSON report: {error}"));
+    assert!(
+        report["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.iter().any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("@fixture/gone")))),
+        "{report}",
+    );
+    assert!(
+        !String::from_utf8_lossy(&member_json.stderr).contains("@fixture/gone"),
+        "{}",
+        String::from_utf8_lossy(&member_json.stderr),
+    );
 }
 
 #[tokio::test]
-async fn optional_workspace_peers_are_not_linked_through_a_dependency() {
+async fn a_missing_optional_workspace_peer_fails_no_install() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(
         r#"{
@@ -5289,6 +5307,7 @@ async fn workspace_peers_resolve_under_every_store_and_linker() {
     let mock = MockRegistry::start().await;
     for (label, store_version, linker) in [
         ("v1 store", Some("v1"), None),
+        ("v3 store", Some("v3"), None),
         ("hoisted linker", None, Some("hoisted")),
     ] {
         let project = mount_peer_workspace(&mock).await;
@@ -5402,5 +5421,678 @@ async fn workspace_links_survive_refreshing_patched_packages_for_the_dev_entrypo
         node_require(&project, "packages/app", "@fixture/lib"),
         "built-lib",
         "the publish-directory link survives the patched-package refresh",
+    );
+}
+
+#[tokio::test]
+async fn a_peer_only_member_installs_offline_without_a_lockfile() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "peer-only-offline",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "provider",
+                r#"{ "name": "@fixture/provider", "version": "1.0.0" }"#,
+                "module.exports = 'provider';\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/provider": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "packages/app", &["--offline"]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/provider"),
+        "provider"
+    );
+}
+
+#[tokio::test]
+async fn the_roots_own_install_takes_over_a_link_an_install_without_it_made() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-takes-over",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": { "@fixture/y": "workspace:*" }
+}"#,
+    );
+    for (member, value) in [("x", "x"), ("other", "other")] {
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{ "name": "@fixture/{member}", "version": "1.0.0", "publishConfig": {{ "directory": "dist" }} }}"#
+            ),
+        );
+        project.write_file(
+            &format!("packages/{member}/dist/index.js"),
+            &format!("module.exports = '{value}';\n"),
+        );
+    }
+    write_members(
+        &project,
+        &[
+            (
+                "y",
+                r#"{
+  "name": "@fixture/y",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/x": "workspace:*" }
+}"#,
+                "module.exports = 'y+' + require('@fixture/x');\n",
+            ),
+            (
+                "m1",
+                r#"{
+  "name": "@fixture/m1",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/x": "workspace:*" }
+}"#,
+                "",
+            ),
+            (
+                "m2",
+                r#"{
+  "name": "@fixture/m2",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/x": "link:../other" }
+}"#,
+                "",
+            ),
+        ],
+    );
+    let root_x = project.path().join("node_modules/@fixture/x");
+
+    install_in(&project, &mock, "packages/m1", &[]);
+    install_in(&project, &mock, "", &["--no-recursive", "--force"]);
+    let after_root = std::fs::canonicalize(&root_x).unwrap();
+    assert_eq!(
+        after_root,
+        std::fs::canonicalize(project.path().join("packages/x/dist")).unwrap(),
+        "the root's own install links x itself",
+    );
+
+    install_in(&project, &mock, "packages/m2", &[]);
+    assert_eq!(
+        std::fs::canonicalize(&root_x).unwrap(),
+        after_root,
+        "a link the root's own install made is the root's",
+    );
+}
+
+#[tokio::test]
+async fn an_omitted_dev_dependency_still_reaches_the_lockfile() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "omitted-dev-lockfile",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "provider",
+                r#"{ "name": "@fixture/provider", "version": "1.0.0" }"#,
+                "module.exports = 'provider';\n",
+            ),
+            (
+                "child",
+                r#"{ "name": "@fixture/child", "version": "1.0.0" }"#,
+                "module.exports = 'child';\n",
+            ),
+            (
+                "other",
+                r#"{
+  "name": "@fixture/other",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/child": "workspace:*" }
+}"#,
+                "module.exports = 'other+' + require('@fixture/child');\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "devDependencies": { "@fixture/provider": "link:../other" },
+  "peerDependencies": { "@fixture/provider": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "packages/app", &["--omit", "dev"]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/provider"),
+        "provider"
+    );
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("@fixture/child"),
+        "the omitted dev dependency's graph is still recorded:\n{lockfile}",
+    );
+}
+
+#[tokio::test]
+async fn an_own_workspace_peer_holds_its_name_against_a_dependencys_alias() {
+    let mock = MockRegistry::start().await;
+    for (dir, args) in [("packages/app", &[][..]), ("", &["--recursive"][..])] {
+        let project = TempProject::empty(
+            r#"{
+  "name": "peer-over-alias",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+        );
+        write_members(
+            &project,
+            &[
+                (
+                    "provider",
+                    r#"{ "name": "@fixture/provider", "version": "1.0.0" }"#,
+                    "module.exports = 'provider';\n",
+                ),
+                (
+                    "other",
+                    r#"{ "name": "@fixture/other", "version": "1.0.0" }"#,
+                    "module.exports = 'other';\n",
+                ),
+                (
+                    "lib",
+                    r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/provider": "link:../other" }
+}"#,
+                    "module.exports = 'lib+' + require('@fixture/provider');\n",
+                ),
+                (
+                    "app",
+                    r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" },
+  "peerDependencies": { "@fixture/provider": "workspace:*" }
+}"#,
+                    "",
+                ),
+            ],
+        );
+
+        install_in(&project, &mock, dir, args);
+        assert_eq!(
+            node_require(&project, "packages/app", "@fixture/provider"),
+            "provider",
+            "the app's own peer; install in {dir:?} with {args:?}",
+        );
+        assert_eq!(
+            node_require(&project, "packages/app", "@fixture/lib"),
+            "lib+other",
+            "lib's own alias; install in {dir:?} with {args:?}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_own_workspace_peer_finds_its_own_workspace_dependencies() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "peer-closure",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "x",
+                r#"{ "name": "@fixture/x", "version": "1.0.0" }"#,
+                "module.exports = 'x';\n",
+            ),
+            (
+                "provider",
+                r#"{
+  "name": "@fixture/provider",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/x": "workspace:*" }
+}"#,
+                "module.exports = 'provider+' + require('@fixture/x');\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/provider": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "packages/app", &[]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/provider"),
+        "provider+x"
+    );
+}
+
+#[tokio::test]
+async fn an_optional_workspace_peer_with_mismatched_engines_is_left_out_of_a_consumers_install() {
+    let mock = MockRegistry::start().await;
+    // v2 with --omit optional keeps a wired optional peer as required, on
+    // main too; that filter is outside workspace linking.
+    for (store_version, omit_optional) in [("v1", false), ("v1", true), ("v2", false)] {
+        {
+            let project = TempProject::empty(
+                r#"{
+  "name": "optional-peer-engines",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+            );
+            write_members(
+                &project,
+                &[
+                    (
+                        "native",
+                        r#"{ "name": "@fixture/native", "version": "1.0.0", "engines": { "node": ">=999.0.0" } }"#,
+                        "module.exports = 'native';\n",
+                    ),
+                    (
+                        "lib",
+                        r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "build" },
+  "peerDependencies": { "@fixture/native": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/native": { "optional": true } }
+}"#,
+                        "",
+                    ),
+                    (
+                        "app",
+                        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" }
+}"#,
+                        "",
+                    ),
+                ],
+            );
+            project.write_file("packages/lib/build/index.js", "module.exports = 'lib';\n");
+            let mut command = lpm_with_registry(&project, &mock.url());
+            support::configure_fake_node(&mut command, &project, "20.0.0");
+            command
+                .env("LPM_STORE_VERSION", store_version)
+                .current_dir(project.path().join("packages/app"))
+                .arg("install")
+                .args(INSTALL_FLAGS);
+            if omit_optional {
+                command.args(["--omit", "optional"]);
+            }
+            let output = command.output().expect("run install");
+            let context = format!("{store_version}, omit optional: {omit_optional}");
+            assert_install_succeeded(&output, &context);
+            assert!(
+                !project.file_exists("node_modules/@fixture/native"),
+                "{context}: the left-out optional peer isn't linked at the root",
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_peer_missing_from_the_catalogs_fails_no_consumer_install() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "catalog-peer-missing",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "provider",
+                r#"{ "name": "@fixture/provider", "version": "1.0.0" }"#,
+                "module.exports = 'provider';\n",
+            ),
+            (
+                "lib",
+                r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/provider": "catalog:" }
+}"#,
+                "module.exports = 'lib';\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    let lib = install_output(&project, &mock, "packages/lib", &[]);
+    assert_install_succeeded(&lib, "the declaring member's install");
+    assert!(
+        String::from_utf8_lossy(&lib.stderr).contains("not linking peer @fixture/provider"),
+        "{}",
+        String::from_utf8_lossy(&lib.stderr),
+    );
+    install_in(&project, &mock, "packages/app", &[]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/lib"),
+        "lib"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_the_project_also_links_as_a_dev_dependency_keeps_that_link_with_dev_left_out() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2"] {
+        let project = mount_peer_workspace(&mock).await;
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/library"))
+            .args(["install", "--omit", "dev"])
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, store_version);
+        assert_eq!(
+            node_require(&project, "packages/library", "@fixture/core"),
+            "core+tokens",
+            "{store_version}: core, both library's peer and its devDependency, keeps \
+             the dependency's link and what it resolves",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_root_peer_naming_no_member_is_reported_once() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-missing-peer",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "peerDependencies": { "@fixture/gone": "workspace:*" }
+}"#,
+    );
+    write_members(
+        &project,
+        &[(
+            "core",
+            r#"{ "name": "@fixture/core", "version": "1.0.0" }"#,
+            "module.exports = 'core';\n",
+        )],
+    );
+    let warning = "not linking peer @fixture/gone";
+
+    install_in(&project, &mock, "", &["--recursive"]);
+    let forced = install_output(&project, &mock, "", &["--recursive", "--force"]);
+    assert_install_succeeded(&forced, "a forced recursive install");
+    assert_eq!(
+        String::from_utf8_lossy(&forced.stderr)
+            .matches(warning)
+            .count(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&forced.stderr),
+    );
+
+    let up_to_date = install_output(&project, &mock, "", &["--recursive"]);
+    assert_install_succeeded(&up_to_date, "an up-to-date recursive install");
+    assert_eq!(
+        String::from_utf8_lossy(&up_to_date.stderr)
+            .matches(warning)
+            .count(),
+        0,
+        "an install with nothing to do doesn't report it again:\n{}",
+        String::from_utf8_lossy(&up_to_date.stderr),
+    );
+
+    let json = install_output(&project, &mock, "", &["--recursive", "--force", "--json"]);
+    assert_install_succeeded(&json, "a forced recursive --json install");
+    assert_eq!(
+        String::from_utf8_lossy(&json.stderr)
+            .matches(warning)
+            .count(),
+        0,
+        "{}",
+        String::from_utf8_lossy(&json.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let reported: usize = report["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|target| target["warnings"].as_array())
+        .flatten()
+        .filter(|text| text.as_str().is_some_and(|text| text.contains(warning)))
+        .count();
+    assert_eq!(reported, 1, "{report}");
+}
+
+#[tokio::test]
+async fn a_json_install_that_fails_still_reports_its_workspace_peer_warnings() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "failing-json-install",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[(
+            "app",
+            r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "fixture-absent-package": "1.0.0" },
+  "peerDependencies": { "@fixture/gone": "workspace:*" }
+}"#,
+            "",
+        )],
+    );
+
+    let output = install_output(&project, &mock, "packages/app", &["--json"]);
+    assert!(
+        !output.status.success(),
+        "the missing registry package fails the install"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not linking peer @fixture/gone"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
+async fn a_dev_and_peer_member_left_out_with_dev_still_finds_its_workspace_dependencies() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2"] {
+        let project = TempProject::empty(
+            r#"{
+  "name": "dev-peer-closure",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+        );
+        write_members(
+            &project,
+            &[
+                (
+                    "b",
+                    r#"{ "name": "@fixture/b", "version": "1.0.0" }"#,
+                    "module.exports = 'b';\n",
+                ),
+                (
+                    "a",
+                    r#"{
+  "name": "@fixture/a",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/b": "workspace:*" }
+}"#,
+                    "module.exports = 'a+' + require('@fixture/b');\n",
+                ),
+                (
+                    "p",
+                    r#"{
+  "name": "@fixture/p",
+  "version": "1.0.0",
+  "devDependencies": { "@fixture/a": "workspace:*" },
+  "peerDependencies": { "@fixture/a": "workspace:*" }
+}"#,
+                    "",
+                ),
+            ],
+        );
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/p"))
+            .args(["install", "--omit", "dev"])
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, store_version);
+        assert_eq!(
+            node_require(&project, "packages/p", "@fixture/a"),
+            "a+b",
+            "{store_version}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_import_checks_count_own_workspace_peers_as_installed() {
+    let mock = MockRegistry::start().await;
+    let project = mount_peer_workspace(&mock).await;
+    project.write_file(
+        "packages/core/package.json",
+        r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "dependencies": { "app-only": "1.0.0" },
+  "peerDependencies": { "@fixture/tokens": "workspace:*" },
+  "lpm": { "strictDeps": "strict" }
+}"#,
+    );
+
+    let output = install_output(&project, &mock, "packages/core", &[]);
+    assert_install_succeeded(&output, "a strict member install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("will fail at runtime"), "{stderr}");
+    assert_eq!(
+        node_require(&project, "packages/core", "@fixture/tokens"),
+        "tokens"
+    );
+}
+
+#[tokio::test]
+async fn installs_that_print_no_json_report_still_show_workspace_peer_warnings() {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(&mock, &[("app-only", "1.0.0")]).await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "embedded-install-warnings",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    let app_manifest = r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "app-only": "1.0.0" },
+  "peerDependencies": { "@fixture/gone": "workspace:*" }
+}"#;
+    write_members(&project, &[("app", app_manifest, "")]);
+    let warning = "not linking peer @fixture/gone";
+
+    let tidy = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args(["tidy", "--fix", "--json"])
+        .output()
+        .expect("run tidy");
+    let tidy_report: serde_json::Value = serde_json::from_slice(&tidy.stdout)
+        .unwrap_or_else(|error| panic!("stdout is one JSON report: {error}"));
+    assert_eq!(
+        tidy_report["fixed"], true,
+        "tidy removed the unused dependency and reinstalled: {tidy_report}",
+    );
+    assert!(
+        String::from_utf8_lossy(&tidy.stderr).contains(warning),
+        "{}",
+        String::from_utf8_lossy(&tidy.stderr),
+    );
+
+    remove_installed_trees(&project, &["", "packages/app"]);
+    project.write_file("packages/app/package.json", app_manifest);
+    let spike = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .env("LPM_STORE_VERSION", "v2")
+        .env("LPM_EXPERIMENTAL_INSTALLER_SPIKE", "1")
+        .env("LPM_INSTALLER_SPIKE_BENCHMARK_ONLY", "1")
+        .env("LPM_INSTALLER_SPIKE_GRAPH", "resolve-worklist")
+        .env("LPM_INSTALLER_SPIKE_PARITY", "deny")
+        .args(["install", "--json", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run experimental install");
+    assert_install_succeeded(&spike, "the experimental installer");
+    let report: serde_json::Value = serde_json::from_slice(&spike.stdout)
+        .unwrap_or_else(|error| panic!("stdout is one JSON report: {error}"));
+    assert_eq!(report["experimental"], "installer-spike", "{report}");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|text| text.as_str().is_some_and(|text| text.contains(warning)))),
+        "{report}",
     );
 }

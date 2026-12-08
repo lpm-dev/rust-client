@@ -69,6 +69,20 @@ pub(crate) fn push_warning(warning: String) -> Option<String> {
     warning
 }
 
+/// Print on the terminal the warnings `capture` holds that no envelope
+/// carried, as when the install failed before reporting.
+pub(crate) fn print_unreported_warnings(capture: &CapturedInstallReport) {
+    let warnings = std::mem::take(
+        &mut *capture
+            .warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for warning in warnings {
+        crate::output::warn(&warning);
+    }
+}
+
 pub(crate) fn take(capture: &CapturedInstallReport) -> Option<serde_json::Value> {
     capture
         .value
