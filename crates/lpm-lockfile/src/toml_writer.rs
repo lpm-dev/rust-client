@@ -835,7 +835,11 @@ mod tests {
             } else {
                 vec![["alias-a".into(), "real-a".into()]]
             },
-            optional_dependencies: Vec::new(),
+            optional_dependencies: if multi {
+                vec!["@scope/dep-b".into(), "dep-a".into()]
+            } else {
+                vec!["dep-a".into()]
+            },
             peers: if multi {
                 vec!["react@19.0.0".into(), "react-dom@19.0.0".into()]
             } else {
@@ -1070,6 +1074,7 @@ mod tests {
         pkg.dependencies.clear();
         pkg.dependency_targets.clear();
         pkg.alias_dependencies.clear();
+        pkg.optional_dependencies.clear();
         pkg.peers.clear();
         pkg.peer_edges.clear();
         pkg.peer_targets.clear();

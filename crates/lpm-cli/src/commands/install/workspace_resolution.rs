@@ -1411,16 +1411,16 @@ impl RootProviderSnapshot {
         let local = local_provider_fingerprints(root_dir, workspace_packages);
         let manifest = root_manifest_bytes(root_dir);
         let fingerprint = root_provider_fingerprint(&manifest, &direct, &rows, &local, omit_policy);
-        if omit_policy.dev {
-            super::filter_dev_packages_for_install(
-                &mut packages,
-                production_dependency_names,
-                omit_policy.optional,
-            );
-        }
-        if omit_policy.optional {
-            super::filter_optional_packages(&mut packages, root_optional_dependency_names);
-        }
+        super::filter_omitted_packages(
+            &mut packages,
+            omit_policy,
+            super::OmittedRoots {
+                production: production_dependency_names,
+                optional: root_optional_dependency_names,
+                kept_by_peers: &super::workspace::KeptPeerRoots::default(),
+            },
+            &[],
+        );
         let mut by_instance = HashMap::with_capacity(packages.len());
         let mut registry_by_name_version = HashMap::<(&str, &str), Vec<usize>>::new();
         let mut source_by_wrapper = HashMap::<String, Vec<usize>>::new();

@@ -1054,3 +1054,50 @@ fn dedupe_install_packages_by_identity_rejects_conflicting_peer_targets() {
         "failed validation must not partially mutate the install graph",
     );
 }
+
+#[test]
+fn merging_copies_keeps_optional_slots_recorded_only_while_they_cover_every_dependency() {
+    let copy = |dependencies: &[&str], optional_dependencies: Option<&[&str]>| {
+        let mut package = install_package_for_tarball("ignored", None);
+        package.name = "host".to_string();
+        package.version = "1.0.0".to_string();
+        package.source = "registry+https://registry.npmjs.org".to_string();
+        package.tarball_url = None;
+        package.dependencies = dependencies
+            .iter()
+            .map(|name| (name.to_string(), "1.0.0".to_string()))
+            .collect();
+        package.optional_dependencies =
+            optional_dependencies.map(|names| names.iter().map(|name| name.to_string()).collect());
+        package
+    };
+    let merged = |left, right| {
+        let mut packages = vec![left, right];
+        dedupe_install_packages_by_identity(&mut packages).expect("merge the copies");
+        assert_eq!(packages.len(), 1);
+        packages.remove(0).optional_dependencies
+    };
+
+    assert_eq!(
+        merged(copy(&["a", "b"], None), copy(&[], Some(&[]))),
+        None,
+        "a copy with no slots says nothing about the other's"
+    );
+    assert_eq!(
+        merged(copy(&["a", "b"], Some(&["b"])), copy(&["a"], None)),
+        Some(vec!["b".to_string()]),
+        "the recorded copy covers every slot the other has"
+    );
+    assert_eq!(
+        merged(copy(&["a"], Some(&[])), copy(&["a", "c"], None)),
+        None,
+        "slot c isn't recorded anywhere"
+    );
+    assert_eq!(
+        merged(
+            copy(&["a", "b"], Some(&["b"])),
+            copy(&["a", "c"], Some(&["c"]))
+        ),
+        Some(vec!["b".to_string(), "c".to_string()])
+    );
+}

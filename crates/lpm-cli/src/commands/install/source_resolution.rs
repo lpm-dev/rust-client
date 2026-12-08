@@ -3891,18 +3891,17 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                 }
             }
         }
+        // Every slot the fixup wires has a target.
         let mut optional_dependencies: Vec<String> = specs
             .iter()
-            .filter(|spec| spec.optional && matches!(spec.role, SourceDepRole::Dependency))
             .filter(|spec| {
-                deps_out
-                    .iter()
-                    .any(|(local_name, _)| *local_name == spec.local_name)
+                spec.optional
+                    && matches!(spec.role, SourceDepRole::Dependency)
+                    && dependency_targets_out.contains_key(&spec.local_name)
             })
             .map(|spec| spec.local_name.clone())
             .collect();
         optional_dependencies.sort_unstable();
-        optional_dependencies.dedup();
         p.dependencies = deps_out;
         p.dependency_targets = dependency_targets_out;
         p.peers = peers_out;

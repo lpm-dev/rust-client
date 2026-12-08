@@ -447,6 +447,10 @@ pub(super) fn merge_node_into_packages(
 /// manifest declares optional.
 pub(super) fn install_package_from_draft(draft: PackageDraft) -> InstallPackage {
     let PackageDraft { mut package, info } = draft;
+    if package.dependencies.is_empty() {
+        package.optional_dependencies = Some(Vec::new());
+        return package;
+    }
     let optional = info.optional_dependency_names(&package.version);
     let mut optional_dependencies: Vec<String> = package
         .dependencies
@@ -455,7 +459,6 @@ pub(super) fn install_package_from_draft(draft: PackageDraft) -> InstallPackage 
         .map(|(local_name, _)| local_name.clone())
         .collect();
     optional_dependencies.sort_unstable();
-    optional_dependencies.dedup();
     package.optional_dependencies = Some(optional_dependencies);
     package
 }

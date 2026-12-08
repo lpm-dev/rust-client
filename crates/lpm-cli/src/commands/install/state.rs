@@ -603,20 +603,16 @@ pub(super) async fn run_install_freshness_phase(
                 let ambient_peer_installs: &[String] = fast_lockfile
                     .as_deref()
                     .map_or(&[], |lf| lf.ambient_peer_installs.as_slice());
-                if input.omit_policy.dev {
-                    filter_dev_packages_for_install(
-                        &mut packages,
-                        input.production_dependency_names,
-                        input.omit_policy.optional,
-                    );
-                }
-                if input.omit_policy.optional {
-                    filter_optional_packages_for_install(
-                        &mut packages,
-                        input.root_optional_dependency_names,
-                        ambient_peer_installs,
-                    );
-                }
+                filter_omitted_packages(
+                    &mut packages,
+                    input.omit_policy,
+                    OmittedRoots {
+                        production: input.production_dependency_names,
+                        optional: input.root_optional_dependency_names,
+                        kept_by_peers: &super::workspace::KeptPeerRoots::default(),
+                    },
+                    ambient_peer_installs,
+                );
                 if input.strict_integrity {
                     enforce_registry_integrity_policy(&packages, true, input.json_output)?;
                 }

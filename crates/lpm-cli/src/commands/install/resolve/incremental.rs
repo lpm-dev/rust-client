@@ -553,7 +553,9 @@ pub(super) async fn try_incremental_resolution(
             reused_cache: Some(delta_shared_cache),
         });
     };
-    if spec.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+    if spec.lockfile_version
+        < lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+            .max(lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES)
         && !record_kept_optionality(&mut merged.packages[..merged.kept_count], &kept_summaries)
     {
         return Ok(IncrementalResolutionAttempt::Fallback {
@@ -1200,17 +1202,21 @@ fn record_kept_optionality(
             };
             edge.optional = *optional;
         }
-        let mut optional_dependencies: Vec<String> = package
-            .dependencies
-            .iter()
-            .filter(|(local_name, _)| {
-                summary
-                    .optional_deps
-                    .iter()
-                    .any(|(optional, _)| optional == local_name)
-            })
-            .map(|(local_name, _)| local_name.clone())
-            .collect();
+        let mut optional_dependencies: Vec<String> = if summary.optional_deps.is_empty() {
+            Vec::new()
+        } else {
+            package
+                .dependencies
+                .iter()
+                .filter(|(local_name, _)| {
+                    summary
+                        .optional_deps
+                        .iter()
+                        .any(|(optional, _)| optional == local_name)
+                })
+                .map(|(local_name, _)| local_name.clone())
+                .collect()
+        };
         optional_dependencies.sort_unstable();
         package.optional_dependencies = Some(optional_dependencies);
     }

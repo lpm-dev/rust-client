@@ -792,37 +792,79 @@ fn an_optional_dependency_edge_round_trips_through_the_fast_reader() {
 }
 
 #[test]
-fn a_lockfile_records_optional_dependency_edges_only_from_version_15_and_only_for_its_slots() {
-    let older = at_version(lockfile_with_a_dependency_edge(true), 14);
+fn a_lockfile_records_optional_dependency_edges_only_from_version_14_and_only_for_its_slots() {
+    let older = at_version(lockfile_with_a_dependency_edge(true), 13);
     let write_error = older
         .to_toml()
-        .expect_err("a version 14 writer records no optional dependency edges");
+        .expect_err("a version 13 writer records no optional dependency edges");
     let current = lockfile_with_a_dependency_edge(true).to_toml().unwrap();
     let read_error =
-        Lockfile::from_toml(&current.replacen("lockfile-version = 15", "lockfile-version = 14", 1))
-            .expect_err("a version 14 file records none either");
+        Lockfile::from_toml(&current.replacen("lockfile-version = 15", "lockfile-version = 13", 1))
+            .expect_err("a version 13 file records none either");
     for error in [write_error, read_error] {
         assert!(error.to_string().contains("optional dependency"), "{error}");
     }
+    let at_14 = at_version(lockfile_with_a_dependency_edge(true), 14);
+    let decoded = Lockfile::from_toml(&at_14.to_toml().expect("a version 14 writer keeps them"))
+        .expect("a version 14 reader takes them");
+    assert_eq!(host_row(&decoded).optional_dependencies, ["child"]);
 
-    let mut unknown_slot = lockfile_with_a_dependency_edge(true);
-    unknown_slot.packages[1].optional_dependencies = vec!["missing".to_string()];
-    assert_eq!(unknown_slot.packages[1].name, "host");
-    let error = unknown_slot
-        .to_toml()
-        .expect_err("an optional dependency names one of the row's dependency slots");
-    assert!(error.to_string().contains("missing"), "{error}");
+    let host_index = |lockfile: &Lockfile| {
+        lockfile
+            .packages
+            .iter()
+            .position(|package| package.name == "host")
+            .expect("the host is locked")
+    };
+    for (case, slots) in [
+        ("an unknown slot", vec!["missing"]),
+        ("a repeated slot", vec!["child", "child"]),
+    ] {
+        let mut malformed = lockfile_with_a_dependency_edge(true);
+        let host = host_index(&malformed);
+        malformed.packages[host].optional_dependencies =
+            slots.iter().map(|slot| slot.to_string()).collect();
+        let raw = toml::to_string_pretty(&malformed).expect("serialize the malformed fixture");
+        malformed.to_toml().expect_err(case);
+        Lockfile::from_toml(&raw).expect_err(case);
+    }
 }
 
 #[test]
-fn the_workspace_package_id_covers_optional_dependency_edges_from_version_15() {
+fn optional_dependency_slots_must_be_listed_in_order() {
+    let mut lockfile = lockfile_with_a_dependency_edge(true);
+    let host = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "host")
+        .expect("the host is locked");
+    host.dependencies.push("another@1.0.0".to_string());
+    host.optional_dependencies = vec!["child".to_string(), "another".to_string()];
+
+    let error = lockfile
+        .to_toml()
+        .expect_err("slots out of order don't validate");
+
+    assert!(error.to_string().contains("optional"), "{error}");
+}
+
+#[test]
+fn the_workspace_package_id_covers_optional_dependency_edges_from_version_14() {
     let required = host_row(&lockfile_with_a_dependency_edge(false)).clone();
     let mut optional = host_row(&lockfile_with_a_dependency_edge(true)).clone();
     optional.optional = false;
 
-    assert_ne!(
-        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+    for version in [LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_VERIFIED_LIBC] {
+        assert_ne!(
+            crate::model::workspace_package_id_for_version(&required, version),
+            crate::model::workspace_package_id_for_version(&optional, version),
+            "version {version}"
+        );
+    }
+    assert_eq!(
         crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&optional, 14),
+        "a row has one address from version 14 on"
     );
     assert_eq!(
         crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
@@ -832,7 +874,7 @@ fn the_workspace_package_id_covers_optional_dependency_edges_from_version_15() {
 }
 
 #[test]
-fn moving_a_lockfile_below_version_15_drops_its_optional_dependency_edges() {
+fn moving_a_lockfile_below_version_14_drops_its_optional_dependency_edges() {
     let union = workspace_union(
         LOCKFILE_VERSION,
         vec![("packages/app", lockfile_with_a_dependency_edge(true))],
@@ -841,10 +883,18 @@ fn moving_a_lockfile_below_version_15_drops_its_optional_dependency_edges() {
     older
         .set_lockfile_version(LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
         .expect("move the union to schema 14");
+    let at_14 = rewritten_union(&older);
+    assert_eq!(
+        host_row(at_14.as_lockfile()).optional_dependencies,
+        ["child"]
+    );
 
-    let older = rewritten_union(&older);
+    older
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES)
+        .expect("move the union to schema 13");
+    let at_13 = rewritten_union(&older);
     assert!(
-        host_row(older.as_lockfile())
+        host_row(at_13.as_lockfile())
             .optional_dependencies
             .is_empty()
     );

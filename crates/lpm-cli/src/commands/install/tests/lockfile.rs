@@ -1488,7 +1488,7 @@ fn omitting_dev_and_optional_drops_a_dev_root_an_optional_peer_alone_reaches() {
     let production = HashSet::from(["consumer".to_string()]);
 
     let mut dev_only = fixture();
-    filter_dev_packages_for_install(&mut dev_only, &production, false);
+    filter_dev_packages_for_install(&mut dev_only, &production, None);
     assert_eq!(
         names_of(&dev_only),
         ["consumer", "provider"],
@@ -1496,7 +1496,7 @@ fn omitting_dev_and_optional_drops_a_dev_root_an_optional_peer_alone_reaches() {
     );
 
     let mut both = fixture();
-    filter_dev_packages_for_install(&mut both, &production, true);
+    filter_dev_packages_for_install(&mut both, &production, Some(&HashSet::new()));
     filter_optional_packages_for_install(&mut both, &HashSet::new(), &[]);
     assert_eq!(names_of(&both), ["consumer"]);
 }
@@ -3700,4 +3700,158 @@ fn filter_dependency_engine_packages_preserves_order_and_prunes_unreachable_in_p
     assert_eq!(skipped, 2);
     let names: Vec<&str> = packages.iter().map(|pkg| pkg.name.as_str()).collect();
     assert_eq!(names, vec!["kept-a", "kept-child", "kept-b"]);
+}
+
+/// `skip_fixture` with every package recording its optional slots, `optional`
+/// marking packages only optional paths reach, and `optional_slots` naming a
+/// package's optional dependency slots.
+fn recorded_fixture(
+    names: &[&str],
+    roots: &[&str],
+    optional: &[&str],
+    edges: &[(&str, &str, &str)],
+    optional_slots: &[(&str, &str)],
+) -> Vec<InstallPackage> {
+    let mut packages = skip_fixture(names, roots, &[], edges);
+    for package in &mut packages {
+        package.optional = optional.contains(&package.name.as_str());
+        let mut slots: Vec<String> = optional_slots
+            .iter()
+            .filter(|(from, _)| *from == package.name)
+            .map(|(_, slot)| (*slot).to_string())
+            .collect();
+        slots.sort_unstable();
+        package.optional_dependencies = Some(slots);
+    }
+    packages
+}
+
+fn omit(
+    packages: &mut Vec<InstallPackage>,
+    dev: bool,
+    optional: bool,
+    production: &[&str],
+    optional_roots: &[&str],
+) {
+    let production: HashSet<String> = production.iter().map(|name| name.to_string()).collect();
+    let optional_roots: HashSet<String> =
+        optional_roots.iter().map(|name| name.to_string()).collect();
+    filter_omitted_packages(
+        packages,
+        InstallOmitPolicy { dev, optional },
+        OmittedRoots {
+            production: &production,
+            optional: &optional_roots,
+            kept_by_peers: &super::super::workspace::KeptPeerRoots::default(),
+        },
+        &[],
+    );
+}
+
+#[test]
+fn omitting_dev_alone_leaves_a_dev_root_production_reaches_direct() {
+    let mut packages = recorded_fixture(
+        &["zz-a", "zz-b"],
+        &["zz-a", "zz-b"],
+        &[],
+        &[("zz-a", "zz-b", "dep")],
+        &[],
+    );
+
+    omit(&mut packages, true, false, &["zz-a"], &[]);
+
+    let zz_b = packages
+        .iter()
+        .find(|package| package.name == "zz-b")
+        .expect("production needs zz-b");
+    assert!(
+        zz_b.is_direct,
+        "the linker keeps it at the root, as npm does"
+    );
+}
+
+#[test]
+fn omitting_dev_and_optional_drops_what_only_dev_and_optional_paths_reach() {
+    for (case, names, roots, optional, edges, slots, production, optional_roots, kept) in [
+        (
+            "a root optional dependency's required peer",
+            &["prod", "opt-consumer", "dev-host"][..],
+            &["prod", "opt-consumer", "dev-host"][..],
+            &["opt-consumer"][..],
+            &[("opt-consumer", "dev-host", "peer")][..],
+            &[][..],
+            &["prod", "opt-consumer"][..],
+            &["opt-consumer"][..],
+            &["prod"][..],
+        ),
+        (
+            "an optional slot's required peer",
+            &["prod-a", "opt-consumer", "dev-host"],
+            &["prod-a", "dev-host"],
+            &["opt-consumer"],
+            &[
+                ("prod-a", "opt-consumer", "dep"),
+                ("opt-consumer", "dev-host", "peer"),
+            ],
+            &[("prod-a", "opt-consumer")],
+            &["prod-a"],
+            &[],
+            &["prod-a"],
+        ),
+        (
+            "an optional peer's required peer",
+            &["prod-peer", "dev-mid", "dev-host"],
+            &["prod-peer", "dev-mid", "dev-host"],
+            &[],
+            &[
+                ("prod-peer", "dev-mid", "optional-peer"),
+                ("dev-mid", "dev-host", "peer"),
+            ],
+            &[],
+            &["prod-peer"],
+            &[],
+            &["prod-peer"],
+        ),
+        (
+            "a production package's required peer",
+            &["prod", "dev-host"],
+            &["prod", "dev-host"],
+            &[],
+            &[("prod", "dev-host", "peer")],
+            &[],
+            &["prod"],
+            &[],
+            &["prod", "dev-host"],
+        ),
+    ] {
+        let mut packages = recorded_fixture(names, roots, optional, edges, slots);
+
+        omit(&mut packages, true, true, production, optional_roots);
+
+        assert_eq!(names_of(&packages), kept, "{case}");
+    }
+}
+
+#[test]
+fn an_edgeless_row_without_recorded_slots_leaves_the_rest_of_the_graph_precise() {
+    let source = "registry+https://registry.npmjs.org";
+    let mut packages = promoted_host_with_children(true);
+    let leaf_id = lpm_common::PackageInstanceId::derive("leaf", "1.0.0", source, "root/leaf");
+    packages[0]
+        .dependencies
+        .push(("leaf".to_string(), "1.0.0".to_string()));
+    packages[0]
+        .dependency_targets
+        .insert("leaf".to_string(), leaf_id);
+    let mut leaf = filter_fixture_package("leaf", source, None, false);
+    leaf.instance_id = Some(leaf_id);
+    packages.push(leaf);
+
+    filter_optional_packages_for_install(&mut packages, &HashSet::from(["host".to_string()]), &[]);
+
+    assert_eq!(
+        names_of(&packages),
+        ["consumer", "host", "child", "leaf"],
+        "an older row for a package with no dependencies changes nothing"
+    );
 }

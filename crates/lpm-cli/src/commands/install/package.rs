@@ -60,7 +60,35 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
         (Some(_), None) | (None, None) => {}
     }
 
+    // Recorded slots stay recorded only while they cover every dependency
+    // slot the merged package has: a copy whose slots aren't recorded, with a
+    // dependency the other copy doesn't record, leaves them unknown.
+    let covers = |known: &[(String, String)], unknown: &[(String, String)]| {
+        unknown
+            .iter()
+            .all(|(slot, _)| known.iter().any(|(known_slot, _)| known_slot == slot))
+    };
+    let optional_dependencies = match (
+        dst.optional_dependencies.take(),
+        src.optional_dependencies.take(),
+    ) {
+        (Some(mut dst_names), Some(src_names)) => {
+            if !src_names.is_empty() {
+                append_unique_strings(&mut dst_names, src_names);
+                dst_names.sort_unstable();
+            }
+            Some(dst_names)
+        }
+        (Some(dst_names), None) => {
+            covers(&dst.dependencies, &src.dependencies).then_some(dst_names)
+        }
+        (None, Some(src_names)) => {
+            covers(&src.dependencies, &dst.dependencies).then_some(src_names)
+        }
+        (None, None) => None,
+    };
     append_unique_pairs_by_left(&mut dst.dependencies, src.dependencies);
+    dst.optional_dependencies = optional_dependencies;
     for (local, target) in src.dependency_targets {
         dst.dependency_targets.entry(local).or_insert(target);
     }
@@ -70,14 +98,6 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
     append_unique_peer_edges(&mut dst.peers, src.peers);
     for (local, target) in src.peer_targets {
         dst.peer_targets.entry(local).or_insert(target);
-    }
-    match (&mut dst.optional_dependencies, src.optional_dependencies) {
-        (Some(dst_names), Some(src_names)) => {
-            append_unique_strings(dst_names, src_names);
-            dst_names.sort_unstable();
-        }
-        (dst_names @ None, src_names) => *dst_names = src_names,
-        (Some(_), None) => {}
     }
 
     dst.is_direct |= src.is_direct;
