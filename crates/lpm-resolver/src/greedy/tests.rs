@@ -3440,6 +3440,126 @@ async fn drain_with_info(state: &mut ResolveState, info: Arc<CachedPackageInfo>)
 }
 
 #[tokio::test]
+async fn peer_drain_never_reuses_a_provider_the_platform_skips() {
+    let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
+    push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let skipped = push_node(&mut state, CanonicalKey::npm("native"), "1.0.0");
+    state.nodes[skipped as usize].optional = true;
+    state.nodes[skipped as usize].self_platform_compatible = false;
+    let consumer = push_node(&mut state, CanonicalKey::npm("plugin"), "1.0.0");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "native",
+        CanonicalKey::npm("native"),
+        "^1.0.0",
+        false,
+    ));
+
+    let synthesized = drain_with_info(&mut state, mk_info_arc(&["1.1.0", "1.0.0"], &[])).await;
+
+    assert_ne!(
+        state
+            .peer_bindings
+            .get(&consumer)
+            .and_then(|bindings| bindings.get("native")),
+        Some(&skipped),
+        "a provider the host skips can't serve the peer"
+    );
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(synthesized[0].range.raw(), "1.1.0");
+}
+
+#[tokio::test]
+async fn peer_drain_installs_a_peer_whose_aliased_peer_accepts_the_projects_alias() {
+    let mut state = ResolveState::new(
+        HashMap::from([("my-rx".to_string(), "npm:rx@1.0.0".to_string())]),
+        OverrideSet::empty(),
+    );
+    state
+        .root_aliases
+        .insert("my-rx".to_string(), "rx".to_string());
+    let root = push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let declared = push_node(&mut state, CanonicalKey::npm("rx"), "1.0.0");
+    state.nodes[root as usize]
+        .children
+        .push(("my-rx".to_string(), declared));
+    let consumer = push_node(&mut state, CanonicalKey::npm("dom-host"), "1.0.0");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "dom",
+        CanonicalKey::npm("dom"),
+        "*",
+        false,
+    ));
+    let manifest = |version: &str, range: &str| crate::provider::ManifestVersion {
+        version: NpmVersion::parse(version).unwrap(),
+        dependencies: Vec::new(),
+        peer_dependencies: vec![crate::provider::ManifestPeerDependency {
+            name: "my-rx".to_owned(),
+            range: range.to_owned(),
+            alias: Some("rx".to_owned()),
+            optional: false,
+        }],
+        node_engine: None,
+        platform: None,
+        dist: CachedDistInfo {
+            tarball_url: Some(format!("https://example.invalid/dom-{version}.tgz")),
+            integrity: Some(format!("sha512-dom-{version}")),
+            ..CachedDistInfo::default()
+        },
+    };
+    let dom = Arc::new(CachedPackageInfo::from_manifest_versions(
+        None,
+        true,
+        true,
+        HashSet::new(),
+        HashSet::new(),
+        true,
+        Some(NpmVersion::parse("2.0.0").unwrap()),
+        vec![manifest("2.0.0", "^2.0.0"), manifest("1.0.0", "^1.0.0")],
+    ));
+
+    let synthesized = drain_with_info(&mut state, dom).await;
+
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(
+        synthesized[0].range.raw(),
+        "1.0.0",
+        "dom@1.0.0's my-rx peer accepts the rx@1.0.0 the project declares as my-rx"
+    );
+}
+
+#[tokio::test]
+async fn peer_drain_leaves_an_optional_consumer_to_the_installed_peer_when_the_required_one_is_overridden()
+ {
+    let (mut state, declared, required) =
+        state_with_declared_react("*", override_set("react-dom>react", "19.3.1"));
+    let optional = push_node(&mut state, CanonicalKey::npm("optional-host"), "1.0.0");
+    state.peer_requirements.push(mk_peer_req(
+        optional,
+        "react",
+        CanonicalKey::npm("react"),
+        "^19.3.0",
+        true,
+    ));
+
+    let synthesized = drain_with_info(&mut state, mk_info_arc(&["19.3.1", "19.1.4"], &[])).await;
+
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(synthesized[0].range.raw(), "19.3.1");
+    for consumer in [required, optional] {
+        assert_ne!(
+            state
+                .peer_bindings
+                .get(&consumer)
+                .and_then(|bindings| bindings.get("react")),
+            Some(&declared),
+            "no consumer is held to the project's react when none binds to it as required"
+        );
+    }
+}
+
+#[tokio::test]
 async fn peer_drain_installs_the_version_a_scoped_peer_override_pins_over_the_projects_own() {
     let (mut state, declared, consumer) =
         state_with_declared_react("^19.0.0", override_set("react-dom>react", "19.2.0"));
@@ -3725,14 +3845,17 @@ async fn peer_drain_installs_a_version_a_workspace_package_resolves_to() {
 /// synthetic root each, and a dependency that peers on `rx@^1.0.0`.
 fn union_state_declaring_rx(declared: &[&str]) -> (ResolveState, NodeId) {
     let mut roots = HashMap::new();
-    let mut declared_names = HashMap::new();
+    let mut by_root = HashMap::new();
     for (importer, version) in declared.iter().enumerate() {
         let synthetic = format!("lpm-workspace-root-{importer}-0");
         roots.insert(synthetic.clone(), format!("npm:rx@{version}"));
-        declared_names.insert(synthetic, "rx".to_string());
+        by_root.insert(synthetic, (importer, "rx".to_string()));
     }
     let mut dependencies = crate::resolve::RootDependencies::required(roots);
-    dependencies.declared_names = declared_names;
+    dependencies.union_declarations = Some(crate::resolve::UnionDeclarations {
+        by_root,
+        importer_count: declared.len(),
+    });
     let mut state = ResolveState::new_with_root_dependencies_and_policy(
         dependencies,
         OverrideSet::empty(),

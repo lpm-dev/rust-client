@@ -1558,3 +1558,107 @@ async fn a_recursive_install_downloads_no_copy_of_a_peer_the_members_declare_out
         "the workspace-wide resolution fetches no rx@1.0.0 that no member installs"
     );
 }
+
+async fn mount_rx_modern_plugin(mock: &MockRegistry) {
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-modern-plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "rx": "^2.0.0" }
+        }),
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_members_plugin_takes_the_workspace_roots_copy_when_the_member_declares_none() {
+    let mock = MockRegistry::start().await;
+    mount_versioned_peer_pair(&mock).await;
+    mount_rx_legacy_plugin(&mock).await;
+    mount_rx_modern_plugin(&mock).await;
+    for (label, args) in [
+        (
+            "member resolves on its own",
+            &["--recursive", "--force"][..],
+        ),
+        ("workspace-wide resolution", &["--recursive"][..]),
+    ] {
+        let project = TempProject::empty(
+            r#"{
+                "name": "root-provides-a-peer",
+                "version": "1.0.0",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": { "rx": "1.0.0" }
+            }"#,
+        );
+        project.write_file(
+            "packages/m/package.json",
+            r#"{ "name": "m", "version": "1.0.0", "dependencies": { "rx-legacy-plugin": "1.0.0", "rx-modern-plugin": "1.0.0" } }"#,
+        );
+        project.write_file(
+            "packages/c/package.json",
+            r#"{ "name": "c", "version": "1.0.0", "dependencies": { "rx": "1.0.0" } }"#,
+        );
+
+        let output = lpm_with_registry(&project, &mock.url())
+            .args(INSTALL_ARGS)
+            .args(args)
+            .output()
+            .expect("failed to run lpm install --recursive");
+        let text = output_text(&output);
+        assert!(output.status.success(), "{label}\n{text}");
+        assert_eq!(
+            peer_version_seen_by(&project, "packages/m", "rx-legacy-plugin", "rx"),
+            "1.0.0",
+            "{label}: the legacy plugin gets the root's rx, as the member declares none"
+        );
+        assert!(
+            !text.contains("peer dep: rx-legacy-plugin") && !text.contains("peer rx pinned to"),
+            "{label}: no issue reported for the satisfied legacy plugin\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_members_plugin_takes_its_own_peer_rather_than_a_workspace_dependencys() {
+    let mock = MockRegistry::start().await;
+    mount_versioned_peer_pair(&mock).await;
+    mount_rx_modern_plugin(&mock).await;
+    for (label, dir, args) in [
+        ("member only", "packages/a", &[][..]),
+        ("recursive", "", &["--recursive"][..]),
+    ] {
+        let project = TempProject::empty(
+            r#"{
+                "name": "sibling-declares-the-peer",
+                "version": "1.0.0",
+                "private": true,
+                "workspaces": ["packages/*"]
+            }"#,
+        );
+        project.write_file(
+            "packages/a/package.json",
+            r#"{ "name": "a", "version": "1.0.0", "dependencies": { "b": "workspace:*", "rx-modern-plugin": "1.0.0" } }"#,
+        );
+        project.write_file(
+            "packages/b/package.json",
+            r#"{ "name": "b", "version": "1.0.0", "dependencies": { "rx": "1.0.0" } }"#,
+        );
+
+        let output = lpm_with_registry(&project, &mock.url())
+            .current_dir(project.path().join(dir))
+            .args(INSTALL_ARGS)
+            .args(args)
+            .output()
+            .expect("failed to run lpm install");
+        let text = output_text(&output);
+        assert!(output.status.success(), "{label}\n{text}");
+        assert_eq!(
+            peer_version_seen_by(&project, "packages/a", "rx-modern-plugin", "rx"),
+            "2.0.0",
+            "{label}: member b's rx is b's own, not a declaration of member a's"
+        );
+    }
+}

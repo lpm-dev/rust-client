@@ -446,8 +446,9 @@ pub(super) struct ResolveState {
     /// The version ranges the workspace's packages declare, preferred for a
     /// peer the resolution installs.
     pub(super) workspace_specs: Option<Arc<crate::resolve::WorkspaceSpecs>>,
-    /// See [`crate::resolve::RootDependencies`]'s `declared_names`.
-    pub(super) declared_root_names: HashMap<String, String>,
+    /// See [`crate::resolve::RootDependencies::with_undeclared_names`].
+    pub(super) undeclared_root_names: HashSet<String>,
+    pub(super) union_declarations: Option<crate::resolve::UnionDeclarations>,
     pub(super) work_stats: ResolveWorkStats,
     pub(super) peer_work_stats: PeerWorkStats,
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
@@ -513,7 +514,8 @@ impl ResolveState {
             dependencies: root_deps,
             optional_names: optional_root_names,
             workspace_specs,
-            declared_names: declared_root_names,
+            undeclared_names: undeclared_root_names,
+            union_declarations,
         } = root_dependencies;
         ResolveState {
             root_deps,
@@ -546,7 +548,8 @@ impl ResolveState {
             include_optional_dependencies,
             policy,
             workspace_specs,
-            declared_root_names,
+            undeclared_root_names,
+            union_declarations,
             work_stats: ResolveWorkStats::default(),
             peer_work_stats: PeerWorkStats::default(),
             selected_package_tx: None,

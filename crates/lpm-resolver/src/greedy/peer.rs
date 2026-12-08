@@ -2,7 +2,9 @@ use super::edge::mark_node_required_closure;
 use super::prelude::*;
 use super::state::ResolveState;
 use super::types::{DepBehavior, Edge, NodeId, PeerConflictReport, PeerRequirement};
-use super::version::{VersionPick, find_best_version_with_policy};
+use super::version::{
+    VersionPick, find_best_version_with_policy, find_best_version_with_policy_unprofiled,
+};
 
 // ── Eager peer auto-install drain ─────────────────────────────────
 //
@@ -140,33 +142,26 @@ fn find_version_satisfying_all(
     None
 }
 
-/// A version a workspace package resolves to that satisfies every
-/// requirement, as pnpm and Bun install a peer at a version the workspace
-/// already uses: each workspace spec's own pick (`latest` where it
-/// satisfies the spec, else the newest), then the one most of the specs
-/// accept, then `latest`, then the newest.
-fn find_workspace_version(
+/// The versions the workspace's specs resolve to (`latest` where it fits a
+/// spec, else the newest) that this host can install, best first: the one
+/// most of the specs accept, then `latest`, then the newest. pnpm and Bun
+/// install a peer at a version the workspace already uses.
+fn ranked_workspace_picks(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
-    reqs: &[&PeerRequirement],
     workspace_ranges: &[NpmRange],
     policy: &ResolverPolicy,
-    accept: &dyn Fn(&NpmVersion) -> bool,
-) -> Option<NpmVersion> {
-    let mut best: Option<(NpmVersion, (usize, bool))> = None;
+) -> Vec<NpmVersion> {
+    let mut picks: Vec<(NpmVersion, (usize, bool))> = Vec::with_capacity(workspace_ranges.len());
     for range in workspace_ranges {
         let VersionPick::Picked(version) =
-            find_best_version_with_policy(canonical, info, range, policy)
+            find_best_version_with_policy_unprofiled(canonical, info, range, policy)
         else {
             continue;
         };
-        if best.as_ref().is_some_and(|(chosen, _)| *chosen == version)
-            || !reqs
-                .iter()
-                .all(|requirement| info.range_satisfies(&requirement.range, &version))
+        if picks.iter().any(|(picked, _)| *picked == version)
             || (info.has_platform_metadata()
                 && !info.platform_is_compatible_for(&version).unwrap_or(true))
-            || !accept(&version)
         {
             continue;
         }
@@ -177,14 +172,12 @@ fn find_workspace_version(
                 .count(),
             info.latest_version.as_ref() == Some(&version),
         );
-        if best
-            .as_ref()
-            .is_none_or(|(chosen, best_rank)| (rank, &version) > (*best_rank, chosen))
-        {
-            best = Some((version, rank));
-        }
+        picks.push((version, rank));
     }
-    best.map(|(version, _)| version)
+    picks.sort_by(|(left, left_rank), (right, right_rank)| {
+        (right_rank, right).cmp(&(left_rank, left))
+    });
+    picks.into_iter().map(|(version, _)| version).collect()
 }
 
 fn find_version_satisfying_most<'a>(
@@ -268,11 +261,12 @@ fn newest_existing_version_for_requirement(
     let nodes = state.resolved.get(canonical)?;
     nodes
         .iter()
-        .filter(|(version, _)| {
-            info.map_or_else(
-                || requirement.range.satisfies(version),
-                |info| info.range_satisfies(&requirement.range, version),
-            )
+        .filter(|(version, target)| {
+            state.nodes[*target as usize].self_platform_compatible
+                && info.map_or_else(
+                    || requirement.range.satisfies(version),
+                    |info| info.range_satisfies(&requirement.range, version),
+                )
         })
         .max_by(|(left, _), (right, _)| left.cmp(right))
         .map(|(version, target)| (version.clone(), *target))
@@ -518,7 +512,7 @@ pub(super) fn pick_peer_prefetch_candidates_from(
             || picked_set.contains(&req.canonical)
             || cached_canonicals.contains_key(&req.canonical)
             || inflight_canonicals.contains(&req.canonical)
-            || root_provides_peer(state, req)
+            || root_provides_peer(state, None, req)
         {
             continue;
         }
@@ -570,7 +564,7 @@ where
     }
     let mut canonicals: Vec<CanonicalKey> = grouped.keys().cloned().collect();
     canonicals.sort_by(CanonicalKey::cmp_display);
-    let declared = root_declared_versions(state);
+    let declared = declared_roots(state);
 
     let mut synthesized: Vec<Edge> = Vec::new();
     for canonical in canonicals {
@@ -636,32 +630,44 @@ where
         // The project declares the peer's package itself, so its consumers use
         // that copy, as pnpm and Bun bind a peer to the provider in scope; one
         // out of range is the unmet-peer check's to report, not a second copy
-        // to install.
-        if auto_install_peers && reqs.iter().any(|requirement| !requirement.optional) {
-            reqs.retain(|requirement| {
-                let Some(target) = root_declared_provider(state, requirement) else {
-                    return true;
-                };
-                if !requirement.optional {
-                    mark_node_required_closure(state, target);
+        // to install. It decides when a required consumer binds to it.
+        if auto_install_peers && !declared.is_empty() {
+            let providers = reqs
+                .iter()
+                .map(|requirement| declared_provider(state, &declared, requirement))
+                .collect::<Vec<_>>();
+            if reqs
+                .iter()
+                .zip(&providers)
+                .any(|(requirement, provider)| !requirement.optional && provider.is_some())
+            {
+                let mut remaining = Vec::with_capacity(reqs.len());
+                for (requirement, provider) in reqs.into_iter().zip(providers) {
+                    let Some(target) = provider else {
+                        remaining.push(requirement);
+                        continue;
+                    };
+                    if !requirement.optional {
+                        mark_node_required_closure(state, target);
+                    }
+                    if state.nodes[requirement.consumer as usize].host_materializable {
+                        super::edge::promote_host_materializable_closure(state, target);
+                    }
+                    let chosen = state.nodes[target as usize].version.clone();
+                    tracing::debug!(
+                        "peer {} of {} bound to the declared {} @ {}",
+                        requirement.peer_name,
+                        state.nodes[requirement.consumer as usize].canonical,
+                        canonical,
+                        chosen,
+                    );
+                    record_peer_bindings(state, &[requirement], &chosen, Some(target));
                 }
-                if state.nodes[requirement.consumer as usize].host_materializable {
-                    super::edge::promote_host_materializable_closure(state, target);
+                reqs = remaining;
+                if reqs.is_empty() {
+                    state.peer_work_stats.record_already_satisfied_group();
+                    continue;
                 }
-                let chosen = state.nodes[target as usize].version.clone();
-                tracing::debug!(
-                    "peer {} of {} bound to the declared {} @ {}",
-                    requirement.peer_name,
-                    state.nodes[requirement.consumer as usize].canonical,
-                    canonical,
-                    chosen,
-                );
-                record_peer_bindings(state, &[requirement], &chosen, Some(target));
-                false
-            });
-            if reqs.is_empty() {
-                state.peer_work_stats.record_already_satisfied_group();
-                continue;
             }
         }
 
@@ -781,148 +787,168 @@ where
     Ok(synthesized)
 }
 
-/// The package `local` names among the project's own dependencies, where it
-/// is the first root child under that name (later ones are auto-installed
-/// peers) and a declaration rather than an auto-installed peer's.
-fn declared_root_child(state: &ResolveState, local: &str) -> Option<NodeId> {
-    if !state.root_deps.contains_key(local) || state.ambient_only_root_names.contains(local) {
-        return None;
-    }
-    state
-        .nodes
-        .first()?
-        .children
-        .iter()
-        .find_map(|(name, target)| (name == local).then_some(*target))
+/// A copy of a package the project declares, which its dependencies' peers
+/// bind to.
+pub(super) struct DeclaredRoot {
+    node: NodeId,
+    /// The package the declaration names, which an alias's local name doesn't.
+    package: String,
+    version: NpmVersion,
 }
 
-/// The package the project declares under the name `requirement`'s consumer
-/// gives its peer, when it is that same package and the host installs it.
-/// In a workspace union, the copy every importer declaring the package
-/// agrees on: an importer that doesn't declare it gets its own in its
-/// projection. A peer range an override set is the override's to provide.
-fn root_declared_provider(state: &ResolveState, requirement: &PeerRequirement) -> Option<NodeId> {
-    if requirement.range_overridden {
-        return None;
-    }
-    if !state.declared_root_names.is_empty() {
-        return union_declared_provider(state, requirement);
-    }
-    let target = declared_root_child(state, &requirement.peer_name)?;
-    let node = &state.nodes[target as usize];
-    (node.canonical == requirement.canonical && node.self_platform_compatible).then_some(target)
-}
-
-fn union_declared_provider(state: &ResolveState, requirement: &PeerRequirement) -> Option<NodeId> {
-    let mut provider: Option<NodeId> = None;
-    for (local, target) in &state.nodes.first()?.children {
-        if state
-            .declared_root_names
-            .get(local)
-            .is_none_or(|name| *name != requirement.peer_name)
-        {
-            continue;
-        }
-        let node = &state.nodes[*target as usize];
-        if node.canonical != requirement.canonical || !node.self_platform_compatible {
-            continue;
-        }
-        match provider {
-            None => provider = Some(*target),
-            Some(chosen) if state.nodes[chosen as usize].version != node.version => return None,
-            Some(_) => {}
-        }
-    }
-    provider
-}
-
-/// Whether the project declares `requirement`'s peer itself, before its
-/// dependency is resolved: the drain then binds that copy and needs no
-/// manifest for the peer.
-pub(super) fn root_provides_peer(state: &ResolveState, requirement: &PeerRequirement) -> bool {
-    let name = requirement.peer_name.as_str();
-    if !state.declared_root_names.is_empty() {
-        return false;
-    }
-    state.root_deps.contains_key(name)
-        && requirement
-            .canonical
-            .is_named(state.root_aliases.get(name).map_or(name, String::as_str))
-        && (state.overrides.is_empty()
-            || !state
-                .overrides
-                .may_match_package(&requirement.canonical.to_string()))
-}
-
-/// The versions the project declares as its own dependencies, by package
-/// name. In a workspace union, a name the importers declare at different
-/// versions is left out, since no one version speaks for them all.
-fn root_declared_versions(state: &ResolveState) -> HashMap<String, NpmVersion> {
+/// The project's own declarations a peer binds to, by local name: the first
+/// root child under a name the manifest declares (later ones are
+/// auto-installed peers), naming that package and installed on this host. In
+/// a workspace union, a declaration every importer makes at one version; one
+/// only some importers make would decide peers for importers that never
+/// reach them.
+pub(super) fn declared_roots(state: &ResolveState) -> AHashMap<String, DeclaredRoot> {
     let Some(root) = state.nodes.first() else {
-        return HashMap::new();
+        return AHashMap::new();
     };
-    let mut declared: HashMap<String, NpmVersion> = HashMap::new();
-    let mut ambiguous: HashSet<&str> = HashSet::new();
-    let mut seen_locals: HashSet<&str> = HashSet::with_capacity(root.children.len());
-    for (local, target) in &root.children {
-        if !seen_locals.insert(local) {
-            continue;
+    let mut declared = AHashMap::with_capacity(root.children.len());
+    let Some(union) = &state.union_declarations else {
+        let mut seen = AHashSet::with_capacity(root.children.len());
+        for (local, target) in &root.children {
+            if !seen.insert(local.as_str())
+                || !state.root_deps.contains_key(local)
+                || state.ambient_only_root_names.contains(local)
+                || state.undeclared_root_names.contains(local)
+            {
+                continue;
+            }
+            let node = &state.nodes[*target as usize];
+            let package = state.root_aliases.get(local).unwrap_or(local);
+            if node.self_platform_compatible && node.canonical.is_named(package) {
+                declared.insert(
+                    local.clone(),
+                    DeclaredRoot {
+                        node: *target,
+                        package: package.clone(),
+                        version: node.version.clone(),
+                    },
+                );
+            }
         }
-        if !state.root_deps.contains_key(local) || state.ambient_only_root_names.contains(local) {
+        return declared;
+    };
+    let mut declaring: AHashMap<&str, (AHashSet<usize>, bool)> = AHashMap::new();
+    for (synthetic, target) in &root.children {
+        let Some((importer, local)) = union.by_root.get(synthetic) else {
             continue;
-        }
-        let name = state
-            .declared_root_names
-            .get(local)
-            .map_or(local.as_str(), String::as_str);
+        };
         let node = &state.nodes[*target as usize];
-        let package = state.root_aliases.get(local).map_or(name, String::as_str);
-        if package != name || !node.canonical.is_named(name) || !node.self_platform_compatible {
+        let Some(package) = state.root_aliases.get(synthetic) else {
+            continue;
+        };
+        if !node.self_platform_compatible || !node.canonical.is_named(package) {
             continue;
         }
-        match declared.get(name) {
+        let (importers, agreed) = declaring
+            .entry(local.as_str())
+            .or_insert_with(|| (AHashSet::new(), true));
+        match declared.get(local.as_str()) {
             None => {
-                declared.insert(name.to_owned(), node.version.clone());
+                declared.insert(
+                    local.clone(),
+                    DeclaredRoot {
+                        node: *target,
+                        package: package.clone(),
+                        version: node.version.clone(),
+                    },
+                );
             }
-            Some(version) if *version != node.version => {
-                ambiguous.insert(name);
+            Some(existing) => {
+                *agreed &= existing.package == *package && existing.version == node.version;
             }
-            Some(_) => {}
         }
+        importers.insert(*importer);
     }
-    for name in ambiguous {
-        declared.remove(name);
-    }
+    declared.retain(|local, _| {
+        declaring
+            .get(local.as_str())
+            .is_some_and(|(importers, agreed)| *agreed && importers.len() == union.importer_count)
+    });
     declared
 }
 
-/// Whether a peer range accepts the version provided for it, by
-/// `(package, range)`: a package's versions mostly repeat both.
+/// The copy the project declares under the name `requirement`'s consumer
+/// gives its peer, when it is that same package. A peer range an override
+/// set is the override's to provide.
+fn declared_provider(
+    state: &ResolveState,
+    declared: &AHashMap<String, DeclaredRoot>,
+    requirement: &PeerRequirement,
+) -> Option<NodeId> {
+    if requirement.range_overridden {
+        return None;
+    }
+    let root = declared.get(&requirement.peer_name)?;
+    (state.nodes[root.node as usize].canonical == requirement.canonical).then_some(root.node)
+}
+
+/// Whether the project's copy will provide `requirement`'s peer, so the drain
+/// needs no manifest for it. `declared` comes from [`declared_roots`] once
+/// the root dependencies are resolved; before that, the manifest decides.
+pub(super) fn root_provides_peer(
+    state: &ResolveState,
+    declared: Option<&AHashMap<String, DeclaredRoot>>,
+    requirement: &PeerRequirement,
+) -> bool {
+    if overrides_may_match(state, &requirement.canonical) {
+        return false;
+    }
+    if let Some(declared) = declared {
+        return declared_provider(state, declared, requirement).is_some();
+    }
+    let name = requirement.peer_name.as_str();
+    state.union_declarations.is_none()
+        && state.root_deps.contains_key(name)
+        && !state.undeclared_root_names.contains(name)
+        && (state.include_optional_dependencies || !state.optional_root_names.contains(name))
+        && requirement
+            .canonical
+            .is_named(state.root_aliases.get(name).map_or(name, String::as_str))
+}
+
+fn overrides_may_match(state: &ResolveState, canonical: &CanonicalKey) -> bool {
+    !state.overrides.is_empty()
+        && match canonical {
+            CanonicalKey::Npm { name } => state.overrides.may_match_package(name),
+            other => state.overrides.may_match_package(&other.to_string()),
+        }
+}
+
+/// Whether a peer range accepts the version the project provides under the
+/// peer's name, by `(name, range)`: a package's versions mostly repeat both.
 pub(super) type PeerRangeVerdicts<'a> = std::cell::RefCell<AHashMap<(&'a str, &'a str), bool>>;
 
 /// Whether every peer of `info`'s `version` accepts the version `provided`
-/// names for it, where it names one: an auto-installed peer that works with
-/// what the project declares needs neither a second copy of those packages
-/// nor a mismatched one. An optional peer counts as well, since the package
-/// is present. A dist-tag range other than `latest` never accepts, as the
+/// names, as `(package, version)`, under the peer's name, where that is the
+/// peer's own package: an auto-installed peer that works with what the
+/// project declares needs neither a second copy of those packages nor a
+/// mismatched one. An optional peer counts as well, since the package is
+/// present. A dist-tag range other than `latest` never accepts, as the
 /// version it names isn't known here.
 pub(super) fn peers_accept_provided<'a, 'p>(
     info: &'a CachedPackageInfo,
     version: &NpmVersion,
-    provided: impl Fn(&str) -> Option<&'p NpmVersion>,
+    provided: impl Fn(&str) -> Option<(&'p str, &'p NpmVersion)>,
     verdicts: &PeerRangeVerdicts<'a>,
 ) -> bool {
     let Some(mut peers) = info.peer_dependencies_of(version) else {
         return true;
     };
     peers.all(|peer| {
-        let package = peer.alias.unwrap_or(peer.name);
-        let Some(provided) = provided(package) else {
+        let Some((package, provided)) = provided(peer.name) else {
             return true;
         };
+        if package != peer.alias.unwrap_or(peer.name) {
+            return true;
+        }
         *verdicts
             .borrow_mut()
-            .entry((package, peer.range))
+            .entry((peer.name, peer.range))
             .or_insert_with(|| {
                 NpmRange::parse_registry_spec(peer.range)
                     .is_ok_and(|range| range.satisfies_with_dist_tag(provided, None))
@@ -996,7 +1022,7 @@ async fn classify_peer_group<F, Fut>(
     canonical: &CanonicalKey,
     reqs: &[&PeerRequirement],
     auto_install_peers: bool,
-    declared: &HashMap<String, NpmVersion>,
+    declared: &AHashMap<String, DeclaredRoot>,
     fetch_manifest: &mut F,
 ) -> Result<PeerDrainOutcome, ResolveError>
 where
@@ -1036,7 +1062,16 @@ where
     // within each, a version the workspace uses before the newest.
     let verdicts = PeerRangeVerdicts::default();
     let compatible = |version: &NpmVersion| {
-        peers_accept_provided(&info, version, |name| declared.get(name), &verdicts)
+        peers_accept_provided(
+            &info,
+            version,
+            |name| {
+                declared
+                    .get(name)
+                    .map(|root| (root.package.as_str(), &root.version))
+            },
+            &verdicts,
+        )
     };
     let any = |_: &NpmVersion| true;
     let required: Vec<&PeerRequirement> = if reqs.iter().any(|requirement| requirement.optional) {
@@ -1058,15 +1093,21 @@ where
     if !required.is_empty() {
         tiers.push((&any, &required));
     }
-    let workspace_ranges = state
+    let workspace_picks = state
         .workspace_specs
         .as_deref()
-        .and_then(|specs| specs.ranges(canonical));
+        .and_then(|specs| specs.ranges(canonical))
+        .map(|ranges| ranked_workspace_picks(canonical, &info, ranges, &state.policy))
+        .unwrap_or_default();
     let chosen = tiers.into_iter().find_map(|(accept, reqs)| {
-        workspace_ranges
-            .and_then(|ranges| {
-                find_workspace_version(canonical, &info, reqs, ranges, &state.policy, accept)
+        workspace_picks
+            .iter()
+            .find(|version| {
+                reqs.iter()
+                    .all(|requirement| info.range_satisfies(&requirement.range, version))
+                    && accept(version)
             })
+            .cloned()
             .or_else(|| find_version_satisfying_all(canonical, &info, reqs, &state.policy, accept))
     });
     if let Some(chosen) = chosen {

@@ -400,6 +400,7 @@ pub(super) fn workspace_dependency_specs(
     Some(crate::workspace_discovery_cache::workspace_specs(
         project_dir,
         || {
+            let mut seen = HashSet::new();
             lpm_resolver::WorkspaceSpecs::from_specs(
                 linkable_workspace_packages(&workspace)
                     .flat_map(|(package, _)| {
@@ -409,6 +410,7 @@ pub(super) fn workspace_dependency_specs(
                             .chain(&package.dev_dependencies)
                             .chain(&package.optional_dependencies)
                     })
+                    .filter(|(name, raw)| seen.insert((name.as_str(), raw.as_str())))
                     .filter_map(|(name, raw)| {
                         let spec = lpm_workspace::resolve_catalog_reference(
                             name,

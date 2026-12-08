@@ -8,9 +8,20 @@ pub struct RootDependencies {
     pub(crate) dependencies: HashMap<String, String>,
     pub(crate) optional_names: HashSet<String>,
     pub(crate) workspace_specs: Option<Arc<WorkspaceSpecs>>,
-    /// For a workspace union, the local name each importer declared a
-    /// synthetic root dependency under, where it names that package itself.
-    pub(crate) declared_names: HashMap<String, String>,
+    /// Root dependencies the importer's own manifest doesn't declare, such as
+    /// a workspace dependency's registry dependencies resolved beside it.
+    pub(crate) undeclared_names: HashSet<String>,
+    /// For a workspace union, which importer declared each synthetic root.
+    pub(crate) union_declarations: Option<UnionDeclarations>,
+}
+
+/// The importers behind a workspace union's synthetic roots.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UnionDeclarations {
+    /// Synthetic root name → (importer index, the importer's local name).
+    pub(crate) by_root: HashMap<String, (usize, String)>,
+    /// How many importers the union resolves.
+    pub(crate) importer_count: usize,
 }
 
 impl RootDependencies {
@@ -44,6 +55,13 @@ impl RootDependencies {
         self
     }
 
+    /// Root dependencies the importer's own manifest doesn't declare: they're
+    /// resolved, but a peer never treats them as the importer's own copy.
+    pub fn with_undeclared_names(mut self, undeclared_names: HashSet<String>) -> Self {
+        self.undeclared_names = undeclared_names;
+        self
+    }
+
     #[inline]
     pub(crate) fn is_optional(&self, local_name: &str) -> bool {
         self.optional_names.contains(local_name)
@@ -61,8 +79,12 @@ impl WorkspaceSpecs {
     /// Specs that don't parse as a range or a dist-tag are left out, as are
     /// repeats of a spec already declared for the package.
     pub fn from_specs<'a>(specs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
         let mut ranges: HashMap<CanonicalKey, Vec<NpmRange>> = HashMap::new();
         for (name, spec) in specs {
+            if !seen.insert((name, spec.trim())) {
+                continue;
+            }
             let Ok(range) = NpmRange::parse_registry_spec(spec) else {
                 continue;
             };
