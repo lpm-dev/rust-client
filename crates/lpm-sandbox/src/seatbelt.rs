@@ -405,7 +405,7 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("\")\n");
     out.push_str(")\n");
     if deny_outbound_network {
-        out.push_str(BACKGROUND_TRANSFER_REFUSAL);
+        out.push_str(NETWORK_SERVICE_REFUSAL);
     }
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow iokit-open)\n");
@@ -515,11 +515,27 @@ fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
 const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
 const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
 
-/// The background transfer service makes a script's requests from its own
-/// process, outside the sandbox, so strict mode's network refusal has to
-/// cover it by name. The log-only profile reports such lookups instead.
-const BACKGROUND_TRANSFER_REFUSAL: &str = "(deny mach-lookup (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))\n";
-const BACKGROUND_TRANSFER_REPORT: &str = "(allow (with report) mach-lookup (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))\n";
+/// The Mach services that reach the network for a client from their own
+/// process, outside its sandbox: background transfers (`nsurlsessiond`),
+/// proxy auto-configuration (`cfnetworkagent`) and directory nodes such as
+/// LDAP (`opendirectoryd`'s API service; the libinfo services that resolve
+/// users and groups stay reachable). Strict mode's network refusal has to
+/// name them, and the log-only profile reports them instead.
+macro_rules! network_service_rule {
+    ($action:literal) => {
+        concat!(
+            $action,
+            " mach-lookup",
+            " (global-name \"com.apple.nsurlsessiond\")",
+            " (global-name \"com.apple.nsurlsessiond-launchondemand\")",
+            " (global-name \"com.apple.cfnetwork.cfnetworkagent\")",
+            " (global-name \"com.apple.system.opendirectoryd.api\")",
+            ")\n"
+        )
+    };
+}
+const NETWORK_SERVICE_REFUSAL: &str = network_service_rule!("(deny");
+const NETWORK_SERVICE_REPORT: &str = network_service_rule!("(allow (with report)");
 
 /// The system services a script reaches over a Unix socket: name
 /// resolution, and the legacy syslog interface.
@@ -1476,12 +1492,12 @@ pub(crate) fn render_logonly_profile(
     // Enforce rules that follow override to silent allows for their
     // covered paths.
     out.push_str("(allow (with report) default)\n");
-    // The Unix-socket and background-transfer refusals are network
+    // The Unix-socket and network-service refusals are network
     // containment, not protections the log keeps, like the Keychain's: here
     // they report, as log-only does for every other network operation. A
     // profile holds one or the other, never both.
     let (refusal, report) = if deny_outbound_network {
-        (BACKGROUND_TRANSFER_REFUSAL, BACKGROUND_TRANSFER_REPORT)
+        (NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT)
     } else {
         (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT)
     };
@@ -2555,14 +2571,15 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_refuses_the_background_transfer_service_after_allowing_mach_lookups() {
+    fn strict_mode_refuses_the_services_that_reach_the_network_for_a_script_after_allowing_mach_lookups()
+     {
         let p = render_profile(&spec(), true).unwrap();
         let allow = p
             .find("(allow mach-lookup)\n")
             .expect("Mach lookups are allowed");
         let refusal = p
-            .find(BACKGROUND_TRANSFER_REFUSAL)
-            .expect("strict mode refuses the background transfer service");
+            .find(NETWORK_SERVICE_REFUSAL)
+            .expect("strict mode refuses the network services");
         assert!(
             refusal > allow,
             "the refusal must follow the allow, which would otherwise win: {p}"
@@ -2570,16 +2587,18 @@ mod tests {
     }
 
     #[test]
-    fn the_default_posture_leaves_the_background_transfer_service_to_its_network_allow() {
+    fn the_default_posture_leaves_the_network_services_to_its_network_allow() {
         let p = render_profile(&spec(), false).unwrap();
-        assert!(!p.contains("nsurlsessiond"), "{p}");
+        for service in ["nsurlsessiond", "cfnetworkagent", "opendirectoryd"] {
+            assert!(!p.contains(service), "{service}: {p}");
+        }
     }
 
     #[test]
-    fn strict_log_only_reports_the_background_transfer_service_instead_of_refusing_it() {
+    fn strict_log_only_reports_the_network_services_instead_of_refusing_them() {
         let p = render_logonly_profile(&spec(), true).unwrap();
-        assert!(!p.contains(BACKGROUND_TRANSFER_REFUSAL), "{p}");
-        assert!(p.contains(BACKGROUND_TRANSFER_REPORT), "{p}");
+        assert!(!p.contains(NETWORK_SERVICE_REFUSAL), "{p}");
+        assert!(p.contains(NETWORK_SERVICE_REPORT), "{p}");
     }
 
     #[test]
@@ -3117,11 +3136,7 @@ mod tests {
         // the header and the network refusal log-only reports differ.
         for (strict, refusal, report) in [
             (false, UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
-            (
-                true,
-                BACKGROUND_TRANSFER_REFUSAL,
-                BACKGROUND_TRANSFER_REPORT,
-            ),
+            (true, NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT),
         ] {
             let enforce = render_profile(&spec(), strict).unwrap();
             let logonly = render_logonly_profile(&spec(), strict).unwrap();
