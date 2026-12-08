@@ -404,6 +404,9 @@ pub(crate) fn render_profile_with_toolchain(
     );
     out.push_str("\")\n");
     out.push_str(")\n");
+    if deny_outbound_network {
+        out.push_str(BACKGROUND_TRANSFER_REFUSAL);
+    }
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow iokit-open)\n");
 
@@ -511,6 +514,12 @@ fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
 /// name. The log-only profile reports such connects instead.
 const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
 const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
+
+/// The background transfer service makes a script's requests from its own
+/// process, outside the sandbox, so strict mode's network refusal has to
+/// cover it by name. The log-only profile reports such lookups instead.
+const BACKGROUND_TRANSFER_REFUSAL: &str = "(deny mach-lookup (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))\n";
+const BACKGROUND_TRANSFER_REPORT: &str = "(allow (with report) mach-lookup (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))\n";
 
 /// The system services a script reaches over a Unix socket: name
 /// resolution, and the legacy syslog interface.
@@ -1467,10 +1476,16 @@ pub(crate) fn render_logonly_profile(
     // Enforce rules that follow override to silent allows for their
     // covered paths.
     out.push_str("(allow (with report) default)\n");
-    // The Unix-socket refusal is containment, not a protection the log
-    // keeps, like the Keychain's: here it reports, as strict log-only does
-    // for every socket.
-    out.push_str(&body_after_deny.replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1));
+    // The Unix-socket and background-transfer refusals are network
+    // containment, not protections the log keeps, like the Keychain's: here
+    // they report, as log-only does for every other network operation. A
+    // profile holds one or the other, never both.
+    let (refusal, report) = if deny_outbound_network {
+        (BACKGROUND_TRANSFER_REFUSAL, BACKGROUND_TRANSFER_REPORT)
+    } else {
+        (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT)
+    };
+    out.push_str(&body_after_deny.replacen(refusal, report, 1));
     Ok(out)
 }
 
@@ -2540,6 +2555,34 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_refuses_the_background_transfer_service_after_allowing_mach_lookups() {
+        let p = render_profile(&spec(), true).unwrap();
+        let allow = p
+            .find("(allow mach-lookup)\n")
+            .expect("Mach lookups are allowed");
+        let refusal = p
+            .find(BACKGROUND_TRANSFER_REFUSAL)
+            .expect("strict mode refuses the background transfer service");
+        assert!(
+            refusal > allow,
+            "the refusal must follow the allow, which would otherwise win: {p}"
+        );
+    }
+
+    #[test]
+    fn the_default_posture_leaves_the_background_transfer_service_to_its_network_allow() {
+        let p = render_profile(&spec(), false).unwrap();
+        assert!(!p.contains("nsurlsessiond"), "{p}");
+    }
+
+    #[test]
+    fn strict_log_only_reports_the_background_transfer_service_instead_of_refusing_it() {
+        let p = render_logonly_profile(&spec(), true).unwrap();
+        assert!(!p.contains(BACKGROUND_TRANSFER_REFUSAL), "{p}");
+        assert!(p.contains(BACKGROUND_TRANSFER_REPORT), "{p}");
+    }
+
+    #[test]
     fn approved_sockets_and_own_directories_add_nothing_under_strict_mode() {
         let (_dir, socket) = approved_fixture();
         let mut spec = spec();
@@ -3070,22 +3113,34 @@ mod tests {
 
     #[test]
     fn logonly_profile_package_dir_and_writable_paths_match_enforce() {
-        let enforce = render_profile(&spec(), false).unwrap();
-        let logonly = render_logonly_profile(&spec(), false).unwrap();
-        // Same path content — only the header differs.
-        assert!(logonly.contains("/lpm-store/prisma@5.22.0"));
-        assert!(logonly.contains("/home/u/proj/node_modules"));
-        assert!(logonly.contains("/home/u/.cache"));
-        // Everything Enforce lists is still present; only the header and
-        // the Unix-socket refusal, which log-only reports, differ.
-        let enforce_after_header = enforce
-            .strip_prefix("(version 1)\n(deny default)\n")
-            .unwrap()
-            .replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1);
-        let logonly_after_header = logonly
-            .strip_prefix("(version 1)\n(allow (with report) default)\n")
-            .unwrap();
-        assert_eq!(enforce_after_header, logonly_after_header);
+        // Everything Enforce lists is still present in either posture; only
+        // the header and the network refusal log-only reports differ.
+        for (strict, refusal, report) in [
+            (false, UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
+            (
+                true,
+                BACKGROUND_TRANSFER_REFUSAL,
+                BACKGROUND_TRANSFER_REPORT,
+            ),
+        ] {
+            let enforce = render_profile(&spec(), strict).unwrap();
+            let logonly = render_logonly_profile(&spec(), strict).unwrap();
+            assert!(logonly.contains("/lpm-store/prisma@5.22.0"));
+            assert!(logonly.contains("/home/u/proj/node_modules"));
+            assert!(logonly.contains("/home/u/.cache"));
+            assert!(enforce.contains(refusal), "strict={strict}: {enforce}");
+            let enforce_after_header = enforce
+                .strip_prefix("(version 1)\n(deny default)\n")
+                .unwrap()
+                .replacen(refusal, report, 1);
+            let logonly_after_header = logonly
+                .strip_prefix("(version 1)\n(allow (with report) default)\n")
+                .unwrap();
+            assert_eq!(
+                enforce_after_header, logonly_after_header,
+                "strict={strict}"
+            );
+        }
     }
 
     #[test]
