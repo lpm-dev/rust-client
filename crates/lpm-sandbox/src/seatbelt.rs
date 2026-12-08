@@ -130,7 +130,10 @@ pub(crate) fn render_profile_with_toolchain(
         extras.push(quoted_path(p, &field)?);
     }
 
-    let mut out = String::with_capacity(4096 + 64 * extras.len());
+    // The socket rules add about 400 bytes, plus each approved socket's path.
+    let mut out = String::with_capacity(
+        6144 + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
+    );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
     out.push('\n');
@@ -317,7 +320,11 @@ pub(crate) fn render_profile_with_toolchain(
         render_unix_socket_rules(
             &mut out,
             &own_socket_dirs,
-            &spec.unix_socket_connect_allow,
+            if build_cache_isolation {
+                &[]
+            } else {
+                &spec.unix_socket_connect_allow
+            },
             &writable_roots,
         );
     }
@@ -413,7 +420,15 @@ pub(crate) fn render_profile_with_toolchain(
 /// An approved socket is allowed by the path it resolves to when the profile
 /// is built. One that resolves through a link a script could have written,
 /// in `writable_roots`, is left out: an earlier script could have pointed it
-/// at another service. So is one whose path can't be resolved or rendered.
+/// at another service. So is a relative path, and one whose path can't be
+/// resolved or rendered. Build-cache isolation approves none.
+///
+/// A socket inside a directory scripts may write, such as `~/.cache`, stays
+/// within reach: a script can move it, or the directory holding it, into its
+/// own temporary directory, and Seatbelt checks a rename against the moved
+/// entry, not what it contains. Containment here covers the services that
+/// keep their sockets elsewhere: `/tmp`, the user's `$TMPDIR`, `/var/run`,
+/// the container runtimes' and agents' own directories.
 fn render_unix_socket_rules(
     out: &mut String,
     own_socket_dirs: &[&str],
@@ -432,12 +447,16 @@ fn render_unix_socket_rules(
         out.push_str(dir);
         out.push_str("))\n");
     }
+    let mut rendered = std::collections::BTreeSet::new();
     for socket in approved {
         match approved_socket_rule_path(socket, writable_roots) {
             Ok(quoted) => {
-                out.push_str("  (remote unix-socket (path-literal ");
-                out.push_str(&quoted);
-                out.push_str("))\n");
+                if !rendered.contains(&quoted) {
+                    out.push_str("  (remote unix-socket (path-literal ");
+                    out.push_str(&quoted);
+                    out.push_str("))\n");
+                    rendered.insert(quoted);
+                }
             }
             Err(reason) => tracing::warn!(
                 "lifecycle scripts can't reach the approved socket {}: {reason}",
@@ -450,6 +469,9 @@ fn render_unix_socket_rules(
 
 /// The quoted path an approved socket is allowed by, or why it isn't.
 fn approved_socket_rule_path(socket: &Path, writable_roots: &[PathBuf]) -> Result<String, String> {
+    if !socket.is_absolute() {
+        return Err("only an absolute path names a socket".to_owned());
+    }
     if let Some(link) = link_under(socket, writable_roots) {
         return Err(format!(
             "it resolves through {}, a link lifecycle scripts can change",
@@ -2455,6 +2477,37 @@ mod tests {
         spec.unix_socket_connect_allow = vec![PathBuf::from("/private/tmp/lpm-no-such-agent/sock")];
         let p = render_profile(&spec, false).unwrap();
         assert!(!p.contains("lpm-no-such-agent"), "{p}");
+    }
+
+    #[test]
+    fn build_cache_isolation_approves_no_socket() {
+        let (_dir, socket) = approved_fixture();
+        let mut spec = spec();
+        spec.unix_socket_connect_allow = vec![socket.clone()];
+        let p = render_profile_with_isolation(&spec, false, true).unwrap();
+        assert!(!p.contains(&format!("{}", socket.display())), "{p}");
+    }
+
+    #[test]
+    fn a_relative_approved_socket_is_left_out() {
+        let mut spec = spec();
+        spec.unix_socket_connect_allow = vec![PathBuf::from("agent.sock")];
+        let p = render_profile(&spec, false).unwrap();
+        assert!(!p.contains("agent.sock"), "{p}");
+    }
+
+    #[test]
+    fn a_socket_approved_under_two_spellings_is_allowed_once() {
+        let (_dir, socket) = approved_fixture();
+        let tmp_spelling = Path::new("/tmp").join(socket.strip_prefix("/private/tmp").unwrap());
+        let mut spec = spec();
+        spec.unix_socket_connect_allow = vec![socket.clone(), tmp_spelling];
+        let p = render_profile(&spec, false).unwrap();
+        let rule = format!(
+            "(remote unix-socket (path-literal \"{}\"))",
+            socket.display()
+        );
+        assert_eq!(p.matches(&rule).count(), 1, "{p}");
     }
 
     #[test]

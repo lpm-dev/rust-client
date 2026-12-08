@@ -44,12 +44,13 @@ impl Greeter {
     }
 }
 
+/// A spec whose project is the script's temporary directory, which the test
+/// owns and removes.
 fn spec(tmpdir: &Path, approved: Vec<PathBuf>) -> SandboxSpec {
     let home = dirs::home_dir().expect("home dir for test");
-    let project = tempfile::tempdir().expect("project dir");
     SandboxSpec {
         package_dir: home.join(".lpm/store/testpkg@0.1.0"),
-        project_dir: project.keep(),
+        project_dir: tmpdir.to_path_buf(),
         package_name: "testpkg".into(),
         package_version: "0.1.0".into(),
         store_root: home.join(".lpm/store"),
@@ -234,6 +235,24 @@ fn an_approved_link_a_script_could_repoint_reaches_nothing_outside() {
     assert!(
         !result.greeted,
         "an approved link in a script's directory chose the reachable socket: {}",
+        result.detail
+    );
+}
+
+#[test]
+fn an_approved_socket_given_by_its_tmp_spelling_stays_reachable() {
+    let agent = Greeter::start(Path::new("/tmp"));
+    let tmp_spelling = Path::new("/tmp").join(
+        agent
+            .path
+            .strip_prefix("/private/tmp")
+            .expect("the greeter lives under /private/tmp"),
+    );
+    let tmp = script_tmpdir();
+    let result = sandboxed(spec(tmp.path(), vec![tmp_spelling]), false, &agent.path);
+    assert!(
+        result.greeted,
+        "an approval spelled through /tmp didn't reach its socket: {}",
         result.detail
     );
 }

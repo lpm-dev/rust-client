@@ -88,8 +88,8 @@ fn collect_environment(
 /// the SSH agent's `SSH_AUTH_SOCK`, for the macOS lifecycle sandbox: with the
 /// network allowed, it refuses every socket outside the script's own
 /// directories but these. A value names a socket when it is an absolute path,
-/// or a `unix:` URL of one (`unix:/path`, `unix:///path`), of an existing
-/// socket. Where the sandbox renders no socket allowlist, nothing is looked up.
+/// or a `unix:` URL of one (`unix:/path`, `unix:///path`,
+/// `unix://localhost/path`, any case), of an existing socket. Where the sandbox renders no socket allowlist, nothing is looked up.
 pub(super) fn unix_socket_connect_allow<'a>(
     values: impl IntoIterator<Item = &'a OsStr>,
     sandbox_mode: lpm_sandbox::SandboxMode,
@@ -127,13 +127,14 @@ fn sockets_named<'a>(
         .into_iter()
         .filter_map(|value| {
             let bytes = value.as_bytes();
-            let path = match bytes.strip_prefix(b"unix:") {
+            let path = match strip_ascii_prefix_ignoring_case(bytes, b"unix:") {
                 Some(url_path) => {
                     let url_path = match url_path.strip_prefix(b"//") {
-                        Some(after_authority) if after_authority.starts_with(b"/") => {
-                            after_authority
+                        Some(after) if after.starts_with(b"/") => after,
+                        Some(after) => {
+                            strip_ascii_prefix_ignoring_case(after, b"localhost/")?;
+                            &after[b"localhost".len()..]
                         }
-                        Some(_) => return None,
                         None => url_path,
                     };
                     percent_decoded(url_path)?
@@ -148,6 +149,15 @@ fn sockets_named<'a>(
         .into_iter()
         .filter(|path| is_socket(path))
         .collect()
+}
+
+/// What follows `prefix` at the start of `bytes`, compared ignoring ASCII case.
+#[cfg(unix)]
+fn strip_ascii_prefix_ignoring_case<'b>(bytes: &'b [u8], prefix: &[u8]) -> Option<&'b [u8]> {
+    bytes
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &bytes[prefix.len()..])
 }
 
 /// `bytes` with each `%XX` escape decoded, or `None` for a malformed escape.
@@ -206,6 +216,13 @@ mod tests {
             sockets_named([OsStr::new("unix:/tmp/grpc.sock")], |_| true),
             [std::path::PathBuf::from("/tmp/grpc.sock")]
         );
+        for spelling in ["UNIX:///tmp/grpc.sock", "unix://localhost/tmp/grpc.sock"] {
+            assert_eq!(
+                sockets_named([OsStr::new(spelling)], |_| true),
+                [std::path::PathBuf::from("/tmp/grpc.sock")],
+                "{spelling}"
+            );
+        }
         for unsupported in [
             "unix:///tmp/bad%zz",
             "unix://host/tmp/x.sock",
