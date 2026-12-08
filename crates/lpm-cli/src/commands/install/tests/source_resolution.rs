@@ -3400,6 +3400,7 @@ fn apply_post_resolve_fixup_preserves_source_backed_peer_role() {
             target_name: "react".to_string(),
             target_version: "19.0.0".to_string(),
             target_wrapper_id: Some(peer_source_id),
+            optional: false,
         }],
         "the peer must retain its local slot and exact source identity"
     );

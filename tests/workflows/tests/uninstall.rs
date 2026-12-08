@@ -709,11 +709,10 @@ async fn uninstall_keeps_a_version_13_lockfile_at_version_13_until_an_install_re
         stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
         "{stderr}"
     );
-    assert!(
-        project
-            .read_file("lpm.lock")
-            .contains("lockfile-version = 14")
-    );
+    assert!(project.read_file("lpm.lock").contains(&format!(
+        "lockfile-version = {}",
+        lpm_lockfile::LOCKFILE_VERSION
+    )));
     assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
 }
 

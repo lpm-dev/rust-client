@@ -7442,11 +7442,10 @@ async fn workspace_source_add_recovers_libc_missing_from_a_version_13_workspace_
     );
     assert!(project.file_exists("packages/app/src/Source.ts"));
     assert!(project.file_exists(&format!("packages/app/node_modules/{leaf}/package.json")));
-    assert!(
-        project
-            .read_file("lpm.lock")
-            .contains("lockfile-version = 14")
-    );
+    assert!(project.read_file("lpm.lock").contains(&format!(
+        "lockfile-version = {}",
+        lpm_lockfile::LOCKFILE_VERSION
+    )));
     assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
     assert_eq!(
         native_tarball_requests(&mock).await,

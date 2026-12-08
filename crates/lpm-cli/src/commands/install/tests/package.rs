@@ -1013,6 +1013,7 @@ fn dedupe_install_packages_by_identity_rejects_conflicting_peer_targets() {
         target_name: "host".to_string(),
         target_version: "1.0.0".to_string(),
         target_wrapper_id: None,
+        optional: false,
     }];
     left.peer_targets.insert(
         "host".to_string(),

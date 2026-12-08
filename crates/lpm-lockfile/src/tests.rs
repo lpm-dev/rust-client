@@ -310,6 +310,95 @@ fn current_schema_accepts_ambient_root_reachable_through_a_peer_edge() {
     assert_eq!(decoded, lockfile);
 }
 
+fn lockfile_with_an_optional_peer_edge() -> Lockfile {
+    let mut lockfile = exact_lockfile_with_ambient_peer(true);
+    let consumer = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "consumer")
+        .expect("fixture has the consumer");
+    consumer.peer_edges[0].optional = true;
+    lockfile
+}
+
+fn consumer_peer_edges(lockfile: &Lockfile) -> &[lpm_common::PeerEdge] {
+    &lockfile
+        .packages
+        .iter()
+        .find(|package| package.name == "consumer")
+        .expect("lockfile has the consumer")
+        .peer_edges
+}
+
+#[test]
+fn an_optional_peer_edge_round_trips_through_the_fast_reader() {
+    let lockfile = lockfile_with_an_optional_peer_edge();
+
+    let encoded = lockfile.to_toml().expect("serialize an optional peer edge");
+    let decoded = crate::toml_reader::try_parse_lockfile_fast(&encoded)
+        .expect("the fast reader parses an optional peer edge without the serde fallback");
+
+    assert!(consumer_peer_edges(&decoded)[0].optional, "{encoded}");
+    assert_eq!(decoded, Lockfile::from_toml(&encoded).unwrap());
+    assert_eq!(
+        consumer_peer_edges(&decoded),
+        consumer_peer_edges(&lockfile)
+    );
+}
+
+#[test]
+fn a_required_peer_edge_is_written_without_an_optional_key() {
+    let encoded = exact_lockfile_with_ambient_peer(true)
+        .to_toml()
+        .expect("serialize a required peer edge");
+    let edge = encoded
+        .split("[[packages.peer-edges]]")
+        .nth(1)
+        .expect("the consumer's peer edge is written");
+    let edge = edge.split("\n\n").next().unwrap_or(edge);
+    assert!(!edge.contains("optional"), "{encoded}");
+    assert!(
+        !consumer_peer_edges(&Lockfile::from_toml(&encoded).unwrap())[0].optional,
+        "a peer edge without the key is required"
+    );
+}
+
+#[test]
+fn the_workspace_package_id_covers_peer_edge_optionality_from_version_15() {
+    let required = exact_lockfile_with_ambient_peer(true);
+    let optional = lockfile_with_an_optional_peer_edge();
+    let consumer = |lockfile: &Lockfile| {
+        lockfile
+            .packages
+            .iter()
+            .find(|package| package.name == "consumer")
+            .cloned()
+            .expect("fixture has the consumer")
+    };
+    let (required, optional) = (consumer(&required), consumer(&optional));
+
+    assert_ne!(
+        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION),
+    );
+    assert_eq!(
+        crate::model::workspace_package_id_for_version(&required, 14),
+        crate::model::workspace_package_id_for_version(&optional, 14),
+        "a version 14 lockfile's addresses stay as they were"
+    );
+    assert_eq!(
+        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&required, 14),
+        "a required edge keeps its address, so upgrading rewrites no row without an optional edge"
+    );
+}
+
+#[test]
+fn the_current_lockfile_version_records_optional_peer_edges() {
+    assert_eq!(LOCKFILE_VERSION, 15);
+    assert_eq!(LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES);
+}
+
 #[test]
 fn current_workspace_schema_rejects_importer_package_unreachable_from_every_exact_root() {
     let mut union = Lockfile::new();
@@ -3728,6 +3817,7 @@ fn structured_peer_rejects_source_mismatched_target() {
             target_name: "react".to_string(),
             target_version: "18.2.0".to_string(),
             target_wrapper_id: Some("f-attacker".to_string()),
+            optional: false,
         }],
         ..LockedPackage::default()
     });
@@ -3806,6 +3896,7 @@ fn structured_peer_rejects_malformed_identity() {
             target_name: "react".to_string(),
             target_version: "18.2.0".to_string(),
             target_wrapper_id: None,
+            optional: false,
         }],
         ..LockedPackage::default()
     });

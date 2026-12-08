@@ -65,7 +65,8 @@ pub(super) fn compute_resolved_peers(
                 .and_then(|info| info.tagged_version_for_range(&parsed_range)),
         ) {
             peers.push((
-                lpm_common::PeerEdge::registry(peer_name, target_name, version),
+                lpm_common::PeerEdge::registry(peer_name, target_name, version)
+                    .optional(peer.optional),
                 provider.clone(),
             ));
         }

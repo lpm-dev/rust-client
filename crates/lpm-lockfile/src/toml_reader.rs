@@ -544,6 +544,7 @@ const PEER_LOCAL_NAME: u32 = 1 << 0;
 const PEER_TARGET_NAME: u32 = 1 << 1;
 const PEER_TARGET_VERSION: u32 = 1 << 2;
 const PEER_TARGET_WRAPPER_ID: u32 = 1 << 3;
+const PEER_OPTIONAL: u32 = 1 << 4;
 const PEER_REQUIRED: u32 = PEER_LOCAL_NAME | PEER_TARGET_NAME | PEER_TARGET_VERSION;
 
 const ROOT_RES_INSTANCE_ID: u32 = 1 << 0;
@@ -657,6 +658,7 @@ struct ActivePeerEdge {
     target_name: String,
     target_version: String,
     target_wrapper_id: Option<String>,
+    optional: bool,
     seen: u32,
 }
 
@@ -668,6 +670,7 @@ impl ActivePeerEdge {
             target_name: String::new(),
             target_version: String::new(),
             target_wrapper_id: None,
+            optional: false,
             seen: 0,
         }
     }
@@ -683,6 +686,7 @@ impl ActivePeerEdge {
                 target_name: self.target_name,
                 target_version: self.target_version,
                 target_wrapper_id: self.target_wrapper_id,
+                optional: self.optional,
             },
         ))
     }
@@ -1647,6 +1651,11 @@ impl ParserState {
                     active.target_wrapper_id = Some(cursor.parse_string_value()?.into_owned());
                     Some(())
                 }
+                "optional" => {
+                    mark_bit(&mut active.seen, PEER_OPTIONAL)?;
+                    active.optional = cursor.parse_bool_value()?;
+                    Some(())
+                }
                 _ => None,
             },
             Section::ImporterBody => {
@@ -1898,6 +1907,7 @@ mod tests {
                     target_name: "local-peer".to_string(),
                     target_version: "0.0.0".to_string(),
                     target_wrapper_id: Some("directory+./local-peer".to_string()),
+                    optional: false,
                 },
             ],
             peer_targets: BTreeMap::from([("react".to_string(), peer_id)]),

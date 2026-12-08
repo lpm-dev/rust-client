@@ -4,7 +4,7 @@ assertion_line: 4192
 expression: lockfile
 ---
 [metadata]
-lockfile-version = 14
+lockfile-version = 15
 resolved-with = "greedy-fusion"
 
 [importers."."]

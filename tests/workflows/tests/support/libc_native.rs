@@ -118,7 +118,10 @@ pub fn host_npm_cpu() -> &'static str {
 pub fn age_lockfile_to_version_13_without_libc(project: &TempProject) {
     let lockfile_path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
     let current = lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("lockfile parses");
-    assert_eq!(current.metadata.lockfile_version, 14);
+    assert_eq!(
+        current.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION
+    );
     let mut aged = lpm_lockfile::Lockfile::new();
     for importer in current.importers.keys() {
         let mut projection = current
@@ -218,11 +221,20 @@ pub async fn project_with_a_version_13_lockfile_missing_libc(
         String::from_utf8_lossy(&seed.stderr),
     );
     let current = project.read_file("lpm.lock");
-    assert!(current.contains("lockfile-version = 14"), "{current}");
+    assert!(
+        current.contains(&format!(
+            "lockfile-version = {}",
+            lpm_lockfile::LOCKFILE_VERSION
+        )),
+        "{current}"
+    );
     let libc_line = format!("libc = [\"{LIBC_VALUE}\"]\n");
     assert_eq!(current.matches(&libc_line).count(), 1, "{current}");
     let aged = current
-        .replace("lockfile-version = 14", "lockfile-version = 13")
+        .replace(
+            &format!("lockfile-version = {}", lpm_lockfile::LOCKFILE_VERSION),
+            "lockfile-version = 13",
+        )
         .replace(&libc_line, "");
     project.write_file("lpm.lock", &aged);
     std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");

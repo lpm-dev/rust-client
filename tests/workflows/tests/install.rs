@@ -11667,6 +11667,143 @@ async fn install_omit_optional_prunes_transitive_optional_dependency_from_requir
     );
 }
 
+/// `zz-peer-consumer` peers optionally on `zz-root-optional`.
+async fn mount_optional_peer_on_an_optional_root(mock: &MockRegistry) {
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "zz-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-root-optional": "^1.0.0" },
+            "peerDependenciesMeta": { "zz-root-optional": { "optional": true } }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-root-optional", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+}
+
+fn peer_on_an_optional_root_project() -> TempProject {
+    TempProject::empty(
+        r#"{
+            "name": "omit-optional-peer",
+            "version": "1.0.0",
+            "dependencies": { "zz-peer-consumer": "1.0.0" },
+            "optionalDependencies": { "zz-root-optional": "1.0.0" }
+        }"#,
+    )
+}
+
+#[tokio::test]
+async fn install_omit_optional_leaves_out_an_optional_peer_of_a_required_package() {
+    let mock = MockRegistry::start().await;
+    mount_optional_peer_on_an_optional_root(&mock).await;
+    for store_version in ["v1", "v2"] {
+        let project = peer_on_an_optional_root_project();
+        for step in ["cold", "warm", "frozen", "offline"] {
+            let mut command = lpm_with_registry(&project, &mock.url());
+            command.env("LPM_STORE_VERSION", store_version).args([
+                "install",
+                "--omit=optional",
+                "--no-security-summary",
+                "--no-skills",
+            ]);
+            match step {
+                "frozen" => {
+                    command.arg("--frozen-lockfile");
+                }
+                "offline" => {
+                    command.arg("--offline");
+                }
+                _ => {}
+            }
+            let output = command.output().expect("run omit-optional install");
+            assert!(
+                output.status.success(),
+                "{store_version} {step}: an optional peer of a required package is left out with the optional dependency\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assertions::assert_in_node_modules(project.path(), "zz-peer-consumer");
+            assert!(
+                !project
+                    .path()
+                    .join("node_modules/zz-root-optional")
+                    .exists(),
+                "{store_version} {step}"
+            );
+        }
+        let lockfile = project.read_file("lpm.lock");
+        let edge = lockfile
+            .split("[[packages.peer-edges]]")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{store_version}: the peer edge is locked\n{lockfile}"));
+        assert!(
+            edge.split("\n\n")
+                .next()
+                .unwrap_or(edge)
+                .contains("optional = true"),
+            "{store_version}: the lockfile records the edge as optional\n{lockfile}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn install_omit_optional_keeps_an_optional_dependency_a_required_peer_needs() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "zz-required-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-optional-provider": "^1.0.0" }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-optional-provider", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "omit-optional-required-peer",
+            "version": "1.0.0",
+            "dependencies": { "zz-required-peer-consumer": "1.0.0" },
+            "optionalDependencies": { "zz-optional-provider": "1.0.0" }
+        }"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--omit=optional",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let peer = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("-e")
+        .arg(
+            "const fs = require('fs');\
+             const from = fs.realpathSync('node_modules/zz-required-peer-consumer');\
+             require.resolve('zz-optional-provider/package.json', { paths: [from] })",
+        )
+        .output()
+        .expect("run node");
+    assert!(
+        peer.status.success(),
+        "a required peer keeps the optional dependency it needs: {}",
+        String::from_utf8_lossy(&peer.stderr)
+    );
+}
+
 #[tokio::test]
 async fn install_omit_optional_strict_peers_ignores_missing_peer_of_omitted_package() {
     let mock = MockRegistry::start().await;
@@ -18353,11 +18490,10 @@ async fn install_recovers_libc_missing_from_a_version_13_lockfile_and_upgrades_i
         stderr.contains("Recovered the libc restriction of 1 Linux native package in lpm.lock"),
         "{stderr}"
     );
-    assert!(
-        project
-            .read_file("lpm.lock")
-            .contains("lockfile-version = 14")
-    );
+    assert!(project.read_file("lpm.lock").contains(&format!(
+        "lockfile-version = {}",
+        lpm_lockfile::LOCKFILE_VERSION
+    )));
     assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
     assert_eq!(
         native_tarball_requests(&mock).await,
@@ -18783,7 +18919,10 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
     } else {
         let written =
             lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("repaired union parses");
-        assert_eq!(written.metadata.lockfile_version, 14);
+        assert_eq!(
+            written.metadata.lockfile_version,
+            lpm_lockfile::LOCKFILE_VERSION
+        );
         assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
     }
     // An earlier unconfirmed run fetched the build into the shared store,
@@ -18881,7 +19020,10 @@ async fn member_install_recovers_libc_missing_from_a_legacy_member_lockfile() {
     std::fs::write(
         &member_lockfile,
         current
-            .replace("lockfile-version = 14", "lockfile-version = 13")
+            .replace(
+                &format!("lockfile-version = {}", lpm_lockfile::LOCKFILE_VERSION),
+                "lockfile-version = 13",
+            )
             .replace(&libc_line, ""),
     )
     .expect("age the member lockfile");
@@ -18977,11 +19119,10 @@ async fn an_install_that_could_not_confirm_libc_does_not_let_the_next_install_sk
         !stderr.contains("Up to date"),
         "a tree built from unverified rows must be reconciled, not reported up to date: {stderr}"
     );
-    assert!(
-        project
-            .read_file("lpm.lock")
-            .contains("lockfile-version = 14")
-    );
+    assert!(project.read_file("lpm.lock").contains(&format!(
+        "lockfile-version = {}",
+        lpm_lockfile::LOCKFILE_VERSION
+    )));
     assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
     assert!(
         !native_linked_beside_parent(&project),

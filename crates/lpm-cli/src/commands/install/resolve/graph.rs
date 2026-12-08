@@ -768,7 +768,7 @@ pub(super) fn normalize_install_package_optional_reachability(
                         queue.push_back(next);
                     }
                 }
-                for peer in &package.peers {
+                for peer in package.peers.iter().filter(|peer| !peer.optional) {
                     let next = (peer.target_name.clone(), peer.target_version.clone());
                     if by_identity.contains_key(&next) && required.insert(next.clone()) {
                         queue.push_back(next);

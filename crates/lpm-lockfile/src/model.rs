@@ -128,7 +128,8 @@ pub const LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS: u32 = 11;
 pub const LOCKFILE_VERSION_WITH_STRUCTURED_PEERS: u32 = 12;
 pub const LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES: u32 = 13;
 pub const LOCKFILE_VERSION_WITH_VERIFIED_LIBC: u32 = 14;
-pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
+pub const LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES: u32 = 15;
+pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
 
 /// Default lockfile filename.
 pub const LOCKFILE_NAME: &str = "lpm.lock";
@@ -449,7 +450,19 @@ pub(crate) fn workspace_package_id_for_version(
             hash_length_prefixed(&mut hasher, peer.local_name.as_bytes());
             hash_length_prefixed(&mut hasher, peer.target_name.as_bytes());
             hash_length_prefixed(&mut hasher, peer.target_version.as_bytes());
-            hash_optional_string(&mut hasher, peer.target_wrapper_id.as_deref());
+            if peer.optional && lockfile_version >= LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES {
+                // Tags 2 and 3 mark an optional edge without and with a
+                // wrapper, so a required edge keeps its version 14 address.
+                match peer.target_wrapper_id.as_deref() {
+                    Some(wrapper_id) => {
+                        hasher.update([3]);
+                        hash_length_prefixed(&mut hasher, wrapper_id.as_bytes());
+                    }
+                    None => hasher.update([2]),
+                }
+            } else {
+                hash_optional_string(&mut hasher, peer.target_wrapper_id.as_deref());
+            }
         }
     }
     if lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {

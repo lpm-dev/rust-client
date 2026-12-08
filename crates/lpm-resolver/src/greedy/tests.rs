@@ -4060,6 +4060,53 @@ fn mk_info_with_peer_manifests(
     ))
 }
 
+#[tokio::test]
+async fn resolved_peer_edges_record_whether_the_consumer_declares_them_optional() {
+    let cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache.insert(
+        CanonicalKey::npm("consumer"),
+        mk_info_with_peer_manifests(
+            &[("1.0.0", &[("runtime", "*", true), ("host", "*", false)])],
+            Some("1.0.0"),
+        ),
+    );
+    cache.insert(CanonicalKey::npm("runtime"), mk_info_arc(&["1.0.0"], &[]));
+    cache.insert(CanonicalKey::npm("host"), mk_info_arc(&["1.0.0"], &[]));
+
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(RegistryClient::new().with_cache_dir(None)),
+        HashMap::from([
+            ("consumer".to_string(), "1.0.0".to_string()),
+            ("runtime".to_string(), "1.0.0".to_string()),
+            ("host".to_string(), "1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("the project resolves");
+
+    let consumer = result
+        .packages
+        .iter()
+        .find(|package| package.package.canonical_name() == "consumer")
+        .expect("consumer resolves");
+    assert_eq!(
+        consumer
+            .peers
+            .iter()
+            .map(|peer| (peer.local_name.as_str(), peer.optional))
+            .collect::<Vec<_>>(),
+        vec![("host", false), ("runtime", true)]
+    );
+}
+
 /// The project declares `react@19.1.4`; `testing-library` peers on
 /// `react-dom`, whose newest version needs `react@^19.3.1`.
 async fn drain_react_dom_for_a_project_declaring_react(

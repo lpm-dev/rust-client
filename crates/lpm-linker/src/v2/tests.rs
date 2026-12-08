@@ -2545,6 +2545,7 @@ fn link_packages_v2_binds_aliased_peer_to_exact_source_wrapper() {
         target_name: "react".to_string(),
         target_version: "1.0.0".to_string(),
         target_wrapper_id: Some("t-source-react".to_string()),
+        optional: false,
     }];
 
     let result = link_packages_v2(

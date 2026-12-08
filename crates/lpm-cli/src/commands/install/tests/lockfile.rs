@@ -1075,6 +1075,60 @@ fn optional_filter_preserves_required_ambient_peer_and_its_dependencies() {
     assert_eq!(names, vec!["consumer", "peer", "helper"]);
 }
 
+/// `consumer`, a required root, peers on `native`, a root optional
+/// dependency, through an edge that is optional when `optional_edge`.
+fn consumer_with_peer_on_an_optional_root(optional_edge: bool) -> Vec<InstallPackage> {
+    let source = "registry+https://registry.npmjs.org";
+    let consumer_id =
+        lpm_common::PackageInstanceId::derive("consumer", "1.0.0", source, "root/consumer");
+    let native_id = lpm_common::PackageInstanceId::derive("native", "1.0.0", source, "root/native");
+    let mut consumer = filter_fixture_package("consumer", source, Some("consumer"), false);
+    consumer.instance_id = Some(consumer_id);
+    consumer
+        .peers
+        .push(lpm_common::PeerEdge::registry("native", "native", "1.0.0").optional(optional_edge));
+    consumer
+        .peer_targets
+        .insert("native".to_string(), native_id);
+    let mut native = filter_fixture_package("native", source, Some("native"), true);
+    native.instance_id = Some(native_id);
+    vec![consumer, native]
+}
+
+#[test]
+fn optional_filter_leaves_out_a_package_reached_only_through_an_optional_peer_edge() {
+    let mut packages = consumer_with_peer_on_an_optional_root(true);
+
+    filter_optional_packages_for_install(
+        &mut packages,
+        &HashSet::from(["native".to_string()]),
+        &[],
+    );
+
+    let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["consumer"]);
+    assert!(
+        packages[0].peers.is_empty(),
+        "the edge to the left-out peer goes too"
+    );
+    assert!(packages[0].peer_targets.is_empty());
+}
+
+#[test]
+fn optional_filter_keeps_an_optional_root_a_required_peer_edge_needs() {
+    let mut packages = consumer_with_peer_on_an_optional_root(false);
+
+    filter_optional_packages_for_install(
+        &mut packages,
+        &HashSet::from(["native".to_string()]),
+        &[],
+    );
+
+    let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["consumer", "native"]);
+    assert!(!packages[1].optional, "a required peer makes it required");
+}
+
 #[test]
 fn engine_independent_registry_packages_excludes_ambient_peer_of_optional_engine_package() {
     let source = "registry+https://registry.npmjs.org";
@@ -1254,7 +1308,7 @@ fn peer_state_repair_gate_rejects_lossy_legacy_peer_strings_even_when_auto_insta
 fn fresh_lockfiles_use_current_schema_version() {
     assert_eq!(
         lpm_lockfile::LOCKFILE_VERSION,
-        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+        lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
     );
     let lf = lpm_lockfile::Lockfile::new();
     assert_eq!(lf.metadata.lockfile_version, lpm_lockfile::LOCKFILE_VERSION);
@@ -2464,6 +2518,7 @@ fn omit_dev_retains_exact_local_peer_provider_instead_of_same_coordinate_registr
         target_name: "runtime".to_string(),
         target_version: "1.0.0".to_string(),
         target_wrapper_id: Some(local_wrapper.clone()),
+        optional: false,
     }];
     let mut packages = vec![consumer, registry, local];
 

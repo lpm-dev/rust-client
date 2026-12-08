@@ -1326,6 +1326,22 @@ pub(super) async fn run_offline_install_phase(
             .iter()
             .chain(v2_workspace_root_pre_resolve.install_pkgs.iter()),
     )?;
+    // The workspace members join the locked graph before the omit filters, as
+    // online: a member reached only as another's peer is reachable through the
+    // edge wiring adds.
+    let member_keys = v2_workspace_root_pre_resolve
+        .install_pkgs
+        .iter()
+        .map(install_pkg_key)
+        .collect::<HashSet<_>>();
+    if !member_keys.is_empty() {
+        locked.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
+        apply_post_resolve_directory_link_fixup(
+            &mut locked,
+            &v2_workspace_root_pre_resolve.source_deps,
+        )?;
+        dedupe_install_packages_by_identity(&mut locked)?;
+    }
     if omit_policy.dev {
         filter_dev_packages(&mut locked, production_dependency_names);
     }
@@ -1370,6 +1386,9 @@ pub(super) async fn run_offline_install_phase(
         .unwrap_or_default();
     let mut missing = Vec::new();
     for p in &locked {
+        if !member_keys.is_empty() && member_keys.contains(&install_pkg_key(p)) {
+            continue;
+        }
         let stored = checked_pins.get(&install_pkg_key(p)).zip(store_v2.as_ref());
         let in_store = match stored {
             Some((stored, store_v2)) => store_v2
@@ -1459,18 +1478,7 @@ pub(super) async fn run_offline_install_phase(
         .report(json_output)?;
     let policy_extension_stats =
         run_policy_extensions(policy_extension_configs, project_dir, &locked, json_output).await?;
-    let mut ephemeral_packages = v2_workspace_root_pre_resolve.install_pkgs.clone();
-    if omit_policy.dev {
-        filter_dev_packages(&mut ephemeral_packages, production_dependency_names);
-    }
-    if omit_policy.optional {
-        filter_optional_packages(&mut ephemeral_packages, root_optional_dependency_names);
-    }
-
-    retain_omitted_patch_targets(
-        &mut omitted_patch_targets,
-        locked.iter().chain(ephemeral_packages.iter()),
-    );
+    retain_omitted_patch_targets(&mut omitted_patch_targets, locked.iter());
     // The checks above read each package's pin as the lockfile and its
     // signature spell it. Linking finds the object by what it is stored
     // under.
@@ -1485,7 +1493,7 @@ pub(super) async fn run_offline_install_phase(
         deps,
         pkg,
         locked,
-        &ephemeral_packages,
+        &[],
         &v2_workspace_root_pre_resolve.source_deps,
         0,
         0,
@@ -2808,6 +2816,11 @@ pub(super) fn filter_optional_packages_for_install(
             }
         }
         for peer in &package.peers {
+            // An optional peer is installed only when something else keeps
+            // its provider; the edge goes with a left-out provider.
+            if peer.optional {
+                continue;
+            }
             if let Some(next_idx) = traversal.peer(package, peer) {
                 let child = &packages[next_idx];
                 let promote = child.optional || force_children;

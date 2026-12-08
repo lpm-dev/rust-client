@@ -1642,6 +1642,10 @@ impl RootProviderSnapshot {
             target_name: warning.target.clone(),
             target_version: provider.version.clone(),
             target_wrapper_id: provider.wrapper_id_for_source(),
+            optional: packages[consumer_index]
+                .peers
+                .iter()
+                .any(|edge| edge.local_name == warning.peer && edge.optional),
         };
 
         for mut imported in imports {
@@ -2541,6 +2545,7 @@ mod tests {
                 target_name: "react".to_string(),
                 target_version: "1.0.0".to_string(),
                 target_wrapper_id: imported_provider.wrapper_id_for_source(),
+                optional: false,
             }]
         );
         assert_eq!(
@@ -2664,6 +2669,7 @@ mod tests {
             target_name: "workspace-lib".to_string(),
             target_version: "1.0.0".to_string(),
             target_wrapper_id: provider.wrapper_id_for_source(),
+            optional: false,
         }];
         consumer
             .peer_targets
@@ -2706,6 +2712,7 @@ mod tests {
             target_name: "react".to_string(),
             target_version: "17.0.0".to_string(),
             target_wrapper_id: provider.wrapper_id_for_source(),
+            optional: false,
         }];
         consumer
             .peer_targets
@@ -2908,6 +2915,7 @@ mod tests {
             target_name: "runtime".to_string(),
             target_version: "1.0.0".to_string(),
             target_wrapper_id: Some(local_wrapper.clone()),
+            optional: false,
         }];
         let registry_peer =
             install_package("runtime", "registry+https://registry.npmjs.org", false);

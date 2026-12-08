@@ -2131,7 +2131,10 @@ async fn workspace_member_audit_fix_recovers_libc_missing_from_a_version_13_work
     );
     let lockfile_path = project.path().join("lpm.lock");
     let updated = lpm_lockfile::Lockfile::read_fast(&lockfile_path).unwrap();
-    assert_eq!(updated.metadata.lockfile_version, 14);
+    assert_eq!(
+        updated.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION
+    );
     assert_eq!(
         updated
             .project_importer("packages/app")

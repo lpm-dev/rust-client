@@ -3814,6 +3814,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                                     target_name: lookup_name.to_string(),
                                     target_version: version,
                                     target_wrapper_id: provider.wrapper_id,
+                                    optional: spec.optional,
                                 });
                                 peer_targets_out
                                     .insert(spec.local_name.clone(), provider.instance_id);
@@ -3853,6 +3854,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                                         target_name: canonical_name.clone(),
                                         target_version: target_version.clone(),
                                         target_wrapper_id: Some(sid.clone()),
+                                        optional: spec.optional,
                                     });
                                     peer_targets_out.insert(spec.local_name.clone(), *instance_id);
                                 }

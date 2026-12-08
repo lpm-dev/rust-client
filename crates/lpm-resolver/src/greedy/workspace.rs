@@ -1457,7 +1457,8 @@ fn project_peer_context(
             for edge in edges {
                 if let Some((version, target_id)) = &edge.bound_target {
                     bindings.entry(edge.consumer_idx).or_default().push((
-                        lpm_common::PeerEdge::registry(&edge.peer_name, &edge.target, version),
+                        lpm_common::PeerEdge::registry(&edge.peer_name, &edge.target, version)
+                            .optional(edge.optional),
                         *target_id,
                     ));
                 }
@@ -2765,6 +2766,52 @@ mod tests {
             "an optional peer the importer's root doesn't satisfy stays unbound, as in an importer's own resolution"
         );
         assert_eq!(package_versions(&results[0], "runtime"), vec!["1.0.0"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_records_whether_a_peer_edge_is_optional() {
+        let importer = || {
+            RootDependencies::required(HashMap::from([
+                ("consumer".to_string(), "1.0.0".to_string()),
+                ("runtime".to_string(), "1.0.0".to_string()),
+                ("host".to_string(), "1.0.0".to_string()),
+            ]))
+        };
+        let results = resolve_roots(
+            vec![importer(), importer()],
+            vec![
+                (
+                    "consumer",
+                    package_with(
+                        &[("1.0.0", &[], &[("host", "*"), ("runtime", "*")])],
+                        |manifest| {
+                            for peer in &mut manifest.peer_dependencies {
+                                peer.optional = peer.name == "runtime";
+                            }
+                        },
+                    ),
+                ),
+                ("runtime", cached_package(&[("1.0.0", &[], &[])])),
+                ("host", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+        )
+        .await;
+
+        for result in &results {
+            let consumer = result
+                .packages
+                .iter()
+                .find(|package| package.package.canonical_name() == "consumer")
+                .unwrap();
+            assert_eq!(
+                consumer
+                    .peers
+                    .iter()
+                    .map(|peer| (peer.local_name.as_str(), peer.optional))
+                    .collect::<Vec<_>>(),
+                vec![("host", false), ("runtime", true)]
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

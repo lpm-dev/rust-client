@@ -505,6 +505,9 @@ fn write_peer_edge(out: &mut String, path: &str, edge: &lpm_common::PeerEdge) {
     if let Some(wrapper_id) = &edge.target_wrapper_id {
         write_kv_bare_str(out, "target-wrapper-id", wrapper_id);
     }
+    if edge.optional {
+        write_kv_bare_bool(out, "optional", true);
+    }
 }
 
 fn write_locked_package(
@@ -840,12 +843,14 @@ mod tests {
                     target_name: "react".into(),
                     target_version: "19.0.0".into(),
                     target_wrapper_id: None,
+                    optional: false,
                 },
                 lpm_common::PeerEdge {
                     local_name: "@scope/ui".into(),
                     target_name: "@scope/ui".into(),
                     target_version: "3.1.0".into(),
                     target_wrapper_id: Some("directory+packages/ui".into()),
+                    optional: false,
                 },
             ],
             peer_targets,

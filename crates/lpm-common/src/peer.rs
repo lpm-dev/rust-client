@@ -14,6 +14,12 @@ pub struct PeerEdge {
     /// Source identity for non-registry providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_wrapper_id: Option<String>,
+    /// The consumer declares the peer optional (`peerDependenciesMeta`), so
+    /// the edge neither makes the provider required nor keeps it when
+    /// optional dependencies are left out. It doesn't change which provider
+    /// is linked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 impl PeerEdge {
@@ -28,6 +34,14 @@ impl PeerEdge {
             target_name: target_name.into(),
             target_version: target_version.into(),
             target_wrapper_id: None,
+            optional: false,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
+        self
     }
 }

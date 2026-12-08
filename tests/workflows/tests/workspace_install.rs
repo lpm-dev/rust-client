@@ -5805,10 +5805,8 @@ async fn an_own_workspace_peer_finds_its_own_workspace_dependencies() {
 #[tokio::test]
 async fn an_optional_workspace_peer_with_mismatched_engines_is_left_out_of_a_consumers_install() {
     let mock = MockRegistry::start().await;
-    // v2 with --omit optional keeps a wired optional peer as required, on
-    // main too; that filter is outside workspace linking.
-    for (store_version, omit_optional) in [("v1", false), ("v1", true), ("v2", false)] {
-        {
+    for store_version in ["v1", "v2", "v3"] {
+        for omit_optional in [false, true] {
             let project = TempProject::empty(
                 r#"{
   "name": "optional-peer-engines",
@@ -5848,24 +5846,99 @@ async fn an_optional_workspace_peer_with_mismatched_engines_is_left_out_of_a_con
                 ],
             );
             project.write_file("packages/lib/build/index.js", "module.exports = 'lib';\n");
-            let mut command = lpm_with_registry(&project, &mock.url());
-            support::configure_fake_node(&mut command, &project, "20.0.0");
-            command
-                .env("LPM_STORE_VERSION", store_version)
-                .current_dir(project.path().join("packages/app"))
-                .arg("install")
-                .args(INSTALL_FLAGS);
-            if omit_optional {
-                command.args(["--omit", "optional"]);
+            for step in ["cold", "warm", "frozen", "offline"] {
+                let mut command = lpm_with_registry(&project, &mock.url());
+                support::configure_fake_node(&mut command, &project, "20.0.0");
+                command
+                    .env("LPM_STORE_VERSION", store_version)
+                    .current_dir(project.path().join("packages/app"))
+                    .arg("install")
+                    .args(INSTALL_FLAGS);
+                if omit_optional {
+                    command.args(["--omit", "optional"]);
+                }
+                match step {
+                    "frozen" => {
+                        command.arg("--frozen-lockfile");
+                    }
+                    "offline" => {
+                        command.arg("--offline");
+                    }
+                    _ => {}
+                }
+                let output = command.output().expect("run install");
+                let context =
+                    format!("{store_version}, omit optional: {omit_optional}, {step} install");
+                assert_install_succeeded(&output, &context);
+                assert!(
+                    !project.file_exists("node_modules/@fixture/native"),
+                    "{context}: the left-out optional peer isn't linked at the root",
+                );
             }
-            let output = command.output().expect("run install");
-            let context = format!("{store_version}, omit optional: {omit_optional}");
-            assert_install_succeeded(&output, &context);
-            assert!(
-                !project.file_exists("node_modules/@fixture/native"),
-                "{context}: the left-out optional peer isn't linked at the root",
-            );
         }
+    }
+}
+
+#[tokio::test]
+async fn an_offline_install_leaving_out_optional_dependencies_keeps_a_members_workspace_peer() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "offline-omit-optional-peer",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "core",
+                r#"{ "name": "@fixture/core", "version": "1.0.0" }"#,
+                "module.exports = 'core';\n",
+            ),
+            (
+                "lib",
+                r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/core": "workspace:*" }
+}"#,
+                "module.exports = require('@fixture/core');\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+    for (step, extra) in [("online", &[][..]), ("offline", &["--offline"][..])] {
+        let output = lpm_with_registry(&project, &mock.url())
+            .current_dir(project.path().join("packages/app"))
+            .arg("install")
+            .args(INSTALL_FLAGS)
+            .args(["--omit", "optional"])
+            .args(extra)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, step);
+        let required = std::process::Command::new("node")
+            .current_dir(project.path().join("packages/app"))
+            .args(["-e", "process.stdout.write(require('@fixture/lib'))"])
+            .output()
+            .expect("run node");
+        assert_eq!(
+            String::from_utf8_lossy(&required.stdout),
+            "core",
+            "{step}: lib finds its required workspace peer\n{}",
+            String::from_utf8_lossy(&required.stderr)
+        );
     }
 }
 
