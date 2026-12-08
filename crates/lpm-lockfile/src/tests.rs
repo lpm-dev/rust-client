@@ -301,6 +301,32 @@ fn current_workspace_schema_rejects_ambient_root_unreachable_from_declared_depen
 }
 
 #[test]
+fn an_ambient_root_must_be_a_peer_not_only_a_dependency_of_what_the_manifest_reaches() {
+    let mut lockfile = exact_lockfile_with_ambient_peer(false);
+    let peer_id = lockfile.root_resolutions["peer-host"].instance_id.unwrap();
+    let consumer = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "consumer")
+        .expect("the consumer is locked");
+    consumer.dependencies.push("peer-host@1.0.0".to_string());
+    consumer
+        .dependency_targets
+        .insert("peer-host".to_string(), peer_id);
+    let raw = toml::to_string_pretty(&lockfile).expect("serialize the fixture");
+
+    for error in [
+        lockfile.to_toml().expect_err("the writer rejects it"),
+        Lockfile::from_toml(&raw).expect_err("the reader rejects it"),
+    ] {
+        assert!(
+            error.to_string().contains("is no peer of a package"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn current_schema_accepts_ambient_root_reachable_through_a_peer_edge() {
     let lockfile = exact_lockfile_with_ambient_peer(true);
 

@@ -2410,6 +2410,7 @@ impl Lockfile {
             }
         }
         let mut reachable = HashSet::with_capacity(by_instance.len());
+        let mut peer_targeted = HashSet::new();
         while let Some(instance_id) = pending.pop() {
             if !reachable.insert(instance_id) {
                 continue;
@@ -2417,6 +2418,7 @@ impl Lockfile {
             let package = by_instance[&instance_id];
             pending.extend(package.dependency_targets.values().copied());
             pending.extend(package.peer_targets.values().copied());
+            peer_targeted.extend(package.peer_targets.values().copied());
         }
         let mut ambient_names = HashSet::with_capacity(ambient_peer_installs.len());
         for local_name in ambient_peer_installs {
@@ -2446,6 +2448,11 @@ impl Lockfile {
             if !reachable.contains(&target_id) {
                 return Err(LockfileError::Deserialize(format!(
                     "ambient peer root {local_name:?}{importer_context} is unreachable from manifest-declared dependencies"
+                )));
+            }
+            if !peer_targeted.contains(&target_id) {
+                return Err(LockfileError::Deserialize(format!(
+                    "ambient peer root {local_name:?}{importer_context} is no peer of a package manifest-declared dependencies reach"
                 )));
             }
         }

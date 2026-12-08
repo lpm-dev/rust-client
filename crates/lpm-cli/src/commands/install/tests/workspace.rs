@@ -973,7 +973,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
         super::super::workspace::own_workspace_peer_links(
             &pkg,
             &workspace,
-            &all_members,
+            &super::super::workspace::members_by_name(&all_members),
             omit_policy,
         )
         .0
@@ -1011,7 +1011,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
         super::super::workspace::own_workspace_peer_links(
             &pkg,
             &workspace,
-            &all_members,
+            &super::super::workspace::members_by_name(&all_members),
             InstallOmitPolicy::default(),
         )
         .0
@@ -1242,7 +1242,7 @@ fn own_workspace_peer_links_report_a_required_peer_in_a_workspace_without_member
     let (links, warnings) = super::super::workspace::own_workspace_peer_links(
         &pkg,
         &workspace,
-        &all_members,
+        &super::super::workspace::members_by_name(&all_members),
         InstallOmitPolicy::default(),
     );
 
@@ -1674,6 +1674,96 @@ fn the_lockfile_records_an_own_peer_only_as_the_exact_member_under_its_name() {
     ] {
         assert!(!records(&lockfile_with(root, false)), "{field}");
     }
+}
+
+#[test]
+fn a_root_under_a_peer_name_is_stray_unless_the_project_installs_exactly_that_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("packages/app");
+    let provider_dir = dir.path().join("packages/provider");
+    let peer = member_link("@test/provider", &provider_dir);
+    let unbuilt_projection = WorkspaceMemberLink {
+        source_dir: provider_dir.join("dist"),
+        ..peer.clone()
+    };
+    let lockfile = |name: &str, ambient: bool| {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.root_resolutions.insert(
+            name.to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: None,
+                package: "@test/provider".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("directory+../provider".to_string()),
+            },
+        );
+        if ambient {
+            lockfile.ambient_peer_installs = vec![name.to_string()];
+        }
+        lockfile
+    };
+    let manifest = |declared_in: Option<&str>| {
+        let mut manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "peerDependencies": { "@test/provider": "workspace:*" }
+        });
+        if let Some(field) = declared_in {
+            manifest[field] = serde_json::json!({ "@test/provider": "workspace:*" });
+        }
+        package_json(manifest)
+    };
+    let stray = |lockfile: &lpm_lockfile::Lockfile,
+                 pkg: &lpm_workspace::PackageJson,
+                 own_peers: &[WorkspaceMemberLink]| {
+        super::super::workspace::stray_peer_root(lockfile, &project_dir, pkg, own_peers)
+            .map(|stray| stray.name.to_string())
+    };
+    let own_peers = std::slice::from_ref(&peer);
+
+    assert_eq!(
+        stray(
+            &lockfile("@test/provider", false),
+            &manifest(None),
+            own_peers
+        ),
+        None
+    );
+    assert_eq!(
+        stray(&lockfile("@test/provider", true), &manifest(None), &[]),
+        None,
+        "a dependency's automatic peer"
+    );
+    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
+        assert_eq!(
+            stray(
+                &lockfile("@test/provider", false),
+                &manifest(Some(field)),
+                &[]
+            ),
+            None,
+            "declared in {field}"
+        );
+    }
+    assert_eq!(
+        stray(&lockfile("@test/other", false), &manifest(None), &[]),
+        None,
+        "not a peer name"
+    );
+    assert_eq!(
+        stray(&lockfile("@test/provider", false), &manifest(None), &[]),
+        Some("@test/provider".to_string()),
+        "no own peer of that name"
+    );
+    assert_eq!(
+        stray(
+            &lockfile("@test/provider", false),
+            &manifest(None),
+            std::slice::from_ref(&unbuilt_projection)
+        ),
+        Some("@test/provider".to_string()),
+        "a peer whose publish directory isn't built is never installed from its member"
+    );
 }
 
 #[test]

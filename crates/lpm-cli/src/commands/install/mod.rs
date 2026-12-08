@@ -1753,12 +1753,13 @@ async fn run_with_options_under_store_lock(
     let peer_lockfile = (!pkg.peer_dependencies.is_empty())
         .then(|| workspace_lockfile::read_project_metadata_shared(project_dir).ok())
         .flatten();
-    if let Some(name) = peer_lockfile.as_deref().and_then(|lockfile| {
+    if let Some(stray) = peer_lockfile.as_deref().and_then(|lockfile| {
         workspace::stray_peer_root(lockfile, project_dir, &pkg, &own_workspace_peers.links)
     }) {
         if offline || frozen_lockfile_active {
             return Err(LpmError::Lockfile(format!(
-                "lpm.lock records a root for peer {name}, which this project's manifest doesn't install. Run `lpm install` to update lpm.lock."
+                "{}. Run `lpm install` to update lpm.lock.",
+                stray.reason(project_dir)
             )));
         }
         own_workspace_peers.lockfile_lacks_peers = true;
@@ -1788,6 +1789,11 @@ async fn run_with_options_under_store_lock(
     }
     let _pending_peer_records = (!own_workspace_peers.unrecorded.is_empty())
         .then(|| workspace::PendingPeerRecords::new(project_dir));
+    let required_member_sources: HashSet<String> = direct_workspace_member_deps
+        .iter()
+        .filter(|member| !root_optional_dependency_names.contains(&member.link_name))
+        .map(|member| workspace::workspace_member_source(project_dir, member.resolution_dir()))
+        .collect();
     if omit_policy.optional {
         own_workspace_peers.links.retain(|peer| !peer.optional);
     }
@@ -2052,6 +2058,7 @@ async fn run_with_options_under_store_lock(
             root_optional_dependency_names: &root_optional_dependency_names,
             production_dependency_names: &production_dependency_names,
             kept_peer_roots: &kept_peer_roots,
+            required_member_sources: &required_member_sources,
             store_version,
             object_integrity_policy,
             security_analysis_policy,
@@ -2110,6 +2117,7 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         lockfile_lacks_own_peers: own_workspace_peers.lockfile_lacks_peers,
+        required_member_sources: &required_member_sources,
         is_add_invocation,
         auto_install_peers,
         json_output,
@@ -2423,6 +2431,7 @@ async fn run_with_options_under_store_lock(
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
         kept_peer_roots: &kept_peer_roots,
+        own_peer_links: &own_workspace_peers.links,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy: resolver_policy.clone(),

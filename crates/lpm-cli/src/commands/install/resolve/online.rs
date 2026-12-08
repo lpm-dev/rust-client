@@ -55,6 +55,8 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::commands::install) root_optional_dependency_names: &'a HashSet<String>,
     pub(in crate::commands::install) production_dependency_names: &'a HashSet<String>,
     pub(in crate::commands::install) kept_peer_roots: &'a super::super::workspace::KeptPeerRoots,
+    /// The project's own workspace peers linked to their members.
+    pub(in crate::commands::install) own_peer_links: &'a [WorkspaceMemberLink],
     pub(in crate::commands::install) pubgrub_opt_out: bool,
     pub(in crate::commands::install) auto_install_peers: bool,
     pub(in crate::commands::install) resolver_policy: lpm_resolver::ResolverPolicy,
@@ -158,6 +160,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         root_optional_dependency_names,
         production_dependency_names,
         kept_peer_roots,
+        own_peer_links,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy,
@@ -990,15 +993,32 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         // the member wrappers. Strip those transitive names from project root links
         // so cold installs match lockfile replay and never leak undeclared deps into
         // the consumer's top-level `node_modules/`.
+        // A promoted name keeps its root only on the package a dependency's
+        // automatic peer of that name resolved to; a member's own copy under
+        // the same name is the member's.
         let ambient_roots: HashSet<&str> = ambient_peer_installs_for_lockfile
             .iter()
             .map(String::as_str)
             .collect();
+        let ambient_providers: HashSet<(&str, lpm_common::PackageInstanceId)> = packages
+            .iter()
+            .flat_map(|package| {
+                package.peers.iter().filter_map(|peer| {
+                    ambient_roots
+                        .get(peer.target_name.as_str())
+                        .zip(package.peer_targets.get(&peer.local_name))
+                        .map(|(name, target)| (*name, *target))
+                })
+            })
+            .collect();
         for package in &mut packages {
+            let instance_id = package.instance_id;
             if let Some(names) = &mut package.root_link_names {
                 names.retain(|name| {
                     !promoted_workspace_registry_roots.contains(name.as_str())
-                        || ambient_roots.contains(name.as_str())
+                        || instance_id.is_some_and(|instance_id| {
+                            ambient_providers.contains(&(name.as_str(), instance_id))
+                        })
                 });
                 if names.is_empty() {
                     package.root_link_names = None;
@@ -1037,10 +1057,15 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             production_dependency_names,
         )
         .await?;
+    let member_links: HashSet<&str> = own_peer_links
+        .iter()
+        .map(|peer| peer.link_name.as_str())
+        .collect();
     workspace_resolution::reconcile_ambient_peer_roots(
         &mut packages,
         &mut ambient_peer_installs_for_lockfile,
         &declared_dependencies,
+        &member_links,
     )?;
     // Only retain an unfiltered snapshot when a downstream stage needs rows
     // that platform, optional, dev, or engine filtering may drop.

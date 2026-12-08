@@ -1161,14 +1161,28 @@ pub(super) fn reconcile_ambient_peer_roots(
     packages: &mut [InstallPackage],
     ambient_peer_installs: &mut Vec<String>,
     manifest_dependencies: &HashSet<&str>,
+    member_links: &HashSet<&str>,
 ) -> Result<(), LpmError> {
-    // A dependency's automatic peer never holds a name the project declares
-    // or links from a workspace member: that root is the project's own.
-    for package in packages.iter_mut().filter(|package| !package.is_direct) {
-        if let Some(names) = &mut package.root_link_names {
-            names.retain(|name| !manifest_dependencies.contains(name.as_str()));
-            if names.is_empty() {
-                package.root_link_names = None;
+    // A dependency's automatic peer never holds a name the project's own
+    // package holds, or one it links to a workspace member: that root is the
+    // project's own.
+    let held: HashSet<String> = packages
+        .iter()
+        .filter(|package| package.is_direct)
+        .filter_map(|package| package.root_link_names.as_ref())
+        .flatten()
+        .map(String::as_str)
+        .filter(|name| manifest_dependencies.contains(name))
+        .chain(member_links.iter().copied())
+        .map(str::to_string)
+        .collect();
+    if !held.is_empty() {
+        for package in packages.iter_mut().filter(|package| !package.is_direct) {
+            if let Some(names) = &mut package.root_link_names {
+                names.retain(|name| !held.contains(name));
+                if names.is_empty() {
+                    package.root_link_names = None;
+                }
             }
         }
     }
@@ -1203,7 +1217,9 @@ pub(super) fn reconcile_ambient_peer_roots(
         .filter(|name| manifest_dependencies.contains(name.as_str()))
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    ambient_peer_installs.retain(|name| !declared_root_links.contains(name.as_str()));
+    ambient_peer_installs.retain(|name| {
+        !declared_root_links.contains(name.as_str()) && !member_links.contains(name.as_str())
+    });
     ambient_peer_installs.sort_unstable();
     ambient_peer_installs.dedup();
 
@@ -2812,6 +2828,7 @@ mod tests {
             &mut packages,
             &mut ambient,
             &HashSet::from(["workspace-lib"]),
+            &HashSet::new(),
         )
         .expect("reconcile declared workspace provider");
 
@@ -2851,8 +2868,13 @@ mod tests {
         let mut packages = vec![consumer, provider];
         let mut ambient = Vec::new();
 
-        reconcile_ambient_peer_roots(&mut packages, &mut ambient, &HashSet::from(["react-17"]))
-            .expect("reconcile canonical peer beside manifest alias");
+        reconcile_ambient_peer_roots(
+            &mut packages,
+            &mut ambient,
+            &HashSet::from(["react-17"]),
+            &HashSet::new(),
+        )
+        .expect("reconcile canonical peer beside manifest alias");
 
         let provider = packages
             .iter()
@@ -2864,6 +2886,59 @@ mod tests {
                 &["react".to_string()][..],
                 Some(&["react".to_string(), "react-17".to_string()][..]),
             ),
+        );
+    }
+
+    #[test]
+    fn an_automatic_peer_keeps_its_root_under_a_declared_name_no_direct_package_holds() {
+        let source = "registry+https://registry.npmjs.org";
+        let instance = |name: &str, version: &str, path: &str| {
+            lpm_common::PackageInstanceId::derive(name, version, source, path)
+        };
+        let peer_on = |target: &InstallPackage| lpm_common::PeerEdge {
+            local_name: "foo".to_string(),
+            target_name: "foo".to_string(),
+            target_version: target.version.clone(),
+            target_wrapper_id: target.wrapper_id_for_source(),
+            optional: false,
+        };
+        let mut foo_two = install_package("foo", source, false);
+        foo_two.version = "2.0.0".to_string();
+        foo_two.instance_id = Some(instance("foo", "2.0.0", "root/foo"));
+        foo_two.root_link_names = Some(vec!["foo".to_string()]);
+        let mut foo_one = install_package("foo", source, false);
+        foo_one.instance_id = Some(instance("foo", "1.0.0", "root/wrapper/foo"));
+        let mut consumer = install_package("zz-p2", source, true);
+        consumer.instance_id = Some(instance("zz-p2", "1.0.0", "root/zz-p2"));
+        consumer.peers = vec![peer_on(&foo_two)];
+        consumer
+            .peer_targets
+            .insert("foo".to_string(), foo_two.instance_id.unwrap());
+        let mut nested = install_package("nested", source, false);
+        nested.instance_id = Some(instance("nested", "1.0.0", "root/wrapper/nested"));
+        nested.peers = vec![peer_on(&foo_one)];
+        nested
+            .peer_targets
+            .insert("foo".to_string(), foo_one.instance_id.unwrap());
+        let mut packages = vec![consumer, nested, foo_two, foo_one];
+        let mut ambient = vec!["foo".to_string()];
+
+        reconcile_ambient_peer_roots(
+            &mut packages,
+            &mut ambient,
+            &HashSet::from(["foo", "zz-p2"]),
+            &HashSet::new(),
+        )
+        .expect("an unresolved optional declaration leaves the automatic peer its root");
+
+        let roots = packages
+            .iter()
+            .filter(|package| package.name == "foo")
+            .map(|package| (package.version.as_str(), package.root_link_names.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roots,
+            vec![("2.0.0", Some(vec!["foo".to_string()])), ("1.0.0", None)]
         );
     }
 

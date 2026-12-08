@@ -1598,15 +1598,11 @@ fn workspace_targets_are_lockfile_replay_ready(
     } else {
         Vec::new()
     };
-    let own_peer_member_names: HashSet<&str> = own_peer_members
-        .iter()
-        .map(|member| member.name.as_str())
-        .collect();
+    let own_peer_members_by_name = super::workspace::members_by_name(&own_peer_members);
     let context = ReplayReadinessContext {
         client,
         workspace,
-        own_peer_members: &own_peer_members,
-        own_peer_member_names: &own_peer_member_names,
+        own_peer_members: &own_peer_members_by_name,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table: &root_route_table,
@@ -1631,8 +1627,7 @@ struct ReplayReadinessContext<'a> {
     /// The workspace's members when a virtual-store install could install a
     /// target's own workspace peers from the store, which the target's
     /// lockfile must then record, and their names.
-    own_peer_members: &'a [super::workspace::WorkspaceMemberLink],
-    own_peer_member_names: &'a HashSet<&'a str>,
+    own_peer_members: &'a super::workspace::MembersByName<'a>,
     global_auto_install_peers: Option<bool>,
     root_provider_fingerprint: Option<&'a str>,
     root_route_table: &'a RouteTable,
@@ -1663,7 +1658,6 @@ fn target_lockfile_is_replay_ready(
         client,
         workspace,
         own_peer_members,
-        own_peer_member_names,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table,
@@ -1737,7 +1731,7 @@ fn target_lockfile_is_replay_ready(
     if package
         .peer_dependencies
         .keys()
-        .any(|name| own_peer_member_names.contains(name.as_str()))
+        .any(|name| own_peer_members.contains_key(name.as_str()))
     {
         let (peers, _) = super::workspace::own_workspace_peer_links(
             package,
@@ -1748,7 +1742,8 @@ fn target_lockfile_is_replay_ready(
         if peers.iter().any(|peer| {
             !peer.needs_publish_projection_link()
                 && !super::workspace::lockfile_records_own_peer(lockfile, project_dir, peer)
-        }) {
+        }) || super::workspace::stray_peer_root(lockfile, project_dir, package, &peers).is_some()
+        {
             return false;
         }
     }
@@ -2817,8 +2812,7 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
-                own_peer_members: &[],
-                own_peer_member_names: &HashSet::new(),
+                own_peer_members: &HashMap::new(),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -2849,8 +2843,7 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
-                own_peer_members: &[],
-                own_peer_member_names: &HashSet::new(),
+                own_peer_members: &HashMap::new(),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -2890,8 +2883,7 @@ mod tests {
                 ReplayReadinessContext {
                     client,
                     workspace: &workspace,
-                    own_peer_members: &[],
-                    own_peer_member_names: &HashSet::new(),
+                    own_peer_members: &HashMap::new(),
                     global_auto_install_peers: None,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,
@@ -2935,8 +2927,7 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
-                own_peer_members: &[],
-                own_peer_member_names: &HashSet::new(),
+                own_peer_members: &HashMap::new(),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -3226,6 +3217,35 @@ mod tests {
         lockfile.write_to_file(&path).unwrap();
     }
 
+    /// Record the provider root as lodash's automatic peer.
+    fn make_provider_an_automatic_peer_of_lodash(root: &Path) {
+        let path = root.join(lpm_lockfile::LOCKFILE_NAME);
+        let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
+        let provider = lockfile.root_resolutions["provider"].clone();
+        let provider_id = provider.instance_id.unwrap();
+        let lodash = lockfile
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "lodash")
+            .unwrap();
+        lodash.peer_edges = vec![lpm_common::PeerEdge {
+            local_name: "provider".to_string(),
+            target_name: "provider".to_string(),
+            target_version: provider.version.clone(),
+            target_wrapper_id: Some(
+                lpm_lockfile::Source::parse(provider.source.as_deref().unwrap())
+                    .unwrap()
+                    .source_id(),
+            ),
+            optional: false,
+        }];
+        lodash
+            .peer_targets
+            .insert("provider".to_string(), provider_id);
+        lockfile.ambient_peer_installs = vec!["provider".to_string()];
+        lockfile.write_to_file(&path).unwrap();
+    }
+
     #[test]
     fn a_target_is_replay_ready_only_when_its_lockfile_records_its_own_workspace_peers() {
         for (case, recorded_source, projection) in [
@@ -3237,6 +3257,11 @@ mod tests {
                 false,
             ),
             ("unbuilt publish directory", None, true),
+            (
+                "a dependency's automatic peer",
+                Some("directory+packages/provider"),
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().expect("create workspace temp directory");
             let (workspace, package, mut member) = own_peer_replay_fixture(directory.path());
@@ -3261,6 +3286,9 @@ mod tests {
                 }
                 record_own_peer(directory.path(), source);
             }
+            if case == "a dependency's automatic peer" {
+                make_provider_an_automatic_peer_of_lodash(directory.path());
+            }
             let lockfile = read_replay_ready_lockfile(directory.path());
             let packages = lockfile.packages.iter().collect::<Vec<_>>();
             let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
@@ -3269,8 +3297,7 @@ mod tests {
                 ReplayReadinessContext {
                     client: &RegistryClient::new(),
                     workspace: &workspace,
-                    own_peer_members: std::slice::from_ref(&member),
-                    own_peer_member_names: &HashSet::from(["provider"]),
+                    own_peer_members: &HashMap::from([("provider", &member)]),
                     global_auto_install_peers: None,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,

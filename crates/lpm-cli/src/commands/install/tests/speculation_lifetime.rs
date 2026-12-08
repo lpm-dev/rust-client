@@ -653,6 +653,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         root_optional_dependency_names: &no_names,
         production_dependency_names: &no_names,
         kept_peer_roots: &no_kept_peer_roots,
+        own_peer_links: &[],
         pubgrub_opt_out,
         auto_install_peers: false,
         resolver_policy: Default::default(),

@@ -8387,22 +8387,20 @@ async fn a_lockfile_root_under_a_peer_the_member_no_longer_satisfies_is_out_of_d
     std::fs::write(&path, lockfile.to_toml().unwrap()).unwrap();
     remove_install_state(&project, "packages/app");
 
-    let output = install_with(
-        &project,
-        &mock,
-        "packages/app",
-        "v2",
-        &["--frozen-lockfile"],
-    );
-    assert!(
-        !output.status.success(),
-        "a frozen install refuses a root the manifest doesn't ask for\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !project.file_exists("packages/app/node_modules/@fixture/provider"),
-        "nothing was linked from it"
-    );
+    for mode in ["--frozen-lockfile", "--offline"] {
+        let output = install_with(&project, &mock, "packages/app", "v2", &[mode]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && stderr
+                    .contains("lpm.lock records peer @fixture/provider as @fixture/provider 1.0.0"),
+            "{mode}: the install refuses a root the manifest doesn't ask for\n{stderr}"
+        );
+        assert!(
+            !project.file_exists("packages/app/node_modules/@fixture/provider"),
+            "{mode}: nothing was linked from it"
+        );
+    }
 
     let output = install_with(&project, &mock, "packages/app", "v2", &[]);
     assert_install_succeeded(&output, "an online install");
@@ -8636,6 +8634,7 @@ async fn a_required_own_peer_declared_optional_keeps_its_members_optional_depend
         opt_from_provider(&project),
         "a default install keeps the member's optional dependency"
     );
+    let lockfile = project.read_file(lpm_lockfile::LOCKFILE_NAME);
 
     for args in [
         &["--omit", "optional"][..],
@@ -8644,6 +8643,11 @@ async fn a_required_own_peer_declared_optional_keeps_its_members_optional_depend
         remove_install_state(&project, "packages/app");
         let output = install_with(&project, &mock, "packages/app", "v2", args);
         assert_install_succeeded(&output, &format!("{args:?}"));
+        assert_eq!(
+            project.read_file(lpm_lockfile::LOCKFILE_NAME),
+            lockfile,
+            "{args:?}: the omit policy leaves lpm.lock as it is"
+        );
         assert_eq!(
             node_require(&project, "packages/app", "@fixture/provider"),
             "provider+leaf",
@@ -8685,4 +8689,372 @@ async fn the_json_report_lists_only_the_workspace_members_the_install_linked() {
         !members.contains(&"@fixture/tokens"),
         "the app's declared tokens holds the name: {report:#}"
     );
+}
+
+#[tokio::test]
+async fn a_lockfile_resolved_while_a_peers_member_was_optional_keeps_what_it_requires() {
+    let mock = MockRegistry::start().await;
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    let manifest = |meta: &str| {
+        format!(
+            r#"{{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "optionalDependencies": {{ "@fixture/provider": "workspace:*" }},
+  "peerDependencies": {{ "@fixture/provider": "workspace:*" }}{meta}
+}}"#
+        )
+    };
+    project.write_file(
+        "packages/app/package.json",
+        &manifest(r#", "peerDependenciesMeta": { "@fixture/provider": { "optional": true } }"#),
+    );
+    let output = install_with(&project, &mock, "packages/app", "v2", &[]);
+    assert_install_succeeded(&output, "while the peer is optional");
+
+    project.write_file("packages/app/package.json", &manifest(""));
+    for mode in ["--frozen-lockfile", "--offline"] {
+        remove_install_state(&project, "packages/app");
+        let output = install_with(
+            &project,
+            &mock,
+            "packages/app",
+            "v2",
+            &[mode, "--omit", "optional"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && stderr.contains("records workspace member @fixture/provider as optional"),
+            "{mode}: the lockfile's flags are out of date\n{stderr}"
+        );
+    }
+    for args in [
+        &["--omit", "optional"][..],
+        &["--omit", "optional", "--frozen-lockfile"][..],
+    ] {
+        remove_install_state(&project, "packages/app");
+        let output = install_with(&project, &mock, "packages/app", "v2", args);
+        assert_install_succeeded(&output, &format!("{args:?}"));
+        assert_eq!(
+            node_require(&project, "packages/app", "@fixture/provider"),
+            "provider+leaf",
+            "{args:?}: the required peer keeps its member's dependencies"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_an_optional_peer_keeps_through_omit_dev_is_optional_only_where_production_doesnt_need_it()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-native", "version": "1.0.0", "os": ["aix"] }),
+        &[("index.js", b"module.exports = 'native';\n")],
+    )
+    .await;
+    let app = r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" },
+  "devDependencies": { "@fixture/provider": "workspace:*" },
+  "peerDependencies": { "@fixture/provider": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/provider": { "optional": true } }
+}"#;
+
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    project.write_file(
+        "packages/provider/package.json",
+        r#"{
+  "name": "@fixture/provider",
+  "version": "1.0.0",
+  "dependencies": { "zz-leaf": "1.0.0", "zz-native": "1.0.0" }
+}"#,
+    );
+    project.write_file("packages/app/package.json", app);
+    let output = install_with(&project, &mock, "packages/app", "v2", &["--omit", "dev"]);
+    assert_install_succeeded(&output, "what only the optional peer needs is optional");
+
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "dependencies": { "@fixture/provider": "workspace:*" } }"#,
+    );
+    project.write_file(
+        "packages/provider/package.json",
+        r#"{
+  "name": "@fixture/provider",
+  "version": "1.0.0",
+  "engines": { "node": ">=999" },
+  "dependencies": { "zz-leaf": "1.0.0" }
+}"#,
+    );
+    project.write_file("packages/app/package.json", app);
+    let output = install_with(&project, &mock, "packages/app", "v2", &["--omit", "dev"]);
+    assert!(
+        !output.status.success(),
+        "a production dependency requires the provider, so this Node can't skip it\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_required_peer_makes_a_member_required_only_when_its_range_selects_the_member() {
+    let mock = MockRegistry::start().await;
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "optionalDependencies": { "@fixture/provider": "workspace:*" },
+  "peerDependencies": { "@fixture/provider": "^9.0.0" }
+}"#,
+    );
+    for store_version in ["v1", "v2"] {
+        remove_install_state(&project, "packages/app");
+        let output = install_with(
+            &project,
+            &mock,
+            "packages/app",
+            store_version,
+            &["--omit", "optional"],
+        );
+        assert_install_succeeded(&output, store_version);
+        assert!(
+            !project.file_exists("packages/app/node_modules/@fixture/provider"),
+            "{store_version}: the peer's range doesn't select the member, so it stays optional"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_dependency_the_install_uses_holds_a_name_declared_twice() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        let project = declared_and_reached_tokens(false);
+        project.write_file(
+            "packages/app/package.json",
+            r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": {
+    "@fixture/lib": "workspace:*",
+    "@fixture/tokens": "file:../../vendor/tokens"
+  },
+  "devDependencies": { "@fixture/tokens": "file:../tokens" }
+}"#,
+        );
+        let output = install_with(&project, &mock, "packages/app", store_version, &[]);
+        assert_install_succeeded(&output, store_version);
+        assert_eq!(
+            node_require(&project, "packages/app", "@fixture/tokens"),
+            "vendor",
+            "{store_version}: `dependencies` wins over `devDependencies`, as for the install"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_required_peer_declared_optional_through_its_publish_directory_survives_omit_optional() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = own_peer_with_registry_dependencies(&mock).await;
+        lib_without_the_peer(&project);
+        project.write_file(
+            "packages/provider/package.json",
+            r#"{
+  "name": "@fixture/provider",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "dist" }
+}"#,
+        );
+        project.write_file(
+            "packages/provider/dist/package.json",
+            r#"{ "name": "@fixture/provider", "version": "1.0.0" }"#,
+        );
+        project.write_file(
+            "packages/provider/dist/index.js",
+            "module.exports = 'dist';\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "optionalDependencies": { "@fixture/provider": "file:../provider/dist" },
+  "peerDependencies": { "@fixture/provider": "workspace:*" }
+}"#,
+        );
+        let output = install_with(
+            &project,
+            &mock,
+            "packages/app",
+            store_version,
+            &["--omit", "optional"],
+        );
+        assert_install_succeeded(&output, store_version);
+        assert_eq!(
+            node_require(&project, "packages/app", "@fixture/provider"),
+            "dist",
+            "{store_version}: the required peer keeps the member"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_registry_copy_gets_no_root_under_an_own_peer_linked_to_its_member() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "@fixture/provider",
+            "version": "1.0.0",
+            "bin": { "prov-reg-bin": "bin.js" }
+        }),
+        &[
+            ("index.js", b"module.exports = 'registry provider';\n"),
+            ("bin.js", b"#!/usr/bin/env node\n"),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "zz-plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "@fixture/provider": "^1.0.0" }
+        }),
+        &[("index.js", b"module.exports = 'plugin';\n")],
+    )
+    .await;
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    project.write_file(
+        "packages/provider/package.json",
+        r#"{
+  "name": "@fixture/provider",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "dist" }
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "zz-plugin": "1.0.0" },
+  "peerDependencies": { "@fixture/provider": "workspace:*" }
+}"#,
+    );
+    let output = install_with(&project, &mock, "packages/app", "v2", &[]);
+    assert_install_succeeded(&output, "unbuilt publish directory");
+    assert!(
+        !project.file_exists("packages/app/node_modules/.bin/prov-reg-bin"),
+        "the registry copy isn't a root of the app"
+    );
+    let lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap()
+            .project_importer("packages/app")
+            .unwrap();
+    assert!(
+        !lockfile
+            .ambient_peer_installs
+            .iter()
+            .any(|name| name == "@fixture/provider"),
+        "{:?}",
+        lockfile.ambient_peer_installs
+    );
+}
+
+#[tokio::test]
+async fn a_frozen_install_says_when_the_lockfile_records_an_older_version_of_an_own_peer() {
+    let mock = MockRegistry::start().await;
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    let output = install_with(&project, &mock, "packages/app", "v2", &[]);
+    assert_install_succeeded(&output, "record the peer");
+    project.write_file(
+        "packages/provider/package.json",
+        r#"{
+  "name": "@fixture/provider",
+  "version": "1.1.0",
+  "dependencies": { "zz-leaf": "1.0.0" }
+}"#,
+    );
+    for mode in ["--frozen-lockfile", "--offline"] {
+        remove_install_state(&project, "packages/app");
+        let output = install_with(&project, &mock, "packages/app", "v2", &[mode]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{mode}\n{stderr}");
+        assert!(
+            stderr.contains("1.0.0") && stderr.contains("the workspace member is now"),
+            "{mode}: the error names both versions\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_held_peer_warning_names_only_a_peer_the_install_links() {
+    let mock = MockRegistry::start().await;
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    project.write_file(
+        "vendor/other/package.json",
+        r#"{ "name": "@fixture/provider", "version": "9.0.0" }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "devDependencies": { "@fixture/provider": "file:../../vendor/other" },
+  "peerDependencies": { "@fixture/provider": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/provider": { "optional": true } }
+}"#,
+    );
+    for (args, warns) in [
+        (&["--omit", "dev"][..], true),
+        (&["--omit", "dev", "--omit", "optional"][..], false),
+    ] {
+        remove_install_state(&project, "packages/app");
+        let output = install_with(&project, &mock, "packages/app", "v2", args);
+        assert_install_succeeded(&output, &format!("{args:?}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("stays linked to its member, since this project declares"),
+            warns,
+            "{args:?}\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_v1_install_without_dependencies_that_omits_an_optional_peer_isnt_up_to_date() {
+    let mock = MockRegistry::start().await;
+    let project = own_peer_with_registry_dependencies(&mock).await;
+    lib_without_the_peer(&project);
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/provider": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/provider": { "optional": true } }
+}"#,
+    );
+    let output = install_with(
+        &project,
+        &mock,
+        "packages/app",
+        "v1",
+        &["--omit", "optional"],
+    );
+    assert_install_succeeded(&output, "--omit optional");
+    assert!(!project.file_exists("packages/app/.lpm/install-hash"));
+    let output = install_with(&project, &mock, "packages/app", "v1", &[]);
+    assert_install_succeeded(&output, "default");
+    assert!(project.file_exists("packages/app/node_modules/@fixture/provider"));
 }

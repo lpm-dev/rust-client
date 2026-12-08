@@ -1085,10 +1085,13 @@ pub(super) async fn run_link_and_finish(
         }
         // invariant: surface workspace member deps that
         // were linked locally instead of going through the registry.
-        if !workspace_member_deps.is_empty() {
+        let mut linked_members = workspace_member_deps
+            .iter()
+            .filter(|member| !own_workspace_peers.holds_name_against(member))
+            .peekable();
+        if linked_members.peek().is_some() {
             json["workspace_members"] = serde_json::Value::Array(
-                workspace_member_deps
-                    .iter()
+                linked_members
                     .map(|m| {
                         serde_json::json!({
                             "name": m.name,
