@@ -1129,6 +1129,165 @@ fn optional_filter_keeps_an_optional_root_a_required_peer_edge_needs() {
     assert!(!packages[1].optional, "a required peer makes it required");
 }
 
+/// `opt-host`, which `skip` leaves out, peers on `ambient-peer`, a peer
+/// installed for it alone. `consumer`, a required root, peers on it
+/// optionally.
+fn ambient_peer_of_a_left_out_package_with_an_optional_consumer(
+    skip: impl FnOnce(&mut InstallPackage),
+) -> Vec<InstallPackage> {
+    let source = "registry+https://registry.npmjs.org";
+    let consumer_id =
+        lpm_common::PackageInstanceId::derive("consumer", "1.0.0", source, "root/consumer");
+    let opt_host_id =
+        lpm_common::PackageInstanceId::derive("opt-host", "1.0.0", source, "root/opt-host");
+    let ambient_id =
+        lpm_common::PackageInstanceId::derive("ambient-peer", "1.0.0", source, "root/ambient-peer");
+
+    let mut consumer = filter_fixture_package("consumer", source, Some("consumer"), false);
+    consumer.instance_id = Some(consumer_id);
+    consumer.peers.push(
+        lpm_common::PeerEdge::registry("ambient-peer", "ambient-peer", "1.0.0").optional(true),
+    );
+    consumer
+        .peer_targets
+        .insert("ambient-peer".to_string(), ambient_id);
+
+    let mut opt_host = filter_fixture_package("opt-host", source, Some("opt-host"), true);
+    opt_host.instance_id = Some(opt_host_id);
+    opt_host.peers.push(lpm_common::PeerEdge::registry(
+        "ambient-peer",
+        "ambient-peer",
+        "1.0.0",
+    ));
+    opt_host
+        .peer_targets
+        .insert("ambient-peer".to_string(), ambient_id);
+    skip(&mut opt_host);
+
+    let mut ambient = filter_fixture_package("ambient-peer", source, Some("ambient-peer"), false);
+    ambient.instance_id = Some(ambient_id);
+    ambient.is_direct = false;
+
+    vec![consumer, opt_host, ambient]
+}
+
+fn names_and_consumer_peers(packages: &[InstallPackage]) -> (Vec<&str>, usize, usize) {
+    let consumer = packages
+        .iter()
+        .find(|package| package.name == "consumer")
+        .expect("the consumer stays");
+    (
+        packages.iter().map(|p| p.name.as_str()).collect(),
+        consumer.peers.len(),
+        consumer.peer_targets.len(),
+    )
+}
+
+#[test]
+fn optional_filter_leaves_out_an_omitted_packages_peer_that_a_required_package_peers_on_optionally()
+{
+    let mut packages = ambient_peer_of_a_left_out_package_with_an_optional_consumer(|_| {});
+
+    filter_optional_packages_for_install(
+        &mut packages,
+        &HashSet::from(["opt-host".to_string()]),
+        &["ambient-peer".to_string()],
+    );
+
+    assert_eq!(
+        names_and_consumer_peers(&packages),
+        (vec!["consumer"], 0, 0),
+        "only the omitted package needed the peer; the optional edge goes with it"
+    );
+}
+
+#[test]
+fn platform_filter_leaves_out_a_skipped_packages_peer_that_a_required_package_peers_on_optionally()
+{
+    let mut packages = ambient_peer_of_a_left_out_package_with_an_optional_consumer(|opt_host| {
+        opt_host.platform = Some(lpm_resolver::PlatformMeta {
+            os: vec!["__lpm_no_such_os__".to_string()],
+            cpu: Vec::new(),
+            libc: Vec::new(),
+        });
+    });
+
+    assert_eq!(
+        filter_platform_packages_for_install(&mut packages, &["ambient-peer".to_string()]).unwrap(),
+        1
+    );
+
+    assert_eq!(
+        names_and_consumer_peers(&packages),
+        (vec!["consumer"], 0, 0)
+    );
+}
+
+#[test]
+fn engine_independent_registry_packages_skip_an_optional_peer_edge() {
+    let mut packages = ambient_peer_of_a_left_out_package_with_an_optional_consumer(|opt_host| {
+        opt_host.node_engine = Some(">=99.0.0".to_string());
+    });
+    packages[1].root_link_names = None;
+    packages[1].is_direct = false;
+    packages[0]
+        .dependencies
+        .push(("opt-host".to_string(), "1.0.0".to_string()));
+    let opt_host_id = packages[1].instance_id.unwrap();
+    packages[0]
+        .dependency_targets
+        .insert("opt-host".to_string(), opt_host_id);
+
+    let unconstrained =
+        engine_independent_registry_packages(&packages, &["ambient-peer".to_string()]);
+
+    let names: Vec<&str> = unconstrained.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["consumer"]);
+}
+
+#[test]
+fn omitting_dev_and_optional_leaves_out_a_provider_only_a_dev_package_required() {
+    let source = "registry+https://registry.npmjs.org";
+    let consumer_id =
+        lpm_common::PackageInstanceId::derive("consumer", "1.0.0", source, "root/consumer");
+    let dev_host_id =
+        lpm_common::PackageInstanceId::derive("dev-host", "1.0.0", source, "root/dev-host");
+    let provider_id = lpm_common::PackageInstanceId::derive(
+        "provider",
+        "1.0.0",
+        source,
+        "root/dev-host/provider",
+    );
+    let mut consumer = filter_fixture_package("consumer", source, Some("consumer"), false);
+    consumer.instance_id = Some(consumer_id);
+    consumer
+        .peers
+        .push(lpm_common::PeerEdge::registry("provider", "provider", "1.0.0").optional(true));
+    consumer
+        .peer_targets
+        .insert("provider".to_string(), provider_id);
+    let mut dev_host = filter_fixture_package("dev-host", source, Some("dev-host"), false);
+    dev_host.instance_id = Some(dev_host_id);
+    dev_host
+        .dependencies
+        .push(("provider".to_string(), "1.0.0".to_string()));
+    dev_host
+        .dependency_targets
+        .insert("provider".to_string(), provider_id);
+    let mut provider = filter_fixture_package("provider", source, None, false);
+    provider.instance_id = Some(provider_id);
+    let mut packages = vec![consumer, dev_host, provider];
+
+    filter_dev_packages(&mut packages, &HashSet::from(["consumer".to_string()]));
+    filter_optional_packages_for_install(&mut packages, &HashSet::new(), &[]);
+
+    assert_eq!(
+        names_and_consumer_peers(&packages),
+        (vec!["consumer"], 0, 0),
+        "the production graph reaches the provider only through an optional peer edge"
+    );
+}
+
 #[test]
 fn engine_independent_registry_packages_excludes_ambient_peer_of_optional_engine_package() {
     let source = "registry+https://registry.npmjs.org";

@@ -1359,7 +1359,85 @@ impl Lockfile {
         Ok((downgraded, remapped_importers))
     }
 
+    /// Label this lockfile with `lockfile_version`: rows drop what that
+    /// version can't record, and workspace rows move to their addresses under
+    /// it, with every importer that references them. A lockfile without exact
+    /// package instances can't be raised to a version that requires them; that
+    /// takes a fresh resolution.
+    pub fn set_lockfile_version(&mut self, lockfile_version: u32) -> Result<(), LockfileError> {
+        let current = self.metadata.lockfile_version;
+        if lockfile_version == current {
+            return Ok(());
+        }
+        if lockfile_version > LOCKFILE_VERSION
+            || lockfile_version > current && current < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        {
+            return Err(LockfileError::Serialize(format!(
+                "a version {current} lockfile can't be labelled version {lockfile_version} without a fresh resolution"
+            )));
+        }
+        if !self.workspace_packages.is_empty() {
+            let (workspace_packages, importers) =
+                self.workspace_union_remapped_to_version(lockfile_version)?;
+            self.workspace_packages = workspace_packages;
+            self.importers = importers;
+        }
+        for package in &mut self.packages {
+            Self::downgrade_package_to_version(package, lockfile_version);
+        }
+        if lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
+            for root in self.root_resolutions.values_mut() {
+                root.instance_id = None;
+            }
+        }
+        self.metadata.lockfile_version = lockfile_version;
+        Ok(())
+    }
+
+    /// The newest version this lockfile can be labelled without a fresh
+    /// resolution. Versions before 15 never recorded which peer edges are
+    /// optional, so rows with peer edges stay at 14 until they are resolved
+    /// again; a version 13 row whose `libc` this process hasn't verified keeps
+    /// the lockfile at 13.
+    pub fn upgradable_version(&self) -> u32 {
+        self.upgradable_version_of(self.packages.iter().chain(self.workspace_packages.values()))
+    }
+
+    /// Label this lockfile with [`Self::upgradable_version`] when that is
+    /// newer.
+    pub fn upgrade_version(&mut self) -> Result<(), LockfileError> {
+        let version = self.upgradable_version();
+        if version > self.metadata.lockfile_version {
+            self.set_lockfile_version(version)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::upgradable_version`] for a lockfile holding `rows`, such as an
+    /// importer's rows in a workspace union this lockfile projects.
+    pub fn upgradable_version_of<'a>(
+        &self,
+        mut rows: impl Iterator<Item = &'a LockedPackage> + Clone,
+    ) -> u32 {
+        let version = self.metadata.lockfile_version;
+        if !(LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES..LOCKFILE_VERSION).contains(&version)
+            || version < LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+                && !crate::libc_verification::rows_verified(rows.clone())
+        {
+            version
+        } else if rows.any(|package| !package.peer_edges.is_empty()) {
+            LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+        } else {
+            LOCKFILE_VERSION
+        }
+    }
+
     fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
+        if lockfile_version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES {
+            for edge in &mut package.peer_edges {
+                edge.optional = false;
+            }
+        }
         if lockfile_version < LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS {
             package.manifest_fingerprint = None;
         }
@@ -1552,7 +1630,7 @@ impl Lockfile {
                 &projected.root_resolutions,
                 &projected.ambient_peer_installs,
                 projected.importers.get("."),
-                false,
+                Some(projected.metadata.lockfile_version),
             )?;
         }
         Ok(projected)
@@ -1705,7 +1783,7 @@ impl Lockfile {
                     &snapshot.root_resolutions,
                     &snapshot.ambient_peer_installs,
                     Some(snapshot),
-                    true,
+                    None,
                 )?;
             }
             if !snapshot.provenance.is_empty() {
@@ -1834,6 +1912,14 @@ impl Lockfile {
             return Err(LockfileError::Deserialize(format!(
                 "package {:?} uses legacy peer metadata in lockfile version {}",
                 pkg.name, LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+            )));
+        }
+        if lockfile_version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+            && pkg.peer_edges.iter().any(|edge| edge.optional)
+        {
+            return Err(LockfileError::Deserialize(format!(
+                "package {:?} has an optional peer edge before lockfile version {}",
+                pkg.name, LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
             )));
         }
         if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS && !pkg.peer_edges.is_empty() {
@@ -2090,7 +2176,7 @@ impl Lockfile {
             &self.root_resolutions,
             &self.ambient_peer_installs,
             self.importers.get("."),
-            true,
+            None,
         )
     }
 
@@ -2100,17 +2186,17 @@ impl Lockfile {
         root_resolutions: &RootResolutions,
         ambient_peer_installs: &[String],
         importer_snapshot: Option<&ImporterSnapshot>,
-        schema_already_validated: bool,
+        unvalidated_schema_version: Option<u32>,
     ) -> Result<(), LockfileError> {
         let importer_context = importer
             .map(|importer| format!(" in workspace importer {importer:?}"))
             .unwrap_or_default();
         let mut by_instance = HashMap::with_capacity(packages.size_hint().0);
         for package in packages.clone() {
-            if !schema_already_validated {
+            if let Some(lockfile_version) = unvalidated_schema_version {
                 Self::validate_package_schema_with_source(
                     package,
-                    LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+                    lockfile_version,
                     &package.source_ref(),
                 )?;
             }
@@ -2646,6 +2732,41 @@ impl ValidatedLockfile {
         Ok(crate::toml_writer::serialize_projected_importer_to_toml(
             &metadata, snapshot, &packages,
         ))
+    }
+
+    /// [`Self::update_workspace_importers`] at the newest version the result's
+    /// rows allow without a fresh resolution. The rows of importers that keep
+    /// their projection move to the version they allow before the
+    /// replacements join at theirs, so the union stays older only while a
+    /// row still needs it.
+    pub fn upgrade_workspace_importers(
+        &self,
+        retained_importers: &BTreeSet<String>,
+        replacements: BTreeMap<String, Lockfile>,
+    ) -> Result<Lockfile, LockfileError> {
+        let mut updated = Lockfile::clone(&self.0);
+        updated
+            .importers
+            .retain(|importer, _| retained_importers.contains(importer));
+        let kept_rows = updated
+            .importers
+            .iter()
+            .filter(|(importer, _)| !replacements.contains_key(*importer))
+            .flat_map(|(_, snapshot)| &snapshot.locked_packages)
+            .filter_map(|id| updated.workspace_packages.get(id));
+        let kept_version = updated.upgradable_version_of(updated.packages.iter().chain(kept_rows));
+        if kept_version > updated.metadata.lockfile_version {
+            updated.set_lockfile_version(kept_version)?;
+        }
+        let replacements = replacements
+            .into_iter()
+            .map(|(importer, mut standalone)| {
+                standalone.upgrade_version()?;
+                Ok((importer, standalone))
+            })
+            .collect::<Result<Vec<_>, LockfileError>>()?;
+        updated.replace_workspace_importers_in_place(replacements)?;
+        Ok(updated)
     }
 
     /// Reuse validated union rows while pruning removed importers and replacing changed ones.

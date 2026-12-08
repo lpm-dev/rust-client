@@ -79,14 +79,20 @@ pub(super) fn retain_peer_issues_for_packages(
         return;
     }
     if !peer_warnings.is_empty() {
-        let mut consumer_identities = HashSet::with_capacity(packages.len());
-        consumer_identities.extend(
+        let mut identities = HashSet::with_capacity(packages.len());
+        identities.extend(
             packages
                 .iter()
                 .map(|package| (package.name.as_str(), package.version.as_str())),
         );
+        // An optional peer whose provider was left out is just missing, which
+        // an optional peer may be.
         peer_warnings.retain(|warning| {
-            consumer_identities.contains(&(warning.package.as_str(), warning.version.as_str()))
+            identities.contains(&(warning.package.as_str(), warning.version.as_str()))
+                && (!warning.optional
+                    || warning.resolved_version.as_deref().is_none_or(|version| {
+                        identities.contains(&(warning.target.as_str(), version))
+                    }))
         });
     }
     if !peer_conflicts.is_empty() {

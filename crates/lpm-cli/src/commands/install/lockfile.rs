@@ -566,18 +566,23 @@ fn rewrite_fast_path_lockfile_if_needed(
     obsolete_binary_lockfile: bool,
     json_output: bool,
 ) -> Result<(Arc<lpm_lockfile::Lockfile>, Option<u128>), LpmError> {
+    // A workspace replay holds no package rows; the union holds the
+    // importer's.
+    let lockfile_version = if workspace_lockfile::active() {
+        workspace_lockfile::with_package_rows(lockfile_path, |_, rows| {
+            lockfile.upgradable_version_of(rows.iter().copied())
+        })
+        .map_err(|error| LpmError::Lockfile(error.to_string()))?
+    } else {
+        lockfile.upgradable_version()
+    };
     let reasons = FastPathLockfileRewriteReasons {
         tarball_url_change_count: fetched.tarball_urls.len(),
         unrecordable_hint_count: fetched.unrecordable_tarball_hints,
         proven_pin_count: fetched.proven_pins.len(),
         importer_snapshot_changed: lockfile.importers.get(".") != Some(current_importer_snapshot),
         patch_records_changed: lockfile.patches != *current_lockfile_patches,
-        // A version-13 lockfile whose native rows stay unverified would be
-        // written back as version 13, so it isn't rewritten for its version.
-        schema_version_changed: lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION
-            && (lockfile.metadata.lockfile_version
-                < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                || lockfile.libc_verification_complete()),
+        schema_version_changed: lockfile_version > lockfile.metadata.lockfile_version,
     };
 
     if !reasons.requires_write() {
@@ -613,7 +618,9 @@ fn rewrite_fast_path_lockfile_if_needed(
             || reasons.patch_records_changed
             || reasons.schema_version_changed
         {
-            lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+            lockfile
+                .set_lockfile_version(lockfile_version)
+                .map_err(|error| LpmError::Lockfile(error.to_string()))?;
             lockfile.patches = current_lockfile_patches.clone();
             lockfile
                 .importers
@@ -1334,13 +1341,13 @@ pub(super) async fn run_offline_install_phase(
         .iter()
         .map(install_pkg_key)
         .collect::<HashSet<_>>();
+    locked.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
+    dedupe_install_packages_by_identity(&mut locked)?;
     if !member_keys.is_empty() {
-        locked.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
         apply_post_resolve_directory_link_fixup(
             &mut locked,
             &v2_workspace_root_pre_resolve.source_deps,
         )?;
-        dedupe_install_packages_by_identity(&mut locked)?;
     }
     if omit_policy.dev {
         filter_dev_packages(&mut locked, production_dependency_names);
@@ -1385,12 +1392,18 @@ pub(super) async fn run_offline_install_phase(
         .map(|store_v2| checked_pins_in_store(&locked, store_v2))
         .unwrap_or_default();
     let mut missing = Vec::new();
-    for p in &locked {
-        if !member_keys.is_empty() && member_keys.contains(&install_pkg_key(p)) {
+    let mut stored_pins = Vec::with_capacity(checked_pins.len());
+    for (index, p) in locked.iter().enumerate() {
+        let key = install_pkg_key(p);
+        // Members link from their own directories.
+        if member_keys.contains(&key) {
             continue;
         }
-        let stored = checked_pins.get(&install_pkg_key(p)).zip(store_v2.as_ref());
-        let in_store = match stored {
+        let stored = checked_pins.get(&key);
+        if let Some(stored) = stored {
+            stored_pins.push((index, stored));
+        }
+        let in_store = match stored.zip(store_v2.as_ref()) {
             Some((stored, store_v2)) => store_v2
                 .reusable_object_dir(stored)
                 .is_ok_and(|object_dir| object_dir.is_some()),
@@ -1482,10 +1495,8 @@ pub(super) async fn run_offline_install_phase(
     // The checks above read each package's pin as the lockfile and its
     // signature spell it. Linking finds the object by what it is stored
     // under.
-    for p in &mut locked {
-        if let Some(stored) = checked_pins.get(&install_pkg_key(p)) {
-            p.integrity = Some(stored.clone());
-        }
+    for (index, stored) in stored_pins {
+        locked[index].integrity = Some(stored.clone());
     }
     run_link_and_finish(
         client,
@@ -1493,8 +1504,6 @@ pub(super) async fn run_offline_install_phase(
         deps,
         pkg,
         locked,
-        &[],
-        &v2_workspace_root_pre_resolve.source_deps,
         0,
         0,
         true,
@@ -2569,6 +2578,8 @@ fn retain_reachable_edges(
     }
 }
 
+/// Drop packages no root reaches. An optional peer edge reaches nothing: it
+/// links a provider only while something else keeps it.
 fn prune_unreachable_packages_with_ambient(
     packages: &mut Vec<InstallPackage>,
     ambient_peer_installs: &[String],
@@ -2576,7 +2587,7 @@ fn prune_unreachable_packages_with_ambient(
     let traversal = PackageTraversalIndex::new(packages);
     let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
 
-    let mut retained = HashSet::with_capacity(packages.len());
+    let mut retained = vec![false; packages.len()];
     let mut queue = VecDeque::new();
     for (idx, package) in packages.iter().enumerate() {
         let has_non_ambient_root_link = package.root_link_names.as_ref().is_some_and(|names| {
@@ -2584,9 +2595,8 @@ fn prune_unreachable_packages_with_ambient(
                 .iter()
                 .any(|name| !ambient_names.contains(name.as_str()))
         });
-        if (package.is_direct || (has_non_ambient_root_link && !package.optional))
-            && retained.insert(idx)
-        {
+        if package.is_direct || (has_non_ambient_root_link && !package.optional) {
+            retained[idx] = true;
             queue.push_back(idx);
         }
     }
@@ -2594,31 +2604,36 @@ fn prune_unreachable_packages_with_ambient(
     while let Some(idx) = queue.pop_front() {
         let package = &packages[idx];
         for (local_name, version) in &package.dependencies {
-            let next_idx = traversal.dependency(package, local_name, version);
-            if let Some(next_idx) = next_idx
-                && retained.insert(next_idx)
+            if let Some(next_idx) = traversal.dependency(package, local_name, version)
+                && !retained[next_idx]
             {
+                retained[next_idx] = true;
                 queue.push_back(next_idx);
             }
         }
-        for peer in &package.peers {
-            let next_idx = traversal.peer(package, peer);
-            if let Some(next_idx) = next_idx
-                && retained.insert(next_idx)
+        for peer in package.peers.iter().filter(|peer| !peer.optional) {
+            if let Some(next_idx) = traversal.peer(package, peer)
+                && !retained[next_idx]
             {
+                retained[next_idx] = true;
                 queue.push_back(next_idx);
             }
         }
     }
 
-    let retained_instances = retained
-        .iter()
-        .filter_map(|index| packages[*index].instance_id)
-        .collect::<HashSet<_>>();
-    let mut retained_registry_keys = HashSet::with_capacity(retained.len());
-    let mut retained_source_ids = HashSet::with_capacity(retained.len());
-    for idx in &retained {
-        let package = &packages[*idx];
+    retain_packages(packages, &retained);
+}
+
+/// Keep the packages `retained` marks, with no edge to a package it drops.
+fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
+    let kept_count = retained.iter().filter(|kept| **kept).count();
+    let mut retained_instances = HashSet::with_capacity(kept_count);
+    let mut retained_registry_keys = HashSet::with_capacity(kept_count);
+    let mut retained_source_ids = HashSet::with_capacity(kept_count);
+    for (package, _) in packages.iter().zip(retained).filter(|(_, kept)| **kept) {
+        if let Some(instance_id) = package.instance_id {
+            retained_instances.insert(instance_id);
+        }
         if matches!(
             package.source_kind(),
             Ok(lpm_lockfile::Source::Registry { .. })
@@ -2630,11 +2645,8 @@ fn prune_unreachable_packages_with_ambient(
         }
     }
 
-    let mut kept = Vec::with_capacity(retained.len());
-    for (idx, mut package) in packages.drain(..).enumerate() {
-        if !retained.contains(&idx) {
-            continue;
-        }
+    let mut kept = Vec::with_capacity(kept_count);
+    for (mut package, _) in packages.drain(..).zip(retained).filter(|(_, kept)| **kept) {
         retain_reachable_edges(
             &mut package,
             &retained_instances,
@@ -2836,13 +2848,14 @@ pub(super) fn filter_optional_packages_for_install(
         }
     }
 
-    for (idx, package) in packages.iter_mut().enumerate() {
-        if keep_closure[idx] {
-            package.optional = false;
-        }
+    for (package, _) in packages
+        .iter_mut()
+        .zip(&keep_closure)
+        .filter(|(_, kept)| **kept)
+    {
+        package.optional = false;
     }
-    packages.retain(|package| !package.optional);
-    prune_unreachable_packages_with_ambient(packages, ambient_peer_installs);
+    retain_packages(packages, &keep_closure);
     original_len - packages.len()
 }
 
@@ -2963,7 +2976,7 @@ pub(super) fn engine_independent_registry_packages(
                 queue.push_back(child_idx);
             }
         }
-        for peer in &package.peers {
+        for peer in package.peers.iter().filter(|peer| !peer.optional) {
             if let Some(child_idx) = traversal.peer(package, peer)
                 && !blocked(&packages[child_idx])
                 && !retained[child_idx]

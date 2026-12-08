@@ -177,6 +177,8 @@ pub struct PeerWarning {
     pub required_range: String,
     /// The version actually resolved in the tree (None if peer is completely missing).
     pub resolved_version: Option<String>,
+    /// The consumer declares the peer optional (`peerDependenciesMeta`).
+    pub optional: bool,
 }
 
 impl std::fmt::Display for PeerWarning {
@@ -883,6 +885,7 @@ pub fn check_unmet_peers(
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),
                         resolved_version: Some(resolved_ver.into_owned()),
+                        optional: peer.optional,
                     });
                 }
                 ResolvedPeerCheck::Missing => {
@@ -908,6 +911,7 @@ pub fn check_unmet_peers(
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),
                         resolved_version: None,
+                        optional: peer.optional,
                     });
                 }
             }

@@ -1907,7 +1907,7 @@ mod tests {
                     target_name: "local-peer".to_string(),
                     target_version: "0.0.0".to_string(),
                     target_wrapper_id: Some("directory+./local-peer".to_string()),
-                    optional: false,
+                    optional: true,
                 },
             ],
             peer_targets: BTreeMap::from([("react".to_string(), peer_id)]),

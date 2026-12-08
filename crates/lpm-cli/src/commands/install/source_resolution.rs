@@ -66,7 +66,9 @@ pub(super) struct SourceDep {
     pub(super) kind: DepKind,
     /// Whether the manifest declared this edge as a dependency or peer.
     pub(super) role: SourceDepRole,
-    /// Whether this edge was declared in `optionalDependencies`.
+    /// Whether the edge is optional: a dependency declared in
+    /// `optionalDependencies`, or a peer `peerDependenciesMeta` marks
+    /// optional.
     pub(super) optional: bool,
     /// Whether a missing registry target should be promoted into the
     /// workspace-wide resolver input. Optional peers remain observable

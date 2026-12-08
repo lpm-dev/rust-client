@@ -1642,10 +1642,7 @@ impl RootProviderSnapshot {
             target_name: warning.target.clone(),
             target_version: provider.version.clone(),
             target_wrapper_id: provider.wrapper_id_for_source(),
-            optional: packages[consumer_index]
-                .peers
-                .iter()
-                .any(|edge| edge.local_name == warning.peer && edge.optional),
+            optional: warning.optional,
         };
 
         for mut imported in imports {
@@ -2139,6 +2136,12 @@ fn root_provider_fingerprint(
                 &mut hasher,
                 peer.target_wrapper_id.as_deref().unwrap_or("").as_bytes(),
             );
+            // Only optional edges add an entry, so fingerprints members
+            // recorded before edges carried the flag stay valid. No name,
+            // version or wrapper id starts with NUL.
+            if peer.optional {
+                hash_bytes(&mut hasher, b"\0optional");
+            }
         }
         for platform in &package.platform {
             hash_bytes(&mut hasher, platform.as_bytes());
@@ -2441,6 +2444,102 @@ mod tests {
     }
 
     #[test]
+    fn the_root_provider_fingerprint_covers_optional_peer_edges_and_keeps_required_ones_as_they_were()
+     {
+        let fingerprint = |optional: bool| {
+            root_provider_fingerprint(
+                br#"{"name":"root"}"#,
+                &[],
+                &[FingerprintPackage {
+                    name: "plugin".to_string(),
+                    version: "1.0.0".to_string(),
+                    source: default_registry_source(),
+                    integrity: String::new(),
+                    dependencies: Vec::new(),
+                    aliases: Vec::new(),
+                    peers: vec![
+                        lpm_common::PeerEdge::registry("react", "react", "18.2.0")
+                            .optional(optional),
+                    ],
+                    platform: Vec::new(),
+                    node_engine: String::new(),
+                    optional: false,
+                }],
+                &[],
+                InstallOmitPolicy::default(),
+            )
+        };
+
+        assert_eq!(
+            fingerprint(false),
+            "sha256-7c7ead7a3dede6abd10e2548e18538fd7743e386fbcbacb4ed1f8cf305340221",
+            "a member's recorded fingerprint stays valid for required edges"
+        );
+        assert_ne!(fingerprint(true), fingerprint(false));
+    }
+
+    #[test]
+    fn root_provider_reconciliation_binds_an_optional_peer_through_an_optional_edge() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("package.json"), b"{}").unwrap();
+        let project_dir = workspace.path().join("packages/app");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let source = "registry+https://registry.npmjs.org";
+        let mut provider = install_package("react", source, true);
+        provider.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "react",
+            "1.0.0",
+            source,
+            "root/react",
+        ));
+        let snapshot = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![provider],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let mut consumer = install_package("plugin", source, false);
+        consumer.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "plugin",
+            "1.0.0",
+            source,
+            "root/plugin",
+        ));
+        let mut packages = vec![consumer];
+        let mut warnings = vec![PeerWarning {
+            package: "plugin".to_string(),
+            version: "1.0.0".to_string(),
+            peer: "react".to_string(),
+            target: "react".to_string(),
+            required_range: "^1.0.0".to_string(),
+            resolved_version: Some("0.9.0".to_string()),
+            optional: true,
+        }];
+
+        assert!(snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
+
+        let consumer = packages
+            .iter()
+            .find(|package| package.name == "plugin")
+            .unwrap();
+        assert_eq!(consumer.peers.len(), 1, "{:?}", consumer.peers);
+        assert!(
+            consumer.peers[0].optional,
+            "the consumer declares the peer optional"
+        );
+    }
+
+    #[test]
     fn missing_root_projection_has_no_peer_provider_fingerprint() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2513,6 +2612,7 @@ mod tests {
             target: "react".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2605,6 +2705,7 @@ mod tests {
             target: "provider".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2880,6 +2981,7 @@ mod tests {
             target: "provider".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2939,6 +3041,7 @@ mod tests {
             target: "provider".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -3001,6 +3104,7 @@ mod tests {
             target: "runtime".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(!snapshot.reconcile(

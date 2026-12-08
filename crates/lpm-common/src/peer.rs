@@ -44,4 +44,14 @@ impl PeerEdge {
         self.optional = optional;
         self
     }
+
+    /// Whether both edges link the same provider under the same name, which
+    /// is all the linked tree depends on; whether the peer is optional isn't.
+    #[inline]
+    pub fn links_same_provider(&self, other: &Self) -> bool {
+        self.local_name == other.local_name
+            && self.target_name == other.target_name
+            && self.target_version == other.target_version
+            && self.target_wrapper_id == other.target_wrapper_id
+    }
 }

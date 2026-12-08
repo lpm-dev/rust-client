@@ -19,8 +19,11 @@ pub(super) struct WorkspaceLockfileCoordinator {
     migration_pending: bool,
     exact_graph_migration_pending: bool,
     /// The union predates the current schema in a way a non-frozen commit
-    /// upgrades in place: only the version changes, rows keep their keys.
+    /// upgrades without resolving again: rows keep their content.
     schema_upgrade_pending: bool,
+    /// The union as it stands can be labelled newer, so even a commit that
+    /// changes no projection rewrites it.
+    relabel_pending: bool,
     /// Whether the root lockfile is one `lpm migrate` wrote, whose recorded
     /// integrities every member's install must be checked against before a
     /// new lockfile replaces it.
@@ -127,6 +130,10 @@ impl WorkspaceLockfileCoordinator {
             migration_pending = true;
         }
         let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
+        let relabel_pending = existing.as_ref().is_some_and(|existing| {
+            let lockfile = existing.as_lockfile();
+            lockfile.upgradable_version() > lockfile.metadata.lockfile_version
+        });
         let mut valid_importers = BTreeSet::from([".".to_string()]);
         valid_importers.extend(
             legacy_importers
@@ -139,6 +146,7 @@ impl WorkspaceLockfileCoordinator {
             migration_pending,
             exact_graph_migration_pending,
             schema_upgrade_pending,
+            relabel_pending,
             migrated_lockfile,
             valid_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
@@ -754,9 +762,10 @@ impl WorkspaceLockfileCoordinator {
                 .existing
                 .as_ref()
                 .is_some_and(|existing| existing.as_lockfile().libc_verification_complete());
+        let relabel = schema_upgrade && self.relabel_pending;
         if staged.is_empty()
             && !self.migration_pending
-            && !schema_upgrade
+            && !relabel
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
@@ -824,7 +833,7 @@ impl WorkspaceLockfileCoordinator {
         // that match the lockfile's own would rebuild it unchanged; take the
         // unchanged outcome directly instead of cloning the union to find out.
         if !self.migration_pending
-            && !schema_upgrade
+            && !relabel
             && !self.exact_graph_migration_pending
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
@@ -852,9 +861,12 @@ impl WorkspaceLockfileCoordinator {
                 .iter()
                 .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
                 .collect();
-            existing
-                .update_workspace_importers(&self.valid_importers, replacements)
-                .map_err(lockfile_error)?
+            if schema_upgrade {
+                existing.upgrade_workspace_importers(&self.valid_importers, replacements)
+            } else {
+                existing.update_workspace_importers(&self.valid_importers, replacements)
+            }
+            .map_err(lockfile_error)?
         } else {
             let mut projections = BTreeMap::new();
             if let Some(existing) = &self.existing
@@ -888,7 +900,10 @@ impl WorkspaceLockfileCoordinator {
                 .find_map(|lockfile| lockfile.metadata.resolved_with.as_deref())
                 .unwrap_or(lpm_lockfile::DEFAULT_RESOLVED_WITH);
             let mut union = lpm_lockfile::Lockfile::new_with_resolver(resolver);
-            for (importer, projection) in projections {
+            for (importer, mut projection) in projections {
+                if schema_upgrade {
+                    projection.upgrade_version().map_err(lockfile_error)?;
+                }
                 union
                     .absorb_importer(&importer, projection)
                     .map_err(lockfile_error)?;
@@ -897,12 +912,6 @@ impl WorkspaceLockfileCoordinator {
         };
 
         let mut union = union;
-        if schema_upgrade
-            && union.metadata.lockfile_version
-                >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-        {
-            union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
-        }
         drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);

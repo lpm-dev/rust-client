@@ -11697,11 +11697,39 @@ fn peer_on_an_optional_root_project() -> TempProject {
     )
 }
 
+/// Whether `zz-root-optional` resolves from where `zz-peer-consumer` is
+/// installed, as the consumer's own `require` would find its peer.
+fn optional_root_resolves_from_the_consumer(project: &TempProject) -> bool {
+    std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("-e")
+        .arg(
+            "const fs = require('fs');\
+             const from = fs.realpathSync('node_modules/zz-peer-consumer');\
+             require.resolve('zz-root-optional/package.json', { paths: [from] })",
+        )
+        .output()
+        .expect("run node")
+        .status
+        .success()
+}
+
+async fn optional_root_tarball_requests(mock: &MockRegistry) -> usize {
+    let tarball = MockRegistry::tarball_path("zz-root-optional", "1.0.0");
+    mock.server()
+        .received_requests()
+        .await
+        .expect("wiremock request log must be available")
+        .iter()
+        .filter(|request| request.url.path() == tarball)
+        .count()
+}
+
 #[tokio::test]
 async fn install_omit_optional_leaves_out_an_optional_peer_of_a_required_package() {
-    let mock = MockRegistry::start().await;
-    mount_optional_peer_on_an_optional_root(&mock).await;
-    for store_version in ["v1", "v2"] {
+    for store_version in ["v1", "v2", "v3"] {
+        let mock = MockRegistry::start().await;
+        mount_optional_peer_on_an_optional_root(&mock).await;
         let project = peer_on_an_optional_root_project();
         for step in ["cold", "warm", "frozen", "offline"] {
             let mut command = lpm_with_registry(&project, &mock.url());
@@ -11729,13 +11757,15 @@ async fn install_omit_optional_leaves_out_an_optional_peer_of_a_required_package
             );
             assertions::assert_in_node_modules(project.path(), "zz-peer-consumer");
             assert!(
-                !project
-                    .path()
-                    .join("node_modules/zz-root-optional")
-                    .exists(),
-                "{store_version} {step}"
+                !optional_root_resolves_from_the_consumer(&project),
+                "{store_version} {step}: the consumer finds no optional peer"
             );
         }
+        assert_eq!(
+            optional_root_tarball_requests(&mock).await,
+            0,
+            "{store_version}: the left-out optional dependency is never downloaded"
+        );
         let lockfile = project.read_file("lpm.lock");
         let edge = lockfile
             .split("[[packages.peer-edges]]")
@@ -11801,6 +11831,252 @@ async fn install_omit_optional_keeps_an_optional_dependency_a_required_peer_need
         peer.status.success(),
         "a required peer keeps the optional dependency it needs: {}",
         String::from_utf8_lossy(&peer.stderr)
+    );
+}
+
+/// Rewrite `project`'s lockfile as an LPM writing `lockfile_version` would
+/// have: no peer edge is optional.
+fn age_lockfile_to(project: &TempProject, lockfile_version: u32) {
+    let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).expect("lockfile parses");
+    lockfile
+        .set_lockfile_version(lockfile_version)
+        .expect("age the lockfile");
+    project.write_file(
+        lpm_lockfile::LOCKFILE_NAME,
+        &lockfile.to_toml().expect("serialize the aged lockfile"),
+    );
+}
+
+/// The lockfile's version, and whether it records `zz-peer-consumer`'s peer
+/// edge as optional.
+fn locked_peer_consumer_edge(project: &TempProject) -> (u32, bool) {
+    let lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("lockfile parses");
+    let consumer = lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .find(|package| package.name == "zz-peer-consumer")
+        .expect("the consumer is locked");
+    assert_eq!(consumer.peer_edges.len(), 1, "{consumer:?}");
+    (
+        lockfile.metadata.lockfile_version,
+        consumer.peer_edges[0].optional,
+    )
+}
+
+fn install_succeeds(project: &TempProject, mock: &MockRegistry, args: &[&str], context: &str) {
+    let output = lpm_with_registry(project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .args(args)
+        .output()
+        .expect("run lpm install");
+    assert!(
+        output.status.success(),
+        "{context}: lpm install {args:?}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
+async fn a_lockfile_from_before_optional_peer_edges_keeps_them_required_until_they_are_resolved_again()
+ {
+    let mock = MockRegistry::start().await;
+    mount_optional_peer_on_an_optional_root(&mock).await;
+    for aged_version in [13, 14] {
+        let context = format!("version {aged_version}");
+        let project = peer_on_an_optional_root_project();
+        install_succeeds(&project, &mock, &[], &context);
+        assert_eq!(locked_peer_consumer_edge(&project), (15, true));
+        age_lockfile_to(&project, aged_version);
+
+        install_succeeds(&project, &mock, &[], &context);
+        assert_eq!(
+            locked_peer_consumer_edge(&project),
+            (14, false),
+            "{context}: a replay can't tell which peer edges are optional, so it labels the lockfile 14 at most"
+        );
+        install_succeeds(
+            &project,
+            &mock,
+            &["--omit=optional", "--frozen-lockfile"],
+            &context,
+        );
+        assert!(
+            optional_root_resolves_from_the_consumer(&project),
+            "{context}: the older lockfile's peer edges keep their providers"
+        );
+
+        install_succeeds(&project, &mock, &["--force"], &context);
+        assert_eq!(locked_peer_consumer_edge(&project), (15, true), "{context}");
+        install_succeeds(
+            &project,
+            &mock,
+            &["--omit=optional", "--frozen-lockfile"],
+            &context,
+        );
+        assert!(
+            !optional_root_resolves_from_the_consumer(&project),
+            "{context}: a resolution records the optional edge"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adding_a_package_records_optional_peer_edges_on_the_rows_an_older_lockfile_keeps() {
+    let mock = MockRegistry::start().await;
+    mount_optional_peer_on_an_optional_root(&mock).await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-added", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+    let project = peer_on_an_optional_root_project();
+    install_succeeds(&project, &mock, &[], "seed");
+    age_lockfile_to(&project, 14);
+
+    let add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "zz-added",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+            "--timing",
+        ])
+        .output()
+        .expect("run lpm install zz-added");
+    assert!(
+        add.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&add.stdout).expect("parse add json");
+    assert_eq!(
+        report["timing"]["resolve"]["dispatcher"]["rpc_count"].as_u64(),
+        Some(1),
+        "the add resolves only the added package and keeps the locked rows: {report}"
+    );
+
+    assert_eq!(locked_peer_consumer_edge(&project), (15, true));
+    install_succeeds(
+        &project,
+        &mock,
+        &["--omit=optional", "--frozen-lockfile"],
+        "after the add",
+    );
+    assert!(!optional_root_resolves_from_the_consumer(&project));
+}
+
+#[tokio::test]
+async fn a_lockfile_held_at_version_13_for_an_unverified_native_build_marks_no_peer_edge_optional()
+{
+    let (project, mock) = project_with_a_version_13_lockfile_missing_libc(500).await;
+    // No document confirms the native build's `libc`, so its row stays
+    // unverified whichever way the install reads it.
+    let native_tarball = make_tarball(LIBC_NATIVE, LIBC_VERSION);
+    Mock::given(method("GET"))
+        .and(path(format!("/{LIBC_NATIVE}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": LIBC_NATIVE,
+            "modified": "2025-01-01T00:00:00.000Z",
+            "dist-tags": { "latest": LIBC_VERSION },
+            "time": { LIBC_VERSION: "2025-01-01T00:00:00.000Z" },
+            "versions": { LIBC_VERSION: {
+                "name": LIBC_NATIVE,
+                "version": LIBC_VERSION,
+                "cpu": [host_npm_cpu()],
+                "dist": {
+                    "tarball": mock.tarball_url(LIBC_NATIVE, LIBC_VERSION),
+                    "integrity": compute_integrity(&native_tarball),
+                }
+            } }
+        })))
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+    mount_optional_peer_on_an_optional_root(&mock).await;
+    project.write_file(
+        "package.json",
+        &serde_json::json!({
+            "name": "libc-lockfile-repair",
+            "version": "1.0.0",
+            "dependencies": { LIBC_PARENT: LIBC_VERSION },
+            "optionalDependencies": { "zz-root-optional": "1.0.0" }
+        })
+        .to_string(),
+    );
+
+    // Adding keeps the locked native row, so the lockfile it writes carries
+    // that row's missing `libc` beside the new optional edge.
+    install_succeeds(
+        &project,
+        &mock,
+        &["zz-peer-consumer", "--policy", "deny"],
+        "add",
+    );
+    assert_eq!(
+        locked_peer_consumer_edge(&project),
+        (13, false),
+        "the unverified native build holds the lockfile at 13, which records no optional peer edge"
+    );
+    install_succeeds(&project, &mock, &["--policy", "deny"], "after the add");
+    assert_eq!(locked_peer_consumer_edge(&project), (13, false));
+}
+
+#[tokio::test]
+async fn strict_peers_accept_an_optional_peers_mismatch_once_its_provider_is_left_out() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "zz-strict-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-strict-provider": "^2.0.0" },
+            "peerDependenciesMeta": { "zz-strict-provider": { "optional": true } }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-strict-provider", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "strict-omitted-optional-peer",
+            "version": "1.0.0",
+            "dependencies": { "zz-strict-consumer": "1.0.0" },
+            "optionalDependencies": { "zz-strict-provider": "1.0.0" }
+        }"#,
+    );
+
+    for step in [&[][..], &["--frozen-lockfile"][..]] {
+        install_succeeds(
+            &project,
+            &mock,
+            &[&["--omit=optional", "--strict-peer-dependencies"][..], step].concat(),
+            "the left-out provider leaves the optional peer missing",
+        );
+    }
+    let kept = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--strict-peer-dependencies",
+            "--force",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run strict install");
+    assert!(
+        !kept.status.success(),
+        "a resolution that keeps the provider outside the optional peer's range still fails strict mode\nstdout:\n{}",
+        String::from_utf8_lossy(&kept.stdout),
     );
 }
 

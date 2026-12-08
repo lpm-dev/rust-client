@@ -6268,3 +6268,123 @@ async fn installs_that_print_no_json_report_still_show_workspace_peer_warnings()
         "{report}",
     );
 }
+
+/// The workspace lockfile's version, and whether it records
+/// `zz-peer-consumer`'s peer edge as optional.
+fn workspace_peer_consumer_edge(project: &TempProject) -> (u32, bool) {
+    let lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("the workspace lockfile parses");
+    let consumer = lockfile
+        .workspace_packages
+        .values()
+        .chain(lockfile.packages.iter())
+        .find(|package| package.name == "zz-peer-consumer")
+        .expect("the consumer is locked");
+    assert_eq!(consumer.peer_edges.len(), 1, "{consumer:?}");
+    (
+        lockfile.metadata.lockfile_version,
+        consumer.peer_edges[0].optional,
+    )
+}
+
+#[tokio::test]
+async fn a_workspace_lockfile_from_before_optional_peer_edges_takes_a_member_with_an_optional_peer()
+{
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({ "name": "zz-host", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-host": "^1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "zz-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-root-optional": "^1.0.0" },
+            "peerDependenciesMeta": { "zz-root-optional": { "optional": true } }
+        }),
+        serde_json::json!({ "name": "zz-root-optional", "version": "1.0.0" }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    for aged_version in [13, 14] {
+        for (mode, dir, args) in [
+            ("member", "packages/two", &[][..]),
+            ("recursive", ".", &["--recursive"][..]),
+        ] {
+            let context = format!("version {aged_version}, {mode} install");
+            let project = TempProject::empty(
+                r#"{
+  "name": "older-workspace-lockfile",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+            );
+            write_members(
+                &project,
+                &[
+                    (
+                        "one",
+                        r#"{
+  "name": "@fixture/one",
+  "version": "1.0.0",
+  "dependencies": { "zz-plugin": "1.0.0", "zz-host": "1.0.0" }
+}"#,
+                        "",
+                    ),
+                    (
+                        "two",
+                        r#"{
+  "name": "@fixture/two",
+  "version": "1.0.0",
+  "dependencies": { "zz-host": "1.0.0" }
+}"#,
+                        "",
+                    ),
+                ],
+            );
+            install_in(&project, &mock, ".", &["--recursive"]);
+            let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+            let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
+            lockfile.set_lockfile_version(aged_version).unwrap();
+            project.write_file(lpm_lockfile::LOCKFILE_NAME, &lockfile.to_toml().unwrap());
+            project.write_file(
+                "packages/two/package.json",
+                r#"{
+  "name": "@fixture/two",
+  "version": "1.0.0",
+  "dependencies": { "zz-host": "1.0.0", "zz-peer-consumer": "1.0.0" },
+  "optionalDependencies": { "zz-root-optional": "1.0.0" }
+}"#,
+            );
+
+            for attempt in ["first", "second"] {
+                let output = install_output(&project, &mock, dir, args);
+                assert_install_succeeded(&output, &format!("{context}, {attempt} attempt"));
+                let (version, optional) = workspace_peer_consumer_edge(&project);
+                assert!(
+                    version == 14 && !optional || version == 15 && optional,
+                    "{context}, {attempt} attempt: version {version} records the edge as {}",
+                    if optional { "optional" } else { "required" }
+                );
+            }
+            if mode == "member" {
+                assert_eq!(
+                    workspace_peer_consumer_edge(&project),
+                    (14, false),
+                    "{context}: packages/one keeps peer edges no install resolved again"
+                );
+            }
+
+            install_in(&project, &mock, ".", &["--recursive", "--force"]);
+            assert_eq!(
+                workspace_peer_consumer_edge(&project),
+                (15, true),
+                "{context}: resolving every importer again records the edge"
+            );
+        }
+    }
+}

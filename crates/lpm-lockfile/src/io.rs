@@ -168,7 +168,7 @@ impl Lockfile {
     /// [`Lockfile::from_toml`]'s reader gate; together they make a
     /// bidirectional invariant rather than parser-only.
     pub fn to_toml(&self) -> Result<String, LockfileError> {
-        crate::libc_verification::lockfile_for_write(self).serialize_checked()
+        crate::libc_verification::lockfile_for_write(self)?.serialize_checked()
     }
 
     fn serialize_checked(&self) -> Result<String, LockfileError> {
