@@ -74,6 +74,9 @@ impl PreparedPackageScripts {
             dependency_read_dirs: tools.sandbox_read_dirs(),
             dependency_links: tools.dependency_links.clone(),
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
+            unix_socket_connect_allow: super::sandbox_env::approved_unix_sockets(
+                base_envs.values().map(OsString::as_os_str),
+            ),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
         let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
@@ -436,6 +439,9 @@ pub(super) fn spawn_lifecycle_child(
         dependency_read_dirs: dependency_read_dirs.to_vec(),
         dependency_links: Vec::new(),
         workspace_read_dirs: Vec::new(),
+        unix_socket_connect_allow: super::sandbox_env::approved_unix_sockets(
+            envs.iter().map(|(_, value)| value.as_os_str()),
+        ),
         extra_write_dirs: extra_write_dirs.to_vec(),
     };
     // thread the resolved `[sandbox] allow-degraded`

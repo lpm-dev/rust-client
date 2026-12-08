@@ -84,9 +84,67 @@ fn collect_environment(
     env
 }
 
+/// The Unix sockets named in a script's environment, such as the SSH agent's
+/// `SSH_AUTH_SOCK` when the user approved passing it. Only the baseline and
+/// approved names reach that environment, and on macOS the lifecycle sandbox
+/// refuses every socket outside the script's own directories but these. A
+/// value names one when it is an absolute path, or a `unix://` URL, of an
+/// existing socket.
+pub(super) fn approved_unix_sockets<'a>(
+    values: impl IntoIterator<Item = &'a OsStr>,
+) -> Vec<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let mut sockets: Vec<std::path::PathBuf> = values
+            .into_iter()
+            .filter_map(|value| {
+                let bytes = value.as_bytes();
+                let path = bytes.strip_prefix(b"unix://").unwrap_or(bytes);
+                if !path.starts_with(b"/") {
+                    return None;
+                }
+                let path = std::path::Path::new(OsStr::from_bytes(path));
+                std::fs::metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_socket())
+                    .then(|| path.to_path_buf())
+            })
+            .collect();
+        sockets.sort_unstable();
+        sockets.dedup();
+        sockets
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = values;
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_unix_sockets_are_existing_sockets_named_by_path_or_unix_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let file = dir.path().join("plain");
+        std::fs::write(&file, "not a socket").unwrap();
+        let url = OsString::from(format!("unix://{}", socket.display()));
+        let values = [
+            socket.as_os_str(),
+            url.as_os_str(),
+            file.as_os_str(),
+            dir.path().as_os_str(),
+            OsStr::new("relative/agent.sock"),
+            OsStr::new("/no/such/socket"),
+        ];
+        assert_eq!(approved_unix_sockets(values), [socket]);
+    }
 
     #[test]
     fn explicit_passthrough_does_not_bypass_runtime_environment_reservations() {

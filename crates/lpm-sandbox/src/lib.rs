@@ -307,6 +307,14 @@ pub struct SandboxSpec {
     /// reading in full ([`read_project_full`](Self::read_project_full)) is
     /// read in full wherever it sits.
     pub workspace_read_dirs: Vec<WorkspaceReadDir>,
+    /// Unix-domain sockets outside the script's own writable directories
+    /// that it may connect to, such as the SSH agent's when an approved
+    /// `passEnv` hands the script `SSH_AUTH_SOCK`. On macOS every other
+    /// socket outside those directories is refused in every posture, save
+    /// the system resolver's. Linux can't gate a socket connect by path
+    /// before landlock ABI 9, and Windows has no Unix-socket services to
+    /// gate, so both ignore the list.
+    pub unix_socket_connect_allow: Vec<PathBuf>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,
 }
@@ -1563,6 +1571,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1815,6 +1824,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: vec![],
         };
         assert!(prepare_writable_dirs(&spec).is_err());
@@ -1839,6 +1849,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: vec![],
         };
         assert!(prepare_writable_dirs(&spec).is_err());
@@ -1862,6 +1873,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1951,6 +1963,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -2016,6 +2029,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: vec![extra_a.clone(), extra_b.clone()],
         };
         std::fs::create_dir_all(&spec.package_dir).unwrap();

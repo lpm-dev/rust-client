@@ -293,6 +293,16 @@ pub(crate) fn render_profile_with_toolchain(
     //
     if !deny_outbound_network {
         out.push_str("(allow network*)\n");
+        let own_socket_dirs: Vec<&str> = if build_cache_isolation {
+            vec![&package_dir, &tmpdir]
+        } else {
+            [&package_dir, &tmpdir]
+                .into_iter()
+                .chain(extras.iter())
+                .map(String::as_str)
+                .collect()
+        };
+        render_unix_socket_rules(&mut out, &own_socket_dirs, &spec.unix_socket_connect_allow)?;
     }
 
     // node-gyp + electron-rebuild fork helper processes + basic
@@ -375,6 +385,44 @@ pub(crate) fn render_profile_with_toolchain(
 
     Ok(out)
 }
+
+/// The Unix-socket connects a script may make when the network is allowed.
+/// A local service behind a socket acts with the user's own authority, and
+/// the sockets of the user's other programs share `$TMPDIR` and `/tmp`, so
+/// only the script's own directories, the system resolver and sockets the
+/// user approved stay reachable. Seatbelt matches a socket's resolved path,
+/// so a link to a socket elsewhere is refused too.
+fn render_unix_socket_rules(
+    out: &mut String,
+    own_socket_dirs: &[&str],
+    approved: &[PathBuf],
+) -> Result<(), SandboxError> {
+    out.push_str("(deny network-outbound (remote unix-socket))\n");
+    out.push_str("(allow network-outbound\n");
+    for socket in SYSTEM_SOCKETS {
+        out.push_str("  (remote unix-socket (path-literal \"");
+        out.push_str(socket);
+        out.push_str("\"))\n");
+    }
+    for dir in own_socket_dirs {
+        out.push_str("  (remote unix-socket (subpath ");
+        out.push_str(dir);
+        out.push_str("))\n");
+    }
+    for (i, socket) in approved.iter().enumerate() {
+        let field = format!("unix_socket_connect_allow[{i}]");
+        let canonical = canonicalize_or_passthrough(socket, &field)?;
+        out.push_str("  (remote unix-socket (path-literal ");
+        out.push_str(&quoted_path(&canonical, &field)?);
+        out.push_str("))\n");
+    }
+    out.push_str(")\n");
+    Ok(())
+}
+
+/// The system services a script reaches over a Unix socket: name
+/// resolution, and the legacy syslog interface.
+const SYSTEM_SOCKETS: [&str; 2] = ["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
 
 #[inline]
 fn push_subpath_rule(out: &mut String, quoted: &str) {
@@ -1350,6 +1398,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1555,6 +1604,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: folders
                 .iter()
                 .map(|folder| crate::WorkspaceReadDir {
@@ -1985,6 +2035,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: folders
                 .iter()
                 .map(|folder| crate::WorkspaceReadDir {
@@ -2239,13 +2290,70 @@ mod tests {
     }
 
     #[test]
-    fn profile_contains_package_dir_in_both_read_and_write() {
+    fn profile_contains_package_dir_in_read_write_and_socket_allows() {
         let p = render_profile(&spec(), false).unwrap();
-        // Appears once in file-read* block, once in file-write* block.
+        // Once each in the file-read*, file-write* and Unix-socket allows.
         assert_eq!(
             p.matches("/lpm-store/prisma@5.22.0").count(),
-            2,
-            "package_dir must appear in both read and write allow lists — got profile:\n{p}"
+            3,
+            "package_dir must appear in the read, write and socket allow lists — got profile:\n{p}"
+        );
+    }
+
+    #[test]
+    fn default_profile_refuses_unix_sockets_outside_the_scripts_own_directories() {
+        let p = render_profile(&spec(), false).unwrap();
+        let network = p.find("(allow network*)\n").expect("network allowed");
+        let deny = p
+            .find("(deny network-outbound (remote unix-socket))\n")
+            .expect("every Unix socket refused first");
+        let allows = &p[deny..];
+        assert!(
+            network < deny,
+            "the socket deny must follow the network allow: {p}"
+        );
+        for allowed in [
+            "(remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))",
+            "(remote unix-socket (subpath \"/lpm-store/prisma@5.22.0\"))",
+            "(remote unix-socket (subpath \"/var/folders/xx/T\"))",
+        ] {
+            assert!(
+                allows.contains(allowed),
+                "missing {allowed} after the deny: {p}"
+            );
+        }
+        assert!(
+            !allows.contains("/home/u\""),
+            "the home directory's sockets stay refused: {p}"
+        );
+    }
+
+    #[test]
+    fn an_approved_socket_is_allowed_by_its_exact_path() {
+        let mut spec = spec();
+        spec.unix_socket_connect_allow =
+            vec![PathBuf::from("/private/tmp/agent.launchd/Listeners")];
+        let p = render_profile(&spec, false).unwrap();
+        let deny = p
+            .find("(deny network-outbound (remote unix-socket))")
+            .unwrap();
+        assert!(
+            p[deny..].contains(
+                "(remote unix-socket (path-literal \"/private/tmp/agent.launchd/Listeners\"))"
+            ),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn approved_sockets_and_own_directories_add_nothing_under_strict_mode() {
+        let mut spec = spec();
+        spec.unix_socket_connect_allow =
+            vec![PathBuf::from("/private/tmp/agent.launchd/Listeners")];
+        let p = render_profile(&spec, true).unwrap();
+        assert!(
+            !p.contains("unix-socket"),
+            "strict refuses every socket already: {p}"
         );
     }
 

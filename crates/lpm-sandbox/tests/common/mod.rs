@@ -60,6 +60,7 @@ impl SandboxFixture {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         lpm_sandbox::prepare_writable_dirs(&spec).expect("prepare_writable_dirs");
@@ -148,6 +149,7 @@ pub fn sandbox_supported(mode: SandboxMode) -> bool {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         new_for_platform(probe, mode).is_ok()

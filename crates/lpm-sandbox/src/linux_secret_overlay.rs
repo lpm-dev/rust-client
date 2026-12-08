@@ -1466,6 +1466,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };

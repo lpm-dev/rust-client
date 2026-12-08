@@ -1143,6 +1143,7 @@ async fn run_under_store_lock(
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: extra_write_dirs.clone(),
         };
         lpm_sandbox::prepare_writable_dirs(&prepare_spec)
@@ -1186,6 +1187,7 @@ async fn run_under_store_lock(
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         let probe_sandbox = lpm_sandbox::new_for_platform_with_options(
