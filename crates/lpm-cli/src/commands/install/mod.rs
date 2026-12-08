@@ -1732,9 +1732,14 @@ async fn run_with_options_under_store_lock(
         &pkg,
         &mut deps,
         requested_v2_mode,
-        auto_install_peers,
+        omit_policy,
         json_output,
     )?;
+    let own_workspace_peer_links = {
+        let mut links = own_workspace_peer_links;
+        enforce_required_workspace_member_engines(&mut links, dependency_engine_policy.as_ref())?;
+        links
+    };
     reject_remote_tarball_url_deps_with_policy_extensions(&policy_extension_configs, &deps)?;
 
     let direct_dependency_snapshot = deps.clone();
@@ -1918,7 +1923,6 @@ async fn run_with_options_under_store_lock(
     if requested_v2_mode {
         workspace_member_deps.retain(WorkspaceMemberLink::needs_publish_projection_link);
     }
-    merge_workspace_member_links(&mut workspace_member_deps, own_workspace_peer_links);
 
     let resolver_excludes = minimum_release_age_exclude.iter().cloned();
     let release_age_reference_unix = workspace_resolution::release_age_reference_unix();
@@ -1995,6 +1999,7 @@ async fn run_with_options_under_store_lock(
             npm_firewall_bypass: &npm_firewall_bypass,
             policy_extension_configs: &policy_extension_configs,
             workspace_member_deps: &mut workspace_member_deps,
+            own_workspace_peer_links: &own_workspace_peer_links,
             all_workspace_members: &all_workspace_members,
             v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
             start,
@@ -2280,6 +2285,7 @@ async fn run_with_options_under_store_lock(
             &spike_pre_resolved_install_pkgs,
             &spike_pre_resolved_source_deps,
             &workspace_member_deps,
+            &own_workspace_peer_links,
             lockfile::CatalogResolutions::new(
                 &catalog_resolutions,
                 dependency_catalog_resolution_count,
@@ -2740,7 +2746,11 @@ async fn run_with_options_under_store_lock(
     // install (they're not in `direct_names` because workspace members were
     // stripped from `deps` before resolution by `extract_workspace_protocol_deps`).
     // Re-creating them here every time keeps the layout consistent.
-    let workspace_links_created = link_workspace_members(project_dir, &workspace_member_deps)?;
+    let workspace_links_created = link_workspace_members(
+        project_dir,
+        &workspace_member_deps,
+        &own_workspace_peer_links,
+    )?;
     if workspace_links_created > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",

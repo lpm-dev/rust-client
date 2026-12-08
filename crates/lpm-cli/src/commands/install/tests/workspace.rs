@@ -611,7 +611,7 @@ fn link_workspace_members_creates_node_modules_symlink_to_member_source_dir() {
         optional: false,
     }];
 
-    let linked = link_workspace_members(&app_dir, &members).unwrap();
+    let linked = link_workspace_members(&app_dir, &members, &[]).unwrap();
     assert_eq!(linked, 1);
 
     // node_modules/@test/core must exist and resolve back to packages/core
@@ -657,9 +657,9 @@ fn link_workspace_members_is_idempotent_across_repeated_calls() {
         optional: false,
     }];
 
-    link_workspace_members(&app_dir, &members).unwrap();
-    link_workspace_members(&app_dir, &members).unwrap();
-    link_workspace_members(&app_dir, &members).unwrap();
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
 
     let link_path = app_dir.join("node_modules").join("@test").join("core");
     let resolved = std::fs::canonicalize(&link_path).unwrap();
@@ -688,8 +688,8 @@ async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_ins
         optional: false,
     }];
 
-    let linked = super::super::workspace::with_root_target_owning_root_node_modules(async {
-        link_workspace_members(&app_dir, &members)
+    let linked = super::super::workspace::as_recursive_target(true, async {
+        link_workspace_members(&app_dir, &members, &[])
     })
     .await
     .unwrap();
@@ -741,7 +741,7 @@ fn link_workspace_members_from_member_also_populates_workspace_root() {
         },
     ];
 
-    link_workspace_members(&app_dir, &members).unwrap();
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
 
     let root_core_link = root.join("node_modules").join("@test").join("core");
     let root_tokens_link = root.join("node_modules").join("@test").join("tokens");
@@ -758,9 +758,8 @@ fn link_workspace_members_from_member_also_populates_workspace_root() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn link_workspace_members_never_replaces_a_name_the_workspace_root_declares() {
+fn link_workspace_members_never_replaces_a_link_the_root_installed_under_a_declared_name() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_workspace_for_install_tests(
@@ -776,8 +775,9 @@ fn link_workspace_members_never_replaces_a_name_the_workspace_root_declares() {
     std::fs::write(root.join("package.json"), root_manifest.to_string()).unwrap();
     let vendor_core = root.join("vendor/core");
     std::fs::create_dir_all(&vendor_core).unwrap();
-    std::fs::create_dir_all(root.join("node_modules/@test")).unwrap();
-    std::os::unix::fs::symlink(&vendor_core, root.join("node_modules/@test/core")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules")).unwrap();
+    lpm_linker::link_workspace_member(&root.join("node_modules"), "@test/core", &vendor_core)
+        .unwrap();
 
     let app_dir = root.join("packages/app");
     let core_dir = root.join("packages/core");
@@ -789,7 +789,7 @@ fn link_workspace_members_never_replaces_a_name_the_workspace_root_declares() {
         source_dir: core_dir.clone(),
         optional: false,
     }];
-    link_workspace_members(&app_dir, &members).unwrap();
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
 
     assert_eq!(
         std::fs::canonicalize(app_dir.join("node_modules/@test/core")).unwrap(),
@@ -803,7 +803,47 @@ fn link_workspace_members_never_replaces_a_name_the_workspace_root_declares() {
 }
 
 #[test]
-fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_declare() {
+fn link_workspace_members_links_a_root_declared_name_the_root_has_not_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/core", "packages/core"),
+        ],
+    );
+    let mut root_manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+    root_manifest["dependencies"] = serde_json::json!({ "@test/core": "workspace:*" });
+    std::fs::write(root.join("package.json"), root_manifest.to_string()).unwrap();
+    std::fs::create_dir_all(root.join(".lpm")).unwrap();
+    std::fs::write(root.join(".lpm/install-hash"), "recorded\n").unwrap();
+
+    let app_dir = root.join("packages/app");
+    let core_dir = root.join("packages/core");
+    let members = vec![WorkspaceMemberLink {
+        name: "@test/core".to_string(),
+        link_name: "@test/core".to_string(),
+        version: "0.0.0".to_string(),
+        package_dir: core_dir.clone(),
+        source_dir: core_dir.clone(),
+        optional: false,
+    }];
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
+
+    assert_eq!(
+        std::fs::canonicalize(root.join("node_modules/@test/core")).unwrap(),
+        core_dir.canonicalize().unwrap(),
+    );
+    assert!(
+        !root.join(".lpm/install-hash").exists(),
+        "a link added at the root marks the root's install stale",
+    );
+}
+
+#[test]
+fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_link() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_workspace_for_install_tests(
@@ -814,24 +854,28 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_de
             ("@test/icons", "packages/icons"),
             ("@test/tokens", "packages/tokens"),
             ("@test/extra", "packages/extra"),
+            ("@test/tooling", "packages/tooling"),
         ],
     );
     let ui_manifest = root.join("packages/ui/package.json");
     std::fs::write(
         &ui_manifest,
         serde_json::json!({
-        "name": "@test/ui",
-        "version": "0.0.0",
-        "dependencies": { "@test/tokens": "workspace:*" },
-        "peerDependencies": {
-            "@test/theme": "workspace:*",
-            "@test/icons": "^0.0.0",
-            "@test/tokens": "workspace:*",
-            "@test/extra": "workspace:*",
-            "@test/ui": "workspace:*",
-            "react": "^19.0.0"
-        },
-        "peerDependenciesMeta": { "@test/extra": { "optional": true } }
+            "name": "@test/ui",
+            "version": "0.0.0",
+            "dependencies": { "@test/tokens": "workspace:*" },
+            "devDependencies": { "@test/tooling": "workspace:*" },
+            "peerDependencies": {
+                "@test/theme": "workspace:*",
+                "@test/icons": "^0.0.0",
+                "@test/tokens": "workspace:*",
+                "@test/tooling": "workspace:*",
+                "@test/extra": "workspace:*",
+                "@test/gone": "workspace:*",
+                "@test/ui": "workspace:*",
+                "react": "^19.0.0"
+            },
+            "peerDependenciesMeta": { "@test/extra": { "optional": true } }
         })
         .to_string(),
     )
@@ -841,20 +885,34 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_de
         .unwrap()
         .unwrap();
     let all_members = super::super::workspace::all_workspace_members(Some(&workspace)).unwrap();
-
-    let mut links =
-        super::super::workspace::own_workspace_peer_links(&pkg, &workspace, &all_members).unwrap();
-    links.sort_by(|a, b| a.link_name.cmp(&b.link_name));
+    let link_names = |omit_policy| {
+        super::super::workspace::own_workspace_peer_links(
+            &pkg,
+            &workspace,
+            &all_members,
+            omit_policy,
+            true,
+        )
+        .into_iter()
+        .map(|link| link.link_name)
+        .collect::<Vec<_>>()
+    };
 
     assert_eq!(
-        links
-            .iter()
-            .map(|link| link.link_name.as_str())
-            .collect::<Vec<_>>(),
+        link_names(InstallOmitPolicy::default()),
         ["@test/icons", "@test/theme"],
-        "required peers naming members, by workspace: or a matching range; \
-         not a declared dependency, an optional peer, the project itself or a \
-         registry package",
+        "required peers naming members, by workspace: or a matching range; not a \
+         linked dependency, an optional peer, a missing member, the project itself \
+         or a registry package",
+    );
+    assert_eq!(
+        link_names(InstallOmitPolicy {
+            dev: true,
+            optional: false,
+        }),
+        ["@test/icons", "@test/theme", "@test/tooling"],
+        "a peer also declared as a devDependency is linked as a peer when dev \
+         dependencies are left out",
     );
 }
 

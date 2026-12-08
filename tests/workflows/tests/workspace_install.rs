@@ -3891,7 +3891,8 @@ async fn mount_peer_workspace(mock: &MockRegistry) -> TempProject {
   "name": "@fixture/library",
   "version": "1.0.0",
   "publishConfig": { "directory": "build" },
-  "peerDependencies": { "@fixture/core": "workspace:*" }
+  "peerDependencies": { "@fixture/core": "workspace:*" },
+  "devDependencies": { "@fixture/core": "workspace:*" }
 }"#,
     );
     project.write_file(
@@ -3992,6 +3993,10 @@ async fn workspace_members_resolve_their_own_workspace_peers_and_leave_the_root_
         ("replay, one target at a time", &["--recursive"][..]),
         ("replay, four targets at once", &["--recursive"][..]),
         ("offline replay", &["--recursive", "--offline"][..]),
+        (
+            "replay without dev dependencies",
+            &["--recursive", "--omit", "dev"][..],
+        ),
     ] {
         remove_installed_trees(&project, PEER_WORKSPACE_TARGETS);
         let concurrency = if label.contains("one target") {
@@ -4067,9 +4072,9 @@ async fn installs_without_the_root_link_members_at_the_root_but_never_over_the_r
     install("", &["--recursive"]);
     assert_eq!(node_require(&project, "", "@fixture/tokens"), "vendor");
 
-    // Without the root in the install, app's workspace dependency core is
-    // reached through its real path and finds its own tokens at the root;
-    // the root's own @fixture/tokens stays the root's.
+    // An install without the root links app's workspace dependencies at the
+    // root too, but never over a link the root has installed: the root's
+    // @fixture/tokens stays the vendored package.
     remove_installed_trees(&project, &["packages/core"]);
     install("packages/app", &["--force"]);
     assert_eq!(
@@ -4128,6 +4133,284 @@ async fn an_up_to_date_workspace_linked_under_the_earlier_layout_is_relinked_onc
     install();
     assert_peer_workspace_layout(&project, "after relinking an earlier layout");
     assert_eq!(node_require(&project, "", "@fixture/config"), "config");
+
+    let again = lpm_with_registry(&project, &mock.url())
+        .arg("install")
+        .arg("--recursive")
+        .arg("--json")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run recursive install");
+    assert_install_succeeded(&again, "recursive install after the relink should succeed");
+    let report: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    for target in report["targets"].as_array().unwrap() {
+        assert_eq!(
+            target["up_to_date"], true,
+            "the relink happens once: {target}"
+        );
+    }
+}
+
+fn write_members(project: &TempProject, members: &[(&str, &str, &str)]) {
+    for (dir, manifest, index) in members {
+        project.write_file(&format!("packages/{dir}/package.json"), manifest);
+        if !index.is_empty() {
+            project.write_file(&format!("packages/{dir}/index.js"), index);
+        }
+    }
+}
+
+fn install_in(project: &TempProject, mock: &MockRegistry, dir: &str, args: &[&str]) {
+    let output = lpm_with_registry(project, &mock.url())
+        .current_dir(project.path().join(dir))
+        .arg("install")
+        .args(args)
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install");
+    assert_install_succeeded(&output, &format!("install in {dir:?} with {args:?}"));
+}
+
+#[tokio::test]
+async fn a_member_only_install_links_a_member_the_root_declares_but_has_not_installed() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-declares-core",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": { "@fixture/core": "workspace:*" }
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "core",
+                r#"{ "name": "@fixture/core", "version": "1.0.0" }"#,
+                "module.exports = 'core';\n",
+            ),
+            (
+                "ui",
+                r#"{
+  "name": "@fixture/ui",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "build" },
+  "dependencies": { "@fixture/core": "workspace:*" }
+}"#,
+                "",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/ui": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+    project.write_file(
+        "packages/ui/build/index.js",
+        "module.exports = 'ui+' + require('@fixture/core');\n",
+    );
+
+    install_in(&project, &mock, "packages/app", &[]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/ui"),
+        "ui+core",
+        "ui's build finds core at the root, where the root installed nothing yet",
+    );
+}
+
+#[tokio::test]
+async fn an_own_workspace_peer_never_replaces_a_dependency_the_project_declares() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "peer-and-declared",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "vendor/tokens/package.json",
+        r#"{ "name": "@fixture/tokens", "version": "2.0.0" }"#,
+    );
+    project.write_file("vendor/tokens/index.js", "module.exports = 'vendor';\n");
+    write_members(
+        &project,
+        &[
+            (
+                "tokens",
+                r#"{ "name": "@fixture/tokens", "version": "1.0.0" }"#,
+                "module.exports = 'tokens';\n",
+            ),
+            (
+                "lib",
+                r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/tokens": "workspace:*" }
+}"#,
+                "module.exports = 'lib+' + require('@fixture/tokens');\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/tokens": "file:../../vendor/tokens" },
+  "peerDependencies": { "@fixture/lib": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "", &["--recursive"]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/tokens"),
+        "vendor",
+        "the app's declared tokens stays the vendored package",
+    );
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/lib"),
+        "lib+tokens"
+    );
+}
+
+#[tokio::test]
+async fn a_full_install_after_a_filtered_one_relinks_the_root() {
+    let mock = MockRegistry::start().await;
+    let project = mount_peer_workspace(&mock).await;
+    install_in(&project, &mock, "", &["--recursive"]);
+    install_in(
+        &project,
+        &mock,
+        "",
+        &["--recursive", "--filter", "@fixture/app", "--force"],
+    );
+    assert_ne!(
+        scope_entries(&project.path().join("node_modules/@fixture")),
+        ["config"],
+        "the filtered install links app's workspace dependencies at the root",
+    );
+
+    install_in(&project, &mock, "", &["--recursive"]);
+    assert_peer_workspace_layout(&project, "full install after a filtered one");
+}
+
+#[tokio::test]
+async fn a_recursive_install_links_workspace_peers_with_automatic_peers_off() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "peers-off",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "tokens",
+                r#"{ "name": "@fixture/tokens", "version": "1.0.0" }"#,
+                "module.exports = 'tokens';\n",
+            ),
+            (
+                "core",
+                r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/tokens": "workspace:*" },
+  "lpm": { "autoInstallPeers": false }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "", &["--recursive"]);
+    assert_eq!(
+        node_require(&project, "packages/core", "@fixture/tokens"),
+        "tokens"
+    );
+}
+
+#[tokio::test]
+async fn a_workspace_peer_naming_no_member_does_not_fail_the_install() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "missing-peer",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[(
+            "core",
+            r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/gone": "workspace:*" }
+}"#,
+            "",
+        )],
+    );
+
+    install_in(&project, &mock, "", &["--recursive"]);
+}
+
+#[tokio::test]
+async fn optional_workspace_peers_are_not_linked_through_a_dependency() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "optional-peer",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "lib",
+                r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/theme": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/theme": { "optional": true } }
+}"#,
+                "module.exports = 'lib';\n",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "packages/app", &[]);
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/lib"),
+        "lib"
+    );
 }
 
 fn remove_installed_trees(project: &TempProject, targets: &[&str]) {

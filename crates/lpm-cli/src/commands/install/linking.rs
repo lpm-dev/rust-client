@@ -643,6 +643,7 @@ pub(super) async fn run_link_and_finish(
     linker_mode: lpm_linker::LinkerMode,
     force: bool,
     workspace_member_deps: &[WorkspaceMemberLink],
+    own_workspace_peer_links: &[WorkspaceMemberLink],
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     omitted_patch_targets: &HashSet<(String, String)>,
     // same CLI-side policy override as
@@ -765,7 +766,8 @@ pub(super) async fn run_link_and_finish(
     // the regular linker run. Same rationale as the online path — see
     // `run_with_options`. Offline mode does not write a lockfile entry for
     // workspace members because they're never resolved through the registry.
-    let workspace_links_created = link_workspace_members(project_dir, workspace_member_deps)?;
+    let workspace_links_created =
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
     if workspace_links_created > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",

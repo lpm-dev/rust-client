@@ -3159,6 +3159,11 @@ fn recurse_local_source_deps_with_index(
                 }
             }
             DepKind::Workspace => {
+                // A missing optional peer isn't installed for any other
+                // package either.
+                if matches!(spec.role, SourceDepRole::Peer) && spec.optional {
+                    continue;
+                }
                 let matched_member = workspace_index.get_by_name(&spec.local_name);
                 let Some(matched_member) = matched_member else {
                     let mut available: Vec<&str> = workspace_index

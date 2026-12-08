@@ -1143,7 +1143,7 @@ fn check_install_state_with_paths(
         || !bin_shims_current(&cached_hash_file)
         || !store_keys_current(&cached_hash_file)
         || !install_script_rules_current(&cached_hash_file)
-        || !workspace_links_current(&cached_hash_file)
+        || !workspace_links_current(&cached_hash_file, project_dir)
     {
         return InstallState {
             up_to_date: false,
@@ -1205,19 +1205,27 @@ fn install_script_rules_current(install_hash: &str) -> bool {
         .any(|line| line.strip_prefix("r:") == Some(lpm_security::INSTALL_SCRIPT_RULES))
 }
 
-/// How a project links workspace members. Under layout 2 a project links
-/// its own workspace peers, and members never link into the workspace
-/// root's `node_modules`. A project linked under an earlier layout may lack
-/// its peers, or, at a workspace root, hold members' links, even over the
-/// root's own, so it is linked again once.
+/// How a project links workspace members. Under layout 2, in a recursive
+/// install a project links its own workspace peers, members leave the root's
+/// `node_modules` to the root when it installs too, and otherwise never
+/// replace a link the root installed under a name it declares. A workspace
+/// project linked under an earlier layout may lack its peers, or, at a
+/// workspace root, hold members' links, even over the root's own, so it is
+/// linked again once.
 pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "2";
 
 /// Whether the install recorded in `install_hash` linked workspace members
-/// under [`WORKSPACE_LINK_LAYOUT`].
-fn workspace_links_current(install_hash: &str) -> bool {
+/// under [`WORKSPACE_LINK_LAYOUT`]. A project outside any workspace links
+/// none, so any layout is current for it; only that case reads the
+/// manifests around `project_dir`.
+fn workspace_links_current(install_hash: &str, project_dir: &Path) -> bool {
     install_hash
         .lines()
         .any(|line| line.strip_prefix("w:") == Some(WORKSPACE_LINK_LAYOUT))
+        || !matches!(
+            crate::workspace_discovery_cache::discover_workspace(project_dir),
+            Ok(Some(_))
+        )
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -1936,7 +1944,7 @@ fn try_mtime_fast_path_with_cached_content(
     if !bin_shims_current(content)
         || !store_keys_current(content)
         || !install_script_rules_current(content)
-        || !workspace_links_current(content)
+        || !workspace_links_current(content, project_dir)
     {
         return None;
     }
@@ -3784,11 +3792,11 @@ mod tests {
     }
 
     #[test]
-    fn a_project_linked_under_an_earlier_workspace_link_layout_is_not_up_to_date() {
+    fn a_workspace_project_linked_under_an_earlier_workspace_link_layout_is_not_up_to_date() {
         let dir = TempDir::new().unwrap();
         let p = dir.path();
         let _home = scoped_home_for(p);
-        let pkg = r#"{"dependencies":{}}"#;
+        let pkg = r#"{"workspaces":["packages/*"],"dependencies":{}}"#;
         fs::write(p.join("package.json"), pkg).unwrap();
         fs::write(p.join("lpm.lock"), "").unwrap();
         fs::create_dir_all(p.join("node_modules")).unwrap();
@@ -3811,6 +3819,31 @@ mod tests {
             assert!(!check_install_state_with_content(p, pkg).up_to_date);
             assert!(!check_install_state(p).up_to_date);
         }
+    }
+
+    #[test]
+    fn a_project_outside_any_workspace_stays_up_to_date_across_the_workspace_link_layout() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        let _home = scoped_home_for(p);
+        let pkg = r#"{"dependencies":{}}"#;
+        fs::write(p.join("package.json"), pkg).unwrap();
+        fs::write(p.join("lpm.lock"), "").unwrap();
+        fs::create_dir_all(p.join("node_modules")).unwrap();
+        let hash = check_install_state_with_content(p, pkg).hash.unwrap();
+        write_install_hash(p, &hash, lpm_linker::LinkerMode::default()).unwrap();
+
+        let hash_file = p.join(".lpm").join("install-hash");
+        let written = fs::read_to_string(&hash_file).unwrap();
+        let earlier: String = written
+            .lines()
+            .filter(|line| !line.starts_with("w:"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&hash_file, earlier).unwrap();
+
+        assert!(check_install_state_with_content(p, pkg).up_to_date);
+        assert!(check_install_state(p).up_to_date);
     }
 
     #[test]

@@ -1049,13 +1049,7 @@ fn spawn_workspace_target_install(
                     None => install.await,
                 }
             };
-            let install = async {
-                if root_target_in_run && !is_root {
-                    super::workspace::with_root_target_owning_root_node_modules(install).await
-                } else {
-                    install.await
-                }
-            };
+            let install = super::workspace::as_recursive_target(root_target_in_run, install);
             let install = workspace_materialization::scope(materialization_coordinator, install);
             let install =
                 workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);

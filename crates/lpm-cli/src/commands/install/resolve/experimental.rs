@@ -299,6 +299,7 @@ pub(in crate::commands::install) async fn run(
     pre_resolved_install_pkgs: &[InstallPackage],
     pre_resolved_source_deps: &HashMap<String, Vec<SourceDep>>,
     workspace_member_deps: &[WorkspaceMemberLink],
+    own_workspace_peer_links: &[WorkspaceMemberLink],
     catalog_resolutions: super::super::lockfile::CatalogResolutions<'_>,
     current_patches: &HashMap<String, PatchedDependencyEntry>,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
@@ -727,7 +728,8 @@ pub(in crate::commands::install) async fn run(
     stage_timings.link_task_await_ms = link_outcome.task_await_ms;
     stage_timings.link_finalize_ms = link_outcome.finalize_ms;
     let mut link_result = link_outcome.result;
-    let workspace_links_created = link_workspace_members(project_dir, workspace_member_deps)?;
+    let workspace_links_created =
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
     if workspace_links_created > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",
