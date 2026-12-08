@@ -509,13 +509,19 @@ pub(super) fn vars_list(
     let env_label = env_name.unwrap_or("default");
 
     if json_output {
-        if reveal {
-            println!("{}", serde_json::to_string_pretty(&secrets).unwrap());
-        } else {
-            let masked: std::collections::HashMap<&str, &str> =
-                secrets.keys().map(|k| (k.as_str(), "••••••••")).collect();
-            println!("{}", serde_json::to_string_pretty(&masked).unwrap());
-        }
+        let mut entries: Vec<(&str, &str)> = secrets
+            .iter()
+            .map(|(key, value)| {
+                let shown = if reveal {
+                    value.as_str()
+                } else {
+                    "••••••••"
+                };
+                (key.as_str(), shown)
+            })
+            .collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        super::response::print_json_value(&env_list_json(env_label, &entries));
     } else if secrets.is_empty() {
         output::info(&format!("No secrets in vault ({env_label})"));
         println!("  Run {} to add one", "lpm env set KEY".cyan());
@@ -542,6 +548,28 @@ pub(super) fn vars_list(
         }
     }
     Ok(())
+}
+
+/// The listed values under `values`, and for scripts written before that
+/// envelope, each value under its own name too, unless the name is one of
+/// the envelope's fields.
+fn env_list_json(environment: &str, entries: &[(&str, &str)]) -> serde_json::Value {
+    const ENVELOPE: [&str; 4] = ["success", "environment", "count", "values"];
+    let values: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(key, shown)| ((*key).to_owned(), (*shown).into()))
+        .collect();
+    let mut object = serde_json::Map::with_capacity(ENVELOPE.len() + entries.len());
+    object.insert("success".to_owned(), true.into());
+    object.insert("environment".to_owned(), environment.into());
+    object.insert("count".to_owned(), entries.len().into());
+    object.insert("values".to_owned(), serde_json::Value::Object(values));
+    for (key, shown) in entries {
+        if !ENVELOPE.contains(key) {
+            object.insert((*key).to_owned(), (*shown).into());
+        }
+    }
+    serde_json::Value::Object(object)
 }
 
 #[cfg(test)]

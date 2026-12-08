@@ -298,6 +298,12 @@ fn env_trailing_json_applies_to_success_and_error_output() {
     let value = parse_json_stdout(&output, "env list --json");
     insta::assert_json_snapshot!(value, @r###"
     {
+      "success": true,
+      "environment": "default",
+      "count": 1,
+      "values": {
+        "GOOD": "••••••••"
+      },
       "GOOD": "••••••••"
     }
     "###);
@@ -395,8 +401,43 @@ fn env_dispatch_does_not_treat_a_global_flag_value_as_the_command() {
     );
     assert_eq!(
         parse_json_stdout(&output, "env list"),
-        serde_json::json!({})
+        serde_json::json!({
+            "success": true,
+            "environment": "default",
+            "count": 0,
+            "values": {}
+        })
     );
+}
+
+#[test]
+fn env_list_json_keeps_its_envelope_for_keys_named_like_its_fields() {
+    let project = TempProject::empty(r#"{"name":"env-list-json"}"#);
+    for pair in ["success=s3cret", "count=7", "API_TOKEN=token"] {
+        lpm(&project).args(["env", "set", pair]).assert().success();
+    }
+
+    let revealed = lpm(&project)
+        .args(["env", "list", "--json", "--reveal"])
+        .output()
+        .unwrap();
+    assert!(revealed.status.success());
+    let revealed = parse_json_stdout(&revealed, "env list --json --reveal");
+    // A key named like an envelope field is listed only under `values`;
+    // every other key also stays under its own name, as before.
+    insta::assert_json_snapshot!(revealed, @r###"
+    {
+      "success": true,
+      "environment": "default",
+      "count": 3,
+      "values": {
+        "API_TOKEN": "token",
+        "count": "7",
+        "success": "s3cret"
+      },
+      "API_TOKEN": "token"
+    }
+    "###);
 }
 
 #[test]
@@ -803,9 +844,6 @@ fn env_list_json_envelope_carries_keys() {
     let envelope: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("env list --json must be valid JSON: {e}\n---\n{stdout}"));
 
-    // Schema: a flat JSON object with key → masked-value or array.
-    // Strict shape varies per implementation; at minimum, the three keys
-    // we set must appear somewhere in the envelope.
     let s = envelope.to_string();
     for key in ["A", "B", "C"] {
         assert!(
@@ -4718,7 +4756,7 @@ fn env_import_refuses_a_key_that_is_not_a_valid_name_and_keeps_the_vault_readabl
     );
     let listed = parse_json_stdout(&list, "env list --json");
     assert_eq!(
-        listed,
+        listed["values"],
         serde_json::json!({"KEPT": "••••••••"}),
         "nothing from the refused file was written"
     );
