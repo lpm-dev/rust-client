@@ -709,6 +709,7 @@ struct WorkspaceSyncNoopState {
     bin_shim_format: String,
     graph_key_schema: String,
     install_script_rules: String,
+    workspace_link_layout: String,
     linker: String,
     integrity: String,
     store_version: String,
@@ -1006,6 +1007,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             bin_shim_format: lpm_linker::BIN_SHIM_FORMAT.to_string(),
             graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
+            workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: linker.as_str().to_string(),
             integrity: integrity.as_str().to_string(),
             store_version: store_version.to_string(),
@@ -1073,6 +1075,7 @@ pub(crate) fn try_workspace_up_to_date(
         || state.bin_shim_format != lpm_linker::BIN_SHIM_FORMAT
         || state.graph_key_schema != lpm_store::v2::GraphKey::SCHEMA_VERSION
         || state.install_script_rules != lpm_security::INSTALL_SCRIPT_RULES
+        || state.workspace_link_layout != crate::install_state::WORKSPACE_LINK_LAYOUT
         || state.targets.is_empty()
     {
         return Ok(None);

@@ -141,10 +141,9 @@ pub(super) fn reconcile_scoped_root_dir(
 }
 
 /// How old an atomic-write temporary in `node_modules` must be before the
-/// linker takes it for one its writer abandoned. Another linker writing the
-/// same directory, a workspace member's or another install's, replaces its
-/// links through such temporaries, and renames each into place within
-/// milliseconds.
+/// linker takes it for one its writer abandoned. Another install writing the
+/// same directory replaces its links through such temporaries, and renames
+/// each into place within milliseconds.
 const ABANDONED_TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn remove_abandoned_temporary(path: &Path) -> Result<(), LpmError> {

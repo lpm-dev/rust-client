@@ -645,6 +645,7 @@ pub(crate) async fn run_recursive_workspace_install(
                             Arc::clone(&shared_managed_policy),
                             Arc::clone(&socket_scope),
                             Arc::clone(&firewall_live_verdicts),
+                            root_target_index.is_some(),
                             &mut outcomes,
                         );
                     }
@@ -982,6 +983,7 @@ fn spawn_workspace_target_install(
     shared_managed_policy: Arc<crate::security_approval::ManagedPolicyCache>,
     socket_scope: Arc<super::socket_firewall::SocketScope>,
     firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
+    root_target_in_run: bool,
     outcomes: &mut [Option<WorkspaceInstallOutcome>],
 ) {
     outcomes[index] = Some(WorkspaceInstallOutcome {
@@ -1047,6 +1049,7 @@ fn spawn_workspace_target_install(
                     None => install.await,
                 }
             };
+            let install = super::workspace::as_recursive_target(root_target_in_run, install);
             let install = workspace_materialization::scope(materialization_coordinator, install);
             let install =
                 workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);
@@ -1180,13 +1183,17 @@ async fn run_workspace_target_install(
     ));
     let completion = match &capture {
         Some(capture) => {
-            crate::workspace_discovery_cache::scope(
+            let completion = crate::workspace_discovery_cache::scope(
                 Arc::clone(&scoped_workspace),
                 root_provider_fingerprint.as_ref().map(Arc::clone),
                 Arc::clone(&workspace_freshness_cache),
                 report_capture::scope(Arc::clone(capture), install),
             )
-            .await?
+            .await;
+            if completion.is_err() {
+                report_capture::print_unreported_warnings(capture);
+            }
+            completion?
         }
         None => {
             crate::workspace_discovery_cache::scope(
@@ -1912,6 +1919,7 @@ const TARGET_REPORT_FIELDS: &[&str] = &[
     "timing",
     "security",
     "audit_summary",
+    "warnings",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -1939,6 +1947,9 @@ fn emit_workspace_install_report(
                 if let Some(report) = &outcome.report {
                     for field in TARGET_REPORT_FIELDS {
                         if let Some(value) = report.get(field) {
+                            if *field == "warnings" && value.as_array().is_some_and(Vec::is_empty) {
+                                continue;
+                            }
                             target[*field] = if *field == "timing" {
                                 recursive_target_timing(value)
                             } else {

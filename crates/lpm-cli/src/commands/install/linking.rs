@@ -643,6 +643,7 @@ pub(super) async fn run_link_and_finish(
     linker_mode: lpm_linker::LinkerMode,
     force: bool,
     workspace_member_deps: &[WorkspaceMemberLink],
+    own_workspace_peers: &OwnWorkspacePeers,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     omitted_patch_targets: &HashSet<(String, String)>,
     // same CLI-side policy override as
@@ -765,11 +766,13 @@ pub(super) async fn run_link_and_finish(
     // the regular linker run. Same rationale as the online path — see
     // `run_with_options`. Offline mode does not write a lockfile entry for
     // workspace members because they're never resolved through the registry.
-    let workspace_links_created = link_workspace_members(project_dir, workspace_member_deps)?;
-    if workspace_links_created > 0 && !json_output {
+    let workspace_links =
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
+    workspace_links.report(pkg.name.as_deref(), project_dir, json_output);
+    if workspace_links.linked > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",
-            install_ui::bold(&workspace_links_created.to_string())
+            install_ui::bold(&workspace_links.linked.to_string())
         ));
     }
 
@@ -822,6 +825,9 @@ pub(super) async fn run_link_and_finish(
         )?
     {
         link_result.bin_linked = bin_linked;
+        // Refreshing the patched packages' links can relink the root
+        // symlinks the workspace links replaced.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
     }
     let baseline_index = store_version.uses_virtual_store().then(|| {
         build_materialized_baseline_index(
@@ -974,6 +980,9 @@ pub(super) async fn run_link_and_finish(
             store_version,
         )?;
         link_result.bin_linked = relinked_bins;
+        // The relink after the build reconciled node_modules, which drops
+        // the links made after linking.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
     }
 
     maybe_emit_post_auto_build_triage_pointer(

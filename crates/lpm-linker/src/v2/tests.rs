@@ -1942,9 +1942,8 @@ fn link_packages_v2_leaves_another_writer_s_temporaries_and_removes_abandoned_on
         &a_sri,
         &[("package.json", b"{\"name\":\"a\",\"version\":\"1.0.0\"}")],
     );
-    // A workspace member links into the root's node_modules while the root
-    // is linked, each link written as an atomic-write temporary and then
-    // renamed into place.
+    // Another install links into this node_modules while it is linked, each
+    // link written as an atomic-write temporary and then renamed into place.
     let in_flight = node_modules.join(".lpm-AAAAAAAAAAAAAAAA");
     let scoped_in_flight = node_modules.join("@scope").join(".lpm-BBBBBBBBBBBBBBBB");
     let abandoned = node_modules.join(".lpm-CCCCCCCCCCCCCCCC");

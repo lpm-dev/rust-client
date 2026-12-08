@@ -996,6 +996,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
     } else if let Some(report) = report {
         report_capture::emit_install_json(&report);
     }
+    report_capture::print_unreported_warnings(&capture);
     result
 }
 
@@ -1718,12 +1719,21 @@ async fn run_with_options_under_store_lock(
     let mut deps = manifest_deps.clone();
     validate_workspace_self_dependencies(&pkg, &mut deps)?;
 
-    let declared_deps = deps.clone();
+    let declared_deps = {
+        let mut declared = deps.clone();
+        for (name, range) in &pkg.peer_dependencies {
+            declared
+                .entry(name.clone())
+                .or_insert_with(|| range.clone());
+        }
+        declared
+    };
 
     let WorkspaceInstallContext {
         workspace,
         mut workspace_member_deps,
         direct_workspace_member_deps,
+        mut own_workspace_peers,
         all_workspace_members,
         mut catalog_resolutions,
     } = prepare_workspace_install_context(
@@ -1731,8 +1741,20 @@ async fn run_with_options_under_store_lock(
         &pkg,
         &mut deps,
         requested_v2_mode,
+        omit_policy,
         json_output,
     )?;
+    enforce_required_workspace_member_engines(
+        &mut own_workspace_peers.links,
+        dependency_engine_policy.as_ref(),
+    )?;
+    own_workspace_peers.add_root_fallback_dependencies(
+        project_dir,
+        workspace.as_deref(),
+        &all_workspace_members,
+        omit_policy,
+    );
+    own_workspace_peers.report_warnings(json_output);
     reject_remote_tarball_url_deps_with_policy_extensions(&policy_extension_configs, &deps)?;
 
     let direct_dependency_snapshot = deps.clone();
@@ -1865,6 +1887,8 @@ async fn run_with_options_under_store_lock(
             dependency_engine_policy: dependency_engine_policy.as_ref(),
             current_importer_snapshot: &current_importer_snapshot,
             warnings: &warnings,
+            project_name: pkg.name.as_deref(),
+            own_workspace_peers: &own_workspace_peers,
         })
         .await?;
         return Ok(InstallCompletion::confirmed());
@@ -1992,6 +2016,7 @@ async fn run_with_options_under_store_lock(
             npm_firewall_bypass: &npm_firewall_bypass,
             policy_extension_configs: &policy_extension_configs,
             workspace_member_deps: &mut workspace_member_deps,
+            own_workspace_peers: &own_workspace_peers,
             all_workspace_members: &all_workspace_members,
             v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
             start,
@@ -2227,7 +2252,12 @@ async fn run_with_options_under_store_lock(
         if omit_policy.optional {
             filter_optional_workspace_member_links(&mut workspace_member_deps);
         }
-        if !requested_v2_mode {
+        if requested_v2_mode {
+            skip_optional_workspace_members_with_rejected_engines(
+                &mut workspace_member_deps,
+                dependency_engine_policy.as_ref(),
+            )?;
+        } else {
             enforce_required_workspace_member_engines(
                 &mut workspace_member_deps,
                 dependency_engine_policy.as_ref(),
@@ -2277,6 +2307,7 @@ async fn run_with_options_under_store_lock(
             &spike_pre_resolved_install_pkgs,
             &spike_pre_resolved_source_deps,
             &workspace_member_deps,
+            &own_workspace_peers,
             lockfile::CatalogResolutions::new(
                 &catalog_resolutions,
                 dependency_catalog_resolution_count,
@@ -2737,11 +2768,13 @@ async fn run_with_options_under_store_lock(
     // install (they're not in `direct_names` because workspace members were
     // stripped from `deps` before resolution by `extract_workspace_protocol_deps`).
     // Re-creating them here every time keeps the layout consistent.
-    let workspace_links_created = link_workspace_members(project_dir, &workspace_member_deps)?;
-    if workspace_links_created > 0 && !json_output {
+    let workspace_links =
+        link_workspace_members(project_dir, &workspace_member_deps, &own_workspace_peers)?;
+    workspace_links.report(pkg.name.as_deref(), project_dir, json_output);
+    if workspace_links.linked > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",
-            install_ui::bold(&workspace_links_created.to_string())
+            install_ui::bold(&workspace_links.linked.to_string())
         ));
     }
 
@@ -2784,6 +2817,9 @@ async fn run_with_options_under_store_lock(
         )?
     {
         link_result.bin_linked = bin_linked;
+        // Refreshing the patched packages' links can relink the root
+        // symlinks the workspace links replaced.
+        link_workspace_members(project_dir, &workspace_member_deps, &own_workspace_peers)?;
     }
     drop(v2_plan);
     let baseline_index = store_version.uses_virtual_store().then(|| {
@@ -2835,8 +2871,16 @@ async fn run_with_options_under_store_lock(
         .unwrap_or("warn");
 
     if strict_deps != "loose" && !json_output {
-        let installed_names: std::collections::HashSet<String> =
-            packages.iter().map(|p| p.name.clone()).collect();
+        let installed_names: std::collections::HashSet<String> = packages
+            .iter()
+            .map(|p| p.name.clone())
+            .chain(
+                workspace_member_deps
+                    .iter()
+                    .chain(&own_workspace_peers.links)
+                    .map(|link| link.link_name.clone()),
+            )
+            .collect();
         let scanned_imports = crate::intelligence::scan_source_imports(project_dir);
 
         // Phantom dependency detection
@@ -3110,6 +3154,9 @@ async fn run_with_options_under_store_lock(
     drop(link_targets);
     if let Some(bin_linked) = bin_linked {
         link_result.bin_linked = bin_linked;
+        // The relink after the build reconciled node_modules, which drops
+        // the links made after linking.
+        link_workspace_members(project_dir, &workspace_member_deps, &own_workspace_peers)?;
     }
 
     // persist `.lpm/overrides-state.json`. Three
