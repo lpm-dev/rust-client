@@ -1735,7 +1735,7 @@ pub(crate) fn read_project_metadata_shared(
     }) {
         return result;
     }
-    lpm_lockfile::Lockfile::read_project_view(project_dir).map(Arc::new)
+    lpm_lockfile::Lockfile::read_project_metadata_view(project_dir).map(Arc::new)
 }
 
 fn lockfiles_equal_ignoring_version(

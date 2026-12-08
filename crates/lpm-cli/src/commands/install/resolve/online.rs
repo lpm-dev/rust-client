@@ -54,6 +54,7 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::commands::install) omit_policy: InstallOmitPolicy,
     pub(in crate::commands::install) root_optional_dependency_names: &'a HashSet<String>,
     pub(in crate::commands::install) production_dependency_names: &'a HashSet<String>,
+    pub(in crate::commands::install) required_peer_roots: &'a HashSet<String>,
     pub(in crate::commands::install) pubgrub_opt_out: bool,
     pub(in crate::commands::install) auto_install_peers: bool,
     pub(in crate::commands::install) resolver_policy: lpm_resolver::ResolverPolicy,
@@ -156,6 +157,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
+        required_peer_roots,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy,
@@ -243,18 +245,13 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         .as_ref()
         .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
 
-    let declared_dependencies = super::super::manifest_install_deps(pkg);
     merge_workspace_member_links(
         workspace_member_deps,
-        super::super::workspace::without_names_declared_elsewhere(
-            additional_workspace_links.into_iter().chain(
-                v2_workspace_root_pre_resolve
-                    .additional_workspace_links
-                    .iter()
-                    .cloned(),
-            ),
-            project_dir,
-            &declared_dependencies,
+        additional_workspace_links.into_iter().chain(
+            v2_workspace_root_pre_resolve
+                .additional_workspace_links
+                .iter()
+                .cloned(),
         ),
     );
     expand_workspace_member_deps_with_transitives(workspace_member_deps, all_workspace_members)?;
@@ -1012,7 +1009,19 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     dedupe_install_packages_by_identity(&mut packages)?;
 
-    let declared_dependencies = super::super::manifest_install_deps(pkg);
+    let declared_dependencies: HashSet<String> = pkg
+        .dependencies
+        .keys()
+        .chain(pkg.dev_dependencies.keys())
+        .chain(pkg.optional_dependencies.keys())
+        .chain(
+            v2_workspace_root_pre_resolve
+                .install_pkgs
+                .iter()
+                .flat_map(|package| package.root_link_names.iter().flatten()),
+        )
+        .cloned()
+        .collect();
     let workspace_root_peer_providers_fingerprint =
         workspace_resolution::reconcile_root_peer_providers(
             project_dir,
@@ -1041,9 +1050,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         filter_dev_packages(&mut packages, production_dependency_names);
     }
     if omit_policy.optional {
-        filter_optional_packages_for_install(
+        filter_optional_packages_keeping_peer_roots(
             &mut packages,
             root_optional_dependency_names,
+            required_peer_roots,
             &ambient_peer_installs_for_lockfile,
         );
     }

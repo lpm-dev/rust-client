@@ -1744,33 +1744,38 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         json_output,
     )?;
-    enforce_required_workspace_member_engines(
-        &mut own_workspace_peers.links,
-        dependency_engine_policy.as_ref(),
-    )?;
-    let mut _pending_peer_records = None;
-    if requested_v2_mode && !own_workspace_peers.links.is_empty() {
-        let locked_roots = (offline || frozen_lockfile_active).then(|| {
-            workspace_lockfile::read_project_metadata_shared(project_dir)
-                .map(|lockfile| lockfile.root_resolutions.keys().cloned().collect())
-                .unwrap_or_default()
-        });
-        let store_entries = own_workspace_peers.take_store_entries(
+    let mut required_peer_roots = HashSet::new();
+    if requested_v2_mode {
+        let entries = own_workspace_peers.take_store_entries(
+            project_dir,
             workspace.as_deref(),
-            &manifest_install_deps(&pkg),
-            locked_roots.as_ref(),
+            omit_policy,
+            offline || frozen_lockfile_active,
+            || workspace_lockfile::read_project_metadata_shared(project_dir).ok(),
+            &mut direct_workspace_member_deps,
         );
-        for peer in &store_entries {
+        for peer in &entries.added {
             production_dependency_names.insert(peer.link_name.clone());
             if peer.optional {
                 root_optional_dependency_names.insert(peer.link_name.clone());
             }
         }
-        direct_workspace_member_deps.extend(store_entries);
-        if own_workspace_peers.records_pending {
-            _pending_peer_records = Some(workspace::PendingPeerRecords::new(project_dir));
-        }
+        production_dependency_names.extend(entries.kept_dev);
+        required_peer_roots.extend(entries.kept_optional);
     }
+    if omit_policy.optional {
+        let workspace::OwnWorkspacePeers {
+            links, unrecorded, ..
+        } = &mut own_workspace_peers;
+        links.retain(|peer| !peer.optional);
+        unrecorded.retain(|(name, _)| links.iter().any(|peer| peer.link_name == *name));
+    }
+    enforce_required_workspace_member_engines(
+        &mut own_workspace_peers.links,
+        dependency_engine_policy.as_ref(),
+    )?;
+    let _pending_peer_records = (!own_workspace_peers.unrecorded.is_empty())
+        .then(|| workspace::PendingPeerRecords::new(project_dir));
     own_workspace_peers.add_root_fallback_dependencies(
         project_dir,
         workspace.as_deref(),
@@ -2026,6 +2031,7 @@ async fn run_with_options_under_store_lock(
             omit_policy,
             root_optional_dependency_names: &root_optional_dependency_names,
             production_dependency_names: &production_dependency_names,
+            required_peer_roots: &required_peer_roots,
             store_version,
             object_integrity_policy,
             security_analysis_policy,
@@ -2083,6 +2089,7 @@ async fn run_with_options_under_store_lock(
         overrides_changed: override_drift.changed(),
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
+        lockfile_lacks_own_peers: own_workspace_peers.lockfile_lacks_peers,
         is_add_invocation,
         auto_install_peers,
         json_output,
@@ -2262,18 +2269,13 @@ async fn run_with_options_under_store_lock(
         )
         .await?;
 
-        let declared_dependencies = manifest_install_deps(&pkg);
         merge_workspace_member_links(
             &mut workspace_member_deps,
-            workspace::without_names_declared_elsewhere(
-                additional_workspace_links.into_iter().chain(
-                    v2_workspace_root_pre_resolve
-                        .additional_workspace_links
-                        .iter()
-                        .cloned(),
-                ),
-                project_dir,
-                &declared_dependencies,
+            additional_workspace_links.into_iter().chain(
+                v2_workspace_root_pre_resolve
+                    .additional_workspace_links
+                    .iter()
+                    .cloned(),
             ),
         );
         expand_workspace_member_deps_with_transitives(
@@ -2400,6 +2402,7 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
+        required_peer_roots: &required_peer_roots,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy: resolver_policy.clone(),
@@ -2599,7 +2602,6 @@ async fn run_with_options_under_store_lock(
         &mut workspace_member_deps,
         &all_workspace_members,
         &direct_workspace_member_deps,
-        &manifest_install_deps(&pkg),
     );
 
     if verify_registry_signatures {

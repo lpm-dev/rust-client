@@ -329,6 +329,46 @@ fn optional_filter_removes_optional_only_roots_and_descendants() {
 }
 
 #[test]
+fn optional_filter_keeps_the_member_a_required_own_peer_declares_optional() {
+    let registry_source = "registry+https://registry.npmjs.org";
+    let fixture = || {
+        let mut provider =
+            filter_fixture_package("provider", "directory+../provider", Some("provider"), true);
+        provider
+            .dependencies
+            .push(("leaf".to_string(), "1.0.0".to_string()));
+        let leaf = filter_fixture_package("leaf", registry_source, None, true);
+        vec![provider, leaf]
+    };
+    let optional_roots = HashSet::from(["provider".to_string()]);
+
+    let mut packages = fixture();
+    filter_optional_packages_keeping_peer_roots(
+        &mut packages,
+        &optional_roots,
+        &HashSet::from(["provider".to_string()]),
+        &[],
+    );
+    assert_eq!(
+        packages
+            .iter()
+            .map(|package| (package.name.as_str(), package.root_link_names.is_some()))
+            .collect::<Vec<_>>(),
+        [("provider", true), ("leaf", false)],
+        "the peer keeps the member and what it requires"
+    );
+
+    let mut packages = fixture();
+    filter_optional_packages_keeping_peer_roots(
+        &mut packages,
+        &optional_roots,
+        &HashSet::new(),
+        &[],
+    );
+    assert!(packages.is_empty(), "without the peer it is optional");
+}
+
+#[test]
 fn optional_filter_removes_transitive_optional_package_without_optional_root() {
     let registry_source = "registry+https://registry.npmjs.org";
     let mut required = filter_fixture_package("required", registry_source, Some("required"), false);

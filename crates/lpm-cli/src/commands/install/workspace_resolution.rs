@@ -1104,8 +1104,9 @@ pub(super) fn finish_resolution() {
 pub(super) struct MemberPeerIssues<'a> {
     pub(super) warnings: &'a mut Vec<PeerWarning>,
     pub(super) conflicts: &'a mut Vec<lpm_resolver::PeerConflictReport>,
-    /// The member's own manifest dependencies, by local name.
-    pub(super) declared: &'a HashMap<String, String>,
+    /// The names the member's own manifest declares as dependencies, and its
+    /// own workspace peers installed from the store.
+    pub(super) declared: &'a HashSet<String>,
 }
 
 pub(super) async fn reconcile_root_peer_providers(
@@ -1159,7 +1160,7 @@ pub(super) async fn reconcile_root_peer_providers(
 pub(super) fn reconcile_ambient_peer_roots(
     packages: &mut [InstallPackage],
     ambient_peer_installs: &mut Vec<String>,
-    manifest_dependencies: &HashMap<String, String>,
+    manifest_dependencies: &HashSet<String>,
 ) -> Result<(), LpmError> {
     let manifest_root_instances = packages
         .iter()
@@ -1167,7 +1168,7 @@ pub(super) fn reconcile_ambient_peer_roots(
             package.root_link_names.as_ref().is_some_and(|names| {
                 names
                     .iter()
-                    .any(|name| manifest_dependencies.contains_key(name))
+                    .any(|name| manifest_dependencies.contains(name))
             })
         })
         .filter_map(|package| package.instance_id)
@@ -1178,7 +1179,7 @@ pub(super) fn reconcile_ambient_peer_roots(
                 continue;
             };
             if manifest_root_instances.contains(target)
-                && !manifest_dependencies.contains_key(&peer.target_name)
+                && !manifest_dependencies.contains(&peer.target_name)
             {
                 ambient_peer_installs.push(peer.target_name.clone());
             }
@@ -1189,7 +1190,7 @@ pub(super) fn reconcile_ambient_peer_roots(
         .iter()
         .filter_map(|package| package.root_link_names.as_ref())
         .flatten()
-        .filter(|name| manifest_dependencies.contains_key(*name))
+        .filter(|name| manifest_dependencies.contains(*name))
         .map(String::as_str)
         .collect::<HashSet<_>>();
     ambient_peer_installs.retain(|name| !declared_root_links.contains(name.as_str()));
@@ -1320,9 +1321,9 @@ fn bound_to_own_declaration(
     packages: &[InstallPackage],
     consumer: &InstallPackage,
     warning: &PeerWarning,
-    declared: &HashMap<String, String>,
+    declared: &HashSet<String>,
 ) -> bool {
-    if !declared.contains_key(&warning.peer) {
+    if !declared.contains(&warning.peer) {
         return false;
     }
     let linked_as_the_peer = |package: &InstallPackage| {
@@ -1523,7 +1524,7 @@ impl RootProviderSnapshot {
         project_dir: &Path,
         packages: &mut Vec<InstallPackage>,
         warning: &PeerWarning,
-        declared: &HashMap<String, String>,
+        declared: &HashSet<String>,
     ) -> bool {
         super::ensure_install_package_instance_ids(packages);
         let Ok(range) = lpm_resolver::NpmRange::parse(&warning.required_range) else {
@@ -2543,7 +2544,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -2640,7 +2641,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
         assert!(warnings.is_empty());
@@ -2733,7 +2734,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -2800,7 +2801,7 @@ mod tests {
         reconcile_ambient_peer_roots(
             &mut packages,
             &mut ambient,
-            &HashMap::from([("workspace-lib".to_string(), "workspace:*".to_string())]),
+            &HashSet::from(["workspace-lib".to_string()]),
         )
         .expect("reconcile declared workspace provider");
 
@@ -2843,7 +2844,7 @@ mod tests {
         reconcile_ambient_peer_roots(
             &mut packages,
             &mut ambient,
-            &HashMap::from([("react-17".to_string(), "npm:react@17".to_string())]),
+            &HashSet::from(["react-17".to_string()]),
         )
         .expect("reconcile canonical peer beside manifest alias");
 
@@ -3009,7 +3010,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -3069,7 +3070,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -3132,7 +3133,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
         assert_eq!(warnings.len(), 1);

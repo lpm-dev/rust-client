@@ -63,6 +63,9 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) overrides_changed: bool,
     pub(super) workspace_root_provider_state_changed: bool,
     pub(super) importer_snapshot_changed: bool,
+    /// The lockfile lacks an own workspace peer the install puts in the
+    /// store (see [`OwnWorkspacePeers::lockfile_lacks_peers`]).
+    pub(super) lockfile_lacks_own_peers: bool,
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) json_output: bool,
@@ -122,6 +125,7 @@ pub(super) fn select_lockfile_install_plan(
         || input.overrides_changed
         || input.workspace_root_provider_state_changed
         || input.importer_snapshot_changed
+        || input.lockfile_lacks_own_peers
         || input.is_add_invocation
     {
         return Ok(None);
@@ -1138,6 +1142,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) omit_policy: InstallOmitPolicy,
     pub(super) root_optional_dependency_names: &'a HashSet<String>,
     pub(super) production_dependency_names: &'a HashSet<String>,
+    pub(super) required_peer_roots: &'a HashSet<String>,
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
@@ -1196,6 +1201,7 @@ pub(super) async fn run_offline_install_phase(
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
+        required_peer_roots,
         store_version,
         object_integrity_policy,
         security_analysis_policy,
@@ -1350,9 +1356,10 @@ pub(super) async fn run_offline_install_phase(
         filter_dev_packages(&mut locked, production_dependency_names);
     }
     if omit_policy.optional {
-        filter_optional_packages_for_install(
+        filter_optional_packages_keeping_peer_roots(
             &mut locked,
             root_optional_dependency_names,
+            required_peer_roots,
             &ambient_peer_installs,
         );
     }
@@ -1420,17 +1427,12 @@ pub(super) async fn run_offline_install_phase(
         )));
     }
 
-    let declared_dependencies = super::manifest_install_deps(pkg);
     merge_workspace_member_links(
         workspace_member_deps,
-        super::workspace::without_names_declared_elsewhere(
-            v2_workspace_root_pre_resolve
-                .additional_workspace_links
-                .iter()
-                .cloned(),
-            project_dir,
-            &declared_dependencies,
-        ),
+        v2_workspace_root_pre_resolve
+            .additional_workspace_links
+            .iter()
+            .cloned(),
     );
     expand_workspace_member_deps_with_transitives(workspace_member_deps, all_workspace_members)?;
     if omit_policy.optional {
@@ -2794,6 +2796,74 @@ pub(super) fn filter_optional_packages(
     optional_roots: &HashSet<String>,
 ) -> usize {
     filter_optional_packages_for_install(packages, optional_roots, &[])
+}
+
+/// [`filter_optional_packages_for_install`], keeping the members the
+/// project's required own workspace peers keep although the project also
+/// declares them as optional dependencies (see
+/// [`super::workspace::PeerStoreEntries::kept_optional`]).
+pub(super) fn filter_optional_packages_keeping_peer_roots(
+    packages: &mut Vec<InstallPackage>,
+    optional_roots: &HashSet<String>,
+    required_peer_roots: &HashSet<String>,
+    ambient_peer_installs: &[String],
+) -> usize {
+    if required_peer_roots.is_empty() {
+        return filter_optional_packages_for_install(
+            packages,
+            optional_roots,
+            ambient_peer_installs,
+        );
+    }
+    // Kept as a required peer keeps an optional provider: with everything it
+    // requires.
+    let traversal = PackageTraversalIndex::new(packages);
+    let mut required = vec![false; packages.len()];
+    let mut queue: VecDeque<usize> = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| {
+            package
+                .root_link_names
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|name| required_peer_roots.contains(name)))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    while let Some(index) = queue.pop_front() {
+        if std::mem::replace(&mut required[index], true) {
+            continue;
+        }
+        let package = &packages[index];
+        queue.extend(
+            package
+                .dependencies
+                .iter()
+                .filter_map(|(local_name, version)| {
+                    traversal.dependency(package, local_name, version)
+                }),
+        );
+        queue.extend(
+            package
+                .peers
+                .iter()
+                .filter(|peer| !peer.optional)
+                .filter_map(|peer| traversal.peer(package, peer)),
+        );
+    }
+    drop(traversal);
+    for (package, _) in packages
+        .iter_mut()
+        .zip(&required)
+        .filter(|(_, required)| **required)
+    {
+        package.optional = false;
+    }
+    let optional_roots = optional_roots
+        .difference(required_peer_roots)
+        .cloned()
+        .collect();
+    filter_optional_packages_for_install(packages, &optional_roots, ambient_peer_installs)
 }
 
 pub(super) fn filter_optional_packages_for_install(

@@ -33,6 +33,10 @@ pub(super) fn write_post_install_hash_with_proof(
     release_age_policy_key: Option<&str>,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
 ) {
+    if super::workspace::withhold_install_record(project_dir) {
+        workspace_lockfile::release_active_projection_content();
+        return;
+    }
     let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
     let dependency_engine_key = dependency_engine_policy.freshness_key(&lock.content);
     let node_runtime_fingerprint = match dependency_engine_key.as_str() {

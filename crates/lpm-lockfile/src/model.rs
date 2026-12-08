@@ -2335,8 +2335,15 @@ impl Lockfile {
                 .collect::<HashSet<_>>()
         });
         // An importer's own workspace peer installed from the store is a root
-        // too, though no dependency declares it.
+        // too, though no dependency declares it: only the member's own
+        // directory under the member's name, so a peer name can't make any
+        // other row reachable.
         let peer_roots = importer_snapshot.map(|snapshot| &snapshot.peer_dependencies);
+        let is_own_workspace_peer = |local_name: &str, target: &LockedPackage| {
+            target.name == local_name
+                && peer_roots.is_some_and(|peers| peers.contains_key(local_name))
+                && matches!(target.source_ref(), Some(Ok(SourceRef::Directory(_))))
+        };
         if !ambient_peer_installs.is_empty() && declared_roots.is_none() {
             return Err(LockfileError::Deserialize(format!(
                 "ambient peer roots{importer_context} require an importer snapshot"
@@ -2370,7 +2377,7 @@ impl Lockfile {
             if (declared_roots
                 .as_ref()
                 .is_none_or(|declared| declared.contains(local_name.as_str()))
-                || peer_roots.is_some_and(|peers| peers.contains_key(local_name)))
+                || is_own_workspace_peer(local_name, target))
                 && !ambient_roots.contains(local_name.as_str())
             {
                 pending.push(target_id);

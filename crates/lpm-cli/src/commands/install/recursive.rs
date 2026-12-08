@@ -1585,9 +1585,22 @@ fn workspace_targets_are_lockfile_replay_ready(
     let Ok(root_route_table) = RouteTable::from_env_and_filesystem(&workspace.root) else {
         return false;
     };
+    let own_peer_members = if lpm_store::StoreVersion::from_env().uses_virtual_store()
+        && packages_by_path
+            .values()
+            .any(|package| !package.peer_dependencies.is_empty())
+    {
+        let Ok(members) = super::workspace::all_workspace_members(Some(workspace)) else {
+            return false;
+        };
+        members
+    } else {
+        Vec::new()
+    };
     let context = ReplayReadinessContext {
         client,
         workspace,
+        own_peer_members: &own_peer_members,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table: &root_route_table,
@@ -1609,6 +1622,10 @@ fn workspace_targets_are_lockfile_replay_ready(
 struct ReplayReadinessContext<'a> {
     client: &'a RegistryClient,
     workspace: &'a lpm_workspace::Workspace,
+    /// The workspace's members when a virtual-store install could install a
+    /// target's own workspace peers from the store, which the target's
+    /// lockfile must then record.
+    own_peer_members: &'a [super::workspace::WorkspaceMemberLink],
     global_auto_install_peers: Option<bool>,
     root_provider_fingerprint: Option<&'a str>,
     root_route_table: &'a RouteTable,
@@ -1638,6 +1655,7 @@ fn target_lockfile_is_replay_ready(
     let ReplayReadinessContext {
         client,
         workspace,
+        own_peer_members,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table,
@@ -1707,6 +1725,20 @@ fn target_lockfile_is_replay_ready(
     }
     if lockfile.importers.get(".") != Some(&current_importer) {
         return false;
+    }
+    if !own_peer_members.is_empty() && !package.peer_dependencies.is_empty() {
+        let (peers, _) = super::workspace::own_workspace_peer_links(
+            package,
+            workspace,
+            own_peer_members,
+            InstallOmitPolicy::default(),
+        );
+        if peers.iter().any(|peer| {
+            !peer.needs_publish_projection_link()
+                && !super::workspace::lockfile_records_own_peer(lockfile, project_dir, peer)
+        }) {
+            return false;
+        }
     }
     let dependency_catalog_resolution_count = overrides.dependency_catalog_resolution_count;
 
@@ -2773,6 +2805,7 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
+                own_peer_members: &[],
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -2803,6 +2836,7 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
+                own_peer_members: &[],
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -2842,6 +2876,7 @@ mod tests {
                 ReplayReadinessContext {
                     client,
                     workspace: &workspace,
+                    own_peer_members: &[],
                     global_auto_install_peers: None,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,
@@ -2885,6 +2920,7 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
+                own_peer_members: &[],
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
