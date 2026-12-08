@@ -1106,7 +1106,7 @@ pub(super) struct MemberPeerIssues<'a> {
     pub(super) conflicts: &'a mut Vec<lpm_resolver::PeerConflictReport>,
     /// The names the member's own manifest declares as dependencies, and its
     /// own workspace peers installed from the store.
-    pub(super) declared: &'a HashSet<String>,
+    pub(super) declared: &'a HashSet<&'a str>,
 }
 
 pub(super) async fn reconcile_root_peer_providers(
@@ -1160,15 +1160,25 @@ pub(super) async fn reconcile_root_peer_providers(
 pub(super) fn reconcile_ambient_peer_roots(
     packages: &mut [InstallPackage],
     ambient_peer_installs: &mut Vec<String>,
-    manifest_dependencies: &HashSet<String>,
+    manifest_dependencies: &HashSet<&str>,
 ) -> Result<(), LpmError> {
+    // A dependency's automatic peer never holds a name the project declares
+    // or links from a workspace member: that root is the project's own.
+    for package in packages.iter_mut().filter(|package| !package.is_direct) {
+        if let Some(names) = &mut package.root_link_names {
+            names.retain(|name| !manifest_dependencies.contains(name.as_str()));
+            if names.is_empty() {
+                package.root_link_names = None;
+            }
+        }
+    }
     let manifest_root_instances = packages
         .iter()
         .filter(|package| {
             package.root_link_names.as_ref().is_some_and(|names| {
                 names
                     .iter()
-                    .any(|name| manifest_dependencies.contains(name))
+                    .any(|name| manifest_dependencies.contains(name.as_str()))
             })
         })
         .filter_map(|package| package.instance_id)
@@ -1179,7 +1189,7 @@ pub(super) fn reconcile_ambient_peer_roots(
                 continue;
             };
             if manifest_root_instances.contains(target)
-                && !manifest_dependencies.contains(&peer.target_name)
+                && !manifest_dependencies.contains(peer.target_name.as_str())
             {
                 ambient_peer_installs.push(peer.target_name.clone());
             }
@@ -1190,7 +1200,7 @@ pub(super) fn reconcile_ambient_peer_roots(
         .iter()
         .filter_map(|package| package.root_link_names.as_ref())
         .flatten()
-        .filter(|name| manifest_dependencies.contains(*name))
+        .filter(|name| manifest_dependencies.contains(name.as_str()))
         .map(String::as_str)
         .collect::<HashSet<_>>();
     ambient_peer_installs.retain(|name| !declared_root_links.contains(name.as_str()));
@@ -1321,9 +1331,9 @@ fn bound_to_own_declaration(
     packages: &[InstallPackage],
     consumer: &InstallPackage,
     warning: &PeerWarning,
-    declared: &HashSet<String>,
+    declared: &HashSet<&str>,
 ) -> bool {
-    if !declared.contains(&warning.peer) {
+    if !declared.contains(warning.peer.as_str()) {
         return false;
     }
     let linked_as_the_peer = |package: &InstallPackage| {
@@ -1524,7 +1534,7 @@ impl RootProviderSnapshot {
         project_dir: &Path,
         packages: &mut Vec<InstallPackage>,
         warning: &PeerWarning,
-        declared: &HashSet<String>,
+        declared: &HashSet<&str>,
     ) -> bool {
         super::ensure_install_package_instance_ids(packages);
         let Ok(range) = lpm_resolver::NpmRange::parse(&warning.required_range) else {
@@ -2801,7 +2811,7 @@ mod tests {
         reconcile_ambient_peer_roots(
             &mut packages,
             &mut ambient,
-            &HashSet::from(["workspace-lib".to_string()]),
+            &HashSet::from(["workspace-lib"]),
         )
         .expect("reconcile declared workspace provider");
 
@@ -2841,12 +2851,8 @@ mod tests {
         let mut packages = vec![consumer, provider];
         let mut ambient = Vec::new();
 
-        reconcile_ambient_peer_roots(
-            &mut packages,
-            &mut ambient,
-            &HashSet::from(["react-17".to_string()]),
-        )
-        .expect("reconcile canonical peer beside manifest alias");
+        reconcile_ambient_peer_roots(&mut packages, &mut ambient, &HashSet::from(["react-17"]))
+            .expect("reconcile canonical peer beside manifest alias");
 
         let provider = packages
             .iter()

@@ -1768,10 +1768,16 @@ fn a_declared_name_holds_only_against_another_member() {
     let pkg = package_json(serde_json::json!({
         "name": "app",
         "version": "1.0.0",
-        "dependencies": { "a": "workspace:*", "c": "file:../../vendor/c" },
+        "dependencies": {
+            "a": "workspace:*",
+            "c": "file:../../vendor/c",
+            "e": "file:packages/e",
+            "f": "link:packages/f/dist"
+        },
         "devDependencies": { "b": "^1.0.0" },
     }));
     let declared = super::super::workspace::DeclaredNames::new(
+        dir.path(),
         &pkg,
         &[
             member_link("a", &member_dir("a")),
@@ -1793,4 +1799,15 @@ fn a_declared_name_holds_only_against_another_member() {
         "a name declared for a package outside the workspace"
     );
     assert!(!declared.hold_against(&member_link("d", &member_dir("d"))));
+    assert!(
+        !declared.hold_against(&member_link("e", &member_dir("e"))),
+        "a file: declaration of the member's directory"
+    );
+    assert!(
+        !declared.hold_against(&WorkspaceMemberLink {
+            source_dir: member_dir("f").join("dist"),
+            ..member_link("f", &member_dir("f"))
+        }),
+        "a link: declaration of the member's publish directory"
+    );
 }

@@ -1662,9 +1662,7 @@ impl Lockfile {
             || self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == ".")
         {
             if importer == "." {
-                let mut projected = self.clone();
-                projected.packages.clear();
-                return Ok(projected);
+                return Ok(self.without_packages());
             }
             return Err(LockfileError::Deserialize(format!(
                 "lockfile has no workspace importer {importer:?}"
@@ -1676,6 +1674,34 @@ impl Lockfile {
             LockfileError::Deserialize(format!("lockfile has no workspace importer {importer:?}"))
         })?;
         Ok(self.project_importer_metadata_from_snapshot(snapshot))
+    }
+
+    /// This lockfile without its package rows, copying none of them.
+    fn without_packages(&self) -> Self {
+        let Self {
+            metadata,
+            importers,
+            patches,
+            catalogs,
+            provenance,
+            packages: _,
+            workspace_packages: _,
+            root_aliases,
+            root_resolutions,
+            ambient_peer_installs,
+        } = self;
+        Self {
+            metadata: metadata.clone(),
+            importers: importers.clone(),
+            patches: patches.clone(),
+            catalogs: catalogs.clone(),
+            provenance: provenance.clone(),
+            packages: Vec::new(),
+            workspace_packages: BTreeMap::new(),
+            root_aliases: root_aliases.clone(),
+            root_resolutions: root_resolutions.clone(),
+            ambient_peer_installs: ambient_peer_installs.clone(),
+        }
     }
 
     fn project_importer_metadata_from_snapshot(&self, snapshot: &ImporterSnapshot) -> Self {

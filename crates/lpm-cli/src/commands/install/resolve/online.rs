@@ -54,7 +54,7 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::commands::install) omit_policy: InstallOmitPolicy,
     pub(in crate::commands::install) root_optional_dependency_names: &'a HashSet<String>,
     pub(in crate::commands::install) production_dependency_names: &'a HashSet<String>,
-    pub(in crate::commands::install) required_peer_roots: &'a HashSet<String>,
+    pub(in crate::commands::install) kept_peer_roots: &'a super::super::workspace::KeptPeerRoots,
     pub(in crate::commands::install) pubgrub_opt_out: bool,
     pub(in crate::commands::install) auto_install_peers: bool,
     pub(in crate::commands::install) resolver_policy: lpm_resolver::ResolverPolicy,
@@ -157,7 +157,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
-        required_peer_roots,
+        kept_peer_roots,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy,
@@ -1009,7 +1009,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     dedupe_install_packages_by_identity(&mut packages)?;
 
-    let declared_dependencies: HashSet<String> = pkg
+    let declared_dependencies: HashSet<&str> = pkg
         .dependencies
         .keys()
         .chain(pkg.dev_dependencies.keys())
@@ -1020,7 +1020,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 .iter()
                 .flat_map(|package| package.root_link_names.iter().flatten()),
         )
-        .cloned()
+        .map(String::as_str)
         .collect();
     let workspace_root_peer_providers_fingerprint =
         workspace_resolution::reconcile_root_peer_providers(
@@ -1046,17 +1046,16 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     // that platform, optional, dev, or engine filtering may drop.
     let packages_for_lockfile =
         (!used_lockfile || needs_packages_for_lockfile).then(|| packages.clone());
-    if omit_policy.dev {
-        filter_dev_packages(&mut packages, production_dependency_names);
-    }
-    if omit_policy.optional {
-        filter_optional_packages_keeping_peer_roots(
-            &mut packages,
-            root_optional_dependency_names,
-            required_peer_roots,
-            &ambient_peer_installs_for_lockfile,
-        );
-    }
+    filter_omitted_packages(
+        &mut packages,
+        omit_policy,
+        OmittedRoots {
+            production: production_dependency_names,
+            optional: root_optional_dependency_names,
+            kept_by_peers: kept_peer_roots,
+        },
+        &ambient_peer_installs_for_lockfile,
+    );
     if strict_integrity {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
     }

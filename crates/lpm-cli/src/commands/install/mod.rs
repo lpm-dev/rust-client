@@ -1744,14 +1744,33 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         json_output,
     )?;
-    let mut required_peer_roots = HashSet::new();
+    for member in workspace_member_deps
+        .iter()
+        .filter(|member| !member.optional)
+    {
+        root_optional_dependency_names.remove(&member.link_name);
+    }
+    let peer_lockfile = (!pkg.peer_dependencies.is_empty())
+        .then(|| workspace_lockfile::read_project_metadata_shared(project_dir).ok())
+        .flatten();
+    if let Some(name) = peer_lockfile.as_deref().and_then(|lockfile| {
+        workspace::stray_peer_root(lockfile, project_dir, &pkg, &own_workspace_peers.links)
+    }) {
+        if offline || frozen_lockfile_active {
+            return Err(LpmError::Lockfile(format!(
+                "lpm.lock records a root for peer {name}, which this project's manifest doesn't install. Run `lpm install` to update lpm.lock."
+            )));
+        }
+        own_workspace_peers.lockfile_lacks_peers = true;
+    }
+    let mut kept_peer_roots = workspace::KeptPeerRoots::default();
     if requested_v2_mode {
         let entries = own_workspace_peers.take_store_entries(
             project_dir,
             workspace.as_deref(),
             omit_policy,
             offline || frozen_lockfile_active,
-            || workspace_lockfile::read_project_metadata_shared(project_dir).ok(),
+            peer_lockfile.as_deref(),
             &mut direct_workspace_member_deps,
         );
         for peer in &entries.added {
@@ -1760,22 +1779,22 @@ async fn run_with_options_under_store_lock(
                 root_optional_dependency_names.insert(peer.link_name.clone());
             }
         }
-        production_dependency_names.extend(entries.kept_dev);
-        required_peer_roots.extend(entries.kept_optional);
+        for (name, optional) in entries.kept_dev {
+            production_dependency_names.insert(name.clone());
+            if optional {
+                kept_peer_roots.optional.insert(name);
+            }
+        }
     }
+    let _pending_peer_records = (!own_workspace_peers.unrecorded.is_empty())
+        .then(|| workspace::PendingPeerRecords::new(project_dir));
     if omit_policy.optional {
-        let workspace::OwnWorkspacePeers {
-            links, unrecorded, ..
-        } = &mut own_workspace_peers;
-        links.retain(|peer| !peer.optional);
-        unrecorded.retain(|(name, _)| links.iter().any(|peer| peer.link_name == *name));
+        own_workspace_peers.links.retain(|peer| !peer.optional);
     }
     enforce_required_workspace_member_engines(
         &mut own_workspace_peers.links,
         dependency_engine_policy.as_ref(),
     )?;
-    let _pending_peer_records = (!own_workspace_peers.unrecorded.is_empty())
-        .then(|| workspace::PendingPeerRecords::new(project_dir));
     own_workspace_peers.add_root_fallback_dependencies(
         project_dir,
         workspace.as_deref(),
@@ -1920,6 +1939,7 @@ async fn run_with_options_under_store_lock(
             warnings: &warnings,
             project_name: pkg.name.as_deref(),
             own_workspace_peers: &own_workspace_peers,
+            omit_policy,
         })
         .await?;
         return Ok(InstallCompletion::confirmed());
@@ -2031,7 +2051,7 @@ async fn run_with_options_under_store_lock(
             omit_policy,
             root_optional_dependency_names: &root_optional_dependency_names,
             production_dependency_names: &production_dependency_names,
-            required_peer_roots: &required_peer_roots,
+            kept_peer_roots: &kept_peer_roots,
             store_version,
             object_integrity_policy,
             security_analysis_policy,
@@ -2402,7 +2422,7 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
-        required_peer_roots: &required_peer_roots,
+        kept_peer_roots: &kept_peer_roots,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy: resolver_policy.clone(),
@@ -3318,6 +3338,7 @@ async fn run_with_options_under_store_lock(
             json_output,
             target_set,
             workspace_member_deps: &workspace_member_deps,
+            own_workspace_peers: &own_workspace_peers,
             applied_overrides: &applied_overrides,
             override_set: &override_set,
             peer_warnings: &peer_warnings,

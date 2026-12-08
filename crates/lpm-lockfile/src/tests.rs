@@ -5306,6 +5306,25 @@ fn read_for_project_returns_the_nearest_workspace_importer_projection() {
 }
 
 #[test]
+fn a_standalone_projects_metadata_view_has_its_roots_but_no_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let lockfile = exact_lockfile_with_ambient_peer(true);
+    lockfile
+        .write_to_file(&directory.path().join(LOCKFILE_NAME))
+        .unwrap();
+
+    let metadata = Lockfile::read_project_metadata_view(directory.path()).unwrap();
+
+    assert!(metadata.packages.is_empty());
+    assert_eq!(metadata.root_resolutions, lockfile.root_resolutions);
+    assert_eq!(
+        metadata.ambient_peer_installs,
+        lockfile.ambient_peer_installs
+    );
+    assert_eq!(metadata.importers, lockfile.importers);
+}
+
+#[test]
 fn read_for_project_represents_an_unlisted_workspace_root_as_an_empty_projection() {
     let directory = tempfile::tempdir().unwrap();
     let member = directory.path().join("packages/app");

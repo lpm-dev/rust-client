@@ -110,13 +110,17 @@ impl Lockfile {
     /// for callers that read only its importer metadata and root records.
     pub fn read_project_metadata_view(project_dir: &Path) -> Result<Self, LockfileError> {
         let selected = read_project_document(project_view_root(project_dir))?;
-        if selected.importer == "." {
-            Lockfile::root_importer_from_shared(selected.lockfile.0)
-        } else {
-            selected
-                .lockfile
-                .project_importer_metadata(&selected.importer)
+        let lockfile = selected.lockfile.as_lockfile();
+        if selected.importer == "."
+            && lockfile.has_workspace_projections()
+            && !lockfile.importers.contains_key(".")
+        {
+            // A workspace root its union doesn't list projects as empty.
+            return Lockfile::root_importer_from_shared(selected.lockfile.0);
         }
+        selected
+            .lockfile
+            .project_importer_metadata(&selected.importer)
     }
 
     /// Read the complete owning lockfile, including all workspace importers.

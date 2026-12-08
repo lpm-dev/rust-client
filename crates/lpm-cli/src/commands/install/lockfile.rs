@@ -879,6 +879,7 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) warnings: &'a [String],
     pub(super) project_name: Option<&'a str>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
+    pub(super) omit_policy: InstallOmitPolicy,
 }
 
 pub(super) async fn run_empty_dependency_install_phase(
@@ -908,6 +909,7 @@ pub(super) async fn run_empty_dependency_install_phase(
         warnings,
         project_name,
         own_workspace_peers,
+        omit_policy,
     } = input;
 
     if cleanup_catalogs_in_pipeline {
@@ -1009,13 +1011,17 @@ pub(super) async fn run_empty_dependency_install_phase(
         tracing::warn!("failed to delete stale overrides-state.json: {e}");
     }
     materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
-    write_post_install_hash(
-        project_dir,
-        linker_mode,
-        object_integrity_policy,
-        security_analysis_policy,
-        dependency_engine_policy,
-    );
+    // An install that left something out never records the project as up to
+    // date, so the next default install links what it omitted.
+    if omit_policy.is_default() {
+        write_post_install_hash(
+            project_dir,
+            linker_mode,
+            object_integrity_policy,
+            security_analysis_policy,
+            dependency_engine_policy,
+        );
+    }
     Ok(())
 }
 
@@ -1142,7 +1148,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) omit_policy: InstallOmitPolicy,
     pub(super) root_optional_dependency_names: &'a HashSet<String>,
     pub(super) production_dependency_names: &'a HashSet<String>,
-    pub(super) required_peer_roots: &'a HashSet<String>,
+    pub(super) kept_peer_roots: &'a super::workspace::KeptPeerRoots,
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
@@ -1201,7 +1207,7 @@ pub(super) async fn run_offline_install_phase(
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
-        required_peer_roots,
+        kept_peer_roots,
         store_version,
         object_integrity_policy,
         security_analysis_policy,
@@ -1352,17 +1358,16 @@ pub(super) async fn run_offline_install_phase(
             &v2_workspace_root_pre_resolve.source_deps,
         )?;
     }
-    if omit_policy.dev {
-        filter_dev_packages(&mut locked, production_dependency_names);
-    }
-    if omit_policy.optional {
-        filter_optional_packages_keeping_peer_roots(
-            &mut locked,
-            root_optional_dependency_names,
-            required_peer_roots,
-            &ambient_peer_installs,
-        );
-    }
+    filter_omitted_packages(
+        &mut locked,
+        omit_policy,
+        OmittedRoots {
+            production: production_dependency_names,
+            optional: root_optional_dependency_names,
+            kept_by_peers: kept_peer_roots,
+        },
+        &ambient_peer_installs,
+    );
     if strict_integrity {
         enforce_registry_integrity_policy(&locked, true, json_output)?;
     }
@@ -2798,72 +2803,42 @@ pub(super) fn filter_optional_packages(
     filter_optional_packages_for_install(packages, optional_roots, &[])
 }
 
-/// [`filter_optional_packages_for_install`], keeping the members the
-/// project's required own workspace peers keep although the project also
-/// declares them as optional dependencies (see
-/// [`super::workspace::PeerStoreEntries::kept_optional`]).
-pub(super) fn filter_optional_packages_keeping_peer_roots(
+/// The root names an install's omit filters go by.
+#[derive(Clone, Copy)]
+pub(super) struct OmittedRoots<'a> {
+    /// Kept with `--omit dev`.
+    pub(super) production: &'a HashSet<String>,
+    /// Left out with `--omit optional`.
+    pub(super) optional: &'a HashSet<String>,
+    pub(super) kept_by_peers: &'a super::workspace::KeptPeerRoots,
+}
+
+/// Leave out what `omit_policy` omits. An optional own workspace peer's
+/// member that `--omit dev` keeps stays optional, so a platform or engine it
+/// doesn't support skips it.
+pub(super) fn filter_omitted_packages(
     packages: &mut Vec<InstallPackage>,
-    optional_roots: &HashSet<String>,
-    required_peer_roots: &HashSet<String>,
+    omit_policy: InstallOmitPolicy,
+    roots: OmittedRoots<'_>,
     ambient_peer_installs: &[String],
-) -> usize {
-    if required_peer_roots.is_empty() {
-        return filter_optional_packages_for_install(
-            packages,
-            optional_roots,
-            ambient_peer_installs,
-        );
-    }
-    // Kept as a required peer keeps an optional provider: with everything it
-    // requires.
-    let traversal = PackageTraversalIndex::new(packages);
-    let mut required = vec![false; packages.len()];
-    let mut queue: VecDeque<usize> = packages
-        .iter()
-        .enumerate()
-        .filter(|(_, package)| {
-            package
-                .root_link_names
-                .as_ref()
-                .is_some_and(|names| names.iter().any(|name| required_peer_roots.contains(name)))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    while let Some(index) = queue.pop_front() {
-        if std::mem::replace(&mut required[index], true) {
-            continue;
+) {
+    if omit_policy.dev {
+        filter_dev_packages(packages, roots.production);
+        if !roots.kept_by_peers.optional.is_empty() {
+            for package in packages.iter_mut() {
+                if package.root_link_names.as_ref().is_some_and(|names| {
+                    names
+                        .iter()
+                        .all(|name| roots.kept_by_peers.optional.contains(name))
+                }) {
+                    package.optional = true;
+                }
+            }
         }
-        let package = &packages[index];
-        queue.extend(
-            package
-                .dependencies
-                .iter()
-                .filter_map(|(local_name, version)| {
-                    traversal.dependency(package, local_name, version)
-                }),
-        );
-        queue.extend(
-            package
-                .peers
-                .iter()
-                .filter(|peer| !peer.optional)
-                .filter_map(|peer| traversal.peer(package, peer)),
-        );
     }
-    drop(traversal);
-    for (package, _) in packages
-        .iter_mut()
-        .zip(&required)
-        .filter(|(_, required)| **required)
-    {
-        package.optional = false;
+    if omit_policy.optional {
+        filter_optional_packages_for_install(packages, roots.optional, ambient_peer_installs);
     }
-    let optional_roots = optional_roots
-        .difference(required_peer_roots)
-        .cloned()
-        .collect();
-    filter_optional_packages_for_install(packages, &optional_roots, ambient_peer_installs)
 }
 
 pub(super) fn filter_optional_packages_for_install(
@@ -3649,22 +3624,11 @@ impl<'a> LocalSourceReplayIndex<'a> {
         package_name: &str,
         package_version: &str,
     ) -> bool {
-        if let Some(workspace) = self.workspace {
-            let sources = self.workspace_canonical_sources.get_or_insert_with(|| {
-                let mut set = HashSet::with_capacity(workspace.members.len() + 1);
-                if let Ok(canonical_root) = workspace.root.canonicalize() {
-                    set.insert(canonical_root.clone());
-                    for member in &workspace.members {
-                        if let Ok(relative) = member.path.strip_prefix(&workspace.root) {
-                            set.insert(canonical_root.join(relative));
-                        }
-                    }
-                }
-                set
-            });
-            if sources.contains(canonical_source) {
-                return true;
-            }
+        if self
+            .ensure_workspace_canonical_sources()
+            .contains(canonical_source)
+        {
+            return true;
         }
 
         let lockfile_dir = self.lockfile_dir;
@@ -3676,6 +3640,25 @@ impl<'a> LocalSourceReplayIndex<'a> {
             package_name.to_string(),
             package_version.to_string(),
         ))
+    }
+
+    fn ensure_workspace_canonical_sources(&mut self) -> &HashSet<PathBuf> {
+        let workspace = self.workspace;
+        self.workspace_canonical_sources.get_or_insert_with(|| {
+            let Some(workspace) = workspace else {
+                return HashSet::new();
+            };
+            let mut set = HashSet::with_capacity(workspace.members.len() + 1);
+            if let Ok(canonical_root) = workspace.root.canonicalize() {
+                set.insert(canonical_root.clone());
+                for member in &workspace.members {
+                    if let Ok(relative) = member.path.strip_prefix(&workspace.root) {
+                        set.insert(canonical_root.join(relative));
+                    }
+                }
+            }
+            set
+        })
     }
 
     fn ensure_direct_local_sources(&mut self) -> &HashSet<PathBuf> {
@@ -3702,10 +3685,20 @@ impl<'a> LocalSourceReplayIndex<'a> {
             .expect("direct_local_sources initialized immediately above")
     }
 
+    /// Whether `target` is a local package that the project's own `file:`
+    /// or `link:` dependencies, or a workspace package's, reach.
     fn is_reachable_from_declared_local_source(&mut self, target: &Path) -> bool {
         if self.reachable_local_sources.is_none() {
-            let seeds: Vec<PathBuf> = self.ensure_direct_local_sources().iter().cloned().collect();
-            let mut queue = VecDeque::from(seeds);
+            let mut queue: VecDeque<PathBuf> =
+                self.ensure_direct_local_sources().iter().cloned().collect();
+            queue.extend(self.ensure_workspace_canonical_sources().iter().cloned());
+            let lockfile_dir = self.lockfile_dir;
+            queue.extend(
+                self.discovered_workspace_identities
+                    .get_or_insert_with(|| build_declared_workspace_identities(lockfile_dir))
+                    .iter()
+                    .map(|(path, _, _)| path.clone()),
+            );
             let mut visited = HashSet::new();
             while let Some(source) = queue.pop_front() {
                 if !visited.insert(source.clone()) {
