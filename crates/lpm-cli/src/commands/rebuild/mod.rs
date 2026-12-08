@@ -1098,6 +1098,15 @@ async fn run_under_store_lock(
         }
         std::env::vars_os().collect::<sandbox_env::ChildEnvironment>()
     };
+    let unix_socket_connect_allow = sandbox_env::unix_socket_connect_allow(
+        requested_capabilities
+            .pass_env
+            .iter()
+            .filter_map(|name| sanitized_env.get(std::ffi::OsStr::new(name)))
+            .map(std::ffi::OsString::as_os_str),
+        sandbox_mode,
+        &sandbox_options,
+    );
 
     let lpm_root = lpm_common::paths::LpmRoot::from_env()?;
     let store_root = lpm_root.store_root();
@@ -1647,6 +1656,7 @@ async fn run_under_store_lock(
                         &live_pkg_dir,
                         project_dir,
                         &sanitized_env,
+                        &unix_socket_connect_allow,
                         sandbox_mode,
                         read_project_full,
                         &package_sandbox_options,

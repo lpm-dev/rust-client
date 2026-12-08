@@ -84,36 +84,29 @@ fn collect_environment(
     env
 }
 
-/// The Unix sockets named in a script's environment, such as the SSH agent's
-/// `SSH_AUTH_SOCK` when the user approved passing it. Only the baseline and
-/// approved names reach that environment, and on macOS the lifecycle sandbox
-/// refuses every socket outside the script's own directories but these. A
-/// value names one when it is an absolute path, or a `unix://` URL, of an
-/// existing socket.
-pub(super) fn approved_unix_sockets<'a>(
+/// The Unix sockets the values of approved `passEnv` names point at, such as
+/// the SSH agent's `SSH_AUTH_SOCK`, for the macOS lifecycle sandbox: with the
+/// network allowed, it refuses every socket outside the script's own
+/// directories but these. A value names a socket when it is an absolute path,
+/// or a `unix:` URL of one (`unix:/path`, `unix:///path`), of an existing
+/// socket. Where the sandbox renders no socket allowlist, nothing is looked up.
+pub(super) fn unix_socket_connect_allow<'a>(
     values: impl IntoIterator<Item = &'a OsStr>,
+    sandbox_mode: lpm_sandbox::SandboxMode,
+    options: &lpm_sandbox::SandboxOptions,
 ) -> Vec<std::path::PathBuf> {
+    if !cfg!(target_os = "macos")
+        || sandbox_mode == lpm_sandbox::SandboxMode::Disabled
+        || options.deny_outbound_network
+    {
+        return Vec::new();
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::FileTypeExt;
-        let mut sockets: Vec<std::path::PathBuf> = values
-            .into_iter()
-            .filter_map(|value| {
-                let bytes = value.as_bytes();
-                let path = bytes.strip_prefix(b"unix://").unwrap_or(bytes);
-                if !path.starts_with(b"/") {
-                    return None;
-                }
-                let path = std::path::Path::new(OsStr::from_bytes(path));
-                std::fs::metadata(path)
-                    .is_ok_and(|metadata| metadata.file_type().is_socket())
-                    .then(|| path.to_path_buf())
-            })
-            .collect();
-        sockets.sort_unstable();
-        sockets.dedup();
-        sockets
+        sockets_named(values, |path| {
+            std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        })
     }
     #[cfg(not(unix))]
     {
@@ -122,28 +115,161 @@ pub(super) fn approved_unix_sockets<'a>(
     }
 }
 
+/// The distinct absolute paths `values` name, directly or as `unix:` URLs,
+/// that `is_socket` accepts. Each candidate is checked once.
+#[cfg(unix)]
+fn sockets_named<'a>(
+    values: impl IntoIterator<Item = &'a OsStr>,
+    mut is_socket: impl FnMut(&std::path::Path) -> bool,
+) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let candidates: BTreeSet<std::path::PathBuf> = values
+        .into_iter()
+        .filter_map(|value| {
+            let bytes = value.as_bytes();
+            let path = match bytes.strip_prefix(b"unix:") {
+                Some(url_path) => {
+                    let url_path = match url_path.strip_prefix(b"//") {
+                        Some(after_authority) if after_authority.starts_with(b"/") => {
+                            after_authority
+                        }
+                        Some(_) => return None,
+                        None => url_path,
+                    };
+                    percent_decoded(url_path)?
+                }
+                None => bytes.to_vec(),
+            };
+            path.starts_with(b"/")
+                .then(|| std::path::PathBuf::from(OsStr::from_bytes(&path)))
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|path| is_socket(path))
+        .collect()
+}
+
+/// `bytes` with each `%XX` escape decoded, or `None` for a malformed escape.
+#[cfg(unix)]
+fn percent_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.iter().copied();
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let high = char::from(rest.next()?).to_digit(16)?;
+            let low = char::from(rest.next()?).to_digit(16)?;
+            decoded.push(u8::try_from(high * 16 + low).ok()?);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Some(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn listening_socket(
+        dir: &std::path::Path,
+        name: &str,
+    ) -> (std::path::PathBuf, std::os::unix::net::UnixListener) {
+        let path = dir.join(name);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn approved_unix_sockets_are_existing_sockets_named_by_path_or_unix_url() {
+    fn a_socket_named_by_its_absolute_path_is_found() {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("agent.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (socket, _listener) = listening_socket(dir.path(), "agent.sock");
+        let found = sockets_named([socket.as_os_str()], |path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type())
+            })
+        });
+        assert_eq!(found, [socket]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_named_by_a_unix_url_is_found_with_its_escapes_decoded() {
+        let url = OsString::from("unix:///tmp/agent%20dir/docker.sock");
+        assert_eq!(
+            sockets_named([url.as_os_str()], |_| true),
+            [std::path::PathBuf::from("/tmp/agent dir/docker.sock")]
+        );
+        assert_eq!(
+            sockets_named([OsStr::new("unix:/tmp/grpc.sock")], |_| true),
+            [std::path::PathBuf::from("/tmp/grpc.sock")]
+        );
+        for unsupported in [
+            "unix:///tmp/bad%zz",
+            "unix://host/tmp/x.sock",
+            "unix:path=/tmp/bus",
+        ] {
+            assert!(
+                sockets_named([OsStr::new(unsupported)], |_| true).is_empty(),
+                "{unsupported}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_and_values_that_are_not_sockets_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("plain");
         std::fs::write(&file, "not a socket").unwrap();
-        let url = OsString::from(format!("unix://{}", socket.display()));
         let values = [
-            socket.as_os_str(),
-            url.as_os_str(),
             file.as_os_str(),
             dir.path().as_os_str(),
             OsStr::new("relative/agent.sock"),
             OsStr::new("/no/such/socket"),
         ];
-        assert_eq!(approved_unix_sockets(values), [socket]);
+        let found = sockets_named(values, |path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type())
+            })
+        });
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_socket_candidate_is_looked_up_once() {
+        let mut lookups = 0;
+        let value = OsStr::new("/tmp/agent.sock");
+        let url = OsStr::new("unix:///tmp/agent.sock");
+        sockets_named([value, value, url], |_| {
+            lookups += 1;
+            false
+        });
+        assert_eq!(lookups, 1);
+    }
+
+    #[test]
+    fn nothing_is_looked_up_where_no_socket_allowlist_is_rendered() {
+        let strict = lpm_sandbox::SandboxOptions {
+            deny_outbound_network: true,
+            ..Default::default()
+        };
+        let socket = OsStr::new("/tmp/agent.sock");
+        assert!(
+            unix_socket_connect_allow([socket], lpm_sandbox::SandboxMode::Enforce, &strict)
+                .is_empty()
+        );
+        assert!(
+            unix_socket_connect_allow(
+                [socket],
+                lpm_sandbox::SandboxMode::Disabled,
+                &lpm_sandbox::SandboxOptions::default()
+            )
+            .is_empty()
+        );
     }
 
     #[test]

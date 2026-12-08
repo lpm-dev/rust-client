@@ -96,17 +96,21 @@ pub(crate) fn render_profile_with_toolchain(
 
     // node_modules/.prisma and the package dirs in .lpm are subpaths of
     // the canonical project_dir.
-    let prisma_client = crate::hoisted_prisma_client_dir(
+    let prisma_client_path = crate::hoisted_prisma_client_dir(
         &canon_project_dir,
         &canon_package_dir,
         &spec.package_name,
-    )
-    .map(|path| quoted_path(&path, "project_dir/node_modules/.prisma"))
-    .transpose()?;
-    let package_layout_dir =
-        crate::package_layout_write_dir(&canon_project_dir, &canon_package_dir)
-            .map(|path| quoted_path(&path, "package layout directory"))
-            .transpose()?;
+    );
+    let prisma_client = prisma_client_path
+        .as_deref()
+        .map(|path| quoted_path(path, "project_dir/node_modules/.prisma"))
+        .transpose()?;
+    let package_layout_path =
+        crate::package_layout_write_dir(&canon_project_dir, &canon_package_dir);
+    let package_layout_dir = package_layout_path
+        .as_deref()
+        .map(|path| quoted_path(path, "package layout directory"))
+        .transpose()?;
 
     // Extra writable dirs are already filesystem-resolved effective
     // paths. Rendering that exact spelling preserves the validator's
@@ -302,7 +306,20 @@ pub(crate) fn render_profile_with_toolchain(
                 .map(String::as_str)
                 .collect()
         };
-        render_unix_socket_rules(&mut out, &own_socket_dirs, &spec.unix_socket_connect_allow)?;
+        let mut writable_roots = vec![canon_package_dir, canon_tmpdir];
+        if !build_cache_isolation {
+            writable_roots.extend(prisma_client_path.iter().cloned());
+            writable_roots.extend(package_layout_path.iter().cloned());
+            writable_roots
+                .extend([".cache", ".node-gyp", ".npm"].map(|dir| canon_home_dir.join(dir)));
+            writable_roots.extend(spec.extra_write_dirs.iter().cloned());
+        }
+        render_unix_socket_rules(
+            &mut out,
+            &own_socket_dirs,
+            &spec.unix_socket_connect_allow,
+            &writable_roots,
+        );
     }
 
     // node-gyp + electron-rebuild fork helper processes + basic
@@ -392,12 +409,18 @@ pub(crate) fn render_profile_with_toolchain(
 /// only the script's own directories, the system resolver and sockets the
 /// user approved stay reachable. Seatbelt matches a socket's resolved path,
 /// so a link to a socket elsewhere is refused too.
+///
+/// An approved socket is allowed by the path it resolves to when the profile
+/// is built. One that resolves through a link a script could have written,
+/// in `writable_roots`, is left out: an earlier script could have pointed it
+/// at another service. So is one whose path can't be resolved or rendered.
 fn render_unix_socket_rules(
     out: &mut String,
     own_socket_dirs: &[&str],
     approved: &[PathBuf],
-) -> Result<(), SandboxError> {
-    out.push_str("(deny network-outbound (remote unix-socket))\n");
+    writable_roots: &[PathBuf],
+) {
+    out.push_str(UNIX_SOCKET_REFUSAL);
     out.push_str("(allow network-outbound\n");
     for socket in SYSTEM_SOCKETS {
         out.push_str("  (remote unix-socket (path-literal \"");
@@ -409,16 +432,63 @@ fn render_unix_socket_rules(
         out.push_str(dir);
         out.push_str("))\n");
     }
-    for (i, socket) in approved.iter().enumerate() {
-        let field = format!("unix_socket_connect_allow[{i}]");
-        let canonical = canonicalize_or_passthrough(socket, &field)?;
-        out.push_str("  (remote unix-socket (path-literal ");
-        out.push_str(&quoted_path(&canonical, &field)?);
-        out.push_str("))\n");
+    for socket in approved {
+        match approved_socket_rule_path(socket, writable_roots) {
+            Ok(quoted) => {
+                out.push_str("  (remote unix-socket (path-literal ");
+                out.push_str(&quoted);
+                out.push_str("))\n");
+            }
+            Err(reason) => tracing::warn!(
+                "lifecycle scripts can't reach the approved socket {}: {reason}",
+                socket.display()
+            ),
+        }
     }
     out.push_str(")\n");
-    Ok(())
 }
+
+/// The quoted path an approved socket is allowed by, or why it isn't.
+fn approved_socket_rule_path(socket: &Path, writable_roots: &[PathBuf]) -> Result<String, String> {
+    if let Some(link) = link_under(socket, writable_roots) {
+        return Err(format!(
+            "it resolves through {}, a link lifecycle scripts can change",
+            link.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(socket).map_err(|error| error.to_string())?;
+    quoted_path(&canonical, "approved socket").map_err(|error| error.to_string())
+}
+
+/// The first link along `path` that sits in one of `writable_roots`.
+fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
+    let mut prefix = PathBuf::with_capacity(path.as_os_str().len());
+    for component in path.components() {
+        prefix.push(component);
+        let is_link = std::fs::symlink_metadata(&prefix)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_link {
+            continue;
+        }
+        let location = prefix
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .zip(prefix.file_name())
+            .map(|(parent, name)| parent.join(name));
+        if location
+            .as_ref()
+            .is_some_and(|location| writable_roots.iter().any(|root| location.starts_with(root)))
+        {
+            return location;
+        }
+    }
+    None
+}
+
+/// The rule that refuses every Unix socket the allowlist after it doesn't
+/// name. The log-only profile reports such connects instead.
+const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
+const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
 
 /// The system services a script reaches over a Unix socket: name
 /// resolution, and the legacy syslog interface.
@@ -1375,7 +1445,10 @@ pub(crate) fn render_logonly_profile(
     // Enforce rules that follow override to silent allows for their
     // covered paths.
     out.push_str("(allow (with report) default)\n");
-    out.push_str(body_after_deny);
+    // The Unix-socket refusal is containment, not a protection the log
+    // keeps, like the Keychain's: here it reports, as strict log-only does
+    // for every socket.
+    out.push_str(&body_after_deny.replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1));
     Ok(out)
 }
 
@@ -2314,6 +2387,7 @@ mod tests {
         );
         for allowed in [
             "(remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))",
+            "(remote unix-socket (path-literal \"/private/var/run/syslog\"))",
             "(remote unix-socket (subpath \"/lpm-store/prisma@5.22.0\"))",
             "(remote unix-socket (subpath \"/var/folders/xx/T\"))",
         ] {
@@ -2328,28 +2402,95 @@ mod tests {
         );
     }
 
+    /// A real file to approve, outside every root the test spec writes.
+    fn approved_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("lpm-approved-sock-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let socket = dir.path().join("Listeners");
+        std::fs::write(&socket, "").unwrap();
+        (dir, socket)
+    }
+
+    fn socket_allows(profile: &str) -> &str {
+        let deny = profile
+            .find(UNIX_SOCKET_REFUSAL)
+            .expect("the default profile refuses Unix sockets first");
+        &profile[deny..]
+    }
+
     #[test]
     fn an_approved_socket_is_allowed_by_its_exact_path() {
+        let (_dir, socket) = approved_fixture();
         let mut spec = spec();
-        spec.unix_socket_connect_allow =
-            vec![PathBuf::from("/private/tmp/agent.launchd/Listeners")];
+        spec.unix_socket_connect_allow = vec![socket.clone()];
         let p = render_profile(&spec, false).unwrap();
-        let deny = p
-            .find("(deny network-outbound (remote unix-socket))")
-            .unwrap();
+        let rule = format!(
+            "(remote unix-socket (path-literal \"{}\"))",
+            socket.display()
+        );
+        assert!(socket_allows(&p).contains(&rule), "{p}");
+    }
+
+    #[test]
+    fn an_approved_socket_reached_through_a_link_scripts_can_write_is_left_out() {
+        let (_dir, socket) = approved_fixture();
+        let script_tmp = tempfile::tempdir().unwrap();
+        let link = script_tmp.path().join("agent.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let mut spec = spec();
+        spec.tmpdir = script_tmp.path().to_path_buf();
+        spec.unix_socket_connect_allow = vec![link];
+        let p = render_profile(&spec, false).unwrap();
         assert!(
-            p[deny..].contains(
-                "(remote unix-socket (path-literal \"/private/tmp/agent.launchd/Listeners\"))"
-            ),
-            "{p}"
+            !p.contains(&format!("{}", socket.display())),
+            "a link a script could repoint chose the allowed socket: {p}"
+        );
+    }
+
+    #[test]
+    fn an_approved_socket_that_cant_be_resolved_is_left_out_without_failing_the_profile() {
+        let mut spec = spec();
+        spec.unix_socket_connect_allow = vec![PathBuf::from("/private/tmp/lpm-no-such-agent/sock")];
+        let p = render_profile(&spec, false).unwrap();
+        assert!(!p.contains("lpm-no-such-agent"), "{p}");
+    }
+
+    #[test]
+    fn approved_write_dirs_are_socket_dirs_unless_the_build_cache_isolates_the_script() {
+        let mut spec = spec();
+        spec.extra_write_dirs = vec![PathBuf::from("/lpm-extra/out")];
+        let rule = "(remote unix-socket (subpath \"/lpm-extra/out\"))";
+        let default = render_profile(&spec, false).unwrap();
+        assert!(socket_allows(&default).contains(rule), "{default}");
+        let isolated = render_profile_with_isolation(&spec, false, true).unwrap();
+        assert!(!socket_allows(&isolated).contains(rule), "{isolated}");
+        assert!(
+            socket_allows(&isolated)
+                .contains("(remote unix-socket (subpath \"/lpm-store/prisma@5.22.0\"))"),
+            "{isolated}"
+        );
+    }
+
+    #[test]
+    fn log_only_reports_unix_sockets_outside_the_allowlist_instead_of_refusing_them() {
+        let p = render_logonly_profile(&spec(), false).unwrap();
+        assert!(!p.contains(UNIX_SOCKET_REFUSAL), "{p}");
+        let report = p
+            .find(UNIX_SOCKET_REPORT)
+            .expect("unlisted sockets are reported");
+        assert!(
+            p[report..].contains("(remote unix-socket (subpath \"/lpm-store/prisma@5.22.0\"))"),
+            "the allowlist stays silent after the report rule: {p}"
         );
     }
 
     #[test]
     fn approved_sockets_and_own_directories_add_nothing_under_strict_mode() {
+        let (_dir, socket) = approved_fixture();
         let mut spec = spec();
-        spec.unix_socket_connect_allow =
-            vec![PathBuf::from("/private/tmp/agent.launchd/Listeners")];
+        spec.unix_socket_connect_allow = vec![socket];
         let p = render_profile(&spec, true).unwrap();
         assert!(
             !p.contains("unix-socket"),
@@ -2882,11 +3023,12 @@ mod tests {
         assert!(logonly.contains("/lpm-store/prisma@5.22.0"));
         assert!(logonly.contains("/home/u/proj/node_modules"));
         assert!(logonly.contains("/home/u/.cache"));
-        // Sanity: everything Enforce lists in its writable block
-        // except the header swap is still present.
+        // Everything Enforce lists is still present; only the header and
+        // the Unix-socket refusal, which log-only reports, differ.
         let enforce_after_header = enforce
             .strip_prefix("(version 1)\n(deny default)\n")
-            .unwrap();
+            .unwrap()
+            .replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1);
         let logonly_after_header = logonly
             .strip_prefix("(version 1)\n(allow (with report) default)\n")
             .unwrap();

@@ -202,6 +202,70 @@ require('fs').writeFileSync('result.json',JSON.stringify(Object.fromEntries(keys
     }
 }
 
+/// Listeners that greet each connection, in a directory outside every
+/// directory a lifecycle script owns.
+#[cfg(target_os = "macos")]
+fn greeting_sockets(names: &[&str]) -> (tempfile::TempDir, Vec<PathBuf>) {
+    use std::io::Write;
+    let dir = tempfile::Builder::new()
+        .prefix("lpm-wf-sock-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let paths = names
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.write_all(b"hello\n");
+                }
+            });
+            path
+        })
+        .collect();
+    (dir, paths)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_socket_an_approved_variable_names_is_reachable_and_other_sockets_are_not() {
+    let (_dir, sockets) = greeting_sockets(&["approved.sock", "other.sock"]);
+    let script = format!(
+        r#"
+const net = require('net');
+const probe = (path) => new Promise((resolve) => {{
+  const socket = net.connect({{ path }});
+  let got = '';
+  socket.on('data', (chunk) => {{ got += chunk; }});
+  socket.on('end', () => resolve(got.trim() || 'empty'));
+  socket.on('error', (error) => resolve('error:' + error.code));
+}});
+(async () => {{
+  const approved = await probe(process.env.QA_AGENT_SOCK);
+  const other = await probe({other:?});
+  require('fs').writeFileSync('result.json', JSON.stringify({{ approved, other }}));
+}})();
+"#,
+        other = sockets[1].display().to_string()
+    );
+    let fixture = Fixture::new(&script, serde_json::json!({"passEnv":["QA_AGENT_SOCK"]}));
+    let output = lpm(&fixture.project)
+        .arg("rebuild")
+        .env("QA_AGENT_SOCK", &sockets[0])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let result = fixture.result();
+    assert_eq!(result["approved"], "hello", "the approved socket: {result}");
+    assert!(
+        result["other"]
+            .as_str()
+            .is_some_and(|other| other.starts_with("error:")),
+        "a socket no approved variable names: {result}"
+    );
+}
+
 #[test]
 fn lifecycle_environment_keeps_values_that_are_not_valid_utf8() {
     use std::ffi::OsStr;

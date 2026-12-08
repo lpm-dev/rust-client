@@ -309,11 +309,13 @@ pub struct SandboxSpec {
     pub workspace_read_dirs: Vec<WorkspaceReadDir>,
     /// Unix-domain sockets outside the script's own writable directories
     /// that it may connect to, such as the SSH agent's when an approved
-    /// `passEnv` hands the script `SSH_AUTH_SOCK`. On macOS every other
-    /// socket outside those directories is refused in every posture, save
-    /// the system resolver's. Linux can't gate a socket connect by path
-    /// before landlock ABI 9, and Windows has no Unix-socket services to
-    /// gate, so both ignore the list.
+    /// `passEnv` hands the script `SSH_AUTH_SOCK`. On macOS, with the network
+    /// allowed, every other socket outside those directories is refused,
+    /// save the system resolver's and syslog's, and an entry that resolves
+    /// through a link in a directory scripts can write is left out. Linux
+    /// can't gate a socket connect by path before landlock ABI 9, and on
+    /// Windows the AppContainer's file access already decides which socket
+    /// files a script may open, so both ignore the list.
     pub unix_socket_connect_allow: Vec<PathBuf>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,
