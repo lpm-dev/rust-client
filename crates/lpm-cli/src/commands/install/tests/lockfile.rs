@@ -1488,7 +1488,7 @@ fn omitting_dev_and_optional_drops_a_dev_root_an_optional_peer_alone_reaches() {
     let production = HashSet::from(["consumer".to_string()]);
 
     let mut dev_only = fixture();
-    filter_dev_packages_for_install(&mut dev_only, &production, None);
+    filter_dev_packages_for_install(&mut dev_only, &production, None, &HashSet::new());
     assert_eq!(
         names_of(&dev_only),
         ["consumer", "provider"],
@@ -1496,7 +1496,12 @@ fn omitting_dev_and_optional_drops_a_dev_root_an_optional_peer_alone_reaches() {
     );
 
     let mut both = fixture();
-    filter_dev_packages_for_install(&mut both, &production, Some(&HashSet::new()));
+    filter_dev_packages_for_install(
+        &mut both,
+        &production,
+        Some(&HashSet::new()),
+        &HashSet::new(),
+    );
     filter_optional_packages_for_install(&mut both, &HashSet::new(), &[]);
     assert_eq!(names_of(&both), ["consumer"]);
 }
@@ -3830,6 +3835,220 @@ fn omitting_dev_and_optional_drops_what_only_dev_and_optional_paths_reach() {
 
         assert_eq!(names_of(&packages), kept, "{case}");
     }
+}
+
+#[test]
+fn omitting_dev_and_optional_keeps_a_dev_root_production_requires_linked() {
+    let mut packages = recorded_fixture(
+        &["zz-a", "zz-b"],
+        &["zz-a", "zz-b"],
+        &[],
+        &[("zz-a", "zz-b", "dep")],
+        &[],
+    );
+
+    omit(&mut packages, true, true, &["zz-a"], &[]);
+
+    let zz_b = packages
+        .iter()
+        .find(|package| package.name == "zz-b")
+        .expect("production requires zz-b");
+    assert!(
+        zz_b.is_direct && zz_b.root_link_names.as_deref() == Some(&["zz-b".to_string()][..]),
+        "npm keeps the dev declaration's link to what production requires: {:?}",
+        zz_b.root_link_names
+    );
+}
+
+#[test]
+fn omitting_dev_and_optional_keeps_a_peer_name_only_on_the_peers_own_provider() {
+    let mut packages = recorded_fixture(
+        &["prod", "inner", "opt", "b-dev", "b-nested"],
+        &["prod", "b-dev"],
+        &["opt"],
+        &[
+            ("prod", "inner", "dep"),
+            ("prod", "opt", "dep"),
+            ("prod", "b-nested", "dep"),
+            ("opt", "b-dev", "dep"),
+            ("inner", "b-nested", "peer"),
+        ],
+        &[("prod", "opt")],
+    );
+    for package in &mut packages {
+        if package.name == "b-dev" {
+            package.root_link_names = Some(vec!["b".to_string()]);
+        }
+        if package.name == "inner" {
+            package.peers[0].local_name = "b".to_string();
+            let target = package.peer_targets.remove("b-nested").unwrap();
+            package.peer_targets.insert("b".to_string(), target);
+        }
+    }
+
+    omit(&mut packages, true, true, &["prod"], &[]);
+
+    assert_eq!(
+        names_of(&packages),
+        ["prod", "inner", "b-nested"],
+        "the dev root only an optional path reaches goes, though a required peer shares its name"
+    );
+}
+
+#[test]
+fn omitting_optional_keeps_a_required_packages_optional_dependencies_out_behind_a_promoted_one() {
+    for peer_edge in [false, true] {
+        let mut packages = recorded_fixture(
+            &[
+                "consumer",
+                "shared-host",
+                "opt-host",
+                "req-child",
+                "opt-child",
+            ],
+            &["consumer", "shared-host", "opt-host"],
+            &["opt-host", "opt-child"],
+            &[
+                ("consumer", "opt-host", "peer"),
+                (
+                    "opt-host",
+                    "shared-host",
+                    if peer_edge { "peer" } else { "dep" },
+                ),
+                ("shared-host", "req-child", "dep"),
+                ("shared-host", "opt-child", "dep"),
+            ],
+            &[],
+        );
+        for package in &mut packages {
+            package.optional_dependencies = None;
+        }
+
+        omit(&mut packages, false, true, &[], &["opt-host"]);
+
+        assert_eq!(
+            names_of(&packages),
+            ["consumer", "shared-host", "opt-host", "req-child"],
+            "peer edge {peer_edge}: shared-host isn't optional, so its own flags hold"
+        );
+    }
+}
+
+#[test]
+fn omitting_dev_and_optional_keeps_the_dev_root_an_automatic_peers_required_peer_names() {
+    let mut packages = recorded_fixture(
+        &["prod", "ambient", "dev-host"],
+        &["prod", "dev-host"],
+        &["ambient"],
+        &[("prod", "ambient", "dep"), ("ambient", "dev-host", "peer")],
+        &[],
+    );
+    for package in &mut packages {
+        package.optional_dependencies = None;
+        if package.name == "ambient" {
+            package.root_link_names = Some(vec!["ambient".to_string()]);
+        }
+    }
+    let production = HashSet::from(["prod".to_string()]);
+
+    filter_omitted_packages(
+        &mut packages,
+        InstallOmitPolicy {
+            dev: true,
+            optional: true,
+        },
+        OmittedRoots {
+            production: &production,
+            optional: &HashSet::new(),
+            kept_by_peers: &super::super::workspace::KeptPeerRoots::default(),
+        },
+        &["ambient".to_string()],
+    );
+
+    let dev_host = packages
+        .iter()
+        .find(|package| package.name == "dev-host")
+        .expect("the automatic peer requires dev-host");
+    assert_eq!(
+        dev_host.root_link_names.as_deref(),
+        Some(&["dev-host".to_string()][..]),
+        "both filters see the automatic peer as required"
+    );
+}
+
+#[test]
+fn a_left_out_optional_dependency_leaves_its_slot_with_its_edge() {
+    let mut packages = recorded_fixture(
+        &["host", "req-child", "opt-child"],
+        &["host"],
+        &["opt-child"],
+        &[("host", "req-child", "dep"), ("host", "opt-child", "dep")],
+        &[("host", "opt-child")],
+    );
+
+    omit(&mut packages, false, true, &["host"], &[]);
+
+    let host = &packages[0];
+    assert_eq!(
+        (
+            names_of(&packages),
+            host.dependencies.as_slice(),
+            host.optional_dependencies.as_deref(),
+            host.dependency_targets.contains_key("opt-child"),
+        ),
+        (
+            vec!["host", "req-child"],
+            &[("req-child".to_string(), "1.0.0".to_string())][..],
+            Some(&[][..]),
+            false,
+        ),
+    );
+}
+
+#[test]
+fn a_recorded_package_keeps_every_dependency_of_an_older_optional_row_a_required_slot_reaches() {
+    let mut packages = recorded_fixture(
+        &["consumer", "host", "child", "grandchild"],
+        &["consumer", "host"],
+        &["host", "child", "grandchild"],
+        &[
+            ("consumer", "host", "peer"),
+            ("host", "child", "dep"),
+            ("child", "grandchild", "dep"),
+        ],
+        &[],
+    );
+    for package in &mut packages {
+        if matches!(package.name.as_str(), "child" | "grandchild") {
+            package.optional_dependencies = None;
+        }
+    }
+
+    omit(&mut packages, false, true, &[], &["host"]);
+
+    assert_eq!(
+        names_of(&packages),
+        ["consumer", "host", "child", "grandchild"],
+        "the older child's flags can't tell its edges apart, so it keeps them all"
+    );
+}
+
+#[test]
+fn a_fresh_resolution_keeping_an_older_row_with_edges_stays_at_schema_14() {
+    let row = |edge: Option<&str>, recorded: bool| {
+        let edges: Vec<(&str, &str, &str)> = edge
+            .map(|kind| ("row", "target", kind))
+            .into_iter()
+            .collect();
+        let mut packages = recorded_fixture(&["row", "target"], &["row"], &[], &edges, &[]);
+        packages[0].optional_dependencies = recorded.then(Vec::new);
+        keeps_a_row_without_recorded_optional_edges(&packages[..1])
+    };
+
+    assert!(row(Some("dep"), false), "an older row with dependencies");
+    assert!(row(Some("peer"), false), "an older row with only peers");
+    assert!(!row(None, false), "an older row without edges says nothing");
+    assert!(!row(Some("dep"), true), "a row that records its slots");
 }
 
 #[test]

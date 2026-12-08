@@ -12186,7 +12186,7 @@ async fn omitting_dev_and_optional_leaves_out_what_only_dev_and_optional_paths_r
         (&["--omit=dev"][..], true),
         (&["--omit=optional"][..], true),
     ] {
-        for store_version in ["v1", "v2"] {
+        for store_version in ["v1", "v2", "v3"] {
             let project = TempProject::empty(
                 r#"{
                     "name": "omit-dev-and-optional",
@@ -12195,7 +12195,7 @@ async fn omitting_dev_and_optional_leaves_out_what_only_dev_and_optional_paths_r
                     "devDependencies": { "zz-root-optional": "1.0.0", "zz-dev-user": "1.0.0" }
                 }"#,
             );
-            for (step, extra) in [REPLAY_STEPS[0], REPLAY_STEPS[2]] {
+            for (step, extra) in REPLAY_STEPS {
                 let context = format!("{omit:?} {store_version} {step}");
                 install_succeeds_on_store(
                     &project,
@@ -22645,9 +22645,9 @@ async fn omitting_dev_and_optional_drops_a_dev_root_only_an_omitted_path_require
             }"#,
         ),
     ] {
-        for store_version in ["v1", "v2"] {
+        for store_version in ["v1", "v2", "v3"] {
             let project = TempProject::empty(manifest);
-            for (step, extra) in [REPLAY_STEPS[0], REPLAY_STEPS[2]] {
+            for (step, extra) in REPLAY_STEPS {
                 let context = format!("{case}, {store_version} {step}");
                 install_succeeds_on_store(
                     &project,
@@ -22671,7 +22671,7 @@ async fn omitting_dev_and_optional_drops_a_dev_root_only_an_omitted_path_require
 }
 
 #[tokio::test]
-async fn omitting_dev_alone_links_a_dev_dependency_production_also_requires() {
+async fn omitting_dev_links_a_dev_dependency_production_also_requires() {
     let mock = MockRegistry::start().await;
     for manifest in [
         serde_json::json!({ "name": "zz-b", "version": "1.0.0" }),
@@ -22683,29 +22683,182 @@ async fn omitting_dev_alone_links_a_dev_dependency_production_also_requires() {
     ] {
         mock.with_manifest_package(manifest, &[]).await;
     }
-    for store_version in ["v1", "v2", "v3"] {
-        let project = TempProject::empty(
-            r#"{
+    for omit in [&["--omit=dev"][..], &["--omit=dev", "--omit=optional"][..]] {
+        for store_version in ["v1", "v2", "v3"] {
+            let project = TempProject::empty(
+                r#"{
                 "name": "dev-and-production",
                 "version": "1.0.0",
                 "dependencies": { "zz-a": "1.0.0" },
                 "devDependencies": { "zz-b": "1.0.0" }
             }"#,
+            );
+            for (step, extra) in REPLAY_STEPS {
+                let context = format!("{omit:?} {store_version} {step}");
+                install_succeeds_on_store(
+                    &project,
+                    &mock,
+                    store_version,
+                    &[omit, extra].concat(),
+                    &context,
+                );
+                assert!(
+                    project.file_exists("node_modules/zz-b"),
+                    "{context}: production needs it, so it keeps its root link, as npm does"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_lockfiles_rows_leave_out_optional_dependencies_by_their_flags() {
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({ "name": "zz-req-child", "version": "1.0.0" }),
+        serde_json::json!({ "name": "zz-opt-child", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-parent",
+            "version": "1.0.0",
+            "dependencies": { "zz-req-child": "1.0.0" },
+            "optionalDependencies": { "zz-opt-child": "1.0.0" }
+        }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    for aged_to in [13, 14] {
+        let project = TempProject::empty(
+            r#"{
+                "name": "older-lockfile-optional-children",
+                "version": "1.0.0",
+                "dependencies": { "zz-parent": "1.0.0" }
+            }"#,
         );
-        for (step, extra) in [REPLAY_STEPS[0], REPLAY_STEPS[2]] {
+        install_succeeds(&project, &mock, &[], "seed");
+        age_lockfile_to(&project, aged_to);
+        let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+
+        for (step, extra) in REPLAY_STEPS {
+            let context = format!("aged to {aged_to}, {step}");
+            install_succeeds(
+                &project,
+                &mock,
+                &[&["--omit=optional"][..], extra].concat(),
+                &context,
+            );
+            assert!(
+                resolves_through(&project, &["zz-parent", "zz-req-child"]),
+                "{context}: the required child stays"
+            );
+            assert!(
+                !resolves_through(&project, &["zz-parent", "zz-opt-child"]),
+                "{context}: a row that doesn't record its optional slots goes by the child's flag"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn omitting_dev_and_optional_links_no_dev_root_only_an_optional_path_reaches() {
+    let mock = MockRegistry::start().await;
+    let manifests = [
+        mock.mount_package_manifest_routes(
+            "zz-p",
+            "2.0.0",
+            &[
+                (
+                    "1.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("zz-p", "1.0.0")),
+                ),
+                (
+                    "2.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("zz-p", "2.0.0")),
+                ),
+            ],
+        )
+        .await,
+        mock.mount_package_manifest_routes(
+            "zz-inner",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "peerDependencies": { "zz-p": "^2.0.0" } }),
+                Some(make_tarball("zz-inner", "1.0.0")),
+            )],
+        )
+        .await,
+        mock.mount_package_manifest_routes(
+            "zz-opt",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "dependencies": { "zz-p": "1.0.0" } }),
+                Some(make_tarball("zz-opt", "1.0.0")),
+            )],
+        )
+        .await,
+        mock.mount_package_manifest_routes(
+            "zz-prod",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "dependencies": { "zz-inner": "1.0.0", "zz-p": "2.0.0" },
+                    "optionalDependencies": { "zz-opt": "1.0.0" }
+                }),
+                Some(make_tarball("zz-prod", "1.0.0")),
+            )],
+        )
+        .await,
+    ];
+    mock.with_batch_metadata(manifests.to_vec()).await;
+    let root_version = |project: &TempProject| {
+        project
+            .file_exists("node_modules/zz-p/package.json")
+            .then(|| {
+                let manifest: serde_json::Value =
+                    serde_json::from_str(&project.read_file("node_modules/zz-p/package.json"))
+                        .expect("parse zz-p's manifest");
+                manifest["version"].as_str().unwrap_or_default().to_string()
+            })
+    };
+
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{
+                "name": "a-peer-name-and-a-dev-root",
+                "version": "1.0.0",
+                "dependencies": { "zz-prod": "1.0.0" },
+                "devDependencies": { "zz-p": "1.0.0" }
+            }"#,
+        );
+        for (step, extra) in REPLAY_STEPS {
             let context = format!("{store_version} {step}");
             install_succeeds_on_store(
                 &project,
                 &mock,
                 store_version,
-                &[&["--omit=dev"][..], extra].concat(),
+                &[&["--omit=dev", "--omit=optional"][..], extra].concat(),
                 &context,
             );
+            assert_ne!(
+                root_version(&project).as_deref(),
+                Some("1.0.0"),
+                "{context}: only development and optional paths reach zz-p 1.0.0, as npm's devOptional"
+            );
             assert!(
-                project.file_exists("node_modules/zz-b"),
-                "{context}: production needs it, so it keeps its root link, as npm does"
+                resolves_through(&project, &["zz-prod", "zz-inner", "zz-p"]),
+                "{context}: the required peer keeps its own zz-p"
             );
         }
+        install_succeeds_on_store(&project, &mock, store_version, &["--omit=dev"], "dev only");
+        assert_eq!(
+            root_version(&project).as_deref(),
+            Some("1.0.0"),
+            "{store_version}: with optional dependencies kept, production reaches the dev root"
+        );
     }
 }
 
@@ -22741,10 +22894,36 @@ async fn adding_a_package_records_optional_dependency_slots_on_the_rows_an_older
     install_succeeds(&project, &mock, &[], "seed");
     age_lockfile_to(&project, 14);
 
-    install_succeeds(&project, &mock, &["zz-added"], "add");
+    let add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "zz-added",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+            "--timing",
+        ])
+        .output()
+        .expect("run lpm install zz-added");
+    assert!(
+        add.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&add.stdout).expect("parse add json");
+    assert_eq!(
+        report["timing"]["resolve"]["dispatcher"]["rpc_count"].as_u64(),
+        Some(1),
+        "the add resolves only the added package and keeps the locked rows: {report}"
+    );
     let lockfile =
         lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
+    assert_eq!(
+        lockfile.metadata.lockfile_version, 15,
+        "every kept row now records its optional slots"
+    );
     let host = lockfile
         .packages
         .iter()

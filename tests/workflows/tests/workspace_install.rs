@@ -9101,19 +9101,27 @@ async fn a_union_held_at_14_installs_a_resolved_members_optional_dependencies_th
 }"#,
     );
     let optional_child_installed = |project: &TempProject| {
-        std::process::Command::new("node")
+        let output = std::process::Command::new("node")
             .current_dir(project.path().join("packages/two"))
             .arg("-e")
             .arg(
                 "const fs = require('fs');\
                  const consumer = fs.realpathSync(require.resolve('zz-required-peer-consumer/package.json'));\
                  const host = fs.realpathSync(require.resolve('zz-optional-host/package.json', { paths: [consumer] }));\
-                 require.resolve('zz-host-optional-child/package.json', { paths: [host] })",
+                 require.resolve('zz-host-child/package.json', { paths: [host] });\
+                 let optional = true;\
+                 try { require.resolve('zz-host-optional-child/package.json', { paths: [host] }); }\
+                 catch { optional = false; }\
+                 process.stdout.write(String(optional));",
             )
             .output()
-            .expect("run node")
-            .status
-            .success()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "the required peer's host and its required child resolve: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout == b"true"
     };
 
     install_in(&project, &mock, ".", &["--recursive", "--omit", "optional"]);

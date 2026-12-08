@@ -833,17 +833,38 @@ fn a_lockfile_records_optional_dependency_edges_only_from_version_14_and_only_fo
 #[test]
 fn optional_dependency_slots_must_be_listed_in_order() {
     let mut lockfile = lockfile_with_a_dependency_edge(true);
+    let another_id = instance_id("root/host/another");
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(another_id),
+        name: "another".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        optional: true,
+        ..LockedPackage::default()
+    });
     let host = lockfile
         .packages
-        .iter_mut()
-        .find(|package| package.name == "host")
+        .iter()
+        .position(|package| package.name == "host")
         .expect("the host is locked");
-    host.dependencies.push("another@1.0.0".to_string());
-    host.optional_dependencies = vec!["child".to_string(), "another".to_string()];
+    lockfile.packages[host]
+        .dependencies
+        .push("another@1.0.0".to_string());
+    lockfile.packages[host]
+        .dependency_targets
+        .insert("another".to_string(), another_id);
+    lockfile.packages[host].optional_dependencies =
+        vec!["another".to_string(), "child".to_string()];
+    lockfile
+        .to_toml()
+        .expect("the same slots in order validate");
 
+    lockfile.packages[host].optional_dependencies.reverse();
+    let raw = toml::to_string_pretty(&lockfile).expect("serialize the reversed slots");
     let error = lockfile
         .to_toml()
         .expect_err("slots out of order don't validate");
+    Lockfile::from_toml(&raw).expect_err("nor do they read");
 
     assert!(error.to_string().contains("optional"), "{error}");
 }
@@ -5194,6 +5215,65 @@ fn workspace_package_address_includes_every_serialized_package_field() {
         .map(|package| crate::model::workspace_package_id_for_test(package, LOCKFILE_VERSION))
         .collect::<BTreeSet<_>>();
     assert_eq!(addresses.len(), variants.len());
+}
+
+#[test]
+fn workspace_package_address_has_stable_encoding_for_optional_edges() {
+    let row = |optional_slot: bool, optional_peer: bool| LockedPackage {
+        instance_id: Some(instance_id("root/host")),
+        name: "host".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        dependencies: vec!["child@1.0.0".to_string()],
+        dependency_targets: std::collections::BTreeMap::from([(
+            "child".to_string(),
+            instance_id("root/host/child"),
+        )]),
+        optional_dependencies: if optional_slot {
+            vec!["child".to_string()]
+        } else {
+            Vec::new()
+        },
+        peer_edges: vec![
+            lpm_common::PeerEdge::registry("react", "react", "19.0.0").optional(optional_peer),
+        ],
+        peer_targets: std::collections::BTreeMap::from([(
+            "react".to_string(),
+            instance_id("root/react"),
+        )]),
+        ..LockedPackage::default()
+    };
+    let address = |package: &LockedPackage, version: u32| {
+        crate::model::workspace_package_id_for_test(package, version)
+    };
+
+    let mut addresses = Vec::new();
+    for (optional_slot, optional_peer) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let package = row(optional_slot, optional_peer);
+        assert_eq!(
+            address(&package, 14),
+            address(&package, 15),
+            "a row keeps its address from 14 to 15"
+        );
+        addresses.push(address(&package, 15));
+    }
+    assert_eq!(
+        address(&row(false, false), 13),
+        addresses[0],
+        "a row without optional edges keeps its schema 13 address"
+    );
+    assert_eq!(
+        addresses,
+        [
+            "sha256:9eb8d3ed44dfafb8ad0ff0a8f0f073ef1cbd755e71137b8cd664646428a40a61",
+            "sha256:9471295ce36747c07595cf9f6723e4a2fb5ca6b4640b09e90987578bb9eeb53d",
+            "sha256:679097242de1adbcb12e4e7954ae9a0478b2c530c649ea1120aea08656e5889f",
+            "sha256:c06ffa8fca01c3222477c63afebf8c86dd85595a57f112a1589fd9725fe34012",
+        ],
+        "no optional edge, an optional slot, an optional peer edge, both"
+    );
 }
 
 #[test]

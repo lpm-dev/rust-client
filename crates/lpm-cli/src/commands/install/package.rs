@@ -72,6 +72,7 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
         dst.optional_dependencies.take(),
         src.optional_dependencies.take(),
     ) {
+        (Some(dst_names), Some(src_names)) if dst_names.is_empty() => Some(src_names),
         (Some(mut dst_names), Some(src_names)) => {
             if !src_names.is_empty() {
                 append_unique_strings(&mut dst_names, src_names);

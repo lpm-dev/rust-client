@@ -773,8 +773,9 @@ pub struct LockedPackage {
     )]
     pub alias_dependencies: Vec<[String; 2]>,
     /// Local names of the dependency slots the package declares in
-    /// `optionalDependencies`, sorted. Lockfiles before version 15 don't
-    /// record which dependency edges are optional.
+    /// `optionalDependencies`, sorted. Version 15 records them on every row;
+    /// version 14 only on the rows resolved since, so an empty list there
+    /// doesn't say whether a row has any. Older versions never record them.
     #[serde(
         default,
         rename = "optional-dependencies",
@@ -1436,20 +1437,20 @@ impl Lockfile {
     fn readdresses_rows_at(&self, lockfile_version: u32) -> bool {
         !self.workspace_packages.is_empty()
             && (lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                || lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
-                    && self.workspace_packages.values().any(|package| {
-                        !package.optional_dependencies.is_empty()
-                            || package.peer_edges.iter().any(|edge| edge.optional)
-                    }))
+                || self.workspace_packages.values().any(|package| {
+                    lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+                        && !package.optional_dependencies.is_empty()
+                        || lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
+                            && package.peer_edges.iter().any(|edge| edge.optional)
+                }))
     }
 
     /// The newest version this lockfile can be labelled without a fresh
     /// resolution. Rows written before version 14 never recorded which peer
     /// or dependency edges are optional, and a version 14 lockfile records
     /// them only for the rows resolved since, so rows with edges stay at 14
-    /// until they are
-    /// resolved again; a version 13 row whose `libc` this process hasn't
-    /// verified keeps the lockfile at 13.
+    /// until they are resolved again; a version 13 row whose `libc` this
+    /// process hasn't verified keeps the lockfile at 13.
     pub fn upgradable_version(&self) -> u32 {
         self.upgradable_version_of(self.packages.iter().chain(self.workspace_packages.values()))
     }
