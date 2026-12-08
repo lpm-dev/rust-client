@@ -84,12 +84,13 @@ fn collect_environment(
     env
 }
 
-/// The Unix sockets the values of approved `passEnv` names point at, such as
-/// the SSH agent's `SSH_AUTH_SOCK`, for the macOS lifecycle sandbox: with the
-/// network allowed, it refuses every socket outside the script's own
-/// directories but these. A value names a socket when it is an absolute path,
-/// or a `unix:` URL of one (`unix:/path`, `unix:///path`,
-/// `unix://localhost/path`, any case), of an existing socket. Where the sandbox renders no socket allowlist, nothing is looked up.
+/// The Unix sockets named by the values of approved `passEnv` names, such as
+/// the SSH agent's `SSH_AUTH_SOCK`. With the network allowed, the macOS
+/// lifecycle sandbox refuses every socket outside the script's own
+/// directories except these. A value names a socket when it is the absolute
+/// path of an existing socket, or a `unix:` URL of one (`unix:/path`,
+/// `unix:///path` or `unix://localhost/path`, in any case). Nothing is looked
+/// up where the sandbox renders no socket allowlist.
 pub(super) fn unix_socket_connect_allow<'a>(
     values: impl IntoIterator<Item = &'a OsStr>,
     sandbox_mode: lpm_sandbox::SandboxMode,
