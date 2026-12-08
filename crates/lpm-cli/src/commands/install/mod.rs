@@ -1559,8 +1559,8 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         store_version,
         manifest_deps,
-        root_optional_dependency_names,
-        production_dependency_names,
+        mut root_optional_dependency_names,
+        mut production_dependency_names,
     } = prepare_install_setup_context(InstallSetupInput {
         project_dir,
         policy_project_dir,
@@ -1732,7 +1732,7 @@ async fn run_with_options_under_store_lock(
     let WorkspaceInstallContext {
         workspace,
         mut workspace_member_deps,
-        direct_workspace_member_deps,
+        mut direct_workspace_member_deps,
         mut own_workspace_peers,
         all_workspace_members,
         mut catalog_resolutions,
@@ -1748,6 +1748,29 @@ async fn run_with_options_under_store_lock(
         &mut own_workspace_peers.links,
         dependency_engine_policy.as_ref(),
     )?;
+    let mut _pending_peer_records = None;
+    if requested_v2_mode && !own_workspace_peers.links.is_empty() {
+        let locked_roots = (offline || frozen_lockfile_active).then(|| {
+            workspace_lockfile::read_project_metadata_shared(project_dir)
+                .map(|lockfile| lockfile.root_resolutions.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+        let store_entries = own_workspace_peers.take_store_entries(
+            workspace.as_deref(),
+            &manifest_install_deps(&pkg),
+            locked_roots.as_ref(),
+        );
+        for peer in &store_entries {
+            production_dependency_names.insert(peer.link_name.clone());
+            if peer.optional {
+                root_optional_dependency_names.insert(peer.link_name.clone());
+            }
+        }
+        direct_workspace_member_deps.extend(store_entries);
+        if own_workspace_peers.records_pending {
+            _pending_peer_records = Some(workspace::PendingPeerRecords::new(project_dir));
+        }
+    }
     own_workspace_peers.add_root_fallback_dependencies(
         project_dir,
         workspace.as_deref(),
@@ -1841,7 +1864,10 @@ async fn run_with_options_under_store_lock(
         }
     }
 
-    if deps.is_empty() && workspace_member_deps.is_empty() {
+    if deps.is_empty()
+        && workspace_member_deps.is_empty()
+        && direct_workspace_member_deps.is_empty()
+    {
         if let Some(key) = current_patches.keys().min() {
             return Err(LpmError::NotFound(format!(
                 "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
@@ -2236,13 +2262,18 @@ async fn run_with_options_under_store_lock(
         )
         .await?;
 
+        let declared_dependencies = manifest_install_deps(&pkg);
         merge_workspace_member_links(
             &mut workspace_member_deps,
-            additional_workspace_links.into_iter().chain(
-                v2_workspace_root_pre_resolve
-                    .additional_workspace_links
-                    .iter()
-                    .cloned(),
+            workspace::without_names_declared_elsewhere(
+                additional_workspace_links.into_iter().chain(
+                    v2_workspace_root_pre_resolve
+                        .additional_workspace_links
+                        .iter()
+                        .cloned(),
+                ),
+                project_dir,
+                &declared_dependencies,
             ),
         );
         expand_workspace_member_deps_with_transitives(
@@ -2568,6 +2599,7 @@ async fn run_with_options_under_store_lock(
         &mut workspace_member_deps,
         &all_workspace_members,
         &direct_workspace_member_deps,
+        &manifest_install_deps(&pkg),
     );
 
     if verify_registry_signatures {

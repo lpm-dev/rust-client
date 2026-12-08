@@ -243,13 +243,18 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         .as_ref()
         .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
 
+    let declared_dependencies = super::super::manifest_install_deps(pkg);
     merge_workspace_member_links(
         workspace_member_deps,
-        additional_workspace_links.into_iter().chain(
-            v2_workspace_root_pre_resolve
-                .additional_workspace_links
-                .iter()
-                .cloned(),
+        super::super::workspace::without_names_declared_elsewhere(
+            additional_workspace_links.into_iter().chain(
+                v2_workspace_root_pre_resolve
+                    .additional_workspace_links
+                    .iter()
+                    .cloned(),
+            ),
+            project_dir,
+            &declared_dependencies,
         ),
     );
     expand_workspace_member_deps_with_transitives(workspace_member_deps, all_workspace_members)?;

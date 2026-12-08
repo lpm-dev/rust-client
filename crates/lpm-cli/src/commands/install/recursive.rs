@@ -519,6 +519,7 @@ pub(crate) async fn run_recursive_workspace_install(
         let workspace_freshness_cache =
             Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default());
         let any_script_ran = Arc::new(AtomicBool::new(false));
+        let peer_records_pending = Arc::new(AtomicBool::new(false));
         let setup_timing = RecursiveSetupTiming {
             total_ms: duration_ms(command_started.elapsed()),
             discovery_ms,
@@ -645,7 +646,10 @@ pub(crate) async fn run_recursive_workspace_install(
                             Arc::clone(&shared_managed_policy),
                             Arc::clone(&socket_scope),
                             Arc::clone(&firewall_live_verdicts),
-                            root_target_index.is_some(),
+                            super::workspace::RecursiveTarget::new(
+                                root_target_index.is_some(),
+                                Arc::clone(&peer_records_pending),
+                            ),
                             &mut outcomes,
                         );
                     }
@@ -797,13 +801,17 @@ pub(crate) async fn run_recursive_workspace_install(
                     .unwrap_or(false),
             })
             .collect();
-        sync_noop::write_workspace_sync_noop_state_with_flags(
-            &active_workspace,
-            &sync_noop_targets,
-            &options,
-            filters.is_empty() && filter_prod.is_empty(),
-            workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
-        );
+        if peer_records_pending.load(Ordering::Acquire) {
+            sync_noop::remove_workspace_sync_noop_state(&workspace_root);
+        } else {
+            sync_noop::write_workspace_sync_noop_state_with_flags(
+                &active_workspace,
+                &sync_noop_targets,
+                &options,
+                filters.is_empty() && filter_prod.is_empty(),
+                workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
+            );
+        }
 
         let dependency_skills = if super::dependency_skills_deferred() {
             crate::dependency_skills::ReconcileReport::default()
@@ -983,7 +991,7 @@ fn spawn_workspace_target_install(
     shared_managed_policy: Arc<crate::security_approval::ManagedPolicyCache>,
     socket_scope: Arc<super::socket_firewall::SocketScope>,
     firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
-    root_target_in_run: bool,
+    recursive_target: super::workspace::RecursiveTarget,
     outcomes: &mut [Option<WorkspaceInstallOutcome>],
 ) {
     outcomes[index] = Some(WorkspaceInstallOutcome {
@@ -1049,7 +1057,7 @@ fn spawn_workspace_target_install(
                     None => install.await,
                 }
             };
-            let install = super::workspace::as_recursive_target(root_target_in_run, install);
+            let install = super::workspace::as_recursive_target(recursive_target, install);
             let install = workspace_materialization::scope(materialization_coordinator, install);
             let install =
                 workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);

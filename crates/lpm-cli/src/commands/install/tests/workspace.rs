@@ -688,9 +688,13 @@ async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_ins
         optional: false,
     }];
 
-    let linked = super::super::workspace::as_recursive_target(true, async {
-        link_workspace_members(&app_dir, &members, &Default::default())
-    })
+    let linked = super::super::workspace::as_recursive_target(
+        super::super::workspace::RecursiveTarget::new(
+            true,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ),
+        async { link_workspace_members(&app_dir, &members, &Default::default()) },
+    )
     .await
     .unwrap();
 

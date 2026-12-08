@@ -2334,6 +2334,9 @@ impl Lockfile {
                 .map(String::as_str)
                 .collect::<HashSet<_>>()
         });
+        // An importer's own workspace peer installed from the store is a root
+        // too, though no dependency declares it.
+        let peer_roots = importer_snapshot.map(|snapshot| &snapshot.peer_dependencies);
         if !ambient_peer_installs.is_empty() && declared_roots.is_none() {
             return Err(LockfileError::Deserialize(format!(
                 "ambient peer roots{importer_context} require an importer snapshot"
@@ -2364,9 +2367,10 @@ impl Lockfile {
                     "root resolution {local_name:?}{importer_context} metadata disagrees with target instance {target_id}"
                 )));
             }
-            if declared_roots
+            if (declared_roots
                 .as_ref()
                 .is_none_or(|declared| declared.contains(local_name.as_str()))
+                || peer_roots.is_some_and(|peers| peers.contains_key(local_name)))
                 && !ambient_roots.contains(local_name.as_str())
             {
                 pending.push(target_id);

@@ -1420,12 +1420,17 @@ pub(super) async fn run_offline_install_phase(
         )));
     }
 
+    let declared_dependencies = super::manifest_install_deps(pkg);
     merge_workspace_member_links(
         workspace_member_deps,
-        v2_workspace_root_pre_resolve
-            .additional_workspace_links
-            .iter()
-            .cloned(),
+        super::workspace::without_names_declared_elsewhere(
+            v2_workspace_root_pre_resolve
+                .additional_workspace_links
+                .iter()
+                .cloned(),
+            project_dir,
+            &declared_dependencies,
+        ),
     );
     expand_workspace_member_deps_with_transitives(workspace_member_deps, all_workspace_members)?;
     if omit_policy.optional {
