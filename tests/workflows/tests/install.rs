@@ -11840,6 +11840,11 @@ fn age_lockfile_to(project: &TempProject, lockfile_version: u32) {
     let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
     let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).expect("lockfile parses");
     lockfile
+        .set_lockfile_version(
+            lockfile_version.min(lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES),
+        )
+        .expect("drop the optional flags");
+    lockfile
         .set_lockfile_version(lockfile_version)
         .expect("age the lockfile");
     project.write_file(

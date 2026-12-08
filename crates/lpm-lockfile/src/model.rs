@@ -128,6 +128,11 @@ pub const LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS: u32 = 11;
 pub const LOCKFILE_VERSION_WITH_STRUCTURED_PEERS: u32 = 12;
 pub const LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES: u32 = 13;
 pub const LOCKFILE_VERSION_WITH_VERIFIED_LIBC: u32 = 14;
+/// The first version whose rows may flag an optional peer edge. A version 14
+/// lockfile flags the edges of the rows resolved since it was last written
+/// below 14; the rest count as required (see [`Lockfile::upgradable_version`]).
+pub const LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES: u32 = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
+/// Every row flags its optional peer edges.
 pub const LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES: u32 = 15;
 pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
 
@@ -450,7 +455,7 @@ pub(crate) fn workspace_package_id_for_version(
             hash_length_prefixed(&mut hasher, peer.local_name.as_bytes());
             hash_length_prefixed(&mut hasher, peer.target_name.as_bytes());
             hash_length_prefixed(&mut hasher, peer.target_version.as_bytes());
-            if peer.optional && lockfile_version >= LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES {
+            if peer.optional && lockfile_version >= LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES {
                 // Tags 2 and 3 mark an optional edge without and with a
                 // wrapper, so a required edge keeps its version 14 address.
                 match peer.target_wrapper_id.as_deref() {
@@ -1404,7 +1409,7 @@ impl Lockfile {
     fn readdresses_rows_at(&self, lockfile_version: u32) -> bool {
         !self.workspace_packages.is_empty()
             && (lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                || lockfile_version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+                || lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
                     && self
                         .workspace_packages
                         .values()
@@ -1412,10 +1417,11 @@ impl Lockfile {
     }
 
     /// The newest version this lockfile can be labelled without a fresh
-    /// resolution. Versions before 15 never recorded which peer edges are
-    /// optional, so rows with peer edges stay at 14 until they are resolved
-    /// again; a version 13 row whose `libc` this process hasn't verified keeps
-    /// the lockfile at 13.
+    /// resolution. Rows written before version 14 never flagged which peer
+    /// edges are optional, and a version 14 lockfile flags only the rows
+    /// resolved since, so rows with peer edges stay at 14 until they are
+    /// resolved again; a version 13 row whose `libc` this process hasn't
+    /// verified keeps the lockfile at 13.
     pub fn upgradable_version(&self) -> u32 {
         self.upgradable_version_of(self.packages.iter().chain(self.workspace_packages.values()))
     }
@@ -1450,7 +1456,7 @@ impl Lockfile {
     }
 
     fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
-        if lockfile_version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES {
+        if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES {
             for edge in &mut package.peer_edges {
                 edge.optional = false;
             }
@@ -1929,12 +1935,12 @@ impl Lockfile {
                 pkg.name, LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
             )));
         }
-        if lockfile_version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+        if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
             && pkg.peer_edges.iter().any(|edge| edge.optional)
         {
             return Err(LockfileError::Deserialize(format!(
                 "package {:?} has an optional peer edge before lockfile version {}",
-                pkg.name, LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+                pkg.name, LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
             )));
         }
         if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS && !pkg.peer_edges.is_empty() {

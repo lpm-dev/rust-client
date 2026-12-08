@@ -6375,7 +6375,7 @@ async fn a_workspace_lockfile_from_before_optional_peer_edges_takes_a_member_wit
             install_in(&project, &mock, ".", &["--recursive"]);
             let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
             let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
-            lockfile.set_lockfile_version(aged_version).unwrap();
+            as_written_at(&mut lockfile, aged_version);
             project.write_file(lpm_lockfile::LOCKFILE_NAME, &lockfile.to_toml().unwrap());
             project.write_file(
                 "packages/two/package.json",
@@ -6392,8 +6392,9 @@ async fn a_workspace_lockfile_from_before_optional_peer_edges_takes_a_member_wit
                 assert_install_succeeded(&output, &format!("{context}, {attempt} attempt"));
                 assert_eq!(
                     workspace_peer_consumer_edge(&project),
-                    (14, false),
-                    "{context}, {attempt} attempt: packages/one keeps peer edges no install resolved again"
+                    (14, true),
+                    "{context}, {attempt} attempt: packages/one's unflagged peer edges hold the \
+                     union at 14, and packages/two keeps the optional edge it resolved"
                 );
             }
 
@@ -6434,7 +6435,7 @@ async fn a_project_with_a_lockfile_becomes_a_workspace_with_a_valid_lockfile() {
         install_in(&project, &mock, ".", &[]);
         let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
         let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
-        lockfile.set_lockfile_version(aged_version).unwrap();
+        as_written_at(&mut lockfile, aged_version);
         project.write_file(lpm_lockfile::LOCKFILE_NAME, &lockfile.to_toml().unwrap());
 
         project.write_file(
@@ -6484,6 +6485,19 @@ async fn a_project_with_a_lockfile_becomes_a_workspace_with_a_valid_lockfile() {
 
 /// Remove what earlier installs left in `dirs`, so the next install replays
 /// the lockfile instead of finding the tree up to date.
+/// Relabel `lockfile` as an LPM writing `lockfile_version` wrote it: no
+/// row an older writer resolved flags an optional peer edge.
+fn as_written_at(lockfile: &mut lpm_lockfile::Lockfile, lockfile_version: u32) {
+    if lockfile_version < lpm_lockfile::LOCKFILE_VERSION {
+        lockfile
+            .set_lockfile_version(
+                lockfile_version.min(lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES),
+            )
+            .unwrap();
+    }
+    lockfile.set_lockfile_version(lockfile_version).unwrap();
+}
+
 fn clear_install_state(project: &TempProject, dirs: &[&str]) {
     for dir in dirs {
         for state in ["node_modules", ".lpm"] {
@@ -6682,7 +6696,7 @@ fn workspace_with_one_peer_edge() -> TempProject {
 fn age_workspace_lockfile(project: &TempProject, lockfile_version: u32) {
     let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
     let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
-    lockfile.set_lockfile_version(lockfile_version).unwrap();
+    as_written_at(&mut lockfile, lockfile_version);
     project.write_file(lpm_lockfile::LOCKFILE_NAME, &lockfile.to_toml().unwrap());
 }
 
@@ -6957,9 +6971,10 @@ async fn a_members_older_lockfile_without_peer_edges_keeps_the_unions_optional_p
     let mut legacy_lockfile =
         lpm_lockfile::Lockfile::read_from_file(&legacy.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
-    legacy_lockfile
-        .set_lockfile_version(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
-        .unwrap();
+    as_written_at(
+        &mut legacy_lockfile,
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    );
 
     let project = TempProject::empty(
         r#"{
@@ -7002,28 +7017,51 @@ async fn a_members_older_lockfile_without_peer_edges_keeps_the_unions_optional_p
 #[tokio::test]
 async fn a_workspace_without_dependencies_keeps_its_lockfile_and_installs_frozen() {
     let mock = MockRegistry::start().await;
-    let project = TempProject::empty(
-        r#"{
+    for (member, args) in [(false, &[][..]), (true, &["--no-recursive"][..])] {
+        let context = format!("member: {member}, {args:?}");
+        let project = TempProject::empty(
+            r#"{
   "name": "workspace-without-dependencies",
   "version": "1.0.0",
   "private": true,
   "workspaces": ["packages/*"]
 }"#,
-    );
-    install_in(&project, &mock, ".", &[]);
-    let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
-    let written = std::fs::metadata(&path).expect("the install writes lpm.lock");
+        );
+        if member {
+            write_members(
+                &project,
+                &[(
+                    "one",
+                    r#"{ "name": "@fixture/one", "version": "1.0.0" }"#,
+                    "",
+                )],
+            );
+        }
+        install_in(&project, &mock, ".", args);
+        let path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let written = std::fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("{context}: the install writes lpm.lock: {error}"));
 
-    install_in(&project, &mock, ".", &[]);
-    install_in(&project, &mock, ".", &["--frozen-lockfile"]);
+        install_in(&project, &mock, ".", args);
+        install_in(
+            &project,
+            &mock,
+            ".",
+            &[args, &["--frozen-lockfile"][..]].concat(),
+        );
 
-    let after = std::fs::metadata(&path).expect("lpm.lock stays");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        assert_eq!(after.ino(), written.ino(), "nothing rewrote lpm.lock");
+        let after = std::fs::metadata(&path).expect("lpm.lock stays");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                after.ino(),
+                written.ino(),
+                "{context}: nothing rewrote lpm.lock"
+            );
+        }
+        assert_eq!(after.modified().ok(), written.modified().ok(), "{context}");
     }
-    assert_eq!(after.modified().ok(), written.modified().ok());
 }
 
 #[tokio::test]
@@ -7125,9 +7163,10 @@ async fn a_members_older_lockfile_with_peer_edges_leaves_the_roots_flags_once_th
     let mut legacy_lockfile =
         lpm_lockfile::Lockfile::read_from_file(&legacy.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
-    legacy_lockfile
-        .set_lockfile_version(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
-        .unwrap();
+    as_written_at(
+        &mut legacy_lockfile,
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    );
 
     let project = TempProject::empty(
         r#"{
@@ -7239,4 +7278,76 @@ async fn a_skipped_package_leaves_the_dependency_it_shares_with_a_kept_optional_
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_union_held_at_14_installs_a_resolved_members_optional_peers_the_same_cold_and_frozen() {
+    let mock = MockRegistry::start().await;
+    mount_manifests(
+        &mock,
+        vec![
+            serde_json::json!({ "name": "zz-host", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-plugin",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-host": "^1.0.0" }
+            }),
+            serde_json::json!({ "name": "zz-opt-host", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-opt-consumer",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-opt-host": "^1.0.0" },
+                "peerDependenciesMeta": { "zz-opt-host": { "optional": true } }
+            }),
+        ],
+    )
+    .await;
+    let project = workspace_with_one_peer_edge();
+    install_in(&project, &mock, ".", &["--recursive"]);
+    age_workspace_lockfile(&project, 14);
+    project.write_file(
+        "packages/two/package.json",
+        r#"{
+  "name": "@fixture/two",
+  "version": "1.0.0",
+  "dependencies": { "zz-host": "1.0.0", "zz-opt-consumer": "1.0.0" },
+  "optionalDependencies": { "zz-opt-host": "1.0.0" }
+}"#,
+    );
+
+    install_in(&project, &mock, ".", &["--recursive", "--omit", "optional"]);
+    let written = project.read_file(lpm_lockfile::LOCKFILE_NAME);
+    let union = lpm_lockfile::Lockfile::from_toml(&written).unwrap();
+    assert_eq!(
+        union.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        "packages/one's unflagged peer edges hold the union at 14"
+    );
+    assert!(
+        union
+            .project_importer("packages/two")
+            .unwrap()
+            .packages
+            .iter()
+            .filter(|package| package.name == "zz-opt-consumer")
+            .all(|package| package.peer_edges.iter().all(|edge| edge.optional)),
+        "the member resolved again keeps its optional peer edge"
+    );
+    assert!(
+        !project.file_exists("packages/two/node_modules/zz-opt-host"),
+        "cold: only an optional peer and an optional dependency reach it"
+    );
+
+    clear_install_state(&project, &["packages/two"]);
+    install_in(
+        &project,
+        &mock,
+        ".",
+        &["--recursive", "--frozen-lockfile", "--omit", "optional"],
+    );
+    assert!(
+        !project.file_exists("packages/two/node_modules/zz-opt-host"),
+        "frozen installs what the cold install did"
+    );
+    assert_eq!(project.read_file(lpm_lockfile::LOCKFILE_NAME), written);
 }
