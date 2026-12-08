@@ -299,7 +299,7 @@ fn env_trailing_json_applies_to_success_and_error_output() {
     insta::assert_json_snapshot!(value, @r###"
     {
       "success": true,
-      "environment": "default",
+      "env": "default",
       "count": 1,
       "values": {
         "GOOD": "••••••••"
@@ -403,7 +403,7 @@ fn env_dispatch_does_not_treat_a_global_flag_value_as_the_command() {
         parse_json_stdout(&output, "env list"),
         serde_json::json!({
             "success": true,
-            "environment": "default",
+            "env": "default",
             "count": 0,
             "values": {}
         })
@@ -413,7 +413,13 @@ fn env_dispatch_does_not_treat_a_global_flag_value_as_the_command() {
 #[test]
 fn env_list_json_keeps_its_envelope_for_keys_named_like_its_fields() {
     let project = TempProject::empty(r#"{"name":"env-list-json"}"#);
-    for pair in ["success=s3cret", "count=7", "API_TOKEN=token"] {
+    for pair in [
+        "success=s3cret",
+        "env=e",
+        "count=7",
+        "values=v",
+        "API_TOKEN=token",
+    ] {
         lpm(&project).args(["env", "set", pair]).assert().success();
     }
 
@@ -428,12 +434,14 @@ fn env_list_json_keeps_its_envelope_for_keys_named_like_its_fields() {
     insta::assert_json_snapshot!(revealed, @r###"
     {
       "success": true,
-      "environment": "default",
-      "count": 3,
+      "env": "default",
+      "count": 5,
       "values": {
         "API_TOKEN": "token",
         "count": "7",
-        "success": "s3cret"
+        "env": "e",
+        "success": "s3cret",
+        "values": "v"
       },
       "API_TOKEN": "token"
     }

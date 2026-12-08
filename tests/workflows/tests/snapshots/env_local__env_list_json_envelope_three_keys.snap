@@ -8,7 +8,7 @@ expression: envelope
   "B": "••••••••",
   "C": "••••••••",
   "count": 3,
-  "environment": "default",
+  "env": "default",
   "success": true,
   "values": {
     "A": "••••••••",

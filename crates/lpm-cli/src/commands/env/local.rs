@@ -554,14 +554,14 @@ pub(super) fn vars_list(
 /// envelope, each value under its own name too, unless the name is one of
 /// the envelope's fields.
 fn env_list_json(environment: &str, entries: &[(&str, &str)]) -> serde_json::Value {
-    const ENVELOPE: [&str; 4] = ["success", "environment", "count", "values"];
+    const ENVELOPE: [&str; 4] = ["success", "env", "count", "values"];
     let values: serde_json::Map<String, serde_json::Value> = entries
         .iter()
         .map(|(key, shown)| ((*key).to_owned(), (*shown).into()))
         .collect();
     let mut object = serde_json::Map::with_capacity(ENVELOPE.len() + entries.len());
     object.insert("success".to_owned(), true.into());
-    object.insert("environment".to_owned(), environment.into());
+    object.insert("env".to_owned(), environment.into());
     object.insert("count".to_owned(), entries.len().into());
     object.insert("values".to_owned(), serde_json::Value::Object(values));
     for (key, shown) in entries {
