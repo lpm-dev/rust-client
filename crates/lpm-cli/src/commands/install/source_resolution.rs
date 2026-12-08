@@ -3159,12 +3159,21 @@ fn recurse_local_source_deps_with_index(
                 }
             }
             DepKind::Workspace => {
-                // A missing optional peer isn't installed for any other
-                // package either.
-                if matches!(spec.role, SourceDepRole::Peer) && spec.optional {
+                let matched_member = workspace_index.get_by_name(&spec.local_name);
+                // A peer no member satisfies is an unmet peer, which the
+                // declaring member's own install reports.
+                if matches!(spec.role, SourceDepRole::Peer)
+                    && matched_member.is_none_or(|member| {
+                        lpm_workspace::validate_workspace_protocol_version(
+                            &spec.local_name,
+                            &spec.raw_spec,
+                            &member.version,
+                        )
+                        .is_err()
+                    })
+                {
                     continue;
                 }
-                let matched_member = workspace_index.get_by_name(&spec.local_name);
                 let Some(matched_member) = matched_member else {
                     let mut available: Vec<&str> = workspace_index
                         .members

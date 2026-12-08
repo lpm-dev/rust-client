@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct CaptureSink {
     summary_fields: Option<&'static [&'static str]>,
     value: Mutex<Option<serde_json::Value>>,
+    warnings: Mutex<Vec<String>>,
 }
 
 pub(crate) type CapturedInstallReport = Arc<CaptureSink>;
@@ -26,6 +27,7 @@ pub(crate) fn new_capture() -> CapturedInstallReport {
     Arc::new(CaptureSink {
         summary_fields: None,
         value: Mutex::new(None),
+        warnings: Mutex::new(Vec::new()),
     })
 }
 
@@ -33,6 +35,7 @@ pub(crate) fn new_summary_capture(fields: &'static [&'static str]) -> CapturedIn
     Arc::new(CaptureSink {
         summary_fields: Some(fields),
         value: Mutex::new(None),
+        warnings: Mutex::new(Vec::new()),
     })
 }
 
@@ -47,6 +50,23 @@ where
     F: Future,
 {
     INSTALL_REPORT_CAPTURE.scope(capture, future).await
+}
+
+/// Add `warning` to the `warnings` of the install envelope the active
+/// capture scope stores. Returns the warning when no scope is active, for the
+/// caller to report another way.
+pub(crate) fn push_warning(warning: String) -> Option<String> {
+    let mut warning = Some(warning);
+    let _ = INSTALL_REPORT_CAPTURE.try_with(|capture| {
+        if let Some(warning) = warning.take() {
+            capture
+                .warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(warning);
+        }
+    });
+    warning
 }
 
 pub(crate) fn take(capture: &CapturedInstallReport) -> Option<serde_json::Value> {
@@ -77,10 +97,30 @@ fn filter_summary_fields(
 /// one is set, otherwise pretty-printed to stdout.
 pub(crate) fn emit_install_json(json: &serde_json::Value) {
     let captured = INSTALL_REPORT_CAPTURE.try_with(|capture| {
-        let stored = match capture.summary_fields {
+        let mut stored = match capture.summary_fields {
             Some(fields) => filter_summary_fields(json, fields),
             None => json.clone(),
         };
+        let warnings = std::mem::take(
+            &mut *capture
+                .warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !warnings.is_empty()
+            && capture
+                .summary_fields
+                .is_none_or(|fields| fields.contains(&"warnings"))
+        {
+            let warnings = warnings.into_iter().map(serde_json::Value::String);
+            match stored
+                .get_mut("warnings")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                Some(existing) => existing.extend(warnings),
+                None => stored["warnings"] = serde_json::Value::Array(warnings.collect()),
+            }
+        }
         *capture
             .value
             .lock()
@@ -120,6 +160,50 @@ mod tests {
         assert_eq!(captured["used_lockfile"], true);
         assert!(captured.get("packages").is_none());
         assert!(captured.get("blocked_packages").is_none());
+    }
+
+    #[tokio::test]
+    async fn warnings_pushed_during_an_install_join_its_captured_envelope() {
+        assert_eq!(
+            push_warning("no scope".to_string()).as_deref(),
+            Some("no scope"),
+            "outside a capture scope the warning comes back to the caller",
+        );
+
+        let full = new_capture();
+        scope(Arc::clone(&full), async {
+            assert_eq!(push_warning("peer left out".to_string()), None);
+            emit_install_json(&serde_json::json!({ "warnings": ["earlier"] }));
+        })
+        .await;
+        assert_eq!(
+            take(&full).unwrap()["warnings"],
+            serde_json::json!(["earlier", "peer left out"])
+        );
+
+        let summary = new_summary_capture(&["count", "warnings"]);
+        scope(Arc::clone(&summary), async {
+            push_warning("peer left out".to_string());
+            emit_install_json(&serde_json::json!({ "count": 1 }));
+        })
+        .await;
+        assert_eq!(
+            take(&summary).unwrap()["warnings"],
+            serde_json::json!(["peer left out"])
+        );
+
+        let summary_without_warnings = new_summary_capture(&["count"]);
+        scope(Arc::clone(&summary_without_warnings), async {
+            push_warning("peer left out".to_string());
+            emit_install_json(&serde_json::json!({ "count": 1 }));
+        })
+        .await;
+        assert!(
+            take(&summary_without_warnings)
+                .unwrap()
+                .get("warnings")
+                .is_none()
+        );
     }
 
     #[tokio::test]

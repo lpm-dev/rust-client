@@ -114,20 +114,30 @@ pub(super) fn prepare_workspace_install_context(
     for member in &mut workspace_member_deps {
         member.optional = pkg.optional_dependencies.contains_key(&member.link_name);
     }
-    let direct_workspace_member_deps = if requested_v2_mode {
-        workspace_member_deps.clone()
-    } else {
-        Vec::new()
-    };
     let own_workspace_peer_links = match workspace.as_deref() {
-        Some(workspace) if recursive_target().is_some() => own_workspace_peer_links(
+        Some(workspace) => own_workspace_peer_links(
             pkg,
             workspace,
             &all_workspace_members,
             omit_policy,
             json_output,
         ),
-        _ => Vec::new(),
+        None => Vec::new(),
+    };
+    if !own_workspace_peer_links.is_empty() {
+        // A peer is linked only when no dependency the install keeps links
+        // its name, so a member link under that name is a dependency the
+        // omit policy leaves out, and gives the name to the peer.
+        workspace_member_deps.retain(|member| {
+            !own_workspace_peer_links
+                .iter()
+                .any(|peer| peer.link_name == member.link_name)
+        });
+    }
+    let direct_workspace_member_deps = if requested_v2_mode {
+        workspace_member_deps.clone()
+    } else {
+        Vec::new()
     };
 
     Ok(WorkspaceInstallContext {
@@ -140,15 +150,17 @@ pub(super) fn prepare_workspace_install_context(
     })
 }
 
-/// The project's own required peers that name a workspace member, by
-/// `workspace:` or by a range the member's version satisfies, and that it
-/// doesn't also link as a dependency under `omit_policy`. In a recursive
-/// install, where every member installs its own `node_modules`, the project
+/// The project's own peers that name a workspace member, by `workspace:` or
+/// by a range the member's version satisfies, and that no dependency the
+/// install keeps under `omit_policy` links. Every install of the project
 /// links them into its own `node_modules`, as pnpm and Bun install a
 /// project's own peers, so its code resolves them whether it runs from the
-/// project or is reached through the project's real path. A peer that
-/// names no member, or a member whose version doesn't satisfy it, is left
-/// out with a warning.
+/// project or is reached through the project's real path.
+///
+/// A peer under any other range is a registry peer and left to the
+/// resolver. A required `workspace:` or `catalog:` peer that names no
+/// member, or a member whose version it doesn't accept, is left out with a
+/// warning; an optional one is left out silently.
 pub(super) fn own_workspace_peer_links(
     pkg: &lpm_workspace::PackageJson,
     workspace: &lpm_workspace::Workspace,
@@ -161,55 +173,88 @@ pub(super) fn own_workspace_peer_links(
             || (!omit_policy.dev && pkg.dev_dependencies.contains_key(name))
             || (!omit_policy.optional && pkg.optional_dependencies.contains_key(name))
     };
-    let mut peers: Vec<(&String, &String)> = pkg
+    let mut peers: Vec<(&str, &str)> = pkg
         .peer_dependencies
         .iter()
         .filter(|(name, _)| {
-            pkg.name.as_deref() != Some(name.as_str())
-                && !linked_as_dependency(name)
-                && !pkg
-                    .peer_dependencies_meta
-                    .get(*name)
-                    .is_some_and(|meta| meta.optional)
+            pkg.name.as_deref() != Some(name.as_str()) && !linked_as_dependency(name)
         })
+        .map(|(name, range)| (name.as_str(), range.as_str()))
         .collect();
-    peers.sort();
+    if peers.is_empty() || all_workspace_members.is_empty() {
+        return Vec::new();
+    }
+    peers.sort_unstable();
 
-    let warn = |name: &str, error: &dyn std::fmt::Display| {
-        if !json_output {
-            output::warn(&format!(
-                "not linking peer {name} of {}: {error}",
-                pkg.name.as_deref().unwrap_or("this project")
-            ));
-        }
-    };
+    let members_by_name: HashMap<&str, &WorkspaceMemberLink> = all_workspace_members
+        .iter()
+        .map(|member| (member.name.as_str(), member))
+        .collect();
     let mut links = Vec::with_capacity(peers.len());
-    for (name, range) in peers {
-        let mut single = HashMap::from([(name.clone(), range.clone())]);
-        if range.starts_with("catalog:")
-            && let Err(error) = lpm_workspace::resolve_catalog_protocol(
-                &mut single,
-                &workspace.root_package.catalogs,
-            )
-        {
-            warn(name, &catalog_protocol_error_to_lpm(error));
-            continue;
-        }
-        let range = &single[name];
-        let link = if range.starts_with("workspace:") {
-            match extract_workspace_protocol_deps(&mut single, workspace) {
-                Ok(mut extracted) => extracted.pop(),
-                Err(error) => {
-                    warn(name, &error);
-                    None
-                }
+    for (name, raw_range) in peers {
+        let optional = pkg
+            .peer_dependencies_meta
+            .get(name)
+            .is_some_and(|meta| meta.optional);
+        let leave_out = |reason: &dyn std::fmt::Display| {
+            if !optional {
+                report_workspace_link_warning(
+                    format!(
+                        "not linking peer {name} of {}: {reason}",
+                        pkg.name.as_deref().unwrap_or("this project")
+                    ),
+                    json_output,
+                );
             }
-        } else {
-            extract_matching_workspace_semver_deps(&mut single, all_workspace_members).pop()
         };
-        links.extend(link);
+        let range = match lpm_workspace::resolve_catalog_reference(
+            name,
+            raw_range,
+            &workspace.root_package.catalogs,
+        ) {
+            Ok(resolved) => resolved.unwrap_or(raw_range),
+            Err(error) => {
+                leave_out(&catalog_protocol_error_to_lpm(error));
+                continue;
+            }
+        };
+        let member = members_by_name.get(name).copied();
+        let linked = if range.starts_with("workspace:") {
+            let Some(member) = member else {
+                leave_out(&format_args!("{range} names no workspace member"));
+                continue;
+            };
+            if let Err(reason) =
+                lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
+            {
+                leave_out(&reason);
+                continue;
+            }
+            member
+        } else {
+            match member {
+                Some(member) if member_satisfies_semver_range(member, range) => member,
+                _ => continue,
+            }
+        };
+        links.push(WorkspaceMemberLink {
+            optional,
+            ..linked.clone()
+        });
     }
     links
+}
+
+/// Report a warning about workspace links: in the install's JSON report
+/// when it prints one, otherwise on the terminal.
+pub(super) fn report_workspace_link_warning(message: String, json_output: bool) {
+    if json_output {
+        if let Some(unreported) = super::report_capture::push_warning(message) {
+            output::warn(&unreported);
+        }
+    } else {
+        output::warn(&message);
+    }
 }
 
 fn resolve_install_catalogs(
@@ -636,21 +681,10 @@ pub(super) fn extract_matching_workspace_semver_deps(
     let mut matching_names = Vec::new();
 
     for (name, raw_specifier) in deps.iter() {
-        let Some(member) = members_by_name.get(name.as_str()) else {
-            continue;
-        };
-        let Ok(lpm_resolver::Specifier::SemverRange(raw_range)) =
-            lpm_resolver::Specifier::parse(raw_specifier)
-        else {
-            continue;
-        };
-        let (Ok(range), Ok(version)) = (
-            lpm_resolver::NpmRange::parse(&raw_range),
-            lpm_resolver::NpmVersion::parse(&member.version),
-        ) else {
-            continue;
-        };
-        if range.satisfies(&version) {
+        if members_by_name
+            .get(name.as_str())
+            .is_some_and(|member| member_satisfies_semver_range(member, raw_specifier))
+        {
             matching_names.push(name.clone());
         }
     }
@@ -662,6 +696,22 @@ pub(super) fn extract_matching_workspace_semver_deps(
         extracted.push((*members_by_name[&name.as_str()]).clone());
     }
     extracted
+}
+
+/// Whether `raw_specifier` is a semver range `member`'s version satisfies.
+fn member_satisfies_semver_range(member: &WorkspaceMemberLink, raw_specifier: &str) -> bool {
+    let Ok(lpm_resolver::Specifier::SemverRange(raw_range)) =
+        lpm_resolver::Specifier::parse(raw_specifier)
+    else {
+        return false;
+    };
+    let (Ok(range), Ok(version)) = (
+        lpm_resolver::NpmRange::parse(&raw_range),
+        lpm_resolver::NpmVersion::parse(&member.version),
+    ) else {
+        return false;
+    };
+    range.satisfies(&version)
 }
 
 pub(super) fn workspace_member_cache_info(
@@ -1237,36 +1287,34 @@ pub(super) fn expand_workspace_member_deps_with_transitives(
             .into_iter()
             .flat_map(|dependencies| dependencies.keys().map(String::as_str))
             .collect();
-        let optional_peer_names: HashSet<&str> = value
-            .get("peerDependenciesMeta")
-            .and_then(|meta| meta.as_object())
-            .into_iter()
-            .flatten()
-            .filter(|(_, meta)| {
-                meta.get("optional")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .map(|(name, _)| name.as_str())
-            .collect();
         for field in ["dependencies", "peerDependencies", "optionalDependencies"] {
             let Some(deps_obj) = value.get(field).and_then(|v| v.as_object()) else {
                 continue;
             };
+            let peers = field == "peerDependencies";
             for (local_name, raw) in deps_obj {
-                // A missing optional peer isn't installed for any other
-                // package either.
-                if field == "peerDependencies" && optional_peer_names.contains(local_name.as_str())
-                {
-                    continue;
-                }
                 let Some(raw_s) = raw.as_str() else {
                     continue;
                 };
                 if !raw_s.starts_with("workspace:") {
                     continue;
                 }
-                let Some(target_member) = members_by_name.get(local_name.as_str()).copied() else {
+                let target_member = members_by_name.get(local_name.as_str()).copied();
+                // A peer no member satisfies is an unmet peer, which the
+                // declaring member's own install reports.
+                if peers
+                    && target_member.is_none_or(|member| {
+                        lpm_workspace::validate_workspace_protocol_version(
+                            local_name,
+                            raw_s,
+                            &member.version,
+                        )
+                        .is_err()
+                    })
+                {
+                    continue;
+                }
+                let Some(target_member) = target_member else {
                     // **Invariant invariant — fail closed.** Mirror
                     // the the invariant reject in `recurse_local_source_deps`
                     // (file:/link: walker) so unresolved transitive
@@ -1367,13 +1415,11 @@ tokio::task_local! {
     static RECURSIVE_TARGET: RecursiveTarget;
 }
 
-/// Run a target's install as part of a recursive install.
-///
-/// Every target of a recursive install installs its own `node_modules`, so
-/// a project links its own workspace peers there. When the workspace root
-/// is a target of the same install too, its own install owns the root's
-/// `node_modules` and reconciles away links it doesn't declare, possibly
-/// while a member writes there, so members link only into their own.
+/// Run a target's install as part of a recursive install. When the
+/// workspace root is a target of the same install too, its own install owns
+/// the root's `node_modules` and reconciles away links it doesn't declare,
+/// possibly while a member writes there, so members link only into their
+/// own.
 pub(super) async fn as_recursive_target<F: std::future::Future>(
     root_target_in_run: bool,
     future: F,
@@ -1387,18 +1433,45 @@ fn recursive_target() -> Option<RecursiveTarget> {
     RECURSIVE_TARGET.try_with(|target| *target).ok()
 }
 
+/// What [`link_workspace_members`] linked into the project's own
+/// `node_modules`.
+#[derive(Debug, Default)]
+pub(super) struct WorkspaceLinks {
+    pub(super) linked: usize,
+    /// Own peers left out because the install placed a package under their
+    /// name.
+    pub(super) occupied_peers: Vec<String>,
+}
+
+impl WorkspaceLinks {
+    /// Warn about the own peers left out. Only the install's first linking
+    /// pass reports, so a relink doesn't repeat it.
+    pub(super) fn report(&self, project_name: Option<&str>, project_dir: &Path, json_output: bool) {
+        for name in &self.occupied_peers {
+            report_workspace_link_warning(
+                format!(
+                    "not linking peer {name} of {}: {} holds a package the install placed there",
+                    project_name.unwrap_or("this project"),
+                    project_dir.join("node_modules").join(name).display(),
+                ),
+                json_output,
+            );
+        }
+    }
+}
+
 /// Symlink workspace member dependencies, and the project's own workspace
 /// peers (see [`own_workspace_peer_links`]), into
-/// `<project_dir>/node_modules/<name>`.
+/// `<project_dir>/node_modules/<name>`. An own peer replaces a link under
+/// its name but never a package the install placed there.
 ///
 /// A member installed without the workspace root, on its own or in a
 /// filtered recursive install, also links its member dependencies into the
-/// root's `node_modules`: they may not be installed themselves, and their
-/// code, reached through its real path, resolves its own workspace
-/// dependencies from the root. There it replaces only a link into a member,
-/// never an entry of the root's own, and a link it adds or changes marks the
-/// root's install stale, so the root's next install reconciles it. When the root is a target of the same recursive install,
-/// the root's `node_modules` is left to it (see [`as_recursive_target`]).
+/// root's `node_modules` (see [`link_members_at_workspace_root`]): they may
+/// not be installed themselves, and their code, reached through its real
+/// path, resolves its own workspace dependencies from the root. When the
+/// root is a target of the same recursive install, the root's
+/// `node_modules` is left to it (see [`as_recursive_target`]).
 ///
 /// Called AFTER `link_packages` (or `link_packages_hoisted`) so that the
 /// linker's stale-symlink cleanup pass — which removes any
@@ -1408,32 +1481,24 @@ fn recursive_target() -> Option<RecursiveTarget> {
 /// so they would be wiped on every install if we created them BEFORE the
 /// linker. The post-link order also means the helper has to be idempotent
 /// across re-runs (it cleans any pre-existing entry at the link path).
-///
-/// Returns the number of links made in the project's own `node_modules`.
 pub(super) fn link_workspace_members(
     project_dir: &Path,
     members: &[WorkspaceMemberLink],
     own_peers: &[WorkspaceMemberLink],
-) -> Result<usize, LpmError> {
+) -> Result<WorkspaceLinks, LpmError> {
     if members.is_empty() && own_peers.is_empty() {
-        return Ok(0);
+        return Ok(WorkspaceLinks::default());
     }
 
     let node_modules = project_dir.join("node_modules");
     std::fs::create_dir_all(&node_modules).map_err(LpmError::Io)?;
-    let link = |node_modules: &Path, member: &WorkspaceMemberLink| {
-        lpm_linker::link_workspace_member(node_modules, &member.link_name, &member.source_dir)
-            .map_err(|e| {
-                LpmError::Workspace(format!(
-                    "failed to link workspace member {}: {e}",
-                    member.link_name
-                ))
-            })
-    };
     for member in members {
-        link(&node_modules, member)?;
+        link_member(&node_modules, member)?;
     }
-    let mut own_peer_count = 0usize;
+    let mut links = WorkspaceLinks {
+        linked: members.len(),
+        occupied_peers: Vec::new(),
+    };
     for peer in own_peers {
         if members
             .iter()
@@ -1441,57 +1506,201 @@ pub(super) fn link_workspace_members(
         {
             continue;
         }
-        link(&node_modules, peer)?;
-        own_peer_count += 1;
+        if node_modules
+            .join(&peer.link_name)
+            .symlink_metadata()
+            .is_ok_and(|metadata| !lpm_common::is_symlink_or_junction(&metadata))
+        {
+            links.occupied_peers.push(peer.link_name.clone());
+            continue;
+        }
+        link_member(&node_modules, peer)?;
+        links.linked += 1;
     }
 
-    if recursive_target().is_none_or(|target| !target.root_target_in_run)
+    if !members.is_empty()
+        && recursive_target().is_none_or(|target| !target.root_target_in_run)
         && let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
             .ok()
             .flatten()
             .filter(|workspace| workspace.root != project_dir)
     {
-        link_members_at_workspace_root(&workspace, members, link)?;
+        link_members_at_workspace_root(&workspace, members)?;
     }
-    Ok(members.len() + own_peer_count)
+    Ok(links)
 }
 
+fn link_member(node_modules: &Path, member: &WorkspaceMemberLink) -> Result<(), LpmError> {
+    lpm_linker::link_workspace_member(node_modules, &member.link_name, &member.source_dir).map_err(
+        |e| {
+            LpmError::Workspace(format!(
+                "failed to link workspace member {}: {e}",
+                member.link_name
+            ))
+        },
+    )
+}
+
+/// The root's record of the links installs without the root made in its
+/// `node_modules`: each name with the target it was given, relative to the
+/// root.
+const ROOT_MEMBER_LINKS_FILE: &str = "workspace-root-links.json";
+
+/// Serializes the root's links and their record between the targets of one
+/// filtered recursive install. Separate installs hold the root's install
+/// lock.
+static ROOT_MEMBER_LINKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct RootMemberLinks {
+    links: std::collections::BTreeMap<String, String>,
+}
+
+impl RootMemberLinks {
+    fn read(workspace_root: &Path) -> Self {
+        lpm_common::read_text_file_capped(
+            &lpm_common::project_state_dir(workspace_root).join(ROOT_MEMBER_LINKS_FILE),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+    }
+
+    fn write(&self, workspace_root: &Path) -> Result<(), LpmError> {
+        let state_dir =
+            lpm_common::ensure_project_state_dir(workspace_root).map_err(LpmError::Io)?;
+        let content = serde_json::to_vec_pretty(self)
+            .map_err(|error| LpmError::Io(std::io::Error::other(error)))?;
+        lpm_common::write_file_atomic_with_options(
+            &state_dir.join(ROOT_MEMBER_LINKS_FILE),
+            content,
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+        )
+        .map_err(LpmError::Io)
+    }
+}
+
+/// Link `members` into the workspace root's `node_modules`, where member
+/// code reached through its real path finds its own workspace dependencies.
+///
+/// An entry there belongs to the root unless an install without the root
+/// made it. A name the root declares, or the root's own name, is linked only
+/// while absent. Any other entry is replaced only when it is a link that
+/// dangles, or that still points where an install without the root pointed
+/// it, as the root's record says. So a link to a member that moved, or whose
+/// publish directory changed, is repaired, while the root's own links, real
+/// directories and links no such install made stay as they are.
 fn link_members_at_workspace_root(
     workspace: &lpm_workspace::Workspace,
     members: &[WorkspaceMemberLink],
-    link: impl Fn(&Path, &WorkspaceMemberLink) -> Result<(), LpmError>,
 ) -> Result<(), LpmError> {
-    let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
     let root_node_modules = workspace.root.join("node_modules");
-    let member_dirs: Vec<PathBuf> = workspace
-        .members
-        .iter()
-        .map(|member| canonicalize(&member.path))
-        .collect();
-    let mut changed = false;
+    let canonical_root =
+        crate::workspace_discovery_cache::canonicalize_or_original(&workspace.root);
+    let _guard = ROOT_MEMBER_LINKS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut record: Option<RootMemberLinks> = None;
+    let mut recorded = false;
+    let mut result = Ok(());
     for member in members {
         let entry = root_node_modules.join(&member.link_name);
+        let target = resolve_through_existing_ancestors(&member.source_dir);
         if let Ok(metadata) = entry.symlink_metadata() {
-            // Only a link into a member, as an earlier install without the
-            // root left, is replaced. Anything else is the root's own.
-            let Some(target) = lpm_common::is_symlink_or_junction(&metadata)
-                .then(|| entry.canonicalize().ok())
-                .flatten()
-            else {
+            if !lpm_common::is_symlink_or_junction(&metadata) {
                 continue;
-            };
-            if target == canonicalize(&member.source_dir)
-                || !member_dirs.iter().any(|dir| target.starts_with(dir))
+            }
+            let current = link_destination(&entry);
+            if current.as_ref() == Some(&target)
+                || root_declares(&workspace.root_package, &member.link_name)
             {
                 continue;
             }
+            let dangling = std::fs::metadata(&entry)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !dangling {
+                let record = record.get_or_insert_with(|| RootMemberLinks::read(&workspace.root));
+                let made_without_the_root = current
+                    .as_deref()
+                    .and_then(|current| relative_to_root(current, &canonical_root))
+                    .is_some_and(|current| {
+                        record.links.get(&member.link_name).map(String::as_str) == Some(current)
+                    });
+                if !made_without_the_root {
+                    continue;
+                }
+            }
         }
-        std::fs::create_dir_all(&root_node_modules).map_err(LpmError::Io)?;
-        link(&root_node_modules, member)?;
-        changed = true;
+        if let Err(error) = std::fs::create_dir_all(&root_node_modules)
+            .map_err(LpmError::Io)
+            .and_then(|()| link_member(&root_node_modules, member))
+        {
+            result = Err(error);
+            break;
+        }
+        if let Some(target) = relative_to_root(&target, &canonical_root) {
+            record
+                .get_or_insert_with(|| RootMemberLinks::read(&workspace.root))
+                .links
+                .insert(member.link_name.clone(), target.to_owned());
+            recorded = true;
+        }
     }
-    if changed {
-        super::sync_noop::mark_workspace_root_install_stale(&workspace.root)?;
+    if recorded && let Some(record) = &record {
+        result = result.and(record.write(&workspace.root));
     }
-    Ok(())
+    result
+}
+
+fn root_declares(root: &lpm_workspace::PackageJson, name: &str) -> bool {
+    root.name.as_deref() == Some(name)
+        || root.dependencies.contains_key(name)
+        || root.dev_dependencies.contains_key(name)
+        || root.optional_dependencies.contains_key(name)
+        || root.peer_dependencies.contains_key(name)
+}
+
+fn relative_to_root<'a>(path: &'a Path, canonical_root: &Path) -> Option<&'a str> {
+    path.strip_prefix(canonical_root).ok()?.to_str()
+}
+
+/// Where the link at `entry` points, resolved as far as the filesystem
+/// goes, so a dangling link still compares with the target it was given.
+fn link_destination(entry: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(entry).ok()?;
+    let target = if target.is_absolute() {
+        target
+    } else {
+        entry.parent()?.join(target)
+    };
+    Some(resolve_through_existing_ancestors(&target))
+}
+
+/// `path` with its longest existing ancestor canonicalized and the rest
+/// appended lexically.
+fn resolve_through_existing_ancestors(path: &Path) -> PathBuf {
+    let mut existing = path;
+    loop {
+        if let Ok(mut resolved) = existing.canonicalize() {
+            for component in path
+                .strip_prefix(existing)
+                .unwrap_or_else(|_| Path::new(""))
+                .components()
+            {
+                match component {
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    component => resolved.push(component),
+                }
+            }
+            return resolved;
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return path.to_path_buf(),
+        }
+    }
 }

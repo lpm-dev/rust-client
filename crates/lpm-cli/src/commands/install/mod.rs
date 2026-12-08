@@ -1718,7 +1718,15 @@ async fn run_with_options_under_store_lock(
     let mut deps = manifest_deps.clone();
     validate_workspace_self_dependencies(&pkg, &mut deps)?;
 
-    let declared_deps = deps.clone();
+    let declared_deps = {
+        let mut declared = deps.clone();
+        for (name, range) in &pkg.peer_dependencies {
+            declared
+                .entry(name.clone())
+                .or_insert_with(|| range.clone());
+        }
+        declared
+    };
 
     let WorkspaceInstallContext {
         workspace,
@@ -2746,15 +2754,16 @@ async fn run_with_options_under_store_lock(
     // install (they're not in `direct_names` because workspace members were
     // stripped from `deps` before resolution by `extract_workspace_protocol_deps`).
     // Re-creating them here every time keeps the layout consistent.
-    let workspace_links_created = link_workspace_members(
+    let workspace_links = link_workspace_members(
         project_dir,
         &workspace_member_deps,
         &own_workspace_peer_links,
     )?;
-    if workspace_links_created > 0 && !json_output {
+    workspace_links.report(pkg.name.as_deref(), project_dir, json_output);
+    if workspace_links.linked > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",
-            install_ui::bold(&workspace_links_created.to_string())
+            install_ui::bold(&workspace_links.linked.to_string())
         ));
     }
 
@@ -2797,6 +2806,13 @@ async fn run_with_options_under_store_lock(
         )?
     {
         link_result.bin_linked = bin_linked;
+        // Refreshing the patched packages' links can relink the root
+        // symlinks the workspace links replaced.
+        link_workspace_members(
+            project_dir,
+            &workspace_member_deps,
+            &own_workspace_peer_links,
+        )?;
     }
     drop(v2_plan);
     let baseline_index = store_version.uses_virtual_store().then(|| {

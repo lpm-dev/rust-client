@@ -1915,6 +1915,7 @@ const TARGET_REPORT_FIELDS: &[&str] = &[
     "timing",
     "security",
     "audit_summary",
+    "warnings",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -1942,6 +1943,9 @@ fn emit_workspace_install_report(
                 if let Some(report) = &outcome.report {
                     for field in TARGET_REPORT_FIELDS {
                         if let Some(value) = report.get(field) {
+                            if *field == "warnings" && value.as_array().is_some_and(Vec::is_empty) {
+                                continue;
+                            }
                             target[*field] = if *field == "timing" {
                                 recursive_target_timing(value)
                             } else {

@@ -1205,25 +1205,27 @@ fn install_script_rules_current(install_hash: &str) -> bool {
         .any(|line| line.strip_prefix("r:") == Some(lpm_security::INSTALL_SCRIPT_RULES))
 }
 
-/// How a project links workspace members. Under layout 2, in a recursive
-/// install a project links its own workspace peers, members leave the root's
-/// `node_modules` to the root when it installs too, and otherwise replace
-/// only links into members there. A workspace project linked under an
-/// earlier layout may lack its peers, or, at a workspace root, hold members'
-/// links, even over the root's own, so it is linked again once.
+/// How a project links workspace members. Under layout 2 every install of
+/// a project links its own workspace peers into its own `node_modules`, and
+/// in a recursive install that includes the workspace root, members leave
+/// the root's `node_modules` to the root. A workspace project linked under
+/// an earlier layout may lack its peers, or, at a workspace root, hold
+/// members' links, even over the root's own, so it is linked again once.
 pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "2";
 
 /// Whether the install recorded in `install_hash` linked workspace members
 /// under [`WORKSPACE_LINK_LAYOUT`]. A project outside any workspace links
-/// none, so any layout is current for it; only that case reads the
-/// manifests around `project_dir`.
+/// none, so any layout is current for it. Telling which, for a record
+/// without the layout, reads only the manifests up the directory tree, and
+/// a project whose workspace can't be read counts as linked under an
+/// earlier layout.
 fn workspace_links_current(install_hash: &str, project_dir: &Path) -> bool {
     install_hash
         .lines()
         .any(|line| line.strip_prefix("w:") == Some(WORKSPACE_LINK_LAYOUT))
-        || !matches!(
-            crate::workspace_discovery_cache::discover_workspace(project_dir),
-            Ok(Some(_))
+        || matches!(
+            crate::workspace_discovery_cache::find_workspace_root(project_dir),
+            Ok(None)
         )
 }
 
@@ -3843,6 +3845,39 @@ mod tests {
 
         assert!(check_install_state_with_content(p, pkg).up_to_date);
         assert!(check_install_state(p).up_to_date);
+    }
+
+    #[test]
+    fn a_member_whose_sibling_manifest_is_broken_is_still_relinked_under_an_earlier_layout() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let _home = scoped_home_for(root);
+        fs::write(
+            root.join("package.json"),
+            r#"{"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("packages/broken")).unwrap();
+        fs::write(root.join("packages/broken/package.json"), "{ not json").unwrap();
+        let p = root.join("packages/app");
+        fs::create_dir_all(p.join("node_modules")).unwrap();
+        let pkg = r#"{"name":"app","dependencies":{}}"#;
+        fs::write(p.join("package.json"), pkg).unwrap();
+        fs::write(p.join("lpm.lock"), "").unwrap();
+        let hash = check_install_state_with_content(&p, pkg).hash.unwrap();
+        write_install_hash(&p, &hash, lpm_linker::LinkerMode::default()).unwrap();
+
+        let hash_file = p.join(".lpm").join("install-hash");
+        let earlier: String = fs::read_to_string(&hash_file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("w:"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&hash_file, earlier).unwrap();
+
+        assert!(!check_install_state_with_content(&p, pkg).up_to_date);
+        assert!(!check_install_state(&p).up_to_date);
     }
 
     #[test]

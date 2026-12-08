@@ -612,7 +612,7 @@ fn link_workspace_members_creates_node_modules_symlink_to_member_source_dir() {
     }];
 
     let linked = link_workspace_members(&app_dir, &members, &[]).unwrap();
-    assert_eq!(linked, 1);
+    assert_eq!(linked.linked, 1);
 
     // node_modules/@test/core must exist and resolve back to packages/core
     let link_path = app_dir.join("node_modules").join("@test").join("core");
@@ -694,7 +694,7 @@ async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_ins
     .await
     .unwrap();
 
-    assert_eq!(linked, 1);
+    assert_eq!(linked.linked, 1);
     assert_eq!(
         std::fs::canonicalize(app_dir.join("node_modules/@test/core")).unwrap(),
         core_dir.canonicalize().unwrap(),
@@ -836,9 +836,86 @@ fn link_workspace_members_links_a_root_declared_name_the_root_has_not_installed(
         std::fs::canonicalize(root.join("node_modules/@test/core")).unwrap(),
         core_dir.canonicalize().unwrap(),
     );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".lpm/install-hash")).unwrap(),
+        "recorded\n",
+        "a fallback link at the root leaves the root's install record alone",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn link_workspace_members_leaves_a_root_link_that_already_matches_in_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/core", "packages/core"),
+        ],
+    );
+    let app_dir = root.join("packages/app");
+    let core_dir = root.join("packages/core");
+    let members = [member_link("@test/core", &core_dir)];
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
+    let root_link = root.join("node_modules/@test/core");
+    let first = root_link.symlink_metadata().unwrap().ino();
+
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
+
+    assert_eq!(
+        root_link.symlink_metadata().unwrap().ino(),
+        first,
+        "a root link that already points at the member is not written again",
+    );
+}
+
+#[test]
+fn a_root_link_made_before_a_failed_one_is_still_repaired_when_its_member_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/core", "packages/core"),
+            ("@zzz/late", "packages/late"),
+        ],
+    );
+    let app_dir = root.join("packages/app");
+    let core_dir = root.join("packages/core");
+    let late_dir = root.join("packages/late");
+    std::fs::create_dir_all(root.join("node_modules")).unwrap();
+    std::fs::write(root.join("node_modules/@zzz"), "not a scope directory").unwrap();
+
+    let members = [
+        member_link("@test/core", &core_dir),
+        member_link("@zzz/late", &late_dir),
+    ];
     assert!(
-        !root.join(".lpm/install-hash").exists(),
-        "a link added at the root marks the root's install stale",
+        link_workspace_members(&app_dir, &members, &[]).is_err(),
+        "the root's @zzz entry is a file, so linking @zzz/late there fails",
+    );
+    std::fs::remove_file(root.join("node_modules/@zzz")).unwrap();
+
+    let core_dist = core_dir.join("dist");
+    std::fs::create_dir_all(&core_dist).unwrap();
+    let members = [
+        WorkspaceMemberLink {
+            source_dir: core_dist.clone(),
+            ..member_link("@test/core", &core_dir)
+        },
+        member_link("@zzz/late", &late_dir),
+    ];
+    link_workspace_members(&app_dir, &members, &[]).unwrap();
+
+    assert_eq!(
+        std::fs::canonicalize(root.join("node_modules/@test/core")).unwrap(),
+        core_dist.canonicalize().unwrap(),
+        "the root link made before the failure counts as a member install's own",
     );
 }
 
@@ -900,19 +977,30 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
 
     assert_eq!(
         link_names(InstallOmitPolicy::default()),
-        ["@test/icons", "@test/theme"],
-        "required peers naming members, by workspace: or a matching range; not a \
-         linked dependency, an optional peer, a missing member, the project itself \
-         or a registry package",
+        ["@test/extra", "@test/icons", "@test/theme"],
+        "peers naming members, by workspace: or a matching range; not a linked \
+         dependency, a missing member, the project itself or a registry package",
     );
     assert_eq!(
         link_names(InstallOmitPolicy {
             dev: true,
             optional: false,
         }),
-        ["@test/icons", "@test/theme", "@test/tooling"],
+        ["@test/extra", "@test/icons", "@test/theme", "@test/tooling"],
         "a peer also declared as a devDependency is linked as a peer when dev \
          dependencies are left out",
+    );
+    assert!(
+        super::super::workspace::own_workspace_peer_links(
+            &pkg,
+            &workspace,
+            &all_members,
+            InstallOmitPolicy::default(),
+            true,
+        )
+        .iter()
+        .all(|link| link.optional == (link.link_name == "@test/extra")),
+        "only the peer its manifest marks optional is linked as optional",
     );
 }
 

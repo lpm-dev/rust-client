@@ -766,12 +766,13 @@ pub(super) async fn run_link_and_finish(
     // the regular linker run. Same rationale as the online path — see
     // `run_with_options`. Offline mode does not write a lockfile entry for
     // workspace members because they're never resolved through the registry.
-    let workspace_links_created =
+    let workspace_links =
         link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
-    if workspace_links_created > 0 && !json_output {
+    workspace_links.report(pkg.name.as_deref(), project_dir, json_output);
+    if workspace_links.linked > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",
-            install_ui::bold(&workspace_links_created.to_string())
+            install_ui::bold(&workspace_links.linked.to_string())
         ));
     }
 
@@ -824,6 +825,9 @@ pub(super) async fn run_link_and_finish(
         )?
     {
         link_result.bin_linked = bin_linked;
+        // Refreshing the patched packages' links can relink the root
+        // symlinks the workspace links replaced.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
     }
     let baseline_index = store_version.uses_virtual_store().then(|| {
         build_materialized_baseline_index(

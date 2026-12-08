@@ -752,18 +752,6 @@ fn workspace_sync_noop_state_path(workspace_root: &Path) -> std::path::PathBuf {
         .join(WORKSPACE_SYNC_NOOP_FILENAME)
 }
 
-/// Make the next install of the workspace root a real one, which
-/// reconciles its `node_modules`: a member installed without the root
-/// changed links there.
-pub(super) fn mark_workspace_root_install_stale(workspace_root: &Path) -> Result<(), LpmError> {
-    remove_workspace_sync_noop_state(workspace_root);
-    match std::fs::remove_file(workspace_root.join(".lpm").join("install-hash")) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(LpmError::Io(error)),
-    }
-}
-
 fn remove_workspace_sync_noop_state(workspace_root: &Path) {
     let path = workspace_sync_noop_state_path(workspace_root);
     if path.exists() {

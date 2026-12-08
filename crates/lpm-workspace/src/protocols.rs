@@ -168,46 +168,14 @@ pub fn resolve_catalog_protocol(
     let mut resolved = Vec::new();
 
     for (name, range) in deps.iter_mut() {
-        if !range.starts_with("catalog:") {
+        let Some(catalog_ref) = range.strip_prefix("catalog:") else {
             continue;
-        }
-
-        let catalog_ref = &range["catalog:".len()..];
-        let catalog_name = if catalog_ref.is_empty() {
-            "default".to_string()
-        } else {
-            catalog_ref.to_string()
         };
-
-        let catalog = catalogs.get(catalog_name.as_str()).ok_or_else(|| {
-            CatalogProtocolError::CatalogNotFound {
-                dependency: name.clone(),
-                catalog: catalog_name.clone(),
-                available: format_catalog_keys(catalogs.keys()),
-            }
-        })?;
-
-        let version =
-            catalog
-                .get(name.as_str())
-                .ok_or_else(|| CatalogProtocolError::EntryNotFound {
-                    dependency: name.clone(),
-                    catalog: catalog_name.clone(),
-                    available: format_catalog_keys(catalog.keys()),
-                })?;
-
-        if version.starts_with("catalog:") {
-            return Err(CatalogProtocolError::RecursiveDefinition {
-                dependency: name.clone(),
-                catalog: catalog_name,
-                specifier: version.clone(),
-            });
-        }
-
-        let original = range.clone();
-        *range = version.clone();
+        let catalog_name = catalog_name(catalog_ref).to_string();
+        let version = catalog_entry(name, &catalog_name, catalogs)?;
+        let original = std::mem::replace(range, version.clone());
         resolved.push(CatalogProtocolResolution {
-            catalog_name: catalog_name.to_string(),
+            catalog_name,
             package_name: name.clone(),
             reference: original,
             specifier: version.clone(),
@@ -215,6 +183,58 @@ pub fn resolve_catalog_protocol(
     }
 
     Ok(resolved)
+}
+
+/// The specifier `reference`, a `catalog:` or `catalog:{name}` reference for
+/// `dependency`, stands for, or `None` when `reference` is no catalog
+/// reference. Resolves exactly as [`resolve_catalog_protocol`] does.
+pub fn resolve_catalog_reference<'a>(
+    dependency: &str,
+    reference: &str,
+    catalogs: &'a HashMap<String, HashMap<String, String>>,
+) -> Result<Option<&'a str>, CatalogProtocolError> {
+    let Some(catalog_ref) = reference.strip_prefix("catalog:") else {
+        return Ok(None);
+    };
+    catalog_entry(dependency, catalog_name(catalog_ref), catalogs).map(|entry| Some(entry.as_str()))
+}
+
+fn catalog_name(catalog_ref: &str) -> &str {
+    if catalog_ref.is_empty() {
+        "default"
+    } else {
+        catalog_ref
+    }
+}
+
+fn catalog_entry<'a>(
+    dependency: &str,
+    catalog_name: &str,
+    catalogs: &'a HashMap<String, HashMap<String, String>>,
+) -> Result<&'a String, CatalogProtocolError> {
+    let catalog =
+        catalogs
+            .get(catalog_name)
+            .ok_or_else(|| CatalogProtocolError::CatalogNotFound {
+                dependency: dependency.to_string(),
+                catalog: catalog_name.to_string(),
+                available: format_catalog_keys(catalogs.keys()),
+            })?;
+    let version = catalog
+        .get(dependency)
+        .ok_or_else(|| CatalogProtocolError::EntryNotFound {
+            dependency: dependency.to_string(),
+            catalog: catalog_name.to_string(),
+            available: format_catalog_keys(catalog.keys()),
+        })?;
+    if version.starts_with("catalog:") {
+        return Err(CatalogProtocolError::RecursiveDefinition {
+            dependency: dependency.to_string(),
+            catalog: catalog_name.to_string(),
+            specifier: version.clone(),
+        });
+    }
+    Ok(version)
 }
 
 fn format_catalog_keys<'a>(keys: impl Iterator<Item = &'a String>) -> String {
@@ -464,6 +484,51 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("dependency 'vue' not found in catalog"));
+    }
+
+    #[test]
+    fn a_single_catalog_reference_resolves_as_the_dependency_map_does() {
+        let catalogs = HashMap::from([
+            (
+                "default".to_string(),
+                HashMap::from([("react".to_string(), "^18.2.0".to_string())]),
+            ),
+            (
+                "testing".to_string(),
+                HashMap::from([
+                    ("vitest".to_string(), "^3.0.0".to_string()),
+                    ("loop".to_string(), "catalog:".to_string()),
+                ]),
+            ),
+        ]);
+
+        assert_eq!(
+            resolve_catalog_reference("react", "catalog:", &catalogs).unwrap(),
+            Some("^18.2.0")
+        );
+        assert_eq!(
+            resolve_catalog_reference("vitest", "catalog:testing", &catalogs).unwrap(),
+            Some("^3.0.0")
+        );
+        assert_eq!(
+            resolve_catalog_reference("react", "^18.0.0", &catalogs).unwrap(),
+            None
+        );
+        for (dependency, reference) in [
+            ("vue", "catalog:"),
+            ("react", "catalog:missing"),
+            ("loop", "catalog:testing"),
+        ] {
+            let mut deps = HashMap::from([(dependency.to_string(), reference.to_string())]);
+            assert_eq!(
+                resolve_catalog_reference(dependency, reference, &catalogs)
+                    .unwrap_err()
+                    .to_string(),
+                resolve_catalog_protocol(&mut deps, &catalogs)
+                    .unwrap_err()
+                    .to_string(),
+            );
+        }
     }
 
     #[test]

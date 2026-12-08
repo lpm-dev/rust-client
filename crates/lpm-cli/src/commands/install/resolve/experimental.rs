@@ -728,12 +728,13 @@ pub(in crate::commands::install) async fn run(
     stage_timings.link_task_await_ms = link_outcome.task_await_ms;
     stage_timings.link_finalize_ms = link_outcome.finalize_ms;
     let mut link_result = link_outcome.result;
-    let workspace_links_created =
+    let workspace_links =
         link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
-    if workspace_links_created > 0 && !json_output {
+    workspace_links.report(pkg.name.as_deref(), project_dir, json_output);
+    if workspace_links.linked > 0 && !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Linked {} workspace member(s)",
-            install_ui::bold(&workspace_links_created.to_string())
+            install_ui::bold(&workspace_links.linked.to_string())
         ));
     }
     retain_omitted_patch_targets(&mut omitted_patch_targets, install_packages.iter());
@@ -761,6 +762,9 @@ pub(in crate::commands::install) async fn run(
         )?
     {
         link_result.bin_linked = bin_linked;
+        // Refreshing the patched packages' links can relink the root
+        // symlinks the workspace links replaced.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
     }
     persist_patch_state(
         project_dir,
