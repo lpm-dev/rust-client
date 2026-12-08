@@ -192,6 +192,7 @@ pub(super) fn enqueue_child_deps(
                 canonical,
                 range,
                 optional: peer.optional,
+                range_overridden: false,
             });
             state.work_stats.peer_requirement_count =
                 state.work_stats.peer_requirement_count.saturating_add(1);

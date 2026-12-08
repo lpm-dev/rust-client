@@ -7,8 +7,10 @@ use super::prelude::*;
 pub struct RootDependencies {
     pub(crate) dependencies: HashMap<String, String>,
     pub(crate) optional_names: HashSet<String>,
-    /// Version specs the workspace's packages declare, by package name.
-    pub(crate) workspace_specs: HashMap<String, Vec<String>>,
+    pub(crate) workspace_specs: Option<Arc<WorkspaceSpecs>>,
+    /// For a workspace union, the local name each importer declared a
+    /// synthetic root dependency under, where it names that package itself.
+    pub(crate) declared_names: HashMap<String, String>,
 }
 
 impl RootDependencies {
@@ -16,8 +18,7 @@ impl RootDependencies {
     pub fn required(dependencies: HashMap<String, String>) -> Self {
         Self {
             dependencies,
-            optional_names: HashSet::new(),
-            workspace_specs: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -31,14 +32,14 @@ impl RootDependencies {
         Self {
             dependencies,
             optional_names,
-            workspace_specs: HashMap::new(),
+            ..Self::default()
         }
     }
 
-    /// The version specs the workspace's packages declare, by package name.
-    /// A peer the resolution installs is preferred at a version one of them
-    /// accepts, as pnpm and Bun prefer the versions a workspace already uses.
-    pub fn with_workspace_specs(mut self, workspace_specs: HashMap<String, Vec<String>>) -> Self {
+    /// The version specs the workspace's packages declare. A peer the
+    /// resolution installs is preferred at a version they accept, as pnpm and
+    /// Bun prefer the versions a workspace already uses.
+    pub fn with_workspace_specs(mut self, workspace_specs: Option<Arc<WorkspaceSpecs>>) -> Self {
         self.workspace_specs = workspace_specs;
         self
     }
@@ -46,6 +47,67 @@ impl RootDependencies {
     #[inline]
     pub(crate) fn is_optional(&self, local_name: &str) -> bool {
         self.optional_names.contains(local_name)
+    }
+}
+
+/// The registry version specs a workspace's packages declare, parsed once
+/// per workspace and shared by every importer's resolution.
+#[derive(Debug, Default)]
+pub struct WorkspaceSpecs {
+    ranges: HashMap<CanonicalKey, Box<[NpmRange]>>,
+}
+
+impl WorkspaceSpecs {
+    /// Specs that don't parse as a range or a dist-tag are left out, as are
+    /// repeats of a spec already declared for the package.
+    pub fn from_specs<'a>(specs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut ranges: HashMap<CanonicalKey, Vec<NpmRange>> = HashMap::new();
+        for (name, spec) in specs {
+            let Ok(range) = NpmRange::parse_registry_spec(spec) else {
+                continue;
+            };
+            let declared = ranges.entry(CanonicalKey::from_dep_name(name)).or_default();
+            if !declared.iter().any(|known| known.raw() == range.raw()) {
+                declared.push(range);
+            }
+        }
+        Self {
+            ranges: ranges
+                .into_iter()
+                .map(|(canonical, ranges)| (canonical, ranges.into_boxed_slice()))
+                .collect(),
+        }
+    }
+
+    /// One set holding every spec of `all`.
+    pub(crate) fn merged<'a>(all: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut ranges: HashMap<CanonicalKey, Vec<NpmRange>> = HashMap::new();
+        for specs in all {
+            for (canonical, specs) in &specs.ranges {
+                let declared = ranges.entry(canonical.clone()).or_default();
+                for range in specs {
+                    if !declared.iter().any(|known| known.raw() == range.raw()) {
+                        declared.push(range.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            ranges: ranges
+                .into_iter()
+                .map(|(canonical, ranges)| (canonical, ranges.into_boxed_slice()))
+                .collect(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn ranges(&self, canonical: &CanonicalKey) -> Option<&[NpmRange]> {
+        self.ranges.get(canonical).map(AsRef::as_ref)
     }
 }
 

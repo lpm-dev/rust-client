@@ -68,6 +68,9 @@ pub(super) struct PeerRequirement {
     /// post-resolve `check_unmet_peers` pass already suppresses the
     /// missing-peer warning for this set.
     pub(super) optional: bool,
+    /// An override set [`Self::range`], so the override, not the
+    /// project's own copy of the package, decides the provider.
+    pub(super) range_overridden: bool,
 }
 
 /// One best-effort peer-conflict report. Surfaced when a peer canonical

@@ -1303,6 +1303,26 @@ struct LocalProviderFingerprint {
     manifest: Vec<u8>,
 }
 
+/// Whether `consumer`'s `peer` is bound to the project's own declaration of
+/// it: the project's copy, even out of range, stays the only one rather than
+/// the root's being imported beside it.
+fn bound_to_own_declaration(
+    packages: &[InstallPackage],
+    consumer: &InstallPackage,
+    peer: &str,
+) -> bool {
+    let Some(target) = consumer.peer_targets.get(peer) else {
+        return false;
+    };
+    packages.iter().any(|package| {
+        package.instance_id == Some(*target)
+            && package
+                .root_link_names
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|name| name == peer))
+    })
+}
+
 struct RootProviderSnapshot {
     root_dir: PathBuf,
     packages: Arc<[InstallPackage]>,
@@ -1494,6 +1514,9 @@ impl RootProviderSnapshot {
             return false;
         };
         if consumer_indices.next().is_some() {
+            return false;
+        }
+        if bound_to_own_declaration(packages, &packages[consumer_index], &warning.peer) {
             return false;
         }
 

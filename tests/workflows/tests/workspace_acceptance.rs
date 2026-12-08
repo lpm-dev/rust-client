@@ -682,9 +682,18 @@ async fn a_peer_declared_outside_a_plugins_range_is_shared_and_fails_strict_mode
         "fresh",
         &["--strict-peer-dependencies"],
     );
+    let strict_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&strict.stdout),
+        String::from_utf8_lossy(&strict.stderr)
+    );
     assert!(
-        !strict.status.success(),
-        "strict mode fails on a peer the project declares out of range"
+        !strict.status.success()
+            && strict_text.contains("strict-peer-dependencies failed with 1 issue(s)")
+            && strict_text.contains(
+                "strict-plugin@1.0.0 requires peer runtime-core (^1.0.0), but runtime-core@2.0.0 was resolved"
+            ),
+        "strict mode fails once on a peer the project declares out of range\n{strict_text}"
     );
 }
 

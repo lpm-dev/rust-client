@@ -33,7 +33,7 @@ pub use peers::{
 #[allow(unused_imports)]
 pub use types::{
     PeerStageTiming, ResolveResult, ResolvedPackage, RootDependencies, RootResolution,
-    SelectedPackageEvent, StageTiming, WorkspaceUnionStageTiming,
+    SelectedPackageEvent, StageTiming, WorkspaceSpecs, WorkspaceUnionStageTiming,
 };
 
 mod prelude {

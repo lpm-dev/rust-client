@@ -1923,7 +1923,24 @@ async fn parallel_recursive_installs_reuse_the_workspace_peer_version_on_every_a
         "outside a workspace the missing peer is installed at its newest version",
     );
 
-    let mut first_without_runtime = None;
+    let member_only = peer_sensitive_workspace_project();
+    let member_only_output = lpm_with_registry(&member_only, &mock.url())
+        .current_dir(member_only.path().join("packages/without-runtime"))
+        .arg("install")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run the member's own install");
+    assert_install_succeeded(
+        &member_only_output,
+        "the member's own install should succeed",
+    );
+    let expected_without_runtime = member_package_graph(&member_only, "packages/without-runtime");
+    assert_eq!(
+        member_package_version(&member_only, "packages/without-runtime", "peer-runtime"),
+        "1.0.0",
+        "the member's own install reuses the version the other member declares",
+    );
+
     for attempt in 1..=3 {
         let recursive = peer_sensitive_workspace_project();
         let recursive_output = lpm_with_registry(&recursive, &mock.url())
@@ -1947,14 +1964,11 @@ async fn parallel_recursive_installs_reuse_the_workspace_peer_version_on_every_a
             "1.0.0",
             "attempt {attempt}: the missing peer reuses the version the other member declares",
         );
-        let without_runtime = member_package_graph(&recursive, "packages/without-runtime");
-        match &first_without_runtime {
-            None => first_without_runtime = Some(without_runtime),
-            Some(first) => assert_eq!(
-                &without_runtime, first,
-                "attempt {attempt} produced a different graph",
-            ),
-        }
+        assert_eq!(
+            member_package_graph(&recursive, "packages/without-runtime"),
+            expected_without_runtime,
+            "attempt {attempt}: the recursive graph differs from the member's own install",
+        );
     }
 }
 

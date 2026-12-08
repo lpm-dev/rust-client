@@ -13,7 +13,9 @@ use super::manifest::{
     read_stale_seed_view, reads_public_npm, registry_fetch_error, stale_seed_dependencies,
     try_fetch_exact_metadata_for_resolver,
 };
-use super::peer::{drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from};
+use super::peer::{
+    drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from, root_provides_peer,
+};
 use super::prelude::*;
 use super::state::{PendingRootConstraints, ResolveState, selected_package_cardinality};
 use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version};
@@ -3207,15 +3209,18 @@ async fn hydrate_partial_worker_peer_cache(
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
-    peer_requirements: &[PeerRequirement],
+    state: &ResolveState,
     trace_metadata_fetches: bool,
 ) -> Result<u64, ResolveError> {
-    if peer_requirements.is_empty() {
+    if state.peer_requirements.is_empty() {
         return Ok(0);
     }
 
     let mut grouped: AHashMap<CanonicalKey, Vec<&PeerRequirement>> = AHashMap::new();
-    for req in peer_requirements {
+    for req in &state.peer_requirements {
+        if root_provides_peer(state, req) {
+            continue;
+        }
         grouped.entry(req.canonical.clone()).or_default().push(req);
     }
     let mut canonicals: Vec<CanonicalKey> = grouped.keys().cloned().collect();
@@ -4752,7 +4757,7 @@ pub(super) async fn resolve_fused_pass(
                     &route_table,
                     &shared_cache,
                     &policy,
-                    &state.peer_requirements,
+                    &state,
                     trace_metadata_fetches,
                 )
                 .await?;
@@ -4789,7 +4794,8 @@ pub(super) async fn resolve_fused_pass(
                             nodes
                                 .iter()
                                 .any(|(version, _)| req.range.satisfies(version))
-                        });
+                        })
+                        && !root_provides_peer(&state, req);
                     if !(needs_override || needs_dist_tag || needs_install) {
                         continue;
                     }

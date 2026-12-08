@@ -17,7 +17,7 @@ use crate::provider::{
 };
 use crate::ranges::NpmRange;
 use crate::resolve::{
-    ResolveError, ResolveResult, ResolvedPackage, RootDependencies, RootResolution,
+    ResolveError, ResolveResult, ResolvedPackage, RootDependencies, RootResolution, WorkspaceSpecs,
 };
 use crate::specifier::Specifier;
 
@@ -151,8 +151,18 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
     let mut retained_projections: Vec<Option<ResolveResult>> =
         (0..roots.len()).map(|_| None).collect();
     let mut expansion_pass = 0usize;
+    let workspace_specs = dependencies.workspace_specs.clone();
+    let histories = PeerHistorySource {
+        client: Arc::clone(&client),
+        route_table: route_table.clone(),
+        shared_cache: Arc::clone(&shared_cache),
+        shared_fact_cache: shared_fact_cache.as_ref().map(Arc::clone),
+        policy: union_policy.clone(),
+        concurrency: npm_fanout.clamp(1, 16),
+    };
+    let mut hydrated_histories = HashSet::new();
     loop {
-        let union = resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+        let mut union = resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
             Arc::clone(&client),
             dependencies.clone(),
             overrides.clone(),
@@ -169,30 +179,38 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         )
         .await
         .map_err(|error| naming_member_dependencies(error, &slots))?;
-        let mut pass = project_union_result(
-            &union,
+        let mut pass = project_hydrating_peer_histories(
+            &mut union,
             &slots,
             &overrides,
             auto_install_peers,
             &policies,
+            workspace_specs.as_deref(),
             &mut retained_projections,
             false,
-        )?;
+            &histories,
+            &mut hydrated_histories,
+        )
+        .await?;
         let mut full_reprojected = false;
         if pass.missing_ambient_peers.is_empty() {
             if expansion_pass > 0 {
                 // Earlier passes may have projected importers before later ambient-peer
                 // roots changed root-preferred selections; re-project retained importers
                 // against the converged union so every graph matches a fresh projection.
-                pass = project_union_result(
-                    &union,
+                pass = project_hydrating_peer_histories(
+                    &mut union,
                     &slots,
                     &overrides,
                     auto_install_peers,
                     &policies,
+                    workspace_specs.as_deref(),
                     &mut retained_projections,
                     true,
-                )?;
+                    &histories,
+                    &mut hydrated_histories,
+                )
+                .await?;
                 full_reprojected = true;
             }
             if pass.missing_ambient_peers.is_empty() {
@@ -208,15 +226,19 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         }
         if expansion_pass >= MAX_AMBIENT_PEER_EXPANSION_PASSES {
             if expansion_pass > 0 && !full_reprojected {
-                pass = project_union_result(
-                    &union,
+                pass = project_hydrating_peer_histories(
+                    &mut union,
                     &slots,
                     &overrides,
                     auto_install_peers,
                     &policies,
+                    workspace_specs.as_deref(),
                     &mut retained_projections,
                     true,
-                )?;
+                    &histories,
+                    &mut hydrated_histories,
+                )
+                .await?;
             }
             let isolated_importers = pass.ambient_peer_pending_importer_count;
             tracing::warn!(
@@ -250,15 +272,19 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         if added == 0 && expansion_pass > 0 && !full_reprojected {
             // Re-project retained importers before concluding expansion stalled so any
             // newly uncovered ambient peer requirements still get a chance to expand.
-            pass = project_union_result(
-                &union,
+            pass = project_hydrating_peer_histories(
+                &mut union,
                 &slots,
                 &overrides,
                 auto_install_peers,
                 &policies,
+                workspace_specs.as_deref(),
                 &mut retained_projections,
                 true,
-            )?;
+                &histories,
+                &mut hydrated_histories,
+            )
+            .await?;
             if pass.missing_ambient_peers.is_empty() {
                 return Ok(pass.finalize_outcome(
                     retained_projections,
@@ -305,6 +331,126 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
     }
 }
 
+/// Where the union fetches a peer's whole history from.
+struct PeerHistorySource {
+    client: Arc<RegistryClient>,
+    route_table: RouteTable,
+    shared_cache: SharedCache,
+    shared_fact_cache: Option<SharedCache>,
+    policy: ResolverPolicy,
+    concurrency: usize,
+}
+
+impl PeerHistorySource {
+    /// Each package's whole history, merged into the shared cache. One that
+    /// can't be fetched is left out, and its importers resolve on their own.
+    async fn fetch(&self, packages: &[String]) -> Vec<(CanonicalKey, Arc<CachedPackageInfo>)> {
+        use futures::StreamExt as _;
+
+        let trace = lpm_registry::timing::metadata_fetch_detail_enabled();
+        let canonicals = packages
+            .iter()
+            .map(|name| CanonicalKey::from_dep_name(name))
+            .collect::<Vec<_>>();
+        futures::stream::iter(canonicals)
+            .map(|canonical| {
+                let client = Arc::clone(&self.client);
+                let route_table = self.route_table.clone();
+                let shared_cache = Arc::clone(&self.shared_cache);
+                let shared_fact_cache = self.shared_fact_cache.as_ref().map(Arc::clone);
+                let policy = self.policy.clone();
+                async move {
+                    match super::manifest::fetch_metadata_for_resolver_with_trace_detail(
+                        &client,
+                        &route_table,
+                        &canonical,
+                        &policy,
+                        false,
+                        trace,
+                    )
+                    .await
+                    {
+                        Ok(fetched) => {
+                            super::manifest::publish_direct_base_fact(
+                                shared_fact_cache.as_ref(),
+                                &route_table,
+                                &canonical,
+                                fetched.shared_fact,
+                            );
+                            let info = crate::provider::insert_or_merge_cached_package_info(
+                                &shared_cache,
+                                canonical.clone(),
+                                fetched.info,
+                            );
+                            Some((canonical, info))
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                peer = %canonical,
+                                %error,
+                                "workspace union could not fetch a peer's whole history"
+                            );
+                            None
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(self.concurrency)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+}
+
+/// [`project_union_result`], first fetching the whole history of any peer an
+/// importer can't choose from the versions the union holds. Each package is
+/// fetched once per workspace resolution.
+#[allow(clippy::too_many_arguments)]
+async fn project_hydrating_peer_histories(
+    union: &mut ResolveResult,
+    slots: &[Option<Vec<RootSlot>>],
+    overrides: &OverrideSet,
+    auto_install_peers: bool,
+    policies: &[ResolverPolicy],
+    workspace_specs: Option<&WorkspaceSpecs>,
+    retained_projections: &mut [Option<ResolveResult>],
+    mut reproject_retained: bool,
+    histories: &PeerHistorySource,
+    hydrated: &mut HashSet<String>,
+) -> Result<WorkspaceProjectionPass, ResolveError> {
+    loop {
+        let pass = project_union_result(
+            union,
+            slots,
+            overrides,
+            auto_install_peers,
+            policies,
+            workspace_specs,
+            retained_projections,
+            reproject_retained,
+        )?;
+        let pending = pass
+            .missing_peer_histories
+            .iter()
+            .filter(|package| !hydrated.contains(*package))
+            .cloned()
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(pass);
+        }
+        hydrated.extend(pending.iter().cloned());
+        let fetched = histories.fetch(&pending).await;
+        if fetched.is_empty() {
+            return Ok(pass);
+        }
+        let cache = Arc::make_mut(&mut union.cache);
+        for (canonical, info) in fetched {
+            cache.insert(canonical, info);
+        }
+        reproject_retained = false;
+    }
+}
+
 fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, ResolveError> {
     let dependency_count = roots
         .iter()
@@ -312,17 +458,7 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
         .sum::<usize>();
     let mut dependencies = HashMap::with_capacity(dependency_count);
     let mut optional_names = HashSet::with_capacity(dependency_count);
-    let mut workspace_specs: HashMap<String, Vec<String>> = HashMap::new();
-    for root in roots {
-        for (name, specs) in &root.workspace_specs {
-            let merged = workspace_specs.entry(name.clone()).or_default();
-            for spec in specs {
-                if !merged.contains(spec) {
-                    merged.push(spec.clone());
-                }
-            }
-        }
-    }
+    let mut declared_names = HashMap::with_capacity(dependency_count);
     let mut all_slots = Vec::with_capacity(roots.len());
     let mut root_specifier_isolated_count = 0usize;
 
@@ -376,6 +512,9 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
             if slot.optional {
                 optional_names.insert(slot.synthetic.clone());
             }
+            if !slot.alias {
+                declared_names.insert(slot.synthetic.clone(), slot.local.clone());
+            }
             dependencies.insert(
                 slot.synthetic.clone(),
                 format!("npm:{}@{range}", slot.target),
@@ -386,13 +525,31 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
     }
 
     let eligible_importer_count = all_slots.iter().filter(|slots| slots.is_some()).count();
+    let mut union = RootDependencies::with_optional_names(dependencies, optional_names)
+        .with_workspace_specs(union_workspace_specs(roots));
+    union.declared_names = declared_names;
     Ok(UnionRoots {
-        dependencies: RootDependencies::with_optional_names(dependencies, optional_names)
-            .with_workspace_specs(workspace_specs),
+        dependencies: union,
         slots: all_slots,
         eligible_importer_count,
         root_specifier_isolated_count,
     })
+}
+
+/// The importers' workspace specs: in one workspace they share one set.
+fn union_workspace_specs(roots: &[RootDependencies]) -> Option<Arc<WorkspaceSpecs>> {
+    let mut sets = roots
+        .iter()
+        .filter_map(|root| root.workspace_specs.as_ref());
+    let first = sets.next()?;
+    if sets.clone().all(|specs| Arc::ptr_eq(specs, first)) {
+        return Some(Arc::clone(first));
+    }
+    Some(Arc::new(WorkspaceSpecs::merged(
+        roots
+            .iter()
+            .filter_map(|root| root.workspace_specs.as_deref()),
+    )))
 }
 
 /// `error` from a union resolution, naming the member's own dependency where
@@ -430,6 +587,8 @@ struct WorkspaceProjectionPass {
     projected: Vec<Option<ResolveResult>>,
     final_union_cache: Option<Arc<HashMap<CanonicalKey, Arc<CachedPackageInfo>>>>,
     missing_ambient_peers: Vec<(String, String)>,
+    /// Peers an importer can choose only from the package's whole history.
+    missing_peer_histories: Vec<String>,
     union_stage_timing: crate::resolve::StageTiming,
     eligible_importer_count: usize,
     release_age_policy_isolated_count: usize,
@@ -602,8 +761,17 @@ fn parsed_peers_for_package<'a>(
 
 enum ImporterProjection {
     Projected(Box<ResolveResult>),
-    NeedsAmbientPeers(Vec<(String, String)>),
+    NeedsAmbientPeers(MissingPeerMetadata),
     RequiresIsolatedResolution,
+}
+
+/// What an importer's peers need from the registry before it projects.
+#[derive(Default)]
+struct MissingPeerMetadata {
+    /// `(package, range or version)` for the union to resolve.
+    artifacts: Vec<(String, String)>,
+    /// Packages whose whole history the choice needs.
+    histories: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -617,15 +785,18 @@ struct ImporterProjectionContext<'a> {
     overrides: &'a OverrideSet,
     auto_install_peers: bool,
     policy: &'a ResolverPolicy,
+    workspace_specs: Option<&'a WorkspaceSpecs>,
     importer_index: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_union_result(
     union: &ResolveResult,
     slots: &[Option<Vec<RootSlot>>],
     overrides: &OverrideSet,
     auto_install_peers: bool,
     policies: &[ResolverPolicy],
+    workspace_specs: Option<&WorkspaceSpecs>,
     retained_projections: &mut [Option<ResolveResult>],
     reproject_retained: bool,
 ) -> Result<WorkspaceProjectionPass, ResolveError> {
@@ -642,6 +813,7 @@ fn project_union_result(
     let mut parsed_peers_cache: Vec<Option<Vec<ParsedUnionPeer>>> =
         (0..union.packages.len()).map(|_| None).collect();
     let mut missing_ambient_peers = Vec::new();
+    let mut missing_peer_histories = Vec::new();
     let mut release_age_policy_isolated_count = 0usize;
     let mut projection_isolated_count = 0usize;
     let mut ambient_peer_pending_importer_count = 0usize;
@@ -661,6 +833,7 @@ fn project_union_result(
             overrides,
             auto_install_peers,
             policy: &policies[root_index],
+            workspace_specs,
             importer_index: root_index,
         };
         let result = project_importer(root_slots, &context, &mut parsed_peers_cache)?;
@@ -680,7 +853,8 @@ fn project_union_result(
             }
             ImporterProjection::NeedsAmbientPeers(missing) => {
                 ambient_peer_pending_importer_count += 1;
-                missing_ambient_peers.extend(missing);
+                missing_ambient_peers.extend(missing.artifacts);
+                missing_peer_histories.extend(missing.histories);
             }
             ImporterProjection::RequiresIsolatedResolution => {
                 projection_isolated_count += 1;
@@ -689,10 +863,13 @@ fn project_union_result(
     }
     missing_ambient_peers.sort_unstable();
     missing_ambient_peers.dedup();
+    missing_peer_histories.sort_unstable();
+    missing_peer_histories.dedup();
     Ok(WorkspaceProjectionPass {
         projected: Vec::new(),
         final_union_cache: Some(Arc::clone(&union.cache)),
         missing_ambient_peers,
+        missing_peer_histories,
         union_stage_timing,
         eligible_importer_count: slots.iter().flatten().count(),
         release_age_policy_isolated_count,
@@ -773,7 +950,7 @@ fn declared_package_indices_by_canonical(
     package_index: &HashMap<ResolutionNodeId, usize>,
 ) -> HashMap<String, Vec<usize>> {
     let mut declared: HashMap<String, Vec<usize>> = HashMap::new();
-    for slot in slots.iter().flatten().flatten() {
+    for slot in slots.iter().flatten().flatten().filter(|slot| !slot.alias) {
         let Some(&index) = union
             .root_resolutions
             .get(&slot.synthetic)
@@ -855,12 +1032,21 @@ fn project_importer(
         overrides: projection_overrides,
         ..*context
     };
-    let importer_roots: HashMap<&str, usize> = root_resolutions
+    let importer_roots: HashMap<&str, ImporterRoot<'_>> = root_resolutions
         .iter()
         .filter_map(|(local, resolution)| {
-            package_index
-                .get(&resolution.target)
-                .map(|&index| (local.as_str(), index))
+            let &index = package_index.get(&resolution.target)?;
+            union.packages[index]
+                .platform
+                .as_ref()
+                .is_none_or(crate::provider::is_platform_compatible)
+                .then_some((
+                    local.as_str(),
+                    ImporterRoot {
+                        index,
+                        package: resolution.package.as_str(),
+                    },
+                ))
         })
         .collect();
     let peer_projection = project_peer_context(
@@ -1035,7 +1221,7 @@ type PeerProjection = (
 
 enum PeerProjectionOutcome {
     Projected(PeerProjection),
-    NeedsAmbientPeers(Vec<(String, String)>),
+    NeedsAmbientPeers(MissingPeerMetadata),
     RequiresIsolatedResolution,
 }
 
@@ -1045,13 +1231,26 @@ struct EvaluatedPeerEdge {
     target: String,
     range: NpmRange,
     optional: bool,
+    /// An override set [`Self::range`].
+    overridden: bool,
+    /// Bound to the importer's own declaration of the package, which no
+    /// later provider replaces.
+    declared_binding: bool,
     bound_target: Option<(String, ResolutionNodeId)>,
+}
+
+/// A root dependency of the importer a peer can bind to: one the host runs.
+#[derive(Clone, Copy)]
+struct ImporterRoot<'a> {
+    index: usize,
+    /// The package the root names, which an alias's local name doesn't.
+    package: &'a str,
 }
 
 fn project_peer_context(
     subset: &mut PackageSubset,
     context: &ImporterProjectionContext<'_>,
-    importer_roots: &HashMap<&str, usize>,
+    importer_roots: &HashMap<&str, ImporterRoot<'_>>,
     parsed_peers_cache: &mut [Option<Vec<ParsedUnionPeer>>],
 ) -> Result<PeerProjectionOutcome, ResolveError> {
     let union = context.union;
@@ -1085,7 +1284,7 @@ fn project_peer_context(
             }
             let package = &union.packages[index];
             for peer in parsed_peers {
-                let range = if has_overrides {
+                let (range, overridden) = if has_overrides {
                     let Some(range) = apply_projected_peer_override(
                         package,
                         &peer.target,
@@ -1100,7 +1299,7 @@ fn project_peer_context(
                     };
                     range
                 } else {
-                    peer.range.clone()
+                    (peer.range.clone(), false)
                 };
                 let target_info = union.cache.get(&peer.target_canonical);
                 let bound_target = newest_included_provider(
@@ -1119,6 +1318,8 @@ fn project_peer_context(
                     target: peer.target.clone(),
                     range,
                     optional: peer.optional,
+                    overridden,
+                    declared_binding: false,
                     bound_target,
                 });
                 edges_by_target
@@ -1139,6 +1340,9 @@ fn project_peer_context(
             let mut any_unbound = false;
             for &edge_idx in edge_indices {
                 let edge = &mut edges[edge_idx];
+                if edge.declared_binding {
+                    continue;
+                }
                 edge.bound_target = newest_included_provider(
                     subset,
                     context.packages_by_canonical,
@@ -1181,6 +1385,7 @@ fn project_peer_context(
 
         let mut synthesized = Vec::new();
         let mut unfetched_ranges = Vec::new();
+        let mut unfetched_histories = Vec::new();
         let mut canonical_names = unbound_targets.iter().cloned().collect::<Vec<_>>();
         canonical_names.sort();
         for canonical in canonical_names {
@@ -1188,38 +1393,34 @@ fn project_peer_context(
                 continue;
             };
             // The importer declares the peer's package itself, so its peer
-            // consumers use that one, as pnpm and Bun bind a peer to the
-            // provider in scope; an out-of-range one is reported rather than
-            // installed a second time.
-            if let Some(&root_index) = importer_roots.get(canonical.as_str())
-                && union.packages[root_index].package.canonical_name() == canonical
-            {
-                let root = &union.packages[root_index];
-                let version = root.version.to_string();
-                let mut unsatisfied_consumers = Vec::new();
+            // consumers use that copy, as pnpm and Bun bind a peer to the
+            // provider in scope; one out of range is the unmet-peer check's
+            // to report, not a second copy to install.
+            if edge_indices.iter().any(|&edge_idx| {
+                edges[edge_idx].bound_target.is_none() && !edges[edge_idx].optional
+            }) {
+                let mut any_unbound = false;
                 for &edge_idx in edge_indices {
                     let edge = &mut edges[edge_idx];
                     if edge.bound_target.is_some() {
                         continue;
                     }
-                    edge.bound_target = Some((version.clone(), root.resolution_id));
-                    if !edge.optional {
-                        unsatisfied_consumers.push((
-                            union.packages[edge.consumer_idx].package.canonical_name(),
-                            edge.range.to_string(),
-                        ));
-                    }
+                    let declared = (!edge.overridden)
+                        .then(|| importer_roots.get(edge.peer_name.as_str()))
+                        .flatten()
+                        .filter(|root| root.package == edge.target);
+                    let Some(root) = declared else {
+                        any_unbound = true;
+                        continue;
+                    };
+                    let root = &union.packages[root.index];
+                    edge.bound_target = Some((root.version.to_string(), root.resolution_id));
+                    edge.declared_binding = true;
                 }
-                unbound_targets.remove(&canonical);
-                conflicts.retain(|conflict| conflict.canonical != canonical);
-                if !unsatisfied_consumers.is_empty() {
-                    conflicts.push(super::PeerConflictReport {
-                        canonical,
-                        chosen_version: version,
-                        unsatisfied_consumers,
-                    });
+                if !any_unbound {
+                    unbound_targets.remove(&canonical);
+                    continue;
                 }
-                continue;
             }
             let mut requirements: Vec<PeerRequirement> = edge_indices
                 .iter()
@@ -1252,6 +1453,7 @@ fn project_peer_context(
                 context.overrides,
                 context.policy,
                 importer_roots,
+                context.workspace_specs,
             ) {
                 UnionPeerCandidate::Selected {
                     version,
@@ -1260,6 +1462,10 @@ fn project_peer_context(
                 UnionPeerCandidate::NeedsVersions(ranges) => {
                     unfetched_ranges
                         .extend(ranges.into_iter().map(|range| (canonical.clone(), range)));
+                    continue;
+                }
+                UnionPeerCandidate::NeedsHistory => {
+                    unfetched_histories.push(canonical);
                     continue;
                 }
                 UnionPeerCandidate::Unavailable => {
@@ -1287,8 +1493,13 @@ fn project_peer_context(
                 });
             }
         }
-        if !unfetched_ranges.is_empty() {
-            return Ok(PeerProjectionOutcome::NeedsAmbientPeers(unfetched_ranges));
+        if !unfetched_ranges.is_empty() || !unfetched_histories.is_empty() {
+            return Ok(PeerProjectionOutcome::NeedsAmbientPeers(
+                MissingPeerMetadata {
+                    artifacts: unfetched_ranges,
+                    histories: unfetched_histories,
+                },
+            ));
         }
         if synthesized.is_empty() {
             let bindings = build_bindings(&edges);
@@ -1305,7 +1516,10 @@ fn project_peer_context(
             .collect::<Vec<_>>();
         if !missing_ambient_peers.is_empty() {
             return Ok(PeerProjectionOutcome::NeedsAmbientPeers(
-                missing_ambient_peers,
+                MissingPeerMetadata {
+                    artifacts: missing_ambient_peers,
+                    histories: Vec::new(),
+                },
             ));
         }
         let before = subset.len();
@@ -1354,9 +1568,9 @@ fn apply_projected_peer_override(
     policy: &ResolverPolicy,
     cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     importer_index: usize,
-) -> Result<Option<NpmRange>, ResolveError> {
+) -> Result<Option<(NpmRange, bool)>, ResolveError> {
     if !overrides.may_match_package(target) {
-        return Ok(Some(range));
+        return Ok(Some((range, false)));
     }
     let canonical = CanonicalKey::from_dep_name(target);
     let Some(info) = cache.get(&canonical) else {
@@ -1377,7 +1591,7 @@ fn apply_projected_peer_override(
         .find_match_optional(target, natural.as_ref(), Some(&parent))
         .cloned()
     else {
-        return Ok(Some(range));
+        return Ok(Some((range, false)));
     };
     let forced = match select_override_target(&canonical, info, &entry.target, policy) {
         Ok(forced) => forced,
@@ -1389,7 +1603,7 @@ fn apply_projected_peer_override(
                 target,
                 rejection,
             );
-            return Ok(Some(range));
+            return Ok(Some((range, false)));
         }
     };
     let forced_range = NpmRange::parse(&forced.to_string()).map_err(|error| {
@@ -1406,7 +1620,7 @@ fn apply_projected_peer_override(
     ) {
         overrides.record_hit(hit);
     }
-    Ok(Some(forced_range))
+    Ok(Some((forced_range, true)))
 }
 
 fn newest_included_provider(
@@ -1442,17 +1656,23 @@ enum UnionPeerCandidate<'a> {
     /// The union holds only some of the package's versions, such as the one
     /// another importer pinned. Resolving these ranges fetches the rest.
     NeedsVersions(Vec<String>),
+    /// The union knows only the package's `latest` for these ranges, which
+    /// doesn't work with what the importer declares; which version does
+    /// takes the package's whole history.
+    NeedsHistory,
     Unavailable,
 }
 
 /// The version an importer's missing peer is installed at.
 ///
-/// A version whose own required peers accept what the importer declares
-/// comes first, so installing the peer adds neither a second copy of those
-/// packages nor a mismatched one. Within that and then without it, like
-/// pnpm and Bun it prefers a version the workspace already uses: the newest
-/// one an importer declares that satisfies every requirement, then the
-/// newest one any importer resolved, and only then the registry's.
+/// A version whose own peers accept what the importer declares comes first,
+/// so installing the peer adds neither a second copy of those packages nor a
+/// mismatched one. Within that and then without it, like pnpm and Bun it
+/// prefers a version the workspace already uses: one an importer declares
+/// that satisfies every requirement, then one any importer resolved, and only
+/// then the registry's. Among the importers' versions, the one most of the
+/// workspace's specs accept wins, then `latest`, then the newest, as in an
+/// importer's own resolution.
 #[allow(clippy::too_many_arguments)]
 fn select_union_peer_candidate<'a>(
     canonical: &str,
@@ -1462,7 +1682,8 @@ fn select_union_peer_candidate<'a>(
     cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     overrides: &OverrideSet,
     policy: &ResolverPolicy,
-    importer_roots: &HashMap<&str, usize>,
+    importer_roots: &HashMap<&str, ImporterRoot<'_>>,
+    workspace_specs: Option<&WorkspaceSpecs>,
 ) -> UnionPeerCandidate<'a> {
     let canonical_key = CanonicalKey::from_dep_name(canonical);
     let Some(info) = cache.get(&canonical_key) else {
@@ -1478,14 +1699,23 @@ fn select_union_peer_candidate<'a>(
             .iter()
             .all(|requirement| info.range_satisfies(&requirement.2, version))
     };
+    let verdicts = super::peer::PeerRangeVerdicts::default();
     let compatible = |version: &crate::NpmVersion| {
-        super::peer::peers_accept_provided(info, version, |name| {
-            importer_roots
-                .get(name)
-                .filter(|&&index| packages[index].package.canonical_name() == name)
-                .map(|&index| &packages[index].version)
-        })
+        super::peer::peers_accept_provided(
+            info,
+            version,
+            |name| {
+                importer_roots
+                    .get(name)
+                    .filter(|root| root.package == name)
+                    .map(|root| &packages[root.index].version)
+            },
+            &verdicts,
+        )
     };
+    let workspace_ranges = workspace_specs
+        .and_then(|specs| specs.ranges(&canonical_key))
+        .unwrap_or_default();
     let workspace_pick = |accept: &dyn Fn(&crate::NpmVersion) -> bool| {
         workspace_candidates
             .iter()
@@ -1495,7 +1725,16 @@ fn select_union_peer_candidate<'a>(
                     .iter()
                     .map(|&index| &packages[index].version)
                     .filter(|version| satisfies_all(version) && usable(version) && accept(version))
-                    .max()
+                    .max_by_key(|version| {
+                        (
+                            workspace_ranges
+                                .iter()
+                                .filter(|range| info.range_satisfies(range, version))
+                                .count(),
+                            info.latest_version.as_ref() == Some(*version),
+                            *version,
+                        )
+                    })
             })
     };
     let selected = |version: &crate::NpmVersion| UnionPeerCandidate::Selected {
@@ -1516,14 +1755,26 @@ fn select_union_peer_candidate<'a>(
                     .is_some_and(|compatible| !compatible))
                 && version_allowed_by_policy(&canonical_key, info, latest, policy)
         });
-    let mut unfetched_ranges = requirements
-        .iter()
-        .filter(|requirement| {
-            info.needs_metadata_for_range(&requirement.2)
-                && !(preferred_latest_eligible && info.preferred_latest_satisfies(&requirement.2))
-        })
-        .map(|requirement| requirement.2.raw().to_owned())
-        .collect::<Vec<_>>();
+    let latest_works = || {
+        info.preferred_latest
+            .as_ref()
+            .is_some_and(|latest| satisfies_all(latest) && compatible(latest))
+    };
+    let mut needs_history = false;
+    let mut unfetched_ranges = Vec::new();
+    for requirement in requirements {
+        if !info.needs_metadata_for_range(&requirement.2) {
+            continue;
+        }
+        if preferred_latest_eligible && info.preferred_latest_satisfies(&requirement.2) {
+            needs_history |= !latest_works();
+        } else {
+            unfetched_ranges.push(requirement.2.raw().to_owned());
+        }
+    }
+    if needs_history {
+        return UnionPeerCandidate::NeedsHistory;
+    }
     if !unfetched_ranges.is_empty() {
         unfetched_ranges.sort_unstable();
         unfetched_ranges.dedup();
@@ -2300,13 +2551,461 @@ mod tests {
             Some(&runtime[0].resolution_id)
         );
         assert!(first.ambient_peer_installs.is_empty());
-        assert_eq!(first.peer_conflicts.len(), 1);
-        assert_eq!(first.peer_conflicts[0].canonical, "runtime");
-        assert_eq!(first.peer_conflicts[0].chosen_version, "1.0.0");
-        assert_eq!(
-            first.peer_conflicts[0].unsatisfied_consumers,
-            vec![("consumer".to_string(), "^2.0.0".to_string())]
+        assert!(
+            first.peer_conflicts.is_empty(),
+            "the unmet-peer check reports the mismatch; a conflict report would repeat it and isolate the install"
         );
+    }
+
+    fn package_with(
+        versions: &[PackageFixture<'_>],
+        edit: impl Fn(&mut crate::provider::ManifestVersion),
+    ) -> Arc<CachedPackageInfo> {
+        let mut info = cached_package(versions);
+        for (version, _, _) in versions {
+            assert!(Arc::make_mut(&mut info).update_manifest_version(version, &edit));
+        }
+        info
+    }
+
+    fn package_versions(result: &ResolveResult, name: &str) -> Vec<String> {
+        result
+            .packages
+            .iter()
+            .filter(|package| package.package.canonical_name() == name)
+            .map(|package| package.version.to_string())
+            .collect()
+    }
+
+    fn peer_target_version(result: &ResolveResult, consumer: &str, peer: &str) -> Option<String> {
+        let consumer = result
+            .packages
+            .iter()
+            .find(|package| package.package.canonical_name() == consumer)?;
+        let target = consumer.peer_targets.get(peer)?;
+        result
+            .packages
+            .iter()
+            .find(|package| package.resolution_id == *target)
+            .map(|package| package.version.to_string())
+    }
+
+    fn other_importer() -> RootDependencies {
+        RootDependencies::required(HashMap::from([("other".to_string(), "1.0.0".to_string())]))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_leaves_an_optional_peer_outside_the_importers_root_range_unbound() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("consumer".to_string(), "1.0.0".to_string()),
+                ("runtime".to_string(), "1.0.0".to_string()),
+            ])),
+            other_importer(),
+        ];
+        let results = resolve_roots(
+            roots,
+            vec![
+                (
+                    "consumer",
+                    package_with(&[("1.0.0", &[], &[("runtime", "^2.0.0")])], |manifest| {
+                        manifest.peer_dependencies[0].optional = true;
+                    }),
+                ),
+                (
+                    "runtime",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+                ("other", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            peer_target_version(&results[0], "consumer", "runtime"),
+            None,
+            "an optional peer the importer's root doesn't satisfy stays unbound, as in an importer's own resolution"
+        );
+        assert_eq!(package_versions(&results[0], "runtime"), vec!["1.0.0"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_keeps_a_root_binding_when_a_later_peer_adds_another_version() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("rx".to_string(), "1.0.0".to_string()),
+                ("plugin".to_string(), "1.0.0".to_string()),
+                ("helper-host".to_string(), "1.0.0".to_string()),
+            ])),
+            other_importer(),
+        ];
+        let results = resolve_roots(
+            roots,
+            vec![
+                (
+                    "plugin",
+                    cached_package(&[("1.0.0", &[], &[("rx", "^2.0.0")])]),
+                ),
+                (
+                    "helper-host",
+                    cached_package(&[("1.0.0", &[], &[("helper", "*")])]),
+                ),
+                (
+                    "helper",
+                    cached_package(&[("1.0.0", &[("rx", "1.5.0")], &[])]),
+                ),
+                (
+                    "rx",
+                    cached_package(&[
+                        ("2.0.0", &[], &[]),
+                        ("1.5.0", &[], &[]),
+                        ("1.0.0", &[], &[]),
+                    ]),
+                ),
+                ("other", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            peer_target_version(&results[0], "plugin", "rx"),
+            Some("1.0.0".to_string()),
+            "the importer's own rx stays the plugin's peer once the helper brings rx@1.5.0"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_leaves_a_scoped_peer_override_to_the_override() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("consumer".to_string(), "1.0.0".to_string()),
+                ("runtime".to_string(), "1.0.0".to_string()),
+            ])),
+            other_importer(),
+        ];
+        let overrides = OverrideSet::parse(
+            &HashMap::from([("consumer>runtime".to_string(), "2.0.0".to_string())]),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("scoped peer override should parse");
+        let outcome = resolve_roots_with_policies_and_overrides(
+            roots,
+            vec![
+                (
+                    "consumer",
+                    cached_package(&[("1.0.0", &[], &[("runtime", "*")])]),
+                ),
+                (
+                    "runtime",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+                ("other", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+            vec![ResolverPolicy::default(); 2],
+            overrides,
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("the override should stay inside the union traversal")
+        };
+        let first = results[0].as_ref().expect("importer 0 projects");
+        assert_eq!(
+            peer_target_version(first, "consumer", "runtime"),
+            Some("2.0.0".to_string())
+        );
+        assert!(first.peer_conflicts.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_never_binds_a_peer_to_an_optional_root_the_platform_skips() {
+        let roots = vec![
+            RootDependencies::with_optional_names(
+                HashMap::from([
+                    ("plugin".to_string(), "1.0.0".to_string()),
+                    ("native".to_string(), "1.0.0".to_string()),
+                ]),
+                HashSet::from(["native".to_string()]),
+            ),
+            other_importer(),
+        ];
+        let mut native = cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]);
+        assert!(
+            Arc::make_mut(&mut native).update_manifest_version("1.0.0", |manifest| {
+                manifest.platform = Some(crate::provider::PlatformMeta {
+                    os: [
+                        "darwin", "linux", "win32", "freebsd", "openbsd", "netbsd", "aix", "sunos",
+                        "android",
+                    ]
+                    .iter()
+                    .map(|os| format!("!{os}"))
+                    .collect(),
+                    cpu: vec![],
+                    libc: vec![],
+                });
+            })
+        );
+        let results = resolve_roots(
+            roots,
+            vec![
+                (
+                    "plugin",
+                    cached_package(&[("1.0.0", &[], &[("native", "^2.0.0")])]),
+                ),
+                ("native", native),
+                ("other", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            peer_target_version(&results[0], "plugin", "native"),
+            Some("2.0.0".to_string()),
+            "the optional root the host skips provides nothing, so the peer is installed"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_binds_an_aliased_peer_to_the_importers_alias_of_the_same_package() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("plugin".to_string(), "1.0.0".to_string()),
+                ("my-rx".to_string(), "npm:rx@1.0.0".to_string()),
+            ])),
+            other_importer(),
+        ];
+        let results = resolve_roots(
+            roots,
+            vec![
+                (
+                    "plugin",
+                    package_with(&[("1.0.0", &[], &[("my-rx", "^2.0.0")])], |manifest| {
+                        manifest.peer_dependencies[0].alias = Some("rx".to_string());
+                    }),
+                ),
+                (
+                    "rx",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+                ("other", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            peer_target_version(&results[0], "plugin", "my-rx"),
+            Some("1.0.0".to_string())
+        );
+        assert_eq!(package_versions(&results[0], "rx"), vec!["1.0.0"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_ambient_peer_skips_a_version_an_importer_declares_only_through_an_alias() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("old-runtime".to_string(), "npm:runtime@1.0.0".to_string()),
+                ("bundle".to_string(), "1.0.0".to_string()),
+            ])),
+            RootDependencies::required(HashMap::from([(
+                "consumer".to_string(),
+                "1.0.0".to_string(),
+            )])),
+        ];
+        let results = resolve_roots(
+            roots,
+            vec![
+                (
+                    "bundle",
+                    cached_package(&[("1.0.0", &[("runtime", "1.5.0")], &[])]),
+                ),
+                (
+                    "consumer",
+                    cached_package(&[("1.0.0", &[], &[("runtime", "*")])]),
+                ),
+                (
+                    "runtime",
+                    cached_package(&[
+                        ("2.0.0", &[], &[]),
+                        ("1.5.0", &[], &[]),
+                        ("1.0.0", &[], &[]),
+                    ]),
+                ),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            package_versions(&results[1], "runtime"),
+            vec!["1.5.0"],
+            "an alias declares no version of the package, as for a member's own install"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_installs_a_peer_that_works_with_the_version_every_importer_declares() {
+        let importer = || {
+            RootDependencies::required(HashMap::from([
+                ("react".to_string(), "1.0.0".to_string()),
+                ("consumer".to_string(), "1.0.0".to_string()),
+            ]))
+        };
+        let results = resolve_roots(
+            vec![importer(), importer()],
+            vec![
+                (
+                    "consumer",
+                    cached_package(&[("1.0.0", &[], &[("dom", "*")])]),
+                ),
+                (
+                    "dom",
+                    cached_package(&[
+                        ("2.0.0", &[], &[("react", "^2.0.0")]),
+                        ("1.0.0", &[], &[("react", "^1.0.0")]),
+                    ]),
+                ),
+                (
+                    "react",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+            ],
+        )
+        .await;
+
+        for result in &results {
+            assert_eq!(package_versions(result, "dom"), vec!["1.0.0"]);
+            assert_eq!(package_versions(result, "react"), vec!["1.0.0"]);
+        }
+        assert_eq!(
+            results[0]
+                .stage_timing
+                .workspace_union
+                .ambient_peer_expansion_pass_count,
+            0,
+            "the union installs the dom every importer can use, so nothing expands"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_installs_the_peer_for_an_importer_that_doesnt_declare_the_shared_copy() {
+        let results = resolve_roots(
+            vec![
+                RootDependencies::required(HashMap::from([
+                    ("rx".to_string(), "2.0.0".to_string()),
+                    ("plugin".to_string(), "1.0.0".to_string()),
+                ])),
+                RootDependencies::required(HashMap::from([(
+                    "plugin".to_string(),
+                    "1.0.0".to_string(),
+                )])),
+            ],
+            vec![
+                (
+                    "plugin",
+                    cached_package(&[("1.0.0", &[], &[("rx", "^1.0.0")])]),
+                ),
+                (
+                    "rx",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            peer_target_version(&results[0], "plugin", "rx"),
+            Some("2.0.0".to_string()),
+            "importer 0 shares its own rx"
+        );
+        assert_eq!(package_versions(&results[0], "rx"), vec!["2.0.0"]);
+        assert_eq!(
+            peer_target_version(&results[1], "plugin", "rx"),
+            Some("1.0.0".to_string()),
+            "importer 1 declares no rx, so its plugin gets one that fits"
+        );
+        assert_eq!(results[1].ambient_peer_installs, vec!["rx"]);
+    }
+
+    async fn npm_registry_with_dom_history() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let version = |version: &str, react: &str| {
+            serde_json::json!({
+                "name": "dom",
+                "version": version,
+                "dist": {
+                    "tarball": format!("https://example.invalid/dom-{version}.tgz"),
+                    "integrity": format!("sha512-dom-{version}")
+                },
+                "peerDependencies": { "react": react }
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/dom"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "dom",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "1.0.0": version("1.0.0", "^1.0.0"),
+                    "2.0.0": version("2.0.0", "^2.0.0")
+                }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_ambient_peer_works_with_the_importers_roots_when_only_latest_is_known() {
+        let server = npm_registry_with_dom_history().await;
+        let mut preferred_dom = partial_package(&[("2.0.0", &[], &[("react", "^2.0.0")])]);
+        {
+            let info = Arc::make_mut(&mut preferred_dom);
+            let latest = crate::NpmVersion::parse("2.0.0").unwrap();
+            info.latest_version = Some(latest.clone());
+            info.preferred_latest = Some(latest);
+        }
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("react".to_string(), "1.0.0".to_string()),
+                ("consumer".to_string(), "1.0.0".to_string()),
+            ])),
+            RootDependencies::required(HashMap::from([("dom".to_string(), "^2.0.0".to_string())])),
+        ];
+        let outcome = resolve_roots_with_client(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+            roots,
+            vec![
+                (
+                    "consumer",
+                    cached_package(&[("1.0.0", &[], &[("dom", "*")])]),
+                ),
+                ("dom", preferred_dom),
+                (
+                    "react",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+            ],
+            vec![ResolverPolicy::default(); 2],
+            OverrideSet::empty(),
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, timing } = outcome else {
+            panic!("the ambient peer should stay inside the union traversal")
+        };
+        let first = results[0].as_ref().expect("importer 0 projects");
+        assert_eq!(
+            package_versions(first, "dom"),
+            vec!["1.0.0"],
+            "dom@1.0.0 works with the importer's react, though only latest was known"
+        );
+        assert_eq!(package_versions(first, "react"), vec!["1.0.0"]);
+        assert_eq!(timing.isolated_importer_count, 0);
     }
 
     fn partial_package(versions: &[PackageFixture<'_>]) -> Arc<CachedPackageInfo> {
@@ -2561,37 +3260,52 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn union_resolution_projects_the_peers_of_an_ambient_peer_an_expansion_added() {
+        // The importers declare different `base` versions, so the union can't
+        // tell which `host` works with them; importer 1 needs `host@2.0.0`,
+        // which only a second expansion pass adds.
         let mut cache = split_peer_consumers("runtime");
         cache.extend([
             (
                 "runtime",
                 cached_package(&[
-                    ("1.9.0", &[], &[("host", ">=2.0.0")]),
+                    ("1.9.0", &[], &[]),
                     ("1.7.0", &[], &[("host", ">=2.0.0")]),
                     ("1.0.0", &[], &[]),
                 ]),
             ),
             (
                 "host",
+                cached_package(&[
+                    ("3.0.0", &[], &[("base", "^2.0.0")]),
+                    ("2.0.0", &[], &[("base", "^1.0.0")]),
+                    ("1.0.0", &[], &[]),
+                ]),
+            ),
+            (
+                "base",
                 cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
             ),
         ]);
-        let results = resolve_roots(
-            split_peer_roots(&[("runtime", "1.0.0"), ("host", "1.0.0")]),
-            cache,
-        )
-        .await;
+        let mut roots =
+            split_peer_roots(&[("runtime", "1.0.0"), ("host", "1.0.0"), ("base", "2.0.0")]);
+        roots[1]
+            .dependencies
+            .insert("base".to_string(), "1.0.0".to_string());
+        let results = resolve_roots(roots, cache).await;
 
         assert_eq!(
             results[1].ambient_peer_installs,
             vec!["host".to_string(), "runtime".to_string()]
         );
-        assert!(results[1].packages.iter().any(|package| {
-            package.package.canonical_name() == "runtime" && package.version.to_string() == "1.7.0"
-        }));
-        assert!(results[1].packages.iter().any(|package| {
-            package.package.canonical_name() == "host" && package.version.to_string() == "2.0.0"
-        }));
+        assert_eq!(package_versions(&results[1], "runtime"), vec!["1.7.0"]);
+        assert_eq!(package_versions(&results[1], "host"), vec!["2.0.0"]);
+        assert_eq!(
+            results[0]
+                .stage_timing
+                .workspace_union
+                .ambient_peer_expansion_pass_count,
+            2
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2689,6 +3403,7 @@ mod tests {
             projected: vec![None, None],
             final_union_cache: None,
             missing_ambient_peers: Vec::new(),
+            missing_peer_histories: Vec::new(),
             union_stage_timing: Default::default(),
             eligible_importer_count: 2,
             release_age_policy_isolated_count: 0,
