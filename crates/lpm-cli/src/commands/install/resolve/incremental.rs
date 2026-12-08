@@ -403,6 +403,8 @@ pub(super) struct IncrementalResolutionInput<'a> {
     pub(super) non_registry_source_deps: &'a HashMap<String, Vec<super::super::SourceDep>>,
     pub(super) promoted_workspace_registry_roots: &'a HashSet<String>,
     pub(super) workspace_member_deps: &'a [WorkspaceMemberLink],
+    /// See [`super::super::workspace_dependency_specs`].
+    pub(super) workspace_specs: &'a HashMap<String, Vec<String>>,
 }
 
 pub(super) struct IncrementalResolutionOutcome {
@@ -460,7 +462,8 @@ pub(super) async fn try_incremental_resolution(
     let delta_root_dependencies = lpm_resolver::RootDependencies::with_optional_names(
         spec.delta_deps.clone(),
         spec.delta_optional_roots.clone(),
-    );
+    )
+    .with_workspace_specs(input.workspace_specs.clone());
 
     let delta_resolve =
         match workspace_resolution::coalesce_incremental_delta_resolve(delta_key, || {

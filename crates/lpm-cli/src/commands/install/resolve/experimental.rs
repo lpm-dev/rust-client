@@ -1019,7 +1019,8 @@ async fn compute_parity_if_requested(
             let root_dependencies = lpm_resolver::RootDependencies::with_optional_names(
                 deps.clone(),
                 optional_registry_roots.clone(),
-            );
+            )
+            .with_workspace_specs(workspace_dependency_specs(project_dir));
             let resolve_result =
                 lpm_resolver::resolve_greedy_fused_with_cache_options_and_policy_roots(
                     Arc::clone(&client),

@@ -3366,6 +3366,217 @@ async fn required_peer_binding_promotes_an_existing_optional_provider() {
 }
 
 #[tokio::test]
+async fn peer_drain_binds_a_peer_the_project_declares_even_out_of_range() {
+    let mut state = ResolveState::new(
+        HashMap::from([("react".to_string(), "19.1.4".to_string())]),
+        OverrideSet::empty(),
+    );
+    let root = push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let declared = push_node(&mut state, CanonicalKey::npm("react"), "19.1.4");
+    state.nodes[root as usize]
+        .children
+        .push(("react".to_string(), declared));
+    let consumer = push_node(&mut state, CanonicalKey::npm("react-dom"), "19.3.1");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "react",
+        CanonicalKey::npm("react"),
+        "^19.3.1",
+        false,
+    ));
+
+    let synthesized = drain_peer_requirements_one_pass(&mut state, true, |canonical| async move {
+        panic!("the declared provider must not fetch {canonical}")
+    })
+    .await
+    .expect("bind the declared provider");
+
+    assert!(synthesized.is_empty(), "no second react is installed");
+    assert_eq!(state.peer_conflicts.len(), 1);
+    assert_eq!(state.peer_conflicts[0].canonical, "react");
+    assert_eq!(state.peer_conflicts[0].chosen_version, "19.1.4");
+    assert_eq!(
+        state.peer_conflicts[0].unsatisfied_consumers,
+        vec![("react-dom".to_string(), "^19.3.1".to_string())]
+    );
+}
+
+async fn drain_react_dom_peer_with_workspace_specs(specs: &[&str]) -> Vec<Edge> {
+    let mut state = ResolveState::new_with_root_dependencies_and_policy(
+        crate::resolve::RootDependencies::required(HashMap::new()).with_workspace_specs(
+            HashMap::from([(
+                "react".to_string(),
+                specs.iter().map(|spec| (*spec).to_string()).collect(),
+            )]),
+        ),
+        OverrideSet::empty(),
+        true,
+        ResolverPolicy::default(),
+    );
+    push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let consumer = push_node(&mut state, CanonicalKey::npm("react-dom"), "19.1.4");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "react",
+        CanonicalKey::npm("react"),
+        "^19.0.0",
+        false,
+    ));
+    let info = mk_info_arc(&["19.3.1", "19.1.4", "18.3.1"], &[]);
+    drain_peer_requirements_one_pass(&mut state, true, |_canonical| {
+        let info = info.clone();
+        async move { Ok(info) }
+    })
+    .await
+    .expect("install the peer")
+}
+
+#[tokio::test]
+async fn peer_drain_installs_a_peer_at_a_version_the_workspace_declares() {
+    let synthesized = drain_react_dom_peer_with_workspace_specs(&["19.1.4", "^18.0.0"]).await;
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(synthesized[0].range.raw(), "19.1.4");
+}
+
+#[tokio::test]
+async fn peer_drain_installs_the_newest_peer_when_no_workspace_spec_fits() {
+    let synthesized = drain_react_dom_peer_with_workspace_specs(&["^18.0.0"]).await;
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(synthesized[0].range.raw(), "19.3.1");
+}
+
+fn mk_info_with_version_peers(versions: &[(&str, &[(&str, &str)])]) -> Arc<CachedPackageInfo> {
+    let manifests = versions
+        .iter()
+        .map(|(version, peers)| crate::provider::ManifestVersion {
+            version: NpmVersion::parse(version).unwrap(),
+            dependencies: Vec::new(),
+            peer_dependencies: peers
+                .iter()
+                .map(|(name, range)| crate::provider::ManifestPeerDependency {
+                    name: (*name).to_owned(),
+                    range: (*range).to_owned(),
+                    alias: None,
+                    optional: false,
+                })
+                .collect(),
+            node_engine: None,
+            platform: None,
+            dist: CachedDistInfo {
+                tarball_url: Some(format!("https://example.invalid/{version}.tgz")),
+                integrity: Some(format!("sha512-fake-{version}")),
+                ..CachedDistInfo::default()
+            },
+        })
+        .collect::<Vec<_>>();
+    let latest = manifests.first().map(|manifest| manifest.version.clone());
+    Arc::new(CachedPackageInfo::from_manifest_versions(
+        None,
+        true,
+        true,
+        HashSet::new(),
+        HashSet::new(),
+        true,
+        latest,
+        manifests,
+    ))
+}
+
+/// The project declares `react@19.1.4`; `testing-library` peers on
+/// `react-dom`, whose newest version needs `react@^19.3.1`.
+async fn drain_react_dom_for_a_project_declaring_react(
+    react_dom: Arc<CachedPackageInfo>,
+) -> (Vec<Edge>, ResolveState) {
+    let mut state = ResolveState::new(
+        HashMap::from([("react".to_string(), "19.1.4".to_string())]),
+        OverrideSet::empty(),
+    );
+    let root = push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let react = push_node(&mut state, CanonicalKey::npm("react"), "19.1.4");
+    state.nodes[root as usize]
+        .children
+        .push(("react".to_string(), react));
+    let consumer = push_node(&mut state, CanonicalKey::npm("testing-library"), "1.0.0");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "react-dom",
+        CanonicalKey::npm("react-dom"),
+        "^19.0.0",
+        false,
+    ));
+    let synthesized = drain_peer_requirements_one_pass(&mut state, true, |_canonical| {
+        let info = react_dom.clone();
+        async move { Ok(info) }
+    })
+    .await
+    .expect("install react-dom");
+    (synthesized, state)
+}
+
+#[tokio::test]
+async fn peer_drain_installs_the_newest_peer_that_works_with_what_the_project_declares() {
+    let (synthesized, state) =
+        drain_react_dom_for_a_project_declaring_react(mk_info_with_version_peers(&[
+            ("19.3.1", &[("react", "^19.3.1")]),
+            ("19.1.4", &[("react", "^19.1.4")]),
+            ("19.0.0", &[("react", "^19.0.0")]),
+        ]))
+        .await;
+
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(synthesized[0].range.raw(), "19.1.4");
+    assert!(state.peer_conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn peer_drain_installs_the_newest_peer_when_none_works_with_what_the_project_declares() {
+    let (synthesized, _) =
+        drain_react_dom_for_a_project_declaring_react(mk_info_with_version_peers(&[
+            ("19.3.1", &[("react", "^19.3.1")]),
+            ("19.2.0", &[("react", "^19.2.0")]),
+        ]))
+        .await;
+
+    assert_eq!(synthesized.len(), 1);
+    assert_eq!(synthesized[0].range.raw(), "19.3.1");
+}
+
+#[tokio::test]
+async fn peer_drain_installs_a_peer_the_project_doesnt_declare() {
+    let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
+    push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let transitive = push_node(&mut state, CanonicalKey::npm("react"), "19.1.4");
+    let consumer = push_node(&mut state, CanonicalKey::npm("react-dom"), "19.3.1");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "react",
+        CanonicalKey::npm("react"),
+        "^19.3.1",
+        false,
+    ));
+    let info = mk_info_arc(&["19.3.1", "19.1.4"], &[]);
+
+    let synthesized = drain_peer_requirements_one_pass(&mut state, true, |_canonical| {
+        let info = info.clone();
+        async move { Ok(info) }
+    })
+    .await
+    .expect("install the peer");
+
+    assert_eq!(
+        synthesized.len(),
+        1,
+        "react the project doesn't declare is auto-installed"
+    );
+    assert_eq!(synthesized[0].range.raw(), "19.3.1");
+    assert!(state.peer_conflicts.is_empty());
+    assert_eq!(
+        state.nodes[transitive as usize].version.to_string(),
+        "19.1.4"
+    );
+}
+
+#[tokio::test]
 async fn peer_drain_cached_best_effort_reports_current_unsatisfied_consumers() {
     let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
     let _root = push_node(&mut state, CanonicalKey::Root, "0.0.0");

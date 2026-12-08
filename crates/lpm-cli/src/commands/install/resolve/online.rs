@@ -350,6 +350,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     "greedy-fusion"
                 };
 
+                let workspace_specs = workspace_dependency_specs(project_dir);
                 let incremental_attempt = if fusion_enabled_local {
                     let fetch_overlap_allowed_local = fetch_overlap_enabled(
                         fusion_enabled_local,
@@ -398,6 +399,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 v2_workspace_root_pre_resolve,
                                 non_registry_source_deps: &non_registry_source_deps,
                                 promoted_workspace_registry_roots,
+                                workspace_specs: &workspace_specs,
                                 workspace_member_deps,
                             },
                         )
@@ -444,7 +446,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
                                 optional_registry_roots,
-                            );
+                            )
+                            .with_workspace_specs(workspace_specs.clone());
 
                         let (resolve_res, initial_batch_ms_measured): (
                             Result<lpm_resolver::ResolveResult, LpmError>,

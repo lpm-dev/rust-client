@@ -118,6 +118,7 @@ fn find_version_satisfying_all(
     info: &CachedPackageInfo,
     reqs: &[&PeerRequirement],
     policy: &ResolverPolicy,
+    accept: &dyn Fn(&NpmVersion) -> bool,
 ) -> Option<NpmVersion> {
     for v in peer_versions_by_npm_preference(info, reqs) {
         // Every requirement's range must accept this version.
@@ -125,6 +126,7 @@ fn find_version_satisfying_all(
             .iter()
             .all(|requirement| info.range_satisfies(&requirement.range, v))
             || !version_allowed_by_policy(canonical, info, v, policy)
+            || !accept(v)
         {
             continue;
         }
@@ -136,6 +138,35 @@ fn find_version_satisfying_all(
         return Some(v.clone());
     }
     None
+}
+
+/// The newest version satisfying every requirement that one of the
+/// workspace's own specs for the package also accepts, as pnpm and Bun
+/// install a peer at a version the workspace already uses.
+fn find_workspace_version(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    reqs: &[&PeerRequirement],
+    workspace_ranges: &[NpmRange],
+    policy: &ResolverPolicy,
+    accept: &dyn Fn(&NpmVersion) -> bool,
+) -> Option<NpmVersion> {
+    info.versions
+        .iter()
+        .filter(|version| {
+            workspace_ranges
+                .iter()
+                .any(|range| info.range_satisfies(range, version))
+                && reqs
+                    .iter()
+                    .all(|requirement| info.range_satisfies(&requirement.range, version))
+                && version_allowed_by_policy(canonical, info, version, policy)
+                && (!info.has_platform_metadata()
+                    || info.platform_is_compatible_for(version).unwrap_or(true))
+                && accept(version)
+        })
+        .max()
+        .cloned()
 }
 
 fn find_version_satisfying_most<'a>(
@@ -584,23 +615,41 @@ where
         let any_pending_host_materializable = reqs
             .iter()
             .any(|requirement| state.nodes[requirement.consumer as usize].host_materializable);
-        let outcome = match classify_peer_group(
-            state,
-            &canonical,
-            &reqs,
-            auto_install_peers,
-            &mut fetch_manifest,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) if !any_pending_host_materializable => {
-                tracing::debug!(
-                    "ignoring unresolvable peer {canonical} needed only by non-materializable consumer(s): {error}"
-                );
-                continue;
+        // The project declares the peer's package itself, so its peer
+        // consumers use that one, as pnpm and Bun bind a peer to the provider
+        // in scope; an out-of-range one is reported rather than installed a
+        // second time.
+        let declared_provider = (auto_install_peers
+            && reqs.iter().any(|requirement| !requirement.optional))
+        .then(|| root_declared_provider(state, &canonical))
+        .flatten();
+        let outcome = if let Some(target) = declared_provider {
+            let chosen = state.nodes[target as usize].version.clone();
+            let unsatisfied = unsatisfied_required_consumers(state, &reqs, &chosen);
+            PeerDrainOutcome::ReuseExistingUnsatisfied {
+                chosen,
+                target,
+                unsatisfied,
             }
-            Err(error) => return Err(error),
+        } else {
+            match classify_peer_group(
+                state,
+                &canonical,
+                &reqs,
+                auto_install_peers,
+                &mut fetch_manifest,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) if !any_pending_host_materializable => {
+                    tracing::debug!(
+                        "ignoring unresolvable peer {canonical} needed only by non-materializable consumer(s): {error}"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         };
 
         match outcome {
@@ -694,6 +743,59 @@ where
 
     state.peer_work_stats.finish_pass(pass_measurement);
     Ok(synthesized)
+}
+
+/// The package the project declares as a dependency under `canonical`'s
+/// own name.
+fn root_declared_provider(state: &ResolveState, canonical: &CanonicalKey) -> Option<NodeId> {
+    let name = canonical.to_string();
+    if !state.root_deps.contains_key(&name) || state.ambient_only_root_names.contains(&name) {
+        return None;
+    }
+    state
+        .nodes
+        .first()?
+        .children
+        .iter()
+        .find_map(|(local, target)| {
+            (*local == name && state.nodes[*target as usize].canonical == *canonical)
+                .then_some(*target)
+        })
+}
+
+/// The versions the project declares as its own dependencies, by name.
+fn root_declared_versions(state: &ResolveState) -> HashMap<String, NpmVersion> {
+    let Some(root) = state.nodes.first() else {
+        return HashMap::new();
+    };
+    root.children
+        .iter()
+        .filter(|(local, target)| {
+            state.root_deps.contains_key(local)
+                && !state.ambient_only_root_names.contains(local)
+                && state.nodes[*target as usize].canonical == CanonicalKey::from_dep_name(local)
+        })
+        .map(|(local, target)| (local.clone(), state.nodes[*target as usize].version.clone()))
+        .collect()
+}
+
+/// Whether every required peer of `info`'s `version` accepts the version
+/// `provided` names for it, where it names one: an auto-installed peer
+/// that works with what the project declares needs neither a second copy
+/// of those packages nor a mismatched one.
+pub(super) fn peers_accept_provided<'a>(
+    info: &CachedPackageInfo,
+    version: &NpmVersion,
+    provided: impl Fn(&str) -> Option<&'a NpmVersion>,
+) -> bool {
+    let Some(peers) = info.peer_dependencies(&version.to_string()) else {
+        return true;
+    };
+    peers.filter(|peer| !peer.optional).all(|peer| {
+        provided(peer.alias.unwrap_or(peer.name)).is_none_or(|provided| {
+            NpmRange::parse_registry_spec(peer.range).is_ok_and(|range| range.satisfies(provided))
+        })
+    })
 }
 
 /// Push a single ambient root-scoped Edge for the chosen peer version
@@ -796,7 +898,26 @@ where
     // `ajv-keywords@8` peer'ing ajv@^8). npm v7+ + pnpm hoist a single top-level peer
     // and warn about the stuck consumers; lpm now matches.
     let info = fetch_peer_manifest(state, canonical.clone(), fetch_manifest).await?;
-    if let Some(chosen) = find_version_satisfying_all(canonical, &info, reqs, &state.policy) {
+    // A version that works with what the project declares comes first, then
+    // any; within each, a version the workspace uses before the newest.
+    let declared = root_declared_versions(state);
+    let compatible = |version: &NpmVersion| {
+        declared.is_empty() || peers_accept_provided(&info, version, |name| declared.get(name))
+    };
+    let any = |_: &NpmVersion| true;
+    let workspace_ranges = state.workspace_peer_ranges.get(canonical);
+    let chosen = [&compatible as &dyn Fn(&NpmVersion) -> bool, &any]
+        .into_iter()
+        .find_map(|accept| {
+            workspace_ranges
+                .and_then(|ranges| {
+                    find_workspace_version(canonical, &info, reqs, ranges, &state.policy, accept)
+                })
+                .or_else(|| {
+                    find_version_satisfying_all(canonical, &info, reqs, &state.policy, accept)
+                })
+        });
+    if let Some(chosen) = chosen {
         let outcome = PeerDrainOutcome::Synthesize {
             chosen: chosen.clone(),
         };

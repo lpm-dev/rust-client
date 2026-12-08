@@ -639,7 +639,7 @@ async fn warm_root_completion_allows_catalog_members_to_replay() {
 }
 
 #[tokio::test]
-async fn strict_peer_mode_accepts_an_auto_installed_compatible_peer() {
+async fn a_peer_declared_outside_a_plugins_range_is_shared_and_fails_strict_mode() {
     let mock = standard_registry().await;
     package(
         &mock,
@@ -651,23 +651,41 @@ async fn strict_peer_mode_accepts_an_auto_installed_compatible_peer() {
         )],
     )
     .await;
-    let project = project(
+    let shared_project = project(
         json!({}),
         &[(
             "app",
             json!({"dependencies":{"runtime-core":"2.0.0","strict-plugin":"1.0.0"}}),
         )],
     );
-    let output = install(
-        &project,
+
+    let shared = install(&shared_project, &mock, "shared-peer", "fresh", &[]);
+    success(&shared);
+    assert_eq!(
+        runtime(&shared_project, "app", "strict-plugin"),
+        "2.0.0",
+        "the plugin shares the app's runtime-core rather than a second copy",
+    );
+    assert_eq!(runtime(&shared_project, "app", "runtime-core"), "2.0.0");
+
+    let strict_project = project(
+        json!({}),
+        &[(
+            "app",
+            json!({"dependencies":{"runtime-core":"2.0.0","strict-plugin":"1.0.0"}}),
+        )],
+    );
+    let strict = install(
+        &strict_project,
         &mock,
         "strict-peers",
         "fresh",
         &["--strict-peer-dependencies"],
     );
-    success(&output);
-    assert_eq!(runtime(&project, "app", "strict-plugin"), "1.0.0");
-    assert_eq!(runtime(&project, "app", "runtime-core"), "2.0.0");
+    assert!(
+        !strict.status.success(),
+        "strict mode fails on a peer the project declares out of range"
+    );
 }
 
 #[tokio::test]

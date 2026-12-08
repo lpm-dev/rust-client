@@ -7,6 +7,8 @@ use super::prelude::*;
 pub struct RootDependencies {
     pub(crate) dependencies: HashMap<String, String>,
     pub(crate) optional_names: HashSet<String>,
+    /// Version specs the workspace's packages declare, by package name.
+    pub(crate) workspace_specs: HashMap<String, Vec<String>>,
 }
 
 impl RootDependencies {
@@ -15,6 +17,7 @@ impl RootDependencies {
         Self {
             dependencies,
             optional_names: HashSet::new(),
+            workspace_specs: HashMap::new(),
         }
     }
 
@@ -28,7 +31,16 @@ impl RootDependencies {
         Self {
             dependencies,
             optional_names,
+            workspace_specs: HashMap::new(),
         }
+    }
+
+    /// The version specs the workspace's packages declare, by package name.
+    /// A peer the resolution installs is preferred at a version one of them
+    /// accepts, as pnpm and Bun prefer the versions a workspace already uses.
+    pub fn with_workspace_specs(mut self, workspace_specs: HashMap<String, Vec<String>>) -> Self {
+        self.workspace_specs = workspace_specs;
+        self
     }
 
     #[inline]

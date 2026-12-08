@@ -952,3 +952,297 @@ fn assert_install_hash_linker(project_dir: &std::path::Path, expected: &str) {
         "expected install hash to record linker {expected:?}\n{install_hash}"
     );
 }
+
+/// `rx` and `rx-dom` 1.0.0 and 2.0.0, with `latest` at 2.0.0; each
+/// `rx-dom` peers on the `rx` of its own version, as `react-dom` does on
+/// `react`. `rx-host` peers on both, and `rx-dom-host` on `rx-dom` alone.
+async fn mount_versioned_peer_pair(mock: &MockRegistry) {
+    let rx = mock
+        .mount_package_manifest_routes(
+            "rx",
+            "2.0.0",
+            &[
+                (
+                    "1.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("rx", "1.0.0")),
+                ),
+                (
+                    "2.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("rx", "2.0.0")),
+                ),
+            ],
+        )
+        .await;
+    let rx_dom = mock
+        .mount_package_manifest_routes(
+            "rx-dom",
+            "2.0.0",
+            &[
+                (
+                    "1.0.0",
+                    serde_json::json!({ "peerDependencies": { "rx": "1.0.0" } }),
+                    Some(make_tarball("rx-dom", "1.0.0")),
+                ),
+                (
+                    "2.0.0",
+                    serde_json::json!({ "peerDependencies": { "rx": "2.0.0" } }),
+                    Some(make_tarball("rx-dom", "2.0.0")),
+                ),
+            ],
+        )
+        .await;
+    mock.with_batch_metadata(vec![rx, rx_dom]).await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-host",
+            "version": "1.0.0",
+            "peerDependencies": { "rx": "*", "rx-dom": "*" }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-dom-host",
+            "version": "1.0.0",
+            "peerDependencies": { "rx-dom": "*" }
+        }),
+        &[],
+    )
+    .await;
+}
+
+/// Every version of `name` the lockfile records, whatever its layout.
+fn locked_versions(project: &TempProject, name: &str) -> std::collections::BTreeSet<String> {
+    let lockfile = project.read_file("lpm.lock");
+    let name_line = format!("name = \"{name}\"");
+    let mut lines = lockfile.lines().peekable();
+    let mut versions = std::collections::BTreeSet::new();
+    while let Some(line) = lines.next() {
+        if line.trim() == name_line
+            && let Some(version) = lines
+                .peek()
+                .and_then(|next| next.trim().strip_prefix("version = \""))
+                .and_then(|rest| rest.strip_suffix('"'))
+        {
+            versions.insert(version.to_owned());
+        }
+    }
+    versions
+}
+
+/// The version of `peer` that `package`, installed under `dir`, loads.
+fn peer_version_seen_by(project: &TempProject, dir: &str, package: &str, peer: &str) -> String {
+    let output = std::process::Command::new("node")
+        .current_dir(project.path().join(dir))
+        .arg("-e")
+        .arg(format!(
+            "const fs = require('fs');\
+             const from = fs.realpathSync('node_modules/{package}');\
+             process.stdout.write(require(require.resolve('{peer}/package.json', {{ paths: [from] }})).version)"
+        ))
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "{peer} from {package} in {dir:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn peer_workspace(member_b_dependencies: serde_json::Value) -> TempProject {
+    let project = TempProject::empty(
+        r#"{
+            "name": "peer-version-workspace",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "a", "version": "1.0.0", "dependencies": { "rx": "1.0.0", "rx-dom": "1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        &serde_json::json!({
+            "name": "b",
+            "version": "1.0.0",
+            "dependencies": member_b_dependencies,
+        })
+        .to_string(),
+    );
+    project
+}
+
+#[tokio::test]
+async fn a_workspace_member_reuses_the_workspace_version_of_an_auto_installed_peer() {
+    let mock = MockRegistry::start().await;
+    mount_versioned_peer_pair(&mock).await;
+    for (label, dir, args) in [
+        ("recursive", "", &["--recursive"][..]),
+        ("member only", "packages/b", &[][..]),
+    ] {
+        let project = peer_workspace(serde_json::json!({ "rx-host": "1.0.0" }));
+        let output = lpm_with_registry(&project, &mock.url())
+            .current_dir(project.path().join(dir))
+            .args(INSTALL_ARGS)
+            .args(args)
+            .output()
+            .expect("failed to run lpm install");
+        assert!(output.status.success(), "{label}\n{}", output_text(&output));
+
+        assert_eq!(
+            peer_version_seen_by(&project, "packages/b", "rx-host", "rx"),
+            "1.0.0",
+            "{label}: the auto-installed peer is the version member a uses",
+        );
+        assert_eq!(
+            peer_version_seen_by(&project, "packages/b", "rx-host", "rx-dom"),
+            "1.0.0",
+            "{label}",
+        );
+        assert_eq!(
+            locked_versions(&project, "rx"),
+            ["1.0.0".to_owned()].into(),
+            "{label}"
+        );
+        assert_eq!(
+            locked_versions(&project, "rx-dom"),
+            ["1.0.0".to_owned()].into(),
+            "{label}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_auto_installed_peer_takes_the_newest_version_that_works_with_what_the_project_declares()
+{
+    let mock = MockRegistry::start().await;
+    mount_versioned_peer_pair(&mock).await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "declared-peer-provider",
+            "version": "1.0.0",
+            "dependencies": { "rx": "1.0.0", "rx-dom-host": "1.0.0" }
+        }"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .arg("--json")
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("failed to run lpm install --json");
+    let json = json_output(&output, "install with a declared peer provider");
+
+    assert_eq!(
+        peer_version_seen_by(&project, "", "rx-dom-host", "rx-dom"),
+        "1.0.0",
+        "rx-dom 2.0.0 would need rx 2.0.0; 1.0.0 works with the rx the project declares",
+    );
+    assert_eq!(locked_versions(&project, "rx"), ["1.0.0".to_owned()].into());
+    assert_eq!(
+        locked_versions(&project, "rx-dom"),
+        ["1.0.0".to_owned()].into()
+    );
+    assert_eq!(
+        json["peer_issues"]["total_count"],
+        serde_json::json!(0),
+        "{}",
+        json["peer_issues"]
+    );
+}
+
+#[tokio::test]
+async fn a_dependency_whose_peer_the_project_declares_out_of_range_shares_the_projects_copy() {
+    let mock = MockRegistry::start().await;
+    mount_versioned_peer_pair(&mock).await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-legacy-plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "rx": "^1.0.0" }
+        }),
+        &[],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "declared-mismatch",
+            "version": "1.0.0",
+            "dependencies": { "rx": "2.0.0", "rx-legacy-plugin": "1.0.0" }
+        }"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .arg("--json")
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("failed to run lpm install --json");
+    let json = json_output(&output, "install with a declared peer mismatch");
+    assert_eq!(
+        peer_version_seen_by(&project, "", "rx-legacy-plugin", "rx"),
+        "2.0.0",
+        "the plugin shares the project's rx instead of getting a second copy",
+    );
+    assert_eq!(locked_versions(&project, "rx"), ["2.0.0".to_owned()].into());
+    assert_eq!(
+        json["peer_issues"]["bad"][0]["peer"],
+        serde_json::json!("rx")
+    );
+
+    std::fs::remove_file(project.path().join("lpm.lock")).unwrap();
+    let strict = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--strict-peer-dependencies")
+        .output()
+        .expect("failed to run strict lpm install");
+    assert!(
+        !strict.status.success(),
+        "strict mode fails on the mismatch\n{}",
+        output_text(&strict)
+    );
+}
+
+#[tokio::test]
+async fn a_workspace_members_auto_installed_peer_uses_the_version_the_member_declares() {
+    let mock = MockRegistry::start().await;
+    mount_versioned_peer_pair(&mock).await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "declared-peer-provider-workspace",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "a", "version": "1.0.0", "dependencies": { "rx": "1.0.0", "rx-dom-host": "1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/c/package.json",
+        r#"{ "name": "c", "version": "1.0.0", "dependencies": { "rx": "1.0.0" } }"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--recursive")
+        .output()
+        .expect("failed to run lpm install");
+    assert!(output.status.success(), "{}", output_text(&output));
+
+    assert_eq!(
+        locked_versions(&project, "rx"),
+        ["1.0.0".to_owned()].into(),
+        "the members' own rx stays the only one",
+    );
+    assert_eq!(
+        peer_version_seen_by(&project, "packages/a", "rx-dom-host", "rx-dom"),
+        "1.0.0",
+        "the auto-installed rx-dom works with the rx member a declares",
+    );
+}

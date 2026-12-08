@@ -443,6 +443,9 @@ pub(super) struct ResolveState {
         dashmap::DashMap<PeerResolutionCacheKey, CachedPeerResolution>,
     pub(super) include_optional_dependencies: bool,
     pub(super) policy: ResolverPolicy,
+    /// The version ranges the workspace's packages declare, preferred for a
+    /// peer the resolution installs.
+    pub(super) workspace_peer_ranges: AHashMap<CanonicalKey, Vec<NpmRange>>,
     pub(super) work_stats: ResolveWorkStats,
     pub(super) peer_work_stats: PeerWorkStats,
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
@@ -507,7 +510,18 @@ impl ResolveState {
         let crate::resolve::RootDependencies {
             dependencies: root_deps,
             optional_names: optional_root_names,
+            workspace_specs,
         } = root_dependencies;
+        let workspace_peer_ranges = workspace_specs
+            .into_iter()
+            .filter_map(|(name, specs)| {
+                let ranges = specs
+                    .iter()
+                    .filter_map(|spec| NpmRange::parse(spec).ok())
+                    .collect::<Vec<_>>();
+                (!ranges.is_empty()).then(|| (CanonicalKey::from_dep_name(&name), ranges))
+            })
+            .collect();
         ResolveState {
             root_deps,
             optional_root_names,
@@ -538,6 +552,7 @@ impl ResolveState {
             peer_resolution_cache: dashmap::DashMap::with_capacity(64),
             include_optional_dependencies,
             policy,
+            workspace_peer_ranges,
             work_stats: ResolveWorkStats::default(),
             peer_work_stats: PeerWorkStats::default(),
             selected_package_tx: None,
