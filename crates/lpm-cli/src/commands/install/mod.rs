@@ -3123,6 +3123,13 @@ async fn run_with_options_under_store_lock(
     drop(link_targets);
     if let Some(bin_linked) = bin_linked {
         link_result.bin_linked = bin_linked;
+        // The relink after the build reconciled node_modules, which drops
+        // the links made after linking.
+        link_workspace_members(
+            project_dir,
+            &workspace_member_deps,
+            &own_workspace_peer_links,
+        )?;
     }
 
     // persist `.lpm/overrides-state.json`. Three

@@ -1207,11 +1207,10 @@ fn install_script_rules_current(install_hash: &str) -> bool {
 
 /// How a project links workspace members. Under layout 2, in a recursive
 /// install a project links its own workspace peers, members leave the root's
-/// `node_modules` to the root when it installs too, and otherwise never
-/// replace a link the root installed under a name it declares. A workspace
-/// project linked under an earlier layout may lack its peers, or, at a
-/// workspace root, hold members' links, even over the root's own, so it is
-/// linked again once.
+/// `node_modules` to the root when it installs too, and otherwise replace
+/// only links into members there. A workspace project linked under an
+/// earlier layout may lack its peers, or, at a workspace root, hold members'
+/// links, even over the root's own, so it is linked again once.
 pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "2";
 
 /// Whether the install recorded in `install_hash` linked workspace members

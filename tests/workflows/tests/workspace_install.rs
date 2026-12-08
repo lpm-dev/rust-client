@@ -4413,6 +4413,209 @@ async fn optional_workspace_peers_are_not_linked_through_a_dependency() {
     );
 }
 
+#[tokio::test]
+async fn a_catalog_workspace_peer_is_linked() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "catalog-peer",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": { "default": { "@fixture/tokens": "^1.0.0" } }
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "tokens",
+                r#"{ "name": "@fixture/tokens", "version": "1.0.0" }"#,
+                "module.exports = 'tokens';\n",
+            ),
+            (
+                "core",
+                r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/tokens": "catalog:" }
+}"#,
+                "",
+            ),
+        ],
+    );
+
+    install_in(&project, &mock, "", &["--recursive"]);
+    assert_eq!(
+        node_require(&project, "packages/core", "@fixture/tokens"),
+        "tokens"
+    );
+}
+
+#[tokio::test]
+async fn workspace_links_survive_an_auto_build_relink() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "built-probe",
+            "version": "1.0.0",
+            "scripts": { "postinstall": "node build.js" }
+        }),
+        &[(
+            "build.js",
+            b"require('fs').writeFileSync('built.txt', 'ok');\n",
+        )],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "auto-build-links",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "tokens",
+                r#"{ "name": "@fixture/tokens", "version": "1.0.0" }"#,
+                "module.exports = 'tokens';\n",
+            ),
+            (
+                "library",
+                r#"{
+  "name": "@fixture/library",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "build" }
+}"#,
+                "",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": {
+    "@fixture/library": "workspace:*",
+    "built-probe": "1.0.0"
+  },
+  "peerDependencies": { "@fixture/tokens": "workspace:*" },
+  "lpm": { "trustedDependencies": ["built-probe"] }
+}"#,
+                "",
+            ),
+        ],
+    );
+    project.write_file(
+        "packages/library/build/index.js",
+        "module.exports = 'library';\n",
+    );
+    support::write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/app"),
+        &["sandbox-none", "trust-bulk-approve"],
+    );
+
+    install_in(
+        &project,
+        &mock,
+        "",
+        &["--recursive", "--auto-build", "--no-sandbox"],
+    );
+    assert!(
+        project.file_exists("packages/app/node_modules/built-probe/built.txt"),
+        "the auto-build ran the trusted script",
+    );
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/tokens"),
+        "tokens",
+        "the own peer link survives the relink after the build",
+    );
+    assert_eq!(
+        node_require(&project, "packages/app", "@fixture/library"),
+        "library",
+        "the publish-directory link survives the relink after the build",
+    );
+}
+
+#[tokio::test]
+async fn installs_without_the_root_never_replace_a_root_entry_that_is_not_a_member_link() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-entries",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "peerDependencies": { "@fixture/core": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/core": { "optional": true } }
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "tokens",
+                r#"{ "name": "@fixture/tokens", "version": "1.0.0" }"#,
+                "module.exports = 'tokens';\n",
+            ),
+            (
+                "core",
+                r#"{
+  "name": "@fixture/core",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "build" },
+  "dependencies": { "@fixture/tokens": "workspace:*" }
+}"#,
+                "",
+            ),
+            (
+                "app",
+                r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/core": "workspace:*" }
+}"#,
+                "",
+            ),
+        ],
+    );
+    project.write_file(
+        "packages/core/build/index.js",
+        "module.exports = 'core+' + require('@fixture/tokens');\n",
+    );
+    // An entry the root holds that isn't a link to a member: a real
+    // directory, as a hoisted or vendored package would be.
+    project.write_file(
+        "node_modules/@fixture/tokens/package.json",
+        r#"{ "name": "@fixture/tokens", "version": "9.0.0" }"#,
+    );
+    project.write_file(
+        "node_modules/@fixture/tokens/index.js",
+        "module.exports = 'root';\n",
+    );
+
+    install_in(&project, &mock, "packages/app", &[]);
+    let root_tokens = project.path().join("node_modules/@fixture/tokens");
+    assert!(
+        root_tokens.symlink_metadata().unwrap().is_dir(),
+        "the root's own directory stays a directory",
+    );
+    assert!(
+        project
+            .read_file("node_modules/@fixture/tokens/package.json")
+            .contains("9.0.0")
+    );
+    assert_eq!(
+        std::fs::canonicalize(project.path().join("node_modules/@fixture/core")).unwrap(),
+        std::fs::canonicalize(project.path().join("packages/core/build")).unwrap(),
+        "an optional root peer the root never installed doesn't keep the member link away",
+    );
+    assert!(node_require(&project, "packages/app", "@fixture/core").starts_with("core+"));
+}
+
 fn remove_installed_trees(project: &TempProject, targets: &[&str]) {
     for target in targets {
         for installed in ["node_modules", ".lpm"] {

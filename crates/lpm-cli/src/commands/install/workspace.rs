@@ -175,19 +175,32 @@ pub(super) fn own_workspace_peer_links(
         .collect();
     peers.sort();
 
+    let warn = |name: &str, error: &dyn std::fmt::Display| {
+        if !json_output {
+            output::warn(&format!(
+                "not linking peer {name} of {}: {error}",
+                pkg.name.as_deref().unwrap_or("this project")
+            ));
+        }
+    };
     let mut links = Vec::with_capacity(peers.len());
     for (name, range) in peers {
         let mut single = HashMap::from([(name.clone(), range.clone())]);
+        if range.starts_with("catalog:")
+            && let Err(error) = lpm_workspace::resolve_catalog_protocol(
+                &mut single,
+                &workspace.root_package.catalogs,
+            )
+        {
+            warn(name, &catalog_protocol_error_to_lpm(error));
+            continue;
+        }
+        let range = &single[name];
         let link = if range.starts_with("workspace:") {
             match extract_workspace_protocol_deps(&mut single, workspace) {
                 Ok(mut extracted) => extracted.pop(),
                 Err(error) => {
-                    if !json_output {
-                        output::warn(&format!(
-                            "not linking peer {name} of {}: {error}",
-                            pkg.name.as_deref().unwrap_or("this project")
-                        ));
-                    }
+                    warn(name, &error);
                     None
                 }
             }
@@ -1374,16 +1387,6 @@ fn recursive_target() -> Option<RecursiveTarget> {
     RECURSIVE_TARGET.try_with(|target| *target).ok()
 }
 
-/// Whether the workspace root's manifest declares `name`, as a dependency of
-/// any kind or a peer: its own install links that name.
-fn root_declares(workspace: &lpm_workspace::Workspace, name: &str) -> bool {
-    let root = &workspace.root_package;
-    root.dependencies.contains_key(name)
-        || root.dev_dependencies.contains_key(name)
-        || root.optional_dependencies.contains_key(name)
-        || root.peer_dependencies.contains_key(name)
-}
-
 /// Symlink workspace member dependencies, and the project's own workspace
 /// peers (see [`own_workspace_peer_links`]), into
 /// `<project_dir>/node_modules/<name>`.
@@ -1392,10 +1395,9 @@ fn root_declares(workspace: &lpm_workspace::Workspace, name: &str) -> bool {
 /// filtered recursive install, also links its member dependencies into the
 /// root's `node_modules`: they may not be installed themselves, and their
 /// code, reached through its real path, resolves its own workspace
-/// dependencies from the root. It never replaces an entry the root has
-/// installed under a name the root declares, and a link it adds or changes
-/// there marks the root's install stale, so the root's next install
-/// reconciles it. When the root is a target of the same recursive install,
+/// dependencies from the root. There it replaces only a link into a member,
+/// never an entry of the root's own, and a link it adds or changes marks the
+/// root's install stale, so the root's next install reconciles it. When the root is a target of the same recursive install,
 /// the root's `node_modules` is left to it (see [`as_recursive_target`]).
 ///
 /// Called AFTER `link_packages` (or `link_packages_hoisted`) so that the
@@ -1459,22 +1461,30 @@ fn link_members_at_workspace_root(
     members: &[WorkspaceMemberLink],
     link: impl Fn(&Path, &WorkspaceMemberLink) -> Result<(), LpmError>,
 ) -> Result<(), LpmError> {
+    let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
     let root_node_modules = workspace.root.join("node_modules");
+    let member_dirs: Vec<PathBuf> = workspace
+        .members
+        .iter()
+        .map(|member| canonicalize(&member.path))
+        .collect();
     let mut changed = false;
     for member in members {
         let entry = root_node_modules.join(&member.link_name);
-        let installed = entry.symlink_metadata().is_ok();
-        if installed && root_declares(workspace, &member.link_name) {
-            continue;
-        }
-        let canonical_source =
-            crate::workspace_discovery_cache::canonicalize_or_original(&member.source_dir);
-        if installed
-            && entry
-                .canonicalize()
-                .is_ok_and(|target| target == canonical_source)
-        {
-            continue;
+        if let Ok(metadata) = entry.symlink_metadata() {
+            // Only a link into a member, as an earlier install without the
+            // root left, is replaced. Anything else is the root's own.
+            let Some(target) = lpm_common::is_symlink_or_junction(&metadata)
+                .then(|| entry.canonicalize().ok())
+                .flatten()
+            else {
+                continue;
+            };
+            if target == canonicalize(&member.source_dir)
+                || !member_dirs.iter().any(|dir| target.starts_with(dir))
+            {
+                continue;
+            }
         }
         std::fs::create_dir_all(&root_node_modules).map_err(LpmError::Io)?;
         link(&root_node_modules, member)?;

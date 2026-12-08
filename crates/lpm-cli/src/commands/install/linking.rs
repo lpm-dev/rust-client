@@ -976,6 +976,9 @@ pub(super) async fn run_link_and_finish(
             store_version,
         )?;
         link_result.bin_linked = relinked_bins;
+        // The relink after the build reconciled node_modules, which drops
+        // the links made after linking.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peer_links)?;
     }
 
     maybe_emit_post_auto_build_triage_pointer(
