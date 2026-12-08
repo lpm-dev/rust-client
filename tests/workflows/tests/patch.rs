@@ -2118,3 +2118,64 @@ fn patch_commit_without_edits_reports_the_patch_error_code() {
 
 #[path = "patch_contract/mod.rs"]
 mod patch_contract;
+
+#[test]
+fn patch_commit_and_remove_keep_an_older_lockfiles_version_while_its_peer_edges_are_unflagged() {
+    let project = TempProject::empty(r#"{"name":"patch-older-lockfile","version":"0.0.0"}"#);
+    seed_store_package(
+        &project,
+        "lodash",
+        "4.17.21",
+        &[("index.js", "module.exports = 'orig'\n")],
+    );
+    write_lockfile(&project, &[("lodash", "4.17.21"), ("react", "18.0.0")]);
+    let path = project.path().join("lpm.lock");
+    let mut lockfile = lpm_lockfile::Lockfile::read_fast(&path).unwrap();
+    let react = lockfile
+        .packages
+        .iter()
+        .find(|package| package.name == "react")
+        .and_then(|package| package.instance_id)
+        .expect("react is locked with an instance");
+    let lodash = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "lodash")
+        .expect("lodash is locked");
+    lodash.peer_edges = vec![lpm_common::PeerEdge::registry("react", "react", "18.0.0")];
+    lodash.peer_targets = std::collections::BTreeMap::from([("react".to_string(), react)]);
+    lockfile
+        .set_lockfile_version(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        .unwrap();
+    lockfile.write_all(&path).unwrap();
+
+    let staging = extract_staging(&project, "lodash@4.17.21");
+    std::fs::write(
+        staging.join("node_modules/lodash/index.js"),
+        "module.exports = 'PATCHED'\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["--json", "patch-commit", staging.to_str().unwrap()],
+        vec!["--json", "patch-remove", "lodash@4.17.21"],
+    ] {
+        let output = lpm_with_registry(&project, "http://127.0.0.1:1")
+            .args(&args)
+            .output()
+            .expect("spawn lpm");
+        assert!(
+            output.status.success(),
+            "{args:?}: stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            lpm_lockfile::Lockfile::read_fast(&path)
+                .unwrap()
+                .metadata
+                .lockfile_version,
+            lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+            "{args:?}: the peer edge from schema 14 was never resolved again"
+        );
+    }
+}

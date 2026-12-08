@@ -12081,6 +12081,50 @@ async fn strict_peers_accept_an_optional_peers_mismatch_once_its_provider_is_lef
 }
 
 #[tokio::test]
+async fn strict_peers_ignore_a_local_package_sharing_a_left_out_providers_name_and_version() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "zz-strict-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-strict-provider": "^2.0.0" },
+            "peerDependenciesMeta": { "zz-strict-provider": { "optional": true } }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "zz-strict-provider", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "strict-local-namesake",
+            "version": "1.0.0",
+            "dependencies": {
+                "zz-strict-consumer": "1.0.0",
+                "local-provider": "file:./vendor/provider"
+            },
+            "optionalDependencies": { "zz-strict-provider": "1.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "vendor/provider/package.json",
+        r#"{ "name": "zz-strict-provider", "version": "1.0.0" }"#,
+    );
+
+    for step in [&[][..], &["--frozen-lockfile"][..]] {
+        install_succeeds(
+            &project,
+            &mock,
+            &[&["--omit=optional", "--strict-peer-dependencies"][..], step].concat(),
+            "the registry provider is left out; the local one is another package",
+        );
+    }
+}
+
+#[tokio::test]
 async fn install_omit_optional_strict_peers_ignores_missing_peer_of_omitted_package() {
     let mock = MockRegistry::start().await;
     mock.with_manifest_package(

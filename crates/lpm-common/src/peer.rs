@@ -49,9 +49,16 @@ impl PeerEdge {
     /// is all the linked tree depends on; whether the peer is optional isn't.
     #[inline]
     pub fn links_same_provider(&self, other: &Self) -> bool {
-        self.local_name == other.local_name
-            && self.target_name == other.target_name
-            && self.target_version == other.target_version
-            && self.target_wrapper_id == other.target_wrapper_id
+        let Self {
+            local_name,
+            target_name,
+            target_version,
+            target_wrapper_id,
+            optional: _,
+        } = self;
+        *local_name == other.local_name
+            && *target_name == other.target_name
+            && *target_version == other.target_version
+            && *target_wrapper_id == other.target_wrapper_id
     }
 }

@@ -1155,7 +1155,11 @@ fn upsert_lockfile_patch_record(
             )));
         }
     };
-    lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    lockfile.upgrade_version().map_err(|error| {
+        LpmError::Lockfile(format!(
+            "failed to upgrade lpm.lock while recording patch checksum: {error}"
+        ))
+    })?;
     lockfile.patches.insert(
         key.to_string(),
         LockfilePatch {
@@ -1198,7 +1202,11 @@ fn remove_lockfile_patch_records(
         return Ok(false);
     }
 
-    lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    lockfile.upgrade_version().map_err(|error| {
+        LpmError::Lockfile(format!(
+            "failed to upgrade lpm.lock while removing patch records: {error}"
+        ))
+    })?;
     crate::commands::install::workspace_lockfile::write(project_dir, lockfile).map_err(|e| {
         LpmError::Lockfile(format!(
             "failed to write lpm.lock after removing patch records: {e}"

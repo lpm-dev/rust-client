@@ -1376,7 +1376,15 @@ impl Lockfile {
                 "a version {current} lockfile can't be labelled version {lockfile_version} without a fresh resolution"
             )));
         }
-        if !self.workspace_packages.is_empty() {
+        // From version 13 on, a row's address changes only with what an older
+        // version drops, so a move that drops nothing keeps every address.
+        let readdress = lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+            || lockfile_version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+                && self
+                    .workspace_packages
+                    .values()
+                    .any(|package| package.peer_edges.iter().any(|edge| edge.optional));
+        if readdress && !self.workspace_packages.is_empty() {
             let (workspace_packages, importers) =
                 self.workspace_union_remapped_to_version(lockfile_version)?;
             self.workspace_packages = workspace_packages;
@@ -1517,7 +1525,7 @@ impl Lockfile {
 
     /// Whether this lockfile keeps a workspace union with per-importer
     /// projections, rather than one standalone importer.
-    pub(crate) fn has_workspace_projections(&self) -> bool {
+    pub fn has_workspace_projections(&self) -> bool {
         self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
             && !(self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == "."))
     }
@@ -2640,6 +2648,14 @@ impl ValidatedLockfile {
         Arc::make_mut(&mut self.0).absorb_importer(importer, Arc::unwrap_or_clone(standalone.0))
     }
 
+    /// [`Lockfile::upgrade_version`]: relabelling keeps every row valid.
+    pub fn upgrade_version(&mut self) -> Result<(), LockfileError> {
+        if self.0.upgradable_version() > self.0.metadata.lockfile_version {
+            Arc::make_mut(&mut self.0).upgrade_version()?;
+        }
+        Ok(())
+    }
+
     /// Materialize an importer after reusing validation performed at load time.
     pub fn project_importer(&self, importer: &str) -> Result<Lockfile, LockfileError> {
         self.0.project_validated_importer(importer)
@@ -2754,7 +2770,7 @@ impl ValidatedLockfile {
             .filter(|(importer, _)| !replacements.contains_key(*importer))
             .flat_map(|(_, snapshot)| &snapshot.locked_packages)
             .filter_map(|id| updated.workspace_packages.get(id));
-        let kept_version = updated.upgradable_version_of(updated.packages.iter().chain(kept_rows));
+        let kept_version = updated.upgradable_version_of(kept_rows);
         if kept_version > updated.metadata.lockfile_version {
             updated.set_lockfile_version(kept_version)?;
         }

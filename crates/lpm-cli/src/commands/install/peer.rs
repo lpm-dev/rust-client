@@ -80,18 +80,25 @@ pub(super) fn retain_peer_issues_for_packages(
     }
     if !peer_warnings.is_empty() {
         let mut identities = HashSet::with_capacity(packages.len());
-        identities.extend(
-            packages
-                .iter()
-                .map(|package| (package.name.as_str(), package.version.as_str())),
-        );
+        let mut registry_identities = HashSet::with_capacity(packages.len());
+        for package in packages {
+            let identity = (package.name.as_str(), package.version.as_str());
+            identities.insert(identity);
+            if matches!(
+                package.source_kind(),
+                Ok(lpm_lockfile::Source::Registry { .. })
+            ) {
+                registry_identities.insert(identity);
+            }
+        }
         // An optional peer whose provider was left out is just missing, which
-        // an optional peer may be.
+        // an optional peer may be. The resolver reports only registry
+        // providers, so a local package of the same name and version isn't it.
         peer_warnings.retain(|warning| {
             identities.contains(&(warning.package.as_str(), warning.version.as_str()))
                 && (!warning.optional
                     || warning.resolved_version.as_deref().is_none_or(|version| {
-                        identities.contains(&(warning.target.as_str(), version))
+                        registry_identities.contains(&(warning.target.as_str(), version))
                     }))
         });
     }

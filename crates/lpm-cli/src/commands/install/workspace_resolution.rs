@@ -1642,7 +1642,9 @@ impl RootProviderSnapshot {
             target_name: warning.target.clone(),
             target_version: provider.version.clone(),
             target_wrapper_id: provider.wrapper_id_for_source(),
-            optional: warning.optional,
+            // The root installs the provider, so the binding keeps it as a
+            // required peer does: no member filter may drop what the root keeps.
+            optional: false,
         };
 
         for mut imported in imports {
@@ -2136,12 +2138,6 @@ fn root_provider_fingerprint(
                 &mut hasher,
                 peer.target_wrapper_id.as_deref().unwrap_or("").as_bytes(),
             );
-            // Only optional edges add an entry, so fingerprints members
-            // recorded before edges carried the flag stay valid. No name,
-            // version or wrapper id starts with NUL.
-            if peer.optional {
-                hash_bytes(&mut hasher, b"\0optional");
-            }
         }
         for platform in &package.platform {
             hash_bytes(&mut hasher, platform.as_bytes());
@@ -2444,8 +2440,7 @@ mod tests {
     }
 
     #[test]
-    fn the_root_provider_fingerprint_covers_optional_peer_edges_and_keeps_required_ones_as_they_were()
-     {
+    fn the_root_provider_fingerprint_doesnt_depend_on_whether_a_peer_edge_is_optional() {
         let fingerprint = |optional: bool| {
             root_provider_fingerprint(
                 br#"{"name":"root"}"#,
@@ -2475,11 +2470,16 @@ mod tests {
             "sha256-7c7ead7a3dede6abd10e2548e18538fd7743e386fbcbacb4ed1f8cf305340221",
             "a member's recorded fingerprint stays valid for required edges"
         );
-        assert_ne!(fingerprint(true), fingerprint(false));
+        assert_eq!(
+            fingerprint(true),
+            fingerprint(false),
+            "the flag follows from the consumer's manifest, and a lockfile below version 15 drops it, \
+             so a member's recorded fingerprint must not change with it"
+        );
     }
 
     #[test]
-    fn root_provider_reconciliation_binds_an_optional_peer_through_an_optional_edge() {
+    fn root_provider_reconciliation_binds_an_optional_peer_through_a_required_edge() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("package.json"), b"{}").unwrap();
         let project_dir = workspace.path().join("packages/app");
@@ -2534,8 +2534,8 @@ mod tests {
             .unwrap();
         assert_eq!(consumer.peers.len(), 1, "{:?}", consumer.peers);
         assert!(
-            consumer.peers[0].optional,
-            "the consumer declares the peer optional"
+            !consumer.peers[0].optional,
+            "the root keeps the provider, so an omit or platform filter mustn't drop it"
         );
     }
 
