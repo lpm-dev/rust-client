@@ -1815,6 +1815,66 @@ async fn publish_npm_dry_run_checks_the_remote_version_without_uploading() {
     );
 }
 
+/// Publish lifecycle scripts run in the sandbox, and can't read the folders
+/// above the project, whatever the package's name.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
+    let mock = MockRegistry::start().await;
+    for (name, registry) in [
+        ("publish-reads-above", "--npm"),
+        ("@lpm.dev/testuser.publish-reads-above", "--lpm"),
+    ] {
+        let root = tempfile::tempdir().expect("a folder above the project");
+        let middle = root.path().join("middle");
+        std::fs::create_dir(&middle).unwrap();
+        std::fs::write(root.path().join("outside.txt"), "two levels up").unwrap();
+        std::fs::write(middle.join("outside.txt"), "one level up").unwrap();
+        let project = TempProject::empty_in(
+            &middle,
+            &serde_json::json!({
+                "name": name,
+                "version": "1.0.0",
+                "main": "index.js",
+                "license": "MIT",
+                "scripts": {"prepack": "node read-above.js ../outside.txt ../../outside.txt"}
+            })
+            .to_string(),
+        );
+        project.write_file("index.js", "module.exports = {};\n");
+        project.write_file(
+            "read-above.js",
+            "const fs = require('fs');\n\
+             for (const path of process.argv.slice(2)) {\n\
+               try { fs.readFileSync(path); fs.appendFileSync('reads.log', 'read ' + path + '\\n'); }\n\
+               catch (error) { fs.appendFileSync('reads.log', error.code + '\\n'); }\n\
+             }\n",
+        );
+
+        let output = lpm_with_registry(&project, &mock.url())
+            .args([
+                "publish",
+                "--dry-run",
+                "--yes",
+                "--token",
+                "test-token-123",
+                registry,
+            ])
+            .output()
+            .expect("run publish dry-run with a prepack script");
+
+        // The prepack script runs before publish checks credentials, so
+        // what it could read shows whether publish then succeeds or not.
+        assert_eq!(
+            project.read_file("reads.log"),
+            "EPERM\nEPERM\n",
+            "{name}: a publish lifecycle script read above the project\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
 #[tokio::test]
 async fn publish_dry_run_executes_publish_lifecycle_scripts_in_npm_order() {
     let mock = MockRegistry::start().await;

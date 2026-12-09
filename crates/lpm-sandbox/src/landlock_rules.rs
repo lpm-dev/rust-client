@@ -125,7 +125,10 @@ pub(crate) fn describe_rules_with_isolation(
         // `store/v{2,3}/links/<key>/node_modules/`. Grant the owning
         // `node_modules` directory so the package can read its sibling
         // dependencies without exposing the rest of the global store.
-        rules.push((package_dependency_root(spec), RuleAccess::Read));
+        rules.push((
+            crate::project_reads::package_dependency_root(&spec.package_dir, &spec.package_name),
+            RuleAccess::Read,
+        ));
     } else {
         // The normal sandbox may read the project tree. The live package
         // directory receives its own rule below because virtual-store
@@ -204,17 +207,6 @@ pub(crate) fn describe_rules_with_isolation(
     }
 
     rules
-}
-
-fn package_dependency_root(spec: &SandboxSpec) -> PathBuf {
-    let mut root = spec.package_dir.as_path();
-    while let Some(parent) = root.parent() {
-        if root.file_name().is_some_and(|name| name == "node_modules") {
-            return root.to_path_buf();
-        }
-        root = parent;
-    }
-    spec.package_dir.clone()
 }
 
 #[cfg(test)]

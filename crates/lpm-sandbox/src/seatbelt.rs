@@ -192,7 +192,7 @@ pub(crate) fn render_profile_with_toolchain(
     }
     if build_cache_isolation {
         let dependency_root = quoted_path(
-            &package_dependency_root(spec, &canon_package_dir),
+            &crate::project_reads::package_dependency_root(&canon_package_dir, &spec.package_name),
             "package dependency root",
         )?;
         push_subpath_rule(&mut out, &dependency_root);
@@ -763,19 +763,6 @@ fn push_filter_rule(out: &mut String, filter: &str, quoted: &str) {
     out.push(' ');
     out.push_str(quoted);
     out.push_str(")\n");
-}
-
-fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> PathBuf {
-    let name_depth = spec
-        .package_name
-        .bytes()
-        .filter(|byte| *byte == b'/')
-        .count();
-    canonical_package_dir
-        .ancestors()
-        .nth(name_depth + 1)
-        .unwrap_or(canonical_package_dir)
-        .to_path_buf()
 }
 
 /// Allows the spec's workspace folders and denies, by the shape of a path,
