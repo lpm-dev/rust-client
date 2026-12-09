@@ -515,27 +515,60 @@ fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
 const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
 const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
 
-/// The Mach services that reach the network for a client from their own
-/// process, outside its sandbox: background transfers (`nsurlsessiond`),
-/// proxy auto-configuration (`cfnetworkagent`) and directory nodes such as
-/// LDAP (`opendirectoryd`'s API service; the libinfo services that resolve
-/// users and groups stay reachable). Strict mode's network refusal has to
-/// name them, and the log-only profile reports them instead.
-macro_rules! network_service_rule {
-    ($action:literal) => {
-        concat!(
-            $action,
-            " mach-lookup",
-            " (global-name \"com.apple.nsurlsessiond\")",
-            " (global-name \"com.apple.nsurlsessiond-launchondemand\")",
-            " (global-name \"com.apple.cfnetwork.cfnetworkagent\")",
-            " (global-name \"com.apple.system.opendirectoryd.api\")",
+/// Declares the Mach services strict mode refuses, with the rule that
+/// refuses them and the rule log-only reports them with instead, from one
+/// list of names.
+macro_rules! strict_network_services {
+    ($($name:literal),+ $(,)?) => {
+        #[cfg(test)]
+        pub(crate) const STRICT_NETWORK_SERVICES: &[&str] = &[$($name),+];
+        const NETWORK_SERVICE_REFUSAL: &str =
+            concat!("(deny mach-lookup\n", $("  (global-name \"", $name, "\")\n",)+ ")\n");
+        const NETWORK_SERVICE_REPORT: &str = concat!(
+            "(allow (with report) mach-lookup\n",
+            $("  (global-name \"", $name, "\")\n",)+
             ")\n"
-        )
+        );
     };
 }
-const NETWORK_SERVICE_REFUSAL: &str = network_service_rule!("(deny");
-const NETWORK_SERVICE_REPORT: &str = network_service_rule!("(allow (with report)");
+
+// System services reach the network for a client from their own process,
+// outside its sandbox, so strict mode's network refusal has to name them.
+// The first two groups are the services Apple's own profiles grant only with
+// network access: `(system-network)` in system.sb and `(network-client)` in
+// appsandbox-common.sb. The rest fetch for a client although Apple doesn't
+// gate them that way. The libinfo services that resolve users and groups
+// stay reachable.
+strict_network_services!(
+    "com.apple.AppSSO.service-xpc",
+    "com.apple.SystemConfiguration.PPPController",
+    "com.apple.SystemConfiguration.SCNetworkReachability",
+    "com.apple.cfnetwork.cfnetworkagent",
+    "com.apple.dnssd.service",
+    "com.apple.nehelper",
+    "com.apple.nesessionmanager",
+    "com.apple.networkd",
+    "com.apple.networkscored",
+    "com.apple.symptomsd",
+    "com.apple.usymptomsd",
+    // `(network-client)` adds:
+    "com.apple.NetworkDiagnostic.agent",
+    "com.apple.WebKit.PluginAgent",
+    "com.apple.airportd",
+    "com.apple.cfnetwork.AuthBrokerAgent",
+    "com.apple.corewlan-xpc",
+    "com.apple.nesessionmanager.content-filter",
+    "com.apple.networkserviceproxy.fetch-token",
+    "com.apple.nsurlsessiond",
+    // Background transfers, directory nodes such as LDAP, certificate issuer
+    // and revocation fetches, map searches and Safe Browsing lookups:
+    "com.apple.nsurlsessiond-launchondemand",
+    "com.apple.system.opendirectoryd.api",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.geod",
+    "com.apple.Safari.SafeBrowsing.Service",
+);
 
 /// The system services a script reaches over a Unix socket: name
 /// resolution, and the legacy syslog interface.
@@ -1494,14 +1527,11 @@ pub(crate) fn render_logonly_profile(
     out.push_str("(allow (with report) default)\n");
     // The Unix-socket and network-service refusals are network
     // containment, not protections the log keeps, like the Keychain's: here
-    // they report, as log-only does for every other network operation. A
-    // profile holds one or the other, never both.
-    let (refusal, report) = if deny_outbound_network {
-        (NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT)
-    } else {
-        (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT)
-    };
-    out.push_str(&body_after_deny.replacen(refusal, report, 1));
+    // they report, as log-only does for every other network operation.
+    let body = body_after_deny
+        .replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1)
+        .replacen(NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT, 1);
+    out.push_str(&body);
     Ok(out)
 }
 
@@ -2571,8 +2601,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_refuses_the_services_that_reach_the_network_for_a_script_after_allowing_mach_lookups()
-     {
+    fn strict_mode_refuses_the_network_services_after_allowing_mach_lookups() {
         let p = render_profile(&spec(), true).unwrap();
         let allow = p
             .find("(allow mach-lookup)\n")
@@ -2586,11 +2615,58 @@ mod tests {
         );
     }
 
+    /// The Mach names inside `(global-name …)` forms of the `(define (name)
+    /// …)` block in an SBPL profile.
+    #[cfg(target_os = "macos")]
+    fn global_names_in_definition(profile: &str, name: &str) -> Vec<String> {
+        let header = format!("(define ({name})");
+        let start = profile
+            .find(&header)
+            .unwrap_or_else(|| panic!("{header} isn't defined"));
+        let block = &profile[start..];
+        let end = block[1..]
+            .find("\n(define ")
+            .map_or(block.len(), |at| at + 1);
+        let block = &block[..end];
+        let mut names = Vec::new();
+        for form in block.split("(global-name").skip(1) {
+            let form = &form[..form.find(')').expect("a closed global-name form")];
+            names.extend(form.split('"').skip(1).step_by(2).map(str::to_owned));
+        }
+        names
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn strict_mode_refuses_every_service_apple_grants_only_with_network_access() {
+        let system = std::fs::read_to_string("/System/Library/Sandbox/Profiles/system.sb")
+            .expect("read system.sb");
+        let app_sandbox =
+            std::fs::read_to_string("/System/Library/Sandbox/Profiles/appsandbox-common.sb")
+                .expect("read appsandbox-common.sb");
+        let apple = global_names_in_definition(&system, "system-network")
+            .into_iter()
+            .chain(global_names_in_definition(&app_sandbox, "network-client"))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            apple.contains("com.apple.dnssd.service"),
+            "the profiles no longer list the resolver; the parser needs a look: {apple:?}"
+        );
+        let missing = apple
+            .iter()
+            .filter(|name| !STRICT_NETWORK_SERVICES.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            missing.is_empty(),
+            "this macOS grants these Mach services only with network access, and strict mode doesn't refuse them: {missing:?}"
+        );
+    }
+
     #[test]
     fn the_default_posture_leaves_the_network_services_to_its_network_allow() {
         let p = render_profile(&spec(), false).unwrap();
-        for service in ["nsurlsessiond", "cfnetworkagent", "opendirectoryd"] {
-            assert!(!p.contains(service), "{service}: {p}");
+        for service in STRICT_NETWORK_SERVICES {
+            assert!(!p.contains(&format!("\"{service}\"")), "{service}: {p}");
         }
     }
 

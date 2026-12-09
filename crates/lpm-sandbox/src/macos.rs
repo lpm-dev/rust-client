@@ -575,6 +575,71 @@ mod tests {
         );
     }
 
+    /// Whether Seatbelt refuses each named Mach lookup to a script running
+    /// under `mode`, checked against the live process's policy.
+    fn mach_lookups_refused(
+        mode: SandboxMode,
+        deny_outbound_network: bool,
+        names: &[&str],
+    ) -> Vec<(String, Option<bool>)> {
+        use std::io::BufRead;
+
+        let rs = realistic_spec();
+        let options = crate::SandboxOptions {
+            deny_outbound_network,
+            ..crate::SandboxOptions::default()
+        };
+        let sb = crate::new_for_platform_with_options(rs.spec, mode, options).unwrap();
+        let mut cmd = SandboxedCommand::new("/bin/sh")
+            .arg("-c")
+            .arg("echo ready; exec /bin/sleep 30")
+            .envs_cleared([("PATH", "/usr/bin:/bin")]);
+        cmd.stdout = SandboxStdio::Piped;
+        let mut child = sb.spawn(cmd).expect("spawn");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let refused = names
+            .iter()
+            .map(|name| {
+                let c_name = std::ffi::CString::new(*name).unwrap();
+                (
+                    (*name).to_owned(),
+                    crate::seatbelt_tree::lookup_denied(pid, &c_name),
+                )
+            })
+            .collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = crate::terminate_sandbox_tree(child.id());
+        refused
+    }
+
+    #[test]
+    fn strict_mode_refuses_every_network_service_and_no_other_posture_does() {
+        let services = crate::seatbelt::STRICT_NETWORK_SERVICES;
+        let ordinary = "com.apple.system.notification_center";
+        for (mode, deny_outbound_network, expected) in [
+            (SandboxMode::Enforce, true, true),
+            (SandboxMode::Enforce, false, false),
+            (SandboxMode::LogOnly, true, false),
+        ] {
+            let mut names = services.to_vec();
+            names.push(ordinary);
+            for (name, refused) in mach_lookups_refused(mode, deny_outbound_network, &names) {
+                let expected = expected && name != ordinary;
+                assert_eq!(
+                    refused,
+                    Some(expected),
+                    "{mode:?} with deny_outbound_network={deny_outbound_network}: {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn allows_write_into_package_dir_under_enforce() {
         let td = tempfile::tempdir().unwrap();

@@ -1,12 +1,9 @@
-//! `network-service-probe <mode> <argument>`: test-only binary that asks a
-//! macOS system service to reach the network, or looks a service up. The
-//! services make requests from their own process, outside the caller's
+//! `network-service-probe <mode> <url>`: test-only binary that asks a macOS
+//! system service to fetch `url`. The services make requests from their own process, outside the caller's
 //! sandbox, so a test listener that sees a request shows the sandbox let the
 //! hand-off through.
 //!
 //! Modes:
-//! - `lookup <name>`: looks the Mach service up and prints the result,
-//!   `kr=0` when it is reachable.
 //! - `background-download <url>`: a background `NSURLSession` download, run
 //!   by `nsurlsessiond`. The session gives up after five seconds and is
 //!   cancelled before the probe exits, so nothing retries later.
@@ -33,16 +30,15 @@ fn main() {
             eprintln!("network-service-probe: argument {arg:?} isn't UTF-8");
             std::process::exit(2);
         });
-    let [mode, argument] = args.as_slice() else {
+    let [mode, url] = args.as_slice() else {
         eprintln!(
-            "network-service-probe: usage: network-service-probe <lookup|background-download|proxy-autoconfig> <argument>"
+            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig> <url>"
         );
         std::process::exit(2);
     };
     match mode.as_str() {
-        "lookup" => macos::lookup(argument),
-        "background-download" => macos::background_download(argument),
-        "proxy-autoconfig" => macos::proxy_autoconfig(argument),
+        "background-download" => macos::background_download(url),
+        "proxy-autoconfig" => macos::proxy_autoconfig(url),
         other => {
             eprintln!("network-service-probe: unknown mode {other:?}");
             std::process::exit(2);
@@ -65,20 +61,6 @@ mod macos {
 
     fn requested() {
         println!("network-service-probe: requested");
-    }
-
-    unsafe extern "C" {
-        static bootstrap_port: u32;
-        fn bootstrap_look_up(bootstrap: u32, name: *const c_char, service: *mut u32) -> i32;
-    }
-
-    pub(super) fn lookup(name: &str) {
-        let name = CString::new(name).expect("service names have no NUL");
-        let mut service = 0_u32;
-        // SAFETY: `bootstrap_port` is libSystem's task bootstrap port, `name`
-        // is NUL-terminated and `service` is a valid out-pointer.
-        let result = unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &mut service) };
-        println!("network-service-probe: lookup kr={result}");
     }
 
     #[link(name = "objc")]
@@ -152,8 +134,12 @@ mod macos {
 
     pub(super) fn background_download(url: &str) {
         let url = CString::new(url).expect("the URL has no NUL");
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let identifier = CString::new(format!(
-            "dev.lpm.sandbox.network-service-probe.{}",
+            "dev.lpm.sandbox.network-service-probe.{}.{started}",
             std::process::id()
         ))
         .expect("the identifier has no NUL");

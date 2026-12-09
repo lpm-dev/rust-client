@@ -1,8 +1,8 @@
 //! Backend runtime gate: in strict mode a lifecycle script can't reach the
 //! network through the macOS system services that make requests for a client
-//! from their own process, outside the client's sandbox. Each service's Mach
-//! lookup is checked directly, and each request is run end to end with
-//! `sandbox-exec` against a loopback listener. Every refusal is paired with a
+//! from their own process, outside the client's sandbox. Each route that can
+//! reach a loopback listener runs end to end with `sandbox-exec`; the unit
+//! tests in `macos.rs` check every refused service name against the policy. Every refusal is paired with a
 //! control that reaches the same kind of listener with no sandbox, and every
 //! run must show its request was made, so only the sandbox can stop it.
 
@@ -22,26 +22,27 @@ use std::time::{Duration, Instant};
 const PROBE: &str = env!("CARGO_BIN_EXE_network-service-probe");
 const REQUESTED: &str = "network-service-probe: requested";
 
-/// The services strict mode refuses, by Mach name.
-const NETWORK_SERVICES: [&str; 4] = [
-    "com.apple.nsurlsessiond",
-    "com.apple.nsurlsessiond-launchondemand",
-    "com.apple.cfnetwork.cfnetworkagent",
-    "com.apple.system.opendirectoryd.api",
-];
-const KERN_SUCCESS: &str = "network-service-probe: lookup kr=0";
-const BOOTSTRAP_NOT_PRIVILEGED: &str = "network-service-probe: lookup kr=1100";
+const NOT_FOUND: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+/// A response that promises more than it sends, so the download fails and
+/// the background transfer service would try again.
+const CUT_SHORT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort";
 
 /// A loopback listener that counts the connections it accepts and answers
-/// each with an empty HTTP 404, which completes a download and fails a proxy
-/// auto-configuration fetch.
+/// each with `response`.
 struct Listener {
     port: u16,
     connections: Arc<AtomicUsize>,
 }
 
 impl Listener {
+    /// Answers with an empty 404, which completes a download and fails a
+    /// proxy auto-configuration fetch.
     fn start() -> Self {
+        Self::answering(NOT_FOUND)
+    }
+
+    fn answering(response: &'static [u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the listener");
         let port = listener.local_addr().expect("listener address").port();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -51,9 +52,7 @@ impl Listener {
                 counted.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.read(&mut [0_u8; 1024]);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
+                let _ = stream.write_all(response);
             }
         });
         Self { port, connections }
@@ -203,41 +202,6 @@ fn probe(mode: &str, listener: &Listener) -> (String, Vec<String>) {
     (PROBE.to_owned(), vec![mode.to_owned(), listener.http_url()])
 }
 
-fn lookup(mode: SandboxMode, deny_outbound_network: bool, service: &str) -> Ran {
-    run(
-        mode,
-        deny_outbound_network,
-        PROBE,
-        &["lookup".to_owned(), service.to_owned()],
-    )
-}
-
-#[test]
-fn strict_mode_refuses_every_network_service_lookup_and_no_other_posture_does() {
-    for service in NETWORK_SERVICES {
-        let unsandboxed = lookup(SandboxMode::Disabled, false, service);
-        assert!(
-            unsandboxed.stdout.contains(KERN_SUCCESS),
-            "control: {service} isn't reachable even without the sandbox: {unsandboxed}"
-        );
-        let strict = lookup(SandboxMode::Enforce, true, service);
-        assert!(
-            strict.stdout.contains(BOOTSTRAP_NOT_PRIVILEGED),
-            "strict mode let {service} be looked up: {strict}"
-        );
-        let default = lookup(SandboxMode::Enforce, false, service);
-        assert!(
-            default.stdout.contains(KERN_SUCCESS),
-            "the default posture refused {service}: {default}"
-        );
-        let log_only = lookup(SandboxMode::LogOnly, true, service);
-        assert!(
-            log_only.stdout.contains(KERN_SUCCESS),
-            "strict log-only refused {service} instead of reporting it: {log_only}"
-        );
-    }
-}
-
 #[test]
 fn strict_mode_refuses_a_request_made_through_the_background_transfer_service() {
     assert_strict_mode_refuses("the background transfer service", |listener| {
@@ -300,5 +264,27 @@ fn strict_log_only_lets_a_service_request_through() {
     assert!(
         listener.connections_after(1, Duration::from_secs(10)) >= 1,
         "log-only refused a background transfer instead of reporting it: {ran}"
+    );
+}
+
+#[test]
+fn the_probe_leaves_no_background_transfer_running_after_it_exits() {
+    let listener = Listener::answering(CUT_SHORT);
+    let (program, args) = probe("background-download", &listener);
+    let ran = run(SandboxMode::Disabled, false, &program, &args);
+    assert!(
+        ran.stdout.contains(REQUESTED),
+        "the probe never asked: {ran}"
+    );
+    let at_exit = listener.connections.load(Ordering::SeqCst);
+    assert!(
+        at_exit >= 1,
+        "control: the transfer never reached the listener: {ran}"
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        listener.connections.load(Ordering::SeqCst),
+        at_exit,
+        "the background transfer service kept retrying after the probe exited"
     );
 }
