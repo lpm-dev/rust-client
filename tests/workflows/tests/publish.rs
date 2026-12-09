@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use support::assertions::parse_json_output;
 use support::mock_registry::{
-    MOCK_TARBALL_UPLOAD_PREFIX, MockRegistry, lpm_publish_request, lpm_published_tarball,
+    MOCK_TARBALL_UPLOAD_PREFIX, MockRegistry, compute_integrity, lpm_publish_request,
+    lpm_published_tarball, make_tarball_from_pkg_json,
 };
 use support::{TempProject, lpm, lpm_spawnable_with_registry, lpm_with_registry};
 use wiremock::matchers::{header, method, path, path_regex, query_param};
@@ -1815,9 +1816,85 @@ async fn publish_npm_dry_run_checks_the_remote_version_without_uploading() {
     );
 }
 
+/// Publish lifecycle scripts run the project's own installed tools, which
+/// live in LPM's store outside the project.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_lifecycle_scripts_run_the_projects_installed_tools() {
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "publish-tool",
+            "version": "1.0.0",
+            "bin": { "publish-tool": "./cli.js" }
+        }),
+        &[(
+            "cli.js",
+            b"#!/usr/bin/env node\nrequire('fs').writeFileSync('tool.log', 'tool ran');\n"
+                as &[u8],
+        )],
+    );
+    mock.with_package("publish-tool", "1.0.0", &tarball).await;
+    mock.with_batch_metadata(vec![serde_json::json!({
+        "name": "publish-tool",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "publish-tool",
+                "version": "1.0.0",
+                "bin": { "publish-tool": "./cli.js" },
+                "dist": {
+                    "tarball": format!("{}/tarballs/publish-tool/-/publish-tool-1.0.0.tgz", mock.url()),
+                    "integrity": compute_integrity(&tarball),
+                },
+                "dependencies": {}
+            }
+        },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+    })])
+    .await;
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "publish-uses-its-tools",
+            "version": "1.0.0",
+            "main": "index.js",
+            "license": "MIT",
+            "devDependencies": {"publish-tool": "^1.0.0"},
+            "scripts": {"prepack": "publish-tool"}
+        })
+        .to_string(),
+    );
+    project.write_file("index.js", "module.exports = {};\n");
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "publish",
+            "--dry-run",
+            "--yes",
+            "--token",
+            "test-token-123",
+            "--npm",
+        ])
+        .output()
+        .expect("run publish dry-run with a prepack script");
+
+    // The prepack script runs before publish checks credentials.
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("tool.log")).unwrap_or_default(),
+        "tool ran",
+        "the publish lifecycle script couldn't run the project's installed tool\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// Publish lifecycle scripts run in the sandbox, and can't read the folders
 /// above the project, whatever the package's name.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[tokio::test]
 async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
     let mock = MockRegistry::start().await;
@@ -1865,10 +1942,10 @@ async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
 
         // The prepack script runs before publish checks credentials, so
         // what it could read shows whether publish then succeeds or not.
-        assert_eq!(
-            project.read_file("reads.log"),
-            "EPERM\nEPERM\n",
-            "{name}: a publish lifecycle script read above the project\nstdout: {}\nstderr: {}",
+        let reads = project.read_file("reads.log");
+        assert!(
+            reads.lines().count() == 2 && !reads.contains("read "),
+            "{name}: a publish lifecycle script read above the project: {reads}\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );

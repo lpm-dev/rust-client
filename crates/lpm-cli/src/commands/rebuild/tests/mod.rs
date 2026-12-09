@@ -3994,6 +3994,7 @@ fn publish_lifecycle_rejects_replaced_directory_before_sandbox_configuration() {
         &member,
         &retained,
         &[("INIT_CWD".into(), member.as_os_str().to_owned())],
+        &[],
         &runtime,
         &runtime,
         &runtime,

@@ -18,6 +18,9 @@ pub(crate) struct PublishLifecycle {
     before_pack: Vec<PublishLifecycleScript>,
     after_pack: Vec<PublishLifecycleScript>,
     after_publish: Vec<PublishLifecycleScript>,
+    /// The project's installed dependency directories, read once for the
+    /// run's first script.
+    dependency_read_dirs: std::sync::OnceLock<Vec<std::path::PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -158,6 +161,7 @@ impl PublishLifecycle {
             before_pack,
             after_pack,
             after_publish,
+            dependency_read_dirs: std::sync::OnceLock::new(),
         }))
     }
 
@@ -245,6 +249,13 @@ impl PublishLifecycle {
         #[cfg(target_os = "macos")]
         lpm_common::platform::macos_seed_xcrun_cache(runtime.path());
         let envs = self.envs_for(project_dir, runtime.path(), script);
+        let dependency_read_dirs = match self.dependency_read_dirs.get() {
+            Some(dirs) => dirs,
+            None => {
+                let dirs = installed_dependency_dirs(project_dir)?;
+                self.dependency_read_dirs.get_or_init(|| dirs)
+            }
+        };
         crate::commands::rebuild::execute_publish_lifecycle_script(
             &script.command,
             &self.package_name,
@@ -252,6 +263,7 @@ impl PublishLifecycle {
             project_dir,
             &directory,
             &envs,
+            dependency_read_dirs,
             &store_root,
             runtime.path(),
             runtime.path(),
@@ -311,6 +323,32 @@ impl PublishLifecycle {
         }
         envs
     }
+}
+
+/// The directories the project's installed dependencies resolve to in LPM's
+/// store, for its publish scripts to read: each link entry the project's
+/// `node_modules` reaches, directly or through other entries, contributes
+/// its `node_modules`, which holds the package and the links to its own
+/// dependencies. A dependency copied into the project, as the hoisted
+/// layout does, is already readable as part of the project.
+fn installed_dependency_dirs(project_dir: &Path) -> Result<Vec<std::path::PathBuf>, LpmError> {
+    let lpm_root = lpm_common::LpmRoot::from_env()?;
+    let index = lpm_store::V2BaselineIndex::for_project(project_dir, &lpm_root);
+    let dirs: std::collections::BTreeSet<std::path::PathBuf> = index
+        .materializations()
+        .filter_map(|baseline| {
+            baseline
+                .package_dir
+                .ancestors()
+                .find(|ancestor| {
+                    ancestor
+                        .file_name()
+                        .is_some_and(|name| name == "node_modules")
+                })
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    Ok(dirs.into_iter().collect())
 }
 
 fn require_consent(
