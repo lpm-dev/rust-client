@@ -2,9 +2,11 @@
 //! network through the macOS system services that make requests for a client
 //! from their own process, outside the client's sandbox. Each route that can
 //! reach a loopback listener runs end to end with `sandbox-exec`; the unit
-//! tests in `macos.rs` check every refused service name against the policy. Every refusal is paired with a
-//! control that reaches the same kind of listener with no sandbox, and every
-//! run must show its request was made, so only the sandbox can stop it.
+//! tests in `macos.rs` check every refused service name against the policy.
+//! Security's bundled timestamping service is refused in every posture, as
+//! every bundled XPC service is. Every refusal is paired with a control that
+//! reaches the same kind of listener with no sandbox, and every run must show
+//! its request was made, so only the sandbox can stop it.
 
 #![cfg(target_os = "macos")]
 
@@ -120,7 +122,7 @@ fn strict_mode_refuses_a_proxy_autoconfig_fetch_made_through_the_network_agent()
 }
 
 #[test]
-fn strict_mode_refuses_a_timestamp_request_made_through_securitys_bundled_service() {
+fn every_posture_refuses_a_timestamp_request_made_through_securitys_bundled_service() {
     let (control, strict) =
         assert_strict_mode_refuses("Security's timestamping service", |listener| {
             probe("timestamp-service", listener)
@@ -135,6 +137,25 @@ fn strict_mode_refuses_a_timestamp_request_made_through_securitys_bundled_servic
         strict.stdout.contains("network-service-probe: xpc invalid"),
         "strict mode didn't refuse the connection itself: {strict}"
     );
+    for (label, mode, deny_outbound_network) in [
+        ("default", SandboxMode::Enforce, false),
+        ("log-only", SandboxMode::LogOnly, false),
+        ("strict log-only", SandboxMode::LogOnly, true),
+    ] {
+        let listener = Listener::start();
+        let (program, args) = probe("timestamp-service", &listener);
+        let ran = run(mode, deny_outbound_network, &program, &args);
+        assert!(ran.completed(), "{label}: the service wasn't asked: {ran}");
+        assert!(
+            ran.stdout.contains("network-service-probe: xpc invalid"),
+            "{label}: a script reached Security's bundled timestamping service: {ran}"
+        );
+        assert_eq!(
+            listener.connections_after(1, Duration::from_secs(3)),
+            0,
+            "{label}: Security's bundled timestamping service fetched for a script: {ran}"
+        );
+    }
 }
 
 #[test]

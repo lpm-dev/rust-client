@@ -83,6 +83,21 @@ impl SeatbeltSandbox {
     }
 }
 
+impl SeatbeltSandbox {
+    /// The profile one spawn runs under: this sandbox's, with `mark`'s rules
+    /// and then the bundled-service refusal again, which the mark's allow of
+    /// a global name would otherwise override for an XPC service of that name.
+    fn profile_with_mark(&self, mark: &crate::seatbelt_tree::ProfileMark) -> String {
+        let mut profile = String::with_capacity(
+            self.profile.len() + 256 + seatbelt::BUNDLED_XPC_SERVICE_REFUSAL.len(),
+        );
+        profile.push_str(&self.profile);
+        mark.append_rules(&mut profile);
+        profile.push_str(seatbelt::BUNDLED_XPC_SERVICE_REFUSAL);
+        profile
+    }
+}
+
 impl Sandbox for SeatbeltSandbox {
     fn spawn(&self, cmd: SandboxedCommand) -> Result<std::process::Child, SandboxError> {
         for (index, path) in self.spec.extra_write_dirs.iter().enumerate() {
@@ -95,9 +110,7 @@ impl Sandbox for SeatbeltSandbox {
         // stdio apply to the sandbox-exec process — it inherits them
         // to the ultimate child.
         let mark = crate::seatbelt_tree::ProfileMark::new();
-        let mut profile = String::with_capacity(self.profile.len() + 256);
-        profile.push_str(&self.profile);
-        mark.append_rules(&mut profile);
+        let profile = self.profile_with_mark(&mark);
         let mut command = std::process::Command::new(SANDBOX_EXEC);
         command.arg("-p").arg(&profile);
         command.arg(&cmd.program);
@@ -575,13 +588,13 @@ mod tests {
         );
     }
 
-    /// Whether Seatbelt refuses each named Mach lookup to a script running
-    /// under `mode`, checked against the live process's policy.
-    fn mach_lookups_refused(
+    /// Runs `check` on the pid of a script waiting under `mode`, so it can
+    /// ask about the live process's policy.
+    fn with_a_waiting_script<T>(
         mode: SandboxMode,
         deny_outbound_network: bool,
-        names: &[&str],
-    ) -> Vec<(String, Option<bool>)> {
+        check: impl FnOnce(libc::pid_t) -> T,
+    ) -> T {
         use std::io::BufRead;
 
         let rs = realistic_spec();
@@ -601,21 +614,201 @@ mod tests {
             .read_line(&mut ready)
             .unwrap();
         assert_eq!(ready.trim(), "ready");
-        let pid = libc::pid_t::try_from(child.id()).unwrap();
-        let refused = names
-            .iter()
-            .map(|name| {
-                let c_name = std::ffi::CString::new(*name).unwrap();
-                (
-                    (*name).to_owned(),
-                    crate::seatbelt_tree::lookup_denied(pid, &c_name),
-                )
-            })
-            .collect();
+        let checked = check(libc::pid_t::try_from(child.id()).unwrap());
         let _ = child.kill();
         let _ = child.wait();
         let _ = crate::terminate_sandbox_tree(child.id());
-        refused
+        checked
+    }
+
+    /// Whether Seatbelt refuses each named Mach lookup to a script running
+    /// under `mode`, checked against the live process's policy.
+    fn mach_lookups_refused(
+        mode: SandboxMode,
+        deny_outbound_network: bool,
+        names: &[&str],
+    ) -> Vec<(String, Option<bool>)> {
+        with_a_waiting_script(mode, deny_outbound_network, |pid| {
+            names
+                .iter()
+                .map(|name| {
+                    let c_name = std::ffi::CString::new(*name).unwrap();
+                    (
+                        (*name).to_owned(),
+                        crate::seatbelt_tree::lookup_denied(pid, &c_name),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    unsafe extern "C" {
+        safe static SANDBOX_CHECK_NO_REPORT: std::ffi::c_int;
+        fn sandbox_check(
+            pid: libc::pid_t,
+            operation: *const std::ffi::c_char,
+            filter: std::ffi::c_int,
+            ...
+        ) -> std::ffi::c_int;
+    }
+
+    /// `Some(true)` when `pid`'s profile refuses `operation` whatever it acts
+    /// on, `Some(false)` when it allows it, `None` when the check failed.
+    fn operation_refused(pid: libc::pid_t, operation: &std::ffi::CStr) -> Option<bool> {
+        // SAFETY: `operation` is NUL-terminated and outlives the call; with no
+        // filter type, sandbox_check reads no variadic argument.
+        match unsafe { sandbox_check(pid, operation.as_ptr(), SANDBOX_CHECK_NO_REPORT) } {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The services that run, install or record code for their caller,
+    /// pinned apart from the rule's own list.
+    const CODE_LAUNCHING_SERVICES: [&str; 20] = [
+        "com.apple.backgroundtaskmanagement",
+        "com.apple.backgroundtaskmanagement.agent",
+        "com.apple.backgroundtaskmanagement.registrar",
+        "com.apple.backgroundtaskmanagement.sfl",
+        "com.apple.backgroundtaskmanagementagent",
+        "com.apple.backgroundtaskmanagementd",
+        "com.apple.coreservices.sharedfilelistd",
+        "com.apple.coreservices.sharedfilelistd.xpc",
+        "com.apple.xpc.loginitemregisterd",
+        "com.apple.xpc.smd",
+        "com.apple.coreservices.launchservicesd",
+        "com.apple.lsd.modifydb",
+        "com.apple.lsd.open",
+        "com.apple.lsd.openurl",
+        "com.apple.installd",
+        "com.apple.package-script-service",
+        "com.apple.system_installd",
+        "com.apple.CoreDevice.CoreDeviceService",
+        "com.apple.CoreDevice.remotepairingd",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+    ];
+
+    #[test]
+    fn every_posture_refuses_the_services_that_run_code_for_a_script() {
+        let lookups = "com.apple.lsd.mapdb";
+        let mut names = CODE_LAUNCHING_SERVICES.to_vec();
+        names.push(lookups);
+        for (mode, deny_outbound_network) in [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ] {
+            for (name, refused) in mach_lookups_refused(mode, deny_outbound_network, &names) {
+                assert_eq!(
+                    refused,
+                    Some(name != lookups),
+                    "{mode:?} with deny_outbound_network={deny_outbound_network}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_posture_lets_a_script_run_the_package_installer() {
+        let control = std::process::Command::new("/usr/sbin/installer")
+            .arg("-vers")
+            .output()
+            .expect("run the installer unsandboxed");
+        assert!(
+            control.status.success(),
+            "the installer doesn't run unsandboxed, so a refusal proves nothing: {control:?}"
+        );
+        for (mode, deny_outbound_network) in [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ] {
+            let rs = realistic_spec();
+            let options = SandboxOptions {
+                deny_outbound_network,
+                ..SandboxOptions::default()
+            };
+            let sb = crate::new_for_platform_with_options(rs.spec, mode, options).unwrap();
+            let mut cmd = SandboxedCommand::new("/usr/sbin/installer")
+                .arg("-vers")
+                .envs_cleared([("PATH", "/usr/bin:/bin")]);
+            cmd.stdout = SandboxStdio::Null;
+            cmd.stderr = SandboxStdio::Null;
+            let status = sb.spawn(cmd).expect("spawn").wait().expect("wait");
+            assert!(
+                !status.success(),
+                "{mode:?} with deny_outbound_network={deny_outbound_network}: a script ran \
+                 the package installer, which installs through a root daemon"
+            );
+        }
+    }
+
+    #[test]
+    fn each_spawn_refuses_bundled_services_after_its_marks_allow() {
+        for (mode, deny_outbound_network) in [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ] {
+            let rs = realistic_spec();
+            let options = SandboxOptions {
+                deny_outbound_network,
+                ..SandboxOptions::default()
+            };
+            let sb = SeatbeltSandbox::new(rs.spec, mode, options).unwrap();
+            let mark = crate::seatbelt_tree::ProfileMark::new();
+            let mut mark_rules = String::new();
+            mark.append_rules(&mut mark_rules);
+            let profile = sb.profile_with_mark(&mark);
+            let after_mark = profile
+                .rfind(&mark_rules)
+                .map(|at| &profile[at + mark_rules.len()..])
+                .expect("the spawn's profile carries its mark");
+            assert_eq!(
+                after_mark,
+                seatbelt::BUNDLED_XPC_SERVICE_REFUSAL,
+                "{mode:?} with deny_outbound_network={deny_outbound_network}: the mark's allow \
+                 of a global name would allow a script's own XPC service of that name"
+            );
+        }
+    }
+
+    #[test]
+    fn every_posture_refuses_app_launches_and_apple_events_log_only_included() {
+        for (mode, deny_outbound_network) in [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ] {
+            let (open, drive, fork) = with_a_waiting_script(mode, deny_outbound_network, |pid| {
+                (
+                    operation_refused(pid, c"lsopen"),
+                    operation_refused(pid, c"appleevent-send"),
+                    operation_refused(pid, c"process-fork"),
+                )
+            });
+            let posture = format!("{mode:?} with deny_outbound_network={deny_outbound_network}");
+            assert_eq!(
+                fork,
+                Some(false),
+                "{posture}: the check can't show an allowed operation"
+            );
+            assert_eq!(
+                open,
+                Some(true),
+                "{posture}: a script could open an app outside the sandbox"
+            );
+            assert_eq!(
+                drive,
+                Some(true),
+                "{posture}: a script could drive an app outside the sandbox with Apple Events"
+            );
+        }
     }
 
     #[test]

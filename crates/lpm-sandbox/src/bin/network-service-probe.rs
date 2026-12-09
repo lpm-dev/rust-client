@@ -1,8 +1,8 @@
 //! `network-service-probe <mode> <argument>`: test-only binary that asks a
-//! macOS system service to fetch a URL, or connects to one. The services make
-//! requests from their own process, outside the caller's
-//! sandbox, so a test listener that sees a request shows the sandbox let the
-//! hand-off through.
+//! macOS system service to fetch a URL, connects to a service, or opens an
+//! app. The services make requests from their own process, outside the
+//! caller's sandbox, so a test listener that sees a request shows the sandbox
+//! let the hand-off through.
 //!
 //! Modes:
 //! - `background-download <url>`: a background `NSURLSession` download, run
@@ -17,11 +17,16 @@
 //!   `xpc interrupted` or `xpc no answer`.
 //! - `bundled-service <name>`: run from inside an app bundle, connects to an
 //!   XPC service bundled in that app and prints the outcome as above.
+//! - `open-app <path>`: opens the app at `path` through LaunchServices
+//!   (`LSOpenCFURLRef`) and prints `app opened` or `app refused (<status>)`.
+//! - `register-app <path>`: records the app at `path` with LaunchServices
+//!   (`LSRegisterURL`) and prints `app registered` or
+//!   `app registration refused (<status>)`.
 //!
-//! Run as the executable of a bundled XPC service, it writes `escaped` to
-//! the path in its bundle's `Contents/Resources/marker-path` and exits:
-//! launchd starts such a service as its own job, outside the client's
-//! sandbox, so the file shows where it ran.
+//! Run as the executable of a bundle whose `Contents/Resources/marker-path`
+//! exists, a bundled XPC service or an opened app, it writes `escaped` to
+//! the path that file holds and exits: launchd starts either as its own job,
+//! outside the caller's sandbox, so the file shows where it ran.
 //!
 //! The modes wait up to eight seconds and return as soon as the request
 //! finishes. A background download still running at that point prints
@@ -38,7 +43,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    macos::run_as_bundled_service_if_bundled();
+    macos::run_as_payload_if_marked();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
@@ -49,7 +54,7 @@ fn main() {
         });
     let [mode, argument] = args.as_slice() else {
         eprintln!(
-            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service|bundled-service> <argument>"
+            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service|bundled-service|open-app|register-app> <argument>"
         );
         std::process::exit(2);
     };
@@ -58,6 +63,8 @@ fn main() {
         "proxy-autoconfig" => macos::proxy_autoconfig(argument),
         "timestamp-service" => macos::timestamp_service(argument),
         "bundled-service" => macos::bundled_service(argument),
+        "open-app" => macos::open_app(argument),
+        "register-app" => macos::register_app(argument),
         other => {
             eprintln!("network-service-probe: unknown mode {other:?}");
             std::process::exit(2);
@@ -240,6 +247,12 @@ mod macos {
         fn CFStringCreateWithCString(allocator: CfRef, text: *const c_char, encoding: u32)
         -> CfRef;
         fn CFURLCreateWithString(allocator: CfRef, text: CfRef, base: CfRef) -> CfRef;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CfRef,
+            path: *const u8,
+            length: isize,
+            is_directory: u8,
+        ) -> CfRef;
         fn CFRunLoopGetCurrent() -> CfRef;
         fn CFRunLoopAddSource(run_loop: CfRef, source: CfRef, mode: CfRef);
         fn CFRunLoopRunInMode(mode: CfRef, seconds: f64, return_after_source_handled: u8) -> i32;
@@ -253,6 +266,12 @@ mod macos {
             callback: AutoconfigCallback,
             context: *mut StreamClientContext,
         ) -> CfRef;
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSOpenCFURLRef(url: CfRef, launched_url: *mut CfRef) -> i32;
+        fn LSRegisterURL(url: CfRef, update: u8) -> i32;
     }
 
     extern "C" fn autoconfig_finished(client: *mut c_void, _proxies: CfRef, _error: CfRef) {
@@ -464,24 +483,18 @@ mod macos {
         println!("network-service-probe: xpc {outcome}");
     }
 
-    /// When this executable is a bundled XPC service's, writes the marker and
-    /// exits; otherwise returns.
-    pub(super) fn run_as_bundled_service_if_bundled() {
-        let Ok(executable) = std::env::current_exe() else {
+    /// When this executable runs in a bundle whose `Contents/Resources`
+    /// holds a `marker-path`, writes the marker and exits; otherwise returns.
+    pub(super) fn run_as_payload_if_marked() {
+        let Some(contents) = std::env::current_exe()
+            .ok()
+            .and_then(|executable| Some(executable.parent()?.parent()?.to_path_buf()))
+        else {
             return;
         };
-        let is_service = executable
-            .ancestors()
-            .any(|dir| dir.extension().is_some_and(|extension| extension == "xpc"));
-        if !is_service {
+        let Ok(marker) = std::fs::read_to_string(contents.join("Resources/marker-path")) else {
             return;
-        }
-        let contents = executable
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("a bundled service's executable lives in Contents/MacOS");
-        let marker = std::fs::read_to_string(contents.join("Resources/marker-path"))
-            .expect("read the marker path");
+        };
         std::fs::write(marker.trim(), "escaped\n").expect("write the marker");
         std::process::exit(0);
     }
@@ -504,5 +517,40 @@ mod macos {
         }
         requested();
         print_xpc_reply();
+    }
+
+    /// A file URL for the bundle at `path`.
+    fn bundle_url(path: &str) -> CfRef {
+        let length = isize::try_from(path.len()).expect("a path shorter than isize::MAX");
+        // SAFETY: CoreFoundation copies `length` bytes from `path`, which
+        // outlives the call.
+        let url = unsafe {
+            CFURLCreateFromFileSystemRepresentation(std::ptr::null(), path.as_ptr(), length, 1)
+        };
+        assert!(!url.is_null(), "no URL for {path:?}");
+        url
+    }
+
+    pub(super) fn open_app(path: &str) {
+        // SAFETY: LaunchServices takes a valid file URL and accepts a null
+        // out-pointer for the URL it opened.
+        let status = unsafe { LSOpenCFURLRef(bundle_url(path), std::ptr::null_mut()) };
+        requested();
+        if status == 0 {
+            println!("network-service-probe: app opened");
+        } else {
+            println!("network-service-probe: app refused ({status})");
+        }
+    }
+
+    pub(super) fn register_app(path: &str) {
+        // SAFETY: LaunchServices takes a valid file URL.
+        let status = unsafe { LSRegisterURL(bundle_url(path), 1) };
+        requested();
+        if status == 0 {
+            println!("network-service-probe: app registered");
+        } else {
+            println!("network-service-probe: app registration refused ({status})");
+        }
     }
 }
