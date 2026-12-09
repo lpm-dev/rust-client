@@ -538,7 +538,9 @@ macro_rules! strict_network_services {
 // network access: `(system-network)` in system.sb and `(network-client)` in
 // appsandbox-common.sb. The rest fetch for a client although Apple doesn't
 // gate them that way. The libinfo services that resolve users and groups
-// stay reachable.
+// stay reachable. This isn't every service that touches the network: WebKit,
+// AVFoundation and launchd job submission refuse a sandboxed client on their
+// own.
 strict_network_services!(
     "com.apple.AppSSO.service-xpc",
     "com.apple.SystemConfiguration.PPPController",
@@ -2783,33 +2785,40 @@ mod tests {
             prefixes.extend(name_prefixes);
         }
         assert!(
-            exact.contains("com.apple.dnssd.service"),
-            "the profiles no longer list the resolver; the reader needs a look: {exact:?}"
-        );
-        assert!(
             prefixes.is_empty(),
             "this macOS grants Mach name prefixes only with network access, and strict mode refuses exact names only: {prefixes:?}"
         );
-        let missing = exact
+        let listed = STRICT_NETWORK_SERVICES
             .iter()
-            .filter(|name| !STRICT_NETWORK_SERVICES.contains(&name.as_str()))
-            .collect::<Vec<_>>();
+            .filter(|name| !FETCHERS_APPLE_DOES_NOT_GATE.contains(name))
+            .map(|name| (*name).to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        let missing = exact.difference(&listed).collect::<Vec<_>>();
         assert!(
             missing.is_empty(),
             "this macOS grants these Mach services only with network access, and strict mode doesn't refuse them: {missing:?}"
         );
+        let gone = listed.difference(&exact).collect::<Vec<_>>();
+        assert!(
+            gone.is_empty(),
+            "this macOS no longer grants these listed services only with network access; check where they went before dropping them: {gone:?}"
+        );
     }
+
+    /// The services strict mode refuses although Apple's profiles don't gate
+    /// them on network access, pinned apart from the rule's own list.
+    const FETCHERS_APPLE_DOES_NOT_GATE: [&str; 6] = [
+        "com.apple.nsurlsessiond-launchondemand",
+        "com.apple.system.opendirectoryd.api",
+        "com.apple.trustd",
+        "com.apple.trustd.agent",
+        "com.apple.geod",
+        "com.apple.Safari.SafeBrowsing.Service",
+    ];
 
     #[test]
     fn strict_mode_refuses_the_fetchers_apple_does_not_gate_on_network_access() {
-        for name in [
-            "com.apple.nsurlsessiond-launchondemand",
-            "com.apple.system.opendirectoryd.api",
-            "com.apple.trustd",
-            "com.apple.trustd.agent",
-            "com.apple.geod",
-            "com.apple.Safari.SafeBrowsing.Service",
-        ] {
+        for name in FETCHERS_APPLE_DOES_NOT_GATE {
             assert!(
                 NETWORK_SERVICE_REFUSAL.contains(&format!("(global-name \"{name}\")")),
                 "strict mode no longer refuses {name}"
