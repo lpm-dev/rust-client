@@ -110,22 +110,23 @@ pub fn run_in(
     // still runs under the profile, and stop waiting for output after a
     // bound either way.
     let _ = lpm_sandbox::terminate_sandbox_tree(child.id());
+    let drained = Instant::now() + Duration::from_secs(5);
     Ran {
         status,
-        stdout: stdout.finish(),
-        stderr: stderr.finish(),
+        stdout: stdout.finish(drained),
+        stderr: stderr.finish(drained),
     }
 }
 
 /// Reads a pipe on its own thread, so the output gathered so far can be
 /// taken once the child is gone, even if a descendant still holds the pipe.
-struct OutputReader {
+pub struct OutputReader {
     output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     done: std::sync::mpsc::Receiver<()>,
 }
 
 impl OutputReader {
-    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+    pub fn start(mut pipe: impl Read + Send + 'static) -> Self {
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let gathered = std::sync::Arc::clone(&output);
         let (finished, done) = std::sync::mpsc::channel();
@@ -142,9 +143,11 @@ impl OutputReader {
         Self { output, done }
     }
 
-    /// The output once the pipe closes, or what arrived within five seconds.
-    fn finish(self) -> String {
-        let _ = self.done.recv_timeout(Duration::from_secs(5));
+    /// The output once the pipe closes, or what arrived by `deadline`.
+    pub fn finish(self, deadline: Instant) -> String {
+        let _ = self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
         String::from_utf8_lossy(&self.output.lock().expect("output lock")).into_owned()
     }
 }

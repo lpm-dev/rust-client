@@ -137,6 +137,7 @@ fn every_posture_refuses_a_timestamp_request_made_through_securitys_bundled_serv
         strict.stdout.contains("network-service-probe: xpc invalid"),
         "strict mode didn't refuse the connection itself: {strict}"
     );
+    let mut attempts = Vec::with_capacity(3);
     for (label, mode, deny_outbound_network) in [
         ("default", SandboxMode::Enforce, false),
         ("log-only", SandboxMode::LogOnly, false),
@@ -150,8 +151,13 @@ fn every_posture_refuses_a_timestamp_request_made_through_securitys_bundled_serv
             ran.stdout.contains("network-service-probe: xpc invalid"),
             "{label}: a script reached Security's bundled timestamping service: {ran}"
         );
+        attempts.push((label, listener, ran));
+    }
+    // Each run has returned, so one wait covers a fetch any of them started.
+    std::thread::sleep(Duration::from_secs(3));
+    for (label, listener, ran) in attempts {
         assert_eq!(
-            listener.connections_after(1, Duration::from_secs(3)),
+            listener.connections.load(Ordering::SeqCst),
             0,
             "{label}: Security's bundled timestamping service fetched for a script: {ran}"
         );

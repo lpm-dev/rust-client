@@ -666,7 +666,7 @@ mod tests {
 
     /// The services that run, install or record code for their caller,
     /// pinned apart from the rule's own list.
-    const CODE_LAUNCHING_SERVICES: [&str; 20] = [
+    const CODE_LAUNCHING_SERVICES: [&str; 28] = [
         "com.apple.backgroundtaskmanagement",
         "com.apple.backgroundtaskmanagement.agent",
         "com.apple.backgroundtaskmanagement.registrar",
@@ -678,10 +678,18 @@ mod tests {
         "com.apple.xpc.loginitemregisterd",
         "com.apple.xpc.smd",
         "com.apple.coreservices.launchservicesd",
+        "com.apple.coreservices.quarantine-resolver",
         "com.apple.lsd.modifydb",
         "com.apple.lsd.open",
         "com.apple.lsd.openurl",
+        "com.apple.pluginkit.pkd",
+        "com.apple.shortcuts",
+        "com.apple.shortcuts.systemshortcutservice.runner",
+        "com.apple.siri.VoiceShortcuts.xpc",
+        "com.apple.siriactionsd",
+        "com.apple.siriactionsd.xpc",
         "com.apple.installd",
+        "com.apple.installd.user",
         "com.apple.package-script-service",
         "com.apple.system_installd",
         "com.apple.CoreDevice.CoreDeviceService",
@@ -710,16 +718,106 @@ mod tests {
         }
     }
 
+    /// Programs no posture lets a script run, each with arguments that make
+    /// it succeed, and change nothing, when run unsandboxed.
+    const REFUSED_PROGRAMS: [(&str, &[&str], &str); 3] = [
+        (
+            "/usr/sbin/installer",
+            &["-vers"],
+            "installs through a root daemon",
+        ),
+        (
+            "/usr/bin/pluginkit",
+            &["-m", "-p", "dev.lpm.sandbox.no-such-point"],
+            "records extensions for the system to run",
+        ),
+        (
+            "/usr/bin/shortcuts",
+            &["--help"],
+            "runs the user's shortcuts outside the sandbox",
+        ),
+    ];
+
     #[test]
-    fn no_posture_lets_a_script_run_the_package_installer() {
-        let control = std::process::Command::new("/usr/sbin/installer")
-            .arg("-vers")
-            .output()
-            .expect("run the installer unsandboxed");
-        assert!(
-            control.status.success(),
-            "the installer doesn't run unsandboxed, so a refusal proves nothing: {control:?}"
-        );
+    fn no_posture_lets_a_script_run_the_programs_that_act_outside_the_sandbox() {
+        for (program, args, why) in REFUSED_PROGRAMS {
+            let control = std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run the program unsandboxed");
+            assert!(
+                control.success(),
+                "{program} doesn't run unsandboxed, so a refusal proves nothing: {control}"
+            );
+            // A program that ran and failed exits with its own code; the
+            // shell reports 126 only when it couldn't run the program.
+            let command = format!(
+                "{program} {} >/dev/null 2>&1; echo \"exit $?\"",
+                args.join(" ")
+            );
+            for (mode, deny_outbound_network) in [
+                (SandboxMode::Enforce, false),
+                (SandboxMode::Enforce, true),
+                (SandboxMode::LogOnly, false),
+                (SandboxMode::LogOnly, true),
+            ] {
+                let rs = realistic_spec();
+                let options = SandboxOptions {
+                    deny_outbound_network,
+                    ..SandboxOptions::default()
+                };
+                let sb = crate::new_for_platform_with_options(rs.spec, mode, options).unwrap();
+                let mut cmd = SandboxedCommand::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .envs_cleared([("PATH", "/usr/bin:/bin")]);
+                cmd.stdout = SandboxStdio::Piped;
+                cmd.stderr = SandboxStdio::Null;
+                let output = sb
+                    .spawn(cmd)
+                    .expect("spawn")
+                    .wait_with_output()
+                    .expect("wait");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    "exit 126",
+                    "{mode:?} with deny_outbound_network={deny_outbound_network}: a script ran \
+                     {program}, which {why}"
+                );
+            }
+        }
+    }
+
+    /// `Some(true)` when `pid`'s profile refuses looking up an XPC service
+    /// named `name`, `Some(false)` when it allows it, `None` when the check
+    /// failed.
+    fn xpc_service_lookup_refused(pid: libc::pid_t, name: &std::ffi::CStr) -> Option<bool> {
+        /// `SANDBOX_FILTER_XPC_SERVICE_NAME` from `enum sandbox_filter_type`.
+        const XPC_SERVICE_NAME: std::ffi::c_int = 12;
+        // SAFETY: both strings are NUL-terminated and outlive the call; the
+        // XPC-service-name filter takes exactly one `const char *` argument.
+        let result = unsafe {
+            sandbox_check(
+                pid,
+                c"mach-lookup".as_ptr(),
+                XPC_SERVICE_NAME | SANDBOX_CHECK_NO_REPORT,
+                name.as_ptr(),
+            )
+        };
+        match result {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Every rendered profile refuses an XPC service named after a service it
+    /// allows by global name, before any spawn adds its mark: strict log-only
+    /// reports the network services with allows of their names.
+    #[test]
+    fn every_rendered_profile_refuses_xpc_services_named_after_the_services_it_allows() {
         for (mode, deny_outbound_network) in [
             (SandboxMode::Enforce, false),
             (SandboxMode::Enforce, true),
@@ -727,21 +825,40 @@ mod tests {
             (SandboxMode::LogOnly, true),
         ] {
             let rs = realistic_spec();
-            let options = SandboxOptions {
-                deny_outbound_network,
-                ..SandboxOptions::default()
-            };
-            let sb = crate::new_for_platform_with_options(rs.spec, mode, options).unwrap();
-            let mut cmd = SandboxedCommand::new("/usr/sbin/installer")
-                .arg("-vers")
-                .envs_cleared([("PATH", "/usr/bin:/bin")]);
-            cmd.stdout = SandboxStdio::Null;
-            cmd.stderr = SandboxStdio::Null;
-            let status = sb.spawn(cmd).expect("spawn").wait().expect("wait");
-            assert!(
-                !status.success(),
-                "{mode:?} with deny_outbound_network={deny_outbound_network}: a script ran \
-                 the package installer, which installs through a root daemon"
+            let profile = match mode {
+                SandboxMode::LogOnly => {
+                    seatbelt::render_logonly_profile(&rs.spec, deny_outbound_network)
+                }
+                _ => seatbelt::render_profile(&rs.spec, deny_outbound_network),
+            }
+            .unwrap();
+            let mut child = std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", &profile, "/bin/sleep", "30"])
+                .spawn()
+                .expect("sandbox-exec");
+            let pid = libc::pid_t::try_from(child.id()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // sandbox-exec applies the profile, then execs the program.
+            while xpc_service_lookup_refused(pid, c"dev.lpm.sandbox.no-such-service") != Some(true)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let named_after_allowed = xpc_service_lookup_refused(pid, c"com.apple.geod");
+            let global =
+                crate::seatbelt_tree::lookup_denied(pid, c"com.apple.system.notification_center");
+            let _ = child.kill();
+            let _ = child.wait();
+            let posture = format!("{mode:?} with deny_outbound_network={deny_outbound_network}");
+            assert_eq!(
+                global,
+                Some(false),
+                "{posture}: the profile never took effect"
+            );
+            assert_eq!(
+                named_after_allowed,
+                Some(true),
+                "{posture}: a script's own XPC service named com.apple.geod is reachable"
             );
         }
     }
@@ -778,20 +895,22 @@ mod tests {
     }
 
     #[test]
-    fn every_posture_refuses_app_launches_and_apple_events_log_only_included() {
+    fn every_posture_refuses_opening_driving_or_typing_into_apps_log_only_included() {
         for (mode, deny_outbound_network) in [
             (SandboxMode::Enforce, false),
             (SandboxMode::Enforce, true),
             (SandboxMode::LogOnly, false),
             (SandboxMode::LogOnly, true),
         ] {
-            let (open, drive, fork) = with_a_waiting_script(mode, deny_outbound_network, |pid| {
-                (
-                    operation_refused(pid, c"lsopen"),
-                    operation_refused(pid, c"appleevent-send"),
-                    operation_refused(pid, c"process-fork"),
-                )
-            });
+            let (open, drive, type_into, fork) =
+                with_a_waiting_script(mode, deny_outbound_network, |pid| {
+                    (
+                        operation_refused(pid, c"lsopen"),
+                        operation_refused(pid, c"appleevent-send"),
+                        operation_refused(pid, c"hid-control"),
+                        operation_refused(pid, c"process-fork"),
+                    )
+                });
             let posture = format!("{mode:?} with deny_outbound_network={deny_outbound_network}");
             assert_eq!(
                 fork,
@@ -807,6 +926,11 @@ mod tests {
                 drive,
                 Some(true),
                 "{posture}: a script could drive an app outside the sandbox with Apple Events"
+            );
+            assert_eq!(
+                type_into,
+                Some(true),
+                "{posture}: a script could post input events to the user's apps"
             );
         }
     }

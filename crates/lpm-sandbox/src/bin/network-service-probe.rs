@@ -18,7 +18,7 @@
 //! - `bundled-service <name>`: run from inside an app bundle, connects to an
 //!   XPC service bundled in that app and prints the outcome as above.
 //! - `open-app <path>`: opens the app at `path` through LaunchServices
-//!   (`LSOpenCFURLRef`) and prints `app opened` or `app refused (<status>)`.
+//!   (`LSOpenFromURLSpec`, kept out of Recent Items) and prints `app opened` or `app refused (<status>)`.
 //! - `register-app <path>`: records the app at `path` with LaunchServices
 //!   (`LSRegisterURL`) and prints `app registered` or
 //!   `app registration refused (<status>)`.
@@ -268,9 +268,22 @@ mod macos {
         ) -> CfRef;
     }
 
+    /// `LSLaunchURLSpec`.
+    #[repr(C)]
+    struct LaunchUrlSpec {
+        app_url: CfRef,
+        item_urls: CfRef,
+        pass_thru_params: *const c_void,
+        launch_flags: u32,
+        async_ref_con: *mut c_void,
+    }
+    /// `kLSLaunchDontAddToRecents | kLSLaunchDontSwitch`: an opened test app
+    /// stays out of Recent Items and doesn't take focus.
+    const QUIET_LAUNCH: u32 = 0x0000_0100 | 0x0000_0200;
+
     #[link(name = "CoreServices", kind = "framework")]
     unsafe extern "C" {
-        fn LSOpenCFURLRef(url: CfRef, launched_url: *mut CfRef) -> i32;
+        fn LSOpenFromURLSpec(spec: *const LaunchUrlSpec, launched_url: *mut CfRef) -> i32;
         fn LSRegisterURL(url: CfRef, update: u8) -> i32;
     }
 
@@ -532,9 +545,16 @@ mod macos {
     }
 
     pub(super) fn open_app(path: &str) {
-        // SAFETY: LaunchServices takes a valid file URL and accepts a null
-        // out-pointer for the URL it opened.
-        let status = unsafe { LSOpenCFURLRef(bundle_url(path), std::ptr::null_mut()) };
+        let spec = LaunchUrlSpec {
+            app_url: bundle_url(path),
+            item_urls: std::ptr::null(),
+            pass_thru_params: std::ptr::null(),
+            launch_flags: QUIET_LAUNCH,
+            async_ref_con: std::ptr::null_mut(),
+        };
+        // SAFETY: the spec names a valid file URL and nothing else, and
+        // LaunchServices accepts a null out-pointer for the URL it opened.
+        let status = unsafe { LSOpenFromURLSpec(&spec, std::ptr::null_mut()) };
         requested();
         if status == 0 {
             println!("network-service-probe: app opened");

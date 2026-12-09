@@ -137,7 +137,7 @@ pub(crate) fn render_profile_with_toolchain(
         0
     };
     let mut out = String::with_capacity(
-        6144 + APP_LAUNCH_REFUSAL.len()
+        6144 + APP_CONTROL_REFUSAL.len()
             + CODE_LAUNCHING_SERVICE_REFUSAL.len()
             + BUNDLED_XPC_SERVICE_REFUSAL.len()
             + network_services
@@ -357,8 +357,10 @@ pub(crate) fn render_profile_with_toolchain(
     // through mach-lookup (which we still need to allow for libSystem),
     // `security` is the Keychain CLI, `sudo`/`su` are explicit privilege
     // boundary crossers, `open` launches GUI apps with the user's full
-    // session, `codesign` is a write-capable signing oracle, and `installer`
-    // has a root daemon install a package and run its scripts. None
+    // session, `codesign` is a write-capable signing oracle, `installer` and
+    // `installer-core` have a daemon install a package and run its scripts,
+    // `pluginkit` records extensions for the system to run, and `shortcuts`
+    // runs the user's shortcuts outside the sandbox. None
     // of these are legitimate post-install needs; package authors
     // wanting GUI automation should not be reaching for `osascript`
     // from a lifecycle script.
@@ -370,6 +372,9 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("  (literal \"/usr/bin/open\")\n");
     out.push_str("  (literal \"/usr/bin/codesign\")\n");
     out.push_str("  (literal \"/usr/sbin/installer\")\n");
+    out.push_str("  (literal \"/usr/libexec/installer-core\")\n");
+    out.push_str("  (literal \"/usr/bin/pluginkit\")\n");
+    out.push_str("  (literal \"/usr/bin/shortcuts\")\n");
     out.push_str("  (subpath \"/Applications\")\n");
     out.push_str(")\n");
     if let Some(path) = &developer_dir {
@@ -391,7 +396,7 @@ pub(crate) fn render_profile_with_toolchain(
     // during locale init and similar); without it even /usr/bin/true
     // fails to load on recent macOS releases.
     out.push_str("(allow mach-lookup)\n");
-    out.push_str(APP_LAUNCH_REFUSAL);
+    out.push_str(APP_CONTROL_REFUSAL);
     // The pasteboard is only a Mach service. Without this a script could
     // read a password just copied, or swap the command the user is about
     // to paste into a shell.
@@ -545,12 +550,13 @@ macro_rules! strict_network_services {
     };
 }
 
-/// Every posture refuses opening an app through LaunchServices and sending
-/// Apple Events. `(deny default)` refuses both already; naming them keeps
-/// them refused in log-only, where an app a package ships, opened or driven
-/// that way, would run outside the sandbox with the user's full authority
-/// and reach what log-only still protects.
-const APP_LAUNCH_REFUSAL: &str = "(deny lsopen)\n(deny appleevent-send)\n";
+/// Every posture refuses opening an app through LaunchServices, sending
+/// Apple Events and posting synthetic input events. `(deny default)` refuses
+/// them already; naming them keeps them refused in log-only, where an app a
+/// package ships, opened or driven that way, would run outside the sandbox
+/// with the user's full authority and reach what log-only still protects,
+/// and typed input could drive the user's terminal.
+const APP_CONTROL_REFUSAL: &str = "(deny lsopen)\n(deny appleevent-send)\n(deny hid-control)\n";
 
 /// Every posture refuses the services that run, install or record code for
 /// their caller, outside its sandbox. None is needed for install-time work,
@@ -571,14 +577,27 @@ const CODE_LAUNCHING_SERVICE_REFUSAL: &str = concat!(
     "  (global-name \"com.apple.xpc.loginitemregisterd\")\n",
     "  (global-name \"com.apple.xpc.smd\")\n",
     // LaunchServices, which opens apps and records the files and URLs an app
-    // claims, so that opening one later runs it:
+    // claims, so that opening one later runs it. `(deny lsopen)` is what
+    // refuses an open; these refuse the services an open or a record goes
+    // through, CoreServicesUIAgent's included:
     "  (global-name \"com.apple.coreservices.launchservicesd\")\n",
+    "  (global-name \"com.apple.coreservices.quarantine-resolver\")\n",
     "  (global-name \"com.apple.lsd.modifydb\")\n",
     "  (global-name \"com.apple.lsd.open\")\n",
     "  (global-name \"com.apple.lsd.openurl\")\n",
+    // PlugInKit, which records a plug-in or app extension with LaunchServices
+    // through its own access, for the system to run later:
+    "  (global-name \"com.apple.pluginkit.pkd\")\n",
+    // Shortcuts, which runs the user's shortcuts in its own processes:
+    "  (global-name \"com.apple.shortcuts\")\n",
+    "  (global-name \"com.apple.shortcuts.systemshortcutservice.runner\")\n",
+    "  (global-name \"com.apple.siri.VoiceShortcuts.xpc\")\n",
+    "  (global-name \"com.apple.siriactionsd\")\n",
+    "  (global-name \"com.apple.siriactionsd.xpc\")\n",
     // The installer daemons, which run a package's scripts and write its
     // payload as root:
     "  (global-name \"com.apple.installd\")\n",
+    "  (global-name \"com.apple.installd.user\")\n",
     "  (global-name \"com.apple.package-script-service\")\n",
     "  (global-name \"com.apple.system_installd\")\n",
     // Xcode's device and simulator services, which run programs on paired
@@ -3280,7 +3299,8 @@ mod tests {
     /// hold in all of them.
     fn every_rendered_profile() -> Vec<(String, String)> {
         let toolchain = Path::new("/Library/Developer/CommandLineTools");
-        let mut profiles = Vec::with_capacity(8);
+        let xcode = Path::new("/Applications/Selected Xcode.app/Contents/Developer");
+        let mut profiles = Vec::with_capacity(10);
         for strict in [false, true] {
             for (label, p) in [
                 ("enforce", render_profile(&spec(), strict).unwrap()),
@@ -3291,6 +3311,10 @@ mod tests {
                 (
                     "Apple toolchain",
                     render_profile_with_toolchain(&spec(), strict, false, Some(toolchain)).unwrap(),
+                ),
+                (
+                    "publish with Xcode",
+                    render_profile_with_toolchain(&spec(), strict, true, Some(xcode)).unwrap(),
                 ),
                 ("log-only", render_logonly_profile(&spec(), strict).unwrap()),
             ] {
@@ -3339,6 +3363,11 @@ mod tests {
             "the check misses a later allow"
         );
         for (label, p) in every_rendered_profile() {
+            assert_eq!(
+                read_forms(&p).last().map(render).as_deref(),
+                Some("(deny mach-lookup (xpc-service-name-prefix \"\"))"),
+                "{label} doesn't end with the bundled-service refusal: {p}"
+            );
             let later = mach_allows_after_the_refusal(&p)
                 .unwrap_or_else(|| panic!("{label} lets scripts start bundled XPC services: {p}"));
             assert!(
@@ -3858,6 +3887,9 @@ mod tests {
             "/usr/bin/open",
             "/usr/bin/codesign",
             "/usr/sbin/installer",
+            "/usr/libexec/installer-core",
+            "/usr/bin/pluginkit",
+            "/usr/bin/shortcuts",
             "/Applications",
         ] {
             assert!(
