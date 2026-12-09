@@ -1242,7 +1242,10 @@ fn collect_compatibility_roots_for_bins<'a>(
     };
     let mut roots = Vec::new();
     for v2t in targets {
-        if !is_direct(&v2t.target) {
+        // An island holds a copy, and a linked directory stays live.
+        if !is_direct(&v2t.target)
+            || v2t.target.materialization == crate::Materialization::LinkedDirectory
+        {
             continue;
         }
         let Some(key) = key_map.get_for(v2t) else {

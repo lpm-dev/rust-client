@@ -2775,18 +2775,15 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
 
     let root_resolutions = lockfile::root_resolutions_for_lockfile(packages_for_lockfile);
     for resolution in &finalized_dep_catalogs {
-        let root = root_resolutions
-            .get(&resolution.package_name)
-            .ok_or_else(|| {
-                LpmError::Internal(format!(
-                    "catalog snapshot: finalized dependency `{}` has no exact root resolution",
-                    resolution.package_name
-                ))
-            })?;
-        let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
+        let version = finalized_dependency_version(
+            &resolution.package_name,
+            root_resolutions.get(&resolution.package_name),
+            effective_workspace,
+        )?;
+        let resolved_version = lpm_semver::Version::parse(version).map_err(|e| {
             LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
-                root.version, resolution.package_name
+                version, resolution.package_name
             ))
         })?;
         let version_range =
@@ -2802,7 +2799,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         {
             return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
-                resolution.package_name, root.version, resolution.specifier
+                resolution.package_name, version, resolution.specifier
             )));
         }
     }
@@ -2821,6 +2818,32 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     updated_catalogs.extend_from_slice(override_catalog_resolutions);
     *catalog_resolutions = updated_catalogs;
     Ok(())
+}
+
+/// The version a finalized catalog dependency installed: its root
+/// resolution, or the version of the workspace member the install linked
+/// under its name, which no resolution reports.
+fn finalized_dependency_version<'a>(
+    name: &str,
+    root: Option<&'a lpm_lockfile::LockedRootResolution>,
+    workspace: Option<&'a lpm_workspace::Workspace>,
+) -> Result<&'a str, LpmError> {
+    if let Some(root) = root {
+        return Ok(&root.version);
+    }
+    workspace
+        .and_then(|workspace| {
+            workspace
+                .members
+                .iter()
+                .find(|member| member.package.name.as_deref() == Some(name))
+        })
+        .and_then(|member| member.package.version.as_deref())
+        .ok_or_else(|| {
+            LpmError::Internal(format!(
+                "catalog snapshot: finalized dependency `{name}` has no exact root resolution"
+            ))
+        })
 }
 
 pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Result<(), LpmError> {
@@ -2862,8 +2885,12 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
     let catalogs = workspace.as_ref().map_or(&package.catalogs, |workspace| {
         &workspace.root_package.catalogs
     });
-    let catalogs_changed =
-        reconcile_finalized_dependency_catalog_snapshots(&package, catalogs, &mut lockfile)?;
+    let catalogs_changed = reconcile_finalized_dependency_catalog_snapshots(
+        &package,
+        catalogs,
+        workspace.as_deref(),
+        &mut lockfile,
+    )?;
     let importer = finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
@@ -2883,6 +2910,7 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
 fn reconcile_finalized_dependency_catalog_snapshots(
     package: &lpm_workspace::PackageJson,
     catalogs: &HashMap<String, HashMap<String, String>>,
+    workspace: Option<&lpm_workspace::Workspace>,
     lockfile: &mut lpm_lockfile::Lockfile,
 ) -> Result<bool, LpmError> {
     let mut dependencies = manifest_install_deps(package);
@@ -2891,19 +2919,16 @@ fn reconcile_finalized_dependency_catalog_snapshots(
     let mut changed = false;
 
     for resolution in resolutions {
-        let root = lockfile
-            .root_resolutions
-            .get(&resolution.package_name)
-            .ok_or_else(|| {
-                LpmError::Internal(format!(
-                    "catalog snapshot: finalized dependency `{}` has no exact root resolution",
-                    resolution.package_name
-                ))
-            })?;
-        let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
+        let version = finalized_dependency_version(
+            &resolution.package_name,
+            lockfile.root_resolutions.get(&resolution.package_name),
+            workspace,
+        )?
+        .to_owned();
+        let resolved_version = lpm_semver::Version::parse(&version).map_err(|e| {
             LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
-                root.version, resolution.package_name
+                version, resolution.package_name
             ))
         })?;
         let version_range =
@@ -2920,13 +2945,13 @@ fn reconcile_finalized_dependency_catalog_snapshots(
         {
             return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
-                resolution.package_name, root.version, resolution.specifier
+                resolution.package_name, version, resolution.specifier
             )));
         }
 
         let snapshot = lpm_lockfile::CatalogSnapshotEntry {
             specifier: resolution.specifier,
-            version: root.version.clone(),
+            version,
             reference: resolution.reference,
         };
         let catalog = lockfile

@@ -8119,3 +8119,90 @@ fn extract_object_from_bytes_with_fresh_integrity_extracts_and_rejects_mismatch(
         "expected IntegrityMismatch, got: {err}"
     );
 }
+
+#[test]
+fn a_linked_directory_entry_links_its_folder_and_is_reused_until_the_folder_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let first = dir.path().join("members/first");
+    let second = dir.path().join("members/second");
+    for member in [&first, &second] {
+        std::fs::create_dir_all(member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            b"{\"name\":\"@scope/member\",\"version\":\"1.0.0\"}",
+        )
+        .unwrap();
+    }
+    let key = arc_key("@scope/member", "1.0.0");
+    let request = |directory: &Path| LinkedDirectoryEntryRequest {
+        graph_key: Arc::clone(&key),
+        source_sri: synthetic_sri(b"linked-directory-entry"),
+        directory: directory.to_path_buf(),
+        platform: Arc::new(sample_meta_platform()),
+    };
+    let package_dir = store.paths().link_package_dir(&key);
+
+    let created = store
+        .populate_linked_directory_entry(request(&first))
+        .unwrap();
+    assert!(created.freshly_populated);
+    assert_eq!(std::fs::read_link(&package_dir).unwrap(), first);
+    let meta = LinkMeta::read_from(&store.paths().link_dir(&key)).unwrap();
+    assert!(meta.linked_directory);
+    assert!(meta.deps.is_empty());
+    assert_eq!(meta.graph_key_digest_hex, key.digest_hex());
+
+    let reused = store
+        .populate_linked_directory_entry(request(&first))
+        .unwrap();
+    assert!(!reused.freshly_populated);
+
+    let replaced = store
+        .populate_linked_directory_entry(request(&second))
+        .unwrap();
+    assert!(replaced.freshly_populated);
+    assert_eq!(std::fs::read_link(&package_dir).unwrap(), second);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_linked_directory_entry_never_reuses_an_entry_whose_sidecar_records_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let member = dir.path().join("members/member");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        b"{\"name\":\"member\",\"version\":\"1.0.0\"}",
+    )
+    .unwrap();
+    let key = arc_key("member", "1.0.0");
+    let source_sri = synthetic_sri(b"linked-directory-copy-sidecar");
+    let link_dir = store.paths().link_dir(&key);
+    let package_dir = store.paths().link_package_dir(&key);
+    std::fs::create_dir_all(package_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&member, &package_dir).unwrap();
+    LinkMeta::new(
+        &key,
+        source_sri.as_str(),
+        store.paths().relative_object_path(&source_sri).unwrap(),
+        Vec::new(),
+        Arc::new(sample_meta_platform()),
+    )
+    .write_to(&link_dir)
+    .unwrap();
+
+    let entry = store
+        .populate_linked_directory_entry(LinkedDirectoryEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri,
+            directory: member.clone(),
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    assert!(entry.freshly_populated);
+    assert!(LinkMeta::read_from(&link_dir).unwrap().linked_directory);
+    assert_eq!(std::fs::read_link(&package_dir).unwrap(), member);
+}

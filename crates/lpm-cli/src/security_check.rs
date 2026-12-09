@@ -1063,6 +1063,7 @@ mod tests {
             source_sri: source_sri.to_string(),
             object_path: store.paths().relative_object_path(source_sri).unwrap(),
             tree_digest: None,
+            linked_directory: false,
             deps: Vec::new(),
             platform: Arc::new(LinkMetaPlatform {
                 os: "darwin".to_string(),

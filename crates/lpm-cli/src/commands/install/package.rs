@@ -694,14 +694,58 @@ impl InstallPackage {
         }
     }
 
+    /// The canonical folder of the workspace member this package is, when
+    /// it is a local folder among `linked_member_dirs` (see
+    /// [`super::workspace::linked_member_dirs`]); `base_dir` is the
+    /// directory its source path is relative to.
+    pub(super) fn linked_member_dir(
+        &self,
+        base_dir: &Path,
+        linked_member_dirs: &HashSet<PathBuf>,
+    ) -> Option<PathBuf> {
+        if linked_member_dirs.is_empty() {
+            return None;
+        }
+        let path = match self.source_kind().ok()? {
+            lpm_lockfile::Source::Directory { path } | lpm_lockfile::Source::Link { path } => path,
+            _ => return None,
+        };
+        let dir = crate::workspace_discovery_cache::canonicalize_or_original(&base_dir.join(path));
+        linked_member_dirs.contains(&dir).then_some(dir)
+    }
+
+    /// The materialization of this package for a linker over the virtual
+    /// store when `virtual_store`: a workspace member reached from the graph
+    /// is a [`lpm_linker::Materialization::LinkedDirectory`] there, and
+    /// everything else keeps [`Self::materialization_for_source`].
+    pub(super) fn link_materialization(
+        &self,
+        base_dir: &Path,
+        linked_member_dirs: &HashSet<PathBuf>,
+        virtual_store: bool,
+    ) -> lpm_linker::Materialization {
+        if virtual_store
+            && self
+                .linked_member_dir(base_dir, linked_member_dirs)
+                .is_some()
+        {
+            lpm_linker::Materialization::LinkedDirectory
+        } else {
+            self.materialization_for_source()
+        }
+    }
+
     /// materialization
     /// strategy for the linker.
     ///
     /// Returns [`lpm_linker::Materialization::DirectorySource`] for
-    /// `Source::Directory` (`file:` dir) and `Source::Link` (`link:`)
-    /// — the linker walks the source realpath and creates per-file
-    /// absolute symlinks under the wrapper, so edits to the source
-    /// are visible without re-running `lpm install`.
+    /// `Source::Directory` (`file:` dir) and `Source::Link` (`link:`).
+    /// The v1 isolated linker walks the source realpath and creates
+    /// per-file absolute symlinks under the wrapper, so edits to the
+    /// source are visible without re-running `lpm install`. The v2 and
+    /// v3 store linkers ignore it: they link a store copy of the
+    /// folder, refreshed from the folder's files whenever the install
+    /// pipeline links it.
     ///
     /// Returns [`lpm_linker::Materialization::CasBacked`] (the
     /// default) for every CAS-backed source — Registry, Tarball

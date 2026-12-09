@@ -247,7 +247,14 @@ pub(super) fn resolve_blocked_capture_packages(
             }
         }
     }
-    packages.iter().map(|package| {
+    // A workspace member a package reaches is the member itself, whose own
+    // install runs its scripts.
+    let linked_member_dirs =
+        super::workspace::linked_member_dirs_for_packages(project_dir, packages);
+    packages
+        .iter()
+        .filter(|package| package.linked_member_dir(project_dir, &linked_member_dirs).is_none())
+        .map(|package| {
         let package_dir = if uses_virtual_store {
             let location = package.instance_id.and_then(|id| by_instance.get(&id))
                 .ok_or_else(|| LpmError::Store(format!(

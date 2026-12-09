@@ -150,6 +150,7 @@ fn seed_v2_link_entry(
             .to_string_lossy()
             .into_owned(),
         tree_digest: None,
+        linked_directory: false,
         deps: Vec::new(),
         platform: Arc::new(LinkMetaPlatform {
             os: "test".into(),

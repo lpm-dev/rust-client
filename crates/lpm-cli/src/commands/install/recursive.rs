@@ -54,6 +54,7 @@ impl AutomaticWorkspaceInstallPolicy {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RecursiveInstallOptions {
     pub(crate) json_output: bool,
     pub(crate) emit_summary: bool,
@@ -135,8 +136,39 @@ struct RecursiveSetupTiming {
     replay_check_ms: u64,
 }
 
+/// Install the workspace members `filters` and `filter_prod` select (every
+/// project when both are empty), then the members their installs linked
+/// from their graphs and this command hasn't installed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_recursive_workspace_install(
+    client: &RegistryClient,
+    cwd: &Path,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    fail_if_no_match: bool,
+    options: RecursiveInstallOptions,
+) -> Result<InstallCompletion, LpmError> {
+    let _member_installs = super::workspace::MemberInstallScope::enter();
+    let follow_up = options.clone();
+    let completion = run_selected_workspace_install(
+        client,
+        cwd,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        fail_if_no_match,
+        options,
+    )
+    .await?;
+    super::member_closure::install_graph_linked_members(client, cwd, &follow_up).await?;
+    Ok(completion)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_selected_workspace_install(
     client: &RegistryClient,
     cwd: &Path,
     filters: &[String],
@@ -519,7 +551,7 @@ pub(crate) async fn run_recursive_workspace_install(
         let workspace_freshness_cache =
             Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default());
         let any_script_ran = Arc::new(AtomicBool::new(false));
-        let peer_records_pending = Arc::new(AtomicBool::new(false));
+        let install_records_withheld = Arc::new(AtomicBool::new(false));
         let setup_timing = RecursiveSetupTiming {
             total_ms: duration_ms(command_started.elapsed()),
             discovery_ms,
@@ -646,10 +678,9 @@ pub(crate) async fn run_recursive_workspace_install(
                             Arc::clone(&shared_managed_policy),
                             Arc::clone(&socket_scope),
                             Arc::clone(&firewall_live_verdicts),
-                            super::workspace::RecursiveTarget::new(
-                                root_target_index.is_some(),
-                                Arc::clone(&peer_records_pending),
-                            ),
+                            super::workspace::RecursiveTarget::new(Arc::clone(
+                                &install_records_withheld,
+                            )),
                             &mut outcomes,
                         );
                     }
@@ -801,7 +832,7 @@ pub(crate) async fn run_recursive_workspace_install(
                     .unwrap_or(false),
             })
             .collect();
-        if peer_records_pending.load(Ordering::Acquire) {
+        if install_records_withheld.load(Ordering::Acquire) {
             sync_noop::remove_workspace_sync_noop_state(&workspace_root);
         } else {
             sync_noop::write_workspace_sync_noop_state_with_flags(
@@ -1585,24 +1616,9 @@ fn workspace_targets_are_lockfile_replay_ready(
     let Ok(root_route_table) = RouteTable::from_env_and_filesystem(&workspace.root) else {
         return false;
     };
-    let own_peer_members = if lpm_store::StoreVersion::from_env().uses_virtual_store()
-        && targets.iter().any(|target| {
-            packages_by_path
-                .get(target.path.as_path())
-                .is_some_and(|package| !package.peer_dependencies.is_empty())
-        }) {
-        let Ok(members) = super::workspace::all_workspace_members(Some(workspace)) else {
-            return false;
-        };
-        members
-    } else {
-        Vec::new()
-    };
-    let own_peer_members_by_name = super::workspace::members_by_name(&own_peer_members);
     let context = ReplayReadinessContext {
         client,
         workspace,
-        own_peer_members: &own_peer_members_by_name,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table: &root_route_table,
@@ -1627,7 +1643,6 @@ struct ReplayReadinessContext<'a> {
     /// The workspace's members when a virtual-store install could install a
     /// target's own workspace peers from the store, which the target's
     /// lockfile must then record, and their names.
-    own_peer_members: &'a super::workspace::MembersByName<'a>,
     global_auto_install_peers: Option<bool>,
     root_provider_fingerprint: Option<&'a str>,
     root_route_table: &'a RouteTable,
@@ -1657,7 +1672,6 @@ fn target_lockfile_is_replay_ready(
     let ReplayReadinessContext {
         client,
         workspace,
-        own_peer_members,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table,
@@ -1728,25 +1742,6 @@ fn target_lockfile_is_replay_ready(
     if lockfile.importers.get(".") != Some(&current_importer) {
         return false;
     }
-    if package
-        .peer_dependencies
-        .keys()
-        .any(|name| own_peer_members.contains_key(name.as_str()))
-    {
-        let (peers, _) = super::workspace::own_workspace_peer_links(
-            package,
-            workspace,
-            own_peer_members,
-            InstallOmitPolicy::default(),
-        );
-        if peers.iter().any(|peer| {
-            !peer.needs_publish_projection_link()
-                && !super::workspace::lockfile_records_own_peer(lockfile, project_dir, peer)
-        }) || super::workspace::stray_peer_root(lockfile, project_dir, package, &peers).is_some()
-        {
-            return false;
-        }
-    }
     let dependency_catalog_resolution_count = overrides.dependency_catalog_resolution_count;
 
     let local_route_table;
@@ -1777,6 +1772,50 @@ fn target_lockfile_is_replay_ready(
             },
         },
     )
+}
+
+/// Add to `selected` the members its members link that the workspace graph,
+/// which goes by declared names, leaves out (an alias, a `file:` or `link:`
+/// path to a member), and the members those link in turn, as their installs
+/// find them; a member in `production_only` links what its production
+/// dependencies name. Each linked member resolves its own dependencies from
+/// its own `node_modules`, which its own install provides.
+fn select_linked_members(
+    workspace: &lpm_workspace::Workspace,
+    selected: &mut HashSet<usize>,
+    production_only: &HashSet<usize>,
+) {
+    let index_by_name: HashMap<&str, usize> = workspace
+        .members
+        .iter()
+        .enumerate()
+        .filter_map(|(index, member)| member.package.name.as_deref().map(|name| (name, index)))
+        .collect();
+    let mut queue: Vec<(usize, bool)> = selected
+        .iter()
+        .map(|&id| (id, production_only.contains(&id)))
+        .collect();
+    let mut visited: HashSet<(usize, bool)> = queue.iter().copied().collect();
+    while let Some((id, production)) = queue.pop() {
+        let omit_policy = InstallOmitPolicy {
+            dev: production,
+            ..InstallOmitPolicy::default()
+        };
+        let Some(names) =
+            super::member_closure::linked_member_names(&workspace.members[id].path, omit_policy)
+        else {
+            continue;
+        };
+        for name in names {
+            let Some(&linked) = index_by_name.get(name.as_str()) else {
+                continue;
+            };
+            selected.insert(linked);
+            if visited.insert((linked, production)) {
+                queue.push((linked, production));
+            }
+        }
+    }
 }
 
 fn select_workspace_install_targets(
@@ -1832,8 +1871,15 @@ fn select_workspace_install_targets(
             .iter()
             .flat_map(|&id| graph.transitive_prod_dependencies(id))
             .collect();
+        let production_only: HashSet<usize> = selected_with_prod_edges
+            .iter()
+            .chain(&production_dependencies)
+            .copied()
+            .filter(|id| !selected.contains(id))
+            .collect();
         selected.extend(selected_with_prod_edges);
         selected.extend(production_dependencies);
+        select_linked_members(workspace, &mut selected, &production_only);
     }
 
     let (ordered_ids, workspace_edges_usable) = match graph.topological_sort() {
@@ -2812,7 +2858,6 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
-                own_peer_members: &HashMap::new(),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -2843,7 +2888,6 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
-                own_peer_members: &HashMap::new(),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -2883,7 +2927,6 @@ mod tests {
                 ReplayReadinessContext {
                     client,
                     workspace: &workspace,
-                    own_peer_members: &HashMap::new(),
                     global_auto_install_peers: None,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,
@@ -2927,7 +2970,6 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
-                own_peer_members: &HashMap::new(),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -3146,175 +3188,6 @@ mod tests {
     fn read_replay_ready_lockfile(project_dir: &Path) -> lpm_lockfile::Lockfile {
         lpm_lockfile::Lockfile::read_fast(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
             .expect("read replay-ready lockfile")
-    }
-
-    /// The replay-ready root, peering on the workspace member `provider`.
-    fn own_peer_replay_fixture(
-        root: &Path,
-    ) -> (
-        lpm_workspace::Workspace,
-        lpm_workspace::PackageJson,
-        super::super::workspace::WorkspaceMemberLink,
-    ) {
-        let provider_dir = root.join("packages/provider");
-        std::fs::create_dir_all(&provider_dir).unwrap();
-        std::fs::write(
-            provider_dir.join("package.json"),
-            r#"{"name":"provider","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        let mut package = replay_ready_package();
-        package
-            .peer_dependencies
-            .insert("provider".to_string(), "workspace:*".to_string());
-        let workspace = lpm_workspace::Workspace {
-            root: root.to_path_buf(),
-            root_package: package.clone(),
-            members: vec![lpm_workspace::WorkspaceMember {
-                path: provider_dir.clone(),
-                package: lpm_workspace::read_package_json(&provider_dir.join("package.json"))
-                    .unwrap(),
-            }],
-        };
-        let member = super::super::workspace::WorkspaceMemberLink {
-            name: "provider".to_string(),
-            link_name: "provider".to_string(),
-            version: "1.0.0".to_string(),
-            package_dir: provider_dir.clone(),
-            source_dir: provider_dir,
-            optional: false,
-        };
-        (workspace, package, member)
-    }
-
-    /// Record the provider in `root`'s replay-ready lockfile from `source`.
-    fn record_own_peer(root: &Path, source: &str) {
-        let path = root.join(lpm_lockfile::LOCKFILE_NAME);
-        let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
-        let fingerprint = super::super::source_resolution::read_local_manifest_semantics(
-            &root.join("packages/provider"),
-        )
-        .unwrap()
-        .fingerprint;
-        let instance_id =
-            lpm_common::PackageInstanceId::derive("provider", "1.0.0", source, "root/provider");
-        lockfile.add_package(lpm_lockfile::LockedPackage {
-            instance_id: Some(instance_id),
-            name: "provider".to_string(),
-            version: "1.0.0".to_string(),
-            source: Some(source.to_string()),
-            manifest_fingerprint: Some(fingerprint),
-            ..lpm_lockfile::LockedPackage::default()
-        });
-        lockfile.root_resolutions.insert(
-            "provider".to_string(),
-            lpm_lockfile::LockedRootResolution {
-                instance_id: Some(instance_id),
-                package: "provider".to_string(),
-                version: "1.0.0".to_string(),
-                source: Some(source.to_string()),
-            },
-        );
-        lockfile.write_to_file(&path).unwrap();
-    }
-
-    /// Record the provider root as lodash's automatic peer.
-    fn make_provider_an_automatic_peer_of_lodash(root: &Path) {
-        let path = root.join(lpm_lockfile::LOCKFILE_NAME);
-        let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&path).unwrap();
-        let provider = lockfile.root_resolutions["provider"].clone();
-        let provider_id = provider.instance_id.unwrap();
-        let lodash = lockfile
-            .packages
-            .iter_mut()
-            .find(|package| package.name == "lodash")
-            .unwrap();
-        lodash.peer_edges = vec![lpm_common::PeerEdge {
-            local_name: "provider".to_string(),
-            target_name: "provider".to_string(),
-            target_version: provider.version.clone(),
-            target_wrapper_id: Some(
-                lpm_lockfile::Source::parse(provider.source.as_deref().unwrap())
-                    .unwrap()
-                    .source_id(),
-            ),
-            optional: false,
-        }];
-        lodash
-            .peer_targets
-            .insert("provider".to_string(), provider_id);
-        lockfile.ambient_peer_installs = vec!["provider".to_string()];
-        lockfile.write_to_file(&path).unwrap();
-    }
-
-    #[test]
-    fn a_target_is_replay_ready_only_when_its_lockfile_records_its_own_workspace_peers() {
-        for (case, recorded_source, projection) in [
-            ("recorded", Some("directory+packages/provider"), false),
-            ("missing", None, false),
-            (
-                "another directory",
-                Some("directory+vendor/provider"),
-                false,
-            ),
-            ("unbuilt publish directory", None, true),
-            (
-                "a dependency's automatic peer",
-                Some("directory+packages/provider"),
-                false,
-            ),
-        ] {
-            let directory = tempfile::tempdir().expect("create workspace temp directory");
-            let (workspace, package, mut member) = own_peer_replay_fixture(directory.path());
-            if projection {
-                member.source_dir = member.package_dir.join("dist");
-            }
-            write_replay_ready_lockfile(
-                directory.path(),
-                &package,
-                "^4.17.0",
-                lpm_common::NPM_REGISTRY_URL,
-            );
-            if let Some(source) = recorded_source {
-                if source.contains("vendor") {
-                    let vendor = directory.path().join("vendor/provider");
-                    std::fs::create_dir_all(&vendor).unwrap();
-                    std::fs::copy(
-                        directory.path().join("packages/provider/package.json"),
-                        vendor.join("package.json"),
-                    )
-                    .unwrap();
-                }
-                record_own_peer(directory.path(), source);
-            }
-            if case == "a dependency's automatic peer" {
-                make_provider_an_automatic_peer_of_lodash(directory.path());
-            }
-            let lockfile = read_replay_ready_lockfile(directory.path());
-            let packages = lockfile.packages.iter().collect::<Vec<_>>();
-            let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
-
-            let ready = target_lockfile_is_replay_ready(
-                ReplayReadinessContext {
-                    client: &RegistryClient::new(),
-                    workspace: &workspace,
-                    own_peer_members: &HashMap::from([("provider", &member)]),
-                    global_auto_install_peers: None,
-                    root_provider_fingerprint: None,
-                    root_route_table: &root_route_table,
-                },
-                directory.path(),
-                &package,
-                &lockfile,
-                &packages,
-            );
-
-            assert_eq!(
-                ready,
-                matches!(case, "recorded" | "unbuilt publish directory"),
-                "{case}"
-            );
-        }
     }
 
     #[test]

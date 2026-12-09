@@ -149,6 +149,19 @@ pub(super) fn walk_link_entries(
                 path.display()
             )));
         }
+        if meta.linked_directory {
+            let mut package_dir = path.join("node_modules");
+            package_dir.push(&meta.name);
+            let package_dir_is_link = std::fs::symlink_metadata(&package_dir)
+                .map_err(|error| super::prune_inspection_error(&package_dir, error))
+                .map(|metadata| lpm_common::is_symlink_or_junction(&metadata))?;
+            if !package_dir_is_link {
+                return Err(LpmError::Store(format!(
+                    "cache prune: linked entry holds files at {}; repair the installation before pruning",
+                    path.display()
+                )));
+            }
+        }
         for dependency in &meta.deps {
             if !safe_package_path(&dependency.local) || !safe_package_path(&dependency.target_name)
             {

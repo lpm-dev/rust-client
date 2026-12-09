@@ -54,7 +54,6 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::commands::install) omit_policy: InstallOmitPolicy,
     pub(in crate::commands::install) root_optional_dependency_names: &'a HashSet<String>,
     pub(in crate::commands::install) production_dependency_names: &'a HashSet<String>,
-    pub(in crate::commands::install) kept_peer_roots: &'a super::super::workspace::KeptPeerRoots,
     /// The project's own workspace peers linked to their members.
     pub(in crate::commands::install) own_peer_links: &'a [WorkspaceMemberLink],
     pub(in crate::commands::install) pubgrub_opt_out: bool,
@@ -159,7 +158,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
-        kept_peer_roots,
         own_peer_links,
         pubgrub_opt_out,
         auto_install_peers,
@@ -261,17 +259,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);
     }
-    if requested_v2_mode {
-        skip_optional_workspace_members_with_rejected_engines(
-            workspace_member_deps,
-            dependency_engine_policy.as_ref(),
-        )?;
-    } else {
-        enforce_required_workspace_member_engines(
-            workspace_member_deps,
-            dependency_engine_policy.as_ref(),
-        )?;
-    }
+    enforce_required_workspace_member_engines(
+        workspace_member_deps,
+        dependency_engine_policy.as_ref(),
+    )?;
 
     let spec_tracker = SpeculativeKeyTracker::new(TimingDetailMode::from_env());
     let fetch_coord: Arc<FetchCoordinator> = fetch_coord;
@@ -1028,6 +1019,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         }
     }
     dedupe_install_packages_by_identity(&mut packages)?;
+    // A workspace member a package reaches is linked to its directory, where
+    // its own install provides its dependencies.
+    let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
+    leave_linked_members_bare(&mut packages, project_dir, &linked_member_dirs);
 
     let declared_dependencies: HashSet<&str> = pkg
         .dependencies
@@ -1051,7 +1046,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 conflicts: &mut peer_conflicts,
                 declared: &declared_dependencies,
             },
-            &v2_workspace_root_pre_resolve.install_pkgs,
             omit_policy,
             root_optional_dependency_names,
             production_dependency_names,
@@ -1077,7 +1071,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         OmittedRoots {
             production: production_dependency_names,
             optional: root_optional_dependency_names,
-            kept_by_peers: kept_peer_roots,
         },
         &ambient_peer_installs_for_lockfile,
     );

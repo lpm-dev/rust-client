@@ -104,7 +104,7 @@ pub fn link_packages(
 pub(crate) fn compute_link_stamp(target: &LinkTarget) -> String {
     let materialization = match target.materialization {
         Materialization::CasBacked => "cas",
-        Materialization::DirectorySource => "dir",
+        Materialization::DirectorySource | Materialization::LinkedDirectory => "dir",
     };
     let wrapper_id = target.wrapper_id.as_deref().unwrap_or("");
     let store_path = target.store_path.to_string_lossy();
@@ -456,7 +456,9 @@ pub fn link_one_package(
         instance_id: None,
         name: target.name.clone(),
         version: target.version.clone(),
-        analysis_source: (target.materialization == Materialization::DirectorySource)
+        analysis_source: target
+            .materialization
+            .is_local_directory()
             .then(|| target.store_path.clone()),
         destination: pkg_nm.clone(),
     };
@@ -536,7 +538,7 @@ pub fn link_one_package(
         //   OUTSIDE the global store). Used for `Source::Directory`
         //   (`file:` dir) and `Source::Link` (`link:`).
         match target.materialization {
-            Materialization::DirectorySource => {
+            Materialization::DirectorySource | Materialization::LinkedDirectory => {
                 materialize_directory_source(&target.store_path, &pkg_nm)?;
             }
             Materialization::CasBacked => {

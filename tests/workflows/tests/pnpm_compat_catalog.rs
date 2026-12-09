@@ -532,9 +532,9 @@ catalog:
         "recursive install must resolve member catalog: from pnpm-workspace.yaml\n{text}"
     );
     assert_eq!(
-        resolved_version_at(&project, "packages/app", "is-positive"),
+        resolved_version_at(&project, "packages/catalog-provider", "is-positive"),
         "2.0.0",
-        "workspace-member provider closures should inherit the root pnpm default catalog"
+        "a workspace member resolves catalog: from the root pnpm default catalog"
     );
 }
 

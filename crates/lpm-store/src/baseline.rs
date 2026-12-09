@@ -1310,6 +1310,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
                 tree_digest: None,
+                linked_directory: false,
                 deps: vec![],
                 platform: std::sync::Arc::new(LinkMetaPlatform {
                     os: "darwin".into(),
@@ -1415,6 +1416,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
                 tree_digest: None,
+                linked_directory: false,
                 deps: vec![],
                 platform: std::sync::Arc::new(LinkMetaPlatform {
                     os: "darwin".into(),
@@ -1519,6 +1521,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             tree_digest: None,
+            linked_directory: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".into(),
@@ -1612,6 +1615,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             tree_digest: None,
+            linked_directory: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".into(),
@@ -1658,6 +1662,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             tree_digest: None,
+            linked_directory: false,
             deps: vec![LinkMetaDep {
                 local: "tslib".into(),
                 target_graph_key: tslib_full,
@@ -1752,6 +1757,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             tree_digest: None,
+            linked_directory: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".into(),

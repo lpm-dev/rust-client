@@ -301,6 +301,39 @@ fn local_directories_named_in_other_bytes_have_their_own_identity() {
     );
 }
 
+#[test]
+fn a_link_to_a_local_folder_and_a_copy_of_it_have_different_store_identities() {
+    let target = |materialization| lpm_linker::LinkTarget {
+        name: "member".to_string(),
+        version: "1.0.0".to_string(),
+        store_path: std::path::PathBuf::from("/projects/workspace/packages/member"),
+        dependencies: Vec::new(),
+        aliases: std::collections::HashMap::new(),
+        is_direct: false,
+        root_link_names: Some(Vec::new()),
+        wrapper_id: Some("f-member".to_string()),
+        materialization,
+        peers: Vec::new(),
+        patch_fingerprint: None,
+    };
+    let copy = target(lpm_linker::Materialization::DirectorySource);
+    let link = target(lpm_linker::Materialization::LinkedDirectory);
+
+    assert_eq!(
+        super::super::local_source_sri_for_target(&copy),
+        super::super::local_source_sri(
+            &copy.name,
+            &copy.version,
+            copy.wrapper_id.as_deref(),
+            &copy.store_path
+        ),
+    );
+    assert_ne!(
+        super::super::local_source_sri_for_target(&link),
+        super::super::local_source_sri_for_target(&copy),
+    );
+}
+
 /// HOME and USERPROFILE moved to `home`, with npm's user and global config
 /// paths inside it, so no `.npmrc` of the machine running the test is read.
 fn npm_env_under(home: &std::path::Path) -> [(&'static str, Option<std::ffi::OsString>); 7] {

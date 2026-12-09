@@ -1113,7 +1113,6 @@ pub(super) async fn reconcile_root_peer_providers(
     project_dir: &Path,
     packages: &mut Vec<InstallPackage>,
     issues: MemberPeerIssues<'_>,
-    ephemeral_workspace_packages: &[InstallPackage],
     omit_policy: InstallOmitPolicy,
     root_optional_dependency_names: &HashSet<String>,
     production_dependency_names: &HashSet<String>,
@@ -1124,7 +1123,7 @@ pub(super) async fn reconcile_root_peer_providers(
                 .publish_root_providers(RootProviderSnapshot::new(
                     project_dir,
                     packages.clone(),
-                    ephemeral_workspace_packages,
+                    &root_member_packages(project_dir),
                     omit_policy,
                     root_optional_dependency_names,
                     production_dependency_names,
@@ -1145,7 +1144,7 @@ pub(super) async fn reconcile_root_peer_providers(
         task.coordinator.publish(RootProviderSnapshot::new(
             project_dir,
             packages.clone(),
-            ephemeral_workspace_packages,
+            &root_member_packages(project_dir),
             omit_policy,
             root_optional_dependency_names,
             production_dependency_names,
@@ -1411,13 +1410,25 @@ impl RootProviderSnapshot {
         let local = local_provider_fingerprints(root_dir, workspace_packages);
         let manifest = root_manifest_bytes(root_dir);
         let fingerprint = root_provider_fingerprint(&manifest, &direct, &rows, &local, omit_policy);
+        // The members the root links provide peers as the root's own
+        // dependencies do; their rows are no part of what the root locks.
+        let mut workspace_packages: Vec<InstallPackage> = workspace_packages
+            .iter()
+            .filter(|member| {
+                !packages
+                    .iter()
+                    .any(|package| package.source == member.source && package.name == member.name)
+            })
+            .cloned()
+            .collect();
+        super::ensure_install_package_instance_ids(&mut workspace_packages);
+        packages.extend(workspace_packages);
         super::filter_omitted_packages(
             &mut packages,
             omit_policy,
             super::OmittedRoots {
                 production: production_dependency_names,
                 optional: root_optional_dependency_names,
-                kept_by_peers: &super::workspace::KeptPeerRoots::default(),
             },
             &[],
         );
@@ -1909,6 +1920,10 @@ fn complete_imported_exact_targets(packages: &mut [InstallPackage]) -> Option<()
     Some(())
 }
 
+/// The workspace members the root at `root_dir` declares, as bare packages
+/// from their folders (see
+/// [`super::source_resolution::workspace_member_root_packages`]); `None` when
+/// its dependencies can't be read.
 fn root_workspace_install_packages(
     root_dir: &Path,
     package: &lpm_workspace::PackageJson,
@@ -1924,21 +1939,17 @@ fn root_workspace_install_packages(
         true,
     )
     .ok()?;
-    super::pre_resolve_v2_direct_workspace_member_deps(
-        root_dir,
-        &mut deps,
-        &context.direct_workspace_member_deps,
-        &context.all_workspace_members,
-        &optional_names,
-        true,
-        package
-            .lpm
-            .as_ref()
-            .and_then(|lpm| lpm.auto_install_peers)
-            .unwrap_or(true),
-    )
-    .ok()
-    .map(|result| result.install_pkgs)
+    let mut links = context.workspace_member_deps;
+    links.extend(context.own_workspace_peers.links);
+    super::source_resolution::workspace_member_root_packages(root_dir, &links, &optional_names).ok()
+}
+
+/// [`root_workspace_install_packages`] of the workspace root at `root_dir`,
+/// none when they can't be read.
+fn root_member_packages(root_dir: &Path) -> Vec<InstallPackage> {
+    let package =
+        crate::workspace_discovery_cache::read_workspace_root_package(root_dir).unwrap_or_default();
+    root_workspace_install_packages(root_dir, &package).unwrap_or_default()
 }
 
 fn direct_provider_identities(

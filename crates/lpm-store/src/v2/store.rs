@@ -490,6 +490,21 @@ pub struct LinkEntryRequest {
     pub platform: Arc<LinkMetaPlatform>,
 }
 
+/// A link entry whose package folder is a symlink to `directory`, a
+/// workspace member's folder: whatever reaches the entry runs the member
+/// itself, which resolves its own dependencies from its own `node_modules`,
+/// so the entry has no dependency links.
+#[derive(Debug, Clone)]
+pub struct LinkedDirectoryEntryRequest {
+    pub graph_key: Arc<GraphKey>,
+    /// Identity of the member's folder; its graph key covers the folder's
+    /// absolute path, so the entry is the one project's alone.
+    pub source_sri: String,
+    /// Absolute path of the member's folder.
+    pub directory: PathBuf,
+    pub platform: Arc<LinkMetaPlatform>,
+}
+
 /// Object directory that is complete and has verified object identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReusableObject {
@@ -2520,6 +2535,132 @@ impl Store {
             Some(&fresh_object.object_integrity),
             self.object_integrity_policy,
         )
+    }
+
+    /// Populate the link entry of a workspace member linked to its folder
+    /// (see [`LinkedDirectoryEntryRequest`]). An entry already holding the
+    /// link is reused; anything else at its path is replaced.
+    pub fn populate_linked_directory_entry(
+        &self,
+        request: LinkedDirectoryEntryRequest,
+    ) -> Result<LinkEntry, LpmError> {
+        let total_start = std::time::Instant::now();
+        let mut timings = LinkEntryTimings::default();
+        let LinkedDirectoryEntryRequest {
+            graph_key,
+            source_sri,
+            directory,
+            platform,
+        } = request;
+        let final_dir = self.paths.link_dir(&graph_key);
+        let graph_key_digest = graph_key.digest_hex();
+
+        let reuse_check_start = std::time::Instant::now();
+        if let Some(sidecar_mtime) =
+            linked_directory_entry_mtime(&final_dir, &graph_key, &graph_key_digest, &directory)
+        {
+            timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+            return Ok(Self::reused_link_entry(
+                final_dir,
+                sidecar_mtime,
+                total_start,
+                timings,
+            ));
+        }
+
+        let build_lock_wait_start = std::time::Instant::now();
+        let _entry_lock = self.acquire_build_entry_lock(&graph_key_digest)?;
+        timings.build_lock_wait_ns =
+            nanos_between(build_lock_wait_start, std::time::Instant::now());
+        if let Some(sidecar_mtime) =
+            linked_directory_entry_mtime(&final_dir, &graph_key, &graph_key_digest, &directory)
+        {
+            timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+            return Ok(Self::reused_link_entry(
+                final_dir,
+                sidecar_mtime,
+                total_start,
+                timings,
+            ));
+        }
+        timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+        if final_dir.symlink_metadata().is_ok() {
+            remove_path_entry_or_dir(&final_dir).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to remove stale virtual-store link entry at {}: {e}",
+                    final_dir.display()
+                ))
+            })?;
+        }
+
+        let populate_start = std::time::Instant::now();
+        if let Some(parent) = final_dir.parent() {
+            ensure_store_tier_dir_locked_once(parent).map_err(|e| {
+                LpmError::Store(format!("failed to create virtual-store links dir: {e}"))
+            })?;
+        }
+        let tmp_dir = tmp_sibling(&final_dir);
+        if tmp_dir.exists() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        create_tmp_dir_locked(&tmp_dir).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to create virtual-store tmp staging dir: {e}"
+            ))
+        })?;
+        let staged = (|| -> Result<LinkMeta, LpmError> {
+            let package_dir = link_entry_package_dir(&tmp_dir, &graph_key);
+            if let Some(parent) = package_dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    LpmError::Store(format!(
+                        "failed to create virtual-store link package parent at {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            create_dir_symlink(&directory, &package_dir).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to link virtual-store entry {} to {}: {e}",
+                    package_dir.display(),
+                    directory.display()
+                ))
+            })?;
+            let sidecar = LinkMeta::new(
+                &graph_key,
+                source_sri.as_str(),
+                self.paths.relative_object_path(&source_sri)?,
+                Vec::new(),
+                Arc::clone(&platform),
+            )
+            .for_linked_directory();
+            sidecar.write_to_unpublished(&tmp_dir)?;
+            Ok(sidecar)
+        })();
+        let sidecar = match staged {
+            Ok(sidecar) => sidecar,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(error);
+            }
+        };
+        if let Err(error) = std::fs::rename(&tmp_dir, &final_dir) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(LpmError::Store(format!(
+                "failed to publish virtual-store link entry at {}: {error}",
+                final_dir.display()
+            )));
+        }
+        let renamed = std::time::Instant::now();
+        Ok(LinkEntry {
+            link_dir: final_dir,
+            freshly_populated: true,
+            sidecar: Some(sidecar),
+            timings: LinkEntryTimings {
+                total_ms: renamed.duration_since(total_start).as_millis(),
+                populate_ns: nanos_between(populate_start, renamed),
+                ..timings
+            },
+        })
     }
 
     fn populate_link_entry_inner(
@@ -5116,6 +5257,38 @@ fn wrapper_slots_match(
         }
     }
     Ok(found == expected.len())
+}
+
+/// The sidecar time of the linked-directory entry at `final_dir` when it
+/// holds the link to `directory` under `graph_key`; `None` when it doesn't.
+fn linked_directory_entry_mtime(
+    final_dir: &Path,
+    graph_key: &GraphKey,
+    graph_key_digest: &str,
+    directory: &Path,
+) -> Option<Option<std::time::SystemTime>> {
+    let package_dir = link_entry_package_dir(final_dir, graph_key);
+    if std::fs::read_link(&package_dir).ok()? != directory {
+        return None;
+    }
+    let sidecar_path = final_dir.join(LINK_META_FILENAME);
+    let meta = LinkMeta::read_from(final_dir).ok()?;
+    (meta.linked_directory && meta.graph_key_digest_hex == graph_key_digest).then(|| {
+        std::fs::symlink_metadata(&sidecar_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    })
+}
+
+/// Remove `path`, a directory tree or a single entry, without following a
+/// symlink at `path` itself.
+fn remove_path_entry_or_dir(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata) {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+    }
 }
 
 fn link_entry_package_dir(dir: &Path, key: &GraphKey) -> PathBuf {

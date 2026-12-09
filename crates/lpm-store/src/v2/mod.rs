@@ -70,9 +70,10 @@ pub use platform::PlatformTuple;
 pub use store::{
     COMPAT_ISLAND_COMPLETE_FILENAME, CompatIslandKeyEntry, DepLink, ENV_TRUST_RESTORED_STORE,
     ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, LinkEntry, LinkEntryRequest,
-    LinkEntryTimings, ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
-    ReusableObjectValidationBatch, Store, StoreV2Paths, VerifiedObjectIntegrity, compat_island_key,
-    trust_restored_store_enabled, trust_restored_store_from_env,
+    LinkEntryTimings, LinkedDirectoryEntryRequest, ObjectIntegrityPolicy, ReusableObject,
+    ReusableObjectCheckTimings, ReusableObjectValidationBatch, Store, StoreV2Paths,
+    VerifiedObjectIntegrity, compat_island_key, trust_restored_store_enabled,
+    trust_restored_store_from_env,
 };
 #[cfg(any(debug_assertions, test))]
 pub use store::{TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test};

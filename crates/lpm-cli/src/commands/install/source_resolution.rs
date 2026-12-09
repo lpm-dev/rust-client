@@ -655,28 +655,17 @@ pub(super) fn expand_local_source_install_packages(
     })
 }
 
-pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
+/// The workspace members `members` link at `project_dir`'s root, as bare
+/// packages from their folders: one per folder, under every name it is
+/// linked by, optional when only `optionalDependencies` names it.
+pub(super) fn workspace_member_root_packages(
     project_dir: &Path,
-    deps: &mut HashMap<String, String>,
-    direct_workspace_member_deps: &[WorkspaceMemberLink],
-    all_workspace_members: &[WorkspaceMemberLink],
+    members: &[WorkspaceMemberLink],
     root_optional_dependency_names: &HashSet<String>,
-    json_output: bool,
-    auto_install_peers: bool,
-) -> Result<V2WorkspaceRootPreResolveResult, LpmError> {
-    if direct_workspace_member_deps.is_empty() {
-        return Ok(V2WorkspaceRootPreResolveResult {
-            optional_registry_roots: root_optional_dependency_names.clone(),
-            ..V2WorkspaceRootPreResolveResult::default()
-        });
-    }
-
-    let dependency_names_before_expansion: HashSet<String> = deps.keys().cloned().collect();
-    let mut install_pkgs: Vec<InstallPackage> =
-        Vec::with_capacity(direct_workspace_member_deps.len());
-    let mut package_by_source: HashMap<String, usize> =
-        HashMap::with_capacity(direct_workspace_member_deps.len());
-    for member in direct_workspace_member_deps {
+) -> Result<Vec<InstallPackage>, LpmError> {
+    let mut install_pkgs: Vec<InstallPackage> = Vec::with_capacity(members.len());
+    let mut package_by_source: HashMap<String, usize> = HashMap::with_capacity(members.len());
+    for member in members {
         let source = workspace_member_source(project_dir, member.resolution_dir());
         if let Some(&index) = package_by_source.get(&source) {
             let root_link_names = install_pkgs[index].root_link_names.get_or_insert_default();
@@ -714,6 +703,31 @@ pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
         });
     }
     mark_direct_root_optionality(&mut install_pkgs, root_optional_dependency_names);
+    Ok(install_pkgs)
+}
+
+pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
+    project_dir: &Path,
+    deps: &mut HashMap<String, String>,
+    direct_workspace_member_deps: &[WorkspaceMemberLink],
+    all_workspace_members: &[WorkspaceMemberLink],
+    root_optional_dependency_names: &HashSet<String>,
+    json_output: bool,
+    auto_install_peers: bool,
+) -> Result<V2WorkspaceRootPreResolveResult, LpmError> {
+    if direct_workspace_member_deps.is_empty() {
+        return Ok(V2WorkspaceRootPreResolveResult {
+            optional_registry_roots: root_optional_dependency_names.clone(),
+            ..V2WorkspaceRootPreResolveResult::default()
+        });
+    }
+
+    let dependency_names_before_expansion: HashSet<String> = deps.keys().cloned().collect();
+    let mut install_pkgs = workspace_member_root_packages(
+        project_dir,
+        direct_workspace_member_deps,
+        root_optional_dependency_names,
+    )?;
 
     let LocalSourceExpansionResult {
         source_deps,
