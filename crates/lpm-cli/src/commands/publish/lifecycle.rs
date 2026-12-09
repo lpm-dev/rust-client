@@ -57,6 +57,13 @@ impl LifecycleCommand {
     }
 }
 
+/// How a failed publish script can be run again. Before the upload, the
+/// whole command runs again. After it the version may already be published,
+/// so nothing is suggested and the run's own warning says what to check.
+fn retry_after_failure(after_upload: bool) -> Option<&'static str> {
+    (!after_upload).then_some("the command again")
+}
+
 impl PublishLifecycle {
     pub(crate) fn load_for_publish(
         project_dir: &Path,
@@ -159,7 +166,12 @@ impl PublishLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
-        self.run_scripts(project_dir, &self.before_pack, json_output)
+        self.run_scripts(
+            project_dir,
+            &self.before_pack,
+            json_output,
+            retry_after_failure(false),
+        )
     }
 
     pub(crate) fn run_after_pack(
@@ -167,7 +179,12 @@ impl PublishLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
-        self.run_scripts(project_dir, &self.after_pack, json_output)
+        self.run_scripts(
+            project_dir,
+            &self.after_pack,
+            json_output,
+            retry_after_failure(false),
+        )
     }
 
     pub(crate) fn run_after_publish(
@@ -175,7 +192,12 @@ impl PublishLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
-        self.run_scripts(project_dir, &self.after_publish, json_output)
+        self.run_scripts(
+            project_dir,
+            &self.after_publish,
+            json_output,
+            retry_after_failure(true),
+        )
     }
 
     fn run_scripts(
@@ -183,9 +205,10 @@ impl PublishLifecycle {
         project_dir: &Path,
         scripts: &[PublishLifecycleScript],
         json_output: bool,
+        retry: Option<&str>,
     ) -> Result<(), LpmError> {
         for script in scripts {
-            self.run_script(project_dir, script, json_output)?;
+            self.run_script(project_dir, script, json_output, retry)?;
         }
         Ok(())
     }
@@ -195,6 +218,7 @@ impl PublishLifecycle {
         project_dir: &Path,
         script: &PublishLifecycleScript,
         json_output: bool,
+        retry: Option<&str>,
     ) -> Result<(), LpmError> {
         let directory = publish_common::open_tarball_source_root(project_dir)?;
         if DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?
@@ -232,6 +256,7 @@ impl PublishLifecycle {
             runtime.path(),
             runtime.path(),
             PUBLISH_LIFECYCLE_TIMEOUT,
+            retry,
         )
         .map_err(|error| {
             LpmError::Script(format!(
@@ -565,6 +590,19 @@ mod xcrun_cache_tests {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("DEVELOPER_DIR")),
             "{envs:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    #[test]
+    fn a_failed_publish_script_after_the_upload_never_says_to_run_the_command_again() {
+        assert_eq!(super::retry_after_failure(false), Some("the command again"));
+        assert_eq!(
+            super::retry_after_failure(true),
+            None,
+            "the version may already be published"
         );
     }
 }

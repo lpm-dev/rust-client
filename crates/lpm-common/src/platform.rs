@@ -356,19 +356,57 @@ pub fn macos_developer_dir(path: &Path) -> Option<std::path::PathBuf> {
     (resolved.is_dir() && is_developer_dir_shape(&resolved)).then_some(resolved)
 }
 
+/// The links `xcode-select --switch` writes, in the order Apple's tools
+/// read them.
+#[cfg(target_os = "macos")]
+const SELECTION_LINKS: [&str; 2] = ["/var/select/developer_dir", "/var/db/xcode_select_link"];
+
 /// The Apple developer directory `xcode-select` reports, resolved as
 /// [`macos_developer_dir`] does, without this process's `DEVELOPER_DIR`.
-/// It reads the selection's link each time, so a long-running process sees
-/// a switch; only a Mac with no link asks `xcode-select`, once.
 #[cfg(target_os = "macos")]
 pub fn macos_selected_developer_dir() -> Option<std::path::PathBuf> {
+    macos_system_developer_dir()
+        .as_deref()
+        .and_then(macos_developer_dir)
+}
+
+/// The developer directory Apple's tools use without `DEVELOPER_DIR`, as
+/// they find it: the first selection link whose target is a directory,
+/// otherwise what `xcode-select --print-path` reports. Apple skips a link to
+/// a moved or deleted Xcode and falls back to Xcode or the Command Line
+/// Tools at their default paths. `None` when it finds none.
+///
+/// It reads the links each time, so a long-running process sees a switch;
+/// only a Mac with no usable link asks `xcode-select`, once.
+#[cfg(target_os = "macos")]
+pub fn macos_system_developer_dir() -> Option<std::path::PathBuf> {
+    system_developer_dir(
+        SELECTION_LINKS
+            .iter()
+            .filter_map(|link| std::fs::read_link(link).ok()),
+        printed_developer_dir,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn system_developer_dir(
+    link_targets: impl IntoIterator<Item = std::path::PathBuf>,
+    printed: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    link_targets
+        .into_iter()
+        .find(|target| target.is_absolute() && target.is_dir())
+        .or_else(|| printed().filter(|directory| directory.is_dir()))
+}
+
+/// The developer directory `xcode-select --print-path` reports, asked once
+/// per process. Printing the path opens no installer.
+#[cfg(target_os = "macos")]
+fn printed_developer_dir() -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt as _;
 
-    if let Ok(selected) = std::fs::read_link("/var/db/xcode_select_link") {
-        return macos_developer_dir(&selected);
-    }
-    static UNLINKED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    UNLINKED
+    static PRINTED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PRINTED
         .get_or_init(|| {
             let output = std::process::Command::new("/usr/bin/xcode-select")
                 .arg("--print-path")
@@ -377,12 +415,8 @@ pub fn macos_selected_developer_dir() -> Option<std::path::PathBuf> {
                 .stderr(std::process::Stdio::null())
                 .output()
                 .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            macos_developer_dir(Path::new(std::ffi::OsStr::from_bytes(
-                output.stdout.trim_ascii_end(),
-            )))
+            let printed = Path::new(std::ffi::OsStr::from_bytes(output.stdout.trim_ascii_end()));
+            (output.status.success() && printed.is_absolute()).then(|| printed.to_path_buf())
         })
         .clone()
 }
@@ -655,6 +689,60 @@ mod tests {
             super::macos_developer_dir(Path::new("Xcode.app/Contents/Developer")),
             None,
             "xcrun takes only an absolute path"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_developer_directory_skips_a_link_to_a_deleted_xcode_as_apple_does() {
+        let root = tempfile::tempdir().unwrap();
+        let developer = root.path().join("Xcode.app/Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        let fallback = root.path().join("CommandLineTools");
+        std::fs::create_dir_all(&fallback).unwrap();
+        let gone = root.path().join("Moved.app/Contents/Developer");
+        let unreached = || -> Option<std::path::PathBuf> {
+            panic!("a usable selection link answers without asking xcode-select")
+        };
+
+        assert_eq!(
+            super::system_developer_dir([developer.clone()], unreached),
+            Some(developer.clone())
+        );
+        assert_eq!(
+            super::system_developer_dir([gone.clone(), developer.clone()], unreached),
+            Some(developer),
+            "a link to a missing directory is skipped for the next"
+        );
+        assert_eq!(
+            super::system_developer_dir([gone.clone()], || Some(fallback.clone())),
+            Some(fallback),
+            "with every link broken, xcode-select's fallback answers"
+        );
+        assert_eq!(
+            super::system_developer_dir([gone.clone()], || None),
+            None,
+            "with no fallback, nothing is selected"
+        );
+        assert_eq!(
+            super::system_developer_dir([gone.clone()], || Some(gone.clone())),
+            None,
+            "a printed path that doesn't exist is no developer directory"
+        );
+        assert_eq!(
+            super::system_developer_dir(
+                [std::path::PathBuf::from("Xcode.app/Contents/Developer")],
+                || { None }
+            ),
+            None,
+            "a relative link target is no selection"
+        );
+        let no_tools = root.path().join("Empty.app/Contents/Developer");
+        std::fs::create_dir_all(&no_tools).unwrap();
+        assert_eq!(
+            super::system_developer_dir([no_tools.clone()], unreached),
+            Some(no_tools),
+            "Apple uses a linked directory even when it holds no tools"
         );
     }
 

@@ -748,6 +748,48 @@ impl FailureOutput {
     }
 }
 
+/// How to run a failed build again, for what the failure says.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuildRetry<'a> {
+    /// A standalone rebuild runs the package's scripts again with
+    /// `lpm rebuild <name>`, shown as a command to paste into a shell: the
+    /// name is quoted where a shell would split or expand it, and follows
+    /// `--` where it would read as an option.
+    Rebuild(&'a str),
+    /// An install's own build runs again with the command that started it:
+    /// a failed install isn't recorded as up to date, so the next one builds
+    /// again.
+    Command,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> BuildRetry<'a> {
+    /// The retry for a failed build of `name`. Only a standalone rebuild
+    /// checks provenance against the lockfile; an install checked it while
+    /// fetching.
+    pub(super) fn after(provenance_check: super::ProvenanceCheck, name: &'a str) -> Self {
+        match provenance_check {
+            super::ProvenanceCheck::Lockfile => Self::Rebuild(name),
+            super::ProvenanceCheck::CheckedByInstall => Self::Command,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for BuildRetry<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Rebuild(name) => {
+                let quoted = shlex::try_quote(name).unwrap_or(std::borrow::Cow::Borrowed(name));
+                let separator = if name.starts_with('-') { "-- " } else { "" };
+                write!(formatter, "`lpm rebuild {separator}{quoted}`")
+            }
+            Self::Command => formatter.write_str("the command again"),
+        }
+    }
+}
+
 pub(super) fn scripts_word(count: usize) -> &'static str {
     if count == 1 { "script" } else { "scripts" }
 }
@@ -1284,6 +1326,61 @@ mod tests {
                 .map(|p| p.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["consumer-a", "consumer-b"]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod build_retry_tests {
+    use super::BuildRetry;
+    use crate::commands::rebuild::ProvenanceCheck;
+
+    #[test]
+    fn the_suggested_rebuild_command_passes_the_package_name_as_one_argument() {
+        for name in [
+            "sharp",
+            "@scope/native-probe",
+            "native probe",
+            "-probe",
+            "it's",
+        ] {
+            let command = BuildRetry::Rebuild(name).to_string();
+            let inner = command
+                .strip_prefix('`')
+                .and_then(|c| c.strip_suffix('`'))
+                .unwrap();
+            let words = shlex::split(inner).unwrap();
+            let after_rebuild = &words[2..];
+            let arguments: Vec<&str> = after_rebuild
+                .iter()
+                .map(String::as_str)
+                .skip_while(|word| *word == "--")
+                .collect();
+            assert_eq!(&words[..2], ["lpm", "rebuild"], "{command}");
+            assert_eq!(arguments, [name], "{command}");
+            assert_eq!(
+                after_rebuild.first().map(String::as_str) == Some("--"),
+                name.starts_with('-'),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            BuildRetry::Rebuild("@scope/native-probe").to_string(),
+            "`lpm rebuild @scope/native-probe`"
+        );
+    }
+
+    #[test]
+    fn a_standalone_rebuild_retries_with_lpm_rebuild_and_an_install_with_its_own_command() {
+        assert_eq!(
+            BuildRetry::after(ProvenanceCheck::Lockfile, "@scope/native-probe").to_string(),
+            "`lpm rebuild @scope/native-probe`"
+        );
+        assert_eq!(
+            BuildRetry::after(ProvenanceCheck::CheckedByInstall, "@scope/native-probe").to_string(),
+            "the command again",
+            "`lpm rebuild` can't reach a global install's package, and an install's \
+             one-run approval doesn't carry over to it"
         );
     }
 }

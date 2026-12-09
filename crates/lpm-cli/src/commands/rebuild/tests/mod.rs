@@ -3979,6 +3979,7 @@ fn publish_lifecycle_rejects_replaced_directory_before_sandbox_configuration() {
         &runtime,
         &runtime,
         std::time::Duration::from_secs(5),
+        Some("the command again"),
     );
     assert!(
         !outside.join("outside-ran").exists(),

@@ -187,7 +187,7 @@ fn a_failed_build_whose_developer_dir_names_no_tools_says_what_to_fix() {
     let home = std::env::var_os("HOME").expect("HOME for filesystem fixture");
     let fixture = Fixture::with_files(
         std::path::Path::new(&home),
-        "/usr/bin/cc -o probe probe.c",
+        "echo \"script DEVELOPER_DIR=$DEVELOPER_DIR\" && /usr/bin/cc -o probe probe.c",
         &[("probe.c", APPLE_BUILD_SOURCE)],
         serde_json::json!({"passEnv": ["DEVELOPER_DIR"]}),
     );
@@ -204,7 +204,21 @@ fn a_failed_build_whose_developer_dir_names_no_tools_says_what_to_fix() {
     );
     assert!(!output.status.success(), "{said}");
     assert!(
-        said.contains("DEVELOPER_DIR names no Xcode or Command Line Tools"),
+        said.contains(&format!(
+            "script DEVELOPER_DIR={}",
+            not_tools.path().display()
+        )),
+        "the script ran, with the approved variable, before its build failed: {said}"
+    );
+    assert!(
+        said.contains("failed: exit code 1"),
+        "the build itself failed, not the run around it: {said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "DEVELOPER_DIR, {}, names no Xcode or Command Line Tools",
+            not_tools.path().display()
+        )),
         "{said}"
     );
     assert!(said.contains(&format!("`lpm rebuild {PACKAGE}`")), "{said}");
@@ -726,6 +740,57 @@ async fn cancelled_install_preserves_manifest_and_user_files_and_retry_builds() 
     );
     assert!(package.join(".lpm-built").exists());
     assert_eq!(project.read_file("user.txt"), "preserve me");
+}
+
+/// A failed install isn't recorded as up to date, so running the same
+/// command again builds the package again, as the failure's advice says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installs_failed_build_runs_again_when_the_command_is_run_again() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE, "version": "1.0.0", "scripts": {"postinstall": "node probe.js"}
+            }),
+            &[(
+                "probe.js",
+                br#"const fs=require('fs'),p=require('path');if(!fs.existsSync(p.join(process.env.INIT_CWD,'tsconfig.json')))process.exit(4);fs.writeFileSync('built.txt','built');"#,
+            )],
+        )
+        .await;
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "retry-install", "version": "1.0.0", "dependencies": {PACKAGE: "1.0.0"}
+        })
+        .to_string(),
+    );
+    write_signed_unlock(&project, &["scripts-allow"]);
+    let args = ["install", "--policy", "allow", "--no-skills"];
+    let failed = support::lpm_with_registry(&project, &registry.url())
+        .args(args)
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(!failed.status.success(), "{said}");
+    assert!(said.contains("failed: exit code 4"), "{said}");
+    let package = project.path().join("node_modules").join(PACKAGE);
+    assert!(!package.join(".lpm-built").exists());
+
+    project.write_file("tsconfig.json", "{}");
+    let retried = support::lpm_with_registry(&project, &registry.url())
+        .args(args)
+        .output()
+        .unwrap();
+    assert_success(&retried);
+    assert_eq!(
+        std::fs::read_to_string(package.join("built.txt")).unwrap(),
+        "built"
+    );
+    assert!(package.join(".lpm-built").exists());
 }
 
 #[test]
