@@ -2615,44 +2615,182 @@ mod tests {
         );
     }
 
-    /// The Mach names inside `(global-name …)` forms of the `(define (name)
-    /// …)` block in an SBPL profile.
-    #[cfg(target_os = "macos")]
-    fn global_names_in_definition(profile: &str, name: &str) -> Vec<String> {
-        let header = format!("(define ({name})");
-        let start = profile
-            .find(&header)
-            .unwrap_or_else(|| panic!("{header} isn't defined"));
-        let block = &profile[start..];
-        let end = block[1..]
-            .find("\n(define ")
-            .map_or(block.len(), |at| at + 1);
-        let block = &block[..end];
-        let mut names = Vec::new();
-        for form in block.split("(global-name").skip(1) {
-            let form = &form[..form.find(')').expect("a closed global-name form")];
-            names.extend(form.split('"').skip(1).step_by(2).map(str::to_owned));
+    /// One SBPL form: a list, a string (plain or `#"…"`), or a symbol.
+    enum Form {
+        List(Vec<Form>),
+        Text(String),
+        Symbol(String),
+    }
+
+    /// The top-level forms of an SBPL profile, without its `;` comments.
+    fn read_forms(profile: &str) -> Vec<Form> {
+        fn read_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+            let mut text = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => text.extend(chars.next()),
+                    '"' => return text,
+                    c => text.push(c),
+                }
+            }
+            panic!("an unterminated string");
         }
-        names
+        fn read_items(
+            chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+            nested: bool,
+        ) -> Vec<Form> {
+            let mut items = Vec::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    ';' => {
+                        for c in chars.by_ref() {
+                            if c == '\n' {
+                                break;
+                            }
+                        }
+                    }
+                    '(' => items.push(Form::List(read_items(chars, true))),
+                    ')' => {
+                        assert!(nested, "an unbalanced ')'");
+                        return items;
+                    }
+                    '"' => items.push(Form::Text(read_string(chars))),
+                    '#' if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        items.push(Form::Text(read_string(chars)));
+                    }
+                    c if c.is_whitespace() => {}
+                    c => {
+                        let mut symbol = String::from(c);
+                        while let Some(&next) = chars.peek() {
+                            if next.is_whitespace() || "()\";".contains(next) {
+                                break;
+                            }
+                            symbol.push(next);
+                            chars.next();
+                        }
+                        items.push(Form::Symbol(symbol));
+                    }
+                }
+            }
+            assert!(!nested, "an unclosed '('");
+            items
+        }
+        read_items(&mut profile.chars().peekable(), false)
+    }
+
+    /// The exact Mach names and the name prefixes that `(define (definition)
+    /// …)` in `profile` grants, read from `file`.
+    fn mach_names_in_definition(
+        profile: &str,
+        file: &str,
+        definition: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        fn texts(forms: &[Form]) -> impl Iterator<Item = String> + '_ {
+            forms.iter().filter_map(|form| match form {
+                Form::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+        }
+        fn walk(forms: &[Form], exact: &mut Vec<String>, prefixes: &mut Vec<String>) {
+            for form in forms {
+                let Form::List(items) = form else { continue };
+                match items.first() {
+                    Some(Form::Symbol(head)) if head == "global-name" => {
+                        exact.extend(texts(&items[1..]));
+                    }
+                    Some(Form::Symbol(head)) if head == "global-name-prefix" => {
+                        prefixes.extend(texts(&items[1..]));
+                    }
+                    _ => walk(items, exact, prefixes),
+                }
+            }
+        }
+        let forms = read_forms(profile);
+        let body = forms
+            .iter()
+            .find_map(|form| match form {
+                Form::List(items) => match items.as_slice() {
+                    [Form::Symbol(define), Form::List(header), body @ ..]
+                        if define == "define"
+                            && matches!(header.as_slice(), [Form::Symbol(name)] if name == definition) =>
+                    {
+                        Some(body)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{file} doesn't define ({definition})"));
+        let (mut exact, mut prefixes) = (Vec::new(), Vec::new());
+        walk(body, &mut exact, &mut prefixes);
+        (exact, prefixes)
+    }
+
+    #[test]
+    fn the_profile_reader_skips_a_parenthesis_in_a_comment() {
+        let profile = "(define (net)\n  (allow mach-lookup\n    (global-name \"a\" ; a ) in a comment\n                 \"b\")))\n";
+        assert_eq!(
+            mach_names_in_definition(profile, "test.sb", "net"),
+            (vec!["a".to_owned(), "b".to_owned()], Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_reads_only_the_named_definition() {
+        let profile = "(define (net) (allow mach-lookup (global-name \"a\")))\n\
+                       (allow mach-lookup (global-name \"outside\"))\n\
+                       (define (other) (allow mach-lookup (global-name \"c\")))\n";
+        assert_eq!(
+            mach_names_in_definition(profile, "test.sb", "net"),
+            (vec!["a".to_owned()], Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_keeps_name_prefixes_apart_from_names() {
+        let profile = "(define (net) (allow mach-lookup (global-name-prefix \"com.example.\") (global-name #\"x\")))";
+        assert_eq!(
+            mach_names_in_definition(profile, "test.sb", "net"),
+            (vec!["x".to_owned()], vec!["com.example.".to_owned()])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "test.sb doesn't define (net)")]
+    fn the_profile_reader_names_the_file_and_definition_it_cannot_find() {
+        mach_names_in_definition("(define (other) (allow default))", "test.sb", "net");
     }
 
     #[test]
     #[cfg(target_os = "macos")]
     fn strict_mode_refuses_every_service_apple_grants_only_with_network_access() {
-        let system = std::fs::read_to_string("/System/Library/Sandbox/Profiles/system.sb")
-            .expect("read system.sb");
-        let app_sandbox =
-            std::fs::read_to_string("/System/Library/Sandbox/Profiles/appsandbox-common.sb")
-                .expect("read appsandbox-common.sb");
-        let apple = global_names_in_definition(&system, "system-network")
-            .into_iter()
-            .chain(global_names_in_definition(&app_sandbox, "network-client"))
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut exact = std::collections::BTreeSet::new();
+        let mut prefixes = Vec::new();
+        for (file, definition) in [
+            (
+                "/System/Library/Sandbox/Profiles/system.sb",
+                "system-network",
+            ),
+            (
+                "/System/Library/Sandbox/Profiles/appsandbox-common.sb",
+                "network-client",
+            ),
+        ] {
+            let profile = std::fs::read_to_string(file).expect("read Apple's profile");
+            let (names, name_prefixes) = mach_names_in_definition(&profile, file, definition);
+            exact.extend(names);
+            prefixes.extend(name_prefixes);
+        }
         assert!(
-            apple.contains("com.apple.dnssd.service"),
-            "the profiles no longer list the resolver; the parser needs a look: {apple:?}"
+            exact.contains("com.apple.dnssd.service"),
+            "the profiles no longer list the resolver; the reader needs a look: {exact:?}"
         );
-        let missing = apple
+        assert!(
+            prefixes.is_empty(),
+            "this macOS grants Mach name prefixes only with network access, and strict mode refuses exact names only: {prefixes:?}"
+        );
+        let missing = exact
             .iter()
             .filter(|name| !STRICT_NETWORK_SERVICES.contains(&name.as_str()))
             .collect::<Vec<_>>();
@@ -2660,6 +2798,23 @@ mod tests {
             missing.is_empty(),
             "this macOS grants these Mach services only with network access, and strict mode doesn't refuse them: {missing:?}"
         );
+    }
+
+    #[test]
+    fn strict_mode_refuses_the_fetchers_apple_does_not_gate_on_network_access() {
+        for name in [
+            "com.apple.nsurlsessiond-launchondemand",
+            "com.apple.system.opendirectoryd.api",
+            "com.apple.trustd",
+            "com.apple.trustd.agent",
+            "com.apple.geod",
+            "com.apple.Safari.SafeBrowsing.Service",
+        ] {
+            assert!(
+                NETWORK_SERVICE_REFUSAL.contains(&format!("(global-name \"{name}\")")),
+                "strict mode no longer refuses {name}"
+            );
+        }
     }
 
     #[test]

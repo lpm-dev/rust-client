@@ -22,27 +22,16 @@ use std::time::{Duration, Instant};
 const PROBE: &str = env!("CARGO_BIN_EXE_network-service-probe");
 const REQUESTED: &str = "network-service-probe: requested";
 
-const NOT_FOUND: &[u8] =
-    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-/// A response that promises more than it sends, so the download fails and
-/// the background transfer service would try again.
-const CUT_SHORT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort";
-
 /// A loopback listener that counts the connections it accepts and answers
-/// each with `response`.
+/// each with an empty HTTP 404, which completes a download and fails a proxy
+/// auto-configuration fetch.
 struct Listener {
     port: u16,
     connections: Arc<AtomicUsize>,
 }
 
 impl Listener {
-    /// Answers with an empty 404, which completes a download and fails a
-    /// proxy auto-configuration fetch.
     fn start() -> Self {
-        Self::answering(NOT_FOUND)
-    }
-
-    fn answering(response: &'static [u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the listener");
         let port = listener.local_addr().expect("listener address").port();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -52,7 +41,9 @@ impl Listener {
                 counted.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.read(&mut [0_u8; 1024]);
-                let _ = stream.write_all(response);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
         });
         Self { port, connections }
@@ -101,6 +92,13 @@ struct Ran {
     status: Option<std::process::ExitStatus>,
     stdout: String,
     stderr: String,
+}
+
+impl Ran {
+    /// Whether the program exited successfully after making its request.
+    fn completed(&self) -> bool {
+        self.status.is_some_and(|status| status.success()) && self.stdout.contains(REQUESTED)
+    }
 }
 
 impl std::fmt::Display for Ran {
@@ -168,15 +166,12 @@ fn run(mode: SandboxMode, deny_outbound_network: bool, program: &str, args: &[St
 /// Asserts that `request` reaches a listener with no sandbox and doesn't in
 /// strict mode, and that both runs made the request. `request` gets the
 /// listener and returns the program and its arguments; the program prints
-/// [`REQUESTED`] once it has asked the service.
+/// [`REQUESTED`] once it has asked the service, and exits successfully.
 fn assert_strict_mode_refuses(service: &str, request: impl Fn(&Listener) -> (String, Vec<String>)) {
     let control = Listener::start();
     let (program, args) = request(&control);
     let ran = run(SandboxMode::Disabled, false, &program, &args);
-    assert!(
-        ran.stdout.contains(REQUESTED),
-        "control: {service} wasn't asked: {ran}"
-    );
+    assert!(ran.completed(), "control: {service} wasn't asked: {ran}");
     assert!(
         control.connections_after(1, Duration::from_secs(10)) >= 1,
         "control: {service} never reached port {} without the sandbox: {ran}",
@@ -187,8 +182,8 @@ fn assert_strict_mode_refuses(service: &str, request: impl Fn(&Listener) -> (Str
     let (program, args) = request(&strict);
     let ran = run(SandboxMode::Enforce, true, &program, &args);
     assert!(
-        ran.stdout.contains(REQUESTED),
-        "strict mode never made the request through {service}, so the test can't tell a refusal: {ran}"
+        ran.completed(),
+        "the strict-mode run didn't finish after asking {service}, so the test can't tell a refusal: {ran}"
     );
     assert_eq!(
         strict.connections_after(1, Duration::from_secs(3)),
@@ -257,34 +252,100 @@ fn strict_log_only_lets_a_service_request_through() {
     let listener = Listener::start();
     let (program, args) = probe("background-download", &listener);
     let ran = run(SandboxMode::LogOnly, true, &program, &args);
-    assert!(
-        ran.stdout.contains(REQUESTED),
-        "log-only never made the request: {ran}"
-    );
+    assert!(ran.completed(), "log-only never made the request: {ran}");
     assert!(
         listener.connections_after(1, Duration::from_secs(10)) >= 1,
         "log-only refused a background transfer instead of reporting it: {ran}"
     );
 }
 
+/// A loopback listener that answers with headers and part of the body, then
+/// holds each connection open until the client closes it.
+struct HeldListener {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+}
+
+impl HeldListener {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let (counted, held) = (Arc::clone(&accepted), Arc::clone(&open));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                held.fetch_add(1, Ordering::SeqCst);
+                let held = Arc::clone(&held);
+                std::thread::spawn(move || {
+                    let mut buffer = [0_u8; 1024];
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                    let _ = stream.read(&mut buffer);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npart");
+                    while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+                    held.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            port,
+            accepted,
+            open,
+        }
+    }
+}
+
 #[test]
-fn the_probe_leaves_no_background_transfer_running_after_it_exits() {
-    let listener = Listener::answering(CUT_SHORT);
-    let (program, args) = probe("background-download", &listener);
-    let ran = run(SandboxMode::Disabled, false, &program, &args);
-    assert!(
-        ran.stdout.contains(REQUESTED),
-        "the probe never asked: {ran}"
+fn the_probe_cancels_its_background_transfer_before_it_exits() {
+    let listener = HeldListener::start();
+    let url = format!("http://127.0.0.1:{}/probe", listener.port);
+    let ran = run(
+        SandboxMode::Disabled,
+        false,
+        PROBE,
+        &["background-download".to_owned(), url],
     );
-    let at_exit = listener.connections.load(Ordering::SeqCst);
+    assert!(ran.completed(), "the probe never asked: {ran}");
+    let accepted = listener.accepted.load(Ordering::SeqCst);
     assert!(
-        at_exit >= 1,
+        accepted >= 1,
         "control: the transfer never reached the listener: {ran}"
     );
-    std::thread::sleep(Duration::from_secs(5));
+    // The transfer is held open well inside its 30-second resource timeout,
+    // so only the probe's cancellation closes it.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while listener.open.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(
-        listener.connections.load(Ordering::SeqCst),
-        at_exit,
-        "the background transfer service kept retrying after the probe exited"
+        listener.open.load(Ordering::SeqCst),
+        0,
+        "the background transfer was still open after the probe exited"
     );
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        listener.accepted.load(Ordering::SeqCst),
+        accepted,
+        "the background transfer service tried again after the probe exited"
+    );
+}
+
+#[test]
+#[should_panic(expected = "the strict-mode run didn't finish")]
+fn a_strict_run_that_fails_after_asking_does_not_count_as_a_refusal() {
+    let calls = std::cell::Cell::new(0_u32);
+    assert_strict_mode_refuses("a probe that fails", |listener| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            probe("background-download", listener)
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), format!("echo '{REQUESTED}'; exit 1")],
+            )
+        }
+    });
 }

@@ -5,8 +5,9 @@
 //!
 //! Modes:
 //! - `background-download <url>`: a background `NSURLSession` download, run
-//!   by `nsurlsessiond`. The session gives up after five seconds and is
-//!   cancelled before the probe exits, so nothing retries later.
+//!   by `nsurlsessiond`. The probe cancels the session before it exits, and
+//!   the transfer gives up after 30 seconds should the probe die first, so
+//!   nothing lingers.
 //! - `proxy-autoconfig <url>`: a proxy auto-configuration script fetched and
 //!   run by `cfnetworkagent` (`CFNetworkExecuteProxyAutoConfigurationURL`).
 //!
@@ -55,7 +56,7 @@ mod macos {
     type CfRef = *const c_void;
 
     const SECONDS: f64 = 3.0;
-    const RESOURCE_TIMEOUT_SECONDS: f64 = 5.0;
+    const RESOURCE_TIMEOUT_SECONDS: f64 = 30.0;
     const CANCEL_DELIVERY_SECONDS: f64 = 1.0;
     const UTF8: u32 = 0x0800_0100;
 
