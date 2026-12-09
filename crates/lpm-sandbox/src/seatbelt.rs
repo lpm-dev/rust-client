@@ -2709,6 +2709,11 @@ mod tests {
                         chars.next();
                         items.push(Form::Text(read_string(chars)));
                     }
+                    '#' if chars.peek() == Some(&'\\') => {
+                        chars.next();
+                        let literal = chars.next().expect("a character after #\\");
+                        items.push(Form::Symbol(format!("#\\{literal}")));
+                    }
                     c if c.is_whitespace() => {}
                     c => {
                         let mut symbol = String::from(c);
@@ -3055,6 +3060,16 @@ mod tests {
         granted.names.sort();
         granted.other.sort();
         granted
+    }
+
+    #[test]
+    fn the_profile_reader_reads_character_literals_as_one_token() {
+        let profile = "(define (chars) (string-index \"a\" #\\\" #\\( #\\) #\\;))\n\
+                       (define (net) (allow mach-lookup (global-name \"kept\")))";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(&["kept"], &[])
+        );
     }
 
     #[test]

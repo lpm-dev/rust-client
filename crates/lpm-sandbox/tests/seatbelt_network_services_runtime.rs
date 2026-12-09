@@ -115,7 +115,8 @@ impl std::fmt::Display for Ran {
     }
 }
 
-/// Runs `program args` under `mode`, ending it after fifteen seconds at most.
+/// Runs `program args` under `mode`, ending it after thirty seconds at most,
+/// well past the probe's own eight-second wait even on a loaded runner.
 fn run(mode: SandboxMode, deny_outbound_network: bool, program: &str, args: &[String]) -> Ran {
     let tmp = tempfile::tempdir().expect("script tmpdir");
     let options = SandboxOptions {
@@ -144,7 +145,7 @@ fn run(mode: SandboxMode, deny_outbound_network: bool, program: &str, args: &[St
         let _ = stderr.read_to_string(&mut text);
         text
     });
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll the child") {
             break Some(status);

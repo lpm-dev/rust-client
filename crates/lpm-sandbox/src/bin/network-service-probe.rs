@@ -180,6 +180,7 @@ mod macos {
                     identifier.as_ptr().cast(),
                 ),
             );
+            assert!(!configuration.is_null(), "no background configuration");
             send_seconds_void(
                 configuration,
                 "setTimeoutIntervalForResource:",
@@ -190,7 +191,9 @@ mod macos {
                 "sessionWithConfiguration:",
                 configuration,
             );
+            assert!(!session.is_null(), "no background session");
             let task = send_object(session, "downloadTaskWithURL:", url);
+            assert!(!task.is_null(), "no download task");
             send_void(task, "resume");
             requested();
             let deadline =
@@ -200,11 +203,14 @@ mod macos {
             {
                 run_for(0.05);
             }
-            if send_integer(task, "state") != TASK_COMPLETED {
+            let running = send_integer(task, "state") != TASK_COMPLETED;
+            if running {
                 println!("network-service-probe: transfer running at cancel");
             }
             send_void(session, "invalidateAndCancel");
-            run_for(CANCEL_DELIVERY_SECONDS);
+            if running {
+                run_for(CANCEL_DELIVERY_SECONDS);
+            }
         }
     }
 
