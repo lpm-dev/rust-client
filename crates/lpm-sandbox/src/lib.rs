@@ -224,10 +224,20 @@ mod windows_command_line;
 pub mod config;
 
 /// The command that shows, as they happen, the accesses a log-only
-/// (`--sandbox-log`) run reports on macOS. macOS may not keep these reports
-/// for `log show`, so it runs in another terminal while the scripts do.
+/// (`--sandbox-log`) run reports on macOS, started in another terminal
+/// before the run: recent macOS versions don't keep these reports for
+/// `log show`. It names `/usr/bin/log` because zsh, the default shell, has a
+/// `log` builtin of its own.
 pub const MACOS_SANDBOX_REPORT_STREAM: &str =
-    "log stream --style compact --predicate 'senderImagePath CONTAINS \"Sandbox\"'";
+    "/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS \"Sandbox\"'";
+
+#[cfg(test)]
+mod report_stream_tests {
+    #[test]
+    fn the_report_command_runs_macoss_log_tool_rather_than_zshs_builtin() {
+        assert!(super::MACOS_SANDBOX_REPORT_STREAM.starts_with("/usr/bin/log "));
+    }
+}
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
 
 /// Inputs the sandbox backend needs to render its containment profile

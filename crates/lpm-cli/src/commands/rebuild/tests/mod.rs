@@ -644,6 +644,21 @@ fn lifecycle_environment_keeps_xcruns_cache_in_the_scripts_temporary_directory()
     assert_eq!(caches, [std::ffi::OsStr::new("/scratch/tmp/xcrun_db")]);
 }
 
+#[test]
+fn the_sandbox_log_warning_says_to_start_the_report_stream_before_the_run() {
+    let warning = super::sandbox_log_warning();
+    let warning: &str = warning.as_ref();
+    assert!(
+        warning.contains(lpm_sandbox::MACOS_SANDBOX_REPORT_STREAM),
+        "{warning}"
+    );
+    assert!(warning.contains("before the run"), "{warning}");
+    assert!(
+        !warning.contains("only while"),
+        "older macOS versions keep the reports for `log show`: {warning}"
+    );
+}
+
 // ── build_sanitized_env tests ────────────────────────────────
 
 #[test]
