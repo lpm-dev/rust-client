@@ -190,6 +190,14 @@ pub(crate) fn render_profile_with_toolchain(
         let quoted = quoted_path(&canonical, "dependency read directory")?;
         push_subpath_rule(&mut out, &quoted);
     }
+    let canon_source_dirs = spec
+        .source_read_dirs
+        .iter()
+        .map(|path| canonicalize_or_passthrough(path, "source read directory"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for path in &canon_source_dirs {
+        push_subpath_rule(&mut out, &quoted_path(path, "source read directory")?);
+    }
     if build_cache_isolation {
         push_subpath_rule(&mut out, &home_node_gyp);
     } else {
@@ -267,6 +275,9 @@ pub(crate) fn render_profile_with_toolchain(
     // Specific approved files override these denials; full reads authorize the project.
     if !spec.read_project_full {
         render_secret_denies(&mut out, &canon_project_dir)?;
+    }
+    for path in &canon_source_dirs {
+        render_secret_denies(&mut out, path)?;
     }
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
@@ -1757,6 +1768,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1963,6 +1975,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: folders
                 .iter()
@@ -2394,6 +2407,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: folders
                 .iter()
@@ -4339,6 +4353,36 @@ mod tests {
             deny_idx > allow_idx,
             "deny block must follow the broad allow for last-match-wins to fire:\n{p}"
         );
+    }
+
+    /// A folder a script reads as source, such as a workspace member a
+    /// published package depends on, is readable in every mode, and its
+    /// secret files are refused as the project's are, even when the
+    /// project itself is fully readable.
+    #[test]
+    fn a_source_folder_is_readable_with_its_secret_files_refused() {
+        for (isolation, read_project_full) in [(false, false), (true, false), (false, true)] {
+            let mut s = spec();
+            s.read_project_full = read_project_full;
+            s.source_read_dirs = vec![PathBuf::from("/home/u/ws/packages/shared")];
+            let p = render_profile_with_isolation(&s, false, isolation).unwrap();
+            let reads = &p[p.find("(allow file-read*\n").unwrap()..];
+            let reads = &reads[..reads.find("\n)\n").unwrap()];
+            assert!(
+                reads.contains(r#"(subpath "/home/u/ws/packages/shared")"#),
+                "isolation {isolation}, full {read_project_full}: {p}"
+            );
+            let denies = &p[p.find("(deny file-read*\n").unwrap()..];
+            for denied in [
+                r#"(literal "/home/u/ws/packages/shared/.env")"#,
+                r#"(literal "/home/u/ws/packages/shared/.npmrc")"#,
+            ] {
+                assert!(
+                    denies.contains(denied),
+                    "isolation {isolation}, full {read_project_full}: {denied} missing: {p}"
+                );
+            }
+        }
     }
 
     /// `.env` is the canonical dotenv file; lifecycle scripts have no

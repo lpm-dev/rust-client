@@ -1968,22 +1968,31 @@ async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
 
 /// A workspace member's publish lifecycle scripts read what the member is
 /// built from: the workspace root's manifest and configuration, the
-/// dependencies the root installs, and the members it depends on, with
-/// theirs. The rest of the workspace stays out of reach.
+/// dependencies and tools the root installs, and the members it depends on,
+/// with theirs, wherever the member's dependency slot links them. Those
+/// members' secret files, and the rest of the workspace, stay out of reach.
 #[cfg(unix)]
 #[tokio::test]
 async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_member_builds_from() {
     let mock = MockRegistry::start().await;
-    for (name, body) in [
-        ("root-tool", "module.exports = 'root tool';\n"),
-        ("member-dep", "module.exports = 'member dep';\n"),
-    ] {
-        let tarball = make_tarball_from_pkg_json(
-            serde_json::json!({"name": name, "version": "1.0.0", "main": "index.js"}),
-            &[("index.js", body.as_bytes())],
-        );
-        mock.with_package(name, "1.0.0", &tarball).await;
-    }
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "root-tool",
+            "version": "1.0.0",
+            "main": "index.js",
+            "bin": {"root-bin": "./bin.js"}
+        }),
+        &[
+            ("index.js", b"module.exports = 'root tool';\n" as &[u8]),
+            ("bin.js", b"#!/usr/bin/env node\n" as &[u8]),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({"name": "member-dep", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 'member dep';\n" as &[u8])],
+    )
+    .await;
     let workspace = TempProject::empty(
         &serde_json::json!({
             "name": "publish-workspace",
@@ -2010,6 +2019,26 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
         "packages/shared/index.js",
         "module.exports = require('member-dep');\n",
     );
+    // Linux masks a secret file with an empty one; macOS and Windows refuse
+    // it. Either way the script never sees the value.
+    workspace.write_file("packages/shared/.env", "SHARED_TOKEN=not-for-lib\n");
+    workspace.write_file(
+        "packages/published/package.json",
+        &serde_json::json!({
+            "name": "published-member",
+            "version": "1.0.0",
+            "publishConfig": {"directory": "dist"}
+        })
+        .to_string(),
+    );
+    workspace.write_file(
+        "packages/published/dist/package.json",
+        r#"{"name":"published-member","version":"1.0.0","main":"index.js"}"#,
+    );
+    workspace.write_file(
+        "packages/published/dist/index.js",
+        "module.exports = 'published';\n",
+    );
     workspace.write_file(
         "packages/unrelated/package.json",
         r#"{"name":"unrelated-member","version":"1.0.0"}"#,
@@ -2022,7 +2051,10 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
             "version": "1.0.0",
             "main": "index.js",
             "license": "MIT",
-            "dependencies": {"shared-member": "workspace:*"},
+            "dependencies": {
+                "shared-member": "workspace:*",
+                "published-member": "workspace:*"
+            },
             "scripts": {"prepack": "node build.js"}
         })
         .to_string(),
@@ -2031,6 +2063,7 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
     workspace.write_file(
         "packages/lib/build.js",
         "const fs = require('fs');\n\
+         const { execSync } = require('child_process');\n\
          const attempt = (label, read) => {\n\
            try { read(); fs.appendFileSync('reads.log', 'read ' + label + '\\n'); }\n\
            catch (error) { fs.appendFileSync('reads.log', 'refused ' + label + '\\n'); }\n\
@@ -2038,7 +2071,13 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
          attempt('root manifest', () => fs.readFileSync('../../package.json'));\n\
          attempt('root tsconfig', () => fs.readFileSync('../../tsconfig.base.json'));\n\
          attempt('root dependency', () => require('root-tool'));\n\
+         attempt('root tool by name', () => execSync('root-bin', { stdio: 'ignore' }));\n\
          attempt('linked member', () => require('shared-member'));\n\
+         attempt('published member', () => require('published-member'));\n\
+         attempt('linked member secret', () => {\n\
+           const secret = fs.readFileSync(require.resolve('shared-member').replace(/index\\.js$/, '.env'), 'utf8');\n\
+           if (!secret.includes('SHARED_TOKEN')) throw new Error('masked');\n\
+         });\n\
          attempt('root notes', () => fs.readFileSync('../../notes.txt'));\n\
          attempt('unlinked member', () => fs.readFileSync('../unrelated/notes.txt'));\n\
          attempt('stray link', () => fs.readFileSync('node_modules/stray-link/notes.txt'));\n",
@@ -2053,7 +2092,6 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
         String::from_utf8_lossy(&install.stdout),
         String::from_utf8_lossy(&install.stderr),
     );
-
     // A link to a folder that is no member grants nothing.
     std::os::unix::fs::symlink(
         "../../../private",
@@ -2062,15 +2100,30 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
             .join("packages/lib/node_modules/stray-link"),
     )
     .unwrap();
+
     // Members are copied into LPM's store; a member linked to its source
-    // folder must read the same.
-    let shared_link = workspace
+    // folder, from the member's own `node_modules` or only from the root's,
+    // as the hoisted layout links them, must read the same.
+    let member_link = workspace
         .path()
         .join("packages/lib/node_modules/shared-member");
-    for layout in ["copied member", "linked member source"] {
-        if layout == "linked member source" {
-            std::fs::remove_file(&shared_link).unwrap();
-            std::os::unix::fs::symlink("../../shared", &shared_link).unwrap();
+    let root_link = workspace.path().join("node_modules/shared-member");
+    for layout in [
+        "copied member",
+        "member linked to source",
+        "member linked at the root",
+    ] {
+        match layout {
+            "member linked to source" => {
+                std::fs::remove_file(&member_link).unwrap();
+                std::os::unix::fs::symlink("../../shared", &member_link).unwrap();
+            }
+            "member linked at the root" => {
+                std::fs::remove_file(&member_link).unwrap();
+                let _ = std::fs::remove_file(&root_link);
+                std::os::unix::fs::symlink("../packages/shared", &root_link).unwrap();
+            }
+            _ => {}
         }
         let reads_log = workspace.path().join("packages/lib/reads.log");
         let _ = std::fs::remove_file(&reads_log);
@@ -2092,7 +2145,10 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
             "read root manifest\n\
              read root tsconfig\n\
              read root dependency\n\
+             read root tool by name\n\
              read linked member\n\
+             read published member\n\
+             refused linked member secret\n\
              refused root notes\n\
              refused unlinked member\n\
              refused stray link\n",
@@ -2101,6 +2157,60 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
             String::from_utf8_lossy(&output.stderr),
         );
     }
+}
+
+/// A workspace root's `node_modules` that links out of the workspace grants
+/// a member's publish scripts nothing there.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_lifecycle_scripts_in_a_workspace_member_never_follow_the_roots_links_out_of_it() {
+    let mock = MockRegistry::start().await;
+    let outside = tempfile::tempdir().expect("a folder outside the workspace");
+    std::fs::write(outside.path().join("secret.txt"), "outside the workspace").unwrap();
+    let workspace = TempProject::empty(
+        r#"{"name":"publish-workspace","private":true,"workspaces":["packages/*"]}"#,
+    );
+    std::os::unix::fs::symlink(outside.path(), workspace.path().join("node_modules")).unwrap();
+    workspace.write_file(
+        "packages/lib/package.json",
+        &serde_json::json!({
+            "name": "lib-member",
+            "version": "1.0.0",
+            "main": "index.js",
+            "license": "MIT",
+            "scripts": {"prepack": "node read.js"}
+        })
+        .to_string(),
+    );
+    workspace.write_file("packages/lib/index.js", "module.exports = {};\n");
+    workspace.write_file(
+        "packages/lib/read.js",
+        "const fs = require('fs');\n\
+         try { fs.readFileSync('../../node_modules/secret.txt'); fs.writeFileSync('reads.log', 'read\\n'); }\n\
+         catch (error) { fs.writeFileSync('reads.log', 'refused\\n'); }\n",
+    );
+
+    let output = lpm_with_registry(&workspace, &mock.url())
+        .current_dir(workspace.path().join("packages/lib"))
+        .args([
+            "publish",
+            "--dry-run",
+            "--yes",
+            "--token",
+            "test-token-123",
+            "--npm",
+        ])
+        .output()
+        .expect("publish the member");
+
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("packages/lib/reads.log"))
+            .unwrap_or_default(),
+        "refused\n",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[tokio::test]

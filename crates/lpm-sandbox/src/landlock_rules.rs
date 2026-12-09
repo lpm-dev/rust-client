@@ -135,6 +135,7 @@ pub(crate) fn describe_rules_with_isolation(
     rules.extend(
         spec.dependency_read_dirs
             .iter()
+            .chain(&spec.source_read_dirs)
             .cloned()
             .map(|path| (path, RuleAccess::Read)),
     );
@@ -221,6 +222,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -571,6 +573,19 @@ mod tests {
         // trailing-order-dependent layers can rely on the invariant.
         let last = rules.last().unwrap();
         assert_eq!(last.0.as_os_str(), "/home/u/.cache/ms-playwright");
+    }
+
+    #[test]
+    fn a_source_folder_is_readable_with_and_without_build_cache_isolation() {
+        let mut s = spec();
+        s.source_read_dirs = vec![PathBuf::from("/home/u/ws/packages/shared")];
+        for isolation in [false, true] {
+            let rules = describe_rules_with_isolation(&s, isolation);
+            assert!(
+                contains_rule(&rules, "/home/u/ws/packages/shared", RuleAccess::Read),
+                "isolation {isolation}: {rules:?}"
+            );
+        }
     }
 
     #[test]

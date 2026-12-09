@@ -15,7 +15,7 @@ mod upload_lpm;
 mod version_data;
 mod wait;
 
-pub(crate) use lifecycle::{PublishLifecycle, manifest_before_scripts};
+pub(crate) use lifecycle::{PublishLifecycle, PublishReadCache, manifest_before_scripts};
 pub(crate) use npm_artifact::prepare_npm_target_artifact;
 pub use orchestrator::run;
 pub(crate) use orchestrator::{

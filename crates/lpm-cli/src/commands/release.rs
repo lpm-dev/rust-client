@@ -483,6 +483,7 @@ async fn plan_release_publish_under_workspace_lock(
     }
     let mut lifecycles = HashMap::with_capacity(publish_order.len());
     let mut has_lifecycle = false;
+    let read_cache = Arc::new(publish::PublishReadCache::default());
     for index in &publish_order {
         let member_path = &workspace.members[*index].path;
         let directory = initial_root.open_member(member_path)?;
@@ -502,6 +503,7 @@ async fn plan_release_publish_under_workspace_lock(
             options.yes,
             options.ignore_scripts,
             json_output,
+            &read_cache,
         )?
         .map(Arc::new);
         if let Some(lifecycle) = &lifecycle {

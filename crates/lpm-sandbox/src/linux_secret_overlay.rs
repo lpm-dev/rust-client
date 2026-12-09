@@ -195,6 +195,21 @@ pub(crate) fn enumerate_project_secrets(
     Ok(out)
 }
 
+/// The secret files in each of `source_dirs`, found as
+/// [`enumerate_project_secrets`] finds a project's: a folder read as source
+/// keeps its secrets from scripts as the project does.
+pub(crate) fn enumerate_source_secrets(
+    source_dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>, SecretOverlayBuildError> {
+    let mut out = Vec::new();
+    for source_dir in source_dirs {
+        out.extend(enumerate_project_secrets(source_dir, &[])?);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Enumerates only the project secret files that fall under at least one
 /// path in `readable_roots`. Avoids scanning project subtrees that the
 /// sandbox already withholds at the LSM layer.
@@ -496,21 +511,21 @@ impl SecretOverlaySpec {
         spec: &crate::SandboxSpec,
         readable: &[(PathBuf, crate::landlock_rules::RuleAccess)],
     ) -> Result<Option<Self>, SecretOverlayBuildError> {
-        if spec.read_project_full {
-            return Ok(None);
+        let mut paths = enumerate_source_secrets(&spec.source_read_dirs)?;
+        if !spec.read_project_full {
+            // A listing rule shows names, never contents, so the secrets below
+            // one need no mask.
+            let readable_roots: Vec<&Path> = readable
+                .iter()
+                .filter(|(_, access)| *access != crate::landlock_rules::RuleAccess::List)
+                .map(|(root, _)| root.as_path())
+                .collect();
+            paths.extend(enumerate_project_secrets_within_roots(
+                &spec.project_dir,
+                &spec.secret_read_allow,
+                &readable_roots,
+            )?);
         }
-        // A listing rule shows names, never contents, so the secrets below
-        // one need no mask.
-        let readable_roots: Vec<&Path> = readable
-            .iter()
-            .filter(|(_, access)| *access != crate::landlock_rules::RuleAccess::List)
-            .map(|(root, _)| root.as_path())
-            .collect();
-        let paths = enumerate_project_secrets_within_roots(
-            &spec.project_dir,
-            &spec.secret_read_allow,
-            &readable_roots,
-        )?;
         Self::from_paths(paths)
     }
 
@@ -758,6 +773,27 @@ mod tests {
 
     fn enumerate(project_dir: &Path, allow_list: &[PathBuf]) -> Vec<PathBuf> {
         enumerate_project_secrets(project_dir, allow_list).expect("enumerate project secrets")
+    }
+
+    #[test]
+    fn each_source_folders_secret_files_are_found_as_a_projects_are() {
+        let first = with_project(|root| {
+            fs::write(root.join(".env"), "TOKEN=1").unwrap();
+            fs::write(root.join("index.js"), "").unwrap();
+        });
+        let second = with_project(|root| {
+            fs::create_dir(root.join("config")).unwrap();
+            fs::write(root.join("config/server.pem"), "").unwrap();
+            fs::write(root.join("README.md"), "").unwrap();
+        });
+        let source_dirs = [first.path().to_path_buf(), second.path().to_path_buf()];
+
+        let mut expected = vec![
+            first.path().join(".env"),
+            second.path().join("config/server.pem"),
+        ];
+        expected.sort();
+        assert_eq!(enumerate_source_secrets(&source_dirs).unwrap(), expected);
     }
 
     #[test]
@@ -1466,6 +1502,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
