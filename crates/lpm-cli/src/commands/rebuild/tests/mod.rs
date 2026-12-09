@@ -622,6 +622,29 @@ fn lifecycle_environment_disables_nested_install_scripts_over_inherited_values()
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_environment_keeps_xcruns_cache_in_the_scripts_temporary_directory() {
+    let mut parent = super::sandbox_env::ChildEnvironment::new();
+    parent.insert("PATH".into(), "/usr/bin".into());
+    parent.insert("xcrun_db".into(), "/Users/someone/shared_xcrun_db".into());
+    let envs = super::script_execution::build_lifecycle_environment(
+        &parent,
+        Path::new("/project"),
+        Path::new("/scratch/tmp"),
+        None,
+        true,
+        None,
+        None,
+    );
+    let caches: Vec<&std::ffi::OsStr> = envs
+        .iter()
+        .filter(|(name, _)| name == "xcrun_db")
+        .map(|(_, value)| value.as_os_str())
+        .collect();
+    assert_eq!(caches, [std::ffi::OsStr::new("/scratch/tmp/xcrun_db")]);
+}
+
 // ── build_sanitized_env tests ────────────────────────────────
 
 #[test]

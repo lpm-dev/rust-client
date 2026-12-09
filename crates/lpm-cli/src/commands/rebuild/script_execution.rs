@@ -13,6 +13,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// `options` for a lifecycle script whose environment is `env`, with the
+/// Apple developer directory its build tools use when the caller named none.
+fn lifecycle_sandbox_options<'a>(
+    options: &lpm_sandbox::SandboxOptions,
+    env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> lpm_sandbox::SandboxOptions {
+    let mut options = options.clone();
+    #[cfg(target_os = "macos")]
+    if options.apple_developer_dir.is_none() {
+        let developer_dir = env
+            .into_iter()
+            .find(|(name, _)| *name == "DEVELOPER_DIR")
+            .map(|(_, value)| value);
+        options.apple_developer_dir = lifecycle_developer_dir(developer_dir);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = env;
+    options
+}
+
+/// The Apple developer directory a lifecycle script's build tools use: its
+/// approved `DEVELOPER_DIR` when that names one, otherwise the system's
+/// selection. Its sandbox grants that directory, so `/usr/bin/cc`, `make` and
+/// `python3` work with Xcode selected as well as with the Command Line Tools.
+#[cfg(target_os = "macos")]
+fn lifecycle_developer_dir(developer_dir: Option<&OsStr>) -> Option<PathBuf> {
+    match developer_dir {
+        Some(value) => lpm_common::platform::macos_developer_dir(Path::new(value)),
+        None => lpm_common::platform::macos_selected_developer_dir().map(Path::to_path_buf),
+    }
+}
+
 /// Prebuilt per-package sandbox and base environment reused across `preinstall`,
 /// `install`, and `postinstall` phases of the same package.
 pub(super) struct PreparedPackageScripts {
@@ -78,7 +110,13 @@ impl PreparedPackageScripts {
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
-        let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
+        let options = lifecycle_sandbox_options(
+            sandbox_options,
+            base_envs
+                .iter()
+                .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+        );
+        let sandbox = new_for_platform_with_options(spec, sandbox_mode, options)
             .map_err(|e| format!("sandbox init failed: {e}"))?;
         Ok(Self {
             sandbox,
@@ -243,6 +281,13 @@ const NO_CURRENT_DIRECTORY_SEARCH: (&str, &str) = ("NoDefaultCurrentDirectoryInE
 ///
 /// npm's own `node-gyp`, when offered, follows every command a package
 /// supplies and precedes the caller's entries, as npm orders it.
+/// Where `xcrun` caches the tools it has looked up. Its default, in the
+/// user's temporary directory, is shared with the user's own builds, so a
+/// script keeps its cache in its own temporary directory: a script could
+/// otherwise point the user's next `cc` at a program of its own. Without a
+/// cache it asks Xcode's `xcodebuild` again for every tool it runs.
+const XCRUN_CACHE: &str = "xcrun_db";
+
 pub(super) fn build_lifecycle_environment(
     env: &super::sandbox_env::ChildEnvironment,
     project_dir: &Path,
@@ -289,6 +334,7 @@ pub(super) fn build_lifecycle_environment(
                     && !k.eq_ignore_ascii_case("TMPDIR")
                     && !k.eq_ignore_ascii_case("TMP")
                     && !k.eq_ignore_ascii_case("TEMP")
+                    && k.as_os_str() != XCRUN_CACHE
                     && !NESTED_INSTALL_SCRIPT_GUARD
                         .iter()
                         .any(|(name, _)| k.eq_ignore_ascii_case(name))
@@ -317,6 +363,9 @@ pub(super) fn build_lifecycle_environment(
     envs.push(("TMPDIR".into(), tmp.to_owned()));
     envs.push(("TMP".into(), tmp.to_owned()));
     envs.push(("TEMP".into(), tmp.to_owned()));
+    if cfg!(target_os = "macos") {
+        envs.push((XCRUN_CACHE.into(), tmpdir.join("xcrun_db").into_os_string()));
+    }
     envs.extend(
         NESTED_INSTALL_SCRIPT_GUARD
             .iter()
@@ -451,7 +500,12 @@ pub(super) fn spawn_lifecycle_child(
     // visible behavior change midway through an install, which is
     // exactly the inconsistency the shared `sandbox_options` value
     // exists to prevent.
-    let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
+    let options = lifecycle_sandbox_options(
+        sandbox_options,
+        envs.iter()
+            .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+    );
+    let sandbox = new_for_platform_with_options(spec, sandbox_mode, options)
         .map_err(|e| format!("sandbox init failed: {e}"))?;
 
     if let Some(directory) = retained_directory {
@@ -1125,5 +1179,61 @@ mod output_by_reading_tests {
         copy_sanitized_output_by_reading(std::io::repeat(b'x'), &mut copied, &finished);
 
         assert_eq!(copied.len(), 1024 * 1024);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod lifecycle_developer_dir_tests {
+    use super::lifecycle_sandbox_options;
+    use std::ffi::OsStr;
+
+    fn options_with(env: &[(&str, &OsStr)]) -> lpm_sandbox::SandboxOptions {
+        lifecycle_sandbox_options(
+            &lpm_sandbox::SandboxOptions::default(),
+            env.iter().map(|(name, value)| (OsStr::new(name), *value)),
+        )
+    }
+
+    #[test]
+    fn a_script_gets_the_selected_developer_directory_without_its_own() {
+        assert_eq!(
+            options_with(&[("PATH", OsStr::new("/usr/bin"))])
+                .apple_developer_dir
+                .as_deref(),
+            lpm_common::platform::macos_selected_developer_dir()
+        );
+    }
+
+    #[test]
+    fn a_scripts_approved_developer_dir_names_the_directory_it_gets() {
+        let root = tempfile::tempdir().unwrap();
+        let developer = root.path().join("Xcode-beta.app/Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        assert_eq!(
+            options_with(&[(
+                "DEVELOPER_DIR",
+                root.path().join("Xcode-beta.app").as_os_str()
+            )])
+            .apple_developer_dir,
+            Some(developer.canonicalize().unwrap())
+        );
+        assert_eq!(
+            options_with(&[("DEVELOPER_DIR", root.path().as_os_str())]).apple_developer_dir,
+            None,
+            "a DEVELOPER_DIR naming no developer directory grants nothing"
+        );
+    }
+
+    #[test]
+    fn a_callers_developer_directory_is_kept() {
+        let chosen = std::path::PathBuf::from("/Library/Developer/CommandLineTools");
+        let options = lpm_sandbox::SandboxOptions {
+            apple_developer_dir: Some(chosen.clone()),
+            ..lpm_sandbox::SandboxOptions::default()
+        };
+        assert_eq!(
+            lifecycle_sandbox_options(&options, std::iter::empty()).apple_developer_dir,
+            Some(chosen)
+        );
     }
 }

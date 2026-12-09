@@ -206,14 +206,15 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("  (subpath \"/sbin\")\n");
     out.push_str("  (subpath \"/System\")\n");
     out.push_str("  (subpath \"/Library/Developer/CommandLineTools\")\n");
+    // `xcrun` asks Xcode's `xcodebuild` where a tool is, which loads
+    // frameworks and plug-ins from across the bundle.
     if let Some(path) = &developer_dir {
-        let quoted = quoted_path(path, "apple_developer_dir")?;
+        let readable = match xcode_bundle(path) {
+            Some(bundle) => bundle,
+            None => path,
+        };
+        let quoted = quoted_path(readable, "apple_developer_dir")?;
         push_subpath_rule(&mut out, &quoted);
-        if path.ends_with("Contents/Developer") {
-            let frameworks = path.parent().unwrap().join("SharedFrameworks");
-            let quoted = quoted_path(&frameworks, "Apple shared frameworks")?;
-            push_subpath_rule(&mut out, &quoted);
-        }
     }
     out.push_str("  (subpath \"/Library/Preferences\")\n");
     // Apple Silicon Homebrew binaries resolve from /opt/homebrew/bin
@@ -377,13 +378,17 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("  (literal \"/usr/bin/shortcuts\")\n");
     out.push_str("  (subpath \"/Applications\")\n");
     out.push_str(")\n");
+    // `/usr/bin` forwards `cc`, `make`, `python3` and `git` to the selected
+    // developer directory. Xcode's sits under `/Applications`, refused above,
+    // so its developer directory is allowed back; the rest of the bundle
+    // stays refused.
     if let Some(path) = &developer_dir {
-        let compilers = if path.ends_with("Contents/Developer") {
-            path.join("Toolchains")
+        let tools = if xcode_bundle(path).is_some() {
+            path.clone()
         } else {
             path.join("usr/bin")
         };
-        let quoted = quoted_path(&compilers, "Apple compiler directory")?;
+        let quoted = quoted_path(&tools, "Apple developer tools directory")?;
         out.push_str("(allow process-exec (subpath ");
         out.push_str(&quoted);
         out.push_str("))\n");
@@ -429,6 +434,15 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str(BUNDLED_XPC_SERVICE_REFUSAL);
 
     Ok(out)
+}
+
+/// The Xcode bundle a developer directory belongs to, when it is Xcode's
+/// `Contents/Developer` rather than the Command Line Tools.
+fn xcode_bundle(developer_dir: &Path) -> Option<&Path> {
+    developer_dir
+        .ends_with("Contents/Developer")
+        .then(|| developer_dir.parent().and_then(Path::parent))
+        .flatten()
 }
 
 /// The Unix-socket connects a script may make when the network is allowed.
@@ -595,7 +609,9 @@ const CODE_LAUNCHING_SERVICE_REFUSAL: &str = concat!(
     "  (global-name \"com.apple.siriactionsd\")\n",
     "  (global-name \"com.apple.siriactionsd.xpc\")\n",
     // The installer daemons, which run a package's scripts and write its
-    // payload as root:
+    // payload as root, and the one that offers to install the Command Line
+    // Tools when a developer tool is missing:
+    "  (global-name \"com.apple.dt.CommandLineTools.installondemand\")\n",
     "  (global-name \"com.apple.installd\")\n",
     "  (global-name \"com.apple.installd.user\")\n",
     "  (global-name \"com.apple.package-script-service\")\n",
@@ -3601,16 +3617,20 @@ mod tests {
     }
 
     #[test]
-    fn selected_xcode_compilers_do_not_enable_unrelated_app_execution() {
+    fn a_selected_xcode_runs_from_its_developer_directory_and_no_other_app() {
         let selected = Path::new("/Applications/Selected Xcode.app/Contents/Developer");
         let profile = render_profile_with_toolchain(&spec(), true, true, Some(selected)).unwrap();
-        let exception = "(allow process-exec (subpath \"/Applications/Selected Xcode.app/Contents/Developer/Toolchains\"))";
-        assert!(profile.contains(exception));
+        let exception = "(allow process-exec (subpath \"/Applications/Selected Xcode.app/Contents/Developer\"))";
+        let exec_allows: Vec<&str> = profile
+            .lines()
+            .filter(|line| line.starts_with("(allow process-exec"))
+            .collect();
+        assert_eq!(exec_allows, [exception], "{profile}");
         assert!(profile.find("(deny process-exec").unwrap() < profile.find(exception).unwrap());
+        let reads = profile.split("(allow file-read*\n").nth(1).unwrap();
         assert!(
-            profile.contains(
-                "(subpath \"/Applications/Selected Xcode.app/Contents/SharedFrameworks\")"
-            )
+            reads.contains("(subpath \"/Applications/Selected Xcode.app\")"),
+            "xcodebuild reads frameworks and plug-ins across the bundle: {profile}"
         );
         assert!(!profile.contains("(allow network"));
         let writes = profile

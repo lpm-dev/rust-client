@@ -12,9 +12,9 @@
 //! libc (a glibc-built lpm running on Alpine would otherwise mis-detect).
 //! The probe result is cached in a process-local `OnceLock`.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::OnceLock;
 
 /// Serialize Keychain calls while legacy Security.framework probes may
@@ -322,6 +322,53 @@ pub fn translated_by_rosetta() -> bool {
     })
 }
 
+/// `path` resolved as an Apple developer directory: an Xcode bundle's
+/// `Contents/Developer`, given that or the bundle itself, or the Command
+/// Line Tools. `None` for anything else, or a path that doesn't resolve.
+#[cfg(target_os = "macos")]
+pub fn macos_developer_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let path = if path.extension().is_some_and(|extension| extension == "app") {
+        path.join("Contents/Developer").canonicalize()
+    } else {
+        path.canonicalize()
+    }
+    .ok()?;
+    let in_xcode = path.ends_with("Contents/Developer")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::extension)
+            .is_some_and(|extension| extension == "app");
+    (in_xcode || path == Path::new("/Library/Developer/CommandLineTools")).then_some(path)
+}
+
+/// The Apple developer directory `xcode-select` reports, resolved as
+/// [`macos_developer_dir`] does. Read once per process, without this
+/// process's `DEVELOPER_DIR`, so it names the system's selection.
+#[cfg(target_os = "macos")]
+pub fn macos_selected_developer_dir() -> Option<&'static Path> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    static SELECTED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    SELECTED
+        .get_or_init(|| {
+            let output = std::process::Command::new("/usr/bin/xcode-select")
+                .arg("--print-path")
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            macos_developer_dir(Path::new(std::ffi::OsStr::from_bytes(
+                output.stdout.trim_ascii_end(),
+            )))
+        })
+        .as_deref()
+}
+
 /// Whether Rosetta translates this process. Only macOS has Rosetta.
 #[cfg(not(target_os = "macos"))]
 pub fn translated_by_rosetta() -> bool {
@@ -420,6 +467,32 @@ fn has_glibc_loader() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_developer_directory_is_an_xcode_bundles_or_the_command_line_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let developer = root.path().join("Xcode-beta.app/Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        let resolved = developer.canonicalize().unwrap();
+        assert_eq!(
+            super::macos_developer_dir(&developer),
+            Some(resolved.clone())
+        );
+        assert_eq!(
+            super::macos_developer_dir(&root.path().join("Xcode-beta.app")),
+            Some(resolved),
+            "an Xcode bundle names its developer directory"
+        );
+        let impostor = root.path().join("tools/Contents/Developer");
+        std::fs::create_dir_all(&impostor).unwrap();
+        assert_eq!(super::macos_developer_dir(&impostor), None);
+        assert_eq!(super::macos_developer_dir(root.path()), None);
+        assert_eq!(
+            super::macos_developer_dir(&root.path().join("Missing.app")),
+            None
+        );
+    }
+
     use super::*;
 
     #[cfg(target_os = "macos")]

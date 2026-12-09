@@ -666,7 +666,7 @@ mod tests {
 
     /// The services that run, install or record code for their caller,
     /// pinned apart from the rule's own list.
-    const CODE_LAUNCHING_SERVICES: [&str; 28] = [
+    const CODE_LAUNCHING_SERVICES: [&str; 29] = [
         "com.apple.backgroundtaskmanagement",
         "com.apple.backgroundtaskmanagement.agent",
         "com.apple.backgroundtaskmanagement.registrar",
@@ -688,6 +688,7 @@ mod tests {
         "com.apple.siri.VoiceShortcuts.xpc",
         "com.apple.siriactionsd",
         "com.apple.siriactionsd.xpc",
+        "com.apple.dt.CommandLineTools.installondemand",
         "com.apple.installd",
         "com.apple.installd.user",
         "com.apple.package-script-service",

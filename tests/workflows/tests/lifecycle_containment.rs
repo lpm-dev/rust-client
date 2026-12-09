@@ -32,6 +32,16 @@ impl Fixture {
         script: &str,
         capabilities: serde_json::Value,
     ) -> Self {
+        Self::with_files(parent, postinstall, &[("probe.js", script)], capabilities)
+    }
+
+    /// A package whose postinstall runs `postinstall`, shipping `files`.
+    fn with_files(
+        parent: &std::path::Path,
+        postinstall: &str,
+        files: &[(&str, &str)],
+        capabilities: serde_json::Value,
+    ) -> Self {
         let project = TempProject::empty_in(
             parent,
             &serde_json::json!({
@@ -62,7 +72,9 @@ impl Fixture {
             )
             .unwrap();
             std::fs::write(path.join(".integrity"), "sha512-fixture-skip-verify").unwrap();
-            std::fs::write(path.join("probe.js"), script).unwrap();
+            for (name, contents) in files {
+                std::fs::write(path.join(name), contents).unwrap();
+            }
         }
         let mut state: serde_json::Value =
             serde_json::from_str(&project.read_file(".lpm/build-state.json")).unwrap();
@@ -98,6 +110,51 @@ fn assert_success(output: &Output) {
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Builds with the tools `/usr/bin` forwards to the selected Apple developer
+/// directory, as node-gyp does: `make`, `cc` and `python3`.
+#[cfg(target_os = "macos")]
+const APPLE_BUILD_MAKEFILE: &str = "result.json: probe.c\n\
+\tpython3 -c 'import sys'\n\
+\tcc -o probe probe.c\n\
+\t./probe > result.json\n";
+
+#[cfg(target_os = "macos")]
+const APPLE_BUILD_SOURCE: &str =
+    "#include <stdio.h>\nint main(void) { puts(\"{\\\"built\\\":true}\"); return 0; }\n";
+
+/// On macOS, `/usr/bin/cc`, `make` and `python3` run the selected developer
+/// directory's tools, Xcode's or the Command Line Tools'.
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_scripts_build_with_the_selected_apple_developer_directory() {
+    let selected = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .unwrap();
+    if !selected.status.success() {
+        eprintln!("skipping: no Apple developer directory is selected");
+        return;
+    }
+    let home = std::env::var_os("HOME").expect("HOME for filesystem fixture");
+    let fixture = Fixture::with_files(
+        std::path::Path::new(&home),
+        "make -f build.mk",
+        &[
+            ("build.mk", APPLE_BUILD_MAKEFILE),
+            ("probe.c", APPLE_BUILD_SOURCE),
+        ],
+        serde_json::json!({}),
+    );
+    let output = lpm(&fixture.project).arg("rebuild").output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        fixture.result()["built"],
+        true,
+        "built with {}",
+        String::from_utf8_lossy(&selected.stdout).trim()
     );
 }
 
