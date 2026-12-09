@@ -388,6 +388,48 @@ fn validate_workspace_package_identity(name: &str, version: &str) -> Result<(), 
     })
 }
 
+/// The registry version specs the workspace's packages declare, which the
+/// resolver prefers for a peer an install adds (see
+/// [`lpm_resolver::RootDependencies::with_workspace_specs`]); built once per
+/// workspace an install runs in. `catalog:` specs are resolved; `workspace:`,
+/// local, git and aliased specs are left out. `None` outside a workspace.
+pub(super) fn workspace_dependency_specs(
+    project_dir: &Path,
+) -> Option<Arc<lpm_resolver::WorkspaceSpecs>> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir).ok()??;
+    Some(crate::workspace_discovery_cache::workspace_specs(
+        project_dir,
+        || {
+            let mut seen = HashSet::new();
+            lpm_resolver::WorkspaceSpecs::from_specs(
+                linkable_workspace_packages(&workspace)
+                    .flat_map(|(package, _)| {
+                        package
+                            .dependencies
+                            .iter()
+                            .chain(&package.dev_dependencies)
+                            .chain(&package.optional_dependencies)
+                    })
+                    .filter(|(name, raw)| seen.insert((name.as_str(), raw.as_str())))
+                    .filter_map(|(name, raw)| {
+                        let spec = lpm_workspace::resolve_catalog_reference(
+                            name,
+                            raw,
+                            &workspace.root_package.catalogs,
+                        )
+                        .ok()?
+                        .unwrap_or(raw);
+                        matches!(
+                            lpm_resolver::Specifier::parse(spec),
+                            Ok(lpm_resolver::Specifier::SemverRange(_))
+                        )
+                        .then_some((name.as_str(), spec))
+                    }),
+            )
+        },
+    ))
+}
+
 fn linkable_workspace_packages(
     workspace: &lpm_workspace::Workspace,
 ) -> impl Iterator<Item = (&lpm_workspace::PackageJson, &Path)> {

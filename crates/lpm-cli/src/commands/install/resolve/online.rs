@@ -440,11 +440,18 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             }) => reused_cache,
                             _ => None,
                         };
+                        let workspace_specs = if auto_install_peers {
+                            workspace_dependency_specs(project_dir)
+                        } else {
+                            None
+                        };
                         let resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
                                 optional_registry_roots,
-                            );
+                            )
+                            .with_workspace_specs(workspace_specs)
+                            .with_undeclared_names(promoted_workspace_registry_roots.clone());
 
                         let (resolve_res, initial_batch_ms_measured): (
                             Result<lpm_resolver::ResolveResult, LpmError>,
@@ -994,11 +1001,16 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     dedupe_install_packages_by_identity(&mut packages)?;
 
+    let declared_dependencies = super::super::manifest_install_deps(pkg);
     let workspace_root_peer_providers_fingerprint =
         workspace_resolution::reconcile_root_peer_providers(
             project_dir,
             &mut packages,
-            &mut peer_warnings,
+            workspace_resolution::MemberPeerIssues {
+                warnings: &mut peer_warnings,
+                conflicts: &mut peer_conflicts,
+                declared: &declared_dependencies,
+            },
             &v2_workspace_root_pre_resolve.install_pkgs,
             omit_policy,
             root_optional_dependency_names,
@@ -1008,7 +1020,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     workspace_resolution::reconcile_ambient_peer_roots(
         &mut packages,
         &mut ambient_peer_installs_for_lockfile,
-        &super::super::manifest_install_deps(pkg),
+        &declared_dependencies,
     )?;
     // Only retain an unfiltered snapshot when a downstream stage needs rows
     // that platform, optional, dev, or engine filtering may drop.

@@ -42,6 +42,7 @@ struct CanonicalPathState {
 #[derive(Default)]
 pub(crate) struct WorkspaceFreshnessCache {
     snapshot: Mutex<Option<Arc<WorkspaceFreshnessSnapshot>>>,
+    workspace_specs: Mutex<Option<Arc<lpm_resolver::WorkspaceSpecs>>>,
     canonical_paths: Mutex<CanonicalPathState>,
     #[cfg(test)]
     canonicalize_calls: std::sync::atomic::AtomicUsize,
@@ -51,6 +52,10 @@ impl WorkspaceFreshnessCache {
     pub(crate) fn invalidate(&self) {
         *self
             .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .workspace_specs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mut state = self
@@ -215,6 +220,27 @@ pub(crate) fn workspace_freshness_snapshot(
     }
     match ACTIVE_WORKSPACE.try_with(|context| Arc::clone(&context.freshness_cache)) {
         Ok(cache) => cache.get_or_init(build),
+        Err(_) => Arc::new(build()),
+    }
+}
+
+/// The registry version specs of the workspace `start_dir` is in, built
+/// once per scoped workspace and again after [`WorkspaceFreshnessCache::invalidate`].
+pub(crate) fn workspace_specs(
+    start_dir: &Path,
+    build: impl FnOnce() -> lpm_resolver::WorkspaceSpecs,
+) -> Arc<lpm_resolver::WorkspaceSpecs> {
+    if active_workspace(start_dir).is_none() {
+        return Arc::new(build());
+    }
+    match ACTIVE_WORKSPACE.try_with(|context| Arc::clone(&context.freshness_cache)) {
+        Ok(cache) => Arc::clone(
+            cache
+                .workspace_specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| Arc::new(build())),
+        ),
         Err(_) => Arc::new(build()),
     }
 }

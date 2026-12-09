@@ -1099,10 +1099,19 @@ pub(super) fn finish_resolution() {
     }
 }
 
+/// A member's unmet peers and what its own manifest declares, which root
+/// provider reconciliation resolves.
+pub(super) struct MemberPeerIssues<'a> {
+    pub(super) warnings: &'a mut Vec<PeerWarning>,
+    pub(super) conflicts: &'a mut Vec<lpm_resolver::PeerConflictReport>,
+    /// The member's own manifest dependencies, by local name.
+    pub(super) declared: &'a HashMap<String, String>,
+}
+
 pub(super) async fn reconcile_root_peer_providers(
     project_dir: &Path,
     packages: &mut Vec<InstallPackage>,
-    peer_warnings: &mut Vec<PeerWarning>,
+    issues: MemberPeerIssues<'_>,
     ephemeral_workspace_packages: &[InstallPackage],
     omit_policy: InstallOmitPolicy,
     root_optional_dependency_names: &HashSet<String>,
@@ -1124,7 +1133,7 @@ pub(super) async fn reconcile_root_peer_providers(
         let Some(snapshot) = task.coordinator.wait_for_root_providers().await? else {
             return Ok(None);
         };
-        let used_root_provider = snapshot.reconcile(project_dir, packages, peer_warnings);
+        let used_root_provider = snapshot.reconcile(project_dir, packages, issues);
         return Ok(used_root_provider.then(|| snapshot.fingerprint.to_string()));
     }
 
@@ -1143,7 +1152,7 @@ pub(super) async fn reconcile_root_peer_providers(
         return Ok(None);
     }
     let snapshot = task.coordinator.wait().await?;
-    let used_root_provider = snapshot.reconcile(project_dir, packages, peer_warnings);
+    let used_root_provider = snapshot.reconcile(project_dir, packages, issues);
     Ok(used_root_provider.then(|| snapshot.fingerprint.to_string()))
 }
 
@@ -1303,6 +1312,40 @@ struct LocalProviderFingerprint {
     manifest: Vec<u8>,
 }
 
+/// Whether the peer `warning` names is bound to the member's own declaration
+/// of it: that copy, even out of range, stays the only one rather than the
+/// root's being imported beside it. An auto-installed peer is linked under its
+/// name too, but no manifest declares it.
+fn bound_to_own_declaration(
+    packages: &[InstallPackage],
+    consumer: &InstallPackage,
+    warning: &PeerWarning,
+    declared: &HashMap<String, String>,
+) -> bool {
+    if !declared.contains_key(&warning.peer) {
+        return false;
+    }
+    let linked_as_the_peer = |package: &InstallPackage| {
+        package
+            .root_link_names
+            .as_ref()
+            .is_some_and(|names| names.contains(&warning.peer))
+    };
+    match consumer.peer_targets.get(&warning.peer) {
+        Some(target) => packages
+            .iter()
+            .any(|package| package.instance_id == Some(*target) && linked_as_the_peer(package)),
+        None => warning.resolved_version.as_ref().is_some_and(|version| {
+            packages.iter().any(|package| {
+                package.is_direct
+                    && package.name == warning.target
+                    && package.version == *version
+                    && linked_as_the_peer(package)
+            })
+        }),
+    }
+}
+
 struct RootProviderSnapshot {
     root_dir: PathBuf,
     packages: Arc<[InstallPackage]>,
@@ -1444,13 +1487,29 @@ impl RootProviderSnapshot {
         &self,
         project_dir: &Path,
         packages: &mut Vec<InstallPackage>,
-        warnings: &mut Vec<PeerWarning>,
+        issues: MemberPeerIssues<'_>,
     ) -> bool {
+        let MemberPeerIssues {
+            warnings,
+            conflicts,
+            declared,
+        } = issues;
         let mut remaining = Vec::with_capacity(warnings.len());
         let mut used_root_provider = false;
         for warning in warnings.drain(..) {
-            if self.reconcile_warning(project_dir, packages, &warning) {
+            if self.reconcile_warning(project_dir, packages, &warning, declared) {
                 used_root_provider = true;
+                // The consumer now has a provider in range, so a conflict
+                // naming it is settled too.
+                for conflict in conflicts
+                    .iter_mut()
+                    .filter(|conflict| conflict.canonical == warning.target)
+                {
+                    conflict.unsatisfied_consumers.retain(|(consumer, range)| {
+                        *consumer != warning.package || *range != warning.required_range
+                    });
+                }
+                conflicts.retain(|conflict| !conflict.unsatisfied_consumers.is_empty());
             } else {
                 remaining.push(warning);
             }
@@ -1464,6 +1523,7 @@ impl RootProviderSnapshot {
         project_dir: &Path,
         packages: &mut Vec<InstallPackage>,
         warning: &PeerWarning,
+        declared: &HashMap<String, String>,
     ) -> bool {
         super::ensure_install_package_instance_ids(packages);
         let Ok(range) = lpm_resolver::NpmRange::parse(&warning.required_range) else {
@@ -1494,6 +1554,9 @@ impl RootProviderSnapshot {
             return false;
         };
         if consumer_indices.next().is_some() {
+            return false;
+        }
+        if bound_to_own_declaration(packages, &packages[consumer_index], warning, declared) {
             return false;
         }
 
@@ -2448,7 +2511,15 @@ mod tests {
             resolved_version: None,
         }];
 
-        assert!(snapshot.reconcile(&project_dir, &mut packages, &mut warnings));
+        assert!(snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
         assert!(warnings.is_empty());
         let imported_provider = packages
             .iter()
@@ -2531,7 +2602,15 @@ mod tests {
             resolved_version: None,
         }];
 
-        assert!(snapshot.reconcile(&project_dir, &mut packages, &mut warnings));
+        assert!(snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
 
         let children = packages
             .iter()
@@ -2796,7 +2875,15 @@ mod tests {
             resolved_version: None,
         }];
 
-        assert!(snapshot.reconcile(&project_dir, &mut packages, &mut warnings));
+        assert!(snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
 
         let imported_children = packages
             .iter()
@@ -2846,7 +2933,15 @@ mod tests {
             resolved_version: None,
         }];
 
-        assert!(snapshot.reconcile(&project_dir, &mut packages, &mut warnings));
+        assert!(snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
 
         let peers = packages
             .iter()
@@ -2900,7 +2995,15 @@ mod tests {
             resolved_version: None,
         }];
 
-        assert!(!snapshot.reconcile(&project_dir, &mut packages, &mut warnings));
+        assert!(!snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
         assert_eq!(warnings.len(), 1);
         assert_eq!(packages.len(), 2);
         assert!(packages.iter().all(|package| package.peers.is_empty()));

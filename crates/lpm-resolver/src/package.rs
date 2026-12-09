@@ -343,6 +343,30 @@ impl CanonicalKey {
         }
     }
 
+    /// Whether `name`, a dependency name, names this package: the same test as
+    /// `*self == CanonicalKey::from_dep_name(name)`, without allocating.
+    #[inline]
+    pub(crate) fn is_named(&self, name: &str) -> bool {
+        match self {
+            CanonicalKey::Root => false,
+            CanonicalKey::Lpm {
+                owner,
+                name: package,
+            } => name
+                .strip_prefix("@lpm.dev/")
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(declared_owner, declared_name)| {
+                    declared_owner == owner && declared_name == package
+                }),
+            CanonicalKey::Npm { name: package } => {
+                package == name
+                    && !name
+                        .strip_prefix("@lpm.dev/")
+                        .is_some_and(|rest| rest.contains('.'))
+            }
+        }
+    }
+
     /// Compare two canonical keys by their `Display` representation without allocating.
     #[inline]
     pub(crate) fn cmp_display(&self, other: &Self) -> std::cmp::Ordering {
@@ -459,6 +483,31 @@ mod tests {
         let npm = ResolverPackage::npm("acme");
         let lpm = ResolverPackage::lpm("acme", "acme");
         assert_ne!(CanonicalKey::from(&npm), CanonicalKey::from(&lpm));
+    }
+
+    #[test]
+    fn canonical_key_is_named_exactly_when_the_name_parses_to_it() {
+        let names = [
+            "react",
+            "@types/node",
+            "@lpm.dev/neo.highlight",
+            "@lpm.dev/neo.other",
+            "@lpm.dev/other.highlight",
+            "@lpm.dev/nodot",
+            "neo.highlight",
+            "",
+        ];
+        for key_name in names {
+            let key = CanonicalKey::from_dep_name(key_name);
+            for name in names {
+                assert_eq!(
+                    key.is_named(name),
+                    key == CanonicalKey::from_dep_name(name),
+                    "{key:?} named {name:?}"
+                );
+            }
+        }
+        assert!(!CanonicalKey::Root.is_named("<root>"));
     }
 
     #[test]

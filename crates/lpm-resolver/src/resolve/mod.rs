@@ -30,10 +30,11 @@ pub use peers::{
     CompiledPeerRules, PeerWarning, check_unmet_peers, validate_allowed_versions_range,
     validate_allowed_versions_selector,
 };
+pub(crate) use types::UnionDeclarations;
 #[allow(unused_imports)]
 pub use types::{
     PeerStageTiming, ResolveResult, ResolvedPackage, RootDependencies, RootResolution,
-    SelectedPackageEvent, StageTiming, WorkspaceUnionStageTiming,
+    SelectedPackageEvent, StageTiming, WorkspaceSpecs, WorkspaceUnionStageTiming,
 };
 
 mod prelude {

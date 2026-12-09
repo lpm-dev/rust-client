@@ -1892,7 +1892,7 @@ fn member_package_version(project: &TempProject, member: &str, name: &str) -> St
 }
 
 #[tokio::test]
-async fn recursive_install_preserves_importer_local_peer_contexts_in_parallel() {
+async fn parallel_recursive_installs_reuse_the_workspace_peer_version_on_every_attempt() {
     let mock = MockRegistry::start().await;
     mount_peer_sensitive_workspace_packages(&mock).await;
 
@@ -1916,12 +1916,29 @@ async fn recursive_install_preserves_importer_local_peer_contexts_in_parallel() 
         &without_runtime_output,
         "standalone install without a direct peer runtime should succeed",
     );
-
     let expected_with_runtime = member_package_graph(&standalone_with_runtime, "");
-    let expected_without_runtime = member_package_graph(&standalone_without_runtime, "");
-    assert_ne!(
-        expected_with_runtime, expected_without_runtime,
-        "the fixture must produce distinct independent importer graphs",
+    assert_eq!(
+        member_package_version(&standalone_without_runtime, "", "peer-runtime"),
+        "2.0.0",
+        "outside a workspace the missing peer is installed at its newest version",
+    );
+
+    let member_only = peer_sensitive_workspace_project();
+    let member_only_output = lpm_with_registry(&member_only, &mock.url())
+        .current_dir(member_only.path().join("packages/without-runtime"))
+        .arg("install")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run the member's own install");
+    assert_install_succeeded(
+        &member_only_output,
+        "the member's own install should succeed",
+    );
+    let expected_without_runtime = member_package_graph(&member_only, "packages/without-runtime");
+    assert_eq!(
+        member_package_version(&member_only, "packages/without-runtime", "peer-runtime"),
+        "1.0.0",
+        "the member's own install reuses the version the other member declares",
     );
 
     for attempt in 1..=3 {
@@ -1943,18 +1960,95 @@ async fn recursive_install_preserves_importer_local_peer_contexts_in_parallel() 
             "attempt {attempt} changed the importer graph that declares peer-runtime directly",
         );
         assert_eq!(
+            member_package_version(&recursive, "packages/without-runtime", "peer-runtime"),
+            "1.0.0",
+            "attempt {attempt}: the missing peer reuses the version the other member declares",
+        );
+        assert_eq!(
             member_package_graph(&recursive, "packages/without-runtime"),
             expected_without_runtime,
-            "attempt {attempt} leaked another importer's direct peer into the peer-autoinstall graph",
+            "attempt {attempt}: the recursive graph differs from the member's own install",
         );
     }
+}
+
+/// `split-low` and `split-high` peer on `split-runtime` at `<1.8.0` and
+/// `>=1.5.0`; another member declares `split-runtime@1.0.0`. The
+/// workspace-wide resolution binds each to a version of its own, and the
+/// member with both needs `1.7.0`, which takes an expansion pass.
+async fn mount_split_peer_workspace_packages(mock: &MockRegistry) {
+    let runtime = mock
+        .mount_package_manifest_routes(
+            "split-runtime",
+            "1.9.0",
+            &[
+                (
+                    "1.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("split-runtime", "1.0.0")),
+                ),
+                (
+                    "1.7.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("split-runtime", "1.7.0")),
+                ),
+                (
+                    "1.9.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("split-runtime", "1.9.0")),
+                ),
+            ],
+        )
+        .await;
+    mock.with_batch_metadata(vec![runtime]).await;
+    for (name, range) in [("split-low", "<1.8.0"), ("split-high", ">=1.5.0")] {
+        mock.with_manifest_package(
+            serde_json::json!({
+                "name": name,
+                "version": "1.0.0",
+                "peerDependencies": { "split-runtime": range }
+            }),
+            &[],
+        )
+        .await;
+    }
+}
+
+fn split_peer_workspace_project() -> TempProject {
+    let project = TempProject::empty(
+        r#"{
+  "name": "split-peer-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/pinned/package.json",
+        r#"{
+  "name": "@fixture/pinned",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "split-runtime": "1.0.0" }
+}"#,
+    );
+    project.write_file(
+        "packages/split/package.json",
+        r#"{
+  "name": "@fixture/split",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "split-low": "1.0.0", "split-high": "1.0.0" }
+}"#,
+    );
+    project
 }
 
 #[tokio::test]
 async fn recursive_json_timing_reports_workspace_union_expansion_and_fallback_counts() {
     let mock = MockRegistry::start().await;
-    mount_peer_sensitive_workspace_packages(&mock).await;
-    let project = peer_sensitive_workspace_project();
+    mount_split_peer_workspace_packages(&mock).await;
+    let project = split_peer_workspace_project();
 
     let output = lpm_with_registry(&project, &mock.url())
         .arg("install")
@@ -1974,6 +2068,11 @@ async fn recursive_json_timing_reports_workspace_union_expansion_and_fallback_co
     insta::assert_json_snapshot!(
         "recursive_workspace_union_timing",
         report["timing"]["workspace_union"]
+    );
+    assert_eq!(
+        member_package_version(&project, "packages/split", "split-runtime"),
+        "1.7.0",
+        "the expansion pass added the one version both peers accept",
     );
 }
 

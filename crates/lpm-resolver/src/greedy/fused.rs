@@ -13,7 +13,10 @@ use super::manifest::{
     read_stale_seed_view, reads_public_npm, registry_fetch_error, stale_seed_dependencies,
     try_fetch_exact_metadata_for_resolver,
 };
-use super::peer::{drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from};
+use super::peer::{
+    declared_roots, drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from,
+    root_provides_peer,
+};
 use super::prelude::*;
 use super::state::{PendingRootConstraints, ResolveState, selected_package_cardinality};
 use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version};
@@ -3207,15 +3210,19 @@ async fn hydrate_partial_worker_peer_cache(
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
-    peer_requirements: &[PeerRequirement],
+    state: &ResolveState,
     trace_metadata_fetches: bool,
 ) -> Result<u64, ResolveError> {
-    if peer_requirements.is_empty() {
+    if state.peer_requirements.is_empty() {
         return Ok(0);
     }
 
+    let declared = declared_roots(state);
     let mut grouped: AHashMap<CanonicalKey, Vec<&PeerRequirement>> = AHashMap::new();
-    for req in peer_requirements {
+    for req in &state.peer_requirements {
+        if root_provides_peer(state, Some(&declared), req) {
+            continue;
+        }
         grouped.entry(req.canonical.clone()).or_default().push(req);
     }
     let mut canonicals: Vec<CanonicalKey> = grouped.keys().cloned().collect();
@@ -4752,7 +4759,7 @@ pub(super) async fn resolve_fused_pass(
                     &route_table,
                     &shared_cache,
                     &policy,
-                    &state.peer_requirements,
+                    &state,
                     trace_metadata_fetches,
                 )
                 .await?;
@@ -4766,15 +4773,28 @@ pub(super) async fn resolve_fused_pass(
                 AHashMap<CanonicalKey, Result<Arc<CachedPackageInfo>, ResolveError>>;
             let prefetched_peer_results: Arc<parking_lot::Mutex<PrefetchedPeerMap>> =
                 Arc::new(parking_lot::Mutex::new(AHashMap::new()));
+            // A tag a workspace spec names picks a workspace version, so it
+            // needs current tags as much as a peer range naming one.
+            let workspace_names_a_tag = |canonical: &CanonicalKey| {
+                state
+                    .workspace_specs
+                    .as_deref()
+                    .and_then(|specs| specs.ranges(canonical))
+                    .is_some_and(|ranges| ranges.iter().any(|range| range.dist_tag().is_some()))
+            };
             let peers_named_by_tag: Arc<AHashSet<CanonicalKey>> = Arc::new(
                 state
                     .peer_requirements
                     .iter()
-                    .filter(|requirement| requirement.range.dist_tag().is_some())
+                    .filter(|requirement| {
+                        requirement.range.dist_tag().is_some()
+                            || workspace_names_a_tag(&requirement.canonical)
+                    })
                     .map(|requirement| requirement.canonical.clone())
                     .collect(),
             );
             if !state.peer_requirements.is_empty() {
+                let declared = declared_roots(&state);
                 let mut missing_peer_canonicals: Vec<CanonicalKey> = Vec::new();
                 let mut seen_peers: AHashSet<&CanonicalKey> = AHashSet::new();
                 for req in &state.peer_requirements {
@@ -4782,14 +4802,15 @@ pub(super) async fn resolve_fused_pass(
                         && state
                             .overrides
                             .may_match_package(&req.canonical.to_string());
-                    let needs_dist_tag = req.range.dist_tag().is_some();
+                    let needs_dist_tag = peers_named_by_tag.contains(&req.canonical);
                     let needs_install = auto_install_peers
                         && !req.optional
                         && !state.resolved.get(&req.canonical).is_some_and(|nodes| {
                             nodes
                                 .iter()
                                 .any(|(version, _)| req.range.satisfies(version))
-                        });
+                        })
+                        && !root_provides_peer(&state, Some(&declared), req);
                     if !(needs_override || needs_dist_tag || needs_install) {
                         continue;
                     }

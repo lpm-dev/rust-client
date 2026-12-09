@@ -1016,10 +1016,16 @@ async fn compute_parity_if_requested(
                 "LPM_NPM_FANOUT",
                 default_fusion_npm_fanout(false, 0),
             );
+            let workspace_specs = if auto_install_peers {
+                workspace_dependency_specs(project_dir)
+            } else {
+                None
+            };
             let root_dependencies = lpm_resolver::RootDependencies::with_optional_names(
                 deps.clone(),
                 optional_registry_roots.clone(),
-            );
+            )
+            .with_workspace_specs(workspace_specs);
             let resolve_result =
                 lpm_resolver::resolve_greedy_fused_with_cache_options_and_policy_roots(
                     Arc::clone(&client),
