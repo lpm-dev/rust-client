@@ -87,15 +87,7 @@ impl Lockfile {
     pub fn read_project_view_with_path(
         project_dir: &Path,
     ) -> Result<ProjectLockfileView, LockfileError> {
-        let project_root = if project_dir.join(LOCKFILE_NAME).exists() {
-            project_dir
-        } else {
-            project_dir
-                .ancestors()
-                .find(|ancestor| ancestor.join("package.json").is_file())
-                .unwrap_or(project_dir)
-        };
-        let selected = read_project_document(project_root)?;
+        let selected = read_project_document(project_view_root(project_dir))?;
         let lockfile = if selected.importer == "." {
             Lockfile::root_importer_from_shared(selected.lockfile.0)?
         } else {
@@ -112,6 +104,23 @@ impl Lockfile {
     /// workspace root projection when invoked from a workspace member.
     pub fn read_project_view(project_dir: &Path) -> Result<Self, LockfileError> {
         Self::read_project_view_with_path(project_dir).map(|view| view.lockfile)
+    }
+
+    /// [`Self::read_project_view`] without a workspace member's package rows,
+    /// for callers that read only its importer metadata and root records.
+    pub fn read_project_metadata_view(project_dir: &Path) -> Result<Self, LockfileError> {
+        let selected = read_project_document(project_view_root(project_dir))?;
+        let lockfile = selected.lockfile.as_lockfile();
+        if selected.importer == "."
+            && lockfile.has_workspace_projections()
+            && !lockfile.importers.contains_key(".")
+        {
+            // A workspace root its union doesn't list projects as empty.
+            return Lockfile::root_importer_from_shared(selected.lockfile.0);
+        }
+        selected
+            .lockfile
+            .project_importer_metadata(&selected.importer)
     }
 
     /// Read the complete owning lockfile, including all workspace importers.
@@ -466,6 +475,19 @@ fn locate_project_document(project_root: &Path) -> Result<PathBuf, LockfileError
             project_root.display()
         )))
     })
+}
+
+/// Where a project view starts looking for its lockfile: the project's own
+/// lockfile directory, or the nearest directory with a manifest.
+fn project_view_root(project_dir: &Path) -> &Path {
+    if project_dir.join(LOCKFILE_NAME).exists() {
+        project_dir
+    } else {
+        project_dir
+            .ancestors()
+            .find(|ancestor| ancestor.join("package.json").is_file())
+            .unwrap_or(project_dir)
+    }
 }
 
 fn read_project_document(project_root: &Path) -> Result<ProjectDocument, LockfileError> {

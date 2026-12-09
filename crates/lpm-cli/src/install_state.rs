@@ -1211,7 +1211,7 @@ fn install_script_rules_current(install_hash: &str) -> bool {
 /// the root's `node_modules` to the root. A workspace project linked under
 /// an earlier layout may lack its peers, or, at a workspace root, hold
 /// members' links, even over the root's own, so it is linked again once.
-pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "2";
+pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "3";
 
 /// Whether the install recorded in `install_hash` linked workspace members
 /// under [`WORKSPACE_LINK_LAYOUT`]. A project outside any workspace links

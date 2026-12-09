@@ -1662,9 +1662,7 @@ impl Lockfile {
             || self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == ".")
         {
             if importer == "." {
-                let mut projected = self.clone();
-                projected.packages.clear();
-                return Ok(projected);
+                return Ok(self.without_packages());
             }
             return Err(LockfileError::Deserialize(format!(
                 "lockfile has no workspace importer {importer:?}"
@@ -1676,6 +1674,34 @@ impl Lockfile {
             LockfileError::Deserialize(format!("lockfile has no workspace importer {importer:?}"))
         })?;
         Ok(self.project_importer_metadata_from_snapshot(snapshot))
+    }
+
+    /// This lockfile without its package rows, copying none of them.
+    fn without_packages(&self) -> Self {
+        let Self {
+            metadata,
+            importers,
+            patches,
+            catalogs,
+            provenance,
+            packages: _,
+            workspace_packages: _,
+            root_aliases,
+            root_resolutions,
+            ambient_peer_installs,
+        } = self;
+        Self {
+            metadata: metadata.clone(),
+            importers: importers.clone(),
+            patches: patches.clone(),
+            catalogs: catalogs.clone(),
+            provenance: provenance.clone(),
+            packages: Vec::new(),
+            workspace_packages: BTreeMap::new(),
+            root_aliases: root_aliases.clone(),
+            root_resolutions: root_resolutions.clone(),
+            ambient_peer_installs: ambient_peer_installs.clone(),
+        }
     }
 
     fn project_importer_metadata_from_snapshot(&self, snapshot: &ImporterSnapshot) -> Self {
@@ -2334,6 +2360,16 @@ impl Lockfile {
                 .map(String::as_str)
                 .collect::<HashSet<_>>()
         });
+        // An importer's own workspace peer installed from the store is a root
+        // too, though no dependency declares it: only the member's own
+        // directory under the member's name, so a peer name can't make any
+        // other row reachable.
+        let peer_roots = importer_snapshot.map(|snapshot| &snapshot.peer_dependencies);
+        let is_own_workspace_peer = |local_name: &str, target: &LockedPackage| {
+            target.name == local_name
+                && peer_roots.is_some_and(|peers| peers.contains_key(local_name))
+                && matches!(target.source_ref(), Some(Ok(SourceRef::Directory(_))))
+        };
         if !ambient_peer_installs.is_empty() && declared_roots.is_none() {
             return Err(LockfileError::Deserialize(format!(
                 "ambient peer roots{importer_context} require an importer snapshot"
@@ -2364,15 +2400,17 @@ impl Lockfile {
                     "root resolution {local_name:?}{importer_context} metadata disagrees with target instance {target_id}"
                 )));
             }
-            if declared_roots
+            if (declared_roots
                 .as_ref()
                 .is_none_or(|declared| declared.contains(local_name.as_str()))
+                || is_own_workspace_peer(local_name, target))
                 && !ambient_roots.contains(local_name.as_str())
             {
                 pending.push(target_id);
             }
         }
         let mut reachable = HashSet::with_capacity(by_instance.len());
+        let mut peer_targeted = HashSet::new();
         while let Some(instance_id) = pending.pop() {
             if !reachable.insert(instance_id) {
                 continue;
@@ -2380,6 +2418,7 @@ impl Lockfile {
             let package = by_instance[&instance_id];
             pending.extend(package.dependency_targets.values().copied());
             pending.extend(package.peer_targets.values().copied());
+            peer_targeted.extend(package.peer_targets.values().copied());
         }
         let mut ambient_names = HashSet::with_capacity(ambient_peer_installs.len());
         for local_name in ambient_peer_installs {
@@ -2409,6 +2448,11 @@ impl Lockfile {
             if !reachable.contains(&target_id) {
                 return Err(LockfileError::Deserialize(format!(
                     "ambient peer root {local_name:?}{importer_context} is unreachable from manifest-declared dependencies"
+                )));
+            }
+            if !peer_targeted.contains(&target_id) {
+                return Err(LockfileError::Deserialize(format!(
+                    "ambient peer root {local_name:?}{importer_context} is no peer of a package manifest-declared dependencies reach"
                 )));
             }
         }

@@ -1153,6 +1153,15 @@ fn project_importer(
     let mut ambient_peer_installs = Vec::with_capacity(ambient_root_resolutions.len());
     for (name, resolution) in ambient_root_resolutions {
         if root_resolutions.contains_key(&name) {
+            // An undeclared root is resolved for another package, not as the
+            // importer's own copy: the importer's automatic peer still holds
+            // the name, as in an importer's own resolution.
+            if slots
+                .iter()
+                .any(|slot| slot.local == name && !slot.declared)
+            {
+                ambient_peer_installs.push(name);
+            }
             continue;
         }
         ambient_peer_installs.push(name.clone());
@@ -4079,6 +4088,52 @@ mod tests {
         };
         assert!(results[0].is_none());
         assert!(results[1].is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_records_an_automatic_peer_under_a_name_another_package_resolved() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("plugin".to_string(), "1.0.0".to_string()),
+                ("rx".to_string(), "1.0.0".to_string()),
+            ]))
+            .with_undeclared_names(HashSet::from(["rx".to_string()])),
+            RootDependencies::required(HashMap::from([("rx".to_string(), "1.0.0".to_string())])),
+        ];
+        let outcome = resolve_roots_with_policies(
+            roots,
+            vec![
+                (
+                    "plugin",
+                    cached_package(&[("1.0.0", &[], &[("rx", "^2.0.0")])]),
+                ),
+                (
+                    "rx",
+                    cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+                ),
+            ],
+            vec![ResolverPolicy::default(); 2],
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("workspace union should project importers")
+        };
+        let importer = results[0]
+            .as_ref()
+            .expect("the plugin's importer should be projected");
+        assert_eq!(importer.ambient_peer_installs, ["rx".to_string()]);
+        let rx_versions = importer
+            .packages
+            .iter()
+            .filter(|package| package.package.canonical_name() == "rx")
+            .map(|package| package.version.to_string())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            rx_versions,
+            HashSet::from(["1.0.0".to_string(), "2.0.0".to_string()]),
+            "the undeclared root keeps its copy beside the plugin's automatic peer"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

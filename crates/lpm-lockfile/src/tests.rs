@@ -301,6 +301,32 @@ fn current_workspace_schema_rejects_ambient_root_unreachable_from_declared_depen
 }
 
 #[test]
+fn an_ambient_root_must_be_a_peer_not_only_a_dependency_of_what_the_manifest_reaches() {
+    let mut lockfile = exact_lockfile_with_ambient_peer(false);
+    let peer_id = lockfile.root_resolutions["peer-host"].instance_id.unwrap();
+    let consumer = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "consumer")
+        .expect("the consumer is locked");
+    consumer.dependencies.push("peer-host@1.0.0".to_string());
+    consumer
+        .dependency_targets
+        .insert("peer-host".to_string(), peer_id);
+    let raw = toml::to_string_pretty(&lockfile).expect("serialize the fixture");
+
+    for error in [
+        lockfile.to_toml().expect_err("the writer rejects it"),
+        Lockfile::from_toml(&raw).expect_err("the reader rejects it"),
+    ] {
+        assert!(
+            error.to_string().contains("is no peer of a package"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn current_schema_accepts_ambient_root_reachable_through_a_peer_edge() {
     let lockfile = exact_lockfile_with_ambient_peer(true);
 
@@ -810,6 +836,128 @@ fn current_workspace_schema_rejects_importer_package_unreachable_from_every_exac
             .to_string()
             .contains("package \"orphan\" in workspace importer \"packages/app\" is unreachable from every exact root")
     );
+}
+
+/// A project with a dependency and a peer on `provider`, which no dependency
+/// declares, whose root resolution names `package` from `source`, with that
+/// row's own dependency.
+fn lockfile_with_a_peer_root(package: &str, source: &str) -> Lockfile {
+    let registry = "registry+https://registry.npmjs.org";
+    let consumer_id = instance_id("root/consumer");
+    let provider_id = instance_id("root/provider");
+    let leaf_id = instance_id("root/provider/leaf");
+    let mut lockfile = Lockfile::new();
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(consumer_id),
+        name: "consumer".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(registry.to_string()),
+        ..LockedPackage::default()
+    });
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(provider_id),
+        name: package.to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(source.to_string()),
+        integrity: (source.starts_with("tarball+") || source.starts_with("git+"))
+            .then(|| VALID_SHA512_SRI.to_string()),
+        manifest_fingerprint: source
+            .starts_with("directory+")
+            .then(|| format!("sha256-{}", "ab".repeat(32))),
+        dependencies: vec!["leaf@1.0.0".to_string()],
+        dependency_targets: BTreeMap::from([("leaf".to_string(), leaf_id)]),
+        ..LockedPackage::default()
+    });
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(leaf_id),
+        name: "leaf".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(registry.to_string()),
+        ..LockedPackage::default()
+    });
+    lockfile.root_resolutions.insert(
+        "consumer".to_string(),
+        LockedRootResolution {
+            instance_id: Some(consumer_id),
+            package: "consumer".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(registry.to_string()),
+        },
+    );
+    lockfile.root_resolutions.insert(
+        "provider".to_string(),
+        LockedRootResolution {
+            instance_id: Some(provider_id),
+            package: package.to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    lockfile.importers.insert(
+        ".".to_string(),
+        ImporterSnapshot {
+            dependencies: BTreeMap::from([("consumer".to_string(), "1.0.0".to_string())]),
+            peer_dependencies: BTreeMap::from([("provider".to_string(), "^1.0.0".to_string())]),
+            auto_install_peers: Some(true),
+            ..ImporterSnapshot::default()
+        },
+    );
+    lockfile
+}
+
+#[test]
+fn an_importers_own_workspace_peer_is_a_root_its_closure_validates_from() {
+    let lockfile = lockfile_with_a_peer_root("provider", "directory+../provider");
+
+    let encoded = lockfile.to_toml().expect("serialize an own workspace peer");
+    assert_eq!(Lockfile::from_toml(&encoded).unwrap(), lockfile);
+
+    let mut union = Lockfile::new();
+    union
+        .absorb_importer("packages/app", lockfile)
+        .expect("absorb the importer");
+    union
+        .to_toml()
+        .expect("a workspace importer's own peer validates too");
+}
+
+#[test]
+fn a_peer_named_root_makes_only_the_workspace_member_of_that_name_reachable() {
+    for (package, source) in [
+        ("evil", "registry+https://registry.npmjs.org"),
+        ("provider", "registry+https://registry.npmjs.org"),
+        ("provider", "tarball+https://example.com/provider.tgz"),
+        (
+            "provider",
+            "git+https://github.com/acme/provider.git#779219540f66cecaa159da32b3b8936697ba10a7",
+        ),
+        ("evil", "directory+../evil"),
+    ] {
+        let lockfile = lockfile_with_a_peer_root(package, source);
+        let raw = toml::to_string_pretty(&lockfile).expect("serialize the forged fixture");
+
+        let write_error = lockfile
+            .to_toml()
+            .expect_err("the writer must reject a forged peer root");
+        let read_error =
+            Lockfile::from_toml(&raw).expect_err("the reader must reject a forged peer root");
+        let mut union = Lockfile::new();
+        union
+            .absorb_importer("packages/app", lockfile)
+            .expect("absorb the forged importer");
+        let union_error = union
+            .to_toml()
+            .expect_err("a workspace union must reject a forged peer root");
+
+        for error in [write_error, read_error, union_error] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("is unreachable from every exact root"),
+                "{package} from {source}: {error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5174,6 +5322,32 @@ fn read_for_project_returns_the_nearest_workspace_importer_projection() {
     );
     let view_only = Lockfile::read_project_view(&member).unwrap();
     assert_eq!(view_only, projected.lockfile);
+    let metadata = Lockfile::read_project_metadata_view(&member).unwrap();
+    assert!(metadata.packages.is_empty(), "no package rows");
+    assert_eq!(
+        metadata.root_resolutions,
+        projected.lockfile.root_resolutions
+    );
+    assert_eq!(metadata.importers, projected.lockfile.importers);
+}
+
+#[test]
+fn a_standalone_projects_metadata_view_has_its_roots_but_no_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let lockfile = exact_lockfile_with_ambient_peer(true);
+    lockfile
+        .write_to_file(&directory.path().join(LOCKFILE_NAME))
+        .unwrap();
+
+    let metadata = Lockfile::read_project_metadata_view(directory.path()).unwrap();
+
+    assert!(metadata.packages.is_empty());
+    assert_eq!(metadata.root_resolutions, lockfile.root_resolutions);
+    assert_eq!(
+        metadata.ambient_peer_installs,
+        lockfile.ambient_peer_installs
+    );
+    assert_eq!(metadata.importers, lockfile.importers);
 }
 
 #[test]

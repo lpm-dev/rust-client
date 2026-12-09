@@ -2516,6 +2516,79 @@ fn online_lockfile_replay_allows_fingerprinted_transitive_local_source_from_reac
     ));
 }
 
+#[test]
+fn replay_reaches_a_local_source_only_through_workspace_packages_the_lockfile_installs() {
+    let directory = tempfile::tempdir().expect("create workspace root");
+    let root = directory.path();
+    let write = |relative: &str, manifest: &str| {
+        let dir = root.join(relative);
+        std::fs::create_dir_all(&dir).expect("create package directory");
+        std::fs::write(dir.join("package.json"), manifest).expect("write manifest");
+        dir
+    };
+    let app = write("packages/app", r#"{ "name": "app", "version": "1.0.0" }"#);
+    let provider = write(
+        "packages/provider",
+        r#"{ "name": "provider", "version": "1.0.0", "dependencies": { "vendored": "file:../../vendor/vendored" } }"#,
+    );
+    let unrelated = write(
+        "packages/unrelated",
+        r#"{ "name": "unrelated", "version": "1.0.0", "dependencies": { "forged": "file:../../vendor/forged" } }"#,
+    );
+    let vendored = write(
+        "vendor/vendored",
+        r#"{ "name": "vendored", "version": "1.0.0" }"#,
+    );
+    let forged = write(
+        "vendor/forged",
+        r#"{ "name": "forged", "version": "1.0.0" }"#,
+    );
+    let workspace = lpm_workspace::Workspace {
+        root: root.to_path_buf(),
+        root_package: serde_json::from_str(r#"{ "name": "root", "private": true }"#)
+            .expect("parse root manifest"),
+        members: [&app, &provider, &unrelated]
+            .into_iter()
+            .map(|path| lpm_workspace::WorkspaceMember {
+                path: path.clone(),
+                package: lpm_workspace::read_package_json(&path.join("package.json"))
+                    .expect("read member manifest"),
+            })
+            .collect(),
+    };
+    let fingerprinted = |name: &str, path: &str, dir: &Path| {
+        let mut package = locked_directory_package(name, "1.0.0", path);
+        package.manifest_fingerprint = Some(
+            read_local_manifest_semantics(dir)
+                .expect("read manifest semantics")
+                .fingerprint,
+        );
+        package
+    };
+    let provider_row = fingerprinted("provider", "../provider", &provider);
+    let vendored_row = fingerprinted("vendored", "../../vendor/vendored", &vendored);
+    let forged_row = fingerprinted("forged", "../../vendor/forged", &forged);
+    let rows = [&provider_row, &vendored_row, &forged_row];
+
+    assert!(
+        local_source_is_allowed_beside_rows(&vendored_row, &rows, &app, Some(&workspace)),
+        "the provider this lockfile installs reaches its vendored dependency"
+    );
+    assert!(
+        !local_source_is_allowed_beside_rows(&forged_row, &rows, &app, Some(&workspace)),
+        "a member this lockfile doesn't install vouches for nothing"
+    );
+    assert!(
+        !local_source_is_allowed_beside_rows(
+            &vendored_row,
+            &[&vendored_row],
+            &app,
+            Some(&workspace)
+        ),
+        "without the provider's row nothing reaches the vendored package"
+    );
+}
+
 fn fast_path_for_a_current_lockfile(lockfile_path: &Path) -> LockfileFastPath {
     current_leaf_lockfile("lodash", "4.17.21", TEST_REGISTRY_SOURCE)
         .write_to_file(lockfile_path)

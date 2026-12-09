@@ -35,7 +35,7 @@ pub(super) struct WorkspaceMemberLink {
 
 impl WorkspaceMemberLink {
     pub(super) fn resolution_dir(&self) -> &Path {
-        if self.source_dir.join("package.json").is_file() {
+        if self.source_dir == self.package_dir || self.source_dir.join("package.json").is_file() {
             &self.source_dir
         } else {
             &self.package_dir
@@ -111,17 +111,48 @@ pub(super) fn prepare_workspace_install_context(
         project_dir,
         json_output,
     );
+    // A member the project requires as a peer is required, though the project
+    // lists it in `optionalDependencies` too: the install keeps it under
+    // every omit policy, and its own optional dependencies stay optional.
+    let required_peer_selects = |member: &WorkspaceMemberLink| {
+        let Some(workspace) = workspace.as_deref() else {
+            return false;
+        };
+        pkg.peer_dependencies
+            .get(&member.link_name)
+            .is_some_and(|range| {
+                !pkg.peer_dependencies_meta
+                    .get(&member.link_name)
+                    .is_some_and(|meta| meta.optional)
+                    && peer_selects_member(
+                        &member.link_name,
+                        range,
+                        member,
+                        &workspace.root_package.catalogs,
+                    )
+            })
+    };
     for member in &mut workspace_member_deps {
-        member.optional = pkg.optional_dependencies.contains_key(&member.link_name);
+        member.optional = pkg.optional_dependencies.contains_key(&member.link_name)
+            && !required_peer_selects(member);
     }
     let own_workspace_peers = match workspace.as_deref() {
         Some(workspace) => {
-            let (links, warnings) =
-                own_workspace_peer_links(pkg, workspace, &all_workspace_members, omit_policy);
+            let (links, warnings) = if pkg.peer_dependencies.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                own_workspace_peer_links(
+                    pkg,
+                    workspace,
+                    &members_by_name(&all_workspace_members),
+                    omit_policy,
+                )
+            };
             OwnWorkspacePeers {
                 links,
-                dependencies: Vec::new(),
                 warnings,
+                declared: DeclaredNames::new(project_dir, pkg, &workspace_member_deps),
+                ..OwnWorkspacePeers::default()
             }
         }
         None => OwnWorkspacePeers::default(),
@@ -142,17 +173,302 @@ pub(super) fn prepare_workspace_install_context(
     })
 }
 
+/// The names a project declares as dependencies, each with the workspace
+/// member the project links under it, if any.
+#[derive(Debug, Default)]
+pub(super) struct DeclaredNames(HashMap<String, DeclaredName>);
+
+#[derive(Debug)]
+struct DeclaredName {
+    member: Option<PathBuf>,
+    /// The directory a `file:` or `link:` declaration names, canonical.
+    local_dir: Option<PathBuf>,
+    /// Declared in `optionalDependencies`, which decides a name also listed
+    /// elsewhere.
+    optional: bool,
+}
+
+impl DeclaredNames {
+    pub(super) fn new(
+        project_dir: &Path,
+        pkg: &lpm_workspace::PackageJson,
+        direct_members: &[WorkspaceMemberLink],
+    ) -> Self {
+        // The declaration the install uses, as `manifest_install_deps`
+        // picks it: `optionalDependencies` over `dependencies` over
+        // `devDependencies`.
+        let mut effective: HashMap<&str, (&str, bool)> = HashMap::with_capacity(
+            pkg.dependencies.len() + pkg.dev_dependencies.len() + pkg.optional_dependencies.len(),
+        );
+        for ((name, spec), optional) in pkg
+            .dev_dependencies
+            .iter()
+            .map(|entry| (entry, false))
+            .chain(pkg.dependencies.iter().map(|entry| (entry, false)))
+            .chain(pkg.optional_dependencies.iter().map(|entry| (entry, true)))
+        {
+            effective.insert(name.as_str(), (spec.as_str(), optional));
+        }
+        let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+        let mut names: HashMap<String, DeclaredName> = effective
+            .into_iter()
+            .map(|(name, (spec, optional))| {
+                let local_dir = spec
+                    .strip_prefix("file:")
+                    .or_else(|| spec.strip_prefix("link:"))
+                    .map(|path| canonicalize(&project_dir.join(path)));
+                (
+                    name.to_string(),
+                    DeclaredName {
+                        member: None,
+                        local_dir,
+                        optional,
+                    },
+                )
+            })
+            .collect();
+        for member in direct_members {
+            if let Some(declared) = names.get_mut(&member.link_name) {
+                declared.member = Some(member.package_dir.clone());
+            }
+        }
+        Self(names)
+    }
+
+    /// Whether the project declares `link`'s name for something other than
+    /// `link`'s member: the project's own declaration then holds the name.
+    pub(super) fn hold_against(&self, link: &WorkspaceMemberLink) -> bool {
+        self.0
+            .get(&link.link_name)
+            .is_some_and(|declared| declared.holds_against(link))
+    }
+}
+
+impl DeclaredName {
+    fn holds_against(&self, link: &WorkspaceMemberLink) -> bool {
+        let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+        if let Some(member_dir) = &self.member {
+            return member_dir != &link.package_dir
+                && canonicalize(member_dir) != canonicalize(&link.package_dir);
+        }
+        self.local_dir.as_ref().is_none_or(|local_dir| {
+            *local_dir != canonicalize(&link.package_dir)
+                && *local_dir != canonicalize(&link.source_dir)
+        })
+    }
+}
+
+/// Whether `lockfile` records `peer` as the project's own workspace peer: a
+/// root under the peer's name for exactly that member, which no dependency's
+/// peer put there.
+pub(super) fn lockfile_records_own_peer(
+    lockfile: &lpm_lockfile::Lockfile,
+    project_dir: &Path,
+    peer: &WorkspaceMemberLink,
+) -> bool {
+    lockfile
+        .root_resolutions
+        .get(&peer.link_name)
+        .is_some_and(|root| {
+            root.package == peer.name
+                && root.version == peer.version
+                && root.source.as_deref()
+                    == Some(workspace_member_source(project_dir, peer.resolution_dir()).as_str())
+        })
+        && !lockfile.ambient_peer_installs.contains(&peer.link_name)
+}
+
+/// A root `lockfile` records under one of the project's peers that no
+/// dependency declares, that no dependency's peer put there, and that isn't
+/// exactly the own workspace peer `own_peers` names: no install of this
+/// manifest writes one.
+pub(super) struct StrayPeerRoot<'a> {
+    pub(super) name: &'a str,
+    root: &'a lpm_lockfile::LockedRootResolution,
+    /// The own workspace peer of that name, which the root no longer matches.
+    peer: Option<&'a WorkspaceMemberLink>,
+}
+
+impl StrayPeerRoot<'_> {
+    /// Why a frozen or offline install can't use the lockfile.
+    pub(super) fn reason(&self, project_dir: &Path) -> String {
+        let recorded = format!(
+            "{} {} from {}",
+            self.root.package,
+            self.root.version,
+            self.root.source.as_deref().unwrap_or("the registry")
+        );
+        match self.peer {
+            Some(peer) => format!(
+                "lpm.lock records peer {} as {recorded}, but the workspace member is now {} {} from {}",
+                self.name,
+                peer.name,
+                peer.version,
+                workspace_member_source(project_dir, peer.resolution_dir())
+            ),
+            None => format!(
+                "lpm.lock records peer {} as {recorded}, which this project's manifest doesn't install",
+                self.name
+            ),
+        }
+    }
+}
+
+pub(super) fn stray_peer_root<'a>(
+    lockfile: &'a lpm_lockfile::Lockfile,
+    project_dir: &Path,
+    pkg: &lpm_workspace::PackageJson,
+    own_peers: &'a [WorkspaceMemberLink],
+) -> Option<StrayPeerRoot<'a>> {
+    lockfile
+        .root_resolutions
+        .iter()
+        .filter(|(name, _)| {
+            pkg.peer_dependencies.contains_key(*name)
+                && !pkg.dependencies.contains_key(*name)
+                && !pkg.dev_dependencies.contains_key(*name)
+                && !pkg.optional_dependencies.contains_key(*name)
+                && !lockfile.ambient_peer_installs.contains(*name)
+        })
+        .find_map(|(name, root)| {
+            let peer = own_peers.iter().find(|peer| peer.link_name == *name);
+            let exact = peer.is_some_and(|peer| {
+                !peer.needs_publish_projection_link()
+                    && lockfile_records_own_peer(lockfile, project_dir, peer)
+            });
+            (!exact).then_some(StrayPeerRoot {
+                name: name.as_str(),
+                root,
+                peer,
+            })
+        })
+}
+
+/// Whether `peer`'s member, or a workspace package it depends on, depends on
+/// a package from outside the workspace, which a link to the member leaves
+/// uninstalled.
+pub(super) fn peer_has_external_dependencies(
+    workspace: &lpm_workspace::Workspace,
+    peer: &WorkspaceMemberLink,
+) -> bool {
+    let packages = workspace
+        .members
+        .iter()
+        .map(|member| (member.path.as_path(), &member.package))
+        .chain(std::iter::once((
+            workspace.root.as_path(),
+            &workspace.root_package,
+        )));
+    let mut by_dir: HashMap<&Path, &lpm_workspace::PackageJson> =
+        HashMap::with_capacity(workspace.members.len() + 1);
+    let mut by_name: HashMap<&str, (&Path, &lpm_workspace::PackageJson)> =
+        HashMap::with_capacity(workspace.members.len() + 1);
+    for (dir, package) in packages {
+        by_dir.insert(dir, package);
+        if let Some(name) = package.name.as_deref() {
+            by_name.insert(name, (dir, package));
+        }
+    }
+    let catalogs = &workspace.root_package.catalogs;
+    let mut seen = HashSet::new();
+    let mut pending = vec![peer.package_dir.as_path()];
+    while let Some(dir) = pending.pop() {
+        if !seen.insert(dir) {
+            continue;
+        }
+        let Some(package) = by_dir.get(dir) else {
+            continue;
+        };
+        for (name, raw_spec) in package
+            .dependencies
+            .iter()
+            .chain(&package.optional_dependencies)
+        {
+            let spec = lpm_workspace::resolve_catalog_reference(name, raw_spec, catalogs)
+                .ok()
+                .flatten()
+                .unwrap_or(raw_spec);
+            let member = by_name.get(name.as_str()).filter(|(_, member)| {
+                spec.starts_with("workspace:")
+                    || member
+                        .version
+                        .as_deref()
+                        .is_some_and(|version| version_satisfies(version, spec))
+            });
+            match member {
+                Some((member_dir, _)) => pending.push(member_dir),
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+fn version_satisfies(version: &str, raw_specifier: &str) -> bool {
+    let Ok(lpm_resolver::Specifier::SemverRange(raw_range)) =
+        lpm_resolver::Specifier::parse(raw_specifier)
+    else {
+        return false;
+    };
+    let (Ok(range), Ok(version)) = (
+        lpm_resolver::NpmRange::parse(&raw_range),
+        lpm_resolver::NpmVersion::parse(version),
+    ) else {
+        return false;
+    };
+    range.satisfies(&version)
+}
+
 /// The project's own workspace peers, which every install of the project
-/// links into its own `node_modules`.
+/// links into its own `node_modules`, and the names no member link replaces
+/// there.
 #[derive(Debug, Default)]
 pub(super) struct OwnWorkspacePeers {
     pub(super) links: Vec<WorkspaceMemberLink>,
+    /// The names the project declares.
+    pub(super) declared: DeclaredNames,
+    /// Names a virtual-store install links from the store: the project's own
+    /// peers (see [`OwnWorkspacePeers::take_store_entries`]) and its other
+    /// workspace dependencies.
+    pub(super) store_names: HashSet<String>,
+    /// Peers the lockfile doesn't record yet, so the install keeps their
+    /// member links and isn't recorded as up to date, each with whether a
+    /// link leaves dependencies of theirs uninstalled.
+    pub(super) unrecorded: Vec<(String, bool)>,
+    /// Peers left linked to their members because the project declares their
+    /// names as other packages, where that leaves dependencies of theirs
+    /// uninstalled.
+    pub(super) held: Vec<String>,
+    /// The lockfile lacks a peer an online install puts in the store, or
+    /// records a root under a peer no install of this manifest writes (see
+    /// [`stray_peer_root`]), so the install resolves again rather than
+    /// replaying it.
+    pub(super) lockfile_lacks_peers: bool,
     /// The peers' own workspace dependencies, transitively, which an install
     /// without the workspace root links at the root (see
     /// [`OwnWorkspacePeers::add_root_fallback_dependencies`]).
     pub(super) dependencies: Vec<WorkspaceMemberLink>,
     /// Why peers were left out, for the install to report.
     pub(super) warnings: Vec<String>,
+}
+
+/// Peers [`OwnWorkspacePeers::take_store_entries`] put in the store.
+#[derive(Debug, Default)]
+pub(super) struct PeerStoreEntries {
+    /// Peers no dependency declares, now workspace dependencies.
+    pub(super) added: Vec<WorkspaceMemberLink>,
+    /// Peers the project also declares as a dev dependency on the same
+    /// member, which `--omit dev` leaves out: the peer keeps the member, as
+    /// optional as the peer is.
+    pub(super) kept_dev: Vec<(String, bool)>,
+}
+
+/// The members the project's optional own peers keep although `--omit dev`
+/// omits the dev dependency that declares them (see
+/// [`PeerStoreEntries::kept_dev`]): they stay optional.
+#[derive(Debug, Default)]
+pub(super) struct KeptPeerRoots {
+    pub(super) optional: HashSet<String>,
 }
 
 impl OwnWorkspacePeers {
@@ -197,6 +513,90 @@ impl OwnWorkspacePeers {
         }
     }
 
+    /// Install the peers from the store, as a virtual-store install does a
+    /// workspace dependency, so a peer's own dependencies resolve from its
+    /// real path and every consumer shares one instance; the peers no
+    /// dependency declares join `direct_workspace_member_deps`. A peer that
+    /// needs its `publishConfig.directory` projection stays a plain link.
+    ///
+    /// A peer the project also declares as a dependency of the same member
+    /// is already a workspace dependency; when the install leaves that
+    /// dependency out, the peer keeps it. A peer whose name the project
+    /// declares for something else stays a plain link: the lockfile records
+    /// that dependency under the name.
+    ///
+    /// A frozen or offline install replays the lockfile `read_lockfile`
+    /// returns, so it installs a peer from the store only when the lockfile
+    /// records it (see [`lockfile_records_own_peer`]); the rest stay linked to
+    /// their members until an online install records them. An online install
+    /// resolves again when the lockfile lacks one.
+    pub(super) fn take_store_entries(
+        &mut self,
+        project_dir: &Path,
+        workspace: Option<&lpm_workspace::Workspace>,
+        omit_policy: InstallOmitPolicy,
+        replays_lockfile: bool,
+        lockfile: Option<&lpm_lockfile::Lockfile>,
+        direct_workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
+    ) -> PeerStoreEntries {
+        let mut entries = PeerStoreEntries::default();
+        let mut kept = Vec::with_capacity(self.links.len());
+        for peer in self.links.drain(..) {
+            if peer.needs_publish_projection_link() {
+                kept.push(peer);
+                continue;
+            }
+            if let Some(declared) = self.declared.0.get(&peer.link_name) {
+                if declared.holds_against(&peer) {
+                    if workspace
+                        .is_some_and(|workspace| peer_has_external_dependencies(workspace, &peer))
+                    {
+                        self.held.push(peer.link_name.clone());
+                    }
+                    kept.push(peer);
+                } else if declared.member.is_none() {
+                    // The declaration names the member by path only, so the
+                    // install links it as a local package, not from the
+                    // store: the plain link keeps it.
+                    kept.push(peer);
+                } else if !declared.optional && !(peer.optional && omit_policy.optional) {
+                    entries.kept_dev.push((peer.link_name, peer.optional));
+                }
+                continue;
+            }
+            let recorded = lockfile
+                .is_some_and(|lockfile| lockfile_records_own_peer(lockfile, project_dir, &peer));
+            if replays_lockfile && !recorded {
+                let leaves_dependencies = workspace
+                    .is_some_and(|workspace| peer_has_external_dependencies(workspace, &peer));
+                self.unrecorded
+                    .push((peer.link_name.clone(), leaves_dependencies));
+                kept.push(peer);
+                continue;
+            }
+            self.lockfile_lacks_peers |= !recorded;
+            entries.added.push(peer);
+        }
+        self.links = kept;
+        direct_workspace_member_deps.extend(entries.added.iter().cloned());
+        self.store_names = direct_workspace_member_deps
+            .iter()
+            .filter(|member| !member.needs_publish_projection_link())
+            .map(|member| member.link_name.clone())
+            .collect();
+        entries
+    }
+
+    /// Whether the project links something other than `member` under its
+    /// name: another member as a peer, a package from the store, or what it
+    /// declares (see [`link_workspace_members`]).
+    pub(super) fn holds_name_against(&self, member: &WorkspaceMemberLink) -> bool {
+        self.links.iter().any(|peer| {
+            peer.link_name == member.link_name && peer.package_dir != member.package_dir
+        }) || self.store_names.contains(&member.link_name)
+            || self.declared.hold_against(member)
+    }
+
     pub(super) fn report_warnings(&mut self, json_output: bool) {
         for warning in self.warnings.drain(..) {
             report_workspace_link_warning(warning, json_output);
@@ -213,13 +613,15 @@ impl OwnWorkspacePeers {
 /// A required `workspace:` peer, written directly or through a catalog, that
 /// names no member or a member whose version it doesn't accept, and a
 /// required `catalog:` peer naming a member that the catalogs can't resolve,
-/// are left out with a warning; optional ones are left out silently, and
-/// left out entirely when optional dependencies are. A peer under any other
-/// range is a registry peer, left to the resolver.
+/// are left out with a warning; optional ones are left out silently. An
+/// optional peer stays when the install omits optional dependencies, so the
+/// install records it the same way under every omit policy and leaves it out
+/// when it links. A peer under any other range is a registry peer, left to
+/// the resolver.
 pub(super) fn own_workspace_peer_links(
     pkg: &lpm_workspace::PackageJson,
     workspace: &lpm_workspace::Workspace,
-    all_workspace_members: &[WorkspaceMemberLink],
+    members_by_name: &MembersByName<'_>,
     omit_policy: InstallOmitPolicy,
 ) -> (Vec<WorkspaceMemberLink>, Vec<String>) {
     let kept_dependency = |name: &str| {
@@ -238,11 +640,7 @@ pub(super) fn own_workspace_peer_links(
     let mut peers: Vec<(&str, &str)> = pkg
         .peer_dependencies
         .iter()
-        .filter(|(name, _)| {
-            pkg.name.as_deref() != Some(name.as_str())
-                && !kept_dependency(name)
-                && !(omit_policy.optional && optional_peer(name))
-        })
+        .filter(|(name, _)| pkg.name.as_deref() != Some(name.as_str()) && !kept_dependency(name))
         .map(|(name, range)| (name.as_str(), range.as_str()))
         .collect();
     if peers.is_empty() {
@@ -250,10 +648,6 @@ pub(super) fn own_workspace_peer_links(
     }
     peers.sort_unstable();
 
-    let members_by_name: HashMap<&str, &WorkspaceMemberLink> = all_workspace_members
-        .iter()
-        .map(|member| (member.name.as_str(), member))
-        .collect();
     let mut links = Vec::with_capacity(peers.len());
     let mut warnings = Vec::new();
     for (name, raw_range) in peers {
@@ -306,6 +700,16 @@ pub(super) fn own_workspace_peer_links(
         });
     }
     (links, warnings)
+}
+
+/// Workspace members by package name.
+pub(super) type MembersByName<'a> = HashMap<&'a str, &'a WorkspaceMemberLink>;
+
+pub(super) fn members_by_name(all_workspace_members: &[WorkspaceMemberLink]) -> MembersByName<'_> {
+    all_workspace_members
+        .iter()
+        .map(|member| (member.name.as_str(), member))
+        .collect()
 }
 
 /// Report a warning about workspace links: in the install's JSON report
@@ -803,20 +1207,33 @@ pub(super) fn extract_matching_workspace_semver_deps(
     extracted
 }
 
+/// Whether the peer on `name` with range `raw_range` selects `member`, as
+/// [`own_workspace_peer_links`] matches a peer to a member: by `workspace:`,
+/// directly or through a catalog, or by a range the member's version
+/// satisfies.
+fn peer_selects_member(
+    name: &str,
+    raw_range: &str,
+    member: &WorkspaceMemberLink,
+    catalogs: &HashMap<String, HashMap<String, String>>,
+) -> bool {
+    if member.name != name {
+        return false;
+    }
+    let Ok(resolved) = lpm_workspace::resolve_catalog_reference(name, raw_range, catalogs) else {
+        return false;
+    };
+    let range = resolved.unwrap_or(raw_range);
+    if range.starts_with("workspace:") {
+        lpm_workspace::validate_workspace_protocol_version(name, range, &member.version).is_ok()
+    } else {
+        member_satisfies_semver_range(member, range)
+    }
+}
+
 /// Whether `raw_specifier` is a semver range `member`'s version satisfies.
 fn member_satisfies_semver_range(member: &WorkspaceMemberLink, raw_specifier: &str) -> bool {
-    let Ok(lpm_resolver::Specifier::SemverRange(raw_range)) =
-        lpm_resolver::Specifier::parse(raw_specifier)
-    else {
-        return false;
-    };
-    let (Ok(range), Ok(version)) = (
-        lpm_resolver::NpmRange::parse(&raw_range),
-        lpm_resolver::NpmVersion::parse(&member.version),
-    ) else {
-        return false;
-    };
-    range.satisfies(&version)
+    version_satisfies(&member.version, raw_specifier)
 }
 
 pub(super) fn workspace_member_cache_info(
@@ -1545,9 +1962,87 @@ pub(super) fn filter_optional_workspace_member_links(
     original_len - workspace_member_deps.len()
 }
 
-#[derive(Clone, Copy)]
-struct RecursiveTarget {
+#[derive(Clone)]
+pub(super) struct RecursiveTarget {
     root_target_in_run: bool,
+    /// Set by a target that left an own workspace peer linked to its member
+    /// because the lockfile doesn't record it yet (see
+    /// [`PendingPeerRecords`]).
+    peer_records_pending: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RecursiveTarget {
+    pub(super) fn new(
+        root_target_in_run: bool,
+        peer_records_pending: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            root_target_in_run,
+            peer_records_pending,
+        }
+    }
+}
+
+/// Projects whose install leaves an own workspace peer unrecorded (see
+/// [`PendingPeerRecords`]), and how many there are, so an install with none
+/// takes no lock.
+static PENDING_PEER_RECORDS: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+static PENDING_PEER_RECORD_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Keeps an install that leaves an own workspace peer unrecorded, because the
+/// lockfile doesn't record the peer yet, from being recorded as up to date, so
+/// the next install records the peer in `lpm.lock` (see
+/// [`withhold_install_record`]). An install that fails records nothing and
+/// leaves the earlier record as it is. A recursive install it belongs to
+/// writes no workspace record.
+pub(super) struct PendingPeerRecords {
+    project_dir: PathBuf,
+}
+
+impl PendingPeerRecords {
+    pub(super) fn new(project_dir: &Path) -> Self {
+        PENDING_PEER_RECORDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(project_dir.to_path_buf());
+        PENDING_PEER_RECORD_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(target) = recursive_target() {
+            target
+                .peer_records_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Self {
+            project_dir: project_dir.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for PendingPeerRecords {
+    fn drop(&mut self) {
+        PENDING_PEER_RECORDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.project_dir);
+        PENDING_PEER_RECORD_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether the install of `project_dir` that is finishing must not be
+/// recorded as up to date (see [`PendingPeerRecords`]). If so, removes the
+/// project's earlier record.
+pub(super) fn withhold_install_record(project_dir: &Path) -> bool {
+    if PENDING_PEER_RECORD_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+        || !PENDING_PEER_RECORDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(project_dir)
+    {
+        return false;
+    }
+    let _ = std::fs::remove_file(project_dir.join(".lpm").join("install-hash"));
+    true
 }
 
 tokio::task_local! {
@@ -1560,16 +2055,14 @@ tokio::task_local! {
 /// possibly while a member writes there, so members link only into their
 /// own.
 pub(super) async fn as_recursive_target<F: std::future::Future>(
-    root_target_in_run: bool,
+    target: RecursiveTarget,
     future: F,
 ) -> F::Output {
-    RECURSIVE_TARGET
-        .scope(RecursiveTarget { root_target_in_run }, future)
-        .await
+    RECURSIVE_TARGET.scope(target, future).await
 }
 
 fn recursive_target() -> Option<RecursiveTarget> {
-    RECURSIVE_TARGET.try_with(|target| *target).ok()
+    RECURSIVE_TARGET.try_with(RecursiveTarget::clone).ok()
 }
 
 /// What [`link_workspace_members`] linked into the project's own
@@ -1580,12 +2073,39 @@ pub(super) struct WorkspaceLinks {
     /// Own peers left out because the install placed a package under their
     /// name.
     pub(super) occupied_peers: Vec<String>,
+    /// Own peers linked to their members because the lockfile doesn't record
+    /// them yet (see [`OwnWorkspacePeers::unrecorded`]).
+    pub(super) unrecorded_peers: Vec<(String, bool)>,
+    /// Own peers linked to their members because the project declares their
+    /// names as other packages (see [`OwnWorkspacePeers::held`]).
+    pub(super) held_peers: Vec<String>,
 }
 
 impl WorkspaceLinks {
-    /// Warn about the own peers left out. Only the install's first linking
-    /// pass reports, so a relink doesn't repeat it.
+    /// Warn about the own peers left out or not yet recorded. Only the
+    /// install's first linking pass reports, so a relink doesn't repeat it.
     pub(super) fn report(&self, project_name: Option<&str>, project_dir: &Path, json_output: bool) {
+        for name in &self.held_peers {
+            report_workspace_link_warning(
+                format!(
+                    "workspace peer {name} stays linked to its member, since this project declares {name} as another package, and its dependencies from outside the workspace aren't installed"
+                ),
+                json_output,
+            );
+        }
+        for (name, leaves_dependencies) in &self.unrecorded_peers {
+            let consequence = if *leaves_dependencies {
+                " and its dependencies from outside the workspace aren't installed"
+            } else {
+                ""
+            };
+            report_workspace_link_warning(
+                format!(
+                    "workspace peer {name} isn't in lpm.lock yet, so it stays linked to its member{consequence}; run `lpm install` and commit lpm.lock"
+                ),
+                json_output,
+            );
+        }
         for name in &self.occupied_peers {
             report_workspace_link_warning(
                 format!(
@@ -1644,10 +2164,32 @@ pub(super) fn link_workspace_members(
 
     let node_modules = project_dir.join("node_modules");
     std::fs::create_dir_all(&node_modules).map_err(LpmError::Io)?;
-    let peer_named = |name: &str| own_peers.links.iter().any(|peer| peer.link_name == name);
-    let mut links = WorkspaceLinks::default();
+    let plain_peers: HashSet<&str> = own_peers
+        .links
+        .iter()
+        .map(|peer| peer.link_name.as_str())
+        .collect();
+    let peer_named = |name: &str| plain_peers.contains(name);
+    let mut links = WorkspaceLinks {
+        unrecorded_peers: own_peers
+            .unrecorded
+            .iter()
+            .filter(|(name, _)| peer_named(name))
+            .cloned()
+            .collect(),
+        held_peers: own_peers
+            .held
+            .iter()
+            .filter(|name| peer_named(name))
+            .cloned()
+            .collect(),
+        ..WorkspaceLinks::default()
+    };
     for member in members {
-        if peer_named(&member.link_name) {
+        if peer_named(&member.link_name)
+            || own_peers.store_names.contains(&member.link_name)
+            || own_peers.declared.hold_against(member)
+        {
             continue;
         }
         link_member(&node_modules, member)?;

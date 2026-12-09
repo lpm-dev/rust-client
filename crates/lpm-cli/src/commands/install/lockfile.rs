@@ -63,6 +63,12 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) overrides_changed: bool,
     pub(super) workspace_root_provider_state_changed: bool,
     pub(super) importer_snapshot_changed: bool,
+    /// The lockfile lacks an own workspace peer the install puts in the
+    /// store (see [`OwnWorkspacePeers::lockfile_lacks_peers`]).
+    pub(super) lockfile_lacks_own_peers: bool,
+    /// Sources of the workspace members the project requires (see
+    /// [`member_required_but_locked_optional`]).
+    pub(super) required_member_sources: &'a HashSet<String>,
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) json_output: bool,
@@ -115,6 +121,11 @@ pub(super) fn select_lockfile_install_plan(
                 lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
             )));
         }
+        if let Some(member) =
+            member_required_but_locked_optional(&candidate.packages, input.required_member_sources)
+        {
+            return Err(stale_member_optionality_error(member));
+        }
         return Ok(Some(candidate));
     }
 
@@ -122,6 +133,7 @@ pub(super) fn select_lockfile_install_plan(
         || input.overrides_changed
         || input.workspace_root_provider_state_changed
         || input.importer_snapshot_changed
+        || input.lockfile_lacks_own_peers
         || input.is_add_invocation
     {
         return Ok(None);
@@ -150,6 +162,15 @@ pub(super) fn select_lockfile_install_plan(
             }
             Ok(None)
         }
+        Some(fast)
+            if member_required_but_locked_optional(
+                &fast.packages,
+                input.required_member_sources,
+            )
+            .is_some() =>
+        {
+            Ok(None)
+        }
         Some(fast) if lockfile_needs_dependency_engine_repair(&fast.lockfile) => {
             if !input.json_output {
                 output::info(
@@ -160,6 +181,28 @@ pub(super) fn select_lockfile_install_plan(
         }
         other => Ok(other),
     }
+}
+
+/// A workspace member the project requires that the lockfile records as
+/// optional: the lockfile was resolved while the member was optional, so
+/// the flags of what the member requires are out of date too.
+pub(super) fn member_required_but_locked_optional<'p>(
+    packages: &'p [InstallPackage],
+    required_member_sources: &HashSet<String>,
+) -> Option<&'p InstallPackage> {
+    if required_member_sources.is_empty() {
+        return None;
+    }
+    packages
+        .iter()
+        .find(|package| package.optional && required_member_sources.contains(&package.source))
+}
+
+fn stale_member_optionality_error(member: &InstallPackage) -> LpmError {
+    LpmError::Lockfile(format!(
+        "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        lpm.lock records workspace member {} as optional, but this project requires it; run `lpm install` locally and commit lpm.lock",
+        member.name
+    ))
 }
 
 pub(super) struct OnlineLockfileWritePhaseInput<'a> {
@@ -875,6 +918,7 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) warnings: &'a [String],
     pub(super) project_name: Option<&'a str>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
+    pub(super) omit_policy: InstallOmitPolicy,
 }
 
 pub(super) async fn run_empty_dependency_install_phase(
@@ -904,6 +948,7 @@ pub(super) async fn run_empty_dependency_install_phase(
         warnings,
         project_name,
         own_workspace_peers,
+        omit_policy,
     } = input;
 
     if cleanup_catalogs_in_pipeline {
@@ -1005,13 +1050,17 @@ pub(super) async fn run_empty_dependency_install_phase(
         tracing::warn!("failed to delete stale overrides-state.json: {e}");
     }
     materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
-    write_post_install_hash(
-        project_dir,
-        linker_mode,
-        object_integrity_policy,
-        security_analysis_policy,
-        dependency_engine_policy,
-    );
+    // An install that left something out never records the project as up to
+    // date, so the next default install links what it omitted.
+    if omit_policy.is_default() {
+        write_post_install_hash(
+            project_dir,
+            linker_mode,
+            object_integrity_policy,
+            security_analysis_policy,
+            dependency_engine_policy,
+        );
+    }
     Ok(())
 }
 
@@ -1138,6 +1187,8 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) omit_policy: InstallOmitPolicy,
     pub(super) root_optional_dependency_names: &'a HashSet<String>,
     pub(super) production_dependency_names: &'a HashSet<String>,
+    pub(super) kept_peer_roots: &'a super::workspace::KeptPeerRoots,
+    pub(super) required_member_sources: &'a HashSet<String>,
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
@@ -1196,6 +1247,8 @@ pub(super) async fn run_offline_install_phase(
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
+        kept_peer_roots,
+        required_member_sources,
         store_version,
         object_integrity_policy,
         security_analysis_policy,
@@ -1276,6 +1329,11 @@ pub(super) async fn run_offline_install_phase(
                 .into(),
         )
     })?;
+    if let Some(member) =
+        member_required_but_locked_optional(&fast.packages, required_member_sources)
+    {
+        return Err(stale_member_optionality_error(member));
+    }
 
     if lockfile_needs_peer_state_repair(&fast.lockfile, auto_install_peers) {
         return Err(LpmError::Lockfile(
@@ -1346,16 +1404,16 @@ pub(super) async fn run_offline_install_phase(
             &v2_workspace_root_pre_resolve.source_deps,
         )?;
     }
-    if omit_policy.dev {
-        filter_dev_packages(&mut locked, production_dependency_names);
-    }
-    if omit_policy.optional {
-        filter_optional_packages_for_install(
-            &mut locked,
-            root_optional_dependency_names,
-            &ambient_peer_installs,
-        );
-    }
+    filter_omitted_packages(
+        &mut locked,
+        omit_policy,
+        OmittedRoots {
+            production: production_dependency_names,
+            optional: root_optional_dependency_names,
+            kept_by_peers: kept_peer_roots,
+        },
+        &ambient_peer_installs,
+    );
     if strict_integrity {
         enforce_registry_integrity_policy(&locked, true, json_output)?;
     }
@@ -2791,6 +2849,52 @@ pub(super) fn filter_optional_packages(
     filter_optional_packages_for_install(packages, optional_roots, &[])
 }
 
+/// The root names an install's omit filters go by.
+#[derive(Clone, Copy)]
+pub(super) struct OmittedRoots<'a> {
+    /// Kept with `--omit dev`.
+    pub(super) production: &'a HashSet<String>,
+    /// Left out with `--omit optional`.
+    pub(super) optional: &'a HashSet<String>,
+    pub(super) kept_by_peers: &'a super::workspace::KeptPeerRoots,
+}
+
+/// Leave out what `omit_policy` omits. An optional own workspace peer's
+/// member that `--omit dev` keeps stays optional, so a platform or engine it
+/// doesn't support skips it.
+pub(super) fn filter_omitted_packages(
+    packages: &mut Vec<InstallPackage>,
+    omit_policy: InstallOmitPolicy,
+    roots: OmittedRoots<'_>,
+    ambient_peer_installs: &[String],
+) {
+    if omit_policy.dev {
+        filter_dev_packages(packages, roots.production);
+        if !roots.kept_by_peers.optional.is_empty() {
+            // What production requires stays required; the rest of what the
+            // optional peers keep is optional.
+            let traversal = PackageTraversalIndex::new(packages);
+            let required = required_closure(packages, &traversal, &HashSet::new(), |package| {
+                !package.optional
+                    && package.root_link_names.as_ref().is_some_and(|names| {
+                        names.iter().any(|name| {
+                            roots.production.contains(name)
+                                && !roots.optional.contains(name)
+                                && !roots.kept_by_peers.optional.contains(name)
+                        })
+                    })
+            });
+            drop(traversal);
+            for (package, required) in packages.iter_mut().zip(required) {
+                package.optional |= !required;
+            }
+        }
+    }
+    if omit_policy.optional {
+        filter_optional_packages_for_install(packages, roots.optional, ambient_peer_installs);
+    }
+}
+
 pub(super) fn filter_optional_packages_for_install(
     packages: &mut Vec<InstallPackage>,
     optional_roots: &HashSet<String>,
@@ -2813,24 +2917,47 @@ pub(super) fn filter_optional_packages_for_install(
 
     let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
     let traversal = PackageTraversalIndex::new(packages);
+    let keep_closure = required_closure(packages, &traversal, &ambient_names, |package| {
+        !package.optional
+            && (package.is_direct
+                || package.root_link_names.as_ref().is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| !ambient_names.contains(name.as_str()))
+                }))
+    });
+
+    for (package, _) in packages
+        .iter_mut()
+        .zip(&keep_closure)
+        .filter(|(_, kept)| **kept)
+    {
+        package.optional = false;
+    }
+    retain_packages(packages, &keep_closure);
+    original_len - packages.len()
+}
+
+/// What a required path reaches from the packages `is_root` picks: dependency
+/// edges to packages that aren't optional, and required peer edges. A
+/// package a required edge keeps although it is optional, such as a provider
+/// a required peer needs, keeps all of its dependencies: the package-level
+/// `optional` flag can't tell which of its edges are optional.
+fn required_closure(
+    packages: &[InstallPackage],
+    traversal: &PackageTraversalIndex,
+    ambient_names: &HashSet<&str>,
+    is_root: impl Fn(&InstallPackage) -> bool,
+) -> Vec<bool> {
     let mut keep_closure = vec![false; packages.len()];
     let mut promote_children = vec![false; packages.len()];
     let mut queue = VecDeque::with_capacity(packages.len());
     for (idx, package) in packages.iter().enumerate() {
-        if package.optional {
-            continue;
-        }
-        let has_non_ambient_root_link = package.root_link_names.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| !ambient_names.contains(name.as_str()))
-        });
-        if package.is_direct || has_non_ambient_root_link {
+        if is_root(package) {
             keep_closure[idx] = true;
             queue.push_back(idx);
         }
     }
-
     let is_ambient_peer = |package: &InstallPackage| -> bool {
         !package.is_direct
             && package.root_link_names.as_ref().is_some_and(|names| {
@@ -2879,16 +3006,7 @@ pub(super) fn filter_optional_packages_for_install(
             }
         }
     }
-
-    for (package, _) in packages
-        .iter_mut()
-        .zip(&keep_closure)
-        .filter(|(_, kept)| **kept)
-    {
-        package.optional = false;
-    }
-    retain_packages(packages, &keep_closure);
-    original_len - packages.len()
+    keep_closure
 }
 
 /// A required package that can't run on this OS or CPU, reported as the
@@ -3176,7 +3294,8 @@ fn lockfile_satisfies_fast_path_with_rows_and_optional_roots(
     input: LockfileReplayInput<'_>,
 ) -> bool {
     let mut local_index =
-        LocalSourceReplayIndex::new(input.lockfile_dir, input.deps, input.workspace);
+        LocalSourceReplayIndex::new(input.lockfile_dir, input.deps, input.workspace)
+            .with_local_rows(rows.packages);
     lockfile_satisfies_fast_path_with_index(
         lockfile,
         rows,
@@ -3495,6 +3614,8 @@ struct LocalSourceReplayIndex<'a> {
     manifest_semantics: HashMap<PathBuf, Option<LocalManifestSemantics>>,
     canonical_paths: HashMap<String, Option<PathBuf>>,
     verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    /// The lockfile's own directory and link rows, relative to it.
+    local_row_sources: Vec<String>,
 }
 
 impl<'a> LocalSourceReplayIndex<'a> {
@@ -3514,11 +3635,27 @@ impl<'a> LocalSourceReplayIndex<'a> {
             manifest_semantics: HashMap::new(),
             canonical_paths: HashMap::new(),
             verified_local_archives: HashMap::new(),
+            local_row_sources: Vec::new(),
         }
     }
 
     fn into_verified_local_archives(self) -> HashMap<PathBuf, (u64, std::time::SystemTime)> {
         self.verified_local_archives
+    }
+
+    /// Note the lockfile's directory and link rows, from whose workspace
+    /// packages local sources are reachable.
+    fn with_local_rows(mut self, packages: &[&lpm_lockfile::LockedPackage]) -> Self {
+        self.local_row_sources = packages
+            .iter()
+            .filter_map(|package| match package.source_kind() {
+                Some(Ok(
+                    lpm_lockfile::Source::Directory { path } | lpm_lockfile::Source::Link { path },
+                )) => Some(path),
+                _ => None,
+            })
+            .collect();
+        self
     }
 
     fn canonicalize_relative(&mut self, relative: &str) -> Option<PathBuf> {
@@ -3574,22 +3711,11 @@ impl<'a> LocalSourceReplayIndex<'a> {
         package_name: &str,
         package_version: &str,
     ) -> bool {
-        if let Some(workspace) = self.workspace {
-            let sources = self.workspace_canonical_sources.get_or_insert_with(|| {
-                let mut set = HashSet::with_capacity(workspace.members.len() + 1);
-                if let Ok(canonical_root) = workspace.root.canonicalize() {
-                    set.insert(canonical_root.clone());
-                    for member in &workspace.members {
-                        if let Ok(relative) = member.path.strip_prefix(&workspace.root) {
-                            set.insert(canonical_root.join(relative));
-                        }
-                    }
-                }
-                set
-            });
-            if sources.contains(canonical_source) {
-                return true;
-            }
+        if self
+            .ensure_workspace_canonical_sources()
+            .contains(canonical_source)
+        {
+            return true;
         }
 
         let lockfile_dir = self.lockfile_dir;
@@ -3601,6 +3727,25 @@ impl<'a> LocalSourceReplayIndex<'a> {
             package_name.to_string(),
             package_version.to_string(),
         ))
+    }
+
+    fn ensure_workspace_canonical_sources(&mut self) -> &HashSet<PathBuf> {
+        let workspace = self.workspace;
+        self.workspace_canonical_sources.get_or_insert_with(|| {
+            let Some(workspace) = workspace else {
+                return HashSet::new();
+            };
+            let mut set = HashSet::with_capacity(workspace.members.len() + 1);
+            if let Ok(canonical_root) = workspace.root.canonicalize() {
+                set.insert(canonical_root.clone());
+                for member in &workspace.members {
+                    if let Ok(relative) = member.path.strip_prefix(&workspace.root) {
+                        set.insert(canonical_root.join(relative));
+                    }
+                }
+            }
+            set
+        })
     }
 
     fn ensure_direct_local_sources(&mut self) -> &HashSet<PathBuf> {
@@ -3627,10 +3772,29 @@ impl<'a> LocalSourceReplayIndex<'a> {
             .expect("direct_local_sources initialized immediately above")
     }
 
+    /// Whether `target` is a local package that the project's own `file:`
+    /// or `link:` dependencies reach, or those of a workspace package the
+    /// lockfile installs for the project.
     fn is_reachable_from_declared_local_source(&mut self, target: &Path) -> bool {
         if self.reachable_local_sources.is_none() {
-            let seeds: Vec<PathBuf> = self.ensure_direct_local_sources().iter().cloned().collect();
-            let mut queue = VecDeque::from(seeds);
+            let mut queue: VecDeque<PathBuf> =
+                self.ensure_direct_local_sources().iter().cloned().collect();
+            let row_sources = std::mem::take(&mut self.local_row_sources);
+            let row_dirs: Vec<PathBuf> = row_sources
+                .iter()
+                .filter_map(|path| self.canonicalize_relative(path))
+                .collect();
+            self.local_row_sources = row_sources;
+            if !row_dirs.is_empty() {
+                let lockfile_dir = self.lockfile_dir;
+                let members = self.ensure_workspace_canonical_sources().clone();
+                let discovered = self
+                    .discovered_workspace_identities
+                    .get_or_insert_with(|| build_declared_workspace_identities(lockfile_dir));
+                queue.extend(row_dirs.into_iter().filter(|dir| {
+                    members.contains(dir) || discovered.iter().any(|(path, _, _)| path == dir)
+                }));
+            }
             let mut visited = HashSet::new();
             while let Some(source) = queue.pop_front() {
                 if !visited.insert(source.clone()) {
@@ -3760,6 +3924,18 @@ pub(super) fn online_local_source_is_allowed(
     LocalSourceReplayIndex::new(lockfile_dir, deps, workspace).allows_package(package)
 }
 
+#[cfg(test)]
+pub(super) fn local_source_is_allowed_beside_rows(
+    package: &lpm_lockfile::LockedPackage,
+    rows: &[&lpm_lockfile::LockedPackage],
+    lockfile_dir: &Path,
+    workspace: Option<&lpm_workspace::Workspace>,
+) -> bool {
+    LocalSourceReplayIndex::new(lockfile_dir, &HashMap::new(), workspace)
+        .with_local_rows(rows)
+        .allows_package(package)
+}
+
 fn is_mutable_local_source(package: &lpm_lockfile::LockedPackage) -> bool {
     matches!(
         package.source_kind(),
@@ -3848,7 +4024,8 @@ fn try_lockfile_fast_path_from_rows(
 
     let rows = LockedRows::indexed(package_rows);
     let lockfile_dir = input.lockfile_path.parent()?;
-    let mut local_index = LocalSourceReplayIndex::new(lockfile_dir, input.deps, input.workspace);
+    let mut local_index = LocalSourceReplayIndex::new(lockfile_dir, input.deps, input.workspace)
+        .with_local_rows(package_rows);
     if !lockfile_satisfies_fast_path_with_index(
         lockfile,
         &rows,

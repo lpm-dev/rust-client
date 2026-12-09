@@ -20,6 +20,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) json_output: bool,
     pub(super) target_set: Option<&'a [String]>,
     pub(super) workspace_member_deps: &'a [WorkspaceMemberLink],
+    pub(super) own_workspace_peers: &'a super::workspace::OwnWorkspacePeers,
     pub(super) applied_overrides: &'a [OverrideHit],
     pub(super) override_set: &'a OverrideSet,
     pub(super) peer_warnings: &'a [PeerWarning],
@@ -95,6 +96,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         json_output,
         target_set,
         workspace_member_deps,
+        own_workspace_peers,
         applied_overrides,
         override_set,
         peer_warnings,
@@ -558,10 +560,13 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         }
         // invariant: surface workspace member deps that
         // were linked locally instead of going through the registry.
-        if !workspace_member_deps.is_empty() {
+        let mut linked_members = workspace_member_deps
+            .iter()
+            .filter(|member| !own_workspace_peers.holds_name_against(member))
+            .peekable();
+        if linked_members.peek().is_some() {
             json["workspace_members"] = serde_json::Value::Array(
-                workspace_member_deps
-                    .iter()
+                linked_members
                     .map(|m| {
                         serde_json::json!({
                             "name": m.name,

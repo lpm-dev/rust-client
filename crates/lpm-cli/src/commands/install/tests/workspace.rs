@@ -688,9 +688,13 @@ async fn link_workspace_members_leaves_the_root_to_a_root_target_in_the_same_ins
         optional: false,
     }];
 
-    let linked = super::super::workspace::as_recursive_target(true, async {
-        link_workspace_members(&app_dir, &members, &Default::default())
-    })
+    let linked = super::super::workspace::as_recursive_target(
+        super::super::workspace::RecursiveTarget::new(
+            true,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ),
+        async { link_workspace_members(&app_dir, &members, &Default::default()) },
+    )
     .await
     .unwrap();
 
@@ -969,7 +973,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
         super::super::workspace::own_workspace_peer_links(
             &pkg,
             &workspace,
-            &all_members,
+            &super::super::workspace::members_by_name(&all_members),
             omit_policy,
         )
         .0
@@ -998,15 +1002,16 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
             dev: false,
             optional: true,
         }),
-        ["@test/both", "@test/icons", "@test/theme"],
-        "with optional dependencies left out, an optional peer isn't linked, and a peer \
-         whose optionalDependencies entry overrides its dependencies entry is",
+        ["@test/both", "@test/extra", "@test/icons", "@test/theme"],
+        "with optional dependencies left out, a peer whose optionalDependencies entry \
+         overrides its dependencies entry is linked, and an optional peer stays for the \
+         install to leave out, so the lockfile doesn't depend on the omit policy",
     );
     assert!(
         super::super::workspace::own_workspace_peer_links(
             &pkg,
             &workspace,
-            &all_members,
+            &super::super::workspace::members_by_name(&all_members),
             InstallOmitPolicy::default(),
         )
         .0
@@ -1237,7 +1242,7 @@ fn own_workspace_peer_links_report_a_required_peer_in_a_workspace_without_member
     let (links, warnings) = super::super::workspace::own_workspace_peer_links(
         &pkg,
         &workspace,
-        &all_members,
+        &super::super::workspace::members_by_name(&all_members),
         InstallOmitPolicy::default(),
     );
 
@@ -1598,5 +1603,301 @@ fn file_link_member_extraction_links_local_path_deps_that_resolve_to_members() {
         links,
         vec![("bar", "bar"), ("alias-foo", "foo")],
         "an alias gets its own link and a duplicate of an existing (name, realpath) link is dropped",
+    );
+}
+
+fn package_json(value: serde_json::Value) -> lpm_workspace::PackageJson {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn the_lockfile_records_an_own_peer_only_as_the_exact_member_under_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("packages/app");
+    let provider_dir = dir.path().join("packages/provider");
+    let peer = member_link("@test/provider", &provider_dir);
+    let lockfile_with = |root: lpm_lockfile::LockedRootResolution, ambient: bool| {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile
+            .root_resolutions
+            .insert("@test/provider".to_string(), root);
+        if ambient {
+            lockfile.ambient_peer_installs = vec!["@test/provider".to_string()];
+        }
+        lockfile
+    };
+    let exact = lpm_lockfile::LockedRootResolution {
+        instance_id: None,
+        package: "@test/provider".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("directory+../provider".to_string()),
+    };
+    let records = |lockfile: &lpm_lockfile::Lockfile| {
+        super::super::workspace::lockfile_records_own_peer(lockfile, &project_dir, &peer)
+    };
+
+    assert!(records(&lockfile_with(exact.clone(), false)));
+    assert!(
+        !records(&lockfile_with(exact.clone(), true)),
+        "a dependency's automatic peer"
+    );
+    assert!(!records(&lpm_lockfile::Lockfile::new()), "no root");
+    for (field, root) in [
+        (
+            "version",
+            lpm_lockfile::LockedRootResolution {
+                version: "2.0.0".to_string(),
+                ..exact.clone()
+            },
+        ),
+        (
+            "package",
+            lpm_lockfile::LockedRootResolution {
+                package: "@test/other".to_string(),
+                ..exact.clone()
+            },
+        ),
+        (
+            "registry source",
+            lpm_lockfile::LockedRootResolution {
+                source: Some("registry+https://registry.npmjs.org".to_string()),
+                ..exact.clone()
+            },
+        ),
+        (
+            "another directory",
+            lpm_lockfile::LockedRootResolution {
+                source: Some("directory+../elsewhere".to_string()),
+                ..exact
+            },
+        ),
+    ] {
+        assert!(!records(&lockfile_with(root, false)), "{field}");
+    }
+}
+
+#[test]
+fn a_root_under_a_peer_name_is_stray_unless_the_project_installs_exactly_that_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("packages/app");
+    let provider_dir = dir.path().join("packages/provider");
+    let peer = member_link("@test/provider", &provider_dir);
+    let unbuilt_projection = WorkspaceMemberLink {
+        source_dir: provider_dir.join("dist"),
+        ..peer.clone()
+    };
+    let lockfile = |name: &str, ambient: bool| {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.root_resolutions.insert(
+            name.to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: None,
+                package: "@test/provider".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("directory+../provider".to_string()),
+            },
+        );
+        if ambient {
+            lockfile.ambient_peer_installs = vec![name.to_string()];
+        }
+        lockfile
+    };
+    let manifest = |declared_in: Option<&str>| {
+        let mut manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "peerDependencies": { "@test/provider": "workspace:*" }
+        });
+        if let Some(field) = declared_in {
+            manifest[field] = serde_json::json!({ "@test/provider": "workspace:*" });
+        }
+        package_json(manifest)
+    };
+    let stray = |lockfile: &lpm_lockfile::Lockfile,
+                 pkg: &lpm_workspace::PackageJson,
+                 own_peers: &[WorkspaceMemberLink]| {
+        super::super::workspace::stray_peer_root(lockfile, &project_dir, pkg, own_peers)
+            .map(|stray| stray.name.to_string())
+    };
+    let own_peers = std::slice::from_ref(&peer);
+
+    assert_eq!(
+        stray(
+            &lockfile("@test/provider", false),
+            &manifest(None),
+            own_peers
+        ),
+        None
+    );
+    assert_eq!(
+        stray(&lockfile("@test/provider", true), &manifest(None), &[]),
+        None,
+        "a dependency's automatic peer"
+    );
+    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
+        assert_eq!(
+            stray(
+                &lockfile("@test/provider", false),
+                &manifest(Some(field)),
+                &[]
+            ),
+            None,
+            "declared in {field}"
+        );
+    }
+    assert_eq!(
+        stray(&lockfile("@test/other", false), &manifest(None), &[]),
+        None,
+        "not a peer name"
+    );
+    assert_eq!(
+        stray(&lockfile("@test/provider", false), &manifest(None), &[]),
+        Some("@test/provider".to_string()),
+        "no own peer of that name"
+    );
+    assert_eq!(
+        stray(
+            &lockfile("@test/provider", false),
+            &manifest(None),
+            std::slice::from_ref(&unbuilt_projection)
+        ),
+        Some("@test/provider".to_string()),
+        "a peer whose publish directory isn't built is never installed from its member"
+    );
+}
+
+#[test]
+fn a_peers_dependencies_from_outside_the_workspace_are_found_through_its_workspace_closure() {
+    let root = PathBuf::from("/workspace");
+    let workspace = |root_dependencies: serde_json::Value,
+                     members: &[(&str, &str, serde_json::Value)]| {
+        lpm_workspace::Workspace {
+            root: root.clone(),
+            root_package: package_json(serde_json::json!({
+                "name": "monorepo",
+                "version": "1.0.0",
+                "dependencies": root_dependencies,
+            })),
+            members: members
+                .iter()
+                .map(
+                    |(name, version, dependencies)| lpm_workspace::WorkspaceMember {
+                        path: root.join("packages").join(name),
+                        package: package_json(serde_json::json!({
+                            "name": name,
+                            "version": version,
+                            "dependencies": dependencies,
+                        })),
+                    },
+                )
+                .collect(),
+        }
+    };
+    let peer = member_link("provider", &root.join("packages/provider"));
+    let leaves_dependencies = |provider: serde_json::Value, util: serde_json::Value| {
+        super::super::workspace::peer_has_external_dependencies(
+            &workspace(
+                serde_json::json!({}),
+                &[("provider", "1.0.0", provider), ("util", "1.0.0", util)],
+            ),
+            &peer,
+        )
+    };
+    let none = || serde_json::json!({});
+
+    assert!(!leaves_dependencies(none(), none()));
+    assert!(!leaves_dependencies(
+        serde_json::json!({ "util": "workspace:*" }),
+        none()
+    ));
+    assert!(
+        !leaves_dependencies(serde_json::json!({ "util": "^1.0.0" }), none()),
+        "a range the member satisfies"
+    );
+    assert!(
+        leaves_dependencies(
+            serde_json::json!({ "util": "workspace:*" }),
+            serde_json::json!({ "zz-leaf": "1.0.0" })
+        ),
+        "through a workspace dependency"
+    );
+    assert!(
+        !leaves_dependencies(
+            serde_json::json!({ "util": "workspace:*" }),
+            serde_json::json!({ "provider": "workspace:*" })
+        ),
+        "a cycle ends"
+    );
+    for spec in [
+        "^2.0.0",
+        "github:acme/util",
+        "file:../../vendor/util",
+        "https://example.com/util.tgz",
+        "npm:zz-leaf@1.0.0",
+    ] {
+        assert!(
+            leaves_dependencies(serde_json::json!({ "util": spec }), none()),
+            "{spec}"
+        );
+    }
+
+    let root_peer = member_link("monorepo", &root);
+    assert!(
+        super::super::workspace::peer_has_external_dependencies(
+            &workspace(serde_json::json!({ "zz-leaf": "1.0.0" }), &[]),
+            &root_peer,
+        ),
+        "a peer on the workspace root"
+    );
+}
+
+#[test]
+fn a_declared_name_holds_only_against_another_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_dir = |name: &str| dir.path().join("packages").join(name);
+    let pkg = package_json(serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": {
+            "a": "workspace:*",
+            "c": "file:../../vendor/c",
+            "e": "file:packages/e",
+            "f": "link:packages/f/dist"
+        },
+        "devDependencies": { "b": "^1.0.0" },
+    }));
+    let declared = super::super::workspace::DeclaredNames::new(
+        dir.path(),
+        &pkg,
+        &[
+            member_link("a", &member_dir("a")),
+            member_link("b", &member_dir("b")),
+        ],
+    );
+
+    assert!(!declared.hold_against(&member_link("a", &member_dir("a"))));
+    assert!(!declared.hold_against(&member_link("b", &member_dir("b"))));
+    assert!(
+        declared.hold_against(&WorkspaceMemberLink {
+            link_name: "a".to_string(),
+            ..member_link("other", &member_dir("other"))
+        }),
+        "another member under the declared name"
+    );
+    assert!(
+        declared.hold_against(&member_link("c", &member_dir("c"))),
+        "a name declared for a package outside the workspace"
+    );
+    assert!(!declared.hold_against(&member_link("d", &member_dir("d"))));
+    assert!(
+        !declared.hold_against(&member_link("e", &member_dir("e"))),
+        "a file: declaration of the member's directory"
+    );
+    assert!(
+        !declared.hold_against(&WorkspaceMemberLink {
+            source_dir: member_dir("f").join("dist"),
+            ..member_link("f", &member_dir("f"))
+        }),
+        "a link: declaration of the member's publish directory"
     );
 }

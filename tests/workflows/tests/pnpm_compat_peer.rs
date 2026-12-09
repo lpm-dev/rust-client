@@ -1660,5 +1660,34 @@ async fn a_members_plugin_takes_its_own_peer_rather_than_a_workspace_dependencys
             "2.0.0",
             "{label}: member b's rx is b's own, not a declaration of member a's"
         );
+        let root_rx = || {
+            let manifest: serde_json::Value =
+                serde_json::from_str(&project.read_file("packages/a/node_modules/rx/package.json"))
+                    .expect("parse member a's rx manifest");
+            manifest["version"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(
+            (
+                root_rx(),
+                peer_version_seen_by(&project, "packages/a", "b", "rx")
+            ),
+            ("2.0.0".to_string(), "1.0.0".to_string()),
+            "{label}: member a's root holds the plugin's automatic peer, member b keeps its own"
+        );
+
+        let _ = std::fs::remove_dir_all(project.path().join("packages/a/node_modules"));
+        let output = lpm_with_registry(&project, &mock.url())
+            .current_dir(project.path().join(dir))
+            .args(INSTALL_ARGS)
+            .args(args)
+            .arg("--frozen-lockfile")
+            .output()
+            .expect("failed to run lpm install");
+        assert!(
+            output.status.success(),
+            "{label} frozen\n{}",
+            output_text(&output)
+        );
+        assert_eq!(root_rx(), "2.0.0", "{label}: frozen replay");
     }
 }

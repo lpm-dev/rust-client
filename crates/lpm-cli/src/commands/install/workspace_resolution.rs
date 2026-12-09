@@ -1104,8 +1104,9 @@ pub(super) fn finish_resolution() {
 pub(super) struct MemberPeerIssues<'a> {
     pub(super) warnings: &'a mut Vec<PeerWarning>,
     pub(super) conflicts: &'a mut Vec<lpm_resolver::PeerConflictReport>,
-    /// The member's own manifest dependencies, by local name.
-    pub(super) declared: &'a HashMap<String, String>,
+    /// The names the member's own manifest declares as dependencies, and its
+    /// own workspace peers installed from the store.
+    pub(super) declared: &'a HashSet<&'a str>,
 }
 
 pub(super) async fn reconcile_root_peer_providers(
@@ -1159,15 +1160,39 @@ pub(super) async fn reconcile_root_peer_providers(
 pub(super) fn reconcile_ambient_peer_roots(
     packages: &mut [InstallPackage],
     ambient_peer_installs: &mut Vec<String>,
-    manifest_dependencies: &HashMap<String, String>,
+    manifest_dependencies: &HashSet<&str>,
+    member_links: &HashSet<&str>,
 ) -> Result<(), LpmError> {
+    // A dependency's automatic peer never holds a name the project's own
+    // package holds, or one it links to a workspace member: that root is the
+    // project's own.
+    let held: HashSet<String> = packages
+        .iter()
+        .filter(|package| package.is_direct)
+        .filter_map(|package| package.root_link_names.as_ref())
+        .flatten()
+        .map(String::as_str)
+        .filter(|name| manifest_dependencies.contains(name))
+        .chain(member_links.iter().copied())
+        .map(str::to_string)
+        .collect();
+    if !held.is_empty() {
+        for package in packages.iter_mut().filter(|package| !package.is_direct) {
+            if let Some(names) = &mut package.root_link_names {
+                names.retain(|name| !held.contains(name));
+                if names.is_empty() {
+                    package.root_link_names = None;
+                }
+            }
+        }
+    }
     let manifest_root_instances = packages
         .iter()
         .filter(|package| {
             package.root_link_names.as_ref().is_some_and(|names| {
                 names
                     .iter()
-                    .any(|name| manifest_dependencies.contains_key(name))
+                    .any(|name| manifest_dependencies.contains(name.as_str()))
             })
         })
         .filter_map(|package| package.instance_id)
@@ -1178,7 +1203,7 @@ pub(super) fn reconcile_ambient_peer_roots(
                 continue;
             };
             if manifest_root_instances.contains(target)
-                && !manifest_dependencies.contains_key(&peer.target_name)
+                && !manifest_dependencies.contains(peer.target_name.as_str())
             {
                 ambient_peer_installs.push(peer.target_name.clone());
             }
@@ -1189,10 +1214,12 @@ pub(super) fn reconcile_ambient_peer_roots(
         .iter()
         .filter_map(|package| package.root_link_names.as_ref())
         .flatten()
-        .filter(|name| manifest_dependencies.contains_key(*name))
+        .filter(|name| manifest_dependencies.contains(name.as_str()))
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    ambient_peer_installs.retain(|name| !declared_root_links.contains(name.as_str()));
+    ambient_peer_installs.retain(|name| {
+        !declared_root_links.contains(name.as_str()) && !member_links.contains(name.as_str())
+    });
     ambient_peer_installs.sort_unstable();
     ambient_peer_installs.dedup();
 
@@ -1320,9 +1347,9 @@ fn bound_to_own_declaration(
     packages: &[InstallPackage],
     consumer: &InstallPackage,
     warning: &PeerWarning,
-    declared: &HashMap<String, String>,
+    declared: &HashSet<&str>,
 ) -> bool {
-    if !declared.contains_key(&warning.peer) {
+    if !declared.contains(warning.peer.as_str()) {
         return false;
     }
     let linked_as_the_peer = |package: &InstallPackage| {
@@ -1523,7 +1550,7 @@ impl RootProviderSnapshot {
         project_dir: &Path,
         packages: &mut Vec<InstallPackage>,
         warning: &PeerWarning,
-        declared: &HashMap<String, String>,
+        declared: &HashSet<&str>,
     ) -> bool {
         super::ensure_install_package_instance_ids(packages);
         let Ok(range) = lpm_resolver::NpmRange::parse(&warning.required_range) else {
@@ -2543,7 +2570,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -2640,7 +2667,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
         assert!(warnings.is_empty());
@@ -2733,7 +2760,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -2800,7 +2827,8 @@ mod tests {
         reconcile_ambient_peer_roots(
             &mut packages,
             &mut ambient,
-            &HashMap::from([("workspace-lib".to_string(), "workspace:*".to_string())]),
+            &HashSet::from(["workspace-lib"]),
+            &HashSet::new(),
         )
         .expect("reconcile declared workspace provider");
 
@@ -2843,7 +2871,8 @@ mod tests {
         reconcile_ambient_peer_roots(
             &mut packages,
             &mut ambient,
-            &HashMap::from([("react-17".to_string(), "npm:react@17".to_string())]),
+            &HashSet::from(["react-17"]),
+            &HashSet::new(),
         )
         .expect("reconcile canonical peer beside manifest alias");
 
@@ -2857,6 +2886,59 @@ mod tests {
                 &["react".to_string()][..],
                 Some(&["react".to_string(), "react-17".to_string()][..]),
             ),
+        );
+    }
+
+    #[test]
+    fn an_automatic_peer_keeps_its_root_under_a_declared_name_no_direct_package_holds() {
+        let source = "registry+https://registry.npmjs.org";
+        let instance = |name: &str, version: &str, path: &str| {
+            lpm_common::PackageInstanceId::derive(name, version, source, path)
+        };
+        let peer_on = |target: &InstallPackage| lpm_common::PeerEdge {
+            local_name: "foo".to_string(),
+            target_name: "foo".to_string(),
+            target_version: target.version.clone(),
+            target_wrapper_id: target.wrapper_id_for_source(),
+            optional: false,
+        };
+        let mut foo_two = install_package("foo", source, false);
+        foo_two.version = "2.0.0".to_string();
+        foo_two.instance_id = Some(instance("foo", "2.0.0", "root/foo"));
+        foo_two.root_link_names = Some(vec!["foo".to_string()]);
+        let mut foo_one = install_package("foo", source, false);
+        foo_one.instance_id = Some(instance("foo", "1.0.0", "root/wrapper/foo"));
+        let mut consumer = install_package("zz-p2", source, true);
+        consumer.instance_id = Some(instance("zz-p2", "1.0.0", "root/zz-p2"));
+        consumer.peers = vec![peer_on(&foo_two)];
+        consumer
+            .peer_targets
+            .insert("foo".to_string(), foo_two.instance_id.unwrap());
+        let mut nested = install_package("nested", source, false);
+        nested.instance_id = Some(instance("nested", "1.0.0", "root/wrapper/nested"));
+        nested.peers = vec![peer_on(&foo_one)];
+        nested
+            .peer_targets
+            .insert("foo".to_string(), foo_one.instance_id.unwrap());
+        let mut packages = vec![consumer, nested, foo_two, foo_one];
+        let mut ambient = vec!["foo".to_string()];
+
+        reconcile_ambient_peer_roots(
+            &mut packages,
+            &mut ambient,
+            &HashSet::from(["foo", "zz-p2"]),
+            &HashSet::new(),
+        )
+        .expect("an unresolved optional declaration leaves the automatic peer its root");
+
+        let roots = packages
+            .iter()
+            .filter(|package| package.name == "foo")
+            .map(|package| (package.version.as_str(), package.root_link_names.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roots,
+            vec![("2.0.0", Some(vec!["foo".to_string()])), ("1.0.0", None)]
         );
     }
 
@@ -3009,7 +3091,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -3069,7 +3151,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
 
@@ -3132,7 +3214,7 @@ mod tests {
             MemberPeerIssues {
                 warnings: &mut warnings,
                 conflicts: &mut Vec::new(),
-                declared: &HashMap::new(),
+                declared: &HashSet::new(),
             },
         ));
         assert_eq!(warnings.len(), 1);
