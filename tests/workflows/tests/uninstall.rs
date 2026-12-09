@@ -711,7 +711,7 @@ async fn uninstall_keeps_a_version_13_lockfile_at_version_13_until_an_install_re
     );
     assert!(project.read_file("lpm.lock").contains(&format!(
         "lockfile-version = {}",
-        lpm_lockfile::LOCKFILE_VERSION
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC
     )));
     assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
 }

@@ -566,6 +566,9 @@ fn write_locked_package(
     if !pkg.alias_dependencies.is_empty() {
         write_kv_bare_alias_dependencies(out, &pkg.alias_dependencies);
     }
+    if !pkg.optional_dependencies.is_empty() {
+        write_kv_bare_str_array(out, "optional-dependencies", &pkg.optional_dependencies);
+    }
     if !pkg.peers.is_empty() {
         write_kv_bare_str_array(out, "peers", &pkg.peers);
     }
@@ -832,6 +835,11 @@ mod tests {
             } else {
                 vec![["alias-a".into(), "real-a".into()]]
             },
+            optional_dependencies: if multi {
+                vec!["@scope/dep-b".into(), "dep-a".into()]
+            } else {
+                vec!["dep-a".into()]
+            },
             peers: if multi {
                 vec!["react@19.0.0".into(), "react-dom@19.0.0".into()]
             } else {
@@ -1066,6 +1074,7 @@ mod tests {
         pkg.dependencies.clear();
         pkg.dependency_targets.clear();
         pkg.alias_dependencies.clear();
+        pkg.optional_dependencies.clear();
         pkg.peers.clear();
         pkg.peer_edges.clear();
         pkg.peer_targets.clear();

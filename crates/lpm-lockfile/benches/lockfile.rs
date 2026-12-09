@@ -34,6 +34,7 @@ fn make_lockfile(n: usize) -> Lockfile {
                 vec![]
             },
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,

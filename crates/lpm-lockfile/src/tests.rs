@@ -33,6 +33,7 @@ fn sample_lockfile() -> Lockfile {
 
         dependencies: vec!["react@999.999.999".to_string()],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -57,6 +58,7 @@ fn sample_lockfile() -> Lockfile {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -705,6 +707,232 @@ fn the_upgradable_version_waits_for_peer_edges_an_older_lockfile_left_unflagged(
         LOCKFILE_VERSION_WITH_STRUCTURED_PEERS,
         "rows without instances need a fresh resolution"
     );
+}
+
+/// `host`, a root, depends on `child` through an edge that is optional when
+/// `optional_edge`.
+fn lockfile_with_a_dependency_edge(optional_edge: bool) -> Lockfile {
+    let host_id = instance_id("root/host");
+    let child_id = instance_id("root/host/child");
+    let source = "registry+https://registry.npmjs.org";
+    let mut lockfile = Lockfile::new();
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(host_id),
+        name: "host".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(source.to_string()),
+        dependencies: vec!["child@1.0.0".to_string()],
+        dependency_targets: BTreeMap::from([("child".to_string(), child_id)]),
+        optional_dependencies: if optional_edge {
+            vec!["child".to_string()]
+        } else {
+            Vec::new()
+        },
+        ..LockedPackage::default()
+    });
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(child_id),
+        name: "child".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(source.to_string()),
+        optional: optional_edge,
+        ..LockedPackage::default()
+    });
+    lockfile.root_resolutions.insert(
+        "host".to_string(),
+        LockedRootResolution {
+            instance_id: Some(host_id),
+            package: "host".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    lockfile.importers.insert(
+        ".".to_string(),
+        ImporterSnapshot {
+            dependencies: BTreeMap::from([("host".to_string(), "1.0.0".to_string())]),
+            ..ImporterSnapshot::default()
+        },
+    );
+    lockfile
+}
+
+fn host_row(lockfile: &Lockfile) -> &LockedPackage {
+    lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .find(|package| package.name == "host")
+        .expect("the host is locked")
+}
+
+#[test]
+fn an_optional_dependency_edge_round_trips_through_the_fast_reader() {
+    let lockfile = lockfile_with_a_dependency_edge(true);
+
+    let encoded = lockfile
+        .to_toml()
+        .expect("serialize an optional dependency edge");
+    let decoded = crate::toml_reader::try_parse_lockfile_fast(&encoded)
+        .expect("the fast reader parses optional dependency edges without the serde fallback");
+
+    assert!(
+        encoded.contains("optional-dependencies = [\"child\"]"),
+        "{encoded}"
+    );
+    assert_eq!(host_row(&decoded).optional_dependencies, ["child"]);
+    assert_eq!(decoded, Lockfile::from_toml(&encoded).unwrap());
+    assert!(
+        !lockfile_with_a_dependency_edge(false)
+            .to_toml()
+            .unwrap()
+            .contains("optional-dependencies"),
+        "a row without optional edges writes no key"
+    );
+}
+
+#[test]
+fn a_lockfile_records_optional_dependency_edges_only_from_version_14_and_only_for_its_slots() {
+    let older = at_version(lockfile_with_a_dependency_edge(true), 13);
+    let write_error = older
+        .to_toml()
+        .expect_err("a version 13 writer records no optional dependency edges");
+    let current = lockfile_with_a_dependency_edge(true).to_toml().unwrap();
+    let read_error =
+        Lockfile::from_toml(&current.replacen("lockfile-version = 15", "lockfile-version = 13", 1))
+            .expect_err("a version 13 file records none either");
+    for error in [write_error, read_error] {
+        assert!(error.to_string().contains("optional dependency"), "{error}");
+    }
+    let at_14 = at_version(lockfile_with_a_dependency_edge(true), 14);
+    let decoded = Lockfile::from_toml(&at_14.to_toml().expect("a version 14 writer keeps them"))
+        .expect("a version 14 reader takes them");
+    assert_eq!(host_row(&decoded).optional_dependencies, ["child"]);
+
+    let host_index = |lockfile: &Lockfile| {
+        lockfile
+            .packages
+            .iter()
+            .position(|package| package.name == "host")
+            .expect("the host is locked")
+    };
+    for (case, slots) in [
+        ("an unknown slot", vec!["missing"]),
+        ("a repeated slot", vec!["child", "child"]),
+    ] {
+        let mut malformed = lockfile_with_a_dependency_edge(true);
+        let host = host_index(&malformed);
+        malformed.packages[host].optional_dependencies =
+            slots.iter().map(|slot| slot.to_string()).collect();
+        let raw = toml::to_string_pretty(&malformed).expect("serialize the malformed fixture");
+        malformed.to_toml().expect_err(case);
+        Lockfile::from_toml(&raw).expect_err(case);
+    }
+}
+
+#[test]
+fn optional_dependency_slots_must_be_listed_in_order() {
+    let mut lockfile = lockfile_with_a_dependency_edge(true);
+    let another_id = instance_id("root/host/another");
+    lockfile.add_package(LockedPackage {
+        instance_id: Some(another_id),
+        name: "another".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        optional: true,
+        ..LockedPackage::default()
+    });
+    let host = lockfile
+        .packages
+        .iter()
+        .position(|package| package.name == "host")
+        .expect("the host is locked");
+    lockfile.packages[host]
+        .dependencies
+        .push("another@1.0.0".to_string());
+    lockfile.packages[host]
+        .dependency_targets
+        .insert("another".to_string(), another_id);
+    lockfile.packages[host].optional_dependencies =
+        vec!["another".to_string(), "child".to_string()];
+    lockfile
+        .to_toml()
+        .expect("the same slots in order validate");
+
+    lockfile.packages[host].optional_dependencies.reverse();
+    let raw = toml::to_string_pretty(&lockfile).expect("serialize the reversed slots");
+    let error = lockfile
+        .to_toml()
+        .expect_err("slots out of order don't validate");
+    Lockfile::from_toml(&raw).expect_err("nor do they read");
+
+    assert!(error.to_string().contains("optional"), "{error}");
+}
+
+#[test]
+fn the_workspace_package_id_covers_optional_dependency_edges_from_version_14() {
+    let required = host_row(&lockfile_with_a_dependency_edge(false)).clone();
+    let mut optional = host_row(&lockfile_with_a_dependency_edge(true)).clone();
+    optional.optional = false;
+
+    for version in [LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_VERIFIED_LIBC] {
+        assert_ne!(
+            crate::model::workspace_package_id_for_version(&required, version),
+            crate::model::workspace_package_id_for_version(&optional, version),
+            "version {version}"
+        );
+    }
+    assert_eq!(
+        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&optional, 14),
+        "a row has one address from version 14 on"
+    );
+    assert_eq!(
+        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&required, 14),
+        "a row without optional dependency edges keeps its version 14 address"
+    );
+}
+
+#[test]
+fn moving_a_lockfile_below_version_14_drops_its_optional_dependency_edges() {
+    let union = workspace_union(
+        LOCKFILE_VERSION,
+        vec![("packages/app", lockfile_with_a_dependency_edge(true))],
+    );
+    let mut older = union.as_lockfile().clone();
+    older
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        .expect("move the union to schema 14");
+    let at_14 = rewritten_union(&older);
+    assert_eq!(
+        host_row(at_14.as_lockfile()).optional_dependencies,
+        ["child"]
+    );
+
+    older
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES)
+        .expect("move the union to schema 13");
+    let at_13 = rewritten_union(&older);
+    assert!(
+        host_row(at_13.as_lockfile())
+            .optional_dependencies
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_upgradable_version_waits_for_dependency_edges_an_older_lockfile_left_unflagged() {
+    for older in [
+        LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    ] {
+        assert_eq!(
+            at_version(lockfile_with_a_dependency_edge(false), older).upgradable_version(),
+            LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+            "version {older}: any dependency edge may be an optional one"
+        );
+    }
 }
 
 #[test]
@@ -1558,6 +1786,7 @@ fn patch_records_round_trip_through_toml() {
         optional: false,
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -1713,6 +1942,7 @@ fn packages_sorted_by_name() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -1737,6 +1967,7 @@ fn packages_sorted_by_name() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -1793,6 +2024,7 @@ fn tarball_roundtrips_when_present() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some("https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz".to_string()),
@@ -1877,6 +2109,7 @@ fn tarball_mixed_population_roundtrips() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None, // old entry, not yet re-resolved
@@ -1901,6 +2134,7 @@ fn tarball_mixed_population_roundtrips() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some("https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz".to_string()),
@@ -2513,6 +2747,7 @@ fn toml_roundtrips_npm_alias_metadata() {
 
         dependencies: vec!["ansi-regex@5.0.1".to_string()],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -2537,6 +2772,7 @@ fn toml_roundtrips_npm_alias_metadata() {
 
         dependencies: vec!["strip-ansi-cjs@6.0.1".to_string()],
         alias_dependencies: vec![["strip-ansi-cjs".to_string(), "strip-ansi".to_string()]],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -2601,6 +2837,7 @@ fn empty_deps_not_serialized() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -2637,6 +2874,7 @@ fn read_fast_ignores_a_leftover_binary_lockfile() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some("https://registry.npmjs.org/reviewed/-/reviewed-1.0.0.tgz".to_string()),
@@ -2688,6 +2926,7 @@ fn pkg_with_source(name: &str, source: Option<&str>) -> LockedPackage {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -2796,6 +3035,7 @@ fn pkg_with_source_and_tarball(source: Option<&str>, tarball: Option<&str>) -> L
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: tarball.map(|s| s.to_string()),
@@ -2984,6 +3224,7 @@ fn tarball_local_source_round_trips_through_toml_with_sha256_integrity() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3039,6 +3280,7 @@ fn directory_link_sources_share_lockfile_with_registry_packages() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some("https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz".to_string()),
@@ -3063,6 +3305,7 @@ fn directory_link_sources_share_lockfile_with_registry_packages() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3087,6 +3330,7 @@ fn directory_link_sources_share_lockfile_with_registry_packages() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3111,6 +3355,7 @@ fn directory_link_sources_share_lockfile_with_registry_packages() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3135,6 +3380,7 @@ fn directory_link_sources_share_lockfile_with_registry_packages() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3452,6 +3698,7 @@ fn validate_loaded_package_rejects_a_scope_origin_mismatch() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3807,6 +4054,7 @@ fn to_toml_writer_guard_runs_per_package_and_names_first_offender() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some("https://registry.npmjs.org/good-pkg/-/good-pkg-1.0.0.tgz".to_string()),
@@ -3831,6 +4079,7 @@ fn to_toml_writer_guard_runs_per_package_and_names_first_offender() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: Some("https://e.com/bad.tgz".to_string()),
@@ -3899,6 +4148,7 @@ fn package_key_distinguishes_cross_source_same_name_version() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3923,6 +4173,7 @@ fn package_key_distinguishes_cross_source_same_name_version() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3960,6 +4211,7 @@ fn package_key_uses_unknown_sentinel_when_source_missing() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -3994,6 +4246,7 @@ fn add_package_sorts_cross_source_collisions_by_triple() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4018,6 +4271,7 @@ fn add_package_sorts_cross_source_collisions_by_triple() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4067,6 +4321,7 @@ fn find_package_by_key_disambiguates_cross_source_collisions() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4091,6 +4346,7 @@ fn find_package_by_key_disambiguates_cross_source_collisions() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4219,6 +4475,7 @@ fn locked_package_peers_round_trip_through_toml() {
 
         dependencies: vec!["use-sync-external-store@1.6.0".to_string()],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: Vec::new(),
         peer_edges: vec![
             lpm_common::PeerEdge::registry("react-compat", "react", "18.2.0"),
@@ -4272,6 +4529,7 @@ fn locked_package_peers_empty_skipped_in_serialization() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4509,6 +4767,7 @@ fn legacy_find_package_returns_some_match_under_collision() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4533,6 +4792,7 @@ fn legacy_find_package_returns_some_match_under_collision() {
 
         dependencies: vec![],
         alias_dependencies: vec![],
+        optional_dependencies: Vec::new(),
         peers: vec![],
         peer_edges: Vec::new(),
         tarball: None,
@@ -4958,6 +5218,65 @@ fn workspace_package_address_includes_every_serialized_package_field() {
 }
 
 #[test]
+fn workspace_package_address_has_stable_encoding_for_optional_edges() {
+    let row = |optional_slot: bool, optional_peer: bool| LockedPackage {
+        instance_id: Some(instance_id("root/host")),
+        name: "host".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        dependencies: vec!["child@1.0.0".to_string()],
+        dependency_targets: std::collections::BTreeMap::from([(
+            "child".to_string(),
+            instance_id("root/host/child"),
+        )]),
+        optional_dependencies: if optional_slot {
+            vec!["child".to_string()]
+        } else {
+            Vec::new()
+        },
+        peer_edges: vec![
+            lpm_common::PeerEdge::registry("react", "react", "19.0.0").optional(optional_peer),
+        ],
+        peer_targets: std::collections::BTreeMap::from([(
+            "react".to_string(),
+            instance_id("root/react"),
+        )]),
+        ..LockedPackage::default()
+    };
+    let address = |package: &LockedPackage, version: u32| {
+        crate::model::workspace_package_id_for_test(package, version)
+    };
+
+    let mut addresses = Vec::new();
+    for (optional_slot, optional_peer) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let package = row(optional_slot, optional_peer);
+        assert_eq!(
+            address(&package, 14),
+            address(&package, 15),
+            "a row keeps its address from 14 to 15"
+        );
+        addresses.push(address(&package, 15));
+    }
+    assert_eq!(
+        address(&row(false, false), 13),
+        addresses[0],
+        "a row without optional edges keeps its schema 13 address"
+    );
+    assert_eq!(
+        addresses,
+        [
+            "sha256:9eb8d3ed44dfafb8ad0ff0a8f0f073ef1cbd755e71137b8cd664646428a40a61",
+            "sha256:9471295ce36747c07595cf9f6723e4a2fb5ca6b4640b09e90987578bb9eeb53d",
+            "sha256:679097242de1adbcb12e4e7954ae9a0478b2c530c649ea1120aea08656e5889f",
+            "sha256:c06ffa8fca01c3222477c63afebf8c86dd85595a57f112a1589fd9725fe34012",
+        ],
+        "no optional edge, an optional slot, an optional peer edge, both"
+    );
+}
+
+#[test]
 fn workspace_package_address_v10_has_stable_encoding() {
     let package = LockedPackage {
         instance_id: None,
@@ -4984,6 +5303,7 @@ fn workspace_package_address_v10_has_stable_encoding() {
             "plain@3.0.0".to_string(),
         ],
         alias_dependencies: vec![["alias".to_string(), "target@4.0.0".to_string()]],
+        optional_dependencies: Vec::new(),
         peers: vec!["react@19.0.0".to_string()],
         peer_edges: Vec::new(),
         tarball: Some("https://registry.npmjs.org/@scope/package/-/package-1.2.3.tgz".to_string()),

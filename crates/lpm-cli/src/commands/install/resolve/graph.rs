@@ -417,6 +417,7 @@ pub(super) fn merge_node_into_packages(
                 root_link_names: None,
                 is_direct: node.request.direct,
                 is_lpm,
+                optional_dependencies: None,
                 peers: Vec::new(),
                 integrity: node.info.integrity(&version).map(str::to_owned),
                 unpacked_size: node.info.unpacked_size(&version),
@@ -440,6 +441,34 @@ pub(super) fn merge_node_into_packages(
         }
     }
     outcome
+}
+
+/// The draft's package, recording which of its dependency slots its
+/// manifest declares optional unless
+/// [`normalize_draft_optional_reachability`] already did.
+pub(super) fn install_package_from_draft(draft: PackageDraft) -> InstallPackage {
+    let PackageDraft { mut package, info } = draft;
+    if package.optional_dependencies.is_none() {
+        package.optional_dependencies = Some(if package.dependencies.is_empty() {
+            Vec::new()
+        } else {
+            optional_slots(
+                &package.dependencies,
+                &info.optional_dependency_names(&package.version),
+            )
+        });
+    }
+    package
+}
+
+fn optional_slots(dependencies: &[(String, String)], optional: &HashSet<String>) -> Vec<String> {
+    let mut slots: Vec<String> = dependencies
+        .iter()
+        .filter(|(local_name, _)| optional.contains(local_name))
+        .map(|(local_name, _)| local_name.clone())
+        .collect();
+    slots.sort_unstable();
+    slots
 }
 
 fn append_root_link(package: &mut InstallPackage, local_name: &str) {
@@ -689,6 +718,12 @@ pub(super) fn normalize_draft_optional_reachability(
         let identity = (package.name.clone(), package.version.clone());
         if let Some(draft) = packages.get_mut(&identity) {
             draft.package.optional = package.optional;
+            draft.package.optional_dependencies = Some(
+                optional_dependency_names
+                    .get(&identity)
+                    .map(|optional| optional_slots(&draft.package.dependencies, optional))
+                    .unwrap_or_default(),
+            );
         }
     }
 }

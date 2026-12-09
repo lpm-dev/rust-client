@@ -699,6 +699,7 @@ pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
             root_link_names: Some(vec![member.link_name.clone()]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: Some(Vec::new()),
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -1332,6 +1333,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 }),
                 is_direct: !promoted,
                 is_lpm: false,
+                optional_dependencies: Some(Vec::new()),
                 peers: Vec::new(),
                 integrity: Some(integrity.clone()),
                 unpacked_size: None,
@@ -1629,6 +1631,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 root_link_names: Some(vec![spec.local_name]),
                 is_direct: true,
                 is_lpm: false,
+                optional_dependencies: Some(Vec::new()),
                 peers: Vec::new(),
                 integrity: Some(computed_sri),
                 unpacked_size: None,
@@ -1758,6 +1761,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 root_link_names: Some(vec![local_name]),
                 is_direct: true,
                 is_lpm: false,
+                optional_dependencies: Some(Vec::new()),
                 peers: Vec::new(),
                 integrity: Some(integrity_sri),
                 unpacked_size: None,
@@ -1856,6 +1860,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             root_link_names: Some(vec![local_name]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: Some(Vec::new()),
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -1948,6 +1953,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             root_link_names: Some(vec![local_name]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: Some(Vec::new()),
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3076,6 +3082,7 @@ fn promote_workspace_member_source_graph(
         root_link_names: Some(root_link_name.into_iter().map(str::to_string).collect()),
         is_direct: false,
         is_lpm: false,
+        optional_dependencies: Some(Vec::new()),
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -3379,6 +3386,7 @@ fn recurse_local_source_deps_with_index(
                     root_link_names: Some(Vec::new()),
                     is_direct: false,
                     is_lpm: false,
+                    optional_dependencies: Some(Vec::new()),
                     peers: Vec::new(),
                     integrity: None,
                     unpacked_size: None,
@@ -3883,11 +3891,23 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                 }
             }
         }
+        // Every slot the fixup wires has a target.
+        let mut optional_dependencies: Vec<String> = specs
+            .iter()
+            .filter(|spec| {
+                spec.optional
+                    && matches!(spec.role, SourceDepRole::Dependency)
+                    && dependency_targets_out.contains_key(&spec.local_name)
+            })
+            .map(|spec| spec.local_name.clone())
+            .collect();
+        optional_dependencies.sort_unstable();
         p.dependencies = deps_out;
         p.dependency_targets = dependency_targets_out;
         p.peers = peers_out;
         p.peer_targets = peer_targets_out;
         p.aliases = aliases_out;
+        p.optional_dependencies = Some(optional_dependencies);
     }
 
     apply_local_source_optionality(packages, source_deps);

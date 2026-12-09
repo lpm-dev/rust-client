@@ -405,6 +405,7 @@ fn lockfile_round_trip_100_packages() {
                 vec![]
             },
             alias_dependencies: vec![],
+            optional_dependencies: Vec::new(),
             peers: vec![],
             peer_edges: Vec::new(),
             tarball: None,

@@ -986,6 +986,7 @@ fn wrapper_id_and_materialization_helpers_cover_every_source_kind() {
             root_link_names: None,
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -1040,6 +1041,7 @@ fn tarball_remote_and_local_produce_distinct_wrapper_ids() {
         root_link_names: None,
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -1064,6 +1066,7 @@ fn tarball_remote_and_local_produce_distinct_wrapper_ids() {
         root_link_names: None,
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -1623,6 +1626,7 @@ fn local_source_expansion_respects_auto_install_peers_false() {
         root_link_names: Some(vec!["local-package".to_string()]),
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -2030,6 +2034,7 @@ async fn store_path_or_err_routes_directory_to_canonical_realpath() {
         root_link_names: Some(vec!["p1".to_string()]),
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -2073,6 +2078,7 @@ async fn store_path_or_err_directory_errors_on_missing_source() {
         root_link_names: Some(vec!["missing".to_string()]),
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -2628,6 +2634,7 @@ async fn pre_resolve_link_dep_routes_through_store_path_to_canonical_realpath() 
         root_link_names: Some(vec!["linked".to_string()]),
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -3002,6 +3009,7 @@ fn apply_post_resolve_fixup_populates_directory_dependencies() {
             root_link_names: Some(vec!["a".to_string()]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3026,6 +3034,7 @@ fn apply_post_resolve_fixup_populates_directory_dependencies() {
             root_link_names: None,
             is_direct: false,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3050,6 +3059,7 @@ fn apply_post_resolve_fixup_populates_directory_dependencies() {
             root_link_names: Some(Vec::new()), // transitive
             is_direct: false,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3125,6 +3135,158 @@ fn apply_post_resolve_fixup_populates_directory_dependencies() {
 }
 
 #[test]
+fn apply_post_resolve_fixup_records_the_optional_slots_it_wires() {
+    // Direct test of the post-resolve fix-up. Build a synthetic
+    // `packages` vec with:
+    // - directory dep "a" (transitive deps: [lodash, b])
+    // - registry dep "lodash@4.17.21"
+    // - directory dep "b"
+    // Build matching source_deps. After fix-up, "a"'s dependencies
+    // field has [(lodash, 4.17.21), (b, f-...)].
+    let mut packages = vec![
+        InstallPackage {
+            instance_id: None,
+            dependency_targets: HashMap::new(),
+            peer_targets: HashMap::new(),
+            name: "a".to_string(),
+            version: "1.0.0".to_string(),
+            source: "directory+./packages/a".to_string(),
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            root_link_names: Some(vec!["a".to_string()]),
+            is_direct: true,
+            is_lpm: false,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: Some(format!("sha256-{}", "ab".repeat(32))),
+        },
+        InstallPackage {
+            instance_id: None,
+            dependency_targets: HashMap::new(),
+            peer_targets: HashMap::new(),
+            name: "lodash".to_string(),
+            version: "4.17.21".to_string(),
+            source: "registry+https://registry.npmjs.org".to_string(),
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            root_link_names: None,
+            is_direct: false,
+            is_lpm: false,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        },
+        InstallPackage {
+            instance_id: None,
+            dependency_targets: HashMap::new(),
+            peer_targets: HashMap::new(),
+            name: "b".to_string(),
+            version: "1.0.0".to_string(),
+            source: "directory+./packages/b".to_string(),
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            root_link_names: Some(Vec::new()), // transitive
+            is_direct: false,
+            is_lpm: false,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: Some(format!("sha256-{}", "cd".repeat(32))),
+        },
+    ];
+
+    let mut source_deps = HashMap::new();
+    source_deps.insert(
+        "directory+./packages/a".to_string(),
+        vec![
+            SourceDep {
+                local_name: "lodash".to_string(),
+                raw_spec: "^4.0.0".to_string(),
+                kind: DepKind::Registry,
+                role: SourceDepRole::Dependency,
+                optional: true,
+                auto_install: true,
+                target_source: None,
+                registry_root: None,
+            },
+            SourceDep {
+                local_name: "b".to_string(),
+                raw_spec: "file:../b".to_string(),
+                kind: DepKind::FileDir,
+                role: SourceDepRole::Dependency,
+                optional: false,
+                auto_install: true,
+                target_source: Some("directory+./packages/b".to_string()),
+                registry_root: None,
+            },
+        ],
+    );
+
+    apply_post_resolve_directory_link_fixup(&mut packages, &source_deps).unwrap();
+
+    let a = packages.iter().find(|p| p.name == "a").unwrap();
+    assert_eq!(
+        a.optional_dependencies.as_deref(),
+        Some(&["lodash".to_string()][..]),
+        "the fixup records the optional slot it wires, and only that one"
+    );
+    assert_eq!(a.dependencies.len(), 2);
+    // Registry transitive resolves to the version from the
+    // resolver output ("4.17.21").
+    assert!(
+        a.dependencies
+            .contains(&("lodash".to_string(), "4.17.21".to_string()))
+    );
+    // file: transitive resolves to the source-id (`f-{16hex}`)
+    // matching B's wrapper segment.
+    let b_source_id = lpm_lockfile::Source::Directory {
+        path: "./packages/b".to_string(),
+    }
+    .source_id();
+    assert!(
+        a.dependencies.contains(&("b".to_string(), b_source_id)),
+        "A's deps must reference B by source-id, got {:?}",
+        a.dependencies,
+    );
+
+    dedupe_install_packages_by_identity(&mut packages).unwrap();
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    for package in &packages {
+        lockfile.add_package(locked_package_from_install_package(package));
+    }
+    lockfile.root_resolutions = root_resolutions_for_lockfile(&packages);
+    lockfile
+        .to_toml()
+        .expect("the finalized local-source graph must contain exact dependency targets");
+}
+
+#[test]
 fn apply_post_resolve_fixup_preserves_registry_alias_edges_from_source_deps() {
     let mut packages = vec![
         InstallPackage {
@@ -3139,6 +3301,7 @@ fn apply_post_resolve_fixup_preserves_registry_alias_edges_from_source_deps() {
             root_link_names: Some(vec!["consumer".to_string()]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3163,6 +3326,7 @@ fn apply_post_resolve_fixup_preserves_registry_alias_edges_from_source_deps() {
             root_link_names: None,
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3225,6 +3389,7 @@ fn apply_post_resolve_fixup_uses_declared_source_when_name_version_collides() {
             root_link_names: Some(vec!["consumer".to_string()]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3249,6 +3414,7 @@ fn apply_post_resolve_fixup_uses_declared_source_when_name_version_collides() {
             root_link_names: None,
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3273,6 +3439,7 @@ fn apply_post_resolve_fixup_uses_declared_source_when_name_version_collides() {
             root_link_names: Some(Vec::new()),
             is_direct: false,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3331,6 +3498,7 @@ fn apply_post_resolve_fixup_preserves_source_backed_peer_role() {
             root_link_names: Some(vec!["consumer".to_string()]),
             is_direct: true,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3355,6 +3523,7 @@ fn apply_post_resolve_fixup_preserves_source_backed_peer_role() {
             root_link_names: Some(Vec::new()),
             is_direct: false,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             integrity: None,
             unpacked_size: None,
@@ -3419,6 +3588,7 @@ fn fixup_package(name: &str, version: &str, source: &str) -> InstallPackage {
         root_link_names: None,
         is_direct: false,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,
@@ -3687,6 +3857,7 @@ fn apply_post_resolve_fixup_skips_missing_registry_deps() {
         root_link_names: Some(vec!["a".to_string()]),
         is_direct: true,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: None,
         unpacked_size: None,

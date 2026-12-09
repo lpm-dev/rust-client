@@ -18,6 +18,7 @@ pub(super) fn fake_package(name: &str, version: &str, deps: &[(&str, &str)]) -> 
         root_link_names: None,
         is_direct: false,
         is_lpm: false,
+        optional_dependencies: None,
         peers: Vec::new(),
         integrity: Some(format!("sha512-{name}-{version}")),
         unpacked_size: None,

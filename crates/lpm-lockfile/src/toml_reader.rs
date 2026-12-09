@@ -535,6 +535,7 @@ const PKG_PEERS: u32 = 1 << 15;
 const PKG_TARBALL: u32 = 1 << 16;
 const PKG_SUB_DEP_TARGETS: u32 = 1 << 17;
 const PKG_SUB_PEER_TARGETS: u32 = 1 << 18;
+const PKG_OPTIONAL_DEPENDENCIES: u32 = 1 << 19;
 const PKG_REQUIRED: u32 = PKG_NAME | PKG_VERSION;
 
 const SIG_KEYID: u32 = 1 << 0;
@@ -1815,6 +1816,10 @@ fn parse_locked_package_kv(
             mark_bit(&mut active.seen, PKG_ALIAS_DEPENDENCIES)?;
             active.pkg.alias_dependencies = cursor.parse_alias_dependencies_value()?;
         }
+        "optional-dependencies" => {
+            mark_bit(&mut active.seen, PKG_OPTIONAL_DEPENDENCIES)?;
+            active.pkg.optional_dependencies = cursor.parse_str_array_value()?;
+        }
         "peers" => {
             mark_bit(&mut active.seen, PKG_PEERS)?;
             active.pkg.peers = cursor.parse_str_array_value()?;
@@ -1899,6 +1904,7 @@ mod tests {
                 ["alias-one".to_string(), "real-one".to_string()],
                 ["@scope/alias".to_string(), "@scope/real".to_string()],
             ],
+            optional_dependencies: vec!["@scope/dep-b".to_string()],
             peers: vec!["react@19.0.0".to_string()],
             peer_edges: vec![
                 lpm_common::PeerEdge::registry("react", "react", "19.0.0"),

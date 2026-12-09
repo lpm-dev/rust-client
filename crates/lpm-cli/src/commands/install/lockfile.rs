@@ -327,6 +327,11 @@ fn fresh_resolved_lockfile(
         locked_packages.push(locked_package);
     }
     lockfile.set_packages(locked_packages);
+    if keeps_a_row_without_recorded_optional_edges(persisted_packages) {
+        lockfile
+            .set_lockfile_version(lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+            .map_err(|error| LpmError::Lockfile(error.to_string()))?;
+    }
 
     lockfile.root_aliases = root_aliases_for_lockfile(persisted_packages, input.deps);
     lockfile.root_resolutions = root_resolutions_for_lockfile(persisted_packages);
@@ -458,6 +463,7 @@ pub(super) fn locked_package_from_install_package(
         optional: package.optional,
         dependencies,
         alias_dependencies,
+        optional_dependencies: locked_optional_dependencies(package),
         peers: Vec::new(),
         peer_edges,
         tarball,
@@ -2604,6 +2610,14 @@ fn retain_reachable_edges(
         }
         retained
     });
+    if let Some(optional_dependencies) = &mut package.optional_dependencies
+        && !optional_dependencies.is_empty()
+        && !removed_dependency_slots.is_empty()
+    {
+        removed_dependency_slots.sort_unstable();
+        optional_dependencies
+            .retain(|local_name| removed_dependency_slots.binary_search(local_name).is_err());
+    }
     for local_name in removed_dependency_slots {
         package.dependency_targets.remove(&local_name);
         package.aliases.remove(&local_name);
@@ -2748,9 +2762,27 @@ fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
     *packages = kept;
 }
 
+#[cfg(test)]
 pub(super) fn filter_dev_packages(
     packages: &mut Vec<InstallPackage>,
     production_roots: &HashSet<String>,
+) -> usize {
+    filter_dev_packages_for_install(packages, production_roots, None, &HashSet::new())
+}
+
+/// Leave out what only development dependencies need. A root a production
+/// package needs as a peer keeps its link.
+///
+/// With optional dependencies left out too (`omitted_optional_roots`), only
+/// the peers that production reaches through required edges keep a root
+/// link, and a package that loses its last root link is no longer direct:
+/// npm drops a package that only development and optional paths reach
+/// (`devOptional`). `--omit dev` alone leaves every root it keeps direct.
+pub(super) fn filter_dev_packages_for_install(
+    packages: &mut Vec<InstallPackage>,
+    production_roots: &HashSet<String>,
+    omitted_optional_roots: Option<&HashSet<String>>,
+    ambient_names: &HashSet<&str>,
 ) -> usize {
     if packages.is_empty() {
         return 0;
@@ -2758,47 +2790,59 @@ pub(super) fn filter_dev_packages(
 
     let traversal = PackageTraversalIndex::new(packages);
 
-    let mut retained = HashSet::with_capacity(packages.len());
-    let mut queue = VecDeque::new();
+    let mut retained = vec![false; packages.len()];
+    let mut queue = VecDeque::with_capacity(packages.len());
     for (idx, package) in packages.iter().enumerate() {
         let is_prod_root = package
             .root_link_names
             .as_ref()
             .is_some_and(|names| names.iter().any(|name| production_roots.contains(name)));
-        if is_prod_root && retained.insert(idx) {
+        if is_prod_root && !retained[idx] {
+            retained[idx] = true;
             queue.push_back(idx);
         }
     }
 
     while let Some(idx) = queue.pop_front() {
         let package = &packages[idx];
-        for (local_name, version) in &package.dependencies {
-            let next_idx = traversal.dependency(package, local_name, version);
-            if let Some(next_idx) = next_idx
-                && retained.insert(next_idx)
-            {
-                queue.push_back(next_idx);
-            }
-        }
-        for peer in &package.peers {
-            let next_idx = traversal.peer(package, peer);
-            if let Some(next_idx) = next_idx
-                && retained.insert(next_idx)
-            {
+        let dependencies = package
+            .dependencies
+            .iter()
+            .filter_map(|(local_name, version)| traversal.dependency(package, local_name, version));
+        let peers = package
+            .peers
+            .iter()
+            .filter_map(|peer| traversal.peer(package, peer));
+        for next_idx in dependencies.chain(peers) {
+            if !retained[next_idx] {
+                retained[next_idx] = true;
                 queue.push_back(next_idx);
             }
         }
     }
 
-    let retained_instances = retained
+    let required_from_production = omitted_optional_roots.map(|optional_roots| {
+        required_closure(packages, &traversal, ambient_names, |package| {
+            package.root_link_names.as_ref().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| production_roots.contains(name) && !optional_roots.contains(name))
+            })
+        })
+    });
+    let retained_count = retained.iter().filter(|kept| **kept).count();
+    let retained_instances = packages
         .iter()
-        .filter_map(|index| packages[*index].instance_id)
+        .zip(&retained)
+        .filter(|(_, kept)| **kept)
+        .filter_map(|(package, _)| package.instance_id)
         .collect::<HashSet<_>>();
-    let mut retained_registry_keys = HashSet::with_capacity(retained.len());
-    let mut retained_source_ids = HashSet::with_capacity(retained.len());
-    let mut peer_root_names = HashSet::new();
-    for idx in &retained {
-        let package = &packages[*idx];
+    let mut retained_registry_keys = HashSet::with_capacity(retained_count);
+    let mut retained_source_ids = HashSet::with_capacity(retained_count);
+    // The peer names that keep a root link, by the exact provider they name.
+    let mut peer_root_links: HashMap<usize, Vec<String>> = HashMap::new();
+    for idx in (0..packages.len()).filter(|idx| retained[*idx]) {
+        let package = &packages[idx];
         if matches!(
             package.source_kind(),
             Ok(lpm_lockfile::Source::Registry { .. })
@@ -2808,24 +2852,51 @@ pub(super) fn filter_dev_packages(
         if let Some(source_id) = package.wrapper_id_for_source() {
             retained_source_ids.insert(source_id);
         }
-        for peer in &package.peers {
-            peer_root_names.insert(peer.local_name.clone());
+        let required = required_from_production
+            .as_ref()
+            .is_none_or(|required| required[idx]);
+        if required {
+            for peer in package
+                .peers
+                .iter()
+                .filter(|peer| required_from_production.is_none() || !peer.optional)
+            {
+                if let Some(provider) = traversal.peer(package, peer) {
+                    peer_root_links
+                        .entry(provider)
+                        .or_default()
+                        .push(peer.local_name.clone());
+                }
+            }
         }
     }
+    drop(traversal);
 
-    let mut kept = Vec::with_capacity(retained.len());
+    let mut kept = Vec::with_capacity(retained_count);
     let mut skipped = 0usize;
     for (idx, mut package) in packages.drain(..).enumerate() {
-        if !retained.contains(&idx) {
+        if !retained[idx] {
             skipped += 1;
             continue;
         }
 
-        if let Some(root_link_names) = &mut package.root_link_names {
-            root_link_names
-                .retain(|name| production_roots.contains(name) || peer_root_names.contains(name));
+        // With optional dependencies left out too, what production requires
+        // keeps every root link, as npm keeps a dev declaration of a package
+        // production requires.
+        let required_by_production = required_from_production
+            .as_ref()
+            .map(|required| required[idx]);
+        if required_by_production != Some(true)
+            && let Some(root_link_names) = &mut package.root_link_names
+        {
+            let peer_links = peer_root_links.get(&idx);
+            root_link_names.retain(|name| {
+                production_roots.contains(name)
+                    || peer_links.is_some_and(|links| links.iter().any(|link| link == name))
+            });
             if root_link_names.is_empty() {
                 package.root_link_names = None;
+                package.is_direct &= required_by_production.is_none();
             }
         }
 
@@ -2842,6 +2913,7 @@ pub(super) fn filter_dev_packages(
     skipped
 }
 
+#[cfg(test)]
 pub(super) fn filter_optional_packages(
     packages: &mut Vec<InstallPackage>,
     optional_roots: &HashSet<String>,
@@ -2868,13 +2940,19 @@ pub(super) fn filter_omitted_packages(
     roots: OmittedRoots<'_>,
     ambient_peer_installs: &[String],
 ) {
+    let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
     if omit_policy.dev {
-        filter_dev_packages(packages, roots.production);
+        filter_dev_packages_for_install(
+            packages,
+            roots.production,
+            omit_policy.optional.then_some(roots.optional),
+            &ambient_names,
+        );
         if !roots.kept_by_peers.optional.is_empty() {
             // What production requires stays required; the rest of what the
             // optional peers keep is optional.
             let traversal = PackageTraversalIndex::new(packages);
-            let required = required_closure(packages, &traversal, &HashSet::new(), |package| {
+            let required = required_closure(packages, &traversal, &ambient_names, |package| {
                 !package.optional
                     && package.root_link_names.as_ref().is_some_and(|names| {
                         names.iter().any(|name| {
@@ -2939,10 +3017,16 @@ pub(super) fn filter_optional_packages_for_install(
 }
 
 /// What a required path reaches from the packages `is_root` picks: dependency
-/// edges to packages that aren't optional, and required peer edges. A
-/// package a required edge keeps although it is optional, such as a provider
-/// a required peer needs, keeps all of its dependencies: the package-level
-/// `optional` flag can't tell which of its edges are optional.
+/// edges except the slots a package records as optional, and required peer
+/// edges.
+///
+/// A package whose optional slots aren't recorded, from a lockfile that
+/// predates the record, goes by the package-level `optional` flag instead:
+/// it follows a dependency only to a package that isn't optional, unless a
+/// required edge kept the package although it is optional, which then keeps
+/// all of its dependencies. For a package that declares no optional
+/// dependency both rules agree, so a lockfile that records the slots only
+/// where there are some installs what the resolution that wrote it did.
 fn required_closure(
     packages: &[InstallPackage],
     traversal: &PackageTraversalIndex,
@@ -2966,22 +3050,38 @@ fn required_closure(
                     .any(|name| ambient_names.contains(name.as_str()))
             })
     };
-
-    while let Some(idx) = queue.pop_front() {
+    let mut reached = Reached {
+        keep_closure: &mut keep_closure,
+        promote_children: &mut promote_children,
+        queue: &mut queue,
+    };
+    while let Some(idx) = reached.queue.pop_front() {
         let package = &packages[idx];
-        let force_children = promote_children[idx];
-        for (local_name, version) in &package.dependencies {
-            if let Some(next_idx) = traversal.dependency(package, local_name, version) {
-                let child = &packages[next_idx];
-                let promote = force_children || (child.optional && is_ambient_peer(child));
-                if !child.optional || promote {
-                    if promote && !promote_children[next_idx] {
-                        promote_children[next_idx] = true;
-                        keep_closure[next_idx] = true;
-                        queue.push_back(next_idx);
-                    } else if !keep_closure[next_idx] {
-                        keep_closure[next_idx] = true;
-                        queue.push_back(next_idx);
+        let force_children = reached.promote_children[idx];
+        match package.optional_dependencies.as_deref() {
+            Some(optional_slots) => {
+                for (local_name, version) in &package.dependencies {
+                    if !optional_slots.is_empty()
+                        && optional_slots.binary_search(local_name).is_ok()
+                    {
+                        continue;
+                    }
+                    if let Some(next_idx) = traversal.dependency(package, local_name, version) {
+                        let child = &packages[next_idx];
+                        let promote = child.optional && child.optional_dependencies.is_none();
+                        reached.reach(next_idx, promote);
+                    }
+                }
+            }
+            None => {
+                for (local_name, version) in &package.dependencies {
+                    if let Some(next_idx) = traversal.dependency(package, local_name, version) {
+                        let child = &packages[next_idx];
+                        if !child.optional {
+                            reached.reach(next_idx, false);
+                        } else if force_children || is_ambient_peer(child) {
+                            reached.reach(next_idx, child.optional_dependencies.is_none());
+                        }
                     }
                 }
             }
@@ -2994,19 +3094,36 @@ fn required_closure(
             }
             if let Some(next_idx) = traversal.peer(package, peer) {
                 let child = &packages[next_idx];
-                let promote = child.optional || force_children;
-                if promote && !promote_children[next_idx] {
-                    promote_children[next_idx] = true;
-                    keep_closure[next_idx] = true;
-                    queue.push_back(next_idx);
-                } else if !keep_closure[next_idx] {
-                    keep_closure[next_idx] = true;
-                    queue.push_back(next_idx);
-                }
+                reached.reach(
+                    next_idx,
+                    child.optional && child.optional_dependencies.is_none(),
+                );
             }
         }
     }
     keep_closure
+}
+
+/// What [`required_closure`] has reached so far.
+struct Reached<'a> {
+    keep_closure: &'a mut Vec<bool>,
+    /// Packages a required edge kept although they are optional, which keep
+    /// every dependency when their own slots aren't recorded.
+    promote_children: &'a mut Vec<bool>,
+    queue: &'a mut VecDeque<usize>,
+}
+
+impl Reached<'_> {
+    fn reach(&mut self, idx: usize, promote: bool) {
+        if promote && !self.promote_children[idx] {
+            self.promote_children[idx] = true;
+            self.keep_closure[idx] = true;
+            self.queue.push_back(idx);
+        } else if !self.keep_closure[idx] {
+            self.keep_closure[idx] = true;
+            self.queue.push_back(idx);
+        }
+    }
 }
 
 /// A required package that can't run on this OS or CPU, reported as the
@@ -4129,11 +4246,11 @@ fn try_lockfile_fast_path_from_rows(
         .map(|lp| {
             locked_package_to_install_package(
                 lp,
+                lockfile.metadata.lockfile_version,
                 &root_link_map,
                 input.deps,
                 &ambient_peer_installs,
-                input.client,
-                input.route_table,
+                RegistrySourceContext::new(input.route_table, input.client),
                 input.gate_stats,
             )
         })
@@ -4149,11 +4266,11 @@ fn try_lockfile_fast_path_from_rows(
 
 pub(super) fn locked_package_to_install_package(
     lp: &lpm_lockfile::LockedPackage,
+    lockfile_version: u32,
     root_link_map: &HashMap<lpm_common::PackageInstanceId, Vec<String>>,
     deps: &HashMap<String, String>,
     ambient_peer_installs: &[String],
-    client: &RegistryClient,
-    route_table: &RouteTable,
+    registry: RegistrySourceContext<'_>,
     gate_stats: &GateStats,
 ) -> InstallPackage {
     let is_lpm = lp.name.starts_with("@lpm.dev/");
@@ -4219,6 +4336,7 @@ pub(super) fn locked_package_to_install_package(
         root_link_names,
         is_direct,
         is_lpm,
+        optional_dependencies: recorded_optional_dependencies(lp, lockfile_version),
         peers,
         integrity: lp.integrity.clone(),
         unpacked_size: lp.unpacked_size,
@@ -4238,8 +4356,8 @@ pub(super) fn locked_package_to_install_package(
                 match lpm_registry::evaluate_cached_url_for_package(
                     url,
                     &lp.name,
-                    client,
-                    route_table,
+                    registry.registry_client,
+                    registry.route_table,
                 ) {
                     GateDecision::Accepted => Some(url.to_string()),
                     GateDecision::RejectedScheme => {
@@ -4362,6 +4480,75 @@ impl<'a> RegistrySourceContext<'a> {
     }
 }
 
+/// The optional slots `package` records that are still among its dependency
+/// slots, for its lockfile row.
+fn locked_optional_dependencies(package: &InstallPackage) -> Vec<String> {
+    let Some(optional) = package
+        .optional_dependencies
+        .as_deref()
+        .filter(|optional| !optional.is_empty())
+    else {
+        return Vec::new();
+    };
+    let has_slot = |local_name: &str| {
+        if package.dependency_targets.len() == package.dependencies.len() {
+            package.dependency_targets.contains_key(local_name)
+        } else {
+            package
+                .dependencies
+                .iter()
+                .any(|(dependency, _)| dependency == local_name)
+        }
+    };
+    optional
+        .iter()
+        .filter(|local_name| has_slot(local_name))
+        .cloned()
+        .collect()
+}
+
+/// What a lockfile row says about its optional dependency slots: all of them
+/// from version 15; from version 14, those of a row that lists some, while a
+/// row listing none may predate the record.
+fn recorded_optional_dependencies(
+    lp: &lpm_lockfile::LockedPackage,
+    lockfile_version: u32,
+) -> Option<Vec<String>> {
+    if lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
+        || lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+            && !lp.optional_dependencies.is_empty()
+    {
+        Some(lp.optional_dependencies.clone())
+    } else {
+        None
+    }
+}
+
+/// Whether `packages` keep a row from an older lockfile, such as a root
+/// provider's, that doesn't record which of its edges are optional: schema 14
+/// keeps what the other rows record without claiming that row has none.
+pub(super) fn keeps_a_row_without_recorded_optional_edges(packages: &[InstallPackage]) -> bool {
+    packages.iter().any(|package| {
+        package.optional_dependencies.is_none()
+            && !(package.dependencies.is_empty() && package.peers.is_empty())
+    })
+}
+
+/// The dependency slots of `resolved` its manifest declares optional, sorted.
+fn resolved_optional_dependencies(resolved: &lpm_resolver::ResolvedPackage) -> Vec<String> {
+    if resolved.optional_dependencies.is_empty() {
+        return Vec::new();
+    }
+    let mut optional: Vec<String> = resolved
+        .optional_dependencies
+        .iter()
+        .filter(|local_name| resolved.dependency_targets.contains_key(*local_name))
+        .cloned()
+        .collect();
+    optional.sort_unstable();
+    optional
+}
+
 /// Convert resolver output to InstallPackage list.
 ///
 /// — the `root_aliases` map (from the resolver's
@@ -4386,7 +4573,6 @@ impl<'a> RegistrySourceContext<'a> {
 /// aren't user-declared — they shouldn't trigger scripts that the
 /// user didn't opt into. They DO get root-link entries so the
 /// linker exposes them at the canonical module-resolution path.
-///
 pub(super) fn resolved_to_install_packages(
     resolved: &[ResolvedPackage],
     deps: &HashMap<String, String>,
@@ -4513,6 +4699,7 @@ fn resolved_to_unfinalized_install_packages(
                 root_link_names,
                 is_direct,
                 is_lpm,
+                optional_dependencies: Some(resolved_optional_dependencies(r)),
                 // — peer-context threading. The resolver
                 // intersected this package's declared peers against
                 // the install set; carry the resulting
@@ -4836,6 +5023,7 @@ mod rewrite_notice_tests {
             root_link_names: None,
             is_direct: false,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             peer_targets: HashMap::new(),
             integrity: None,

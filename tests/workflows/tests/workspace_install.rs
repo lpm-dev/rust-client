@@ -9058,3 +9058,94 @@ async fn a_v1_install_without_dependencies_that_omits_an_optional_peer_isnt_up_t
     assert_install_succeeded(&output, "default");
     assert!(project.file_exists("packages/app/node_modules/@fixture/provider"));
 }
+
+#[tokio::test]
+async fn a_union_held_at_14_installs_a_resolved_members_optional_dependencies_the_same_cold_and_frozen()
+ {
+    let mock = MockRegistry::start().await;
+    mount_manifests(
+        &mock,
+        vec![
+            serde_json::json!({ "name": "zz-host", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-plugin",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-host": "^1.0.0" }
+            }),
+            serde_json::json!({ "name": "zz-host-child", "version": "1.0.0" }),
+            serde_json::json!({ "name": "zz-host-optional-child", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-optional-host",
+                "version": "1.0.0",
+                "dependencies": { "zz-host-child": "1.0.0" },
+                "optionalDependencies": { "zz-host-optional-child": "1.0.0" }
+            }),
+            serde_json::json!({
+                "name": "zz-required-peer-consumer",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-optional-host": "^1.0.0" }
+            }),
+        ],
+    )
+    .await;
+    let project = workspace_with_one_peer_edge();
+    install_in(&project, &mock, ".", &["--recursive"]);
+    age_workspace_lockfile(&project, 14);
+    project.write_file(
+        "packages/two/package.json",
+        r#"{
+  "name": "@fixture/two",
+  "version": "1.0.0",
+  "dependencies": { "zz-host": "1.0.0", "zz-required-peer-consumer": "1.0.0" },
+  "optionalDependencies": { "zz-optional-host": "1.0.0" }
+}"#,
+    );
+    let optional_child_installed = |project: &TempProject| {
+        let output = std::process::Command::new("node")
+            .current_dir(project.path().join("packages/two"))
+            .arg("-e")
+            .arg(
+                "const fs = require('fs');\
+                 const consumer = fs.realpathSync(require.resolve('zz-required-peer-consumer/package.json'));\
+                 const host = fs.realpathSync(require.resolve('zz-optional-host/package.json', { paths: [consumer] }));\
+                 require.resolve('zz-host-child/package.json', { paths: [host] });\
+                 let optional = true;\
+                 try { require.resolve('zz-host-optional-child/package.json', { paths: [host] }); }\
+                 catch { optional = false; }\
+                 process.stdout.write(String(optional));",
+            )
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "the required peer's host and its required child resolve: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout == b"true"
+    };
+
+    install_in(&project, &mock, ".", &["--recursive", "--omit", "optional"]);
+    let written = project.read_file(lpm_lockfile::LOCKFILE_NAME);
+    assert_eq!(
+        lpm_lockfile::Lockfile::from_toml(&written)
+            .unwrap()
+            .metadata
+            .lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        "packages/one's unrecorded edges hold the union at 14"
+    );
+    assert!(!optional_child_installed(&project), "cold");
+
+    clear_install_state(&project, &["packages/two"]);
+    install_in(
+        &project,
+        &mock,
+        ".",
+        &["--recursive", "--frozen-lockfile", "--omit", "optional"],
+    );
+    assert!(
+        !optional_child_installed(&project),
+        "frozen installs what the cold install did"
+    );
+    assert_eq!(project.read_file(lpm_lockfile::LOCKFILE_NAME), written);
+}

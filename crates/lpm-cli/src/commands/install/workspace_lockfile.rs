@@ -393,11 +393,11 @@ impl WorkspaceLockfileCoordinator {
             }
             let package = super::lockfile::locked_package_to_install_package(
                 lp,
+                lockfile.metadata.lockfile_version,
                 &empty_root_links,
                 &empty_deps,
                 &[],
-                client,
-                route_table,
+                super::lockfile::RegistrySourceContext::new(route_table, client),
                 gate_stats,
             );
             if package.tarball_url.as_deref().is_none_or(str::is_empty)

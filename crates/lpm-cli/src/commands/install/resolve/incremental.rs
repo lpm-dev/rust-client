@@ -422,9 +422,9 @@ pub(super) enum IncrementalResolutionAttempt {
 
 struct KeptSubgraphSpec {
     cached_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
-    /// The lockfile records which peer edges are optional; an older one's
-    /// kept rows take the flag from their manifests.
-    records_peer_optionality: bool,
+    /// From version 15 the lockfile records which peer and dependency edges
+    /// are optional; an older one's kept rows take that from their manifests.
+    lockfile_version: u32,
     kept_row_indices: Vec<usize>,
     root_link_map: HashMap<PackageInstanceId, Vec<String>>,
     kept_ambient_peer_installs: Vec<String>,
@@ -553,8 +553,10 @@ pub(super) async fn try_incremental_resolution(
             reused_cache: Some(delta_shared_cache),
         });
     };
-    if !spec.records_peer_optionality
-        && !record_kept_peer_optionality(&mut merged.packages[..merged.kept_count], &kept_summaries)
+    if spec.lockfile_version
+        < lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+            .max(lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES)
+        && !record_kept_optionality(&mut merged.packages[..merged.kept_count], &kept_summaries)
     {
         return Ok(IncrementalResolutionAttempt::Fallback {
             reused_cache: Some(delta_shared_cache),
@@ -676,11 +678,11 @@ fn materialize_kept_packages(
             let lp = lockfile.packages.get(row_idx)?;
             kept_packages.push(locked_package_to_install_package(
                 lp,
+                spec.lockfile_version,
                 &spec.root_link_map,
                 input.constrained_deps,
                 &spec.kept_ambient_peer_installs,
-                input.arc_client.as_ref(),
-                input.route_table,
+                RegistrySourceContext::new(input.route_table, input.arc_client.as_ref()),
                 input.gate_stats,
             ));
         }
@@ -692,11 +694,11 @@ fn materialize_kept_packages(
                 let lp = *rows.get(row_idx)?;
                 kept_packages.push(locked_package_to_install_package(
                     lp,
+                    spec.lockfile_version,
                     &spec.root_link_map,
                     input.constrained_deps,
                     &spec.kept_ambient_peer_installs,
-                    input.arc_client.as_ref(),
-                    input.route_table,
+                    RegistrySourceContext::new(input.route_table, input.arc_client.as_ref()),
                     input.gate_stats,
                 ));
             }
@@ -928,8 +930,7 @@ fn extract_kept_subgraph_spec_from_rows(
 
     Some(KeptSubgraphSpec {
         cached_lockfile: None,
-        records_peer_optionality: lockfile.metadata.lockfile_version
-            >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES,
+        lockfile_version: lockfile.metadata.lockfile_version,
         kept_row_indices,
         root_link_map,
         kept_ambient_peer_installs,
@@ -1183,10 +1184,10 @@ fn kept_package_peers_are_clean(
     true
 }
 
-/// Mark the kept packages' peer edges their manifests declare optional.
-/// False when a manifest doesn't name a peer an edge binds, so the flag isn't
-/// known.
-fn record_kept_peer_optionality(
+/// Record which of the kept packages' peer and dependency edges their
+/// manifests declare optional. False when a manifest doesn't name a peer an
+/// edge binds, so the flag isn't known.
+fn record_kept_optionality(
     kept_packages: &mut [InstallPackage],
     summaries: &[Arc<CachedKeptManifestSummary>],
 ) -> bool {
@@ -1201,6 +1202,23 @@ fn record_kept_peer_optionality(
             };
             edge.optional = *optional;
         }
+        let mut optional_dependencies: Vec<String> = if summary.optional_deps.is_empty() {
+            Vec::new()
+        } else {
+            package
+                .dependencies
+                .iter()
+                .filter(|(local_name, _)| {
+                    summary
+                        .optional_deps
+                        .iter()
+                        .any(|(optional, _)| optional == local_name)
+                })
+                .map(|(local_name, _)| local_name.clone())
+                .collect()
+        };
+        optional_dependencies.sort_unstable();
+        package.optional_dependencies = Some(optional_dependencies);
     }
     true
 }
@@ -1745,6 +1763,7 @@ mod tests {
             root_link_names: is_direct.then(|| vec![root_key.to_string()]),
             is_direct,
             is_lpm: false,
+            optional_dependencies: None,
             peers: Vec::new(),
             peer_targets: HashMap::new(),
             integrity: Some("sha512-test".to_string()),

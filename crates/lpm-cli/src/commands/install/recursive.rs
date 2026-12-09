@@ -3124,6 +3124,7 @@ mod tests {
             optional: false,
             dependencies: Vec::new(),
             alias_dependencies: Vec::new(),
+            optional_dependencies: Vec::new(),
             peers: Vec::new(),
             peer_edges: Vec::new(),
             tarball: None,

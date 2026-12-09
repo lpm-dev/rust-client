@@ -200,6 +200,7 @@ pub fn to_lockfile_with_registries(
             // from the source format. The next `lpm install`
             // re-derives peers through the resolver and writes them
             // into the lockfile.
+            optional_dependencies: Vec::new(),
             peers: Vec::new(),
             peer_edges: Vec::new(),
             tarball: None,

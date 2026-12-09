@@ -12033,6 +12033,192 @@ async fn a_lockfile_held_at_version_13_for_an_unverified_native_build_marks_no_p
     assert_eq!(locked_peer_consumer_edge(&project), (13, false));
 }
 
+/// Whether the last package of `chain` resolves from where the first is
+/// installed, through each package in between, as each one's own `require`
+/// would find the next.
+fn resolves_through(project: &TempProject, chain: &[&str]) -> bool {
+    std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("-e")
+        .arg(
+            "const fs = require('fs'), path = require('path');\
+             const chain = JSON.parse(process.argv[1]);\
+             let dir = fs.realpathSync(path.join('node_modules', chain[0]));\
+             for (const name of chain.slice(1, -1)) {\
+               dir = path.dirname(require.resolve(name + '/package.json', { paths: [dir] }));\
+             }\
+             require.resolve(chain[chain.length - 1] + '/package.json', { paths: [dir] });",
+        )
+        .arg(serde_json::to_string(chain).expect("serialize the chain"))
+        .output()
+        .expect("run node")
+        .status
+        .success()
+}
+
+async fn tarball_requests(mock: &MockRegistry, name: &str) -> usize {
+    let tarball = MockRegistry::tarball_path(name, "1.0.0");
+    mock.server()
+        .received_requests()
+        .await
+        .expect("wiremock request log must be available")
+        .iter()
+        .filter(|request| request.url.path() == tarball)
+        .count()
+}
+
+fn install_succeeds_on_store(
+    project: &TempProject,
+    mock: &MockRegistry,
+    store_version: &str,
+    args: &[&str],
+    context: &str,
+) {
+    let output = lpm_with_registry(project, &mock.url())
+        .env("LPM_STORE_VERSION", store_version)
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .args(args)
+        .output()
+        .expect("run lpm install");
+    assert!(
+        output.status.success(),
+        "{context}: lpm install {args:?}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+const REPLAY_STEPS: [(&str, &[&str]); 4] = [
+    ("cold", &[]),
+    ("warm", &[]),
+    ("frozen", &["--frozen-lockfile"]),
+    ("offline", &["--offline"]),
+];
+
+#[tokio::test]
+async fn install_omit_optional_leaves_out_an_optional_dependency_of_a_package_a_required_peer_keeps()
+ {
+    for store_version in ["v1", "v2", "v3"] {
+        let mock = MockRegistry::start().await;
+        for manifest in [
+            serde_json::json!({ "name": "zz-host-child", "version": "1.0.0" }),
+            serde_json::json!({ "name": "zz-host-optional-child", "version": "1.0.0" }),
+            serde_json::json!({
+                "name": "zz-optional-host",
+                "version": "1.0.0",
+                "dependencies": { "zz-host-child": "1.0.0" },
+                "optionalDependencies": { "zz-host-optional-child": "1.0.0" }
+            }),
+            serde_json::json!({
+                "name": "zz-required-peer-consumer",
+                "version": "1.0.0",
+                "peerDependencies": { "zz-optional-host": "^1.0.0" }
+            }),
+        ] {
+            mock.with_manifest_package(manifest, &[]).await;
+        }
+        let project = TempProject::empty(
+            r#"{
+                "name": "omit-optional-children-of-a-kept-host",
+                "version": "1.0.0",
+                "dependencies": { "zz-required-peer-consumer": "1.0.0" },
+                "optionalDependencies": { "zz-optional-host": "1.0.0" }
+            }"#,
+        );
+
+        for (step, extra) in REPLAY_STEPS {
+            let context = format!("{store_version} {step}");
+            install_succeeds_on_store(
+                &project,
+                &mock,
+                store_version,
+                &[&["--omit=optional"][..], extra].concat(),
+                &context,
+            );
+            let host = ["zz-required-peer-consumer", "zz-optional-host"];
+            assert!(
+                resolves_through(&project, &[&host[..], &["zz-host-child"]].concat()),
+                "{context}: the required peer keeps the host and its dependencies"
+            );
+            assert!(
+                !resolves_through(&project, &[&host[..], &["zz-host-optional-child"]].concat()),
+                "{context}: the host's own optional dependency is left out"
+            );
+        }
+        assert_eq!(
+            tarball_requests(&mock, "zz-host-optional-child").await,
+            0,
+            "{store_version}: the left-out optional dependency is never downloaded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn omitting_dev_and_optional_leaves_out_what_only_dev_and_optional_paths_reach() {
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({
+            "name": "zz-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-root-optional": "^1.0.0" },
+            "peerDependenciesMeta": { "zz-root-optional": { "optional": true } }
+        }),
+        serde_json::json!({ "name": "zz-root-optional", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-opt-parent",
+            "version": "1.0.0",
+            "optionalDependencies": { "zz-shared": "1.0.0" }
+        }),
+        serde_json::json!({ "name": "zz-shared", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-dev-user",
+            "version": "1.0.0",
+            "dependencies": { "zz-shared": "1.0.0" }
+        }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    // npm's flags: a production path through an optional edge clears `dev`
+    // but not `optional`, and a dev path clears `optional` but not `dev`, so
+    // only leaving out both drops these packages.
+    for (omit, kept) in [
+        (&["--omit=dev", "--omit=optional"][..], false),
+        (&["--omit=dev"][..], true),
+        (&["--omit=optional"][..], true),
+    ] {
+        for store_version in ["v1", "v2", "v3"] {
+            let project = TempProject::empty(
+                r#"{
+                    "name": "omit-dev-and-optional",
+                    "version": "1.0.0",
+                    "dependencies": { "zz-peer-consumer": "1.0.0", "zz-opt-parent": "1.0.0" },
+                    "devDependencies": { "zz-root-optional": "1.0.0", "zz-dev-user": "1.0.0" }
+                }"#,
+            );
+            for (step, extra) in REPLAY_STEPS {
+                let context = format!("{omit:?} {store_version} {step}");
+                install_succeeds_on_store(
+                    &project,
+                    &mock,
+                    store_version,
+                    &[omit, extra].concat(),
+                    &context,
+                );
+                assert_eq!(
+                    resolves_through(&project, &["zz-peer-consumer", "zz-root-optional"]),
+                    kept,
+                    "{context}: a dev dependency reached in production only as an optional peer"
+                );
+                assert_eq!(
+                    resolves_through(&project, &["zz-opt-parent", "zz-shared"]),
+                    kept,
+                    "{context}: an optional dependency only a dev dependency requires"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn strict_peers_accept_an_optional_peers_mismatch_once_its_provider_is_left_out() {
     let mock = MockRegistry::start().await;
@@ -18817,7 +19003,7 @@ async fn install_recovers_libc_missing_from_a_version_13_lockfile_and_upgrades_i
     );
     assert!(project.read_file("lpm.lock").contains(&format!(
         "lockfile-version = {}",
-        lpm_lockfile::LOCKFILE_VERSION
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC
     )));
     assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
     assert_eq!(
@@ -19244,10 +19430,14 @@ async fn assert_recursive_install_recovers_libc_from_a_version_13_workspace_lock
     } else {
         let written =
             lpm_lockfile::Lockfile::read_from_file(&lockfile_path).expect("repaired union parses");
-        assert_eq!(
-            written.metadata.lockfile_version,
+        // An add resolves the member's rows again, recording which of their
+        // dependency edges are optional; a replay can't.
+        let expected_version = if run == WorkspaceRepairRun::AddInMember {
             lpm_lockfile::LOCKFILE_VERSION
-        );
+        } else {
+            lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+        };
+        assert_eq!(written.metadata.lockfile_version, expected_version);
         assert_eq!(locked_workspace_native(&project).libc, [LIBC_VALUE]);
     }
     // An earlier unconfirmed run fetched the build into the shared store,
@@ -19339,17 +19529,21 @@ async fn member_install_recovers_libc_missing_from_a_legacy_member_lockfile() {
         String::from_utf8_lossy(&seed.stderr)
     );
     let member_lockfile = app.join("lpm.lock");
-    let current = std::fs::read_to_string(&member_lockfile).expect("member lockfile");
-    let libc_line = format!("libc = [\"{LIBC_VALUE}\"]\n");
-    assert_eq!(current.matches(&libc_line).count(), 1, "{current}");
+    let mut lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&member_lockfile).expect("member lockfile");
+    lockfile
+        .set_lockfile_version(13)
+        .expect("age the member lockfile");
+    let native = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == LIBC_NATIVE)
+        .expect("the native build is locked");
+    assert_eq!(native.libc, [LIBC_VALUE]);
+    native.libc.clear();
     std::fs::write(
         &member_lockfile,
-        current
-            .replace(
-                &format!("lockfile-version = {}", lpm_lockfile::LOCKFILE_VERSION),
-                "lockfile-version = 13",
-            )
-            .replace(&libc_line, ""),
+        lockfile.to_toml().expect("serialize the member lockfile"),
     )
     .expect("age the member lockfile");
     std::fs::remove_dir_all(app.join("node_modules")).expect("remove node_modules");
@@ -19446,7 +19640,7 @@ async fn an_install_that_could_not_confirm_libc_does_not_let_the_next_install_sk
     );
     assert!(project.read_file("lpm.lock").contains(&format!(
         "lockfile-version = {}",
-        lpm_lockfile::LOCKFILE_VERSION
+        lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC
     )));
     assert_eq!(locked_native(&project).libc, [LIBC_VALUE]);
     assert!(
@@ -22182,6 +22376,7 @@ async fn install_incremental_restores_missing_platform_optional_dependency_from_
         if pkg.name == "platform-parent" {
             pkg.dependencies.clear();
             pkg.dependency_targets.clear();
+            pkg.optional_dependencies.clear();
         }
     }
     lockfile
@@ -22390,4 +22585,372 @@ fn install_filter_with_no_recursive_and_workspace_root_without_packages_are_usag
         assert_eq!(envelope["error_code"], "usage", "{args:?}: {envelope}");
     }
     assert!(!project.file_exists("lpm.lock"));
+}
+
+#[tokio::test]
+async fn omitting_dev_and_optional_drops_a_dev_root_only_an_omitted_path_requires_as_a_peer() {
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({ "name": "zz-dev-host", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-opt-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-dev-host": "^1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "zz-prod-a",
+            "version": "1.0.0",
+            "optionalDependencies": { "zz-opt-consumer": "1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "zz-dev-mid",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-dev-host": "^1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "zz-prod-peer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-dev-mid": "^1.0.0" },
+            "peerDependenciesMeta": { "zz-dev-mid": { "optional": true } }
+        }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    for (case, manifest) in [
+        (
+            "a root optional dependency's required peer",
+            r#"{
+                "name": "dev-optional",
+                "version": "1.0.0",
+                "optionalDependencies": { "zz-opt-consumer": "1.0.0" },
+                "devDependencies": { "zz-dev-host": "1.0.0" }
+            }"#,
+        ),
+        (
+            "an optional dependency's required peer",
+            r#"{
+                "name": "dev-optional",
+                "version": "1.0.0",
+                "dependencies": { "zz-prod-a": "1.0.0" },
+                "devDependencies": { "zz-dev-host": "1.0.0" }
+            }"#,
+        ),
+        (
+            "an optional peer's required peer",
+            r#"{
+                "name": "dev-optional",
+                "version": "1.0.0",
+                "dependencies": { "zz-prod-peer": "1.0.0" },
+                "devDependencies": { "zz-dev-mid": "1.0.0", "zz-dev-host": "1.0.0" }
+            }"#,
+        ),
+    ] {
+        for store_version in ["v1", "v2", "v3"] {
+            let project = TempProject::empty(manifest);
+            for (step, extra) in REPLAY_STEPS {
+                let context = format!("{case}, {store_version} {step}");
+                install_succeeds_on_store(
+                    &project,
+                    &mock,
+                    store_version,
+                    &[&["--omit=dev", "--omit=optional"][..], extra].concat(),
+                    &context,
+                );
+                assert!(
+                    !project.file_exists("node_modules/zz-dev-host"),
+                    "{context}: only development and optional paths reach it"
+                );
+            }
+            install_succeeds_on_store(&project, &mock, store_version, &["--omit=dev"], case);
+            assert!(
+                project.file_exists("node_modules/zz-dev-host"),
+                "{case}, {store_version}: with optional dependencies kept, production needs it"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn omitting_dev_links_a_dev_dependency_production_also_requires() {
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({ "name": "zz-b", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-a",
+            "version": "1.0.0",
+            "dependencies": { "zz-b": "1.0.0" }
+        }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    for omit in [&["--omit=dev"][..], &["--omit=dev", "--omit=optional"][..]] {
+        for store_version in ["v1", "v2", "v3"] {
+            let project = TempProject::empty(
+                r#"{
+                "name": "dev-and-production",
+                "version": "1.0.0",
+                "dependencies": { "zz-a": "1.0.0" },
+                "devDependencies": { "zz-b": "1.0.0" }
+            }"#,
+            );
+            for (step, extra) in REPLAY_STEPS {
+                let context = format!("{omit:?} {store_version} {step}");
+                install_succeeds_on_store(
+                    &project,
+                    &mock,
+                    store_version,
+                    &[omit, extra].concat(),
+                    &context,
+                );
+                assert!(
+                    project.file_exists("node_modules/zz-b"),
+                    "{context}: production needs it, so it keeps its root link, as npm does"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_lockfiles_rows_leave_out_optional_dependencies_by_their_flags() {
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({ "name": "zz-req-child", "version": "1.0.0" }),
+        serde_json::json!({ "name": "zz-opt-child", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-parent",
+            "version": "1.0.0",
+            "dependencies": { "zz-req-child": "1.0.0" },
+            "optionalDependencies": { "zz-opt-child": "1.0.0" }
+        }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    for aged_to in [13, 14] {
+        let project = TempProject::empty(
+            r#"{
+                "name": "older-lockfile-optional-children",
+                "version": "1.0.0",
+                "dependencies": { "zz-parent": "1.0.0" }
+            }"#,
+        );
+        install_succeeds(&project, &mock, &[], "seed");
+        age_lockfile_to(&project, aged_to);
+        let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+
+        for (step, extra) in REPLAY_STEPS {
+            let context = format!("aged to {aged_to}, {step}");
+            install_succeeds(
+                &project,
+                &mock,
+                &[&["--omit=optional"][..], extra].concat(),
+                &context,
+            );
+            assert!(
+                resolves_through(&project, &["zz-parent", "zz-req-child"]),
+                "{context}: the required child stays"
+            );
+            assert!(
+                !resolves_through(&project, &["zz-parent", "zz-opt-child"]),
+                "{context}: a row that doesn't record its optional slots goes by the child's flag"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn omitting_dev_and_optional_links_no_dev_root_only_an_optional_path_reaches() {
+    let mock = MockRegistry::start().await;
+    let manifests = [
+        mock.mount_package_manifest_routes(
+            "zz-p",
+            "2.0.0",
+            &[
+                (
+                    "1.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("zz-p", "1.0.0")),
+                ),
+                (
+                    "2.0.0",
+                    serde_json::json!({}),
+                    Some(make_tarball("zz-p", "2.0.0")),
+                ),
+            ],
+        )
+        .await,
+        mock.mount_package_manifest_routes(
+            "zz-inner",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "peerDependencies": { "zz-p": "^2.0.0" } }),
+                Some(make_tarball("zz-inner", "1.0.0")),
+            )],
+        )
+        .await,
+        mock.mount_package_manifest_routes(
+            "zz-opt",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "dependencies": { "zz-p": "1.0.0" } }),
+                Some(make_tarball("zz-opt", "1.0.0")),
+            )],
+        )
+        .await,
+        mock.mount_package_manifest_routes(
+            "zz-prod",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({
+                    "dependencies": { "zz-inner": "1.0.0", "zz-p": "2.0.0" },
+                    "optionalDependencies": { "zz-opt": "1.0.0" }
+                }),
+                Some(make_tarball("zz-prod", "1.0.0")),
+            )],
+        )
+        .await,
+    ];
+    mock.with_batch_metadata(manifests.to_vec()).await;
+    let root_version = |project: &TempProject| {
+        project
+            .file_exists("node_modules/zz-p/package.json")
+            .then(|| {
+                let manifest: serde_json::Value =
+                    serde_json::from_str(&project.read_file("node_modules/zz-p/package.json"))
+                        .expect("parse zz-p's manifest");
+                manifest["version"].as_str().unwrap_or_default().to_string()
+            })
+    };
+
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{
+                "name": "a-peer-name-and-a-dev-root",
+                "version": "1.0.0",
+                "dependencies": { "zz-prod": "1.0.0" },
+                "devDependencies": { "zz-p": "1.0.0" }
+            }"#,
+        );
+        for (step, extra) in REPLAY_STEPS {
+            let context = format!("{store_version} {step}");
+            install_succeeds_on_store(
+                &project,
+                &mock,
+                store_version,
+                &[&["--omit=dev", "--omit=optional"][..], extra].concat(),
+                &context,
+            );
+            assert_ne!(
+                root_version(&project).as_deref(),
+                Some("1.0.0"),
+                "{context}: only development and optional paths reach zz-p 1.0.0, as npm's devOptional"
+            );
+            assert!(
+                resolves_through(&project, &["zz-prod", "zz-inner", "zz-p"]),
+                "{context}: the required peer keeps its own zz-p"
+            );
+        }
+        install_succeeds_on_store(&project, &mock, store_version, &["--omit=dev"], "dev only");
+        assert_eq!(
+            root_version(&project).as_deref(),
+            Some("1.0.0"),
+            "{store_version}: with optional dependencies kept, production reaches the dev root"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adding_a_package_records_optional_dependency_slots_on_the_rows_an_older_lockfile_keeps() {
+    let mock = MockRegistry::start().await;
+    for manifest in [
+        serde_json::json!({ "name": "zz-host-child", "version": "1.0.0" }),
+        serde_json::json!({ "name": "zz-host-optional-child", "version": "1.0.0" }),
+        serde_json::json!({
+            "name": "zz-optional-host",
+            "version": "1.0.0",
+            "dependencies": { "zz-host-child": "1.0.0" },
+            "optionalDependencies": { "zz-host-optional-child": "1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "zz-required-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "zz-optional-host": "^1.0.0" }
+        }),
+        serde_json::json!({ "name": "zz-added", "version": "1.0.0" }),
+    ] {
+        mock.with_manifest_package(manifest, &[]).await;
+    }
+    let project = TempProject::empty(
+        r#"{
+            "name": "add-records-optional-slots",
+            "version": "1.0.0",
+            "dependencies": { "zz-required-peer-consumer": "1.0.0" },
+            "optionalDependencies": { "zz-optional-host": "1.0.0" }
+        }"#,
+    );
+    install_succeeds(&project, &mock, &[], "seed");
+    age_lockfile_to(&project, 14);
+
+    let add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "zz-added",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+            "--timing",
+        ])
+        .output()
+        .expect("run lpm install zz-added");
+    assert!(
+        add.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&add.stdout).expect("parse add json");
+    assert_eq!(
+        report["timing"]["resolve"]["dispatcher"]["rpc_count"].as_u64(),
+        Some(1),
+        "the add resolves only the added package and keeps the locked rows: {report}"
+    );
+    let lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+    assert_eq!(
+        lockfile.metadata.lockfile_version, 15,
+        "every kept row now records its optional slots"
+    );
+    let host = lockfile
+        .packages
+        .iter()
+        .find(|package| package.name == "zz-optional-host")
+        .expect("the host is locked");
+    assert_eq!(
+        host.optional_dependencies,
+        ["zz-host-optional-child"],
+        "the add records the kept host's optional slot"
+    );
+
+    install_succeeds(
+        &project,
+        &mock,
+        &["--omit=optional", "--frozen-lockfile"],
+        "frozen",
+    );
+    let host_chain = ["zz-required-peer-consumer", "zz-optional-host"];
+    assert!(resolves_through(
+        &project,
+        &[&host_chain[..], &["zz-host-child"]].concat()
+    ));
+    assert!(
+        !resolves_through(
+            &project,
+            &[&host_chain[..], &["zz-host-optional-child"]].concat()
+        ),
+        "the recorded slot leaves the optional child out"
+    );
 }

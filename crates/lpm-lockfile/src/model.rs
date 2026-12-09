@@ -134,6 +134,14 @@ pub const LOCKFILE_VERSION_WITH_VERIFIED_LIBC: u32 = 14;
 pub const LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES: u32 = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
 /// Every row flags its optional peer edges.
 pub const LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES: u32 = 15;
+/// The first version whose rows may list their optional dependency slots,
+/// which a version 14 lockfile does for the rows resolved since it was last
+/// written below 14.
+pub const LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES: u32 =
+    LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
+/// Every row lists its optional dependency slots, so a row without them has
+/// none.
+pub const LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES: u32 = 15;
 pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
 
 /// Default lockfile filename.
@@ -395,6 +403,7 @@ pub(crate) fn workspace_package_id_for_version(
         dependencies,
         dependency_targets,
         alias_dependencies,
+        optional_dependencies,
         peers,
         peer_edges,
         peer_targets,
@@ -434,7 +443,16 @@ pub(crate) fn workspace_package_id_for_version(
     hash_strings(&mut hasher, cpu);
     hash_strings(&mut hasher, libc);
     hash_optional_string(&mut hasher, node_engine.as_deref());
-    hasher.update([u8::from(*optional)]);
+    if lockfile_version >= LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+        && !optional_dependencies.is_empty()
+    {
+        // 2 and 3 mark a row that records optional dependency edges, so a
+        // row without them keeps its version 14 address.
+        hasher.update([2 + u8::from(*optional)]);
+        hash_strings(&mut hasher, optional_dependencies);
+    } else {
+        hasher.update([u8::from(*optional)]);
+    }
     hash_strings(&mut hasher, dependencies);
     if lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
         hasher.update((dependency_targets.len() as u64).to_le_bytes());
@@ -754,6 +772,16 @@ pub struct LockedPackage {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub alias_dependencies: Vec<[String; 2]>,
+    /// Local names of the dependency slots the package declares in
+    /// `optionalDependencies`, sorted. Version 15 records them on every row;
+    /// version 14 only on the rows resolved since, so an empty list there
+    /// doesn't say whether a row has any. Older versions never record them.
+    #[serde(
+        default,
+        rename = "optional-dependencies",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub optional_dependencies: Vec<String>,
     /// Resolved peer dependencies for this
     /// package. Each entry is `<peer_name>@<resolved_version>` (same
     /// format as [`Self::dependencies`]) and represents one entry
@@ -1409,19 +1437,20 @@ impl Lockfile {
     fn readdresses_rows_at(&self, lockfile_version: u32) -> bool {
         !self.workspace_packages.is_empty()
             && (lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                || lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
-                    && self
-                        .workspace_packages
-                        .values()
-                        .any(|package| package.peer_edges.iter().any(|edge| edge.optional)))
+                || self.workspace_packages.values().any(|package| {
+                    lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+                        && !package.optional_dependencies.is_empty()
+                        || lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
+                            && package.peer_edges.iter().any(|edge| edge.optional)
+                }))
     }
 
     /// The newest version this lockfile can be labelled without a fresh
-    /// resolution. Rows written before version 14 never flagged which peer
-    /// edges are optional, and a version 14 lockfile flags only the rows
-    /// resolved since, so rows with peer edges stay at 14 until they are
-    /// resolved again; a version 13 row whose `libc` this process hasn't
-    /// verified keeps the lockfile at 13.
+    /// resolution. Rows written before version 14 never recorded which peer
+    /// or dependency edges are optional, and a version 14 lockfile records
+    /// them only for the rows resolved since, so rows with edges stay at 14
+    /// until they are resolved again; a version 13 row whose `libc` this
+    /// process hasn't verified keeps the lockfile at 13.
     pub fn upgradable_version(&self) -> u32 {
         self.upgradable_version_of(self.packages.iter().chain(self.workspace_packages.values()))
     }
@@ -1448,7 +1477,9 @@ impl Lockfile {
                 && !crate::libc_verification::rows_verified(rows.clone())
         {
             version
-        } else if rows.any(|package| !package.peer_edges.is_empty()) {
+        } else if rows
+            .any(|package| !package.peer_edges.is_empty() || !package.dependencies.is_empty())
+        {
             LOCKFILE_VERSION_WITH_VERIFIED_LIBC
         } else {
             LOCKFILE_VERSION
@@ -1460,6 +1491,9 @@ impl Lockfile {
             for edge in &mut package.peer_edges {
                 edge.optional = false;
             }
+        }
+        if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES {
+            package.optional_dependencies.clear();
         }
         if lockfile_version < LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS {
             package.manifest_fingerprint = None;
@@ -1961,6 +1995,14 @@ impl Lockfile {
                 pkg.name, LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
             )));
         }
+        if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+            && !pkg.optional_dependencies.is_empty()
+        {
+            return Err(LockfileError::Deserialize(format!(
+                "package {:?} has optional dependency edges before lockfile version {}",
+                pkg.name, LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+            )));
+        }
         if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
             && pkg.peer_edges.iter().any(|edge| edge.optional)
         {
@@ -2028,6 +2070,25 @@ impl Lockfile {
                     pkg.name, local_name
                 )));
             }
+        }
+        if let Some(name) = pkg
+            .optional_dependencies
+            .iter()
+            .find(|name| !dependency_slots.contains(name.as_str()))
+        {
+            return Err(LockfileError::Deserialize(format!(
+                "package {:?} marks optional dependency {name:?}, which isn't one of its dependency slots",
+                pkg.name
+            )));
+        }
+        if !pkg
+            .optional_dependencies
+            .is_sorted_by(|left, right| left < right)
+        {
+            return Err(LockfileError::Deserialize(format!(
+                "package {:?} lists its optional dependencies out of order or twice",
+                pkg.name
+            )));
         }
         if exact_instance_schema
             && (pkg.dependency_targets.len() != dependency_slots.len()

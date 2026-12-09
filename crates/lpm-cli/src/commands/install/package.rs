@@ -60,7 +60,36 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
         (Some(_), None) | (None, None) => {}
     }
 
+    // Recorded slots stay recorded only while they cover every dependency
+    // slot the merged package has: a copy whose slots aren't recorded, with a
+    // dependency the other copy doesn't record, leaves them unknown.
+    let covers = |known: &[(String, String)], unknown: &[(String, String)]| {
+        unknown
+            .iter()
+            .all(|(slot, _)| known.iter().any(|(known_slot, _)| known_slot == slot))
+    };
+    let optional_dependencies = match (
+        dst.optional_dependencies.take(),
+        src.optional_dependencies.take(),
+    ) {
+        (Some(dst_names), Some(src_names)) if dst_names.is_empty() => Some(src_names),
+        (Some(mut dst_names), Some(src_names)) => {
+            if !src_names.is_empty() {
+                append_unique_strings(&mut dst_names, src_names);
+                dst_names.sort_unstable();
+            }
+            Some(dst_names)
+        }
+        (Some(dst_names), None) => {
+            covers(&dst.dependencies, &src.dependencies).then_some(dst_names)
+        }
+        (None, Some(src_names)) => {
+            covers(&src.dependencies, &dst.dependencies).then_some(src_names)
+        }
+        (None, None) => None,
+    };
     append_unique_pairs_by_left(&mut dst.dependencies, src.dependencies);
+    dst.optional_dependencies = optional_dependencies;
     for (local, target) in src.dependency_targets {
         dst.dependency_targets.entry(local).or_insert(target);
     }
@@ -341,6 +370,10 @@ pub(super) struct InstallPackage {
     pub(super) dependency_targets: HashMap<String, lpm_common::PackageInstanceId>,
     /// npm alias edges declared by this package: local dep name -> canonical target name.
     pub(super) aliases: HashMap<String, String>,
+    /// Local names of the dependency slots this package declares in
+    /// `optionalDependencies`, sorted; `None` for a row of a lockfile that
+    /// predates the record.
+    pub(super) optional_dependencies: Option<Vec<String>>,
     pub(super) root_link_names: Option<Vec<String>>,
     /// Whether this is a direct dependency of the root project
     pub(super) is_direct: bool,
