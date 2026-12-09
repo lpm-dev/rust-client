@@ -128,7 +128,13 @@ pub const LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS: u32 = 11;
 pub const LOCKFILE_VERSION_WITH_STRUCTURED_PEERS: u32 = 12;
 pub const LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES: u32 = 13;
 pub const LOCKFILE_VERSION_WITH_VERIFIED_LIBC: u32 = 14;
-pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
+/// The first version whose rows may flag an optional peer edge. A version 14
+/// lockfile flags the edges of the rows resolved since it was last written
+/// below 14; the rest count as required (see [`Lockfile::upgradable_version`]).
+pub const LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES: u32 = LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
+/// Every row flags its optional peer edges.
+pub const LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES: u32 = 15;
+pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
 
 /// Default lockfile filename.
 pub const LOCKFILE_NAME: &str = "lpm.lock";
@@ -449,7 +455,19 @@ pub(crate) fn workspace_package_id_for_version(
             hash_length_prefixed(&mut hasher, peer.local_name.as_bytes());
             hash_length_prefixed(&mut hasher, peer.target_name.as_bytes());
             hash_length_prefixed(&mut hasher, peer.target_version.as_bytes());
-            hash_optional_string(&mut hasher, peer.target_wrapper_id.as_deref());
+            if peer.optional && lockfile_version >= LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES {
+                // Tags 2 and 3 mark an optional edge without and with a
+                // wrapper, so a required edge keeps its version 14 address.
+                match peer.target_wrapper_id.as_deref() {
+                    Some(wrapper_id) => {
+                        hasher.update([3]);
+                        hash_length_prefixed(&mut hasher, wrapper_id.as_bytes());
+                    }
+                    None => hasher.update([2]),
+                }
+            } else {
+                hash_optional_string(&mut hasher, peer.target_wrapper_id.as_deref());
+            }
         }
     }
     if lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
@@ -612,7 +630,7 @@ pub struct Lockfile {
 /// The wrapper exposes immutable access and validation-preserving union
 /// operations so trusted importer projections can avoid re-hashing package
 /// rows that were already checked while loading the lockfile.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ValidatedLockfile(pub(crate) Arc<Lockfile>);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1158,17 +1176,19 @@ impl Lockfile {
         standalone: Lockfile,
     ) -> Result<(), LockfileError> {
         self.absorb_importer_with_peer_schemas(importer, standalone, PeerSchemas::UNKNOWN)
+            .map(|_| ())
     }
 
     /// [`Self::absorb_importer`] for a union whose rows are already known
     /// not to use a peer schema, so the compatibility check skips scanning
-    /// every row for it.
+    /// every row for it. Returns whether the union's rows moved to new
+    /// addresses.
     fn absorb_importer_with_peer_schemas(
         &mut self,
         importer: &str,
         mut standalone: Lockfile,
         known_absent: PeerSchemas,
-    ) -> Result<(), LockfileError> {
+    ) -> Result<bool, LockfileError> {
         validate_importer_path(importer)?;
         let union_version = self
             .metadata
@@ -1247,7 +1267,9 @@ impl Lockfile {
         );
         addressed_packages.dedup_by(|right, left| right.1 == left.1);
 
-        if union_version < self.metadata.lockfile_version {
+        let readdressed = union_version < self.metadata.lockfile_version
+            && self.readdresses_rows_at(union_version);
+        if readdressed {
             let (mut workspace_packages, mut importers) =
                 self.workspace_union_remapped_to_version(union_version)?;
             Self::insert_workspace_importer(
@@ -1269,7 +1291,7 @@ impl Lockfile {
             )?;
         }
         self.metadata.lockfile_version = union_version;
-        Ok(())
+        Ok(readdressed)
     }
 
     fn insert_workspace_importer(
@@ -1346,7 +1368,99 @@ impl Lockfile {
         Ok((downgraded, remapped_importers))
     }
 
+    /// Label this lockfile with `lockfile_version`: rows drop what that
+    /// version can't record, and workspace rows move to their addresses under
+    /// it, with every importer that references them. A lockfile without exact
+    /// package instances can't be raised to a version that requires them; that
+    /// takes a fresh resolution.
+    pub fn set_lockfile_version(&mut self, lockfile_version: u32) -> Result<(), LockfileError> {
+        let current = self.metadata.lockfile_version;
+        if lockfile_version == current {
+            return Ok(());
+        }
+        if lockfile_version > LOCKFILE_VERSION
+            || lockfile_version > current && current < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        {
+            return Err(LockfileError::Serialize(format!(
+                "a version {current} lockfile can't be labelled version {lockfile_version} without a fresh resolution"
+            )));
+        }
+        if self.readdresses_rows_at(lockfile_version) {
+            let (workspace_packages, importers) =
+                self.workspace_union_remapped_to_version(lockfile_version)?;
+            self.workspace_packages = workspace_packages;
+            self.importers = importers;
+        }
+        for package in &mut self.packages {
+            Self::downgrade_package_to_version(package, lockfile_version);
+        }
+        if lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
+            for root in self.root_resolutions.values_mut() {
+                root.instance_id = None;
+            }
+        }
+        self.metadata.lockfile_version = lockfile_version;
+        Ok(())
+    }
+
+    /// Whether moving the workspace rows to `lockfile_version` changes any
+    /// row's address. From version 13 on, an address changes only with what
+    /// an older version drops, so a move that drops nothing keeps them all.
+    fn readdresses_rows_at(&self, lockfile_version: u32) -> bool {
+        !self.workspace_packages.is_empty()
+            && (lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+                || lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
+                    && self
+                        .workspace_packages
+                        .values()
+                        .any(|package| package.peer_edges.iter().any(|edge| edge.optional)))
+    }
+
+    /// The newest version this lockfile can be labelled without a fresh
+    /// resolution. Rows written before version 14 never flagged which peer
+    /// edges are optional, and a version 14 lockfile flags only the rows
+    /// resolved since, so rows with peer edges stay at 14 until they are
+    /// resolved again; a version 13 row whose `libc` this process hasn't
+    /// verified keeps the lockfile at 13.
+    pub fn upgradable_version(&self) -> u32 {
+        self.upgradable_version_of(self.packages.iter().chain(self.workspace_packages.values()))
+    }
+
+    /// Label this lockfile with [`Self::upgradable_version`] when that is
+    /// newer.
+    pub fn upgrade_version(&mut self) -> Result<(), LockfileError> {
+        let version = self.upgradable_version();
+        if version > self.metadata.lockfile_version {
+            self.set_lockfile_version(version)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::upgradable_version`] for a lockfile holding `rows`, such as an
+    /// importer's rows in a workspace union this lockfile projects.
+    pub fn upgradable_version_of<'a>(
+        &self,
+        mut rows: impl Iterator<Item = &'a LockedPackage> + Clone,
+    ) -> u32 {
+        let version = self.metadata.lockfile_version;
+        if !(LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES..LOCKFILE_VERSION).contains(&version)
+            || version < LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+                && !crate::libc_verification::rows_verified(rows.clone())
+        {
+            version
+        } else if rows.any(|package| !package.peer_edges.is_empty()) {
+            LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+        } else {
+            LOCKFILE_VERSION
+        }
+    }
+
     fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
+        if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES {
+            for edge in &mut package.peer_edges {
+                edge.optional = false;
+            }
+        }
         if lockfile_version < LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS {
             package.manifest_fingerprint = None;
         }
@@ -1401,9 +1515,7 @@ impl Lockfile {
                 references.release(&previous.locked_packages, &mut self.workspace_packages);
             }
             let incoming = PeerSchemas::of(&standalone.packages);
-            let lockfile_version = self.metadata.lockfile_version;
-            self.absorb_importer_with_peer_schemas(&importer, standalone, absent)?;
-            if self.metadata.lockfile_version == lockfile_version {
+            if !self.absorb_importer_with_peer_schemas(&importer, standalone, absent)? {
                 references.retain(&self.importers[&importer].locked_packages);
                 absent.legacy &= !incoming.legacy;
                 absent.structured &= !incoming.structured;
@@ -1426,7 +1538,7 @@ impl Lockfile {
 
     /// Whether this lockfile keeps a workspace union with per-importer
     /// projections, rather than one standalone importer.
-    pub(crate) fn has_workspace_projections(&self) -> bool {
+    pub fn has_workspace_projections(&self) -> bool {
         self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
             && !(self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == "."))
     }
@@ -1539,7 +1651,7 @@ impl Lockfile {
                 &projected.root_resolutions,
                 &projected.ambient_peer_installs,
                 projected.importers.get("."),
-                false,
+                Some(projected.metadata.lockfile_version),
             )?;
         }
         Ok(projected)
@@ -1692,7 +1804,7 @@ impl Lockfile {
                     &snapshot.root_resolutions,
                     &snapshot.ambient_peer_installs,
                     Some(snapshot),
-                    true,
+                    None,
                 )?;
             }
             if !snapshot.provenance.is_empty() {
@@ -1821,6 +1933,14 @@ impl Lockfile {
             return Err(LockfileError::Deserialize(format!(
                 "package {:?} uses legacy peer metadata in lockfile version {}",
                 pkg.name, LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+            )));
+        }
+        if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
+            && pkg.peer_edges.iter().any(|edge| edge.optional)
+        {
+            return Err(LockfileError::Deserialize(format!(
+                "package {:?} has an optional peer edge before lockfile version {}",
+                pkg.name, LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES
             )));
         }
         if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS && !pkg.peer_edges.is_empty() {
@@ -2077,7 +2197,7 @@ impl Lockfile {
             &self.root_resolutions,
             &self.ambient_peer_installs,
             self.importers.get("."),
-            true,
+            None,
         )
     }
 
@@ -2087,17 +2207,17 @@ impl Lockfile {
         root_resolutions: &RootResolutions,
         ambient_peer_installs: &[String],
         importer_snapshot: Option<&ImporterSnapshot>,
-        schema_already_validated: bool,
+        unvalidated_schema_version: Option<u32>,
     ) -> Result<(), LockfileError> {
         let importer_context = importer
             .map(|importer| format!(" in workspace importer {importer:?}"))
             .unwrap_or_default();
         let mut by_instance = HashMap::with_capacity(packages.size_hint().0);
         for package in packages.clone() {
-            if !schema_already_validated {
+            if let Some(lockfile_version) = unvalidated_schema_version {
                 Self::validate_package_schema_with_source(
                     package,
-                    LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+                    lockfile_version,
                     &package.source_ref(),
                 )?;
             }
@@ -2541,6 +2661,14 @@ impl ValidatedLockfile {
         Arc::make_mut(&mut self.0).absorb_importer(importer, Arc::unwrap_or_clone(standalone.0))
     }
 
+    /// [`Lockfile::upgrade_version`]: relabelling keeps every row valid.
+    pub fn upgrade_version(&mut self) -> Result<(), LockfileError> {
+        if self.0.upgradable_version() > self.0.metadata.lockfile_version {
+            Arc::make_mut(&mut self.0).upgrade_version()?;
+        }
+        Ok(())
+    }
+
     /// Materialize an importer after reusing validation performed at load time.
     pub fn project_importer(&self, importer: &str) -> Result<Lockfile, LockfileError> {
         self.0.project_validated_importer(importer)
@@ -2633,6 +2761,47 @@ impl ValidatedLockfile {
         Ok(crate::toml_writer::serialize_projected_importer_to_toml(
             &metadata, snapshot, &packages,
         ))
+    }
+
+    /// [`Self::update_workspace_importers`] at the newest version the result's
+    /// rows allow without a fresh resolution. The rows of importers that keep
+    /// their projection move to the version they allow before the
+    /// replacements join at theirs, so the union stays older only while a
+    /// row still needs it.
+    pub fn upgrade_workspace_importers(
+        &self,
+        retained_importers: &BTreeSet<String>,
+        replacements: BTreeMap<String, Lockfile>,
+    ) -> Result<Lockfile, LockfileError> {
+        let mut updated = Lockfile::clone(&self.0);
+        updated
+            .importers
+            .retain(|importer, _| retained_importers.contains(importer));
+        let kept_rows = updated
+            .importers
+            .iter()
+            .filter(|(importer, _)| !replacements.contains_key(*importer))
+            .flat_map(|(_, snapshot)| &snapshot.locked_packages)
+            .filter_map(|id| updated.workspace_packages.get(id));
+        let kept_version = updated.upgradable_version_of(kept_rows);
+        let replacements = replacements
+            .into_iter()
+            .map(|(importer, mut standalone)| {
+                standalone.upgrade_version()?;
+                Ok((importer, standalone))
+            })
+            .collect::<Result<Vec<_>, LockfileError>>()?;
+        // The union ends at the oldest version any of its rows needs, so it
+        // moves up only that far.
+        let version = replacements
+            .iter()
+            .map(|(_, standalone)| standalone.metadata.lockfile_version)
+            .fold(kept_version, u32::min);
+        if version > updated.metadata.lockfile_version {
+            updated.set_lockfile_version(version)?;
+        }
+        updated.replace_workspace_importers_in_place(replacements)?;
+        Ok(updated)
     }
 
     /// Reuse validated union rows while pruning removed importers and replacing changed ones.

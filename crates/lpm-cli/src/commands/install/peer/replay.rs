@@ -210,6 +210,7 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 target: target_name.to_owned(),
                 required_range: range_text.to_owned(),
                 resolved_version: provider.map(|provider| provider.version.clone()),
+                optional,
             });
         }
     }

@@ -1227,7 +1227,7 @@ mod tests {
             },
             lpm_common::PeerEdge {
                 target_wrapper_id: Some("f-local-source".into()),
-                ..base
+                ..base.clone()
             },
         ];
         for variant in variants {
@@ -1236,6 +1236,11 @@ mod tests {
                 GraphKey::derive(&base_inputs().with_peer_edges([variant]))
             );
         }
+        assert_eq!(
+            base_key,
+            GraphKey::derive(&base_inputs().with_peer_edges([base.optional(true)])),
+            "an optional peer links the same provider, so it shares the entry"
+        );
     }
 
     // ── F1 — patch_fingerprint identity ─────────────────────────────

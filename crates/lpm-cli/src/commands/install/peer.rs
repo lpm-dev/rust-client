@@ -70,23 +70,43 @@ pub(super) fn strict_peer_dependency_error(
     Some(LpmError::PeerDependency(details.join("\n")))
 }
 
+/// Keep the peer issues of packages this install keeps. `resolver_providers`
+/// holds the `install_pkg_key` of every package the resolver produced, the
+/// only providers a warning can name.
 pub(super) fn retain_peer_issues_for_packages(
     peer_warnings: &mut Vec<PeerWarning>,
     peer_conflicts: &mut Vec<PeerConflictReport>,
     packages: &[InstallPackage],
+    resolver_providers: &HashSet<String>,
 ) {
     if peer_warnings.is_empty() && peer_conflicts.is_empty() {
         return;
     }
     if !peer_warnings.is_empty() {
-        let mut consumer_identities = HashSet::with_capacity(packages.len());
-        consumer_identities.extend(
+        let mut identities = HashSet::with_capacity(packages.len());
+        identities.extend(
             packages
                 .iter()
                 .map(|package| (package.name.as_str(), package.version.as_str())),
         );
+        // An optional peer whose provider was left out is just missing, which
+        // an optional peer may be. A package of the same name and version from
+        // another source isn't that provider.
+        let mut kept_providers = HashSet::new();
+        if peer_warnings.iter().any(|warning| warning.optional) {
+            kept_providers.extend(
+                packages
+                    .iter()
+                    .filter(|package| resolver_providers.contains(&install_pkg_key(package)))
+                    .map(|package| (package.name.as_str(), package.version.as_str())),
+            );
+        }
         peer_warnings.retain(|warning| {
-            consumer_identities.contains(&(warning.package.as_str(), warning.version.as_str()))
+            identities.contains(&(warning.package.as_str(), warning.version.as_str()))
+                && (!warning.optional
+                    || warning.resolved_version.as_deref().is_none_or(|version| {
+                        kept_providers.contains(&(warning.target.as_str(), version))
+                    }))
         });
     }
     if !peer_conflicts.is_empty() {

@@ -630,8 +630,6 @@ pub(super) async fn run_link_and_finish(
     _deps: &HashMap<String, String>,
     pkg: &lpm_workspace::PackageJson,
     packages: Vec<InstallPackage>,
-    ephemeral_packages: &[InstallPackage],
-    ephemeral_source_deps: &HashMap<String, Vec<SourceDep>>,
     downloaded: usize,
     cached: usize,
     used_lockfile: bool,
@@ -667,12 +665,6 @@ pub(super) async fn run_link_and_finish(
 ) -> Result<(), LpmError> {
     crate::security_floor::clear_recorded_suppressions();
     let force_security_floor = crate::security_floor::force_security_floor_enabled(global_config);
-    let mut packages = packages;
-    if !ephemeral_packages.is_empty() {
-        packages.extend(ephemeral_packages.iter().cloned());
-        apply_post_resolve_directory_link_fixup(&mut packages, ephemeral_source_deps)?;
-    }
-    dedupe_install_packages_by_identity(&mut packages)?;
     validate_store_graph_compatibility(&packages, store_version)?;
     if strict_peer_dependencies {
         enforce_replayed_peer_dependencies(

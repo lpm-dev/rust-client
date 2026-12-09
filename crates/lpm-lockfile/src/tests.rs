@@ -310,6 +310,490 @@ fn current_schema_accepts_ambient_root_reachable_through_a_peer_edge() {
     assert_eq!(decoded, lockfile);
 }
 
+fn lockfile_with_an_optional_peer_edge() -> Lockfile {
+    let mut lockfile = exact_lockfile_with_ambient_peer(true);
+    let consumer = lockfile
+        .packages
+        .iter_mut()
+        .find(|package| package.name == "consumer")
+        .expect("fixture has the consumer");
+    consumer.peer_edges[0].optional = true;
+    lockfile
+}
+
+fn consumer_peer_edges(lockfile: &Lockfile) -> &[lpm_common::PeerEdge] {
+    &lockfile
+        .packages
+        .iter()
+        .find(|package| package.name == "consumer")
+        .expect("lockfile has the consumer")
+        .peer_edges
+}
+
+#[test]
+fn an_optional_peer_edge_round_trips_through_the_fast_reader() {
+    let lockfile = lockfile_with_an_optional_peer_edge();
+
+    let encoded = lockfile.to_toml().expect("serialize an optional peer edge");
+    let decoded = crate::toml_reader::try_parse_lockfile_fast(&encoded)
+        .expect("the fast reader parses an optional peer edge without the serde fallback");
+
+    assert!(consumer_peer_edges(&decoded)[0].optional, "{encoded}");
+    assert_eq!(decoded, Lockfile::from_toml(&encoded).unwrap());
+    assert_eq!(
+        consumer_peer_edges(&decoded),
+        consumer_peer_edges(&lockfile)
+    );
+}
+
+#[test]
+fn a_required_peer_edge_is_written_without_an_optional_key() {
+    let encoded = exact_lockfile_with_ambient_peer(true)
+        .to_toml()
+        .expect("serialize a required peer edge");
+    let edge = encoded
+        .split("[[packages.peer-edges]]")
+        .nth(1)
+        .expect("the consumer's peer edge is written");
+    let edge = edge.split("\n\n").next().unwrap_or(edge);
+    assert!(!edge.contains("optional"), "{encoded}");
+    assert!(
+        !consumer_peer_edges(&Lockfile::from_toml(&encoded).unwrap())[0].optional,
+        "a peer edge without the key is required"
+    );
+}
+
+#[test]
+fn the_workspace_package_id_covers_peer_edge_optionality_from_version_14() {
+    let required = exact_lockfile_with_ambient_peer(true);
+    let optional = lockfile_with_an_optional_peer_edge();
+    let consumer = |lockfile: &Lockfile| {
+        lockfile
+            .packages
+            .iter()
+            .find(|package| package.name == "consumer")
+            .cloned()
+            .expect("fixture has the consumer")
+    };
+    let (required, optional) = (consumer(&required), consumer(&optional));
+
+    for version in [
+        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES,
+    ] {
+        assert_ne!(
+            crate::model::workspace_package_id_for_version(&required, version),
+            crate::model::workspace_package_id_for_version(&optional, version),
+            "version {version}"
+        );
+    }
+    assert_eq!(
+        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&optional, 14),
+        "an optional edge has one address from version 14 on"
+    );
+    assert_eq!(
+        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(&required, 14),
+        "a required edge keeps its address, so upgrading rewrites no row without an optional edge"
+    );
+}
+
+#[test]
+fn the_current_lockfile_version_records_optional_peer_edges() {
+    assert_eq!(LOCKFILE_VERSION, 15);
+    assert_eq!(LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES);
+}
+
+fn at_version(mut lockfile: Lockfile, lockfile_version: u32) -> Lockfile {
+    lockfile.metadata.lockfile_version = lockfile_version;
+    lockfile
+}
+
+fn without_peer_edges(mut lockfile: Lockfile) -> Lockfile {
+    lockfile.ambient_peer_installs.clear();
+    lockfile.root_resolutions.remove("peer-host");
+    for package in &mut lockfile.packages {
+        package.peer_edges.clear();
+        package.peer_targets.clear();
+    }
+    lockfile
+        .packages
+        .retain(|package| package.name != "peer-host");
+    lockfile
+}
+
+fn workspace_union(lockfile_version: u32, importers: Vec<(&str, Lockfile)>) -> ValidatedLockfile {
+    let mut union = Lockfile::new();
+    for (importer, standalone) in importers {
+        union
+            .absorb_importer(importer, at_version(standalone, lockfile_version))
+            .expect("absorb importer");
+    }
+    assert_eq!(union.metadata.lockfile_version, lockfile_version);
+    ValidatedLockfile::from_toml(&union.to_toml().expect("serialize workspace union"))
+        .expect("workspace union validates")
+}
+
+/// Writes `union` and reads it back, so every row must match the content
+/// address of the version it is written at.
+fn rewritten_union(union: &Lockfile) -> ValidatedLockfile {
+    let encoded = union
+        .to_toml()
+        .unwrap_or_else(|error| panic!("version {}: {error}", union.metadata.lockfile_version));
+    ValidatedLockfile::from_toml(&encoded).unwrap_or_else(|error| {
+        panic!(
+            "version {} reads back: {error}\n{encoded}",
+            union.metadata.lockfile_version
+        )
+    })
+}
+
+fn projected_consumer_edges(
+    union: &ValidatedLockfile,
+    importer: &str,
+) -> Vec<lpm_common::PeerEdge> {
+    consumer_peer_edges(
+        &union
+            .project_importer(importer)
+            .expect("project the importer"),
+    )
+    .to_vec()
+}
+
+#[test]
+fn a_lockfile_before_version_14_cannot_mark_a_peer_edge_optional() {
+    let write_error = at_version(lockfile_with_an_optional_peer_edge(), 13)
+        .to_toml()
+        .expect_err("a version 13 writer has no optional peer edges");
+    let current = lockfile_with_an_optional_peer_edge().to_toml().unwrap();
+    let older = current.replacen("lockfile-version = 15", "lockfile-version = 13", 1);
+    assert_ne!(older, current, "the fixture names its version");
+    let read_error = Lockfile::from_toml(&older).expect_err("a version 13 file has none either");
+
+    for error in [write_error, read_error] {
+        assert!(error.to_string().contains("optional peer edge"), "{error}");
+    }
+}
+
+#[test]
+fn a_version_14_lockfile_keeps_the_optional_peer_edges_it_flags() {
+    let lockfile = at_version(lockfile_with_an_optional_peer_edge(), 14);
+
+    let decoded = Lockfile::from_toml(&lockfile.to_toml().expect("a version 14 writer flags it"))
+        .expect("a version 14 reader takes it");
+
+    assert_eq!(decoded.metadata.lockfile_version, 14);
+    assert!(consumer_peer_edges(&decoded)[0].optional);
+}
+
+#[test]
+fn a_union_with_an_optional_peer_edge_stays_valid_through_every_schema_change() {
+    let union = workspace_union(
+        LOCKFILE_VERSION,
+        vec![("packages/app", lockfile_with_an_optional_peer_edge())],
+    );
+    assert!(projected_consumer_edges(&union, "packages/app")[0].optional);
+
+    for older in [
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+    ] {
+        let mut changed = union.as_lockfile().clone();
+        changed
+            .set_lockfile_version(older)
+            .expect("move the union to an older schema");
+        let downgraded = rewritten_union(&changed);
+        assert_eq!(downgraded.as_lockfile().metadata.lockfile_version, older);
+        assert_eq!(
+            projected_consumer_edges(&downgraded, "packages/app")[0].optional,
+            older >= LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES,
+            "version {older}"
+        );
+
+        let mut upgraded = downgraded.as_lockfile().clone();
+        upgraded
+            .set_lockfile_version(LOCKFILE_VERSION)
+            .expect("move the union back to the current schema");
+        let upgraded = rewritten_union(&upgraded);
+        assert_eq!(
+            upgraded.as_lockfile().metadata.lockfile_version,
+            LOCKFILE_VERSION
+        );
+        assert_eq!(
+            upgraded
+                .as_lockfile()
+                .workspace_packages
+                .keys()
+                .collect::<Vec<_>>(),
+            downgraded
+                .as_lockfile()
+                .workspace_packages
+                .keys()
+                .collect::<Vec<_>>(),
+            "rows without an optional edge keep their addresses"
+        );
+    }
+}
+
+#[test]
+fn moving_a_union_from_13_on_without_optional_edges_computes_no_address() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![("packages/app", exact_lockfile_with_ambient_peer(true))],
+    )
+    .as_lockfile()
+    .clone();
+    let addresses: Vec<String> = union.workspace_packages.keys().cloned().collect();
+
+    crate::model::reset_workspace_package_id_call_count();
+    for version in [
+        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    ] {
+        union.set_lockfile_version(version).unwrap();
+    }
+
+    assert_eq!(crate::model::workspace_package_id_call_count(), 0);
+    assert_eq!(
+        union.workspace_packages.keys().cloned().collect::<Vec<_>>(),
+        addresses
+    );
+    rewritten_union(&union);
+}
+
+#[test]
+fn moving_a_union_with_an_optional_edge_below_14_readdresses_its_rows() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION,
+        vec![("packages/app", lockfile_with_an_optional_peer_edge())],
+    )
+    .as_lockfile()
+    .clone();
+
+    crate::model::reset_workspace_package_id_call_count();
+    union
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        .unwrap();
+    assert_eq!(
+        crate::model::workspace_package_id_call_count(),
+        0,
+        "version 14 keeps the flag, so no address moves"
+    );
+    rewritten_union(&union);
+
+    crate::model::reset_workspace_package_id_call_count();
+    union
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES)
+        .unwrap();
+    assert_eq!(
+        crate::model::workspace_package_id_call_count(),
+        union.workspace_packages.len()
+    );
+    rewritten_union(&union);
+}
+
+#[test]
+fn absorbing_an_older_importer_without_optional_edges_addresses_only_its_rows() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION,
+        vec![("packages/one", exact_lockfile_with_ambient_peer(true))],
+    )
+    .as_lockfile()
+    .clone();
+    let older = at_version(
+        without_peer_edges(exact_lockfile_with_ambient_peer(true)),
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    );
+    let incoming = older.packages.len();
+
+    crate::model::reset_workspace_package_id_call_count();
+    union.absorb_importer("packages/two", older).unwrap();
+
+    assert_eq!(
+        union.metadata.lockfile_version,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+    );
+    assert_eq!(
+        crate::model::workspace_package_id_call_count(),
+        incoming,
+        "the union's own rows keep their addresses"
+    );
+    rewritten_union(&union);
+}
+
+#[test]
+fn a_version_14_union_absorbs_a_current_importer_with_its_optional_peer_edges() {
+    let mut union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![("packages/one", exact_lockfile_with_ambient_peer(true))],
+    )
+    .as_lockfile()
+    .clone();
+
+    union
+        .absorb_importer("packages/two", lockfile_with_an_optional_peer_edge())
+        .expect("the current importer's rows join the version 14 union");
+
+    assert_eq!(
+        union.metadata.lockfile_version,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+    );
+    assert_eq!(
+        union.workspace_packages.len(),
+        3,
+        "the importers share the peer, and each keeps its own consumer"
+    );
+    let union = rewritten_union(&union);
+    assert!(!projected_consumer_edges(&union, "packages/one")[0].optional);
+    assert!(projected_consumer_edges(&union, "packages/two")[0].optional);
+}
+
+#[test]
+fn the_upgradable_version_waits_for_peer_edges_an_older_lockfile_left_unflagged() {
+    let with_edges = exact_lockfile_with_ambient_peer(true);
+    let without_edges = without_peer_edges(exact_lockfile_with_ambient_peer(true));
+    without_edges
+        .to_toml()
+        .expect("the fixture without peer edges is valid");
+
+    for older in [
+        LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    ] {
+        assert_eq!(
+            at_version(with_edges.clone(), older).upgradable_version(),
+            LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+            "version {older} with peer edges"
+        );
+        assert_eq!(
+            at_version(without_edges.clone(), older).upgradable_version(),
+            LOCKFILE_VERSION,
+            "version {older} without peer edges"
+        );
+    }
+    assert_eq!(with_edges.upgradable_version(), LOCKFILE_VERSION);
+    assert_eq!(
+        at_version(with_edges, LOCKFILE_VERSION_WITH_STRUCTURED_PEERS).upgradable_version(),
+        LOCKFILE_VERSION_WITH_STRUCTURED_PEERS,
+        "rows without instances need a fresh resolution"
+    );
+}
+
+#[test]
+fn upgrading_an_older_union_whose_importers_are_all_replaced_records_optional_peer_edges() {
+    let union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![("packages/one", exact_lockfile_with_ambient_peer(true))],
+    );
+    let retained = BTreeSet::from(["packages/one".to_string()]);
+    let replacements = BTreeMap::from([(
+        "packages/one".to_string(),
+        lockfile_with_an_optional_peer_edge(),
+    )]);
+
+    let updated = union
+        .upgrade_workspace_importers(&retained, replacements)
+        .expect("upgrade the union");
+
+    assert_eq!(updated.metadata.lockfile_version, LOCKFILE_VERSION);
+    assert!(projected_consumer_edges(&rewritten_union(&updated), "packages/one")[0].optional);
+}
+
+#[test]
+fn upgrading_an_older_union_keeps_its_version_while_a_retained_importer_has_peer_edges() {
+    let union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![
+            ("packages/one", exact_lockfile_with_ambient_peer(true)),
+            ("packages/two", exact_lockfile_with_ambient_peer(true)),
+        ],
+    );
+    let retained: BTreeSet<String> = union.as_lockfile().importers.keys().cloned().collect();
+    let replacements = BTreeMap::from([(
+        "packages/two".to_string(),
+        lockfile_with_an_optional_peer_edge(),
+    )]);
+
+    let updated = union
+        .upgrade_workspace_importers(&retained, replacements)
+        .expect("upgrade the union");
+
+    assert_eq!(
+        updated.metadata.lockfile_version, LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        "packages/one's peer edges were never flagged"
+    );
+    let updated = rewritten_union(&updated);
+    assert!(
+        projected_consumer_edges(&updated, "packages/two")[0].optional,
+        "the replaced importer keeps the edges it flags"
+    );
+}
+
+#[test]
+fn upgrading_an_older_union_records_optional_peer_edges_when_retained_importers_have_none() {
+    let union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![
+            (
+                "packages/one",
+                without_peer_edges(exact_lockfile_with_ambient_peer(true)),
+            ),
+            ("packages/two", exact_lockfile_with_ambient_peer(true)),
+        ],
+    );
+    let retained: BTreeSet<String> = union.as_lockfile().importers.keys().cloned().collect();
+    let replacements = BTreeMap::from([(
+        "packages/two".to_string(),
+        lockfile_with_an_optional_peer_edge(),
+    )]);
+
+    let updated = union
+        .upgrade_workspace_importers(&retained, replacements)
+        .expect("upgrade the union");
+
+    assert_eq!(updated.metadata.lockfile_version, LOCKFILE_VERSION);
+    assert!(projected_consumer_edges(&rewritten_union(&updated), "packages/two")[0].optional);
+}
+
+#[test]
+fn updating_an_older_union_without_upgrading_keeps_its_version() {
+    let union = workspace_union(
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+        vec![("packages/one", exact_lockfile_with_ambient_peer(true))],
+    );
+    let retained = BTreeSet::from(["packages/one".to_string()]);
+    let replay = BTreeMap::from([(
+        "packages/one".to_string(),
+        at_version(exact_lockfile_with_ambient_peer(true), 14),
+    )]);
+    assert_eq!(
+        union
+            .update_workspace_importers(&retained, replay)
+            .expect("update the union"),
+        *union.as_lockfile(),
+        "a frozen install compares the same rows"
+    );
+
+    let resolved = BTreeMap::from([(
+        "packages/one".to_string(),
+        lockfile_with_an_optional_peer_edge(),
+    )]);
+    let updated = union
+        .update_workspace_importers(&retained, resolved)
+        .expect("update the union");
+    assert_eq!(
+        updated.metadata.lockfile_version,
+        LOCKFILE_VERSION_WITH_VERIFIED_LIBC
+    );
+    assert_ne!(
+        updated,
+        *union.as_lockfile(),
+        "rows resolved again keep the edges they flag, so a frozen install sees the change"
+    );
+}
+
 #[test]
 fn current_workspace_schema_rejects_importer_package_unreachable_from_every_exact_root() {
     let mut union = Lockfile::new();
@@ -3728,6 +4212,7 @@ fn structured_peer_rejects_source_mismatched_target() {
             target_name: "react".to_string(),
             target_version: "18.2.0".to_string(),
             target_wrapper_id: Some("f-attacker".to_string()),
+            optional: false,
         }],
         ..LockedPackage::default()
     });
@@ -3806,6 +4291,7 @@ fn structured_peer_rejects_malformed_identity() {
             target_name: "react".to_string(),
             target_version: "18.2.0".to_string(),
             target_wrapper_id: None,
+            optional: false,
         }],
         ..LockedPackage::default()
     });

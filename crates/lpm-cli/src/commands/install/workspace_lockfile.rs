@@ -16,11 +16,13 @@ struct CachedProjectionContent {
 pub(super) struct WorkspaceLockfileCoordinator {
     root: PathBuf,
     existing: Option<lpm_lockfile::ValidatedLockfile>,
+    /// The union as the root lockfile held it, before members' own older
+    /// lockfiles joined `existing` at their versions. A migration projects
+    /// the root's importers from it, so a member's older lockfile that a
+    /// fresh resolution replaces doesn't take their rows down to its schema.
+    union_before_legacy_importers: Option<lpm_lockfile::ValidatedLockfile>,
     migration_pending: bool,
     exact_graph_migration_pending: bool,
-    /// The union predates the current schema in a way a non-frozen commit
-    /// upgrades in place: only the version changes, rows keep their keys.
-    schema_upgrade_pending: bool,
     /// Whether the root lockfile is one `lpm migrate` wrote, whose recorded
     /// integrities every member's install must be checked against before a
     /// new lockfile replaces it.
@@ -64,11 +66,6 @@ impl WorkspaceLockfileCoordinator {
             lockfile.as_lockfile().metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         });
-        let schema_upgrade_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
-            let version = lockfile.as_lockfile().metadata.lockfile_version;
-            (lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES..lpm_lockfile::LOCKFILE_VERSION)
-                .contains(&version)
-        });
         let mut migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             let lockfile = lockfile.as_lockfile();
             lockfile.metadata.lockfile_version
@@ -83,22 +80,54 @@ impl WorkspaceLockfileCoordinator {
                         .chain(lockfile.workspace_packages.values())
                         .any(|package| !package.peers.is_empty())
         });
+        let resolver_of = |lockfile: &lpm_lockfile::ValidatedLockfile| {
+            lockfile
+                .as_lockfile()
+                .metadata
+                .resolved_with
+                .clone()
+                .unwrap_or_else(|| lpm_lockfile::DEFAULT_RESOLVED_WITH.to_string())
+        };
         let mut union = match root_lockfile {
+            // A project's own lockfile that a new workspace inherits holds its
+            // rows as a standalone project does; the union takes them in as
+            // the root importer's projection. A lockfile that absorbing leaves
+            // as it is already has the union's layout.
+            Some(lockfile)
+                if lockfile.as_lockfile().metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+                    && !lockfile.as_lockfile().has_workspace_projections() =>
+            {
+                let mut layout =
+                    lpm_lockfile::ValidatedLockfile::new_with_resolver(&resolver_of(&lockfile));
+                layout
+                    .absorb_importer(".", lockfile.clone())
+                    .map_err(lockfile_error)?;
+                if layout.as_lockfile() == lockfile.as_lockfile() {
+                    lockfile
+                } else {
+                    migration_pending = true;
+                    let mut standalone = lockfile;
+                    standalone.upgrade_version().map_err(lockfile_error)?;
+                    let mut union = lpm_lockfile::ValidatedLockfile::new_with_resolver(
+                        &resolver_of(&standalone),
+                    );
+                    union
+                        .absorb_importer(".", standalone)
+                        .map_err(lockfile_error)?;
+                    union
+                }
+            }
             Some(lockfile)
                 if lockfile.as_lockfile().metadata.lockfile_version
                     >= lpm_lockfile::LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS =>
             {
                 lockfile
             }
+            // Older layouts migrate through fresh projections.
             Some(lockfile) => {
-                let mut union = lpm_lockfile::ValidatedLockfile::new_with_resolver(
-                    lockfile
-                        .as_lockfile()
-                        .metadata
-                        .resolved_with
-                        .as_deref()
-                        .unwrap_or(lpm_lockfile::DEFAULT_RESOLVED_WITH),
-                );
+                let mut union =
+                    lpm_lockfile::ValidatedLockfile::new_with_resolver(&resolver_of(&lockfile));
                 union
                     .absorb_importer(".", lockfile)
                     .map_err(lockfile_error)?;
@@ -106,6 +135,8 @@ impl WorkspaceLockfileCoordinator {
             }
             None => lpm_lockfile::ValidatedLockfile::new(),
         };
+        let union_before_legacy_importers = union.clone();
+        let mut absorbed_legacy_importer = false;
         for (importer, importer_root) in legacy_importers {
             if union.as_lockfile().importers.contains_key(importer) {
                 continue;
@@ -114,17 +145,21 @@ impl WorkspaceLockfileCoordinator {
             if !importer_path.exists() {
                 continue;
             }
-            let lockfile =
+            let mut lockfile =
                 lpm_lockfile::ValidatedLockfile::read_fast(&importer_path).map_err(|error| {
                     LpmError::Lockfile(format!(
                         "failed to read importer lockfile {}: {error}",
                         importer_path.display()
                     ))
                 })?;
+            // The union takes the older of the two versions, so a member's
+            // own lockfile moves to the newest its rows allow first.
+            lockfile.upgrade_version().map_err(lockfile_error)?;
             union
                 .absorb_importer(importer, lockfile)
                 .map_err(lockfile_error)?;
             migration_pending = true;
+            absorbed_legacy_importer = true;
         }
         let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
         let mut valid_importers = BTreeSet::from([".".to_string()]);
@@ -136,9 +171,10 @@ impl WorkspaceLockfileCoordinator {
         Ok(Self {
             root: root.to_path_buf(),
             existing,
+            union_before_legacy_importers: absorbed_legacy_importer
+                .then_some(union_before_legacy_importers),
             migration_pending,
             exact_graph_migration_pending,
-            schema_upgrade_pending,
             migrated_lockfile,
             valid_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
@@ -749,14 +785,14 @@ impl WorkspaceLockfileCoordinator {
             )?;
             return Ok(false);
         }
-        let schema_upgrade = self.schema_upgrade_pending
-            && self
-                .existing
-                .as_ref()
-                .is_some_and(|existing| existing.as_lockfile().libc_verification_complete());
+        // Read at commit, once this install's libc answers are in.
+        let relabel = self.existing.as_ref().is_some_and(|existing| {
+            let lockfile = existing.as_lockfile();
+            lockfile.upgradable_version() > lockfile.metadata.lockfile_version
+        });
         if staged.is_empty()
             && !self.migration_pending
-            && !schema_upgrade
+            && !relabel
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
@@ -824,7 +860,7 @@ impl WorkspaceLockfileCoordinator {
         // that match the lockfile's own would rebuild it unchanged; take the
         // unchanged outcome directly instead of cloning the union to find out.
         if !self.migration_pending
-            && !schema_upgrade
+            && !relabel
             && !self.exact_graph_migration_pending
             && let Some(existing) = &self.existing
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
@@ -853,7 +889,7 @@ impl WorkspaceLockfileCoordinator {
                 .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
                 .collect();
             existing
-                .update_workspace_importers(&self.valid_importers, replacements)
+                .upgrade_workspace_importers(&self.valid_importers, replacements)
                 .map_err(lockfile_error)?
         } else {
             let mut projections = BTreeMap::new();
@@ -869,11 +905,14 @@ impl WorkspaceLockfileCoordinator {
                     #[cfg(test)]
                     self.projection_materializations
                         .fetch_add(1, Ordering::Relaxed);
+                    let source = self
+                        .union_before_legacy_importers
+                        .as_ref()
+                        .filter(|union| union.as_lockfile().importers.contains_key(importer))
+                        .unwrap_or(existing);
                     projections.insert(
                         importer.clone(),
-                        existing
-                            .project_importer(importer)
-                            .map_err(lockfile_error)?,
+                        source.project_importer(importer).map_err(lockfile_error)?,
                     );
                 }
             }
@@ -888,7 +927,8 @@ impl WorkspaceLockfileCoordinator {
                 .find_map(|lockfile| lockfile.metadata.resolved_with.as_deref())
                 .unwrap_or(lpm_lockfile::DEFAULT_RESOLVED_WITH);
             let mut union = lpm_lockfile::Lockfile::new_with_resolver(resolver);
-            for (importer, projection) in projections {
+            for (importer, mut projection) in projections {
+                projection.upgrade_version().map_err(lockfile_error)?;
                 union
                     .absorb_importer(&importer, projection)
                     .map_err(lockfile_error)?;
@@ -897,12 +937,6 @@ impl WorkspaceLockfileCoordinator {
         };
 
         let mut union = union;
-        if schema_upgrade
-            && union.metadata.lockfile_version
-                >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-        {
-            union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
-        }
         drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
@@ -3044,7 +3078,7 @@ mod tests {
     }
 
     #[test]
-    fn frozen_commit_of_a_standalone_root_keeps_the_exact_comparison() {
+    fn a_frozen_install_refuses_to_turn_a_standalone_lockfile_into_a_union() {
         let dir = tempfile::tempdir().unwrap();
         let mut standalone = lpm_lockfile::Lockfile::new();
         add_exact_root(
@@ -3057,7 +3091,6 @@ mod tests {
         standalone.write_to_file(&lockfile_path).unwrap();
         let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
         coordinator.mark_frozen();
-        coordinator.validate_frozen_preflight().unwrap();
         let on_disk = lpm_lockfile::ValidatedLockfile::read_fast(&lockfile_path).unwrap();
 
         coordinator.stage(".", on_disk.as_lockfile().clone());
@@ -3072,10 +3105,9 @@ mod tests {
             !on_disk.projects_importer_as(".", on_disk.as_lockfile()),
             "a standalone layout never takes the shortcut"
         );
-        assert!(
-            exact.is_err(),
-            "rebuilding the union changes a standalone layout, so the exact comparison decides"
-        );
+        let error =
+            exact.expect_err("a frozen install can't turn a standalone layout into a union");
+        assert!(error.to_string().contains("migration"), "{error}");
     }
 
     #[test]

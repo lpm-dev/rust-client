@@ -65,7 +65,8 @@ pub(super) fn compute_resolved_peers(
                 .and_then(|info| info.tagged_version_for_range(&parsed_range)),
         ) {
             peers.push((
-                lpm_common::PeerEdge::registry(peer_name, target_name, version),
+                lpm_common::PeerEdge::registry(peer_name, target_name, version)
+                    .optional(peer.optional),
                 provider.clone(),
             ));
         }
@@ -176,6 +177,8 @@ pub struct PeerWarning {
     pub required_range: String,
     /// The version actually resolved in the tree (None if peer is completely missing).
     pub resolved_version: Option<String>,
+    /// The consumer declares the peer optional (`peerDependenciesMeta`).
+    pub optional: bool,
 }
 
 impl std::fmt::Display for PeerWarning {
@@ -882,6 +885,7 @@ pub fn check_unmet_peers(
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),
                         resolved_version: Some(resolved_ver.into_owned()),
+                        optional: peer.optional,
                     });
                 }
                 ResolvedPeerCheck::Missing => {
@@ -907,6 +911,7 @@ pub fn check_unmet_peers(
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),
                         resolved_version: None,
+                        optional: peer.optional,
                     });
                 }
             }

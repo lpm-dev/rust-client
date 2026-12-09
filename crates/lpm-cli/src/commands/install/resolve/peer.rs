@@ -396,11 +396,10 @@ pub(super) fn attach_peer_edges_to_drafts(
                 .filter(|(version, _)| range.satisfies(version))
                 .max_by(|(left, _), (right, _)| left.cmp(right))
             {
-                peers.push(lpm_common::PeerEdge::registry(
-                    peer_name,
-                    target_name,
-                    version,
-                ));
+                peers.push(
+                    lpm_common::PeerEdge::registry(peer_name, target_name, version)
+                        .optional(peer.optional),
+                );
             }
         }
         peers.sort_by(|left, right| left.local_name.cmp(&right.local_name));

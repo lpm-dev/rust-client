@@ -566,18 +566,20 @@ fn rewrite_fast_path_lockfile_if_needed(
     obsolete_binary_lockfile: bool,
     json_output: bool,
 ) -> Result<(Arc<lpm_lockfile::Lockfile>, Option<u128>), LpmError> {
+    // The workspace commit labels the union from all of its rows; one
+    // importer's projection can't take a version the union can't.
+    let lockfile_version = if workspace_lockfile::active() {
+        lockfile.metadata.lockfile_version
+    } else {
+        lockfile.upgradable_version()
+    };
     let reasons = FastPathLockfileRewriteReasons {
         tarball_url_change_count: fetched.tarball_urls.len(),
         unrecordable_hint_count: fetched.unrecordable_tarball_hints,
         proven_pin_count: fetched.proven_pins.len(),
         importer_snapshot_changed: lockfile.importers.get(".") != Some(current_importer_snapshot),
         patch_records_changed: lockfile.patches != *current_lockfile_patches,
-        // A version-13 lockfile whose native rows stay unverified would be
-        // written back as version 13, so it isn't rewritten for its version.
-        schema_version_changed: lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION
-            && (lockfile.metadata.lockfile_version
-                < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                || lockfile.libc_verification_complete()),
+        schema_version_changed: lockfile_version > lockfile.metadata.lockfile_version,
     };
 
     if !reasons.requires_write() {
@@ -613,7 +615,9 @@ fn rewrite_fast_path_lockfile_if_needed(
             || reasons.patch_records_changed
             || reasons.schema_version_changed
         {
-            lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+            lockfile
+                .set_lockfile_version(lockfile_version)
+                .map_err(|error| LpmError::Lockfile(error.to_string()))?;
             lockfile.patches = current_lockfile_patches.clone();
             lockfile
                 .importers
@@ -1326,6 +1330,22 @@ pub(super) async fn run_offline_install_phase(
             .iter()
             .chain(v2_workspace_root_pre_resolve.install_pkgs.iter()),
     )?;
+    // The workspace members join the locked graph before the omit filters, as
+    // online: a member reached only as another's peer is reachable through the
+    // edge wiring adds.
+    let member_keys = v2_workspace_root_pre_resolve
+        .install_pkgs
+        .iter()
+        .map(install_pkg_key)
+        .collect::<HashSet<_>>();
+    locked.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
+    dedupe_install_packages_by_identity(&mut locked)?;
+    if !member_keys.is_empty() {
+        apply_post_resolve_directory_link_fixup(
+            &mut locked,
+            &v2_workspace_root_pre_resolve.source_deps,
+        )?;
+    }
     if omit_policy.dev {
         filter_dev_packages(&mut locked, production_dependency_names);
     }
@@ -1369,9 +1389,19 @@ pub(super) async fn run_offline_install_phase(
         .map(|store_v2| checked_pins_in_store(&locked, store_v2))
         .unwrap_or_default();
     let mut missing = Vec::new();
-    for p in &locked {
-        let stored = checked_pins.get(&install_pkg_key(p)).zip(store_v2.as_ref());
-        let in_store = match stored {
+    let mut stored_pins = Vec::with_capacity(checked_pins.len());
+    let keyed = !member_keys.is_empty() || !checked_pins.is_empty();
+    for (index, p) in locked.iter().enumerate() {
+        let key = keyed.then(|| install_pkg_key(p));
+        // Members link from their own directories.
+        if key.as_ref().is_some_and(|key| member_keys.contains(key)) {
+            continue;
+        }
+        let stored = key.as_ref().and_then(|key| checked_pins.get(key));
+        if let Some(stored) = stored {
+            stored_pins.push((index, stored));
+        }
+        let in_store = match stored.zip(store_v2.as_ref()) {
             Some((stored, store_v2)) => store_v2
                 .reusable_object_dir(stored)
                 .is_ok_and(|object_dir| object_dir.is_some()),
@@ -1459,25 +1489,12 @@ pub(super) async fn run_offline_install_phase(
         .report(json_output)?;
     let policy_extension_stats =
         run_policy_extensions(policy_extension_configs, project_dir, &locked, json_output).await?;
-    let mut ephemeral_packages = v2_workspace_root_pre_resolve.install_pkgs.clone();
-    if omit_policy.dev {
-        filter_dev_packages(&mut ephemeral_packages, production_dependency_names);
-    }
-    if omit_policy.optional {
-        filter_optional_packages(&mut ephemeral_packages, root_optional_dependency_names);
-    }
-
-    retain_omitted_patch_targets(
-        &mut omitted_patch_targets,
-        locked.iter().chain(ephemeral_packages.iter()),
-    );
+    retain_omitted_patch_targets(&mut omitted_patch_targets, locked.iter());
     // The checks above read each package's pin as the lockfile and its
     // signature spell it. Linking finds the object by what it is stored
     // under.
-    for p in &mut locked {
-        if let Some(stored) = checked_pins.get(&install_pkg_key(p)) {
-            p.integrity = Some(stored.clone());
-        }
+    for (index, stored) in stored_pins {
+        locked[index].integrity = Some(stored.clone());
     }
     run_link_and_finish(
         client,
@@ -1485,8 +1502,6 @@ pub(super) async fn run_offline_install_phase(
         deps,
         pkg,
         locked,
-        &ephemeral_packages,
-        &v2_workspace_root_pre_resolve.source_deps,
         0,
         0,
         true,
@@ -2561,56 +2576,96 @@ fn retain_reachable_edges(
     }
 }
 
-fn prune_unreachable_packages_with_ambient(
+/// Drop the `skipped` packages and what only they kept: a package a required
+/// path reached before the skip and none reaches after it. An optional peer
+/// edge still reaches whatever the skip didn't orphan, as it does when
+/// nothing is skipped, and what a kept package requires stays. So a
+/// provider only optional peers reach goes when a skipped package also
+/// depended on it, as the omit filter decides, and stays otherwise.
+fn prune_after_skipping(
     packages: &mut Vec<InstallPackage>,
+    skipped: &[bool],
     ambient_peer_installs: &[String],
 ) {
     let traversal = PackageTraversalIndex::new(packages);
     let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
-
-    let mut retained = HashSet::with_capacity(packages.len());
-    let mut queue = VecDeque::new();
-    for (idx, package) in packages.iter().enumerate() {
-        let has_non_ambient_root_link = package.root_link_names.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| !ambient_names.contains(name.as_str()))
-        });
-        if (package.is_direct || (has_non_ambient_root_link && !package.optional))
-            && retained.insert(idx)
-        {
-            queue.push_back(idx);
-        }
-    }
-
-    while let Some(idx) = queue.pop_front() {
-        let package = &packages[idx];
-        for (local_name, version) in &package.dependencies {
-            let next_idx = traversal.dependency(package, local_name, version);
-            if let Some(next_idx) = next_idx
-                && retained.insert(next_idx)
-            {
-                queue.push_back(next_idx);
-            }
-        }
-        for peer in &package.peers {
-            let next_idx = traversal.peer(package, peer);
-            if let Some(next_idx) = next_idx
-                && retained.insert(next_idx)
-            {
-                queue.push_back(next_idx);
-            }
-        }
-    }
-
-    let retained_instances = retained
+    // Each package's edges as (target, whether an optional peer edge), and
+    // the roots, resolved once for the three passes.
+    let edges: Vec<Vec<(usize, bool)>> = packages
         .iter()
-        .filter_map(|index| packages[*index].instance_id)
-        .collect::<HashSet<_>>();
-    let mut retained_registry_keys = HashSet::with_capacity(retained.len());
-    let mut retained_source_ids = HashSet::with_capacity(retained.len());
-    for idx in &retained {
-        let package = &packages[*idx];
+        .map(|package| {
+            let dependencies = package
+                .dependencies
+                .iter()
+                .filter_map(|(local_name, version)| {
+                    traversal.dependency(package, local_name, version)
+                })
+                .map(|next| (next, false));
+            let peers = package.peers.iter().filter_map(|peer| {
+                traversal
+                    .peer(package, peer)
+                    .map(|next| (next, peer.optional))
+            });
+            dependencies.chain(peers).collect()
+        })
+        .collect();
+    let roots: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| {
+            package.is_direct
+                || !package.optional
+                    && package.root_link_names.as_ref().is_some_and(|names| {
+                        names
+                            .iter()
+                            .any(|name| !ambient_names.contains(name.as_str()))
+                    })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let closure = |included: &dyn Fn(usize) -> bool,
+                   enters_through_optional_peer: &dyn Fn(usize) -> bool| {
+        let mut reached = vec![false; packages.len()];
+        let mut queue: VecDeque<usize> = roots
+            .iter()
+            .copied()
+            .filter(|root| included(*root))
+            .collect();
+        for &root in &queue {
+            reached[root] = true;
+        }
+        while let Some(index) = queue.pop_front() {
+            for &(next, optional_peer) in &edges[index] {
+                if !reached[next]
+                    && included(next)
+                    && (!optional_peer || enters_through_optional_peer(next))
+                {
+                    reached[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        reached
+    };
+    let kept = |index: usize| !skipped[index];
+    let required_before = closure(&|_| true, &|_| false);
+    let required_after = closure(&kept, &|_| false);
+    let keep = closure(&kept, &|index| {
+        required_after[index] || !required_before[index]
+    });
+    retain_packages(packages, &keep);
+}
+
+/// Keep the packages `retained` marks, with no edge to a package it drops.
+fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
+    let kept_count = retained.iter().filter(|kept| **kept).count();
+    let mut retained_instances = HashSet::with_capacity(kept_count);
+    let mut retained_registry_keys = HashSet::with_capacity(kept_count);
+    let mut retained_source_ids = HashSet::with_capacity(kept_count);
+    for (package, _) in packages.iter().zip(retained).filter(|(_, kept)| **kept) {
+        if let Some(instance_id) = package.instance_id {
+            retained_instances.insert(instance_id);
+        }
         if matches!(
             package.source_kind(),
             Ok(lpm_lockfile::Source::Registry { .. })
@@ -2622,11 +2677,8 @@ fn prune_unreachable_packages_with_ambient(
         }
     }
 
-    let mut kept = Vec::with_capacity(retained.len());
-    for (idx, mut package) in packages.drain(..).enumerate() {
-        if !retained.contains(&idx) {
-            continue;
-        }
+    let mut kept = Vec::with_capacity(kept_count);
+    for (mut package, _) in packages.drain(..).zip(retained).filter(|(_, kept)| **kept) {
         retain_reachable_edges(
             &mut package,
             &retained_instances,
@@ -2808,6 +2860,11 @@ pub(super) fn filter_optional_packages_for_install(
             }
         }
         for peer in &package.peers {
+            // An optional peer is installed only when something else keeps
+            // its provider; the edge goes with a left-out provider.
+            if peer.optional {
+                continue;
+            }
             if let Some(next_idx) = traversal.peer(package, peer) {
                 let child = &packages[next_idx];
                 let promote = child.optional || force_children;
@@ -2823,13 +2880,14 @@ pub(super) fn filter_optional_packages_for_install(
         }
     }
 
-    for (idx, package) in packages.iter_mut().enumerate() {
-        if keep_closure[idx] {
-            package.optional = false;
-        }
+    for (package, _) in packages
+        .iter_mut()
+        .zip(&keep_closure)
+        .filter(|(_, kept)| **kept)
+    {
+        package.optional = false;
     }
-    packages.retain(|package| !package.optional);
-    prune_unreachable_packages_with_ambient(packages, ambient_peer_installs);
+    retain_packages(packages, &keep_closure);
     original_len - packages.len()
 }
 
@@ -2860,27 +2918,22 @@ pub(super) fn filter_platform_packages_for_install(
     packages: &mut Vec<InstallPackage>,
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
-    let mut skipped = 0usize;
-    let mut kept = Vec::with_capacity(packages.len());
-
-    for package in packages.drain(..) {
-        if package_platform_compatible(&package) {
-            kept.push(package);
+    let mut skipped: Option<Vec<bool>> = None;
+    let mut skipped_count = 0usize;
+    for (index, package) in packages.iter().enumerate() {
+        if package_platform_compatible(package) {
             continue;
         }
-        if package.optional {
-            skipped += 1;
-            continue;
+        if !package.optional {
+            return Err(platform_incompatible_error(&package.name, &package.version));
         }
-        return Err(platform_incompatible_error(&package.name, &package.version));
+        skipped.get_or_insert_with(|| vec![false; packages.len()])[index] = true;
+        skipped_count += 1;
     }
-
-    if skipped > 0 {
-        prune_unreachable_packages_with_ambient(&mut kept, ambient_peer_installs);
+    if let Some(skipped) = skipped {
+        prune_after_skipping(packages, &skipped, ambient_peer_installs);
     }
-
-    *packages = kept;
-    Ok(skipped)
+    Ok(skipped_count)
 }
 
 /// Return the subset of registry packages reachable from install roots without
@@ -2950,7 +3003,7 @@ pub(super) fn engine_independent_registry_packages(
                 queue.push_back(child_idx);
             }
         }
-        for peer in &package.peers {
+        for peer in package.peers.iter().filter(|peer| !peer.optional) {
             if let Some(child_idx) = traversal.peer(package, peer)
                 && !blocked(&packages[child_idx])
                 && !retained[child_idx]
@@ -3081,37 +3134,26 @@ pub(super) fn filter_dependency_engine_packages_for_install(
     policy: &crate::engine_check::DependencyEnginePolicy,
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
-    let mut skipped = 0usize;
-    let mut keep_idx = 0usize;
-    let mut i = 0usize;
-
-    while i < packages.len() {
-        let keep = match packages[i].node_engine.as_deref() {
-            None => true,
-            Some(required) => policy.enforce_dependency(
-                &packages[i].name,
-                &packages[i].version,
-                required,
-                packages[i].optional,
-            )?,
+    let mut skipped: Option<Vec<bool>> = None;
+    let mut skipped_count = 0usize;
+    for (index, package) in packages.iter().enumerate() {
+        let Some(required) = package.node_engine.as_deref() else {
+            continue;
         };
-        if keep {
-            if keep_idx != i {
-                packages.swap(keep_idx, i);
-            }
-            keep_idx += 1;
-        } else {
-            skipped += 1;
+        if !policy.enforce_dependency(
+            &package.name,
+            &package.version,
+            required,
+            package.optional,
+        )? {
+            skipped.get_or_insert_with(|| vec![false; packages.len()])[index] = true;
+            skipped_count += 1;
         }
-        i += 1;
     }
-    packages.truncate(keep_idx);
-
-    if skipped > 0 {
-        prune_unreachable_packages_with_ambient(packages, ambient_peer_installs);
+    if let Some(skipped) = skipped {
+        prune_after_skipping(packages, &skipped, ambient_peer_installs);
     }
-
-    Ok(skipped)
+    Ok(skipped_count)
 }
 
 pub(super) fn lockfile_satisfies_fast_path_with_packages(

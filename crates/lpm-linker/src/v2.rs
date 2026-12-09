@@ -940,6 +940,7 @@ fn ensure_peer_context(targets: &mut [V2Target], store: &Store) -> Result<(), Lp
                     target_name: target_name.to_string(),
                     target_version: version.clone(),
                     target_wrapper_id: wrapper_id.clone(),
+                    optional: is_optional,
                 }),
                 Some(candidates) => {
                     return Err(LpmError::Store(format!(

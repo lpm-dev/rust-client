@@ -422,6 +422,9 @@ pub(super) enum IncrementalResolutionAttempt {
 
 struct KeptSubgraphSpec {
     cached_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
+    /// The lockfile records which peer edges are optional; an older one's
+    /// kept rows take the flag from their manifests.
+    records_peer_optionality: bool,
     kept_row_indices: Vec<usize>,
     root_link_map: HashMap<PackageInstanceId, Vec<String>>,
     kept_ambient_peer_installs: Vec<String>,
@@ -531,13 +534,13 @@ pub(super) async fn try_incremental_resolution(
         });
     };
 
-    let Some(merged) = unify_and_merge_delta_packages(kept_packages, delta_packages) else {
+    let Some(mut merged) = unify_and_merge_delta_packages(kept_packages, delta_packages) else {
         return Ok(IncrementalResolutionAttempt::Fallback {
             reused_cache: Some(delta_shared_cache),
         });
     };
 
-    if !kept_packages_are_consistent_for_incremental(
+    let Some(kept_summaries) = kept_package_summaries_for_incremental(
         &merged.packages[..merged.kept_count],
         &merged.peer_check_target_names,
         input.store_v2_handle,
@@ -545,6 +548,13 @@ pub(super) async fn try_incremental_resolution(
         input.route_table,
     )
     .await
+    else {
+        return Ok(IncrementalResolutionAttempt::Fallback {
+            reused_cache: Some(delta_shared_cache),
+        });
+    };
+    if !spec.records_peer_optionality
+        && !record_kept_peer_optionality(&mut merged.packages[..merged.kept_count], &kept_summaries)
     {
         return Ok(IncrementalResolutionAttempt::Fallback {
             reused_cache: Some(delta_shared_cache),
@@ -918,6 +928,8 @@ fn extract_kept_subgraph_spec_from_rows(
 
     Some(KeptSubgraphSpec {
         cached_lockfile: None,
+        records_peer_optionality: lockfile.metadata.lockfile_version
+            >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES,
         kept_row_indices,
         root_link_map,
         kept_ambient_peer_installs,
@@ -1171,6 +1183,28 @@ fn kept_package_peers_are_clean(
     true
 }
 
+/// Mark the kept packages' peer edges their manifests declare optional.
+/// False when a manifest doesn't name a peer an edge binds, so the flag isn't
+/// known.
+fn record_kept_peer_optionality(
+    kept_packages: &mut [InstallPackage],
+    summaries: &[Arc<CachedKeptManifestSummary>],
+) -> bool {
+    for (package, summary) in kept_packages.iter_mut().zip(summaries) {
+        for edge in &mut package.peers {
+            let Some((_, _, optional)) = summary
+                .peers
+                .iter()
+                .find(|(local_name, _, _)| *local_name == edge.local_name)
+            else {
+                return false;
+            };
+            edge.optional = *optional;
+        }
+    }
+    true
+}
+
 fn collect_omitted_optional_deps(
     pkg: &InstallPackage,
     summary: &CachedKeptManifestSummary,
@@ -1269,13 +1303,15 @@ enum LocalScanEntry {
     Invalid,
 }
 
-async fn kept_packages_are_consistent_for_incremental(
+/// The manifest summary of every kept package, or `None` when a kept package
+/// can't be reused as it is locked.
+async fn kept_package_summaries_for_incremental(
     kept_packages: &[InstallPackage],
     target_names: &HashSet<String>,
     store_v2_handle: Option<&Arc<lpm_store::v2::Store>>,
     client: &Arc<RegistryClient>,
     route_table: &RouteTable,
-) -> bool {
+) -> Option<Vec<Arc<CachedKeptManifestSummary>>> {
     let lookup = KeptPeerLookup::from_packages(kept_packages);
     let mut summaries: Vec<Option<Arc<CachedKeptManifestSummary>>> =
         vec![None; kept_packages.len()];
@@ -1286,15 +1322,13 @@ async fn kept_packages_are_consistent_for_incremental(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (idx, pkg) in kept_packages.iter().enumerate() {
-            let Some(integrity) = pkg.integrity.as_deref() else {
-                return false;
-            };
+            let integrity = pkg.integrity.as_deref()?;
             let route = route_table.route_for_package(&pkg.name);
             let reg_key =
                 registry_summary_cache_key(client, &route, &pkg.name, &pkg.version, integrity);
             if let Some(summary) = cache.get(&reg_key) {
                 if !kept_package_peers_are_clean(pkg, summary, target_names, &lookup) {
-                    return false;
+                    return None;
                 }
                 summaries[idx] = Some(Arc::clone(summary));
             } else {
@@ -1323,7 +1357,7 @@ async fn kept_packages_are_consistent_for_incremental(
                         target_names,
                         &lookup,
                     ) {
-                        return false;
+                        return None;
                     }
                     summaries[idx] = Some(Arc::clone(summary));
                 } else {
@@ -1383,7 +1417,7 @@ async fn kept_packages_are_consistent_for_incremental(
                     target_names,
                     &lookup,
                 ) {
-                    return false;
+                    return None;
                 }
                 cache_updates.push((reg_key, Arc::clone(&summary)));
                 summaries[idx] = Some(summary);
@@ -1429,7 +1463,7 @@ async fn kept_packages_are_consistent_for_incremental(
                         target_names,
                         &lookup,
                     ) {
-                        return false;
+                        return None;
                     }
                     summaries[idx] = Some(Arc::clone(summary));
                 } else {
@@ -1439,14 +1473,12 @@ async fn kept_packages_are_consistent_for_incremental(
         }
 
         if !store_uncached.is_empty() {
-            let Some(store_v2) = store_v2_handle else {
-                return false;
-            };
+            let store_v2 = store_v2_handle?;
             let mut object_jobs: Vec<(usize, String, PathBuf)> =
                 Vec::with_capacity(store_uncached.len());
             for (idx, integrity) in store_uncached {
                 let Ok(dir) = store_v2.paths().object_dir(&integrity) else {
-                    return false;
+                    return None;
                 };
                 object_jobs.push((idx, format!("tar:{integrity}"), dir.join("package.json")));
             }
@@ -1523,7 +1555,7 @@ async fn kept_packages_are_consistent_for_incremental(
             .await;
 
             let Ok((cancelled, batches)) = scan_result else {
-                return false;
+                return None;
             };
             let mut newly_parsed: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
             let mut saw_invalid_or_missing = cancelled;
@@ -1559,14 +1591,14 @@ async fn kept_packages_are_consistent_for_incremental(
             }
 
             if saw_invalid_or_missing {
-                return false;
+                return None;
             }
 
             for (idx, pkg) in kept_packages.iter().enumerate() {
                 if let Some(summary) = summaries[idx].as_deref()
                     && !kept_package_peers_are_clean(pkg, summary, target_names, &lookup)
                 {
-                    return false;
+                    return None;
                 }
             }
         }
@@ -1574,9 +1606,7 @@ async fn kept_packages_are_consistent_for_incremental(
 
     let mut omitted_optional_deps: HashSet<(String, String)> = HashSet::new();
     for (idx, pkg) in kept_packages.iter().enumerate() {
-        let Some(summary) = summaries[idx].as_deref() else {
-            return false;
-        };
+        let summary = summaries[idx].as_deref()?;
         collect_omitted_optional_deps(pkg, summary, &mut omitted_optional_deps);
     }
 
@@ -1609,7 +1639,7 @@ async fn kept_packages_are_consistent_for_incremental(
         for (target_name, target_range, result) in checks {
             match result {
                 Some(true) => {}
-                Some(false) => return false,
+                Some(false) => return None,
                 None => uncached.push((target_name, target_range)),
             }
         }
@@ -1619,7 +1649,7 @@ async fn kept_packages_are_consistent_for_incremental(
         // of the entire lockfile graph. This also warms the cache for future runs.
         if !uncached.is_empty() {
             if uncached.len() > MAX_UNCACHED_OPTIONAL_PROBES {
-                return false;
+                return None;
             }
             let probed: Vec<bool> =
                 stream::iter(uncached.into_iter().map(|(target_name, target_range)| {
@@ -1642,12 +1672,12 @@ async fn kept_packages_are_consistent_for_incremental(
                 .into_iter()
                 .any(|proven_unresolvable| !proven_unresolvable)
             {
-                return false;
+                return None;
             }
         }
     }
 
-    true
+    summaries.into_iter().collect()
 }
 
 fn merged_graph_invariants_hold(packages: &[InstallPackage]) -> bool {

@@ -26,14 +26,16 @@ pub use libc_verification::{
 };
 pub use model::{
     CatalogSnapshotEntry, CatalogSnapshots, DEFAULT_RESOLVED_WITH, ImporterSnapshot,
-    ImporterSnapshots, LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
+    ImporterSnapshots, LOCKFILE_NAME, LOCKFILE_VERSION,
+    LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES, LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
     LOCKFILE_VERSION_WITH_GIT_RESOLUTIONS, LOCKFILE_VERSION_WITH_LOCAL_MANIFEST_FINGERPRINTS,
-    LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES, LOCKFILE_VERSION_WITH_PROVENANCE,
-    LOCKFILE_VERSION_WITH_ROOT_RESOLUTIONS, LOCKFILE_VERSION_WITH_STRUCTURED_PEERS,
-    LOCKFILE_VERSION_WITH_VERIFIED_LIBC, LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS,
-    LockedPackage, LockedProvenance, LockedRegistrySignature, LockedRootResolution, Lockfile,
-    LockfileMetadata, LockfilePatch, LockfilePatches, PackageKey, RootResolutions,
-    ValidatedLockfile, is_recordable_tarball_hint, is_safe_source, is_valid_package_name,
+    LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES, LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+    LOCKFILE_VERSION_WITH_PROVENANCE, LOCKFILE_VERSION_WITH_ROOT_RESOLUTIONS,
+    LOCKFILE_VERSION_WITH_STRUCTURED_PEERS, LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
+    LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS, LockedPackage, LockedProvenance,
+    LockedRegistrySignature, LockedRootResolution, Lockfile, LockfileMetadata, LockfilePatch,
+    LockfilePatches, PackageKey, RootResolutions, ValidatedLockfile, is_recordable_tarball_hint,
+    is_safe_source, is_valid_package_name,
 };
 pub use parse_cache::{ParseCacheStats, parse_cache_stats};
 pub use source::{Source, SourceParseError, safe_source_identity};

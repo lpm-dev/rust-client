@@ -892,11 +892,14 @@ impl ResolveState {
                                     .and_then(|bindings| bindings.get(peer_name))
                                 {
                                     let version = &id_to_version[target_id as usize];
-                                    return Some(lpm_common::PeerEdge::registry(
-                                        peer_name,
-                                        target_name,
-                                        version,
-                                    ));
+                                    return Some(
+                                        lpm_common::PeerEdge::registry(
+                                            peer_name,
+                                            target_name,
+                                            version,
+                                        )
+                                        .optional(peer.optional),
+                                    );
                                 }
                                 None
                             })

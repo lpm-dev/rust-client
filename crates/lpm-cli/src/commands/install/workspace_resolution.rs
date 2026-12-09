@@ -1642,6 +1642,9 @@ impl RootProviderSnapshot {
             target_name: warning.target.clone(),
             target_version: provider.version.clone(),
             target_wrapper_id: provider.wrapper_id_for_source(),
+            // The root installs the provider, so the binding keeps it as a
+            // required peer does: no member filter may drop what the root keeps.
+            optional: false,
         };
 
         for mut imported in imports {
@@ -2021,13 +2024,17 @@ fn package_graph_matches(left: &InstallPackage, right: &InstallPackage) -> bool 
     let mut right_dependencies = right.dependencies.clone();
     left_dependencies.sort_unstable();
     right_dependencies.sort_unstable();
-    let mut left_peers = left.peers.clone();
-    let mut right_peers = right.peers.clone();
+    let mut left_peers: Vec<&lpm_common::PeerEdge> = left.peers.iter().collect();
+    let mut right_peers: Vec<&lpm_common::PeerEdge> = right.peers.iter().collect();
     left_peers.sort_unstable();
     right_peers.sort_unstable();
     left_dependencies == right_dependencies
         && left.aliases == right.aliases
-        && left_peers == right_peers
+        && left_peers.len() == right_peers.len()
+        && left_peers
+            .iter()
+            .zip(&right_peers)
+            .all(|(left, right)| left.links_same_provider(right))
         && left.integrity == right.integrity
 }
 
@@ -2437,6 +2444,121 @@ mod tests {
     }
 
     #[test]
+    fn the_root_provider_fingerprint_doesnt_depend_on_whether_a_peer_edge_is_optional() {
+        let fingerprint = |optional: bool| {
+            root_provider_fingerprint(
+                br#"{"name":"root"}"#,
+                &[],
+                &[FingerprintPackage {
+                    name: "plugin".to_string(),
+                    version: "1.0.0".to_string(),
+                    source: default_registry_source(),
+                    integrity: String::new(),
+                    dependencies: Vec::new(),
+                    aliases: Vec::new(),
+                    peers: vec![
+                        lpm_common::PeerEdge::registry("react", "react", "18.2.0")
+                            .optional(optional),
+                    ],
+                    platform: Vec::new(),
+                    node_engine: String::new(),
+                    optional: false,
+                }],
+                &[],
+                InstallOmitPolicy::default(),
+            )
+        };
+
+        assert_eq!(
+            fingerprint(false),
+            "sha256-7c7ead7a3dede6abd10e2548e18538fd7743e386fbcbacb4ed1f8cf305340221",
+            "a member's recorded fingerprint stays valid for required edges"
+        );
+        assert_eq!(
+            fingerprint(true),
+            fingerprint(false),
+            "the flag follows from the consumer's manifest, and a lockfile below version 15 drops it, \
+             so a member's recorded fingerprint must not change with it"
+        );
+    }
+
+    #[test]
+    fn a_root_package_matches_a_members_copy_whose_peer_edges_differ_only_in_optionality() {
+        let source = "registry+https://registry.npmjs.org";
+        let mut root = install_package("plugin", source, false);
+        root.peers =
+            vec![lpm_common::PeerEdge::registry("react", "react", "18.2.0").optional(true)];
+        let mut member = root.clone();
+        member.peers[0].optional = false;
+
+        assert!(
+            package_graph_matches(&root, &member),
+            "both copies link the same provider"
+        );
+    }
+
+    #[test]
+    fn root_provider_reconciliation_binds_an_optional_peer_through_a_required_edge() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("package.json"), b"{}").unwrap();
+        let project_dir = workspace.path().join("packages/app");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let source = "registry+https://registry.npmjs.org";
+        let mut provider = install_package("react", source, true);
+        provider.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "react",
+            "1.0.0",
+            source,
+            "root/react",
+        ));
+        let snapshot = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![provider],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let mut consumer = install_package("plugin", source, false);
+        consumer.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "plugin",
+            "1.0.0",
+            source,
+            "root/plugin",
+        ));
+        let mut packages = vec![consumer];
+        let mut warnings = vec![PeerWarning {
+            package: "plugin".to_string(),
+            version: "1.0.0".to_string(),
+            peer: "react".to_string(),
+            target: "react".to_string(),
+            required_range: "^1.0.0".to_string(),
+            resolved_version: Some("0.9.0".to_string()),
+            optional: true,
+        }];
+
+        assert!(snapshot.reconcile(
+            &project_dir,
+            &mut packages,
+            MemberPeerIssues {
+                warnings: &mut warnings,
+                conflicts: &mut Vec::new(),
+                declared: &HashMap::new(),
+            },
+        ));
+
+        let consumer = packages
+            .iter()
+            .find(|package| package.name == "plugin")
+            .unwrap();
+        assert_eq!(consumer.peers.len(), 1, "{:?}", consumer.peers);
+        assert!(
+            !consumer.peers[0].optional,
+            "the root keeps the provider, so an omit or platform filter mustn't drop it"
+        );
+    }
+
+    #[test]
     fn missing_root_projection_has_no_peer_provider_fingerprint() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2509,6 +2631,7 @@ mod tests {
             target: "react".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2541,6 +2664,7 @@ mod tests {
                 target_name: "react".to_string(),
                 target_version: "1.0.0".to_string(),
                 target_wrapper_id: imported_provider.wrapper_id_for_source(),
+                optional: false,
             }]
         );
         assert_eq!(
@@ -2600,6 +2724,7 @@ mod tests {
             target: "provider".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2664,6 +2789,7 @@ mod tests {
             target_name: "workspace-lib".to_string(),
             target_version: "1.0.0".to_string(),
             target_wrapper_id: provider.wrapper_id_for_source(),
+            optional: false,
         }];
         consumer
             .peer_targets
@@ -2706,6 +2832,7 @@ mod tests {
             target_name: "react".to_string(),
             target_version: "17.0.0".to_string(),
             target_wrapper_id: provider.wrapper_id_for_source(),
+            optional: false,
         }];
         consumer
             .peer_targets
@@ -2873,6 +3000,7 @@ mod tests {
             target: "provider".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2908,6 +3036,7 @@ mod tests {
             target_name: "runtime".to_string(),
             target_version: "1.0.0".to_string(),
             target_wrapper_id: Some(local_wrapper.clone()),
+            optional: false,
         }];
         let registry_peer =
             install_package("runtime", "registry+https://registry.npmjs.org", false);
@@ -2931,6 +3060,7 @@ mod tests {
             target: "provider".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(snapshot.reconcile(
@@ -2993,6 +3123,7 @@ mod tests {
             target: "runtime".to_string(),
             required_range: "*".to_string(),
             resolved_version: None,
+            optional: false,
         }];
 
         assert!(!snapshot.reconcile(

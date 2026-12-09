@@ -2559,6 +2559,7 @@ fn peer_warning_display_format() {
         target: "react".to_string(),
         required_range: "^16.8.0".to_string(),
         resolved_version: None,
+        optional: false,
     };
     assert!(w_missing.to_string().contains("is not installed"));
 
@@ -2569,6 +2570,7 @@ fn peer_warning_display_format() {
         target: "react".to_string(),
         required_range: "^18.0.0".to_string(),
         resolved_version: Some("17.0.2".to_string()),
+        optional: false,
     };
     assert!(w_wrong.to_string().contains("17.0.2 was resolved"));
 }

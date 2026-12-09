@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use crate::error::LockfileError;
 use crate::model::{
     LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES, LOCKFILE_VERSION_WITH_VERIFIED_LIBC, LockedPackage,
     Lockfile, workspace_package_id_for_version,
@@ -325,6 +326,19 @@ impl Lockfile {
     }
 }
 
+/// Whether every one of `rows` that may lack its `libc` has an answer in this
+/// process.
+pub(crate) fn rows_verified<'a>(rows: impl Iterator<Item = &'a LockedPackage>) -> bool {
+    let mut rows = rows
+        .filter(|package| row_needs_verification(package))
+        .peekable();
+    if rows.peek().is_none() {
+        return true;
+    }
+    let ledger = ledger();
+    rows.all(|package| ledger.verified.contains_key(&row_key(package)))
+}
+
 /// Fill recorded answers into a freshly parsed older lockfile and note the
 /// rows no answer covers yet.
 pub(crate) fn fill_after_parse(lockfile: &mut Lockfile) {
@@ -338,10 +352,10 @@ pub(crate) fn fill_after_parse(lockfile: &mut Lockfile) {
 /// The lockfile to serialize: recorded answers filled into rows parsed before
 /// they arrived, and version 14 withheld while a row carried over from an
 /// older lockfile is still unverified.
-pub(crate) fn lockfile_for_write(lockfile: &Lockfile) -> Cow<'_, Lockfile> {
+pub(crate) fn lockfile_for_write(lockfile: &Lockfile) -> Result<Cow<'_, Lockfile>, LockfileError> {
     let mut ledger = ledger();
     if ledger.verified.is_empty() && ledger.unverified.is_empty() {
-        return Cow::Borrowed(lockfile);
+        return Ok(Cow::Borrowed(lockfile));
     }
     let mut fillable = false;
     let mut unverified = false;
@@ -360,16 +374,16 @@ pub(crate) fn lockfile_for_write(lockfile: &Lockfile) -> Cow<'_, Lockfile> {
     let withhold_version =
         unverified && lockfile.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_VERIFIED_LIBC;
     if !fillable && !withhold_version {
-        return Cow::Borrowed(lockfile);
+        return Ok(Cow::Borrowed(lockfile));
     }
     let mut lockfile = lockfile.clone();
     if withhold_version {
-        lockfile.metadata.lockfile_version = LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.set_lockfile_version(LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES)?;
     }
     if fillable {
         fill_rows(&mut lockfile, &mut ledger, false);
     }
-    Cow::Owned(lockfile)
+    Ok(Cow::Owned(lockfile))
 }
 
 fn fill_rows(lockfile: &mut Lockfile, ledger: &mut Ledger, note_unverified: bool) {
@@ -724,6 +738,63 @@ mod tests {
             LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         );
         assert!(row(&written, "libc-withhold-native").libc.is_empty());
+    }
+
+    #[test]
+    fn withholding_the_version_readdresses_a_union_row_with_an_optional_peer_edge() {
+        let (native, pure, consumer) = (
+            "libc-optpeer-native",
+            "libc-optpeer-pure",
+            "libc-optpeer-consumer",
+        );
+        let text = older_lockfile(native, pure).to_toml().unwrap();
+        let mut importer = Lockfile::from_toml(&text).unwrap();
+        importer.metadata.lockfile_version = LOCKFILE_VERSION;
+        importer.add_package(LockedPackage {
+            instance_id: Some(instance(consumer)),
+            name: consumer.to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(NPM.to_string()),
+            peer_edges: vec![lpm_common::PeerEdge::registry(pure, pure, "1.0.0").optional(true)],
+            peer_targets: BTreeMap::from([(pure.to_string(), instance(pure))]),
+            ..LockedPackage::default()
+        });
+        importer.root_resolutions.insert(
+            consumer.to_string(),
+            LockedRootResolution {
+                instance_id: Some(instance(consumer)),
+                package: consumer.to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(NPM.to_string()),
+            },
+        );
+        importer
+            .importers
+            .get_mut(".")
+            .unwrap()
+            .dependencies
+            .insert(consumer.to_string(), "1.0.0".to_string());
+        let mut union = Lockfile::new();
+        union.absorb_importer("packages/app", importer).unwrap();
+        assert_eq!(union.metadata.lockfile_version, LOCKFILE_VERSION);
+
+        let written = union
+            .to_toml()
+            .expect("the union is written at the withheld version");
+        let reread = crate::ValidatedLockfile::from_toml(&written)
+            .expect("every row matches its version 13 address");
+
+        assert_eq!(
+            reread.as_lockfile().metadata.lockfile_version,
+            LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        );
+        assert!(
+            row(reread.as_lockfile(), consumer)
+                .peer_edges
+                .iter()
+                .all(|edge| !edge.optional),
+            "{written}"
+        );
     }
 
     #[test]

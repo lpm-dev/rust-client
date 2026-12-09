@@ -63,7 +63,12 @@ impl GraphKeyCacheInput {
             && self.aliases.iter().all(|(k, v)| {
                 link_target.aliases.get(k.as_ref()).map(String::as_str) == Some(v.as_ref())
             })
-            && self.peers.as_ref() == link_target.peers.as_slice()
+            && self.peers.len() == link_target.peers.len()
+            && self
+                .peers
+                .iter()
+                .zip(&link_target.peers)
+                .all(|(cached, peer)| cached.links_same_provider(peer))
             && self.wrapper_id.as_deref() == link_target.wrapper_id.as_deref()
             && self.patch_fingerprint.as_deref() == link_target.patch_fingerprint.as_deref()
     }
@@ -900,6 +905,27 @@ mod tests {
         );
         cache.derive_many(&[Arc::new(target)], &platform, LinkerModeTag::Isolated);
 
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn graph_key_cache_reuses_a_derivation_whose_peer_edges_differ_only_in_optionality() {
+        let cache = GraphKeyCache::default();
+        let platform = PlatformTuple::new("darwin", "arm64", None);
+        let required = target();
+        let mut optional = required.clone();
+        for edge in &mut Arc::make_mut(&mut optional.target).peers {
+            edge.optional = true;
+        }
+
+        assert!(
+            GraphKeyCacheInput::from_target(&required, &platform).matches(&optional, &platform),
+            "an optional edge links the same provider, so the cached derivation applies"
+        );
+        let keys = [required, optional].map(|target| {
+            cache.derive_many(&[Arc::new(target)], &platform, LinkerModeTag::Isolated)
+        });
+        assert_eq!(keys[0], keys[1]);
         assert_eq!(cache.len(), 1);
     }
 
