@@ -15,6 +15,13 @@
 //!   Security's bundled `XPCTimeStampingService`, which hands the reply back.
 //!   Prints `xpc replied`, `xpc invalid` (the connection was refused),
 //!   `xpc interrupted` or `xpc no answer`.
+//! - `bundled-service <name>`: run from inside an app bundle, connects to an
+//!   XPC service bundled in that app and prints the outcome as above.
+//!
+//! Run as the executable of a bundled XPC service, it writes `escaped` to
+//! the path in its bundle's `Contents/Resources/marker-path` and exits:
+//! launchd starts such a service as its own job, outside the client's
+//! sandbox, so the file shows where it ran.
 //!
 //! The modes wait up to eight seconds and return as soon as the request
 //! finishes. A background download still running at that point prints
@@ -31,6 +38,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    macos::run_as_bundled_service_if_bundled();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
@@ -41,7 +49,7 @@ fn main() {
         });
     let [mode, argument] = args.as_slice() else {
         eprintln!(
-            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service> <url>"
+            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service|bundled-service> <argument>"
         );
         std::process::exit(2);
     };
@@ -49,6 +57,7 @@ fn main() {
         "background-download" => macos::background_download(argument),
         "proxy-autoconfig" => macos::proxy_autoconfig(argument),
         "timestamp-service" => macos::timestamp_service(argument),
+        "bundled-service" => macos::bundled_service(argument),
         other => {
             eprintln!("network-service-probe: unknown mode {other:?}");
             std::process::exit(2);
@@ -433,6 +442,11 @@ mod macos {
             );
         }
         requested();
+        print_xpc_reply();
+    }
+
+    /// Waits up to eight seconds for the reply and prints its outcome.
+    fn print_xpc_reply() {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs_f64(FETCH_SECONDS);
         while XPC_REPLY.load(std::sync::atomic::Ordering::SeqCst) == 0
@@ -448,5 +462,47 @@ mod macos {
             _ => "no answer",
         };
         println!("network-service-probe: xpc {outcome}");
+    }
+
+    /// When this executable is a bundled XPC service's, writes the marker and
+    /// exits; otherwise returns.
+    pub(super) fn run_as_bundled_service_if_bundled() {
+        let Ok(executable) = std::env::current_exe() else {
+            return;
+        };
+        let is_service = executable
+            .ancestors()
+            .any(|dir| dir.extension().is_some_and(|extension| extension == "xpc"));
+        if !is_service {
+            return;
+        }
+        let contents = executable
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("a bundled service's executable lives in Contents/MacOS");
+        let marker = std::fs::read_to_string(contents.join("Resources/marker-path"))
+            .expect("read the marker path");
+        std::fs::write(marker.trim(), "escaped\n").expect("write the marker");
+        std::process::exit(0);
+    }
+
+    pub(super) fn bundled_service(name: &str) {
+        let name = CString::new(name).expect("service names have no NUL");
+        // SAFETY: libxpc calls with a NUL-terminated name and a dictionary
+        // this function creates; both handlers are global blocks that only
+        // store an atomic.
+        unsafe {
+            let connection = xpc_connection_create(name.as_ptr(), std::ptr::null_mut());
+            xpc_connection_set_event_handler(connection, global_block(ignore_xpc_event));
+            xpc_connection_resume(connection);
+            xpc_connection_send_message_with_reply(
+                connection,
+                xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0),
+                std::ptr::null_mut(),
+                global_block(on_xpc_reply),
+            );
+        }
+        requested();
+        print_xpc_reply();
     }
 }

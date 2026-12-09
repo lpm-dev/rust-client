@@ -137,7 +137,10 @@ pub(crate) fn render_profile_with_toolchain(
         0
     };
     let mut out = String::with_capacity(
-        6144 + network_services + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
+        6144 + BUNDLED_XPC_SERVICE_REFUSAL.len()
+            + network_services
+            + 128 * extras.len()
+            + 128 * spec.unix_socket_connect_allow.len(),
     );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
@@ -409,6 +412,7 @@ pub(crate) fn render_profile_with_toolchain(
     );
     out.push_str("\")\n");
     out.push_str(")\n");
+    out.push_str(BUNDLED_XPC_SERVICE_REFUSAL);
     if deny_outbound_network {
         out.push_str(NETWORK_SERVICE_REFUSAL);
     }
@@ -520,32 +524,31 @@ fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
 const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
 const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
 
-/// Declares the Mach services strict mode refuses, by global name and by
-/// bundled XPC service name prefix, with the rule that refuses them and the
-/// rule log-only reports them with instead, from one list.
+/// Declares the Mach services strict mode refuses, with the rule that
+/// refuses them and the rule log-only reports them with instead, from one
+/// list of names.
 macro_rules! strict_network_services {
-    (
-        names: [$($name:literal),+ $(,)?],
-        xpc_service_prefixes: [$($prefix:literal),+ $(,)?] $(,)?
-    ) => {
+    ($($name:literal),+ $(,)?) => {
         #[cfg(test)]
         pub(crate) const STRICT_NETWORK_SERVICES: &[&str] = &[$($name),+];
-        #[cfg(test)]
-        pub(crate) const STRICT_NETWORK_XPC_SERVICE_PREFIXES: &[&str] = &[$($prefix),+];
-        const NETWORK_SERVICE_REFUSAL: &str = concat!(
-            "(deny mach-lookup\n",
-            $("  (global-name \"", $name, "\")\n",)+
-            $("  (xpc-service-name-prefix \"", $prefix, "\")\n",)+
-            ")\n"
-        );
+        const NETWORK_SERVICE_REFUSAL: &str =
+            concat!("(deny mach-lookup\n", $("  (global-name \"", $name, "\")\n",)+ ")\n");
         const NETWORK_SERVICE_REPORT: &str = concat!(
             "(allow (with report) mach-lookup\n",
             $("  (global-name \"", $name, "\")\n",)+
-            $("  (xpc-service-name-prefix \"", $prefix, "\")\n",)+
             ")\n"
         );
     };
 }
+
+/// Every posture refuses XPC services bundled in an app or framework.
+/// launchd starts such a service as its own job, outside the script's
+/// sandbox: a package that ships an app with its own service would run code
+/// with the user's full authority, and system frameworks' services make
+/// requests for any caller without App Sandbox entitlements. Log-only keeps
+/// the refusal, like the Keychain's, since an escaped service could reach
+/// what log-only still protects.
+const BUNDLED_XPC_SERVICE_REFUSAL: &str = "(deny mach-lookup (xpc-service-name-prefix \"\"))\n";
 
 // System services reach the network for a client from their own process,
 // outside its sandbox, so strict mode's network refusal has to name them.
@@ -553,48 +556,42 @@ macro_rules! strict_network_services {
 // network access: `(system-network)` in system.sb and `(network-client)` in
 // appsandbox-common.sb, and Kerberos's credential manager, which
 // application.sb grants on the same terms. The rest fetch for a client
-// although Apple doesn't gate them that way. Every XPC service bundled in a
-// framework or app is refused too: no global name covers them, hundreds ship
-// with macOS, and some make requests for any caller without App Sandbox
-// entitlements (timestamping, ACME, printing, WebKit). Without these, a
-// strict script can't evaluate certificate trust, query directory nodes or
-// use a framework's XPC service; parsing certificates and resolving users and
-// groups still work. AVFoundation and launchd job submission refuse a
-// sandboxed client on their own.
+// although Apple doesn't gate them that way. Bundled XPC services are refused
+// in every posture (BUNDLED_XPC_SERVICE_REFUSAL). Without these, a strict
+// script can't evaluate certificate trust or query directory nodes; parsing
+// certificates and resolving users and groups still work. AVFoundation and
+// launchd job submission refuse a sandboxed client on their own.
 strict_network_services!(
-    names: [
-        "com.apple.AppSSO.service-xpc",
-        "com.apple.SystemConfiguration.PPPController",
-        "com.apple.SystemConfiguration.SCNetworkReachability",
-        "com.apple.cfnetwork.cfnetworkagent",
-        "com.apple.dnssd.service",
-        "com.apple.nehelper",
-        "com.apple.nesessionmanager",
-        "com.apple.networkd",
-        "com.apple.networkscored",
-        "com.apple.symptomsd",
-        "com.apple.usymptomsd",
-        // `(network-client)` adds:
-        "com.apple.NetworkDiagnostic.agent",
-        "com.apple.WebKit.PluginAgent",
-        "com.apple.airportd",
-        "com.apple.cfnetwork.AuthBrokerAgent",
-        "com.apple.corewlan-xpc",
-        "com.apple.nesessionmanager.content-filter",
-        "com.apple.networkserviceproxy.fetch-token",
-        "com.apple.nsurlsessiond",
-        // application.sb grants this one only with a network entitlement:
-        "org.h5l.kcm",
-        // Background transfers, directory nodes such as LDAP, certificate issuer
-        // and revocation fetches, map searches and Safe Browsing lookups:
-        "com.apple.nsurlsessiond-launchondemand",
-        "com.apple.system.opendirectoryd.api",
-        "com.apple.trustd",
-        "com.apple.trustd.agent",
-        "com.apple.geod",
-        "com.apple.Safari.SafeBrowsing.Service",
-    ],
-    xpc_service_prefixes: [""],
+    "com.apple.AppSSO.service-xpc",
+    "com.apple.SystemConfiguration.PPPController",
+    "com.apple.SystemConfiguration.SCNetworkReachability",
+    "com.apple.cfnetwork.cfnetworkagent",
+    "com.apple.dnssd.service",
+    "com.apple.nehelper",
+    "com.apple.nesessionmanager",
+    "com.apple.networkd",
+    "com.apple.networkscored",
+    "com.apple.symptomsd",
+    "com.apple.usymptomsd",
+    // `(network-client)` adds:
+    "com.apple.NetworkDiagnostic.agent",
+    "com.apple.WebKit.PluginAgent",
+    "com.apple.airportd",
+    "com.apple.cfnetwork.AuthBrokerAgent",
+    "com.apple.corewlan-xpc",
+    "com.apple.nesessionmanager.content-filter",
+    "com.apple.networkserviceproxy.fetch-token",
+    "com.apple.nsurlsessiond",
+    // application.sb grants this one only with a network entitlement:
+    "org.h5l.kcm",
+    // Background transfers, directory nodes such as LDAP, certificate issuer
+    // and revocation fetches, map searches and Safe Browsing lookups:
+    "com.apple.nsurlsessiond-launchondemand",
+    "com.apple.system.opendirectoryd.api",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.geod",
+    "com.apple.Safari.SafeBrowsing.Service",
 );
 
 /// The system services a script reaches over a Unix socket: name
@@ -3222,18 +3219,21 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_refuses_every_bundled_xpc_service() {
-        assert_eq!(STRICT_NETWORK_XPC_SERVICE_PREFIXES, [""]);
-        let p = render_profile(&spec(), true).unwrap();
-        let allow = p
-            .find("(allow mach-lookup)\n")
-            .expect("Mach lookups are allowed");
-        let refusal = p
-            .find("  (xpc-service-name-prefix \"\")\n")
-            .expect("strict mode refuses bundled XPC services");
-        assert!(refusal > allow, "{p}");
-        let default = render_profile(&spec(), false).unwrap();
-        assert!(!default.contains("xpc-service-name-prefix"), "{default}");
+    fn every_posture_refuses_every_bundled_xpc_service_and_log_only_keeps_it() {
+        for strict in [false, true] {
+            for (label, p) in [
+                ("enforce", render_profile(&spec(), strict).unwrap()),
+                ("log-only", render_logonly_profile(&spec(), strict).unwrap()),
+            ] {
+                let allow = p
+                    .find("(allow mach-lookup)\n")
+                    .expect("Mach lookups are allowed");
+                let refusal = p.find(BUNDLED_XPC_SERVICE_REFUSAL).unwrap_or_else(|| {
+                    panic!("{label} strict={strict} lets scripts start bundled XPC services: {p}")
+                });
+                assert!(refusal > allow, "{label} strict={strict}: {p}");
+            }
+        }
     }
 
     /// The services strict mode refuses although Apple's profiles don't gate
