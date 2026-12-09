@@ -92,18 +92,8 @@ pub fn run_in(
     cmd.stdout = SandboxStdio::Piped;
     cmd.stderr = SandboxStdio::Piped;
     let mut child = sandbox.spawn(cmd).expect("spawn");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout_reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
+    let stdout = OutputReader::start(child.stdout.take().expect("piped stdout"));
+    let stderr = OutputReader::start(child.stderr.take().expect("piped stderr"));
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll the child") {
@@ -116,9 +106,45 @@ pub fn run_in(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    // A descendant can keep the pipes open after the child exits; end what
+    // still runs under the profile, and stop waiting for output after a
+    // bound either way.
+    let _ = lpm_sandbox::terminate_sandbox_tree(child.id());
     Ran {
         status,
-        stdout: stdout_reader.join().expect("stdout reader"),
-        stderr: stderr_reader.join().expect("stderr reader"),
+        stdout: stdout.finish(),
+        stderr: stderr.finish(),
+    }
+}
+
+/// Reads a pipe on its own thread, so the output gathered so far can be
+/// taken once the child is gone, even if a descendant still holds the pipe.
+struct OutputReader {
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl OutputReader {
+    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gathered = std::sync::Arc::clone(&output);
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+                gathered
+                    .lock()
+                    .expect("output lock")
+                    .extend_from_slice(&chunk[..read]);
+            }
+            let _ = finished.send(());
+        });
+        Self { output, done }
+    }
+
+    /// The output once the pipe closes, or what arrived within five seconds.
+    fn finish(self) -> String {
+        let _ = self.done.recv_timeout(Duration::from_secs(5));
+        String::from_utf8_lossy(&self.output.lock().expect("output lock")).into_owned()
     }
 }
