@@ -33,6 +33,10 @@ fn sandbox_log_help_names_the_command_that_shows_its_reports() {
         !help.contains("log show --last"),
         "macOS may not keep the reports for `log show`: {help}"
     );
+    assert!(
+        help.contains("administrator account"),
+        "macOS lets only administrators stream the log: {help}"
+    );
 }
 
 // Version flag parser contract.

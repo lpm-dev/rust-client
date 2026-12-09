@@ -1686,7 +1686,8 @@ pub(crate) fn render_logonly_profile(
 ///
 /// Reports reach the unified log as they happen, but macOS may not keep
 /// them, so `log show` can come back empty. Users watch them with
-/// [`crate::MACOS_SANDBOX_REPORT_STREAM`] while the scripts run.
+/// [`crate::MACOS_SANDBOX_REPORT_STREAM`], from an administrator account,
+/// while the scripts run.
 ///
 /// It takes the build-cache isolation and Apple developer directory the
 /// enforced profile would have, so diagnostic runs build as enforced ones do.

@@ -1869,7 +1869,7 @@ fn sandbox_log_warning() -> install_ui::TerminalLine {
     )
     .text(lpm_sandbox::MACOS_SANDBOX_REPORT_STREAM)
     .text(
-        "` in another terminal before the run; each line reads `Sandbox: <process>(<pid>)`. \
-         Recent macOS versions don't keep them for `log show`.",
+        "` in another terminal, from an administrator account, before the run; each line \
+         reads `Sandbox: <process>(<pid>)`. Recent macOS versions don't keep them for `log show`.",
     )
 }

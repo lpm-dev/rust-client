@@ -226,8 +226,10 @@ pub mod config;
 /// The command that shows, as they happen, the accesses a log-only
 /// (`--sandbox-log`) run reports on macOS, started in another terminal
 /// before the run: recent macOS versions don't keep these reports for
-/// `log show`. It names `/usr/bin/log` because zsh, the default shell, has a
-/// `log` builtin of its own.
+/// `log show`. macOS lets only administrator accounts stream the log; a
+/// standard account's runs show in an administrator's stream. It names
+/// `/usr/bin/log` because zsh, the default shell, has a `log` builtin of its
+/// own.
 pub const MACOS_SANDBOX_REPORT_STREAM: &str =
     "/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS \"Sandbox\"'";
 

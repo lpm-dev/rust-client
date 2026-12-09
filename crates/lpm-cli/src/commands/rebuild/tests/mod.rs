@@ -654,6 +654,10 @@ fn the_sandbox_log_warning_says_to_start_the_report_stream_before_the_run() {
     );
     assert!(warning.contains("before the run"), "{warning}");
     assert!(
+        warning.contains("administrator account"),
+        "macOS lets only administrators stream the log: {warning}"
+    );
+    assert!(
         !warning.contains("only while"),
         "older macOS versions keep the reports for `log show`: {warning}"
     );

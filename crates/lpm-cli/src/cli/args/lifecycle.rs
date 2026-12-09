@@ -898,9 +898,9 @@ pub(crate) struct RebuildArgs {
     /// under the full sandbox; it only means the logged
     /// accesses were visible for review. To see the reported
     /// accesses, start `/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS "Sandbox"'`
-    /// in another terminal before the run; each line reads
-    /// `Sandbox: <process>(<pid>)`. Recent macOS versions don't
-    /// keep them for `log show`.
+    /// in another terminal, from an administrator account, before
+    /// the run; each line reads `Sandbox: <process>(<pid>)`. Recent
+    /// macOS versions don't keep them for `log show`.
     ///
     /// macOS only: implemented via Seatbelt's
     /// `(allow (with report) default)` fallback. Linux landlock
