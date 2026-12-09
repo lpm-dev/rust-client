@@ -14,35 +14,63 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// `options` for a lifecycle script whose environment is `env`, with the
-/// Apple developer directory its build tools use when the caller named none.
+/// Apple developer directory its build tools use, and those tools, when the
+/// caller named no directory.
+#[cfg(target_os = "macos")]
 fn lifecycle_sandbox_options<'a>(
     options: &lpm_sandbox::SandboxOptions,
     env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
 ) -> lpm_sandbox::SandboxOptions {
     let mut options = options.clone();
-    #[cfg(target_os = "macos")]
     if options.apple_developer_dir.is_none() {
         let developer_dir = env
             .into_iter()
             .find(|(name, _)| *name == "DEVELOPER_DIR")
             .map(|(_, value)| value);
         options.apple_developer_dir = lifecycle_developer_dir(developer_dir);
+        options.apple_build_tools = true;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = env;
     options
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lifecycle_sandbox_options<'a>(
+    options: &lpm_sandbox::SandboxOptions,
+    _env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> lpm_sandbox::SandboxOptions {
+    options.clone()
 }
 
 /// The Apple developer directory a lifecycle script's build tools use: its
 /// approved `DEVELOPER_DIR` when that names one, otherwise the system's
-/// selection. Its sandbox grants that directory, so `/usr/bin/cc`, `make` and
-/// `python3` work with Xcode selected as well as with the Command Line Tools.
+/// selection, as `xcrun` chooses; an empty `DEVELOPER_DIR` counts as unset.
+/// Its sandbox grants that directory, so `/usr/bin/cc`, `make` and `python3`
+/// work with Xcode selected as well as with the Command Line Tools.
 #[cfg(target_os = "macos")]
 fn lifecycle_developer_dir(developer_dir: Option<&OsStr>) -> Option<PathBuf> {
-    match developer_dir {
+    match developer_dir.filter(|value| !value.is_empty()) {
         Some(value) => lpm_common::platform::macos_developer_dir(Path::new(value)),
-        None => lpm_common::platform::macos_selected_developer_dir().map(Path::to_path_buf),
+        None => lpm_common::platform::macos_selected_developer_dir(),
     }
+}
+
+/// Where `xcrun` caches the tools it has looked up. Its default, in the
+/// user's temporary directory, is outside the sandbox, so `xcrun` would
+/// print an error and ask Xcode's `xcodebuild` again, most of a second, for
+/// every tool a script runs. Each package's scripts keep the cache in their
+/// own temporary directory, seeded from the user's, so no package's lookups
+/// reach another's.
+pub(in crate::commands) const XCRUN_CACHE: &str = "xcrun_db";
+
+/// The `xcrun` cache variable for a script whose temporary directory is
+/// `tmpdir`, on macOS.
+pub(in crate::commands) fn xcrun_cache_variable(tmpdir: &Path) -> Option<(OsString, OsString)> {
+    cfg!(target_os = "macos").then(|| {
+        (
+            XCRUN_CACHE.into(),
+            tmpdir.join(XCRUN_CACHE).into_os_string(),
+        )
+    })
 }
 
 /// Prebuilt per-package sandbox and base environment reused across `preinstall`,
@@ -77,6 +105,8 @@ impl PreparedPackageScripts {
     ) -> Result<Self, String> {
         use lpm_sandbox::{SandboxSpec, new_for_platform_with_options};
 
+        #[cfg(target_os = "macos")]
+        lpm_common::platform::macos_seed_xcrun_cache(tmpdir);
         let base_envs: HashMap<_, _> = build_lifecycle_environment(
             env,
             project_dir,
@@ -281,13 +311,6 @@ const NO_CURRENT_DIRECTORY_SEARCH: (&str, &str) = ("NoDefaultCurrentDirectoryInE
 ///
 /// npm's own `node-gyp`, when offered, follows every command a package
 /// supplies and precedes the caller's entries, as npm orders it.
-/// Where `xcrun` caches the tools it has looked up. Its default, in the
-/// user's temporary directory, is shared with the user's own builds, so a
-/// script keeps its cache in its own temporary directory: a script could
-/// otherwise point the user's next `cc` at a program of its own. Without a
-/// cache it asks Xcode's `xcodebuild` again for every tool it runs.
-const XCRUN_CACHE: &str = "xcrun_db";
-
 pub(super) fn build_lifecycle_environment(
     env: &super::sandbox_env::ChildEnvironment,
     project_dir: &Path,
@@ -334,7 +357,6 @@ pub(super) fn build_lifecycle_environment(
                     && !k.eq_ignore_ascii_case("TMPDIR")
                     && !k.eq_ignore_ascii_case("TMP")
                     && !k.eq_ignore_ascii_case("TEMP")
-                    && k.as_os_str() != XCRUN_CACHE
                     && !NESTED_INSTALL_SCRIPT_GUARD
                         .iter()
                         .any(|(name, _)| k.eq_ignore_ascii_case(name))
@@ -363,9 +385,7 @@ pub(super) fn build_lifecycle_environment(
     envs.push(("TMPDIR".into(), tmp.to_owned()));
     envs.push(("TMP".into(), tmp.to_owned()));
     envs.push(("TEMP".into(), tmp.to_owned()));
-    if cfg!(target_os = "macos") {
-        envs.push((XCRUN_CACHE.into(), tmpdir.join("xcrun_db").into_os_string()));
-    }
+    envs.extend(xcrun_cache_variable(tmpdir));
     envs.extend(
         NESTED_INSTALL_SCRIPT_GUARD
             .iter()
@@ -661,6 +681,8 @@ pub(in crate::commands) fn execute_publish_lifecycle_script(
         virtualize_self_process_group: false,
         #[cfg(target_os = "macos")]
         apple_developer_dir: None,
+        #[cfg(target_os = "macos")]
+        apple_build_tools: false,
     };
     let (mut child, _directory) = spawn_lifecycle_child(
         cmd,
@@ -1195,11 +1217,19 @@ mod lifecycle_developer_dir_tests {
     }
 
     #[test]
-    fn a_script_gets_the_selected_developer_directory_without_its_own() {
+    fn a_script_gets_the_selected_developer_directory_and_its_build_tools_without_its_own() {
+        let options = options_with(&[("PATH", OsStr::new("/usr/bin"))]);
         assert_eq!(
-            options_with(&[("PATH", OsStr::new("/usr/bin"))])
-                .apple_developer_dir
-                .as_deref(),
+            options.apple_developer_dir,
+            lpm_common::platform::macos_selected_developer_dir()
+        );
+        assert!(options.apple_build_tools);
+    }
+
+    #[test]
+    fn an_empty_developer_dir_counts_as_unset_as_xcrun_reads_it() {
+        assert_eq!(
+            options_with(&[("DEVELOPER_DIR", OsStr::new(""))]).apple_developer_dir,
             lpm_common::platform::macos_selected_developer_dir()
         );
     }

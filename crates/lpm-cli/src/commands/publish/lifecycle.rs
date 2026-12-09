@@ -218,6 +218,8 @@ impl PublishLifecycle {
             .map_err(LpmError::Io)?;
         let store_root = runtime.path().join("store");
         std::fs::create_dir(&store_root).map_err(LpmError::Io)?;
+        #[cfg(target_os = "macos")]
+        lpm_common::platform::macos_seed_xcrun_cache(runtime.path());
         let envs = self.envs_for(project_dir, runtime.path(), script);
         crate::commands::rebuild::execute_publish_lifecycle_script(
             &script.command,
@@ -268,6 +270,7 @@ impl PublishLifecycle {
         envs.push(("TMPDIR".into(), runtime.to_owned()));
         envs.push(("TMP".into(), runtime.to_owned()));
         envs.push(("TEMP".into(), runtime.to_owned()));
+        envs.extend(crate::commands::rebuild::xcrun_cache_variable(runtime_dir));
         envs.push(("INIT_CWD".into(), project_dir.as_os_str().to_owned()));
         envs.push(("npm_lifecycle_event".into(), script.phase.into()));
         envs.push(("npm_lifecycle_script".into(), script.command.clone().into()));
@@ -491,5 +494,40 @@ mod manifest_before_scripts_tests {
             "\u{feff}{\"name\":\"a\",\"version\":\"1.0.0\",\"scripts\":{\"prepare\":\"tsc\"}}",
         );
         assert!(manifest.runs_scripts_before_pack && manifest.publishable);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod xcrun_cache_tests {
+    use super::{LifecycleCommand, PublishLifecycle};
+
+    #[test]
+    fn a_publish_scripts_xcrun_cache_is_in_its_own_runtime_directory() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"a","version":"1.0.0","scripts":{"prepack":"cc --version"}}"#,
+        )
+        .unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(project.path(), cap_std::ambient_authority())
+                .unwrap();
+        let lifecycle = PublishLifecycle::load_from_directory(
+            project.path(),
+            &directory,
+            true,
+            true,
+            LifecycleCommand::Release,
+        )
+        .unwrap()
+        .expect("a prepack script");
+        let runtime = tempfile::tempdir().unwrap();
+        let envs = lifecycle.envs_for(project.path(), runtime.path(), &lifecycle.before_pack[0]);
+        let caches: Vec<&std::ffi::OsStr> = envs
+            .iter()
+            .filter(|(name, _)| name == "xcrun_db")
+            .map(|(_, value)| value.as_os_str())
+            .collect();
+        assert_eq!(caches, [runtime.path().join("xcrun_db").as_os_str()]);
     }
 }

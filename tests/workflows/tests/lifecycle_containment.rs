@@ -114,24 +114,27 @@ fn assert_success(output: &Output) {
 }
 
 /// Builds with the tools `/usr/bin` forwards to the selected Apple developer
-/// directory, as node-gyp does: `make`, `cc` and `python3`.
+/// directory, named by path so other copies on `PATH` can't stand in, as
+/// node-gyp uses them: `make`, `python3`, `xcrun`, `git` and `cc`.
 #[cfg(target_os = "macos")]
 const APPLE_BUILD_MAKEFILE: &str = "result.json: probe.c\n\
-\tpython3 -c 'import sys'\n\
-\tcc -o probe probe.c\n\
+\t/usr/bin/python3 -c 'import sys'\n\
+\t/usr/bin/xcrun --show-sdk-path >/dev/null\n\
+\t/usr/bin/git --version >/dev/null\n\
+\t/usr/bin/cc -o probe probe.c\n\
 \t./probe > result.json\n";
 
 #[cfg(target_os = "macos")]
 const APPLE_BUILD_SOURCE: &str =
     "#include <stdio.h>\nint main(void) { puts(\"{\\\"built\\\":true}\"); return 0; }\n";
 
-/// On macOS, `/usr/bin/cc`, `make` and `python3` run the selected developer
-/// directory's tools, Xcode's or the Command Line Tools'.
+/// Runs `lpm rebuild` with `rebuild_args` on a package whose postinstall
+/// builds with the selected developer directory's tools, and checks it built.
 #[cfg(target_os = "macos")]
-#[test]
-fn lifecycle_scripts_build_with_the_selected_apple_developer_directory() {
+fn assert_builds_with_the_selected_apple_developer_directory(rebuild_args: &[&str]) {
     let selected = std::process::Command::new("/usr/bin/xcode-select")
         .arg("-p")
+        .env_remove("DEVELOPER_DIR")
         .output()
         .unwrap();
     if !selected.status.success() {
@@ -141,14 +144,18 @@ fn lifecycle_scripts_build_with_the_selected_apple_developer_directory() {
     let home = std::env::var_os("HOME").expect("HOME for filesystem fixture");
     let fixture = Fixture::with_files(
         std::path::Path::new(&home),
-        "make -f build.mk",
+        "/usr/bin/make -f build.mk",
         &[
             ("build.mk", APPLE_BUILD_MAKEFILE),
             ("probe.c", APPLE_BUILD_SOURCE),
         ],
         serde_json::json!({}),
     );
-    let output = lpm(&fixture.project).arg("rebuild").output().unwrap();
+    let output = lpm(&fixture.project)
+        .arg("rebuild")
+        .args(rebuild_args)
+        .output()
+        .unwrap();
     assert_success(&output);
     assert_eq!(
         fixture.result()["built"],
@@ -156,6 +163,20 @@ fn lifecycle_scripts_build_with_the_selected_apple_developer_directory() {
         "built with {}",
         String::from_utf8_lossy(&selected.stdout).trim()
     );
+}
+
+/// On macOS, `/usr/bin`'s build tools run the selected developer directory's,
+/// Xcode's or the Command Line Tools'.
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_scripts_build_with_the_selected_apple_developer_directory() {
+    assert_builds_with_the_selected_apple_developer_directory(&[]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_scripts_build_with_the_selected_apple_developer_directory_in_the_diagnostic_mode() {
+    assert_builds_with_the_selected_apple_developer_directory(&["--sandbox-log"]);
 }
 
 const READ_PROBE: &str = r#"

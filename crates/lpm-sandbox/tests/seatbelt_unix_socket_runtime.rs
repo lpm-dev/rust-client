@@ -83,6 +83,7 @@ fn connect(
         deny_outbound_network,
         build_cache_isolation: false,
         apple_developer_dir: None,
+        apple_build_tools: false,
     };
     let sandbox = new_for_platform_with_options(spec, mode, options).expect("sandbox construction");
     let mut cmd = SandboxedCommand::new("/usr/bin/nc");

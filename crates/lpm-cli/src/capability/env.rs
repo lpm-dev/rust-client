@@ -27,6 +27,7 @@ const RUNTIME_ENV: &[&str] = &[
     "TMPDIR",
     "TMP",
     "TEMP",
+    "XCRUN_DB",
     "LPM_PERSONAL_OVERRIDES_MARKER",
 ];
 

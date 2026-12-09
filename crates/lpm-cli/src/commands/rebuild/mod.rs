@@ -76,6 +76,7 @@ pub(crate) use self::script_execution::NPM_CONFIG_NODE_GYP;
 use self::script_execution::PreparedPackageScripts;
 pub(in crate::commands) use self::script_execution::{
     build_lifecycle_path as publish_lifecycle_path, execute_publish_lifecycle_script,
+    xcrun_cache_variable,
 };
 #[cfg(test)]
 use self::scripts::toposort_packages;

@@ -402,10 +402,20 @@ pub struct SandboxOptions {
     #[cfg(target_os = "linux")]
     pub virtualize_self_process_group: bool,
 
-    /// The selected Apple developer directory for isolated compiler execution.
-    /// Callers must discover this through the system toolchain, not package data.
+    /// The selected Apple developer directory, Xcode's or the Command Line
+    /// Tools', which the sandbox lets the script read and run compilers from.
+    /// Callers must discover this through the system toolchain, not package
+    /// data.
     #[cfg(target_os = "macos")]
     pub apple_developer_dir: Option<PathBuf>,
+
+    /// With an Xcode `apple_developer_dir`, also let the script read the whole
+    /// bundle and run any program in its developer directory, as `/usr/bin`'s
+    /// `make`, `python3` and `git` need, and `xcrun`, which asks `xcodebuild`
+    /// where each tool is. Without it only Xcode's compilers run, which is
+    /// all Swift manifest inspection needs.
+    #[cfg(target_os = "macos")]
+    pub apple_build_tools: bool,
 }
 
 impl SandboxOptions {

@@ -302,6 +302,7 @@ mod tests {
             "PNPM_CONFIG_IGNORE_SCRIPTS",
             "YARN_ENABLE_SCRIPTS",
             "LPM_PERSONAL_OVERRIDES_MARKER",
+            "xcrun_db",
         ] {
             let error =
                 build_env_with_approved_names(&BTreeSet::from([name.to_string()])).unwrap_err();

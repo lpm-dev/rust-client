@@ -322,35 +322,53 @@ pub fn translated_by_rosetta() -> bool {
     })
 }
 
-/// `path` resolved as an Apple developer directory: an Xcode bundle's
-/// `Contents/Developer`, given that or the bundle itself, or the Command
-/// Line Tools. `None` for anything else, or a path that doesn't resolve.
+/// Whether `path` has the shape of an Apple developer directory: an Xcode
+/// bundle's `Contents/Developer`, or the Command Line Tools.
 #[cfg(target_os = "macos")]
-pub fn macos_developer_dir(path: &Path) -> Option<std::path::PathBuf> {
-    let path = if path.extension().is_some_and(|extension| extension == "app") {
-        path.join("Contents/Developer").canonicalize()
-    } else {
-        path.canonicalize()
-    }
-    .ok()?;
+fn is_developer_dir_shape(path: &Path) -> bool {
     let in_xcode = path.ends_with("Contents/Developer")
         && path
             .parent()
             .and_then(Path::parent)
             .and_then(Path::extension)
-            .is_some_and(|extension| extension == "app");
-    (in_xcode || path == Path::new("/Library/Developer/CommandLineTools")).then_some(path)
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
+    in_xcode || path == Path::new("/Library/Developer/CommandLineTools")
+}
+
+/// `path` resolved as an Apple developer directory, the way `xcrun` reads
+/// `DEVELOPER_DIR`: an absolute path to an Xcode bundle, its
+/// `Contents/Developer`, or the Command Line Tools, links followed. `None`
+/// for anything else, or a path that doesn't resolve to a directory.
+#[cfg(target_os = "macos")]
+pub fn macos_developer_dir(path: &Path) -> Option<std::path::PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let resolved = path.canonicalize().ok()?;
+    let resolved = if resolved
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+    {
+        resolved.join("Contents/Developer").canonicalize().ok()?
+    } else {
+        resolved
+    };
+    (resolved.is_dir() && is_developer_dir_shape(&resolved)).then_some(resolved)
 }
 
 /// The Apple developer directory `xcode-select` reports, resolved as
-/// [`macos_developer_dir`] does. Read once per process, without this
-/// process's `DEVELOPER_DIR`, so it names the system's selection.
+/// [`macos_developer_dir`] does, without this process's `DEVELOPER_DIR`.
+/// It reads the selection's link each time, so a long-running process sees
+/// a switch; only a Mac with no link asks `xcode-select`, once.
 #[cfg(target_os = "macos")]
-pub fn macos_selected_developer_dir() -> Option<&'static Path> {
+pub fn macos_selected_developer_dir() -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt as _;
 
-    static SELECTED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    SELECTED
+    if let Ok(selected) = std::fs::read_link("/var/db/xcode_select_link") {
+        return macos_developer_dir(&selected);
+    }
+    static UNLINKED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    UNLINKED
         .get_or_init(|| {
             let output = std::process::Command::new("/usr/bin/xcode-select")
                 .arg("--print-path")
@@ -366,7 +384,35 @@ pub fn macos_selected_developer_dir() -> Option<&'static Path> {
                 output.stdout.trim_ascii_end(),
             )))
         })
-        .as_deref()
+        .clone()
+}
+
+/// Copies the user's `xcrun` lookup cache into `directory`, where a
+/// lifecycle script's own cache lives, so the script's first lookups don't
+/// each ask Xcode's `xcodebuild`, which takes most of a second. The copy is
+/// the script's own: what it writes there never reaches the user's cache or
+/// another script's. Does nothing when the user has no cache.
+#[cfg(target_os = "macos")]
+pub fn macos_seed_xcrun_cache(directory: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut buffer = [0_u8; 1024];
+    // SAFETY: `buffer` is writable for its whole length, which is passed.
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    let Some(temporary) = buffer
+        .get(..length.saturating_sub(1))
+        .filter(|_| length > 1)
+    else {
+        return;
+    };
+    let source = Path::new(std::ffi::OsStr::from_bytes(temporary)).join("xcrun_db");
+    let _ = std::fs::copy(source, directory.join("xcrun_db"));
 }
 
 /// Whether Rosetta translates this process. Only macOS has Rosetta.
@@ -468,6 +514,8 @@ fn has_glibc_loader() -> bool {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "macos")]
+    use std::path::Path;
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_developer_directory_is_an_xcode_bundles_or_the_command_line_tools() {
         let root = tempfile::tempdir().unwrap();
@@ -480,8 +528,15 @@ mod tests {
         );
         assert_eq!(
             super::macos_developer_dir(&root.path().join("Xcode-beta.app")),
-            Some(resolved),
+            Some(resolved.clone()),
             "an Xcode bundle names its developer directory"
+        );
+        let link = root.path().join("current-xcode");
+        std::os::unix::fs::symlink(root.path().join("Xcode-beta.app"), &link).unwrap();
+        assert_eq!(
+            super::macos_developer_dir(&link),
+            Some(resolved),
+            "a link to an Xcode bundle names its developer directory, as xcrun reads it"
         );
         let impostor = root.path().join("tools/Contents/Developer");
         std::fs::create_dir_all(&impostor).unwrap();
@@ -491,6 +546,58 @@ mod tests {
             super::macos_developer_dir(&root.path().join("Missing.app")),
             None
         );
+        let file = root.path().join("File.app/Contents/Developer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(
+            super::macos_developer_dir(&file),
+            None,
+            "a file isn't a directory"
+        );
+        assert_eq!(
+            super::macos_developer_dir(Path::new("Xcode.app/Contents/Developer")),
+            None,
+            "xcrun takes only an absolute path"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_command_line_tools_and_xcode_bundles_of_any_case_are_developer_directories() {
+        assert!(super::is_developer_dir_shape(Path::new(
+            "/Library/Developer/CommandLineTools"
+        )));
+        assert!(super::is_developer_dir_shape(Path::new(
+            "/Applications/Xcode.APP/Contents/Developer"
+        )));
+        assert!(!super::is_developer_dir_shape(Path::new(
+            "/Library/Developer/CommandLineTools/usr"
+        )));
+        assert!(!super::is_developer_dir_shape(Path::new(
+            "/Contents/Developer"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_scripts_xcrun_cache_starts_as_a_copy_of_the_users() {
+        let directory = tempfile::tempdir().unwrap();
+        super::macos_seed_xcrun_cache(directory.path());
+        let mut buffer = [0_u8; 1024];
+        // SAFETY: `buffer` is writable for its whole length, which is passed.
+        let length = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        let users = Path::new(std::str::from_utf8(&buffer[..length - 1]).unwrap()).join("xcrun_db");
+        let copied = directory.path().join("xcrun_db");
+        match std::fs::read(&users) {
+            Ok(contents) => assert_eq!(std::fs::read(&copied).unwrap(), contents),
+            Err(_) => assert!(!copied.exists(), "nothing to copy, nothing copied"),
+        }
     }
 
     use super::*;

@@ -76,6 +76,7 @@ fn enforce_sandbox(spec: SandboxSpec) -> Box<dyn lpm_sandbox::Sandbox> {
         deny_outbound_network: false,
         build_cache_isolation: false,
         apple_developer_dir: None,
+        apple_build_tools: false,
     };
     new_for_platform_with_options(spec, SandboxMode::Enforce, options)
         .expect("sandbox construction")
@@ -259,6 +260,7 @@ fn seatbelt_secret_read_allow_restores_dotenv_at_runtime() {
         deny_outbound_network: false,
         build_cache_isolation: false,
         apple_developer_dir: None,
+        apple_build_tools: false,
     };
     let sandbox = new_for_platform_with_options(spec, SandboxMode::Enforce, options)
         .expect("sandbox construction");
