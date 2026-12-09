@@ -1321,11 +1321,14 @@ async fn run_under_store_lock(
             "--sandbox-log: diagnostic mode only — rule triggers are LOGGED but NOT enforced. Do not treat a clean run as a safety signal."
         );
         if !json_output {
-            install_ui::warn(
-                "--sandbox-log: diagnostic mode only. Rule triggers are logged but NOT \
-                 enforced — do not treat a clean run as a safety signal. View reported \
-                 accesses via `log show --last 5m --predicate 'senderImagePath CONTAINS \
-                 \"Sandbox\"'` and grep for the script's pid.",
+            install_ui::warn_line(
+                install_ui::TerminalLine::new(
+                    "--sandbox-log: diagnostic mode only. Rule triggers are logged but NOT \
+                     enforced — do not treat a clean run as a safety signal. Reported \
+                     accesses show only while `",
+                )
+                .text(lpm_sandbox::MACOS_SANDBOX_REPORT_STREAM)
+                .text("` runs in another terminal; macOS may not keep them for `log show`."),
             );
         }
     }

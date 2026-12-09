@@ -222,6 +222,12 @@ mod linux_secret_overlay;
 mod windows_command_line;
 
 pub mod config;
+
+/// The command that shows, as they happen, the accesses a log-only
+/// (`--sandbox-log`) run reports on macOS. macOS may not keep these reports
+/// for `log show`, so it runs in another terminal while the scripts do.
+pub const MACOS_SANDBOX_REPORT_STREAM: &str =
+    "log stream --style compact --predicate 'senderImagePath CONTAINS \"Sandbox\"'";
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
 
 /// Inputs the sandbox backend needs to render its containment profile

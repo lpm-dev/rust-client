@@ -22,6 +22,19 @@ fn subcommand_long_help(name: &str) -> String {
         .join(" ")
 }
 
+#[test]
+fn sandbox_log_help_names_the_command_that_shows_its_reports() {
+    let help = subcommand_long_help("rebuild");
+    assert!(
+        help.contains(lpm_sandbox::MACOS_SANDBOX_REPORT_STREAM),
+        "{help}"
+    );
+    assert!(
+        !help.contains("log show --last"),
+        "macOS may not keep the reports for `log show`: {help}"
+    );
+}
+
 // Version flag parser contract.
 //
 // Pins the user-visible contract:

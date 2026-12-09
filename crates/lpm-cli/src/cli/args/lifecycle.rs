@@ -897,10 +897,11 @@ pub(crate) struct RebuildArgs {
     /// `--sandbox-log` does NOT indicate the script would pass
     /// under the full sandbox; it only means the logged
     /// accesses were visible for review. View reported accesses
-    /// via `log show --last 5m --predicate 'senderImagePath
-    /// CONTAINS "Sandbox"'` and filter by the script's PID.
+    /// by running `log stream --style compact --predicate 'senderImagePath CONTAINS "Sandbox"'`
+    /// in another terminal while the scripts run; macOS may not
+    /// keep them for `log show`.
     ///
-    /// macOS only in: implemented via Seatbelt's
+    /// macOS only: implemented via Seatbelt's
     /// `(allow (with report) default)` fallback. Linux landlock
     /// has no native observe-only primitive, so `--sandbox-log`
     /// on Linux errors at sandbox init with a remediation
