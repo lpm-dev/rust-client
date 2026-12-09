@@ -1685,9 +1685,9 @@ pub(crate) fn render_logonly_profile(
     render_logonly_profile_with_toolchain(spec, deny_outbound_network, false, None)
 }
 
-/// [`render_logonly_profile`] with the build-cache isolation and Apple
-/// developer directory the enforced profile would have, so diagnostic runs
-/// build as enforced ones do.
+/// The log-only profile, with the build-cache isolation and Apple developer
+/// directory the enforced profile would have, so diagnostic runs build as
+/// enforced ones do.
 pub(crate) fn render_logonly_profile_with_toolchain(
     spec: &SandboxSpec,
     deny_outbound_network: bool,

@@ -829,6 +829,20 @@ pub(super) fn build_key_for_package(
         return None;
     }
     let toolchain_hash = if native_kind == NativeBuildKind::NativeToolchain {
+        // With no developer directory, macOS's `cc` and `xcrun` are shims
+        // that ask to install the Command Line Tools, and the fingerprint
+        // probes run them outside the sandbox. Building uncached runs the
+        // script in the sandbox, which refuses that service.
+        #[cfg(target_os = "macos")]
+        if toolchain_snapshot::probe_developer_dir(
+            &invocation.trusted_toolchain_environment,
+            lpm_common::platform::macos_selected_developer_dir,
+        )
+        .is_none()
+        {
+            debug_bypass("no Apple developer directory");
+            return None;
+        }
         let Some(hash) = invocation
             .native_toolchain_hash
             .get_or_init(|| {

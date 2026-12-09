@@ -8,9 +8,9 @@
 //!
 //! **Mode coverage:**
 //! - [`SandboxMode::Enforce`]: standard sandbox-exec deny-default
-//!   profile from [`seatbelt::render_profile`].
+//!   profile from [`seatbelt::render_profile_with_toolchain`].
 //! - [`SandboxMode::LogOnly`]: permissive profile from
-//!   [`seatbelt::render_logonly_profile`]. Opens with
+//!   [`seatbelt::render_logonly_profile_with_toolchain`]. Opens with
 //!   `(allow (with report) default)`, then layers the Enforce allow
 //!   list after it — under SBPL last-match-wins, Enforce-covered
 //!   operations are silent allows and everything else falls through
@@ -206,7 +206,7 @@ mod tests {
     }
 
     /// Build a realistic spec backed by live tempdirs.
-    /// [`seatbelt::render_profile`] canonicalizes base paths, so every
+    /// [`seatbelt::render_profile_with_toolchain`] canonicalizes base paths, so every
     /// path referenced by the profile must exist on the host.
     fn realistic_spec() -> RealisticSpec {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -605,16 +605,12 @@ mod tests {
     /// ask about the live process's policy.
     fn with_a_waiting_script<T>(
         mode: SandboxMode,
-        deny_outbound_network: bool,
+        options: SandboxOptions,
         check: impl FnOnce(libc::pid_t) -> T,
     ) -> T {
         use std::io::BufRead;
 
         let rs = realistic_spec();
-        let options = crate::SandboxOptions {
-            deny_outbound_network,
-            ..crate::SandboxOptions::default()
-        };
         let sb = crate::new_for_platform_with_options(rs.spec, mode, options).unwrap();
         let mut cmd = SandboxedCommand::new("/bin/sh")
             .arg("-c")
@@ -634,14 +630,53 @@ mod tests {
         checked
     }
 
+    /// The options a script runs with, outbound network allowed or denied.
+    fn network_options(deny_outbound_network: bool) -> SandboxOptions {
+        SandboxOptions {
+            deny_outbound_network,
+            ..SandboxOptions::default()
+        }
+    }
+
+    /// Every posture, each without developer tools and, when this Mac has a
+    /// developer directory selected, with it and its build tools, as a
+    /// lifecycle script gets them: a refusal must hold under the Xcode grant
+    /// too. Each comes with a label for assertions.
+    fn every_posture_and_developer_grant() -> Vec<(String, SandboxMode, SandboxOptions)> {
+        let developer = lpm_common::platform::macos_selected_developer_dir();
+        let mut postures = Vec::with_capacity(8);
+        for (mode, deny_outbound_network) in [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ] {
+            let label = format!("{mode:?} with deny_outbound_network={deny_outbound_network}");
+            postures.push((label.clone(), mode, network_options(deny_outbound_network)));
+            if let Some(developer) = &developer {
+                postures.push((
+                    format!("{label} and {}", developer.display()),
+                    mode,
+                    SandboxOptions {
+                        deny_outbound_network,
+                        apple_developer_dir: Some(developer.clone()),
+                        apple_build_tools: true,
+                        ..SandboxOptions::default()
+                    },
+                ));
+            }
+        }
+        postures
+    }
+
     /// Whether Seatbelt refuses each named Mach lookup to a script running
     /// under `mode`, checked against the live process's policy.
     fn mach_lookups_refused(
         mode: SandboxMode,
-        deny_outbound_network: bool,
+        options: SandboxOptions,
         names: &[&str],
     ) -> Vec<(String, Option<bool>)> {
-        with_a_waiting_script(mode, deny_outbound_network, |pid| {
+        with_a_waiting_script(mode, options, |pid| {
             names
                 .iter()
                 .map(|name| {
@@ -759,20 +794,9 @@ mod tests {
         // Apple's system profile allows the automation-mode reader to every
         // process; only the rest is refused.
         let allowed = "com.apple.dt.automationmode.reader";
-        for (mode, deny_outbound_network) in [
-            (SandboxMode::Enforce, false),
-            (SandboxMode::Enforce, true),
-            (SandboxMode::LogOnly, false),
-            (SandboxMode::LogOnly, true),
-        ] {
-            for (name, refused) in
-                mach_lookups_refused(mode, deny_outbound_network, &XCODE_SERVICES)
-            {
-                assert_eq!(
-                    refused,
-                    Some(name != allowed),
-                    "{mode:?} with deny_outbound_network={deny_outbound_network}: {name}"
-                );
+        for (posture, mode, options) in every_posture_and_developer_grant() {
+            for (name, refused) in mach_lookups_refused(mode, options, &XCODE_SERVICES) {
+                assert_eq!(refused, Some(name != allowed), "{posture}: {name}");
             }
         }
     }
@@ -891,18 +915,9 @@ mod tests {
         let lookups = "com.apple.lsd.mapdb";
         let mut names = CODE_LAUNCHING_SERVICES.to_vec();
         names.push(lookups);
-        for (mode, deny_outbound_network) in [
-            (SandboxMode::Enforce, false),
-            (SandboxMode::Enforce, true),
-            (SandboxMode::LogOnly, false),
-            (SandboxMode::LogOnly, true),
-        ] {
-            for (name, refused) in mach_lookups_refused(mode, deny_outbound_network, &names) {
-                assert_eq!(
-                    refused,
-                    Some(name != lookups),
-                    "{mode:?} with deny_outbound_network={deny_outbound_network}: {name}"
-                );
+        for (posture, mode, options) in every_posture_and_developer_grant() {
+            for (name, refused) in mach_lookups_refused(mode, options, &names) {
+                assert_eq!(refused, Some(name != lookups), "{posture}: {name}");
             }
         }
     }
@@ -1092,7 +1107,7 @@ mod tests {
             (SandboxMode::LogOnly, true),
         ] {
             let (open, drive, type_into, fork) =
-                with_a_waiting_script(mode, deny_outbound_network, |pid| {
+                with_a_waiting_script(mode, network_options(deny_outbound_network), |pid| {
                     (
                         operation_refused(pid, c"lsopen"),
                         operation_refused(pid, c"appleevent-send"),
@@ -1135,7 +1150,9 @@ mod tests {
         ] {
             let mut names = services.to_vec();
             names.push(ordinary);
-            for (name, refused) in mach_lookups_refused(mode, deny_outbound_network, &names) {
+            for (name, refused) in
+                mach_lookups_refused(mode, network_options(deny_outbound_network), &names)
+            {
                 let expected = expected && name != ordinary;
                 assert_eq!(
                     refused,

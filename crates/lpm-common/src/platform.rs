@@ -412,7 +412,56 @@ pub fn macos_seed_xcrun_cache(directory: &Path) {
         return;
     };
     let source = Path::new(std::ffi::OsStr::from_bytes(temporary)).join("xcrun_db");
-    let _ = std::fs::copy(source, directory.join("xcrun_db"));
+    let _ = copy_private_regular_file(&source, &directory.join("xcrun_db"), XCRUN_CACHE_LIMIT);
+}
+
+/// The largest `xcrun` cache copied into a script's folder. A real one holds
+/// a few dozen kilobytes.
+#[cfg(target_os = "macos")]
+const XCRUN_CACHE_LIMIT: u64 = 1024 * 1024;
+
+/// Copies `source` to `destination`, owner-only, when `source` is a regular
+/// file of at most `limit` bytes that the current user owns and that has one
+/// link, opened without following a link, and `destination` doesn't exist.
+/// A diagnostic script can write the user's temporary folder, so LPM must
+/// not copy a file it points there into a later script's reach.
+#[cfg(target_os = "macos")]
+fn copy_private_regular_file(source: &Path, destination: &Path, limit: u64) -> std::io::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)?;
+    let metadata = file.metadata()?;
+    // SAFETY: getuid has no preconditions and only returns the real user ID.
+    let user = unsafe { libc::getuid() };
+    if !metadata.is_file()
+        || metadata.uid() != user
+        || metadata.nlink() != 1
+        || metadata.len() > limit
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a private regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file grew past its limit",
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(destination)?
+        .write_all(&bytes)
 }
 
 /// Whether Rosetta translates this process. Only macOS has Rosetta.
@@ -513,6 +562,54 @@ fn has_glibc_loader() -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A copy of the user's `xcrun` cache is made only from a regular file
+    /// the user owns, read without following a link, and into a name that
+    /// doesn't exist yet, so a script that could write the cache's folder,
+    /// as a diagnostic run can, can't have LPM copy another file to it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_xcrun_cache_seed_copies_only_a_private_regular_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let protected = folder.path().join("protected");
+        std::fs::write(&protected, "not for scripts").unwrap();
+        let cache = folder.path().join("xcrun_db");
+        std::fs::write(&cache, "cache").unwrap();
+        let copy = |source: &Path, name: &str| {
+            let destination = folder.path().join(name);
+            let result = super::copy_private_regular_file(source, &destination, 1024);
+            (result.is_ok(), std::fs::read(&destination).ok())
+        };
+
+        assert_eq!(copy(&cache, "copied"), (true, Some(b"cache".to_vec())));
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(folder.path().join("copied"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(&protected, &link).unwrap();
+        assert_eq!(copy(&link, "from-link"), (false, None));
+
+        let hard_link = folder.path().join("hard-link");
+        std::fs::hard_link(&protected, &hard_link).unwrap();
+        assert_eq!(copy(&hard_link, "from-hard-link"), (false, None));
+
+        std::fs::write(folder.path().join("large"), vec![0_u8; 2048]).unwrap();
+        assert_eq!(
+            copy(&folder.path().join("large"), "from-large"),
+            (false, None)
+        );
+
+        std::os::unix::fs::symlink(&protected, folder.path().join("planted")).unwrap();
+        assert!(
+            super::copy_private_regular_file(&cache, &folder.path().join("planted"), 1024).is_err()
+        );
+        assert_eq!(std::fs::read(&protected).unwrap(), b"not for scripts");
+    }
+
     #[cfg(target_os = "macos")]
     use std::path::Path;
     #[cfg(target_os = "macos")]

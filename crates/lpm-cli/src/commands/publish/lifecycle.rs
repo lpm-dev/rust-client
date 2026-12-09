@@ -530,4 +530,41 @@ mod xcrun_cache_tests {
             .collect();
         assert_eq!(caches, [runtime.path().join("xcrun_db").as_os_str()]);
     }
+
+    /// Publish scripts build with the system's developer directory: an
+    /// override in LPM's own environment doesn't reach them, since publish
+    /// has no `passEnv` approval to carry it.
+    #[test]
+    fn a_publish_script_gets_no_developer_directory_override() {
+        let _env = crate::test_env::ScopedEnv::set([(
+            "DEVELOPER_DIR",
+            "/Applications/Xcode-beta.app/Contents/Developer".into(),
+        )]);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"a","version":"1.0.0","scripts":{"prepack":"cc --version"}}"#,
+        )
+        .unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(project.path(), cap_std::ambient_authority())
+                .unwrap();
+        let lifecycle = PublishLifecycle::load_from_directory(
+            project.path(),
+            &directory,
+            true,
+            true,
+            LifecycleCommand::Release,
+        )
+        .unwrap()
+        .expect("a prepack script");
+        let runtime = tempfile::tempdir().unwrap();
+        let envs = lifecycle.envs_for(project.path(), runtime.path(), &lifecycle.before_pack[0]);
+        assert!(
+            !envs
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("DEVELOPER_DIR")),
+            "{envs:?}"
+        );
+    }
 }
