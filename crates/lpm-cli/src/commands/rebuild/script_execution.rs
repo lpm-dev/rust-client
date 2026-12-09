@@ -263,7 +263,11 @@ impl PreparedPackageScripts {
             tmpdir: tmpdir.to_path_buf(),
             read_project_full,
             secret_read_allow: extra_secret_read_allow.to_vec(),
-            dependency_read_dirs: tools.sandbox_read_dirs(),
+            dependency_read_dirs: if sandbox_options.build_cache_isolation {
+                tools.isolated_build_read_dirs()
+            } else {
+                tools.sandbox_read_dirs()
+            },
             dependency_links: tools.dependency_links.clone(),
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),

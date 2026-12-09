@@ -438,6 +438,12 @@ pub(super) struct LifecycleTools {
     /// sandbox lets the script read without their secret files or the
     /// projects nested in them.
     pub(super) workspace_read_dirs: Vec<lpm_sandbox::WorkspaceReadDir>,
+    /// The `node_modules` of the package's own link entry, which holds the
+    /// package and the links to its dependencies, once its graph checks out.
+    /// Only a build under the cache's isolation reads it
+    /// ([`Self::isolated_build_read_dirs`]). It holds the package's own build
+    /// output, so unlike `read_dirs` it is no input to the build key.
+    pub(super) link_entry_dir: Option<PathBuf>,
     pub(super) graph_identities: Vec<String>,
     pub(super) has_nested_dependency: bool,
     /// Whether the script's `PATH` is npm's: the project's
@@ -496,6 +502,7 @@ impl LifecycleTools {
             bins: Vec::new(),
             read_dirs: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            link_entry_dir: None,
             graph_identities: Vec::new(),
             has_nested_dependency: false,
             project_bins: matches!(scope, ToolScope::Dependencies),
@@ -522,6 +529,7 @@ impl LifecycleTools {
         if metadata.graph_key_digest_hex != graph_digest {
             return Err("lifecycle package graph identity changed".into());
         }
+        tools.link_entry_dir = Some(graph_node_modules(&package_dir)?.to_path_buf());
         tools.has_nested_dependency = metadata.deps.iter().any(|edge| edge.local == metadata.name);
         let mut providers = Vec::with_capacity(metadata.deps.len());
         let mut project_providers = Vec::new();
@@ -862,10 +870,34 @@ impl LifecycleTools {
     }
 
     /// Every directory a sandboxed script reads to run the commands it is
-    /// given.
+    /// given. It reaches its dependencies through the links to them, without
+    /// reading the store directory that holds those links.
     pub(super) fn sandbox_read_dirs(&self) -> Vec<PathBuf> {
+        self.read_dirs_with(None)
+    }
+
+    /// [`Self::sandbox_read_dirs`] for a build under the cache's isolation,
+    /// which may also list its own link entry ([`Self::link_entry_dir`]),
+    /// where its dependencies are linked. On Windows it resolves each link
+    /// alone ([`Self::dependency_links`]).
+    pub(super) fn isolated_build_read_dirs(&self) -> Vec<PathBuf> {
+        let link_entry = if cfg!(windows) {
+            None
+        } else {
+            self.link_entry_dir.as_ref()
+        };
+        self.read_dirs_with(link_entry)
+    }
+
+    fn read_dirs_with(&self, link_entry: Option<&PathBuf>) -> Vec<PathBuf> {
         let offered = self.node_gyp.iter().flat_map(|offered| &offered.read_dirs);
-        let mut dirs: Vec<PathBuf> = self.read_dirs.iter().chain(offered).cloned().collect();
+        let mut dirs: Vec<PathBuf> = self
+            .read_dirs
+            .iter()
+            .chain(link_entry)
+            .chain(offered)
+            .cloned()
+            .collect();
         dirs.sort_unstable();
         dirs.dedup();
         dirs
@@ -1242,6 +1274,94 @@ fn read_graph(directory: &Path, links_root: &Path) -> Result<LinkMeta, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link entry in `links_root` for `name`, as the store lays it out,
+    /// and the package's directory and graph digest.
+    fn link_entry(links_root: &Path, name: &str) -> (PathBuf, String) {
+        let key = lpm_store::v2::GraphKey::derive(&lpm_store::v2::GraphKeyInputs::new(
+            name,
+            "1.0.0",
+            lpm_store::v2::PlatformTuple::current(),
+            lpm_store::v2::LinkerModeTag::Isolated,
+        ));
+        let link_dir = links_root.join(key.dir_name());
+        let package_dir = link_dir.join("node_modules").join(name);
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let metadata = lpm_store::v2::LinkMeta::new(
+            &key,
+            "sha512-source",
+            "objects/sha512-source",
+            Vec::new(),
+            std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
+                os: std::env::consts::OS.into(),
+                cpu: std::env::consts::ARCH.into(),
+                libc: None,
+            }),
+        );
+        metadata.write_to(&link_dir).unwrap();
+        (package_dir, metadata.graph_key_digest_hex)
+    }
+
+    #[test]
+    fn only_an_isolated_build_reads_its_link_entry_and_no_build_is_keyed_on_it() {
+        let root = tempfile::tempdir().unwrap();
+        let links_root = root.path().join("links");
+        let scratch = root.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        for name in ["native", "@scope/native"] {
+            let (package_dir, digest) = link_entry(&links_root, name);
+            let tools = LifecycleTools::prepare(
+                &package_dir,
+                Some(&digest),
+                &links_root,
+                &scratch,
+                ToolScope::Dependencies,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+            let link_entry_dir = graph_node_modules(&package_dir.canonicalize().unwrap())
+                .unwrap()
+                .to_path_buf();
+
+            assert_eq!(
+                tools.link_entry_dir.as_ref(),
+                Some(&link_entry_dir),
+                "{name}"
+            );
+            assert_eq!(
+                tools.isolated_build_read_dirs().contains(&link_entry_dir),
+                !cfg!(windows),
+                "{name}"
+            );
+            assert!(
+                !tools.sandbox_read_dirs().contains(&link_entry_dir),
+                "{name}"
+            );
+            assert!(!tools.read_dirs.contains(&link_entry_dir), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_package_without_a_graph_reads_no_directory_above_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let package_dir = root.path().join("node_modules/native");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let tools = LifecycleTools::prepare(
+            &package_dir,
+            None,
+            root.path(),
+            root.path(),
+            ToolScope::Dependencies,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+
+        assert_eq!(tools.link_entry_dir, None);
+        assert!(tools.sandbox_read_dirs().is_empty());
+        assert!(tools.isolated_build_read_dirs().is_empty());
+    }
 
     #[test]
     fn append_bundled_providers_discovers_scoped_and_unscoped_bundled_packages() {

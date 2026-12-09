@@ -184,11 +184,23 @@ impl V2BaselineIndex {
     /// through to the v1 lookup on miss — same behavior as a
     /// freshly-built [`Self::build`] empty index.
     pub fn for_project(project_dir: &Path, lpm_root: &lpm_common::LpmRoot) -> Self {
+        Self::for_projects(&[project_dir], lpm_root)
+    }
+
+    /// [`Self::for_project`] for several projects at once, in one walk, so
+    /// a link entry they share is read once. Every project's own
+    /// dependencies are walked before any of theirs, the earlier project's
+    /// first; where two entries resolve one `(name, version)`, the first
+    /// walked wins.
+    pub fn for_projects<P: AsRef<Path>>(
+        project_dirs: &[P],
+        lpm_root: &lpm_common::LpmRoot,
+    ) -> Self {
         PROJECT_INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut merged = Self::default();
         for version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
             let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, version);
-            let partial = Self::for_project_store(project_dir, &store);
+            let partial = Self::for_project_store(project_dirs, &store);
             for (key, baseline) in partial.by_coords {
                 merged.by_coords.entry(key).or_insert(baseline);
             }
@@ -220,7 +232,7 @@ impl V2BaselineIndex {
         merged
     }
 
-    fn for_project_store(project_dir: &Path, store_v2: &crate::v2::Store) -> Self {
+    fn for_project_store<P: AsRef<Path>>(project_dirs: &[P], store_v2: &crate::v2::Store) -> Self {
         use {HashSet, VecDeque};
 
         let links_root = store_v2.paths().links_root();
@@ -247,50 +259,52 @@ impl V2BaselineIndex {
         let canonical_links_root = links_root.canonicalize().ok();
         let mut to_visit: VecDeque<PathBuf> = VecDeque::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
-        let nm_root = project_dir.join("node_modules");
-        let compatibility_root = nm_root.join(".lpm").join("compat");
-        let canonical_compatibility_root = compatibility_root.canonicalize().ok();
-        if let Ok(read_dir) = std::fs::read_dir(&nm_root) {
-            for entry in read_dir.flatten() {
-                let symlink_path = entry.path();
-                seed_project_link_dir(
-                    &symlink_path,
-                    &links_root,
-                    canonical_links_root.as_deref(),
-                    &compatibility_root,
-                    canonical_compatibility_root.as_deref(),
-                    &mut visited,
-                    &mut to_visit,
-                );
+        for project_dir in project_dirs {
+            let nm_root = project_dir.as_ref().join("node_modules");
+            let compatibility_root = nm_root.join(".lpm").join("compat");
+            let canonical_compatibility_root = compatibility_root.canonicalize().ok();
+            if let Ok(read_dir) = std::fs::read_dir(&nm_root) {
+                for entry in read_dir.flatten() {
+                    let symlink_path = entry.path();
+                    seed_project_link_dir(
+                        &symlink_path,
+                        &links_root,
+                        canonical_links_root.as_deref(),
+                        &compatibility_root,
+                        canonical_compatibility_root.as_deref(),
+                        &mut visited,
+                        &mut to_visit,
+                    );
 
-                // Scoped direct deps live at `node_modules/@scope/pkg`,
-                // so the project root contains a REAL `@scope/` dir and
-                // the symlink is one level deeper. Without this extra
-                // walk, `for_project` misses every scoped direct dep.
-                let file_type = match entry.file_type() {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-                let is_scope_dir = file_type.is_dir()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with('@'));
-                if !is_scope_dir {
-                    continue;
-                }
+                    // Scoped direct deps live at `node_modules/@scope/pkg`,
+                    // so the project root contains a REAL `@scope/` dir and
+                    // the symlink is one level deeper. Without this extra
+                    // walk, `for_project` misses every scoped direct dep.
+                    let file_type = match entry.file_type() {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    let is_scope_dir = file_type.is_dir()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with('@'));
+                    if !is_scope_dir {
+                        continue;
+                    }
 
-                if let Ok(scope_entries) = std::fs::read_dir(&symlink_path) {
-                    for scope_entry in scope_entries.flatten() {
-                        seed_project_link_dir(
-                            &scope_entry.path(),
-                            &links_root,
-                            canonical_links_root.as_deref(),
-                            &compatibility_root,
-                            canonical_compatibility_root.as_deref(),
-                            &mut visited,
-                            &mut to_visit,
-                        );
+                    if let Ok(scope_entries) = std::fs::read_dir(&symlink_path) {
+                        for scope_entry in scope_entries.flatten() {
+                            seed_project_link_dir(
+                                &scope_entry.path(),
+                                &links_root,
+                                canonical_links_root.as_deref(),
+                                &compatibility_root,
+                                canonical_compatibility_root.as_deref(),
+                                &mut visited,
+                                &mut to_visit,
+                            );
+                        }
                     }
                 }
             }
@@ -2004,6 +2018,123 @@ mod tests {
         assert!(
             find_v2_baseline_for_package_dir(&outside, &lpm_root).is_none(),
             "outside-store directory must not resolve a virtual-store baseline"
+        );
+    }
+
+    /// A link entry for `name@1.0.0` whose folder name ends in `short`,
+    /// depending on the entries named in `deps`.
+    #[cfg(unix)]
+    fn write_link_entry(
+        store: &V2Store,
+        name: &str,
+        short: &str,
+        deps: &[(&str, &str)],
+    ) -> PathBuf {
+        use crate::v2::link_meta::{LinkMeta, LinkMetaDep, LinkMetaPlatform};
+
+        let graph_key = format!("{name}@1.0.0+{short}");
+        let entry = store.paths().links_root().join(&graph_key);
+        let sri = synthetic_sri(graph_key.as_bytes());
+        let object_dir = write_object(store, &sri, &[("package.json", b"{}")]);
+        std::fs::create_dir_all(entry.join("node_modules").join(name)).unwrap();
+        LinkMeta {
+            schema: 1,
+            graph_key,
+            graph_key_digest_hex: short.repeat(4),
+            name: name.into(),
+            version: "1.0.0".into(),
+            source_sri: sri,
+            object_path: object_dir
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            deps: deps
+                .iter()
+                .map(|(dep, dep_short)| LinkMetaDep {
+                    local: (*dep).into(),
+                    target_graph_key: dep_short.repeat(4),
+                    target_name: (*dep).into(),
+                    target_version: "1.0.0".into(),
+                })
+                .collect(),
+            platform: std::sync::Arc::new(LinkMetaPlatform {
+                os: "darwin".into(),
+                cpu: "arm64".into(),
+                libc: None,
+            }),
+            created_at: lpm_common::Timestamp::now(),
+            last_referenced_at: lpm_common::Timestamp::now(),
+        }
+        .write_to(&entry)
+        .unwrap();
+        entry
+    }
+
+    #[cfg(unix)]
+    fn link_into(project: &Path, entry: &Path, name: &str) {
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            entry.join("node_modules").join(name),
+            project.join("node_modules").join(name),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_over_several_projects_indexes_what_each_reaches_and_the_earlier_wins_a_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let store = V2Store::from_lpm_root(&lpm_root);
+        let shared = write_link_entry(&store, "shared", "1111111111111111", &[]);
+        let first_dep = write_link_entry(
+            &store,
+            "first-dep",
+            "2222222222222222",
+            &[("shared", "1111111111111111")],
+        );
+        let second_dep = write_link_entry(&store, "second-dep", "3333333333333333", &[]);
+        let tie_first = write_link_entry(&store, "tie", "4444444444444444", &[]);
+        let tie_second = write_link_entry(&store, "tie", "5555555555555555", &[]);
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        link_into(&first, &first_dep, "first-dep");
+        link_into(&first, &tie_first, "tie");
+        link_into(&second, &second_dep, "second-dep");
+        link_into(&second, &shared, "shared");
+        link_into(&second, &tie_second, "tie");
+
+        let index = V2BaselineIndex::for_projects(&[&first, &second], &lpm_root);
+        let mut reached: Vec<_> = index
+            .materializations()
+            .map(|baseline| baseline.package_dir.clone())
+            .collect();
+        reached.sort_unstable();
+        let mut expected: Vec<_> = [
+            (&shared, "shared"),
+            (&first_dep, "first-dep"),
+            (&second_dep, "second-dep"),
+            (&tie_first, "tie"),
+            (&tie_second, "tie"),
+        ]
+        .into_iter()
+        .map(|(entry, name)| entry.join("node_modules").join(name))
+        .collect();
+        expected.sort_unstable();
+        assert_eq!(reached, expected);
+        assert_eq!(
+            index.lookup("tie", "1.0.0").unwrap().package_dir,
+            tie_first.join("node_modules/tie")
+        );
+
+        let alone = V2BaselineIndex::for_project(&second, &lpm_root);
+        assert_eq!(alone.materializations().count(), 3);
+        assert_eq!(
+            alone.lookup("tie", "1.0.0").unwrap().package_dir,
+            tie_second.join("node_modules/tie")
         );
     }
 }

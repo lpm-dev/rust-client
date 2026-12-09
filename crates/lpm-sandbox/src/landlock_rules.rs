@@ -120,19 +120,12 @@ pub(crate) fn describe_rules_with_isolation(
         rules.push((PathBuf::from(p), RuleAccess::Read));
     }
 
-    if build_cache_isolation {
-        // Virtual-store packages live below
-        // `store/v{2,3}/links/<key>/node_modules/`. Grant the owning
-        // `node_modules` directory so the package can read its sibling
-        // dependencies without exposing the rest of the global store.
-        rules.push((
-            crate::project_reads::package_dependency_root(&spec.package_dir, &spec.package_name),
-            RuleAccess::Read,
-        ));
-    } else {
-        // The normal sandbox may read the project tree. The live package
-        // directory receives its own rule below because virtual-store
-        // package bytes can resolve outside the project through symlinks.
+    // Under build-cache isolation a script reads only its package and the
+    // dependency directories its caller names. Otherwise it may also read
+    // the project's dependencies and metadata. The live package directory
+    // receives its own rule below because virtual-store package bytes can
+    // resolve outside the project through symlinks.
+    if !build_cache_isolation {
         rules.extend(
             crate::project_reads::allowed_project_reads(spec)
                 .into_iter()

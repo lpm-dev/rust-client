@@ -658,3 +658,102 @@ async fn unrelated_dependency_addition_preserves_native_build_cache_hit() {
         first_output
     );
 }
+
+/// A build the cache can keep reads its own link entry, where its
+/// dependencies are linked, and those dependencies, but no other package in
+/// LPM's store.
+#[tokio::test]
+async fn a_cacheable_native_build_reads_its_dependencies_and_no_other_store_entry() {
+    if !node_available() {
+        eprintln!("skipping: node is required for the native build-cache workflow");
+        return;
+    }
+
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE_NAME,
+                "version": PACKAGE_VERSION,
+                "dependencies": {"build-helper": "1.0.0"},
+                "scripts": {"postinstall": "node install.js"}
+            }),
+            &[(
+                "install.js",
+                br#"
+const fs = require('fs');
+const path = require('path');
+const reads = [];
+const attempt = (label, read) => {
+  try { read(); reads.push('read ' + label); } catch { reads.push('refused ' + label); }
+};
+attempt('its link entry', () => fs.readdirSync('..'));
+attempt('its dependency', () => require('build-helper'));
+attempt('the store', () => fs.readdirSync('../../..'));
+const unrelated = fs.realpathSync(path.join(process.env.INIT_CWD, 'node_modules', 'unrelated-helper'));
+attempt('an unrelated package', () => fs.readFileSync(path.join(unrelated, 'index.js')));
+fs.writeFileSync('reads.txt', reads.join('\n') + '\n');
+"#,
+            )],
+        )
+        .await;
+    for name in ["build-helper", "unrelated-helper"] {
+        registry
+            .with_manifest_package(
+                serde_json::json!({"name": name, "version": "1.0.0", "main": "index.js"}),
+                &[("index.js", b"module.exports = 42;\n")],
+            )
+            .await;
+    }
+    let project = TempProject::empty(&format!(
+        r#"{{
+  "name": "native-build-cache-workflow",
+  "version": "1.0.0",
+  "dependencies": {{
+    "{PACKAGE_NAME}": "{PACKAGE_VERSION}",
+    "unrelated-helper": "1.0.0"
+  }}
+}}"#
+    ));
+    support::write_signed_unlock(&project, &["scripts-allow"]);
+    let install = lpm_with_registry(&project, &registry.url())
+        .arg("install")
+        .env("LPM_STORE_VERSION", "v2")
+        .output()
+        .expect("install");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let rebuild = lpm_with_registry(&project, &registry.url())
+        .args(["--json", "rebuild", "--all", "--strict-sandbox"])
+        .env("LPM_STORE_VERSION", "v2")
+        .output()
+        .expect("native rebuild");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&rebuild.stdout).unwrap_or_else(|_| {
+            panic!(
+                "rebuild stdout must be a JSON envelope:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&rebuild.stdout),
+                String::from_utf8_lossy(&rebuild.stderr)
+            )
+        });
+    assert_eq!(
+        envelope["build_cache"]["eligible"], 1,
+        "the build must run under the cache's isolation: {envelope}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(installed_package_dir(&project).join("reads.txt"))
+            .unwrap_or_default(),
+        "read its link entry\n\
+         read its dependency\n\
+         refused the store\n\
+         refused an unrelated package\n",
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&rebuild.stdout),
+        String::from_utf8_lossy(&rebuild.stderr)
+    );
+}

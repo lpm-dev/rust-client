@@ -1893,28 +1893,42 @@ async fn publish_lifecycle_scripts_run_the_projects_installed_tools() {
 }
 
 /// Publish lifecycle scripts run in the sandbox, and can't read the folders
-/// above the project, whatever the package's name.
+/// above the project, whatever the package's name and wherever the project
+/// sits, a folder named `node_modules` included.
 #[cfg(unix)]
 #[tokio::test]
 async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
     let mock = MockRegistry::start().await;
-    for (name, registry) in [
-        ("publish-reads-above", "--npm"),
-        ("@lpm.dev/testuser.publish-reads-above", "--lpm"),
+    for (location, name, registry) in [
+        ("middle", "publish-reads-above", "--npm"),
+        ("middle", "@lpm.dev/testuser.publish-reads-above", "--lpm"),
+        ("node_modules", "publish-reads-above", "--npm"),
+        (
+            "node_modules/middle",
+            "@lpm.dev/testuser.publish-reads-above",
+            "--lpm",
+        ),
+        ("node_modules/a/b/c", "x/y/z/w", "--npm"),
     ] {
         let root = tempfile::tempdir().expect("a folder above the project");
-        let middle = root.path().join("middle");
-        std::fs::create_dir(&middle).unwrap();
-        std::fs::write(root.path().join("outside.txt"), "two levels up").unwrap();
-        std::fs::write(middle.join("outside.txt"), "one level up").unwrap();
+        let parent = root.path().join(location);
+        std::fs::create_dir_all(&parent).unwrap();
+        let mut above = Vec::new();
+        for (depth, folder) in parent.ancestors().enumerate() {
+            std::fs::write(folder.join("outside.txt"), "above the project").unwrap();
+            above.push(format!("{}outside.txt", "../".repeat(depth + 1)));
+            if folder == root.path() {
+                break;
+            }
+        }
         let project = TempProject::empty_in(
-            &middle,
+            &parent,
             &serde_json::json!({
                 "name": name,
                 "version": "1.0.0",
                 "main": "index.js",
                 "license": "MIT",
-                "scripts": {"prepack": "node read-above.js ../outside.txt ../../outside.txt"}
+                "scripts": {"prepack": format!("node read-above.js {}", above.join(" "))}
             })
             .to_string(),
         );
@@ -1942,10 +1956,147 @@ async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
 
         // The prepack script runs before publish checks credentials, so
         // what it could read shows whether publish then succeeds or not.
-        let reads = project.read_file("reads.log");
+        let reads = std::fs::read_to_string(project.path().join("reads.log")).unwrap_or_default();
         assert!(
-            reads.lines().count() == 2 && !reads.contains("read "),
-            "{name}: a publish lifecycle script read above the project: {reads}\nstdout: {}\nstderr: {}",
+            reads.lines().count() == above.len() && !reads.contains("read "),
+            "{name} in {location}: a publish lifecycle script read above the project: {reads}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+/// A workspace member's publish lifecycle scripts read what the member is
+/// built from: the workspace root's manifest and configuration, the
+/// dependencies the root installs, and the members it depends on, with
+/// theirs. The rest of the workspace stays out of reach.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_member_builds_from() {
+    let mock = MockRegistry::start().await;
+    for (name, body) in [
+        ("root-tool", "module.exports = 'root tool';\n"),
+        ("member-dep", "module.exports = 'member dep';\n"),
+    ] {
+        let tarball = make_tarball_from_pkg_json(
+            serde_json::json!({"name": name, "version": "1.0.0", "main": "index.js"}),
+            &[("index.js", body.as_bytes())],
+        );
+        mock.with_package(name, "1.0.0", &tarball).await;
+    }
+    let workspace = TempProject::empty(
+        &serde_json::json!({
+            "name": "publish-workspace",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "devDependencies": {"root-tool": "1.0.0"}
+        })
+        .to_string(),
+    );
+    workspace.write_file("tsconfig.base.json", "{}\n");
+    workspace.write_file("notes.txt", "the root's own files\n");
+    workspace.write_file("private/notes.txt", "a folder no member is\n");
+    workspace.write_file(
+        "packages/shared/package.json",
+        &serde_json::json!({
+            "name": "shared-member",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": {"member-dep": "1.0.0"}
+        })
+        .to_string(),
+    );
+    workspace.write_file(
+        "packages/shared/index.js",
+        "module.exports = require('member-dep');\n",
+    );
+    workspace.write_file(
+        "packages/unrelated/package.json",
+        r#"{"name":"unrelated-member","version":"1.0.0"}"#,
+    );
+    workspace.write_file("packages/unrelated/notes.txt", "a member lib doesn't use\n");
+    workspace.write_file(
+        "packages/lib/package.json",
+        &serde_json::json!({
+            "name": "lib-member",
+            "version": "1.0.0",
+            "main": "index.js",
+            "license": "MIT",
+            "dependencies": {"shared-member": "workspace:*"},
+            "scripts": {"prepack": "node build.js"}
+        })
+        .to_string(),
+    );
+    workspace.write_file("packages/lib/index.js", "module.exports = {};\n");
+    workspace.write_file(
+        "packages/lib/build.js",
+        "const fs = require('fs');\n\
+         const attempt = (label, read) => {\n\
+           try { read(); fs.appendFileSync('reads.log', 'read ' + label + '\\n'); }\n\
+           catch (error) { fs.appendFileSync('reads.log', 'refused ' + label + '\\n'); }\n\
+         };\n\
+         attempt('root manifest', () => fs.readFileSync('../../package.json'));\n\
+         attempt('root tsconfig', () => fs.readFileSync('../../tsconfig.base.json'));\n\
+         attempt('root dependency', () => require('root-tool'));\n\
+         attempt('linked member', () => require('shared-member'));\n\
+         attempt('root notes', () => fs.readFileSync('../../notes.txt'));\n\
+         attempt('unlinked member', () => fs.readFileSync('../unrelated/notes.txt'));\n\
+         attempt('stray link', () => fs.readFileSync('node_modules/stray-link/notes.txt'));\n",
+    );
+    let install = lpm_with_registry(&workspace, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("install the workspace");
+    assert!(
+        install.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    // A link to a folder that is no member grants nothing.
+    std::os::unix::fs::symlink(
+        "../../../private",
+        workspace
+            .path()
+            .join("packages/lib/node_modules/stray-link"),
+    )
+    .unwrap();
+    // Members are copied into LPM's store; a member linked to its source
+    // folder must read the same.
+    let shared_link = workspace
+        .path()
+        .join("packages/lib/node_modules/shared-member");
+    for layout in ["copied member", "linked member source"] {
+        if layout == "linked member source" {
+            std::fs::remove_file(&shared_link).unwrap();
+            std::os::unix::fs::symlink("../../shared", &shared_link).unwrap();
+        }
+        let reads_log = workspace.path().join("packages/lib/reads.log");
+        let _ = std::fs::remove_file(&reads_log);
+        let output = lpm_with_registry(&workspace, &mock.url())
+            .current_dir(workspace.path().join("packages/lib"))
+            .args([
+                "publish",
+                "--dry-run",
+                "--yes",
+                "--token",
+                "test-token-123",
+                "--npm",
+            ])
+            .output()
+            .expect("publish the member");
+
+        assert_eq!(
+            std::fs::read_to_string(&reads_log).unwrap_or_default(),
+            "read root manifest\n\
+             read root tsconfig\n\
+             read root dependency\n\
+             read linked member\n\
+             refused root notes\n\
+             refused unlinked member\n\
+             refused stray link\n",
+            "{layout}\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );

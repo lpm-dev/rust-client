@@ -1,8 +1,9 @@
 use crate::commands::publish_common::{self, DirectoryIdentity};
 use crate::install_ui;
 use lpm_common::LpmError;
+use std::collections::{BTreeSet, HashSet};
 use std::io::IsTerminal as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const BEFORE_PACK_PHASES: &[&str] = &["prepublishOnly", "prepack", "prepare"];
@@ -18,8 +19,8 @@ pub(crate) struct PublishLifecycle {
     before_pack: Vec<PublishLifecycleScript>,
     after_pack: Vec<PublishLifecycleScript>,
     after_publish: Vec<PublishLifecycleScript>,
-    /// The project's installed dependency directories, read once for the
-    /// run's first script.
+    /// What the project's scripts read besides the project, found once for
+    /// the run's first script.
     dependency_read_dirs: std::sync::OnceLock<Vec<std::path::PathBuf>>,
 }
 
@@ -252,7 +253,7 @@ impl PublishLifecycle {
         let dependency_read_dirs = match self.dependency_read_dirs.get() {
             Some(dirs) => dirs,
             None => {
-                let dirs = installed_dependency_dirs(project_dir)?;
+                let dirs = publish_read_dirs(project_dir, &directory)?;
                 self.dependency_read_dirs.get_or_init(|| dirs)
             }
         };
@@ -325,30 +326,90 @@ impl PublishLifecycle {
     }
 }
 
-/// The directories the project's installed dependencies resolve to in LPM's
-/// store, for its publish scripts to read: each link entry the project's
-/// `node_modules` reaches, directly or through other entries, contributes
-/// its `node_modules`, which holds the package and the links to its own
-/// dependencies. A dependency copied into the project, as the hoisted
-/// layout does, is already readable as part of the project.
-fn installed_dependency_dirs(project_dir: &Path) -> Result<Vec<std::path::PathBuf>, LpmError> {
+/// What a project's publish scripts read besides the project: what its
+/// dependencies resolve to and, for a workspace member, the root's manifest,
+/// lockfiles, configuration and installed dependencies, and the members it
+/// depends on. Links are followed only into LPM's store and to the
+/// workspace's members, so a link elsewhere grants nothing. A dependency
+/// copied into the project, as the hoisted layout does, is already readable
+/// as part of it.
+fn publish_read_dirs(
+    project_dir: &Path,
+    directory: &cap_std::fs::Dir,
+) -> Result<Vec<PathBuf>, LpmError> {
+    let workspace_error =
+        |error: lpm_workspace::WorkspaceError| LpmError::Workspace(error.to_string());
+    let workspace =
+        match lpm_workspace::find_workspace_root_from_open_project(project_dir, directory)
+            .map_err(workspace_error)?
+        {
+            Some(root) if !lpm_workspace::is_same_directory(root.path(), project_dir) => {
+                lpm_workspace::discover_workspace_from_open_root(
+                    root.path(),
+                    root.directory(),
+                    project_dir,
+                )
+                .map_err(workspace_error)?
+            }
+            _ => None,
+        };
+    let mut reads = BTreeSet::new();
+    let mut projects = vec![project_dir.to_path_buf()];
+    if let Some(workspace) = &workspace {
+        reads.extend(lpm_sandbox::project_reads(&workspace.root));
+        let project = std::fs::canonicalize(project_dir).map_err(LpmError::Io)?;
+        let mut members: HashSet<PathBuf> = workspace
+            .members
+            .iter()
+            .filter_map(|member| std::fs::canonicalize(&member.path).ok())
+            .filter(|member| *member != project)
+            .collect();
+        let mut next = 0;
+        while let Some(dependent) = projects.get(next) {
+            next += 1;
+            let linked: Vec<PathBuf> = dependency_links(&dependent.join("node_modules"))
+                .filter_map(|link| std::fs::canonicalize(link).ok())
+                .filter(|target| members.remove(target))
+                .collect();
+            reads.extend(linked.iter().cloned());
+            projects.extend(linked);
+        }
+        projects.push(workspace.root.clone());
+    }
     let lpm_root = lpm_common::LpmRoot::from_env()?;
-    let index = lpm_store::V2BaselineIndex::for_project(project_dir, &lpm_root);
-    let dirs: std::collections::BTreeSet<std::path::PathBuf> = index
-        .materializations()
-        .filter_map(|baseline| {
-            baseline
-                .package_dir
-                .ancestors()
-                .find(|ancestor| {
-                    ancestor
-                        .file_name()
-                        .is_some_and(|name| name == "node_modules")
-                })
-                .map(Path::to_path_buf)
+    let index = lpm_store::V2BaselineIndex::for_projects(&projects, &lpm_root);
+    reads.extend(index.materializations().filter_map(|baseline| {
+        baseline
+            .package_dir
+            .ancestors()
+            .find(|ancestor| {
+                ancestor
+                    .file_name()
+                    .is_some_and(|name| name == "node_modules")
+            })
+            .map(Path::to_path_buf)
+    }));
+    Ok(reads.into_iter().collect())
+}
+
+/// The links in `node_modules` that can name a dependency: those at its top
+/// and those in its `@scope` folders.
+fn dependency_links(node_modules: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fn entries(directory: &Path) -> impl Iterator<Item = std::fs::DirEntry> + use<> {
+        std::fs::read_dir(directory).into_iter().flatten().flatten()
+    }
+    entries(node_modules)
+        .flat_map(|entry| {
+            let scope = entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with('@'));
+            let scoped = scope.then(|| entries(&entry.path())).into_iter().flatten();
+            std::iter::once(entry).chain(scoped)
         })
-        .collect();
-    Ok(dirs.into_iter().collect())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .map(|entry| entry.path())
 }
 
 fn require_consent(

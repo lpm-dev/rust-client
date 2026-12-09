@@ -191,11 +191,6 @@ pub(crate) fn render_profile_with_toolchain(
         push_subpath_rule(&mut out, &quoted);
     }
     if build_cache_isolation {
-        let dependency_root = quoted_path(
-            &crate::project_reads::package_dependency_root(&canon_package_dir, &spec.package_name),
-            "package dependency root",
-        )?;
-        push_subpath_rule(&mut out, &dependency_root);
         push_subpath_rule(&mut out, &home_node_gyp);
     } else {
         let read_files: std::collections::BTreeSet<_> = spec.secret_read_allow.iter().collect();

@@ -160,11 +160,11 @@ mod mount_aliases;
 #[cfg(any(target_os = "linux", all(test, not(target_os = "windows"))))]
 mod posture_decision;
 
+mod project_reads;
 // Shared secret-file path catalog consumed by the Seatbelt
 // (macOS) deny renderer, Linux bind-mount overlay enumerator, and
 // Windows AppContainer DACL-deny enumerator. Single source of truth
 // makes drift a type-system error.
-mod project_reads;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
@@ -264,6 +264,7 @@ mod report_stream_tests {
     }
 }
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
+pub use project_reads::project_reads;
 
 /// Inputs the sandbox backend needs to render its containment profile
 /// for a single post-install script invocation.
