@@ -235,9 +235,32 @@ pub const MACOS_SANDBOX_REPORT_STREAM: &str =
 
 #[cfg(test)]
 mod report_stream_tests {
+    use super::MACOS_SANDBOX_REPORT_STREAM;
+
     #[test]
-    fn the_report_command_runs_macoss_log_tool_rather_than_zshs_builtin() {
-        assert!(super::MACOS_SANDBOX_REPORT_STREAM.starts_with("/usr/bin/log "));
+    fn the_report_command_streams_the_sandbox_reports_with_macoss_log_tool() {
+        assert_eq!(
+            MACOS_SANDBOX_REPORT_STREAM,
+            r#"/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS "Sandbox"'"#
+        );
+    }
+
+    /// Users paste the command into zsh, the default shell, or sh: it must
+    /// parse in both as one command with a single-quoted predicate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_report_command_parses_in_zsh_and_sh() {
+        for shell in ["/bin/zsh", "/bin/sh"] {
+            let parsed = std::process::Command::new(shell)
+                .args(["-n", "-c", MACOS_SANDBOX_REPORT_STREAM])
+                .output()
+                .unwrap();
+            assert!(
+                parsed.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&parsed.stderr)
+            );
+        }
     }
 }
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
