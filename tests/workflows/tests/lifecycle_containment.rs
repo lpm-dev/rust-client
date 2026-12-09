@@ -179,6 +179,37 @@ fn lifecycle_scripts_build_with_the_selected_apple_developer_directory_in_the_di
     assert_builds_with_the_selected_apple_developer_directory(&["--sandbox-log"]);
 }
 
+/// A build whose approved `DEVELOPER_DIR` names no developer tools fails,
+/// and the run says what to fix rather than leaving Apple's error alone.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_build_whose_developer_dir_names_no_tools_says_what_to_fix() {
+    let home = std::env::var_os("HOME").expect("HOME for filesystem fixture");
+    let fixture = Fixture::with_files(
+        std::path::Path::new(&home),
+        "/usr/bin/cc -o probe probe.c",
+        &[("probe.c", APPLE_BUILD_SOURCE)],
+        serde_json::json!({"passEnv": ["DEVELOPER_DIR"]}),
+    );
+    let not_tools = tempfile::tempdir().unwrap();
+    let output = lpm(&fixture.project)
+        .arg("rebuild")
+        .env("DEVELOPER_DIR", not_tools.path())
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{said}");
+    assert!(
+        said.contains("DEVELOPER_DIR names no Xcode or Command Line Tools"),
+        "{said}"
+    );
+    assert!(said.contains(&format!("`lpm rebuild {PACKAGE}`")), "{said}");
+}
+
 const READ_PROBE: &str = r#"
 const fs=require('fs'), p=require('path'), result={};
 for (const name of ['package.json','tsconfig.json','plain.txt','.env','.env.preview','config/.env','apps/web/.npmrc']) {

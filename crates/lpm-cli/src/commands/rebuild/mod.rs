@@ -1704,6 +1704,18 @@ async fn run_under_store_lock(
                     if tools.lacks_node_gyp(&pkg.scripts, project_dir, searched) {
                         hints.push(lifecycle_tools::NODE_GYP_MISSING.to_string());
                     }
+                    #[cfg(target_os = "macos")]
+                    if !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        && let Some(hint) = script_execution::apple_build_tools_hint(
+                            sanitized_env
+                                .get(std::ffi::OsStr::new("DEVELOPER_DIR"))
+                                .map(std::ffi::OsString::as_os_str),
+                            format_args!("`lpm rebuild {}`", pkg.name),
+                            lpm_common::platform::macos_selected_developer_dir,
+                        )
+                    {
+                        hints.push(hint);
+                    }
                     script_failure = Some(failed.script(pkg, phase, &e, hints));
                     break; // Don't run subsequent phases if one fails
                 }
