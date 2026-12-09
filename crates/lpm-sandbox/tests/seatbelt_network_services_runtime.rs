@@ -212,6 +212,13 @@ fn strict_mode_refuses_a_proxy_autoconfig_fetch_made_through_the_network_agent()
 }
 
 #[test]
+fn strict_mode_refuses_a_timestamp_request_made_through_securitys_bundled_service() {
+    assert_strict_mode_refuses("Security's timestamping service", |listener| {
+        probe("timestamp-service", listener)
+    });
+}
+
+#[test]
 fn strict_mode_refuses_an_ldap_connection_made_through_the_directory_service() {
     // `dscl` prints nothing a test can rely on, so a shell runs it and prints
     // the marker with its exit status; 126 or 127 would mean it never ran.

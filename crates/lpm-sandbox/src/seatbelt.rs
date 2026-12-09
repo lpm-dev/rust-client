@@ -131,8 +131,13 @@ pub(crate) fn render_profile_with_toolchain(
     }
 
     // The socket rules add about 400 bytes, plus each approved socket's path.
+    let network_services = if deny_outbound_network {
+        NETWORK_SERVICE_REFUSAL.len()
+    } else {
+        0
+    };
     let mut out = String::with_capacity(
-        6144 + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
+        6144 + network_services + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
     );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
@@ -546,12 +551,16 @@ macro_rules! strict_network_services {
 // outside its sandbox, so strict mode's network refusal has to name them.
 // The first two groups are the services Apple's own profiles grant only with
 // network access: `(system-network)` in system.sb and `(network-client)` in
-// appsandbox-common.sb. The rest fetch for a client although Apple doesn't
-// gate them that way. WebKit's networking runs in XPC services bundled in its
-// framework, which no global name covers. Without these, a strict script can't
-// evaluate certificate trust or query directory nodes; parsing certificates
-// and resolving users and groups still work. AVFoundation and launchd job
-// submission refuse a sandboxed client on their own.
+// appsandbox-common.sb, and Kerberos's credential manager, which
+// application.sb grants on the same terms. The rest fetch for a client
+// although Apple doesn't gate them that way. Every XPC service bundled in a
+// framework or app is refused too: no global name covers them, hundreds ship
+// with macOS, and some make requests for any caller without App Sandbox
+// entitlements (timestamping, ACME, printing, WebKit). Without these, a
+// strict script can't evaluate certificate trust, query directory nodes or
+// use a framework's XPC service; parsing certificates and resolving users and
+// groups still work. AVFoundation and launchd job submission refuse a
+// sandboxed client on their own.
 strict_network_services!(
     names: [
         "com.apple.AppSSO.service-xpc",
@@ -574,6 +583,8 @@ strict_network_services!(
         "com.apple.nesessionmanager.content-filter",
         "com.apple.networkserviceproxy.fetch-token",
         "com.apple.nsurlsessiond",
+        // application.sb grants this one only with a network entitlement:
+        "org.h5l.kcm",
         // Background transfers, directory nodes such as LDAP, certificate issuer
         // and revocation fetches, map searches and Safe Browsing lookups:
         "com.apple.nsurlsessiond-launchondemand",
@@ -583,7 +594,7 @@ strict_network_services!(
         "com.apple.geod",
         "com.apple.Safari.SafeBrowsing.Service",
     ],
-    xpc_service_prefixes: ["com.apple.WebKit."],
+    xpc_service_prefixes: [""],
 );
 
 /// The system services a script reaches over a Unix socket: name
@@ -1544,11 +1555,30 @@ pub(crate) fn render_logonly_profile(
     // The Unix-socket and network-service refusals are network
     // containment, not protections the log keeps, like the Keychain's: here
     // they report, as log-only does for every other network operation.
-    let body = body_after_deny
-        .replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1)
-        .replacen(NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT, 1);
-    out.push_str(&body);
+    push_with_reports(
+        &mut out,
+        body_after_deny,
+        [
+            (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
+            (NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT),
+        ],
+    );
     Ok(out)
+}
+
+/// Copies `body` into `out` in one pass, writing each refusal's report in
+/// place of its first occurrence.
+fn push_with_reports(out: &mut String, body: &str, swaps: [(&str, &str); 2]) {
+    let mut found =
+        swaps.map(|(refusal, report)| body.find(refusal).map(|at| (at, refusal.len(), report)));
+    found.sort_by_key(|swap| swap.map_or(usize::MAX, |(at, ..)| at));
+    let mut copied = 0;
+    for (at, len, report) in found.into_iter().flatten() {
+        out.push_str(&body[copied..at]);
+        out.push_str(report);
+        copied = at + len;
+    }
+    out.push_str(&body[copied..]);
 }
 
 #[cfg(test)]
@@ -2716,55 +2746,22 @@ mod tests {
         "local-name-regex",
     ];
 
-    /// What `(define (definition) …)` grants, read from `profiles` as
-    /// `(file, text)` pairs. Calls to other definitions in those profiles are
-    /// followed.
-    fn mach_names_in_definition(profiles: &[(&str, &str)], definition: &str) -> Granted {
-        fn texts(forms: &[Form]) -> Vec<&str> {
-            forms
-                .iter()
-                .filter_map(|form| match form {
-                    Form::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect()
-        }
-        fn walk<'a>(
-            forms: &'a [Form],
-            definitions: &std::collections::BTreeMap<&'a str, &'a [Form]>,
-            followed: &mut std::collections::BTreeSet<&'a str>,
-            granted: &mut Granted,
-        ) {
-            for form in forms {
-                let Form::List(items) = form else { continue };
-                match items.as_slice() {
-                    [Form::Symbol(head), rest @ ..] if head == "global-name" => {
-                        granted
-                            .names
-                            .extend(texts(rest).into_iter().map(str::to_owned));
-                    }
-                    [Form::Symbol(head), rest @ ..]
-                        if OTHER_MACH_FILTERS.contains(&head.as_str()) =>
-                    {
-                        granted
-                            .other
-                            .push(format!("({head} {})", texts(rest).join(" ")));
-                    }
-                    [Form::Symbol(call)] if definitions.contains_key(call.as_str()) => {
-                        if followed.insert(call.as_str()) {
-                            walk(definitions[call.as_str()], definitions, followed, granted);
-                        }
-                    }
-                    _ => walk(items, definitions, followed, granted),
-                }
-            }
-        }
-        let forms = profiles
+    /// The strings among `forms`.
+    fn texts(forms: &[Form]) -> Vec<&str> {
+        forms
             .iter()
-            .map(|(_, text)| read_forms(text))
-            .collect::<Vec<_>>();
+            .filter_map(|form| match form {
+                Form::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `(define (name) …)` among the top-level `forms`, by name; the
+    /// first definition of a name wins.
+    fn definitions_in(forms: &[Form]) -> std::collections::BTreeMap<&str, &[Form]> {
         let mut definitions = std::collections::BTreeMap::new();
-        for form in forms.iter().flatten() {
+        for form in forms {
             if let Form::List(items) = form
                 && let [Form::Symbol(define), Form::List(header), body @ ..] = items.as_slice()
                 && define == "define"
@@ -2773,13 +2770,97 @@ mod tests {
                 definitions.entry(name.as_str()).or_insert(body);
             }
         }
-        let Some(body) = definitions.get(definition).copied() else {
-            let files = profiles.iter().map(|(file, _)| *file).collect::<Vec<_>>();
-            panic!("{} doesn't define ({definition})", files.join(" or "));
-        };
-        let mut followed = std::collections::BTreeSet::from([definition]);
+        definitions
+    }
+
+    /// Adds what `forms` grant Mach lookups to, following calls to
+    /// `definitions`, each at most once.
+    fn walk<'a>(
+        forms: &'a [Form],
+        definitions: &std::collections::BTreeMap<&'a str, &'a [Form]>,
+        followed: &mut std::collections::BTreeSet<&'a str>,
+        granted: &mut Granted,
+    ) {
+        for form in forms {
+            let Form::List(items) = form else { continue };
+            match items.as_slice() {
+                [Form::Symbol(head), rest @ ..] if head == "global-name" => {
+                    granted
+                        .names
+                        .extend(texts(rest).into_iter().map(str::to_owned));
+                }
+                [Form::Symbol(head), rest @ ..] if OTHER_MACH_FILTERS.contains(&head.as_str()) => {
+                    granted
+                        .other
+                        .push(format!("({head} {})", texts(rest).join(" ")));
+                }
+                [Form::Symbol(call)] if definitions.contains_key(call.as_str()) => {
+                    if followed.insert(call.as_str()) {
+                        walk(definitions[call.as_str()], definitions, followed, granted);
+                    }
+                }
+                _ => walk(items, definitions, followed, granted),
+            }
+        }
+    }
+
+    /// What `(define (definition) …)` grants, read from `profiles` as
+    /// `(file, text)` pairs. Calls to other definitions in those profiles are
+    /// followed.
+    fn mach_names_in_definition(profiles: &[(&str, &str)], definition: &str) -> Granted {
+        mach_names_granted_with_network(profiles, &[definition], false)
+    }
+
+    /// Whether `form` mentions a network entitlement anywhere.
+    fn mentions_network_entitlement(form: &Form) -> bool {
+        match form {
+            Form::Text(text) => matches!(
+                text.as_str(),
+                "com.apple.security.network.client" | "com.apple.security.network.server"
+            ),
+            Form::List(items) => items.iter().any(mentions_network_entitlement),
+            Form::Symbol(_) => false,
+        }
+    }
+
+    /// What `profiles` grant Mach lookups to through the named
+    /// `definitions`, and, with `gated_forms`, through the bodies of
+    /// top-level `(when …)` forms whose condition is a network entitlement.
+    fn mach_names_granted_with_network(
+        profiles: &[(&str, &str)],
+        definitions: &[&str],
+        gated_forms: bool,
+    ) -> Granted {
+        let forms = profiles
+            .iter()
+            .flat_map(|(_, text)| read_forms(text))
+            .collect::<Vec<_>>();
+        let defined = definitions_in(&forms);
         let mut granted = Granted::default();
-        walk(body, &definitions, &mut followed, &mut granted);
+        for definition in definitions {
+            let Some(body) = defined.get(definition).copied() else {
+                let files = profiles.iter().map(|(file, _)| *file).collect::<Vec<_>>();
+                panic!("{} doesn't define ({definition})", files.join(" or "));
+            };
+            let mut followed = std::collections::BTreeSet::from([*definition]);
+            walk(body, &defined, &mut followed, &mut granted);
+        }
+        if gated_forms {
+            for form in &forms {
+                if let Form::List(items) = form
+                    && let [Form::Symbol(head), condition, body @ ..] = items.as_slice()
+                    && head == "when"
+                    && mentions_network_entitlement(condition)
+                {
+                    walk(
+                        body,
+                        &defined,
+                        &mut std::collections::BTreeSet::new(),
+                        &mut granted,
+                    );
+                }
+            }
+        }
         granted
     }
 
@@ -2838,6 +2919,21 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_reader_collects_forms_gated_on_a_network_entitlement() {
+        let profile = "(when (or (entitlement \"com.apple.security.network.client\") \
+                       (entitlement \"com.apple.security.network.server\")) \
+                       (allow mach-lookup (global-name \"gated\")))\n\
+                       (when (entitlement \"com.example.other\") (allow mach-lookup (global-name \"other\")))\n\
+                       (unless (entitlement \"com.apple.security.network.client\") \
+                       (deny mach-lookup (global-name \"refused\")))\n\
+                       (define (net) (allow mach-lookup (global-name \"a\")))";
+        assert_eq!(
+            mach_names_granted_with_network(&[("test.sb", profile)], &["net"], true),
+            granted(&["a", "gated"], &[])
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "test.sb doesn't define (net)")]
     fn the_profile_reader_names_the_file_and_definition_it_cannot_find() {
         mach_names_in_definition(&[("test.sb", "(define (other) (allow default))")], "net");
@@ -2849,20 +2945,25 @@ mod tests {
         let files = [
             "/System/Library/Sandbox/Profiles/system.sb",
             "/System/Library/Sandbox/Profiles/appsandbox-common.sb",
+            "/System/Library/Sandbox/Profiles/application.sb",
         ];
         let texts = files.map(|file| std::fs::read_to_string(file).expect("read Apple's profile"));
-        let profiles = [(files[0], texts[0].as_str()), (files[1], texts[1].as_str())];
-        let mut exact = std::collections::BTreeSet::new();
-        let mut other = Vec::new();
-        for definition in ["system-network", "network-client"] {
-            let granted = mach_names_in_definition(&profiles, definition);
-            exact.extend(granted.names);
-            other.extend(granted.other);
-        }
+        let profiles = [
+            (files[0], texts[0].as_str()),
+            (files[1], texts[1].as_str()),
+            (files[2], texts[2].as_str()),
+        ];
+        let granted =
+            mach_names_granted_with_network(&profiles, &["system-network", "network-client"], true);
         assert!(
-            other.is_empty(),
-            "this macOS grants Mach lookups only with network access through filters strict mode doesn't refuse by name: {other:?}"
+            granted.other.is_empty(),
+            "this macOS grants Mach lookups only with network access through filters strict mode doesn't refuse by name: {:?}",
+            granted.other
         );
+        let exact = granted
+            .names
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
         let listed = STRICT_NETWORK_SERVICES
             .iter()
             .filter(|name| !FETCHERS_APPLE_DOES_NOT_GATE.contains(name))
@@ -2881,16 +2982,18 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_refuses_webkits_bundled_networking_services() {
-        assert_eq!(STRICT_NETWORK_XPC_SERVICE_PREFIXES, ["com.apple.WebKit."]);
+    fn strict_mode_refuses_every_bundled_xpc_service() {
+        assert_eq!(STRICT_NETWORK_XPC_SERVICE_PREFIXES, [""]);
         let p = render_profile(&spec(), true).unwrap();
         let allow = p
             .find("(allow mach-lookup)\n")
             .expect("Mach lookups are allowed");
         let refusal = p
-            .find("  (xpc-service-name-prefix \"com.apple.WebKit.\")\n")
-            .expect("strict mode refuses WebKit's bundled services");
+            .find("  (xpc-service-name-prefix \"\")\n")
+            .expect("strict mode refuses bundled XPC services");
         assert!(refusal > allow, "{p}");
+        let default = render_profile(&spec(), false).unwrap();
+        assert!(!default.contains("xpc-service-name-prefix"), "{default}");
     }
 
     /// The services strict mode refuses although Apple's profiles don't gate

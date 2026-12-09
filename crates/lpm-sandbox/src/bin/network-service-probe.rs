@@ -11,14 +11,18 @@
 //!   nothing lingers.
 //! - `proxy-autoconfig <url>`: a proxy auto-configuration script fetched and
 //!   run by `cfnetworkagent` (`CFNetworkExecuteProxyAutoConfigurationURL`).
+//! - `timestamp-service <url>`: a timestamp request POSTed to `url` by
+//!   Security's bundled `XPCTimeStampingService`, which hands the reply back.
 //! - `webkit-xpc-service <name>`: loads WebKit and connects to one of the XPC
 //!   services bundled in it, then prints `xpc interrupted` when the service
 //!   answered and dropped the empty message, or `xpc invalid` when the
 //!   connection was refused.
 //!
-//! After making its request, a mode prints `network-service-probe:
-//! requested`, so a test can tell a refused request from a probe that never
-//! ran. Other platforms have no such services: the binary says so and exits 2.
+//! The fetching modes wait up to eight seconds and return as soon as the
+//! request finishes. After making its request, a mode prints
+//! `network-service-probe: requested`, so a test can tell a refused request
+//! from a probe that never ran. Other platforms have no such services: the
+//! binary says so and exits 2.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -38,13 +42,14 @@ fn main() {
         });
     let [mode, argument] = args.as_slice() else {
         eprintln!(
-            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|webkit-xpc-service> <argument>"
+            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service|webkit-xpc-service> <argument>"
         );
         std::process::exit(2);
     };
     match mode.as_str() {
         "background-download" => macos::background_download(argument),
         "proxy-autoconfig" => macos::proxy_autoconfig(argument),
+        "timestamp-service" => macos::timestamp_service(argument),
         "webkit-xpc-service" => macos::webkit_xpc_service(argument),
         other => {
             eprintln!("network-service-probe: unknown mode {other:?}");
@@ -61,7 +66,10 @@ mod macos {
     type Sel = *mut c_void;
     type CfRef = *const c_void;
 
-    const SECONDS: f64 = 3.0;
+    const FETCH_SECONDS: f64 = 8.0;
+    const XPC_ANSWER_SECONDS: f64 = 3.0;
+    /// `NSURLSessionTaskStateCompleted`.
+    const TASK_COMPLETED: isize = 3;
     const RESOURCE_TIMEOUT_SECONDS: f64 = 30.0;
     const CANCEL_DELIVERY_SECONDS: f64 = 1.0;
     const UTF8: u32 = 0x0800_0100;
@@ -98,6 +106,11 @@ mod macos {
     // object or class.
     unsafe fn send(receiver: Id, name: &str) -> Id {
         let send: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        unsafe { send(receiver, selector(name)) }
+    }
+    unsafe fn send_integer(receiver: Id, name: &str) -> isize {
+        let send: unsafe extern "C" fn(Id, Sel) -> isize =
             unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
         unsafe { send(receiver, selector(name)) }
     }
@@ -183,7 +196,13 @@ mod macos {
             let task = send_object(session, "downloadTaskWithURL:", url);
             send_void(task, "resume");
             requested();
-            run_for(SECONDS);
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs_f64(FETCH_SECONDS);
+            while send_integer(task, "state") != TASK_COMPLETED
+                && std::time::Instant::now() < deadline
+            {
+                run_for(0.05);
+            }
             send_void(session, "invalidateAndCancel");
             run_for(CANCEL_DELIVERY_SECONDS);
         }
@@ -245,6 +264,7 @@ mod macos {
                 CFStringCreateWithCString(std::ptr::null(), target.as_ptr(), UTF8),
                 std::ptr::null(),
             );
+            assert!(!target.is_null(), "the target URL doesn't parse");
             let run_loop = CFRunLoopGetCurrent();
             let mut context = StreamClientContext {
                 version: 0,
@@ -259,9 +279,10 @@ mod macos {
                 autoconfig_finished,
                 &mut context,
             );
+            assert!(!source.is_null(), "CFNetwork gave no run loop source");
             CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
             requested();
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, SECONDS, 0);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, FETCH_SECONDS, 0);
         }
     }
 
@@ -307,6 +328,21 @@ mod macos {
             count: usize,
         ) -> *mut c_void;
         fn xpc_connection_send_message(connection: *mut c_void, message: *mut c_void);
+        fn xpc_connection_send_message_with_reply_sync(
+            connection: *mut c_void,
+            message: *mut c_void,
+        ) -> *mut c_void;
+        fn xpc_dictionary_set_string(
+            dictionary: *mut c_void,
+            key: *const c_char,
+            value: *const c_char,
+        );
+        fn xpc_dictionary_set_data(
+            dictionary: *mut c_void,
+            key: *const c_char,
+            bytes: *const c_void,
+            length: usize,
+        );
     }
 
     unsafe extern "C" fn on_xpc_event(_block: *mut HandlerBlock, event: *mut c_void) {
@@ -326,17 +362,18 @@ mod macos {
         );
     }
 
-    pub(super) fn webkit_xpc_service(name: &str) {
+    /// Connects to the XPC service `name`, bundled in the framework at
+    /// `framework`, which has to be loaded for the name to resolve.
+    fn connect(framework: &std::ffi::CStr, name: &str) -> *mut c_void {
         let name = CString::new(name).expect("service names have no NUL");
         // SAFETY: plain libSystem and libxpc calls with NUL-terminated
         // strings. The handler is a global block that captures nothing and is
         // leaked, so it outlives the connection; it only stores an atomic.
         unsafe {
-            let webkit = dlopen(
-                c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(),
-                RTLD_NOW,
+            assert!(
+                !dlopen(framework.as_ptr(), RTLD_NOW).is_null(),
+                "{framework:?} didn't load"
             );
-            assert!(!webkit.is_null(), "WebKit didn't load");
             let connection = xpc_connection_create(name.as_ptr(), std::ptr::null_mut());
             let handler = Box::leak(Box::new(HandlerBlock {
                 isa: &raw const _NSConcreteGlobalBlock,
@@ -347,13 +384,53 @@ mod macos {
             }));
             xpc_connection_set_event_handler(connection, std::ptr::from_mut(handler).cast());
             xpc_connection_resume(connection);
+            connection
+        }
+    }
+
+    pub(super) fn timestamp_service(url: &str) {
+        let url = CString::new(url).expect("the URL has no NUL");
+        let connection = connect(
+            c"/System/Library/Frameworks/Security.framework/Security",
+            "com.apple.security.XPCTimeStampingService",
+        );
+        let request = b"network-service-probe";
+        // SAFETY: libxpc calls on a dictionary this function creates, with
+        // NUL-terminated keys and values and a byte slice that outlives the
+        // call; the reply is only compared, never dereferenced.
+        unsafe {
+            let message = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
+            xpc_dictionary_set_string(message, c"operation".as_ptr(), c"TimeStampRequest".as_ptr());
+            xpc_dictionary_set_string(message, c"ServerURL".as_ptr(), url.as_ptr());
+            xpc_dictionary_set_data(
+                message,
+                c"TimeStampRequest".as_ptr(),
+                request.as_ptr().cast(),
+                request.len(),
+            );
+            requested();
+            let reply = xpc_connection_send_message_with_reply_sync(connection, message);
+            let refused =
+                std::ptr::eq(reply.cast_const(), &raw const _xpc_error_connection_invalid);
+            println!(
+                "network-service-probe: xpc {}",
+                if refused { "invalid" } else { "replied" }
+            );
+        }
+    }
+
+    pub(super) fn webkit_xpc_service(name: &str) {
+        let connection = connect(c"/System/Library/Frameworks/WebKit.framework/WebKit", name);
+        // SAFETY: an empty dictionary sent on the connection `connect` made.
+        unsafe {
             xpc_connection_send_message(
                 connection,
                 xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0),
             );
         }
         requested();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(SECONDS);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs_f64(XPC_ANSWER_SECONDS);
         while XPC_OUTCOME.load(std::sync::atomic::Ordering::SeqCst) == 0
             && std::time::Instant::now() < deadline
         {
