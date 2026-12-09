@@ -1666,7 +1666,7 @@ pub(crate) fn render_logonly_profile(
 /// operations they cover, the LATER rule wins — those are silent
 /// allows, identical to Enforce mode. Operations NOT covered by the
 /// Enforce rules fall through to the opening `(allow (with report)
-/// default)` and get logged via `sandboxd` while still being
+/// default)` and are reported to the unified log while still being
 /// permitted.
 ///
 /// This is the pattern Apple's own internal profiles
