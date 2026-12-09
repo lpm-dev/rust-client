@@ -231,6 +231,33 @@ fn strict_mode_refuses_an_ldap_connection_made_through_the_directory_service() {
 }
 
 #[test]
+fn strict_mode_refuses_webkits_bundled_networking_service() {
+    // Allowed, the connection stays up or is interrupted; only a refused one
+    // is invalid.
+    let args = [
+        "webkit-xpc-service".to_owned(),
+        "com.apple.WebKit.Networking".to_owned(),
+    ];
+    let invalid = "network-service-probe: xpc invalid";
+    for (mode, deny_outbound_network, refused) in [
+        (SandboxMode::Disabled, false, false),
+        (SandboxMode::Enforce, false, false),
+        (SandboxMode::Enforce, true, true),
+    ] {
+        let ran = run(mode, deny_outbound_network, PROBE, &args);
+        assert!(
+            ran.completed(),
+            "{mode:?}: the probe never connected: {ran}"
+        );
+        assert_eq!(
+            ran.stdout.contains(invalid),
+            refused,
+            "{mode:?} with deny_outbound_network={deny_outbound_network}: {ran}"
+        );
+    }
+}
+
+#[test]
 fn strict_mode_still_resolves_users_and_groups() {
     let strict = run(SandboxMode::Enforce, true, "/usr/bin/id", &[]);
     let unsandboxed = std::process::Command::new("/usr/bin/id")
