@@ -12,8 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use support::assertions::parse_json_output;
 use support::mock_registry::{
-    MOCK_TARBALL_UPLOAD_PREFIX, MockRegistry, compute_integrity, lpm_publish_request,
-    lpm_published_tarball, make_tarball_from_pkg_json,
+    MOCK_TARBALL_UPLOAD_PREFIX, MockRegistry, lpm_publish_request, lpm_published_tarball,
 };
 use support::{TempProject, lpm, lpm_spawnable_with_registry, lpm_with_registry};
 use wiremock::matchers::{header, method, path, path_regex, query_param};
@@ -1822,7 +1821,7 @@ async fn publish_npm_dry_run_checks_the_remote_version_without_uploading() {
 #[tokio::test]
 async fn publish_lifecycle_scripts_run_the_projects_installed_tools() {
     let mock = MockRegistry::start().await;
-    let tarball = make_tarball_from_pkg_json(
+    mock.with_manifest_package(
         serde_json::json!({
             "name": "publish-tool",
             "version": "1.0.0",
@@ -1833,25 +1832,7 @@ async fn publish_lifecycle_scripts_run_the_projects_installed_tools() {
             b"#!/usr/bin/env node\nrequire('fs').writeFileSync('tool.log', 'tool ran');\n"
                 as &[u8],
         )],
-    );
-    mock.with_package("publish-tool", "1.0.0", &tarball).await;
-    mock.with_batch_metadata(vec![serde_json::json!({
-        "name": "publish-tool",
-        "dist-tags": { "latest": "1.0.0" },
-        "versions": {
-            "1.0.0": {
-                "name": "publish-tool",
-                "version": "1.0.0",
-                "bin": { "publish-tool": "./cli.js" },
-                "dist": {
-                    "tarball": format!("{}/tarballs/publish-tool/-/publish-tool-1.0.0.tgz", mock.url()),
-                    "integrity": compute_integrity(&tarball),
-                },
-                "dependencies": {}
-            }
-        },
-        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
-    })])
+    )
     .await;
     let project = TempProject::empty(
         &serde_json::json!({
@@ -1969,8 +1950,8 @@ async fn publish_lifecycle_scripts_cannot_read_above_the_project() {
 /// A workspace member's publish lifecycle scripts read what the member is
 /// built from: the workspace root's manifest and configuration, the
 /// dependencies and tools the root installs, and the members it depends on,
-/// with theirs, wherever the member's dependency slot links them. Those
-/// members' secret files, and the rest of the workspace, stay out of reach.
+/// with theirs, wherever the member's dependency slot links them. The rest
+/// of the workspace stays out of reach.
 #[cfg(unix)]
 #[tokio::test]
 async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_member_builds_from() {
@@ -2019,9 +2000,6 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
         "packages/shared/index.js",
         "module.exports = require('member-dep');\n",
     );
-    // Linux masks a secret file with an empty one; macOS and Windows refuse
-    // it. Either way the script never sees the value.
-    workspace.write_file("packages/shared/.env", "SHARED_TOKEN=not-for-lib\n");
     workspace.write_file(
         "packages/published/package.json",
         &serde_json::json!({
@@ -2074,10 +2052,6 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
          attempt('root tool by name', () => execSync('root-bin', { stdio: 'ignore' }));\n\
          attempt('linked member', () => require('shared-member'));\n\
          attempt('published member', () => require('published-member'));\n\
-         attempt('linked member secret', () => {\n\
-           const secret = fs.readFileSync(require.resolve('shared-member').replace(/index\\.js$/, '.env'), 'utf8');\n\
-           if (!secret.includes('SHARED_TOKEN')) throw new Error('masked');\n\
-         });\n\
          attempt('root notes', () => fs.readFileSync('../../notes.txt'));\n\
          attempt('unlinked member', () => fs.readFileSync('../unrelated/notes.txt'));\n\
          attempt('stray link', () => fs.readFileSync('node_modules/stray-link/notes.txt'));\n",
@@ -2148,7 +2122,6 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
              read root tool by name\n\
              read linked member\n\
              read published member\n\
-             refused linked member secret\n\
              refused root notes\n\
              refused unlinked member\n\
              refused stray link\n",
@@ -2156,6 +2129,91 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+}
+
+/// The secret files of a member a workspace member depends on never reach
+/// its publish scripts, whether that member is copied into LPM's store,
+/// `.env` included, or linked to its source. macOS refuses the read; Linux
+/// masks the file with an empty one, or refuses to start the script where
+/// it can't.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_lifecycle_scripts_in_a_workspace_member_never_see_a_dependency_members_secrets() {
+    let mock = MockRegistry::start().await;
+    let workspace = TempProject::empty(
+        r#"{"name":"publish-workspace","private":true,"workspaces":["packages/*"]}"#,
+    );
+    workspace.write_file(
+        "packages/shared/package.json",
+        r#"{"name":"shared-member","version":"1.0.0","main":"index.js"}"#,
+    );
+    workspace.write_file("packages/shared/index.js", "module.exports = 'shared';\n");
+    workspace.write_file("packages/shared/.env", "SHARED_TOKEN=not-for-lib\n");
+    workspace.write_file(
+        "packages/lib/package.json",
+        &serde_json::json!({
+            "name": "lib-member",
+            "version": "1.0.0",
+            "main": "index.js",
+            "license": "MIT",
+            "dependencies": {"shared-member": "workspace:*"},
+            "scripts": {"prepack": "node read.js"}
+        })
+        .to_string(),
+    );
+    workspace.write_file("packages/lib/index.js", "module.exports = {};\n");
+    workspace.write_file(
+        "packages/lib/read.js",
+        "const fs = require('fs');\n\
+         let seen = 'refused';\n\
+         try {\n\
+           const secret = fs.readFileSync(require.resolve('shared-member').replace(/index\\.js$/, '.env'), 'utf8');\n\
+           if (secret.includes('SHARED_TOKEN')) seen = 'read';\n\
+         } catch (error) {}\n\
+         fs.writeFileSync('secret.log', seen + '\\n');\n",
+    );
+    let install = lpm_with_registry(&workspace, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("install the workspace");
+    assert!(install.status.success(), "{install:?}");
+
+    let member_link = workspace
+        .path()
+        .join("packages/lib/node_modules/shared-member");
+    for layout in ["copied member", "member linked to source"] {
+        if layout == "member linked to source" {
+            std::fs::remove_file(&member_link).unwrap();
+            std::os::unix::fs::symlink("../../shared", &member_link).unwrap();
+        }
+        let secret_log = workspace.path().join("packages/lib/secret.log");
+        let _ = std::fs::remove_file(&secret_log);
+        let output = lpm_with_registry(&workspace, &mock.url())
+            .current_dir(workspace.path().join("packages/lib"))
+            .args([
+                "publish",
+                "--dry-run",
+                "--yes",
+                "--token",
+                "test-token-123",
+                "--npm",
+            ])
+            .output()
+            .expect("publish the member");
+
+        let seen = std::fs::read_to_string(&secret_log).ok();
+        if cfg!(target_os = "linux") && seen.is_none() {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(concat!(
+                    "failed to spawn: failed to spawn sandboxed child: ",
+                    "lpm-sandbox spawn failed: Operation not permitted (os error 1)",
+                )),
+                "{layout}: Linux may skip the script only when the sandbox can't mask: {output:?}",
+            );
+            continue;
+        }
+        assert_eq!(seen.as_deref(), Some("refused\n"), "{layout}: {output:?}");
     }
 }
 
