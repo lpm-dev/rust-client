@@ -1567,18 +1567,22 @@ pub(crate) fn render_logonly_profile(
 }
 
 /// Copies `body` into `out` in one pass, writing each refusal's report in
-/// place of its first occurrence.
+/// place of every occurrence of that refusal.
 fn push_with_reports(out: &mut String, body: &str, swaps: [(&str, &str); 2]) {
-    let mut found =
-        swaps.map(|(refusal, report)| body.find(refusal).map(|at| (at, refusal.len(), report)));
-    found.sort_by_key(|swap| swap.map_or(usize::MAX, |(at, ..)| at));
-    let mut copied = 0;
-    for (at, len, report) in found.into_iter().flatten() {
-        out.push_str(&body[copied..at]);
+    let mut rest = body;
+    loop {
+        let next = swaps
+            .iter()
+            .filter_map(|(refusal, report)| {
+                rest.find(refusal).map(|at| (at, refusal.len(), *report))
+            })
+            .min_by_key(|(at, ..)| *at);
+        let Some((at, len, report)) = next else { break };
+        out.push_str(&rest[..at]);
         out.push_str(report);
-        copied = at + len;
+        rest = &rest[at + len..];
     }
-    out.push_str(&body[copied..]);
+    out.push_str(rest);
 }
 
 #[cfg(test)]
@@ -2734,134 +2738,248 @@ mod tests {
         other: Vec<String>,
     }
 
-    /// The Mach filters other than an exact global name.
-    const OTHER_MACH_FILTERS: [&str; 8] = [
-        "global-name-prefix",
-        "global-name-regex",
-        "xpc-service-name",
-        "xpc-service-name-prefix",
-        "xpc-service-name-regex",
-        "local-name",
-        "local-name-prefix",
-        "local-name-regex",
-    ];
-
-    /// The strings among `forms`.
-    fn texts(forms: &[Form]) -> Vec<&str> {
-        forms
-            .iter()
-            .filter_map(|form| match form {
-                Form::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect()
+    /// `form` written back as SBPL, for messages.
+    fn render(form: &Form) -> String {
+        match form {
+            Form::List(items) => format!(
+                "({})",
+                items.iter().map(render).collect::<Vec<_>>().join(" ")
+            ),
+            Form::Text(text) => format!("{text:?}"),
+            Form::Symbol(symbol) => symbol.clone(),
+        }
     }
 
-    /// Every `(define (name) …)` among the top-level `forms`, by name; the
-    /// first definition of a name wins.
-    fn definitions_in(forms: &[Form]) -> std::collections::BTreeMap<&str, &[Form]> {
+    /// Every `(define (name) …)` among the top-level `forms`, by name, with
+    /// its parameters. A name defined twice fails, since the reader can't
+    /// tell which body Seatbelt would use.
+    fn definitions_in<'a>(
+        forms: &'a [Form],
+        files: &str,
+    ) -> std::collections::BTreeMap<&'a str, (usize, &'a [Form])> {
         let mut definitions = std::collections::BTreeMap::new();
         for form in forms {
             if let Form::List(items) = form
                 && let [Form::Symbol(define), Form::List(header), body @ ..] = items.as_slice()
                 && define == "define"
-                && let [Form::Symbol(name)] = header.as_slice()
+                && let [Form::Symbol(name), parameters @ ..] = header.as_slice()
             {
-                definitions.entry(name.as_str()).or_insert(body);
+                assert!(
+                    definitions
+                        .insert(name.as_str(), (parameters.len(), body))
+                        .is_none(),
+                    "{files} define ({name}) twice"
+                );
             }
         }
         definitions
     }
 
-    /// Adds what `forms` grant Mach lookups to, following calls to
-    /// `definitions`, each at most once.
-    fn walk<'a>(
-        forms: &'a [Form],
-        definitions: &std::collections::BTreeMap<&'a str, &'a [Form]>,
-        followed: &mut std::collections::BTreeSet<&'a str>,
-        granted: &mut Granted,
-    ) {
-        for form in forms {
-            let Form::List(items) = form else { continue };
-            match items.as_slice() {
-                [Form::Symbol(head), rest @ ..] if head == "global-name" => {
-                    granted
-                        .names
-                        .extend(texts(rest).into_iter().map(str::to_owned));
+    /// Whether a condition grants with network access (`Some(true)`), only
+    /// without it (`Some(false)`), or doesn't involve it (`None`). A condition
+    /// that names network entitlements both ways is unsupported.
+    fn network_polarity(condition: &Form) -> Result<Option<bool>, String> {
+        match condition {
+            Form::List(items) => match items.as_slice() {
+                [Form::Symbol(head), Form::Text(name)]
+                    if head == "entitlement"
+                        && matches!(
+                            name.as_str(),
+                            "com.apple.security.network.client"
+                                | "com.apple.security.network.server"
+                        ) =>
+                {
+                    Ok(Some(true))
                 }
-                [Form::Symbol(head), rest @ ..] if OTHER_MACH_FILTERS.contains(&head.as_str()) => {
-                    granted
-                        .other
-                        .push(format!("({head} {})", texts(rest).join(" ")));
+                [Form::Symbol(head), inner] if head == "not" || head == "require-not" => {
+                    Ok(network_polarity(inner)?.map(|polarity| !polarity))
                 }
-                [Form::Symbol(call)] if definitions.contains_key(call.as_str()) => {
-                    if followed.insert(call.as_str()) {
-                        walk(definitions[call.as_str()], definitions, followed, granted);
+                items => {
+                    let mut found = None;
+                    for item in items {
+                        match (found, network_polarity(item)?) {
+                            (_, None) => {}
+                            (None, polarity) => found = polarity,
+                            (Some(a), Some(b)) if a == b => {}
+                            _ => {
+                                return Err(format!(
+                                    "a mixed network condition: {}",
+                                    render(condition)
+                                ));
+                            }
+                        }
+                    }
+                    Ok(found)
+                }
+            },
+            _ => Ok(None),
+        }
+    }
+
+    struct Reader<'a> {
+        definitions: std::collections::BTreeMap<&'a str, (usize, &'a [Form])>,
+        granted: Granted,
+    }
+
+    impl<'a> Reader<'a> {
+        /// Collects what `forms` grant Mach lookups to, as granted under
+        /// network access: exact names on `allow mach-lookup` rules, following
+        /// calls, each definition at most once per path.
+        fn collect(&mut self, forms: &'a [Form], followed: &mut Vec<&'a str>) {
+            for form in forms {
+                let Form::List(items) = form else { continue };
+                match items.as_slice() {
+                    [Form::Symbol(action), rest @ ..] if action == "allow" => {
+                        let operations = rest
+                            .iter()
+                            .take_while(|item| matches!(item, Form::Symbol(_)))
+                            .collect::<Vec<_>>();
+                        if !operations
+                            .iter()
+                            .any(|operation| matches!(operation, Form::Symbol(op) if op.starts_with("mach-lookup") || op == "mach*" || op == "default"))
+                        {
+                            continue;
+                        }
+                        let filters = &rest[operations.len()..];
+                        if filters.is_empty() {
+                            self.granted
+                                .other
+                                .push(format!("{} with no filter", render(form)));
+                        }
+                        for filter in filters {
+                            match filter {
+                                Form::List(parts)
+                                    if matches!(parts.first(), Some(Form::Symbol(head)) if head == "global-name")
+                                        && parts.len() > 1
+                                        && parts[1..]
+                                            .iter()
+                                            .all(|part| matches!(part, Form::Text(_))) =>
+                                {
+                                    self.granted.names.extend(parts[1..].iter().filter_map(
+                                        |part| match part {
+                                            Form::Text(name) => Some(name.clone()),
+                                            _ => None,
+                                        },
+                                    ));
+                                }
+                                filter => self.granted.other.push(render(filter)),
+                            }
+                        }
+                    }
+                    [Form::Symbol(head), condition, body @ ..]
+                        if head == "when" || head == "unless" =>
+                    {
+                        match network_polarity(condition) {
+                            Err(reason) => self.granted.other.push(reason),
+                            Ok(polarity) => {
+                                let grants = polarity.is_none_or(|p| p == (head == "when"));
+                                if grants {
+                                    self.collect(body, followed);
+                                }
+                            }
+                        }
+                    }
+                    [Form::Symbol(head), condition, branches @ ..] if head == "if" => {
+                        match network_polarity(condition) {
+                            Err(reason) => self.granted.other.push(reason),
+                            Ok(None) => self.collect(branches, followed),
+                            Ok(Some(polarity)) => {
+                                let branch = usize::from(!polarity);
+                                self.collect(
+                                    &branches[branch.min(branches.len())
+                                        ..(branch + 1).min(branches.len())],
+                                    followed,
+                                );
+                            }
+                        }
+                    }
+                    [Form::Symbol(call), arguments @ ..]
+                        if self.definitions.contains_key(call.as_str()) =>
+                    {
+                        let (parameters, body) = self.definitions[call.as_str()];
+                        if parameters > 0 || !arguments.is_empty() {
+                            self.granted.other.push(format!(
+                                "{} calls a definition with arguments",
+                                render(form)
+                            ));
+                        } else if !followed.contains(&call.as_str()) {
+                            followed.push(call.as_str());
+                            self.collect(body, followed);
+                            followed.pop();
+                        }
+                    }
+                    _ => self.collect(items, followed),
+                }
+            }
+        }
+
+        /// Collects the bodies of conditions anywhere in `forms` that grant
+        /// only with network access.
+        fn scan(&mut self, forms: &'a [Form]) {
+            for form in forms {
+                let Form::List(items) = form else { continue };
+                if let [Form::Symbol(head), condition, rest @ ..] = items.as_slice()
+                    && matches!(head.as_str(), "when" | "unless" | "if")
+                {
+                    match network_polarity(condition) {
+                        Err(reason) => self.granted.other.push(reason),
+                        Ok(Some(polarity)) => {
+                            let gated: &'a [Form] = match head.as_str() {
+                                "when" if polarity => rest,
+                                "unless" if !polarity => rest,
+                                "if" => {
+                                    let branch = usize::from(!polarity);
+                                    &rest[branch.min(rest.len())..(branch + 1).min(rest.len())]
+                                }
+                                _ => &[],
+                            };
+                            self.collect(gated, &mut Vec::new());
+                            continue;
+                        }
+                        Ok(None) => {}
                     }
                 }
-                _ => walk(items, definitions, followed, granted),
+                self.scan(items);
             }
         }
     }
 
-    /// What `(define (definition) …)` grants, read from `profiles` as
-    /// `(file, text)` pairs. Calls to other definitions in those profiles are
-    /// followed.
-    fn mach_names_in_definition(profiles: &[(&str, &str)], definition: &str) -> Granted {
-        mach_names_granted_with_network(profiles, &[definition], false)
-    }
-
-    /// Whether `form` mentions a network entitlement anywhere.
-    fn mentions_network_entitlement(form: &Form) -> bool {
-        match form {
-            Form::Text(text) => matches!(
-                text.as_str(),
-                "com.apple.security.network.client" | "com.apple.security.network.server"
-            ),
-            Form::List(items) => items.iter().any(mentions_network_entitlement),
-            Form::Symbol(_) => false,
-        }
-    }
-
-    /// What `profiles` grant Mach lookups to through the named
-    /// `definitions`, and, with `gated_forms`, through the bodies of
-    /// top-level `(when …)` forms whose condition is a network entitlement.
+    /// What `profiles`, as `(file, text)` pairs, grant Mach lookups to only
+    /// with network access: through the named `definitions`, and, with
+    /// `everywhere`, through every condition on a network entitlement.
     fn mach_names_granted_with_network(
         profiles: &[(&str, &str)],
         definitions: &[&str],
-        gated_forms: bool,
+        everywhere: bool,
     ) -> Granted {
+        let files = profiles
+            .iter()
+            .map(|(file, _)| *file)
+            .collect::<Vec<_>>()
+            .join(" or ");
         let forms = profiles
             .iter()
             .flat_map(|(_, text)| read_forms(text))
             .collect::<Vec<_>>();
-        let defined = definitions_in(&forms);
-        let mut granted = Granted::default();
+        let mut reader = Reader {
+            definitions: definitions_in(&forms, &files),
+            granted: Granted::default(),
+        };
         for definition in definitions {
-            let Some(body) = defined.get(definition).copied() else {
-                let files = profiles.iter().map(|(file, _)| *file).collect::<Vec<_>>();
-                panic!("{} doesn't define ({definition})", files.join(" or "));
+            let Some((_, body)) = reader.definitions.get(definition).copied() else {
+                panic!("{files} doesn't define ({definition})");
             };
-            let mut followed = std::collections::BTreeSet::from([*definition]);
-            walk(body, &defined, &mut followed, &mut granted);
+            reader.collect(body, &mut vec![*definition]);
         }
-        if gated_forms {
-            for form in &forms {
-                if let Form::List(items) = form
-                    && let [Form::Symbol(head), condition, body @ ..] = items.as_slice()
-                    && head == "when"
-                    && mentions_network_entitlement(condition)
-                {
-                    walk(
-                        body,
-                        &defined,
-                        &mut std::collections::BTreeSet::new(),
-                        &mut granted,
-                    );
-                }
-            }
+        if everywhere {
+            reader.scan(&forms);
         }
-        granted
+        reader.granted
+    }
+
+    /// What `(define (definition) …)` grants, read from `profiles`.
+    fn mach_names_in_definition(profiles: &[(&str, &str)], definition: &str) -> Granted {
+        mach_names_granted_with_network(profiles, &[definition], false)
     }
 
     fn granted(names: &[&str], other: &[&str]) -> Granted {
@@ -2901,8 +3019,8 @@ mod tests {
             granted(
                 &["x"],
                 &[
-                    "(global-name-prefix com.example.)",
-                    "(xpc-service-name com.example.service)"
+                    "(global-name-prefix \"com.example.\")",
+                    "(xpc-service-name \"com.example.service\")"
                 ]
             )
         );
@@ -2930,6 +3048,91 @@ mod tests {
         assert_eq!(
             mach_names_granted_with_network(&[("test.sb", profile)], &["net"], true),
             granted(&["a", "gated"], &[])
+        );
+    }
+
+    fn sorted(mut granted: Granted) -> Granted {
+        granted.names.sort();
+        granted.other.sort();
+        granted
+    }
+
+    #[test]
+    fn the_profile_reader_takes_only_exact_names_on_mach_lookup_allows() {
+        let profile = "(define (net)\n\
+                       (allow mach-lookup (require-not (global-name \"inverted\")))\n\
+                       (allow mach-lookup)\n\
+                       (deny mach-lookup (global-name \"denied\"))\n\
+                       (allow mach-register (global-name \"registered\"))\n\
+                       (allow mach-lookup (global-name \"kept\")))";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(
+                &["kept"],
+                &[
+                    "(require-not (global-name \"inverted\"))",
+                    "(allow mach-lookup) with no filter"
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_follows_network_conditions_wherever_they_appear() {
+        let profile = "(define (helper) (when (entitlement \"com.apple.security.network.client\") \
+                       (allow mach-lookup (global-name \"in-helper\"))))\n\
+                       (helper)\n\
+                       (if (entitlement \"com.apple.security.network.server\") \
+                       (allow mach-lookup (global-name \"then\")) (allow mach-lookup (global-name \"else\")))\n\
+                       (when (not (entitlement \"com.apple.security.network.client\")) \
+                       (allow mach-lookup (global-name \"offline\")))\n\
+                       (unless (entitlement \"com.apple.security.network.client\") \
+                       (allow mach-lookup (global-name \"also-offline\")))";
+        assert_eq!(
+            sorted(mach_names_granted_with_network(
+                &[("test.sb", profile)],
+                &[],
+                true
+            )),
+            granted(&["in-helper", "then"], &[])
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_reports_what_it_cannot_follow() {
+        let profile = "(define (service name) (allow mach-lookup (global-name name)))\n\
+                       (when (entitlement \"com.apple.security.network.client\") (service \"x\"))\n\
+                       (when (or (entitlement \"com.apple.security.network.client\") \
+                       (not (entitlement \"com.apple.security.network.server\"))) \
+                       (allow mach-lookup (global-name \"mixed\")))";
+        let granted = mach_names_granted_with_network(&[("test.sb", profile)], &[], true);
+        assert!(granted.names.is_empty(), "{granted:?}");
+        assert_eq!(granted.other.len(), 2, "{granted:?}");
+        assert!(
+            granted.other[0].contains("calls a definition with arguments"),
+            "{granted:?}"
+        );
+        assert!(
+            granted.other[1].starts_with("a mixed network condition"),
+            "{granted:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "one.sb or two.sb define (net) twice")]
+    fn the_profile_reader_refuses_a_definition_given_twice() {
+        mach_names_in_definition(
+            &[
+                (
+                    "one.sb",
+                    "(define (net) (allow mach-lookup (global-name \"a\")))",
+                ),
+                (
+                    "two.sb",
+                    "(define (net) (allow mach-lookup (global-name \"b\")))",
+                ),
+            ],
+            "net",
         );
     }
 
@@ -2978,6 +3181,28 @@ mod tests {
         assert!(
             gone.is_empty(),
             "this macOS no longer grants these listed services only with network access; check where they went before dropping them: {gone:?}"
+        );
+    }
+
+    #[test]
+    fn log_only_reports_every_network_refusal_wherever_it_appears() {
+        let body = format!(
+            "a\n{NETWORK_SERVICE_REFUSAL}b\n{UNIX_SOCKET_REFUSAL}c\n{NETWORK_SERVICE_REFUSAL}d\n"
+        );
+        let mut out = String::new();
+        push_with_reports(
+            &mut out,
+            &body,
+            [
+                (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
+                (NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT),
+            ],
+        );
+        assert_eq!(
+            out,
+            format!(
+                "a\n{NETWORK_SERVICE_REPORT}b\n{UNIX_SOCKET_REPORT}c\n{NETWORK_SERVICE_REPORT}d\n"
+            )
         );
     }
 

@@ -167,14 +167,21 @@ fn run(mode: SandboxMode, deny_outbound_network: bool, program: &str, args: &[St
 /// strict mode, and that both runs made the request. `request` gets the
 /// listener and returns the program and its arguments; the program prints
 /// [`REQUESTED`] once it has asked the service, and exits successfully.
-fn assert_strict_mode_refuses(service: &str, request: impl Fn(&Listener) -> (String, Vec<String>)) {
+/// Returns the control's and the strict run's output, for checks of their own.
+fn assert_strict_mode_refuses(
+    service: &str,
+    request: impl Fn(&Listener) -> (String, Vec<String>),
+) -> (Ran, Ran) {
     let control = Listener::start();
     let (program, args) = request(&control);
-    let ran = run(SandboxMode::Disabled, false, &program, &args);
-    assert!(ran.completed(), "control: {service} wasn't asked: {ran}");
+    let control_ran = run(SandboxMode::Disabled, false, &program, &args);
+    assert!(
+        control_ran.completed(),
+        "control: {service} wasn't asked: {control_ran}"
+    );
     assert!(
         control.connections_after(1, Duration::from_secs(10)) >= 1,
-        "control: {service} never reached port {} without the sandbox: {ran}",
+        "control: {service} never reached port {} without the sandbox: {control_ran}",
         control.port
     );
 
@@ -191,6 +198,7 @@ fn assert_strict_mode_refuses(service: &str, request: impl Fn(&Listener) -> (Str
         "a strict-mode script reached port {} through {service}: {ran}",
         strict.port
     );
+    (control_ran, ran)
 }
 
 fn probe(mode: &str, listener: &Listener) -> (String, Vec<String>) {
@@ -213,9 +221,20 @@ fn strict_mode_refuses_a_proxy_autoconfig_fetch_made_through_the_network_agent()
 
 #[test]
 fn strict_mode_refuses_a_timestamp_request_made_through_securitys_bundled_service() {
-    assert_strict_mode_refuses("Security's timestamping service", |listener| {
-        probe("timestamp-service", listener)
-    });
+    let (control, strict) =
+        assert_strict_mode_refuses("Security's timestamping service", |listener| {
+            probe("timestamp-service", listener)
+        });
+    assert!(
+        control
+            .stdout
+            .contains("network-service-probe: xpc replied"),
+        "control: the service never replied: {control}"
+    );
+    assert!(
+        strict.stdout.contains("network-service-probe: xpc invalid"),
+        "strict mode didn't refuse the connection itself: {strict}"
+    );
 }
 
 #[test]
@@ -235,33 +254,6 @@ fn strict_mode_refuses_an_ldap_connection_made_through_the_directory_service() {
             ],
         )
     });
-}
-
-#[test]
-fn strict_mode_refuses_webkits_bundled_networking_service() {
-    // Allowed, the connection stays up or is interrupted; only a refused one
-    // is invalid.
-    let args = [
-        "webkit-xpc-service".to_owned(),
-        "com.apple.WebKit.Networking".to_owned(),
-    ];
-    let invalid = "network-service-probe: xpc invalid";
-    for (mode, deny_outbound_network, refused) in [
-        (SandboxMode::Disabled, false, false),
-        (SandboxMode::Enforce, false, false),
-        (SandboxMode::Enforce, true, true),
-    ] {
-        let ran = run(mode, deny_outbound_network, PROBE, &args);
-        assert!(
-            ran.completed(),
-            "{mode:?}: the probe never connected: {ran}"
-        );
-        assert_eq!(
-            ran.stdout.contains(invalid),
-            refused,
-            "{mode:?} with deny_outbound_network={deny_outbound_network}: {ran}"
-        );
-    }
 }
 
 #[test]
@@ -343,6 +335,11 @@ fn the_probe_cancels_its_background_transfer_before_it_exits() {
         &["background-download".to_owned(), url],
     );
     assert!(ran.completed(), "the probe never asked: {ran}");
+    assert!(
+        ran.stdout
+            .contains("network-service-probe: transfer running at cancel"),
+        "the transfer ended before the probe cancelled it, so the test can't tell a cancel: {ran}"
+    );
     let accepted = listener.accepted.load(Ordering::SeqCst);
     assert!(
         accepted >= 1,

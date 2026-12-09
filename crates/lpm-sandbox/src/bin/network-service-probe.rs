@@ -13,13 +13,12 @@
 //!   run by `cfnetworkagent` (`CFNetworkExecuteProxyAutoConfigurationURL`).
 //! - `timestamp-service <url>`: a timestamp request POSTed to `url` by
 //!   Security's bundled `XPCTimeStampingService`, which hands the reply back.
-//! - `webkit-xpc-service <name>`: loads WebKit and connects to one of the XPC
-//!   services bundled in it, then prints `xpc interrupted` when the service
-//!   answered and dropped the empty message, or `xpc invalid` when the
-//!   connection was refused.
+//!   Prints `xpc replied`, `xpc invalid` (the connection was refused),
+//!   `xpc interrupted` or `xpc no answer`.
 //!
-//! The fetching modes wait up to eight seconds and return as soon as the
-//! request finishes. After making its request, a mode prints
+//! The modes wait up to eight seconds and return as soon as the request
+//! finishes. A background download still running at that point prints
+//! `network-service-probe: transfer running at cancel` before cancelling. After making its request, a mode prints
 //! `network-service-probe: requested`, so a test can tell a refused request
 //! from a probe that never ran. Other platforms have no such services: the
 //! binary says so and exits 2.
@@ -42,7 +41,7 @@ fn main() {
         });
     let [mode, argument] = args.as_slice() else {
         eprintln!(
-            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service|webkit-xpc-service> <argument>"
+            "network-service-probe: usage: network-service-probe <background-download|proxy-autoconfig|timestamp-service> <url>"
         );
         std::process::exit(2);
     };
@@ -50,7 +49,6 @@ fn main() {
         "background-download" => macos::background_download(argument),
         "proxy-autoconfig" => macos::proxy_autoconfig(argument),
         "timestamp-service" => macos::timestamp_service(argument),
-        "webkit-xpc-service" => macos::webkit_xpc_service(argument),
         other => {
             eprintln!("network-service-probe: unknown mode {other:?}");
             std::process::exit(2);
@@ -67,7 +65,6 @@ mod macos {
     type CfRef = *const c_void;
 
     const FETCH_SECONDS: f64 = 8.0;
-    const XPC_ANSWER_SECONDS: f64 = 3.0;
     /// `NSURLSessionTaskStateCompleted`.
     const TASK_COMPLETED: isize = 3;
     const RESOURCE_TIMEOUT_SECONDS: f64 = 30.0;
@@ -203,6 +200,9 @@ mod macos {
             {
                 run_for(0.05);
             }
+            if send_integer(task, "state") != TASK_COMPLETED {
+                println!("network-service-probe: transfer running at cancel");
+            }
             send_void(session, "invalidateAndCancel");
             run_for(CANCEL_DELIVERY_SECONDS);
         }
@@ -310,14 +310,15 @@ mod macos {
         size: std::mem::size_of::<HandlerBlock>() as std::ffi::c_ulong,
     };
 
-    /// What the connection's first error event said: 0 nothing yet,
-    /// 1 interrupted, 2 invalid.
-    static XPC_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// What the reply said: 0 nothing yet, 1 replied, 2 invalid,
+    /// 3 interrupted, 4 another error.
+    static XPC_REPLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     unsafe extern "C" {
         static _NSConcreteGlobalBlock: c_void;
         static _xpc_error_connection_interrupted: c_void;
         static _xpc_error_connection_invalid: c_void;
+        static _xpc_type_dictionary: c_void;
         fn dlopen(path: *const c_char, mode: std::ffi::c_int) -> *mut c_void;
         fn xpc_connection_create(name: *const c_char, queue: *mut c_void) -> *mut c_void;
         fn xpc_connection_set_event_handler(connection: *mut c_void, handler: *mut c_void);
@@ -327,11 +328,12 @@ mod macos {
             values: *const *mut c_void,
             count: usize,
         ) -> *mut c_void;
-        fn xpc_connection_send_message(connection: *mut c_void, message: *mut c_void);
-        fn xpc_connection_send_message_with_reply_sync(
+        fn xpc_connection_send_message_with_reply(
             connection: *mut c_void,
             message: *mut c_void,
-        ) -> *mut c_void;
+            queue: *mut c_void,
+            handler: *mut c_void,
+        );
         fn xpc_dictionary_set_string(
             dictionary: *mut c_void,
             key: *const c_char,
@@ -343,18 +345,30 @@ mod macos {
             bytes: *const c_void,
             length: usize,
         );
+        fn xpc_get_type(object: *mut c_void) -> *const c_void;
     }
 
-    unsafe extern "C" fn on_xpc_event(_block: *mut HandlerBlock, event: *mut c_void) {
-        let event = event.cast_const();
-        let outcome = if std::ptr::eq(event, &raw const _xpc_error_connection_interrupted) {
-            1
-        } else if std::ptr::eq(event, &raw const _xpc_error_connection_invalid) {
+    unsafe extern "C" fn ignore_xpc_event(_block: *mut HandlerBlock, _event: *mut c_void) {}
+
+    unsafe extern "C" fn on_xpc_reply(_block: *mut HandlerBlock, reply: *mut c_void) {
+        let outcome = if std::ptr::eq(reply.cast_const(), &raw const _xpc_error_connection_invalid)
+        {
             2
+        } else if std::ptr::eq(
+            reply.cast_const(),
+            &raw const _xpc_error_connection_interrupted,
+        ) {
+            3
+        // SAFETY: `reply` is the live XPC object libxpc passes the handler.
+        } else if std::ptr::eq(
+            unsafe { xpc_get_type(reply) },
+            &raw const _xpc_type_dictionary,
+        ) {
+            1
         } else {
-            return;
+            4
         };
-        let _ = XPC_OUTCOME.compare_exchange(
+        let _ = XPC_REPLY.compare_exchange(
             0,
             outcome,
             std::sync::atomic::Ordering::SeqCst,
@@ -362,43 +376,40 @@ mod macos {
         );
     }
 
-    /// Connects to the XPC service `name`, bundled in the framework at
-    /// `framework`, which has to be loaded for the name to resolve.
-    fn connect(framework: &std::ffi::CStr, name: &str) -> *mut c_void {
-        let name = CString::new(name).expect("service names have no NUL");
-        // SAFETY: plain libSystem and libxpc calls with NUL-terminated
-        // strings. The handler is a global block that captures nothing and is
-        // leaked, so it outlives the connection; it only stores an atomic.
-        unsafe {
-            assert!(
-                !dlopen(framework.as_ptr(), RTLD_NOW).is_null(),
-                "{framework:?} didn't load"
-            );
-            let connection = xpc_connection_create(name.as_ptr(), std::ptr::null_mut());
-            let handler = Box::leak(Box::new(HandlerBlock {
-                isa: &raw const _NSConcreteGlobalBlock,
-                flags: BLOCK_IS_GLOBAL,
-                reserved: 0,
-                invoke: on_xpc_event,
-                descriptor: &DESCRIPTOR,
-            }));
-            xpc_connection_set_event_handler(connection, std::ptr::from_mut(handler).cast());
-            xpc_connection_resume(connection);
-            connection
-        }
+    /// A leaked global block that calls `invoke`; it captures nothing, so it
+    /// outlives every connection that holds it.
+    fn global_block(invoke: unsafe extern "C" fn(*mut HandlerBlock, *mut c_void)) -> *mut c_void {
+        let block = Box::leak(Box::new(HandlerBlock {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke,
+            descriptor: &DESCRIPTOR,
+        }));
+        std::ptr::from_mut(block).cast()
     }
 
     pub(super) fn timestamp_service(url: &str) {
         let url = CString::new(url).expect("the URL has no NUL");
-        let connection = connect(
-            c"/System/Library/Frameworks/Security.framework/Security",
-            "com.apple.security.XPCTimeStampingService",
-        );
         let request = b"network-service-probe";
-        // SAFETY: libxpc calls on a dictionary this function creates, with
-        // NUL-terminated keys and values and a byte slice that outlives the
-        // call; the reply is only compared, never dereferenced.
+        // SAFETY: libSystem and libxpc calls with NUL-terminated strings, a
+        // dictionary this function creates, and a byte slice that outlives the
+        // call. Both handlers are global blocks that only store an atomic.
         unsafe {
+            assert!(
+                !dlopen(
+                    c"/System/Library/Frameworks/Security.framework/Security".as_ptr(),
+                    RTLD_NOW
+                )
+                .is_null(),
+                "Security didn't load"
+            );
+            let connection = xpc_connection_create(
+                c"com.apple.security.XPCTimeStampingService".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            xpc_connection_set_event_handler(connection, global_block(ignore_xpc_event));
+            xpc_connection_resume(connection);
             let message = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
             xpc_dictionary_set_string(message, c"operation".as_ptr(), c"TimeStampRequest".as_ptr());
             xpc_dictionary_set_string(message, c"ServerURL".as_ptr(), url.as_ptr());
@@ -408,37 +419,26 @@ mod macos {
                 request.as_ptr().cast(),
                 request.len(),
             );
-            requested();
-            let reply = xpc_connection_send_message_with_reply_sync(connection, message);
-            let refused =
-                std::ptr::eq(reply.cast_const(), &raw const _xpc_error_connection_invalid);
-            println!(
-                "network-service-probe: xpc {}",
-                if refused { "invalid" } else { "replied" }
-            );
-        }
-    }
-
-    pub(super) fn webkit_xpc_service(name: &str) {
-        let connection = connect(c"/System/Library/Frameworks/WebKit.framework/WebKit", name);
-        // SAFETY: an empty dictionary sent on the connection `connect` made.
-        unsafe {
-            xpc_connection_send_message(
+            xpc_connection_send_message_with_reply(
                 connection,
-                xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0),
+                message,
+                std::ptr::null_mut(),
+                global_block(on_xpc_reply),
             );
         }
         requested();
         let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs_f64(XPC_ANSWER_SECONDS);
-        while XPC_OUTCOME.load(std::sync::atomic::Ordering::SeqCst) == 0
+            std::time::Instant::now() + std::time::Duration::from_secs_f64(FETCH_SECONDS);
+        while XPC_REPLY.load(std::sync::atomic::Ordering::SeqCst) == 0
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let outcome = match XPC_OUTCOME.load(std::sync::atomic::Ordering::SeqCst) {
-            1 => "interrupted",
+        let outcome = match XPC_REPLY.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => "replied",
             2 => "invalid",
+            3 => "interrupted",
+            4 => "error",
             _ => "no answer",
         };
         println!("network-service-probe: xpc {outcome}");
