@@ -13,12 +13,18 @@ use super::integrity::{
     local_source_sentinel_path, remove_object_metadata_dir_best_effort,
     write_tree_object_integrity,
 };
-use super::tree_hash::is_object_metadata_sidecar_name;
+use super::tree_hash::{is_object_metadata_sidecar_file_name, is_object_metadata_sidecar_name};
 
 const LOCAL_SOURCE_FINGERPRINT_FILENAME: &str = "local-source-fingerprint-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LocalSourceFingerprint(String);
+
+impl LocalSourceFingerprint {
+    pub(crate) fn into_string(self) -> String {
+        self.0
+    }
+}
 
 pub(crate) fn local_source_fingerprint_path(object_dir: &Path) -> Result<PathBuf, LpmError> {
     let sentinel = local_source_sentinel_path(object_dir)?;
@@ -123,8 +129,9 @@ fn hash_local_source_metadata_windows(
         )));
     }
 
-    let entries =
-        read_snapshot_entries(source_dir, |_, name| is_excluded_local_source_entry(name))?;
+    let entries = read_snapshot_entries(source_dir, |_, name| {
+        is_excluded_local_source_entry_at(depth, name)
+    })?;
     hasher.update(
         u64::try_from(entries.len())
             .unwrap_or(u64::MAX)
@@ -280,8 +287,9 @@ fn hash_local_source_metadata(
         )));
     }
 
-    let entries =
-        read_snapshot_entries(source_dir, |_, name| is_excluded_local_source_entry(name))?;
+    let entries = read_snapshot_entries(source_dir, |_, name| {
+        is_excluded_local_source_entry_at(depth, name)
+    })?;
     hasher.update(
         u64::try_from(entries.len())
             .unwrap_or(u64::MAX)
@@ -478,6 +486,17 @@ fn finish_local_source_object_rename(tmp_dir: &Path, object_dir: &Path) -> Resul
 
 const MAX_LOCAL_SOURCE_OBJECT_DEPTH: usize = 256;
 
+/// Whether a store copy of a local folder leaves out the entry `name`,
+/// `depth` directories below the folder: besides what
+/// [`is_excluded_local_source_entry`] leaves out everywhere, a name in the
+/// folder itself that the store uses for an object's metadata, which the
+/// copy must never take from the folder (nor write through, if it is a link).
+#[inline]
+fn is_excluded_local_source_entry_at(depth: usize, name: &OsStr) -> bool {
+    is_excluded_local_source_entry(name)
+        || (depth == 0 && is_object_metadata_sidecar_file_name(name))
+}
+
 #[inline]
 fn is_excluded_local_source_entry(name: &OsStr) -> bool {
     name == "node_modules"
@@ -501,10 +520,11 @@ pub(crate) fn local_source_snapshot_matches(
     if !is_complete_local_source_object_dir(object_root) {
         return Ok(false);
     }
-    local_source_snapshot_dirs_match(source_root, object_root, object_root, 0)
+    local_source_snapshot_dirs_match(source_root, source_root, object_root, object_root, 0)
 }
 
 fn local_source_snapshot_dirs_match(
+    source_root: &Path,
     source_dir: &Path,
     object_dir: &Path,
     object_root: &Path,
@@ -517,8 +537,9 @@ fn local_source_snapshot_dirs_match(
         )));
     }
 
-    let source_entries =
-        read_snapshot_entries(source_dir, |_, name| is_excluded_local_source_entry(name))?;
+    let source_entries = read_snapshot_entries(source_dir, |_, name| {
+        is_excluded_local_source_entry_at(depth, name)
+    })?;
     let object_entries = read_snapshot_entries(object_dir, |dir, name| {
         is_object_metadata_sidecar_name(object_root, dir, name)
     })?;
@@ -540,6 +561,7 @@ fn local_source_snapshot_dirs_match(
         let matches = if source_type.is_dir() {
             object_type.is_dir()
                 && local_source_snapshot_dirs_match(
+                    source_root,
                     &source_path,
                     &object_path,
                     object_root,
@@ -554,7 +576,12 @@ fn local_source_snapshot_dirs_match(
                     &object.metadata,
                 )?
         } else if source_type.is_symlink() {
-            symlink_snapshot_entry_matches(&source_path, &object_path, &object.metadata)?
+            symlink_snapshot_entry_matches(
+                source_root,
+                &source_path,
+                &object_path,
+                &object.metadata,
+            )?
         } else {
             false
         };
@@ -607,30 +634,80 @@ fn read_snapshot_entries(
 }
 
 fn symlink_snapshot_entry_matches(
+    source_root: &Path,
     source_path: &Path,
     object_path: &Path,
     object_metadata: &std::fs::Metadata,
 ) -> Result<bool, LpmError> {
-    let resolved = source_path
-        .canonicalize()
-        .unwrap_or_else(|_| source_path.to_path_buf());
-    match std::fs::metadata(&resolved) {
-        Ok(source_metadata) if source_metadata.is_file() => {
+    match local_source_symlink(source_root, source_path) {
+        LocalSourceSymlink::File(target) => {
             if !object_metadata.file_type().is_file() {
                 return Ok(false);
             }
-            regular_files_match(&resolved, &source_metadata, object_path, object_metadata)
+            let Ok(source_metadata) = std::fs::metadata(&target) else {
+                return Ok(false);
+            };
+            regular_files_match(&target, &source_metadata, object_path, object_metadata)
         }
-        _ if object_metadata.file_type().is_symlink() => std::fs::read_link(object_path)
-            .map(|target| target == resolved)
-            .map_err(|error| {
-                LpmError::Store(format!(
-                    "failed to inspect local-source snapshot symlink {}: {error}",
-                    object_path.display()
-                ))
-            }),
-        _ => Ok(false),
+        LocalSourceSymlink::Link(target) if object_metadata.file_type().is_symlink() => {
+            std::fs::read_link(object_path)
+                .map(|recorded| recorded == target)
+                .map_err(|error| {
+                    LpmError::Store(format!(
+                        "failed to inspect local-source snapshot symlink {}: {error}",
+                        object_path.display()
+                    ))
+                })
+        }
+        LocalSourceSymlink::Link(_) => Ok(false),
     }
+}
+
+/// How a store copy of a local folder holds one of the folder's symlinks.
+enum LocalSourceSymlink {
+    /// A link to a file inside the folder: the copy holds the file itself,
+    /// so Node keeps the module's real path inside the copy.
+    File(PathBuf),
+    /// Any other link: the copy holds a link to the same place. A link out
+    /// of the folder is never read through, so the copy takes nothing from
+    /// outside the folder; a dangling one keeps its own target rather than
+    /// pointing back at the folder's link.
+    Link(PathBuf),
+}
+
+fn local_source_symlink(source_root: &Path, link: &Path) -> LocalSourceSymlink {
+    match link.canonicalize() {
+        Ok(target) if target.starts_with(source_root) && target.is_file() => {
+            LocalSourceSymlink::File(target)
+        }
+        Ok(target) => LocalSourceSymlink::Link(target),
+        Err(_) => {
+            let raw = std::fs::read_link(link).unwrap_or_default();
+            let target = if raw.is_absolute() {
+                raw
+            } else {
+                link.parent()
+                    .map_or_else(|| raw.clone(), |parent| lexically_joined(parent, &raw))
+            };
+            LocalSourceSymlink::Link(target)
+        }
+    }
+}
+
+/// `base` joined with `relative`, `..` and `.` components folded away
+/// without touching the file system (the path need not exist).
+fn lexically_joined(base: &Path, relative: &Path) -> PathBuf {
+    let mut joined = base.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                joined.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => joined.push(other),
+        }
+    }
+    joined
 }
 
 fn regular_files_match(
@@ -758,7 +835,7 @@ pub(crate) fn populate_local_source_object_into(
     walk_local_source_object(source_root, source_root, tmp_dir, 0)?;
     if security_analysis_policy.is_enabled() {
         let analysis = lpm_security::behavioral::analyze_package(tmp_dir);
-        if let Err(e) = lpm_security::behavioral::write_cached_analysis(tmp_dir, &analysis) {
+        if let Err(e) = lpm_security::behavioral::write_cached_analysis_atomic(tmp_dir, &analysis) {
             tracing::warn!(
                 "virtual-store local-source object: failed to write .lpm-security.json: {e}"
             );
@@ -766,7 +843,7 @@ pub(crate) fn populate_local_source_object_into(
     }
 
     write_tree_object_integrity(tmp_dir)?;
-    std::fs::write(tmp_dir.join(".integrity"), sri).map_err(|e| {
+    lpm_common::write_file_atomic(&tmp_dir.join(".integrity"), sri).map_err(|e| {
         LpmError::Store(format!(
             "failed to write virtual-store local-source .integrity at {}: {e}",
             tmp_dir.display()
@@ -803,7 +880,7 @@ fn walk_local_source_object(
         let entry = entry
             .map_err(|e| LpmError::Store(format!("failed to enumerate local source entry: {e}")))?;
         let name = entry.file_name();
-        if is_excluded_local_source_entry(&name) {
+        if is_excluded_local_source_entry_at(depth, &name) {
             continue;
         }
 
@@ -821,27 +898,16 @@ fn walk_local_source_object(
         } else if ft.is_file() {
             materialize_local_source_file(&entry_src, &entry_dst)?;
         } else if ft.is_symlink() {
-            let abs_target = entry_src
-                .canonicalize()
-                .unwrap_or_else(|_| entry_src.clone());
-            if ft.is_symlink() && !abs_target.starts_with(source_root) {
-                tracing::warn!(
-                    source = %source_root.display(),
-                    symlink = %entry_src.display(),
-                    target = %abs_target.display(),
-                    "virtual-store local-source object: symlink escapes source root; exposing target as-is"
-                );
-            }
-            match std::fs::metadata(&abs_target) {
-                Ok(meta) if meta.is_file() => {
-                    materialize_local_source_file(&abs_target, &entry_dst)?;
+            match local_source_symlink(source_root, &entry_src) {
+                LocalSourceSymlink::File(target) => {
+                    materialize_local_source_file(&target, &entry_dst)?;
                 }
-                _ => {
-                    create_fs_symlink(&abs_target, &entry_dst).map_err(|e| {
+                LocalSourceSymlink::Link(target) => {
+                    create_fs_symlink(&target, &entry_dst).map_err(|e| {
                         LpmError::Store(format!(
                             "failed to stage virtual-store local-source symlink {} → {}: {e}",
                             entry_dst.display(),
-                            abs_target.display()
+                            target.display()
                         ))
                     })?;
                 }

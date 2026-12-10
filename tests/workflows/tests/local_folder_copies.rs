@@ -159,3 +159,31 @@ fn an_offline_install_rebuilds_a_file_folder_copy_missing_from_the_store() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn installing_a_file_folder_never_writes_where_its_links_point() {
+    for store_version in ["v2", "v3"] {
+        let project = project_with_a_file_folder();
+        let outside = project.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for name in [".integrity", ".lpm-security.json"] {
+            std::os::unix::fs::symlink(
+                outside.join(name),
+                project.path().join("packages/local").join(name),
+            )
+            .unwrap();
+        }
+        assert_success(&install(&project, store_version, &[]), store_version);
+        assert_success(
+            &install(&project, store_version, &["--offline"]),
+            &format!("{store_version}: offline"),
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "{store_version}: nothing is written where the folder's links point"
+        );
+        assert_eq!(node_require(&project, "local"), "first");
+    }
+}

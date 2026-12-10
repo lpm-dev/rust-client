@@ -8217,3 +8217,133 @@ fn a_linked_directory_entry_never_reuses_an_entry_whose_sidecar_records_a_copy()
     assert!(LinkMeta::read_from(&link_dir).unwrap().linked_directory);
     assert_eq!(std::fs::read_link(&package_dir).unwrap(), member);
 }
+
+#[cfg(unix)]
+fn local_source_with_package(dir: &Path) -> PathBuf {
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("package.json"),
+        b"{\"name\":\"local-pkg\",\"version\":\"1.0.0\"}",
+    )
+    .unwrap();
+    source.canonicalize().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn populating_a_local_source_never_writes_through_its_links_named_like_object_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for name in [
+        ".integrity",
+        ".lpm-security.json",
+        ".lpm-object-integrity",
+        ".lpm-tree-snapshot.json",
+    ] {
+        std::os::unix::fs::symlink(outside.join(name), source.join(name)).unwrap();
+    }
+
+    let sri = synthetic_sri(b"populating_a_local_source_never_writes_through");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing is created where the folder's links point"
+    );
+    assert!(
+        !object_dir
+            .join(".integrity")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the object's own metadata is a file the store wrote"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_source_link_out_of_the_folder_is_kept_as_a_link_not_read_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, b"host file\n").unwrap();
+    std::os::unix::fs::symlink(&secret, source.join("secret.txt")).unwrap();
+    std::os::unix::fs::symlink("../missing/target", source.join("dangling")).unwrap();
+    std::fs::write(source.join("inside.js"), b"inside\n").unwrap();
+    std::os::unix::fs::symlink("inside.js", source.join("alias.js")).unwrap();
+
+    let sri = synthetic_sri(b"a_local_source_link_out_of_the_folder");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    let escaping = object_dir.join("secret.txt");
+    assert!(
+        escaping
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "a link out of the folder stays a link"
+    );
+    assert_eq!(
+        std::fs::read_link(&escaping).unwrap(),
+        secret.canonicalize().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_link(object_dir.join("dangling")).unwrap(),
+        dir.path().canonicalize().unwrap().join("missing/target"),
+        "a dangling link points where the source's link points, never back at the source's link"
+    );
+    assert_eq!(
+        std::fs::read(object_dir.join("alias.js")).unwrap(),
+        b"inside\n",
+        "a link to a file inside the folder is copied as the file"
+    );
+
+    assert!(
+        crate::v2::local_source::local_source_snapshot_matches(&source, &object_dir).unwrap(),
+        "the copy matches the folder it was made from"
+    );
+}
+
+#[test]
+fn swapping_a_staged_link_entry_into_place_replaces_the_old_one_and_leaves_nothing_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let staged = dir.path().join("staged");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("index.js"), b"old").unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("index.js"), b"new").unwrap();
+
+    swap_into_place(&staged, &target).unwrap();
+
+    assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"new");
+    assert!(!staged.exists());
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "the old entry doesn't linger beside the new one"
+    );
+}
+
+#[test]
+fn a_failed_swap_puts_the_old_link_entry_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("index.js"), b"old").unwrap();
+
+    assert!(swap_into_place(&dir.path().join("missing-stage"), &target).is_err());
+    assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"old");
+}

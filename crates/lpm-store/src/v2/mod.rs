@@ -71,8 +71,8 @@ pub use platform::PlatformTuple;
 pub use store::{
     COMPAT_ISLAND_COMPLETE_FILENAME, CompatIslandKeyEntry, DepLink, ENV_TRUST_RESTORED_STORE,
     ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, LinkEntry, LinkEntryRequest,
-    LinkEntryTimings, LinkedDirectoryEntryRequest, ObjectIntegrityPolicy, ReusableObject,
-    ReusableObjectCheckTimings, ReusableObjectValidationBatch, Store, StoreV2Paths,
+    LinkEntryTimings, LinkedDirectoryEntryRequest, LocalSourcePopulation, ObjectIntegrityPolicy,
+    ReusableObject, ReusableObjectCheckTimings, ReusableObjectValidationBatch, Store, StoreV2Paths,
     VerifiedObjectIntegrity, compat_island_key, trust_restored_store_enabled,
     trust_restored_store_from_env,
 };

@@ -1719,9 +1719,12 @@ pub(crate) fn is_object_metadata_sidecar(root: &Path, path: &Path) -> bool {
 }
 
 pub(crate) fn is_object_metadata_sidecar_name(root: &Path, dir: &Path, name: &OsStr) -> bool {
-    if dir != root {
-        return false;
-    }
+    dir == root && is_object_metadata_sidecar_file_name(name)
+}
+
+/// Whether `name`, in an object's root directory, is metadata the store
+/// keeps there rather than one of the package's files.
+pub(crate) fn is_object_metadata_sidecar_file_name(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
