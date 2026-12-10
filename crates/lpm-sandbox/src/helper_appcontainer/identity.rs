@@ -99,6 +99,19 @@ impl RunAccess {
 
 const TREE_RECORD_VERSION: u32 = 1;
 
+/// The version of a record that names links a run holds. An earlier
+/// release doesn't know them, and would write the record back without
+/// them, leaving their access set for good, so it must refuse the record
+/// rather than read it as one of its own.
+const TREE_RECORD_WITH_LINKS_VERSION: u32 = 2;
+
+fn is_readable_version(version: u32) -> bool {
+    matches!(
+        version,
+        TREE_RECORD_VERSION | TREE_RECORD_WITH_LINKS_VERSION
+    )
+}
+
 impl TreeRecord {
     fn naming(trees: Vec<PathBuf>, run: RunAccess) -> Self {
         Self {
@@ -119,7 +132,7 @@ impl TreeRecord {
 fn read_record(path: &Path) -> TreeRecord {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<TreeRecord>(&bytes) {
-            Ok(record) if record.version == TREE_RECORD_VERSION => record,
+            Ok(record) if is_readable_version(record.version) => record,
             Ok(record) => {
                 tracing::warn!(
                     target: "lpm_sandbox::helper_appcontainer",
@@ -171,7 +184,7 @@ fn read_record_strictly(path: &Path) -> Result<TreeRecord, AppContainerError> {
         Err(error) => return Err(unreadable(error)),
     };
     match serde_json::from_slice::<TreeRecord>(&bytes) {
-        Ok(record) if record.version == TREE_RECORD_VERSION => Ok(record),
+        Ok(record) if is_readable_version(record.version) => Ok(record),
         Ok(record) => Err(unreadable(std::io::Error::other(format!(
             "written by another release (version {})",
             record.version
@@ -180,8 +193,29 @@ fn read_record_strictly(path: &Path) -> Result<TreeRecord, AppContainerError> {
     }
 }
 
+/// Writes `record` to `path`, as version 2 while it names links a run
+/// holds and version 1 otherwise.
 fn write_record(path: &Path, record: &TreeRecord) -> Result<(), AppContainerError> {
-    let bytes = serde_json::to_vec_pretty(record).expect("a tree record serializes");
+    #[derive(serde::Serialize)]
+    struct Written<'a> {
+        version: u32,
+        trees: &'a [PathBuf],
+        #[serde(skip_serializing_if = "holds_nothing")]
+        run: &'a RunAccess,
+    }
+    fn holds_nothing(run: &&RunAccess) -> bool {
+        run.is_empty()
+    }
+    let written = Written {
+        version: if record.run.links.is_empty() {
+            TREE_RECORD_VERSION
+        } else {
+            TREE_RECORD_WITH_LINKS_VERSION
+        },
+        trees: &record.trees,
+        run: &record.run,
+    };
+    let bytes = serde_json::to_vec_pretty(&written).expect("a tree record serializes");
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -1572,6 +1606,41 @@ mod tests {
         std::fs::write(&record, b"not json").unwrap();
         let read = read_record(&record);
         assert!(read.trees.is_empty() && read.run.is_empty());
+    }
+
+    #[test]
+    fn a_record_is_one_an_earlier_release_refuses_only_while_it_names_links_a_run_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("grants.json");
+        let version = || {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&record).unwrap())
+                .unwrap()["version"]
+                .as_u64()
+        };
+        let holding_links = RunAccess {
+            links: vec![PathBuf::from(r"C:\store\one\node_modules\dependency")],
+            ..RunAccess::default()
+        };
+        record_grants(&record, &[PathBuf::from(r"C:\tree")]).unwrap();
+        let without_links = version();
+
+        record_run_access(&record, &holding_links).unwrap();
+        let with_links = version();
+        let read_back = read_record_strictly(&record).unwrap().run;
+        forget_run_access(&record, &holding_links).unwrap();
+
+        assert_eq!(
+            without_links,
+            Some(1),
+            "an earlier release reads it as before"
+        );
+        assert_eq!(
+            with_links,
+            Some(2),
+            "an earlier release would write it back without the links, and their access would stay set"
+        );
+        assert_eq!(read_back, holding_links);
+        assert_eq!(version(), Some(1), "once the links are taken back");
     }
 
     #[test]
