@@ -4625,14 +4625,18 @@ fn recorded_optional_dependencies(
     lp: &lpm_lockfile::LockedPackage,
     lockfile_version: u32,
 ) -> Option<Vec<String>> {
-    if lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
+    recorded_optional_dependency_slots(lp, lockfile_version).map(<[String]>::to_vec)
+}
+
+/// [`recorded_optional_dependencies`], borrowed.
+pub(super) fn recorded_optional_dependency_slots(
+    lp: &lpm_lockfile::LockedPackage,
+    lockfile_version: u32,
+) -> Option<&[String]> {
+    (lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
         || lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
-            && !lp.optional_dependencies.is_empty()
-    {
-        Some(lp.optional_dependencies.clone())
-    } else {
-        None
-    }
+            && !lp.optional_dependencies.is_empty())
+    .then_some(lp.optional_dependencies.as_slice())
 }
 
 /// Whether `packages` keep a row from an older lockfile, such as a root

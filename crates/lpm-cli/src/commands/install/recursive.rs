@@ -101,10 +101,12 @@ struct WorkspaceInstallTarget {
     // workspace dependency edges, the sequential chain between
     // script-bearing targets, and (for the root) every member.
     schedule_after: Vec<usize>,
-    // Indices of the earlier targets this one links: the projects it links,
-    // every target of a cycle it links, and the earlier targets of its own
-    // cycle.
-    links: Vec<usize>,
+    // The first target of this one's cycle (its own index outside a cycle).
+    cycle_start: usize,
+    // The earlier targets this one links, as inclusive index ranges: each
+    // cycle (or single project) it links outside its own cycle whole, and the
+    // projects of its own cycle placed before it that it links.
+    links: Vec<(usize, usize)>,
 }
 
 struct WorkspaceInstallOutcome {
@@ -666,9 +668,14 @@ async fn run_selected_workspace_install(
                 resolution_coordinator.is_some() || root_provider_coordinator.is_some(),
                 replay_package_counts.as_deref(),
             );
+            let mut cycles = TargetCycles::new(&targets);
             let mut plans: Vec<Option<WorkspaceInstallTarget>> =
                 targets.drain(..).map(Some).collect();
+            // `done`: the target's task finished. `finished`: the target is
+            // complete for those that wait on it, which for a root deferring
+            // its member bin shims comes once they are in place.
             let mut done = vec![false; target_count];
+            let mut finished = vec![false; target_count];
             let mut started_at = vec![None::<Instant>; target_count];
             let mut outcomes: Vec<Option<WorkspaceInstallOutcome>> =
                 (0..target_count).map(|_| None).collect();
@@ -711,11 +718,12 @@ async fn run_selected_workspace_install(
                             if root_provider_pending {
                                 root_target_index == Some(index)
                             } else {
-                                resolution_task_indices[index].is_some()
+                                (resolution_task_indices[index].is_some()
                                     || (lockfile_replay_ready
                                         && !plan.lifecycle.has_scripts()
                                         && !waits_for_scripts[index])
-                                    || plan.schedule_after.iter().all(|dep| done[*dep])
+                                    || plan.schedule_after.iter().all(|dep| finished[*dep]))
+                                    && (!runs_hooks_in_task(plan) || cycles.links_settled(index))
                             }
                         });
                         if !ready {
@@ -725,12 +733,12 @@ async fn run_selected_workspace_install(
                         let defer_after_install = plan.kind == "root"
                             && !plan.has_workspace_dependents
                             && plan.lifecycle.has_scripts()
-                            && !plan.schedule_after.iter().all(|dep| done[*dep]);
+                            && !plan.schedule_after.iter().all(|dep| finished[*dep]);
                         let mut recursive_target = super::workspace::RecursiveTarget::new(
                             Arc::clone(&install_records_withheld),
                         );
                         if root_deferring_member_bins == Some(index)
-                            && !plan.schedule_after.iter().all(|dep| done[*dep])
+                            && !plan.schedule_after.iter().all(|dep| finished[*dep])
                         {
                             let member_bins = super::workspace::DeferredMemberBins::new(&plan.path);
                             recursive_target =
@@ -777,6 +785,12 @@ async fn run_selected_workspace_install(
                 match joined {
                     (index, Ok(result)) => {
                         done[index] = true;
+                        if deferred_root_member_bins.is_none()
+                            || root_deferring_member_bins != Some(index)
+                        {
+                            finished[index] = true;
+                            cycles.finish(index);
+                        }
                         completion.merge(result.completion);
                         if let Some(refreshed) = result.refreshed_workspace {
                             active_workspace = refreshed;
@@ -812,11 +826,30 @@ async fn run_selected_workspace_install(
                         }
                     }
                 }
+                // The root's deferred shims go in place once what it links
+                // has settled; the targets that wait on the root start after.
+                if first_error.is_none()
+                    && let (Some(root), Some(member_bins)) =
+                        (root_deferring_member_bins, &deferred_root_member_bins)
+                    && done[root]
+                    && !finished[root]
+                    && cycles.links_settled(root)
+                {
+                    match member_bins.link() {
+                        Ok(()) => {
+                            finished[root] = true;
+                            cycles.finish(root);
+                        }
+                        Err(error) => first_error = Some(error),
+                    }
+                }
             }
 
             let mut frozen_commit_validated = false;
             if first_error.is_none()
-                && let Some(member_bins) = &deferred_root_member_bins
+                && let (Some(root), Some(member_bins)) =
+                    (root_deferring_member_bins, &deferred_root_member_bins)
+                && !finished[root]
                 && let Err(error) = member_bins.link()
             {
                 first_error = Some(error);
@@ -1566,11 +1599,26 @@ fn workspace_target_scheduling_order(
         // Under lockfile replay, launch the scripted targets others wait for
         // first, then the largest graphs (LPT), so heavy downloads and link
         // materializations start at t=0 rather than tailing leaf libs.
-        let mut awaited = vec![false; targets.len()];
+        let mut cover = vec![0isize; targets.len() + 1];
         for (index, target) in targets.iter().enumerate() {
             if waits_for_scripts[index] {
-                for &linked in &target.links {
-                    awaited[linked] |= targets[linked].lifecycle.has_scripts();
+                for &(start, end) in &target.links {
+                    cover[start] += 1;
+                    cover[end + 1] -= 1;
+                }
+            }
+        }
+        let mut awaited = vec![false; targets.len()];
+        let mut covering = 0isize;
+        for (index, target) in targets.iter().enumerate() {
+            covering += cover[index];
+            awaited[index] = covering > 0 && target.lifecycle.has_scripts();
+        }
+        // The scripted targets an awaited one waits for start first too.
+        for index in (0..targets.len()).rev() {
+            if awaited[index] {
+                for &earlier in &targets[index].schedule_after {
+                    awaited[earlier] |= targets[earlier].lifecycle.has_scripts();
                 }
             }
         }
@@ -1636,15 +1684,108 @@ fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) ->
 /// directory), even when it has no scripts itself. What a linked target
 /// links in turn is that target's to wait for.
 fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> {
+    // Scripted targets before each index, so a linked range is checked at once.
+    let mut scripted_before = Vec::with_capacity(targets.len() + 1);
+    scripted_before.push(0usize);
+    for target in targets {
+        let last = scripted_before[scripted_before.len() - 1];
+        scripted_before.push(last + usize::from(target.lifecycle.has_scripts()));
+    }
     targets
         .iter()
         .map(|target| {
             target
                 .links
                 .iter()
-                .any(|&linked| targets[linked].lifecycle.has_scripts())
+                .any(|&(start, end)| scripted_before[end + 1] > scripted_before[start])
         })
         .collect()
+}
+
+/// The workspace's cycles (a project outside one is its own), for knowing
+/// when everything a target links has installed, at any depth: a target
+/// that doesn't wait for scripts may finish before what it links does, so
+/// one that runs hooks waits for the cycles its own cycle links to be
+/// settled, each finished with all it links.
+struct TargetCycles {
+    cycle_of: Vec<usize>,
+    dependents: Vec<Vec<usize>>,
+    unfinished_targets: Vec<usize>,
+    unsettled_links: Vec<usize>,
+}
+
+impl TargetCycles {
+    fn new(targets: &[WorkspaceInstallTarget]) -> Self {
+        let mut cycle_of = Vec::with_capacity(targets.len());
+        let mut unfinished_targets: Vec<usize> = Vec::new();
+        for (index, target) in targets.iter().enumerate() {
+            if target.cycle_start == index || unfinished_targets.is_empty() {
+                unfinished_targets.push(0);
+            }
+            cycle_of.push(unfinished_targets.len() - 1);
+            if let Some(count) = unfinished_targets.last_mut() {
+                *count += 1;
+            }
+        }
+        let cycle_count = unfinished_targets.len();
+        let mut linked_cycles: Vec<Vec<usize>> = vec![Vec::new(); cycle_count];
+        for (index, target) in targets.iter().enumerate() {
+            linked_cycles[cycle_of[index]].extend(
+                target
+                    .links
+                    .iter()
+                    .filter(|(start, _)| *start < target.cycle_start)
+                    .map(|&(start, _)| cycle_of[start]),
+            );
+        }
+        let mut dependents = vec![Vec::new(); cycle_count];
+        let mut unsettled_links = vec![0; cycle_count];
+        for (cycle, linked) in linked_cycles.iter_mut().enumerate() {
+            linked.sort_unstable();
+            linked.dedup();
+            unsettled_links[cycle] = linked.len();
+            for &linked_cycle in linked.iter() {
+                dependents[linked_cycle].push(cycle);
+            }
+        }
+        Self {
+            cycle_of,
+            dependents,
+            unfinished_targets,
+            unsettled_links,
+        }
+    }
+
+    /// Whether every cycle `target`'s cycle links has settled.
+    #[inline]
+    fn links_settled(&self, target: usize) -> bool {
+        self.unsettled_links[self.cycle_of[target]] == 0
+    }
+
+    /// Note `target` finished, settling what that settles.
+    fn finish(&mut self, target: usize) {
+        let cycle = self.cycle_of[target];
+        self.unfinished_targets[cycle] -= 1;
+        let mut settled = Vec::new();
+        if self.unfinished_targets[cycle] == 0 && self.unsettled_links[cycle] == 0 {
+            settled.push(cycle);
+        }
+        while let Some(cycle) = settled.pop() {
+            for &dependent in &self.dependents[cycle] {
+                self.unsettled_links[dependent] -= 1;
+                if self.unsettled_links[dependent] == 0 && self.unfinished_targets[dependent] == 0 {
+                    settled.push(dependent);
+                }
+            }
+        }
+    }
+}
+
+/// Whether `target`'s hooks run in its own task, rather than after every
+/// target (a root-last root that starts early).
+#[inline]
+fn runs_hooks_in_task(target: &WorkspaceInstallTarget) -> bool {
+    target.lifecycle.has_scripts() && !(target.kind == "root" && !target.has_workspace_dependents)
 }
 
 /// A scripted root covers every folder under it: its hooks may rewrite any
@@ -1665,11 +1806,12 @@ fn scripted_local_source_provider_roots(targets: &[WorkspaceInstallTarget]) -> V
     roots
 }
 
-/// Whether the root, linking a scripted target, puts its member bin shims in
-/// place once that target's scripts have run, instead of waiting for them:
-/// it then resolves with the members whose peers it provides. Nothing it
-/// installs before then reads those shims when its own hooks run last, or
-/// when it has none.
+/// Whether the root, linking a scripted target, installs without waiting
+/// for that target's scripts and puts the member bin shims they build in
+/// place once they have run: it then resolves with the members whose peers
+/// it provides. The targets that wait on the root start once those shims
+/// are in place, and its own hooks run after them, when they run last or it
+/// has none.
 fn root_defers_member_bins(root: &WorkspaceInstallTarget) -> bool {
     !root.has_workspace_dependents || !root.lifecycle.has_scripts()
 }
@@ -2059,34 +2201,32 @@ fn select_workspace_install_targets(
     // The targets of the component each placed project belongs to: a
     // project linking a cycle waits for all of it, and links all of it.
     let mut component_range_by_id = vec![None::<(usize, usize)>; project_count];
+    let mut target_index_by_id = vec![None::<usize>; project_count];
     for component in &components {
         let component_start = targets.len();
-        // The cycle's first project waits for everything the cycle links
-        // outside itself; each later one waits for the one before it. Each
-        // links what the cycle links outside itself, and the projects of the
-        // cycle before it.
-        let mut outside_ends = Vec::new();
-        let mut outside_targets = Vec::new();
-        for &linked in component.iter().flat_map(|&id| edges[id].iter()) {
-            if let Some((start, end)) = component_range_by_id[linked] {
-                outside_ends.push(end);
-                outside_targets.extend(start..=end);
-            }
-        }
-        outside_ends.sort_unstable();
-        outside_ends.dedup();
-        outside_targets.sort_unstable();
-        outside_targets.dedup();
         for &id in component {
             let path = links.path(id).to_path_buf();
             let package = package_of(id);
-            let schedule_after = if targets.len() == component_start {
-                outside_ends.clone()
-            } else {
-                vec![targets.len() - 1]
-            };
-            let mut linked_targets = outside_targets.clone();
-            linked_targets.extend(component_start..targets.len());
+            // A project waits for what it links outside its cycle, and for
+            // the project before it in the cycle.
+            let mut linked_targets: Vec<(usize, usize)> = edges[id]
+                .iter()
+                .filter_map(|&linked| {
+                    component_range_by_id[linked]
+                        .or_else(|| target_index_by_id[linked].map(|index| (index, index)))
+                })
+                .collect();
+            linked_targets.sort_unstable();
+            linked_targets.dedup();
+            let mut schedule_after: Vec<usize> = linked_targets
+                .iter()
+                .filter(|(start, _)| *start < component_start)
+                .map(|&(_, end)| end)
+                .chain((targets.len() > component_start).then(|| targets.len() - 1))
+                .collect();
+            schedule_after.sort_unstable();
+            schedule_after.dedup();
+            target_index_by_id[id] = Some(targets.len());
             targets.push(WorkspaceInstallTarget {
                 name: match id.checked_sub(1) {
                     None => package
@@ -2115,6 +2255,7 @@ fn select_workspace_install_targets(
                 ),
                 has_workspace_dependents: dependents[id],
                 schedule_after,
+                cycle_start: component_start,
                 links: linked_targets,
                 path,
             });
@@ -2143,6 +2284,13 @@ fn select_workspace_install_targets(
 
     if root_last {
         let schedule_after = (0..targets.len()).collect();
+        let cycle_start = targets.len();
+        let mut root_link_ranges: Vec<(usize, usize)> = root_links
+            .iter()
+            .filter_map(|&linked| component_range_by_id[linked])
+            .collect();
+        root_link_ranges.sort_unstable();
+        root_link_ranges.dedup();
         targets.push(WorkspaceInstallTarget {
             name: workspace
                 .root_package
@@ -2168,11 +2316,8 @@ fn select_workspace_install_targets(
             ),
             has_workspace_dependents: false,
             schedule_after,
-            links: root_links
-                .iter()
-                .filter_map(|&linked| component_range_by_id[linked])
-                .flat_map(|(start, end)| start..=end)
-                .collect(),
+            cycle_start,
+            links: root_link_ranges,
         });
     }
 
@@ -2922,7 +3067,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_linking_a_cycle_waits_for_all_of_it_and_the_cycle_for_what_it_links() {
+    fn a_project_linking_a_cycle_waits_for_all_of_it_and_each_cycle_project_for_what_it_links() {
         let directory = tempfile::tempdir().unwrap();
         // app -> cycle-a <-> cycle-b -> dep-d
         let workspace = workspace_of(
@@ -2945,9 +3090,10 @@ mod tests {
         let [app, cycle_a, cycle_b, dep_d] =
             ["app", "cycle-a", "cycle-b", "dep-d"].map(|name| target_position(&targets, name));
         assert!(dep_d < cycle_a && cycle_a < cycle_b && cycle_b < app);
-        assert_eq!(targets[cycle_a].schedule_after, vec![dep_d]);
-        assert_eq!(targets[cycle_b].schedule_after, vec![cycle_a]);
+        assert!(targets[cycle_a].schedule_after.is_empty());
+        assert_eq!(targets[cycle_b].schedule_after, vec![dep_d, cycle_a]);
         assert_eq!(targets[app].schedule_after, vec![cycle_b]);
+        assert_eq!(targets[app].links, vec![(cycle_a, cycle_b)]);
     }
 
     #[test]
@@ -2983,7 +3129,7 @@ mod tests {
     }
 
     #[test]
-    fn every_project_of_a_cycle_waits_for_a_scripted_target_the_cycle_links() {
+    fn only_the_projects_of_a_cycle_that_link_a_scripted_target_wait_for_it() {
         let directory = tempfile::tempdir().unwrap();
         // app -> cycle-a <-> cycle-b -> tool (scripted)
         let workspace = workspace_of(
@@ -3006,24 +3152,26 @@ mod tests {
 
         for (name, waiting) in [
             ("app", false),
-            ("cycle-a", true),
+            ("cycle-a", false),
             ("cycle-b", true),
             ("tool", false),
         ] {
             assert_eq!(waits[target_position(&targets, name)], waiting, "{name}");
         }
+        let [cycle_b, tool] = ["cycle-b", "tool"].map(|name| target_position(&targets, name));
+        assert!(targets[cycle_b].schedule_after.contains(&tool));
     }
 
     #[test]
     fn a_target_waits_for_a_scripted_project_anywhere_in_a_cycle_it_links() {
         let directory = tempfile::tempdir().unwrap();
-        // app -> cycle-a <-> cycle-b (scripted)
+        // app -> cycle-a (scripted) <-> cycle-b
         let workspace = workspace_of(
             directory.path(),
             &[
                 ("app", &["cycle-a"], false),
-                ("cycle-a", &["cycle-b"], false),
-                ("cycle-b", &["cycle-a"], true),
+                ("cycle-a", &["cycle-b"], true),
+                ("cycle-b", &["cycle-a"], false),
             ],
         );
         let targets = select_workspace_install_targets(
@@ -3034,12 +3182,102 @@ mod tests {
         .unwrap();
 
         let app = target_position(&targets, "app");
-        let mut links = targets[app].links.clone();
-        links.sort_unstable();
-        let mut cycle = ["cycle-a", "cycle-b"].map(|name| target_position(&targets, name));
-        cycle.sort_unstable();
-        assert_eq!(links, cycle);
+        let [cycle_a, cycle_b] = ["cycle-a", "cycle-b"].map(|name| target_position(&targets, name));
+        assert_eq!(
+            cycle_a + 1,
+            cycle_b,
+            "the scripted project starts the cycle"
+        );
+        assert_eq!(targets[app].links, vec![(cycle_a, cycle_b)]);
         assert!(targets_waiting_for_scripts(&targets)[app]);
+    }
+
+    #[test]
+    fn hooks_wait_until_everything_their_project_links_has_installed_at_any_depth() {
+        let directory = tempfile::tempdir().unwrap();
+        // consumer (scripted) -> bridge -> mid -> tool (scripted)
+        let workspace = workspace_of(
+            directory.path(),
+            &[
+                ("bridge", &["mid"], false),
+                ("consumer", &["bridge"], true),
+                ("mid", &["tool"], false),
+                ("tool", &[], true),
+            ],
+        );
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+        let [bridge, consumer, mid, tool] =
+            ["bridge", "consumer", "mid", "tool"].map(|name| target_position(&targets, name));
+        let mut cycles = TargetCycles::new(&targets);
+
+        cycles.finish(tool);
+        cycles.finish(bridge);
+        assert!(
+            !cycles.links_settled(consumer),
+            "bridge finished before the mid it links"
+        );
+        cycles.finish(mid);
+        assert!(cycles.links_settled(consumer));
+    }
+
+    #[test]
+    fn a_large_cycle_records_each_projects_own_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..400).map(|n| format!("m{n:03}")).collect();
+        let links: Vec<[&str; 1]> = (0..400).map(|n| [names[(n + 1) % 400].as_str()]).collect();
+        let members: Vec<(&str, &[&str], bool)> = (0..400)
+            .map(|n| (names[n].as_str(), &links[n][..], false))
+            .collect();
+        let workspace = workspace_of(directory.path(), &members);
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+
+        let recorded: usize = targets.iter().map(|target| target.links.len()).sum();
+        assert!(recorded <= 400, "{recorded} links recorded for 400 edges");
+    }
+
+    #[test]
+    fn a_replay_starts_the_scripted_targets_an_awaited_one_waits_for_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = workspace_of(
+            directory.path(),
+            &[
+                ("app", &["tool-b"], false),
+                ("big", &[], false),
+                ("tool-a", &[], true),
+                ("tool-b", &[], true),
+            ],
+        );
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+        let [app, big, tool_a, tool_b] =
+            ["app", "big", "tool-a", "tool-b"].map(|name| target_position(&targets, name));
+        assert!(targets[tool_b].schedule_after.contains(&tool_a));
+        let mut counts = vec![0; targets.len()];
+        counts[app] = 40;
+        counts[big] = 900;
+
+        let order = workspace_target_scheduling_order(
+            &targets,
+            &targets_waiting_for_scripts(&targets),
+            false,
+            Some(&counts),
+        );
+
+        assert_eq!(&order[..2], &[tool_a, tool_b]);
     }
 
     #[test]
@@ -3647,6 +3885,7 @@ mod tests {
             resolve_ahead_eligible: package_allows_resolution_ahead(package, &package.catalogs),
             has_workspace_dependents: false,
             schedule_after: Vec::new(),
+            cycle_start: 0,
             links: Vec::new(),
         }
     }
@@ -3670,6 +3909,7 @@ mod tests {
             resolve_ahead_eligible: package_allows_resolution_ahead(package, &package.catalogs),
             has_workspace_dependents: false,
             schedule_after: Vec::new(),
+            cycle_start: 0,
             links: Vec::new(),
         }
     }

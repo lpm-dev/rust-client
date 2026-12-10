@@ -269,17 +269,19 @@ impl<'w> WorkspaceLinkGraph<'w> {
         if union.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             return found;
         }
-        let global_auto_install_peers = || {
-            crate::commands::config::GlobalConfig::load_checked()
+        let context = || RecordedLockfile {
+            union: &union,
+            global_auto_install_peers: crate::commands::config::GlobalConfig::load_checked()
                 .ok()
-                .and_then(|config| config.get_bool("auto-install-peers"))
+                .and_then(|config| config.get_bool("auto-install-peers")),
+            root_providers: std::cell::OnceCell::new(),
         };
         if !union.has_workspace_projections() {
             if union.packages.iter().any(|row| local_folder(row).is_some()) {
                 let reached = self.reached_projects(
                     ROOT,
                     union.importers.get("."),
-                    global_auto_install_peers(),
+                    &context(),
                     &union.root_resolutions,
                     union.packages.iter(),
                 );
@@ -298,7 +300,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
         if folder_rows.is_empty() {
             return found;
         }
-        let global_auto_install_peers = global_auto_install_peers();
+        let context = context();
         let project_by_importer: HashMap<String, usize> = (0..self.len())
             .filter_map(|id| {
                 let importer =
@@ -320,7 +322,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             let reached = self.reached_projects(
                 id,
                 Some(snapshot),
-                global_auto_install_peers,
+                &context,
                 &snapshot.root_resolutions,
                 snapshot
                     .locked_packages
@@ -337,41 +339,52 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// The projects whose folders the rows of `id`'s importer name, reached
     /// from the root resolutions of the dependencies its manifest still
     /// declares as `recorded` records them and its install keeps, through
-    /// the dependencies and peers the install keeps. None when the overrides,
-    /// resolutions, peer rules or peer auto-install setting the importer was
-    /// resolved with have changed, and no `catalog:` dependency counts once
+    /// the dependencies and peers the install keeps (with optional
+    /// dependencies left out, what a required edge reaches stays, as the
+    /// install keeps it). None when the overrides or resolutions the importer
+    /// was resolved with have changed, and no `catalog:` dependency counts once
     /// the catalogs have: those can move a dependency off what the rows
-    /// record. A folder row counts only while its project still has the
-    /// recorded name and version.
+    /// record. No peer edge counts once the peer rules, the peer auto-install
+    /// setting or the workspace root's peer providers have: those decide only
+    /// which peers resolve. A folder row counts only while its project still
+    /// has the recorded name and version.
     fn reached_projects<'l>(
         &self,
         id: usize,
         recorded: Option<&'l lpm_lockfile::ImporterSnapshot>,
-        global_auto_install_peers: Option<bool>,
+        context: &RecordedLockfile<'_>,
         root_resolutions: &lpm_lockfile::RootResolutions,
         rows: impl Iterator<Item = &'l lpm_lockfile::LockedPackage>,
     ) -> Vec<usize> {
         let package = self.package(id);
+        let mut peers_hold = true;
         let catalogs_changed = match recorded {
             Some(recorded) => {
                 let Some(current) = self.resolution_settings(id) else {
                     return Vec::new();
                 };
+                if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
+                    || !same_entries(&recorded.overrides, &current.overrides)
+                    || !same_entries(&recorded.resolutions, &current.resolutions)
+                {
+                    return Vec::new();
+                }
                 let auto_install_peers = package
                     .lpm
                     .as_ref()
                     .and_then(|lpm| lpm.auto_install_peers)
-                    .or(global_auto_install_peers)
+                    .or(context.global_auto_install_peers)
                     .unwrap_or(true);
-                if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
-                    || !same_entries(&recorded.overrides, &current.overrides)
-                    || !same_entries(&recorded.resolutions, &current.resolutions)
-                    || recorded.auto_install_peers != Some(auto_install_peers)
-                    || recorded.peer_dependency_rules_fingerprint
-                        != super::validation::peer_rules_fingerprint(package)
-                {
-                    return Vec::new();
-                }
+                peers_hold = recorded.auto_install_peers == Some(auto_install_peers)
+                    && recorded.peer_dependency_rules_fingerprint
+                        == super::validation::peer_rules_fingerprint(package)
+                    && recorded
+                        .workspace_root_peer_providers_fingerprint
+                        .as_deref()
+                        .is_none_or(|recorded| {
+                            context.root_providers(&self.workspace.root, self.omit_policy)
+                                == Some(recorded)
+                        });
                 recorded.catalogs.len() != current.catalogs.len()
                     || recorded.catalogs.iter().any(|(name, entries)| {
                         current
@@ -417,20 +430,43 @@ impl<'w> WorkspaceLinkGraph<'w> {
                     && !(catalogs_changed && spec.starts_with("catalog:"))
             })
         };
-        let mut seen = HashSet::new();
-        let mut pending: Vec<&lpm_lockfile::LockedPackage> = root_resolutions
-            .iter()
-            .filter(|(name, _)| kept(name))
-            .filter_map(|(_, root)| root.instance_id)
-            .filter(|instance| seen.insert(*instance))
-            .filter_map(|instance| by_instance.get(&instance).copied())
-            .collect();
+        let lockfile_version = context.union.metadata.lockfile_version;
+        let slots = |row: &'l lpm_lockfile::LockedPackage| {
+            super::lockfile::recorded_optional_dependency_slots(row, lockfile_version)
+        };
+        // With optional dependencies left out, a required edge keeps the row
+        // it reaches even when that row is optional; an optional row whose
+        // slots aren't recorded then keeps every dependency (`promoted`).
+        let mut promoted_by_instance: HashMap<lpm_common::PackageInstanceId, bool> = HashMap::new();
+        let mut pending: Vec<(&lpm_lockfile::LockedPackage, bool)> = Vec::new();
+        let mut reach =
+            |row: &'l lpm_lockfile::LockedPackage,
+             promoted: bool,
+             pending: &mut Vec<(&'l lpm_lockfile::LockedPackage, bool)>| {
+                let Some(instance) = row.instance_id else {
+                    return;
+                };
+                match promoted_by_instance.entry(instance) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(promoted);
+                        pending.push((row, promoted));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if promoted && !*entry.get() {
+                            entry.insert(true);
+                            pending.push((row, true));
+                        }
+                    }
+                }
+            };
+        for (_, root) in root_resolutions.iter().filter(|(name, _)| kept(name)) {
+            if let Some(row) = root.instance_id.and_then(|id| by_instance.get(&id)) {
+                reach(row, false, &mut pending);
+            }
+        }
         let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
         let mut reached = Vec::new();
-        while let Some(row) = pending.pop() {
-            if omit.optional && row.optional {
-                continue;
-            }
+        while let Some((row, promoted)) = pending.pop() {
             if let Some(folder) = local_folder(row)
                 && let Some(project) = self.project_of(&canonicalize(&self.paths[id].join(folder)))
                 && self.package(project).name.as_deref() == Some(row.name.as_str())
@@ -438,31 +474,48 @@ impl<'w> WorkspaceLinkGraph<'w> {
             {
                 reached.push(project);
             }
-            let dependencies = row
-                .dependency_targets
-                .iter()
-                .filter(|(local, _)| {
-                    !(omit.optional && row.optional_dependencies.binary_search(local).is_ok())
-                })
-                .map(|(_, target)| target);
+            let row_slots = omit.optional.then(|| slots(row));
+            for (local, target) in &row.dependency_targets {
+                let Some(next) = by_instance.get(target).copied() else {
+                    continue;
+                };
+                let promote = match row_slots {
+                    None => false,
+                    Some(Some(row_slots)) => {
+                        if row_slots.binary_search(local).is_ok() {
+                            continue;
+                        }
+                        next.optional && slots(next).is_none()
+                    }
+                    Some(None) => {
+                        if next.optional && !promoted {
+                            continue;
+                        }
+                        next.optional && slots(next).is_none()
+                    }
+                };
+                reach(next, promote, &mut pending);
+            }
+            if !peers_hold {
+                continue;
+            }
             // The install keeps an optional peer's provider unless it omits
             // optional dependencies.
-            let peers = row
-                .peer_targets
-                .iter()
-                .filter(|(local, _)| {
-                    !(omit.optional
-                        && row
-                            .peer_edges
-                            .iter()
-                            .any(|edge| edge.optional && edge.local_name == **local))
-                })
-                .map(|(_, target)| target);
-            for target in dependencies.chain(peers) {
-                if seen.insert(*target)
-                    && let Some(next) = by_instance.get(target)
+            for (local, target) in &row.peer_targets {
+                if omit.optional
+                    && row
+                        .peer_edges
+                        .iter()
+                        .any(|edge| edge.optional && edge.local_name == *local)
                 {
-                    pending.push(next);
+                    continue;
+                }
+                if let Some(next) = by_instance.get(target).copied() {
+                    reach(
+                        next,
+                        omit.optional && next.optional && slots(next).is_none(),
+                        &mut pending,
+                    );
                 }
             }
         }
@@ -554,6 +607,31 @@ pub(crate) fn workspace_linked_dependency_names(
         .chain(own_peers.links)
         .map(|member| member.link_name)
         .collect()
+}
+
+/// The workspace lockfile the recorded links come from, and what reading
+/// them needs besides each importer's own record.
+struct RecordedLockfile<'u> {
+    union: &'u lpm_lockfile::Lockfile,
+    global_auto_install_peers: Option<bool>,
+    /// The workspace root's peer providers now, as a member's importer
+    /// records them; found once, when an importer records any.
+    root_providers: std::cell::OnceCell<Option<String>>,
+}
+
+impl RecordedLockfile<'_> {
+    fn root_providers(&self, root: &Path, omit_policy: InstallOmitPolicy) -> Option<&str> {
+        self.root_providers
+            .get_or_init(|| {
+                let projection = self.union.project_importer(".").ok()?;
+                super::workspace_resolution::root_provider_fingerprint_from_projection(
+                    root,
+                    &projection,
+                    omit_policy,
+                )
+            })
+            .as_deref()
+    }
 }
 
 /// What an importer's dependencies resolve with besides their specs.

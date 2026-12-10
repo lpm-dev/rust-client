@@ -44,7 +44,31 @@ fn clear_bin_dir(project_dir: &Path) -> Result<(), LpmError> {
     if bin_dir.symlink_metadata().is_err() {
         return Ok(());
     }
+    if !recorded_member_shims(&bin_dir).is_empty() {
+        return reconcile_bin_dir(&bin_dir, &HashSet::new());
+    }
     remove_node_modules_entry(&bin_dir, "stale bin directory")
+}
+
+/// The workspace member shims in `bin_dir` that the project's record still
+/// owns. The dependency pass leaves them to [`link_workspace_member_bins`],
+/// which updates them in place, so a relink never takes away a shim a hook
+/// running meanwhile may call.
+fn recorded_member_shims(bin_dir: &Path) -> HashSet<String> {
+    let Some(project_node_modules) = bin_dir.parent() else {
+        return HashSet::new();
+    };
+    let state_dir = project_node_modules.join(".lpm");
+    if !is_real_dir(&state_dir).unwrap_or(false) {
+        return HashSet::new();
+    }
+    read_member_bins_record(&state_dir.join(WORKSPACE_MEMBER_BINS_RECORD))
+        .into_iter()
+        .filter(|(slot, recorded)| {
+            shim_fingerprint(&bin_dir.join(slot)).as_deref() == Some(recorded.as_str())
+        })
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 fn ensure_bin_dir(bin_dir: &Path) -> Result<(), LpmError> {
@@ -85,9 +109,10 @@ fn reconcile_bin_dir(bin_dir: &Path, desired: &HashSet<String>) -> Result<(), Lp
         }
     };
 
+    let member_shims = recorded_member_shims(bin_dir);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !desired.contains(&name) {
+        if !desired.contains(&name) && !member_shims.contains(&name) {
             remove_node_modules_entry(&entry.path(), "stale bin shim")?;
         }
     }
@@ -368,15 +393,36 @@ const WORKSPACE_MEMBER_BINS_RECORD: &str = ".workspace-member-bins";
 ///
 /// A command a dependency's shim already holds keeps it; of two members
 /// declaring one command, the one linked under its own name wins, then the
-/// one whose link name sorts first. The shims this writes are recorded with their exact form, so a
-/// later install replaces or removes only a shim that is still its own: a
-/// shim another writer put in the same place since stays, unless it is a
-/// link to nothing. Nothing is read or written through a `node_modules/.bin`
-/// or `node_modules/.lpm` that isn't a real directory. Returns the number of
-/// member shims in place.
+/// one whose link name sorts first. The shims this writes are recorded with
+/// their exact form, so a later install replaces or removes only a shim that
+/// is still its own: a shim another writer put in the same place since
+/// stays, unless it is a link to nothing. Nothing is read or written through
+/// a `node_modules/.bin` or `node_modules/.lpm` that isn't a real directory.
+/// Returns the number of member shims in place.
 pub fn link_workspace_member_bins(
     project_dir: &Path,
     members: &[WorkspaceMemberBinSource<'_>],
+) -> Result<usize, LpmError> {
+    link_workspace_member_bins_with(project_dir, members, MissingBinTarget::Warn)
+}
+
+/// What [`link_workspace_member_bins_with`] does with a member bin whose
+/// script doesn't exist yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingBinTarget {
+    /// Leave it out and warn.
+    Warn,
+    /// Leave it out quietly: a later pass puts it in place once the member
+    /// has built it.
+    Skip,
+}
+
+/// [`link_workspace_member_bins`], with `missing` deciding whether a bin
+/// whose script doesn't exist yet is reported.
+pub fn link_workspace_member_bins_with(
+    project_dir: &Path,
+    members: &[WorkspaceMemberBinSource<'_>],
+    missing: MissingBinTarget,
 ) -> Result<usize, LpmError> {
     crate::validation::validate_project_node_modules(project_dir)?;
     let project_node_modules = project_dir.join("node_modules");
@@ -392,7 +438,13 @@ pub fn link_workspace_member_bins(
 
     let mut desired: Vec<MemberShimCandidate> = Vec::new();
     for member in members {
-        member_shims(&project_node_modules, &bin_dir, member, &mut desired);
+        member_shims(
+            &project_node_modules,
+            &bin_dir,
+            member,
+            missing,
+            &mut desired,
+        );
     }
     let desired = one_shim_per_slot(desired);
     if desired.is_empty() && previous.is_empty() {
@@ -561,6 +613,7 @@ fn member_shims(
     project_node_modules: &Path,
     bin_dir: &Path,
     member: &WorkspaceMemberBinSource<'_>,
+    missing: MissingBinTarget,
     shims: &mut Vec<MemberShimCandidate>,
 ) {
     let Ok(content) = lpm_common::read_file_capped(
@@ -580,6 +633,11 @@ fn member_shims(
     for (cmd_name, bin_rel_path) in bin_config.entries(&package_name) {
         if let Err(reason) = validate_bin_name(&cmd_name, &package_name) {
             tracing::warn!("workspace member bin \"{cmd_name}\" from {package_name}: {reason}");
+            continue;
+        }
+        if missing == MissingBinTarget::Skip
+            && std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err()
+        {
             continue;
         }
         if let Err(reason) = validate_bin_target_confined(member.folder, &bin_rel_path) {

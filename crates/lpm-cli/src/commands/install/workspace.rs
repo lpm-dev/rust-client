@@ -1727,7 +1727,7 @@ impl DeferredMemberBins {
     }
 
     /// Put in place the shims the project's install left, if it linked
-    /// members.
+    /// members: all of them, the members' bins built.
     pub(super) fn link(&self) -> Result<(), LpmError> {
         let Some(linked) = self
             .linked
@@ -1744,7 +1744,11 @@ impl DeferredMemberBins {
                 folder: &member.folder,
             })
             .collect();
-        link_member_bin_sources(&self.project_dir, &sources)
+        link_member_bin_sources(
+            &self.project_dir,
+            &sources,
+            lpm_linker::v2::MissingBinTarget::Warn,
+        )
     }
 }
 
@@ -2030,15 +2034,18 @@ pub(super) fn link_workspace_members(
 }
 
 /// Put the `.bin` shims of the members `linked` in place, and take away
-/// those of members the project no longer links; or leave them to the
-/// recursive install, when it defers them (see [`DeferredMemberBins`]).
+/// those of members the project no longer links. When the recursive install
+/// defers them (see [`DeferredMemberBins`]), the shims whose bins exist go
+/// in place now and the rest once the members have built them.
 fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Result<(), LpmError> {
-    if recursive_target()
+    let missing = if recursive_target()
         .and_then(|target| target.member_bins)
         .is_some_and(|deferred| deferred.keep(project_dir, linked))
     {
-        return Ok(());
-    }
+        lpm_linker::v2::MissingBinTarget::Skip
+    } else {
+        lpm_linker::v2::MissingBinTarget::Warn
+    };
     let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
         .iter()
         .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
@@ -2046,14 +2053,15 @@ fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Resu
             folder: &member.source_dir,
         })
         .collect();
-    link_member_bin_sources(project_dir, &sources)
+    link_member_bin_sources(project_dir, &sources, missing)
 }
 
 fn link_member_bin_sources(
     project_dir: &Path,
     sources: &[lpm_linker::v2::WorkspaceMemberBinSource<'_>],
+    missing: lpm_linker::v2::MissingBinTarget,
 ) -> Result<(), LpmError> {
-    lpm_linker::v2::link_workspace_member_bins(project_dir, sources)
+    lpm_linker::v2::link_workspace_member_bins_with(project_dir, sources, missing)
         .map(drop)
         .map_err(|error| {
             LpmError::Workspace(format!("failed to link workspace member bins: {error}"))

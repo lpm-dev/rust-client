@@ -3648,6 +3648,57 @@ fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() 
 
 #[cfg(unix)]
 #[test]
+fn relinking_the_dependencies_keeps_the_workspace_member_shims_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let tool = member_with_bin(tmp.path(), "tool", "tool-cli");
+    link_workspace_member_bins(
+        &project,
+        &[WorkspaceMemberBinSource {
+            link_name: "tool",
+            folder: &tool,
+        }],
+    )
+    .unwrap();
+    let member_shim = project.join("node_modules/.bin/tool-cli");
+    let shim_target = std::fs::read_link(&member_shim).unwrap();
+
+    let with_bin_sri = synthetic_sri(b"v2/member-shims/dep");
+    write_object(
+        &store,
+        &with_bin_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"dep","version":"1.0.0","bin":{"dep":"cli.js"}}"#,
+            ),
+            ("cli.js", b"#!/usr/bin/env node\n"),
+        ],
+    );
+    link_packages_v2(
+        &project,
+        vec![target("dep", "1.0.0", &with_bin_sri, true)],
+        &store,
+        LinkerMode::Isolated,
+        None,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_link(&member_shim).unwrap(), shim_target);
+    assert!(bin_shim_path(&project, "dep").exists());
+
+    link_packages_v2(&project, Vec::new(), &store, LinkerMode::Isolated, None).unwrap();
+    assert_eq!(
+        std::fs::read_link(&member_shim).unwrap(),
+        shim_target,
+        "a project without dependency bins keeps its member shims"
+    );
+    assert!(!bin_shim_path(&project, "dep").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn two_members_declaring_one_command_keep_the_same_owner_across_installs() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("app");
