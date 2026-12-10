@@ -86,6 +86,67 @@ pub(super) fn write_post_install_hash_with_context(
     )
 }
 
+/// The settings the install record of a project holds, which an install
+/// that repeats that install, such as a refresh of its copies, uses again.
+pub(crate) struct RecordedInstall {
+    pub(crate) linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+    dependency_engine_key: String,
+    node_runtime_fingerprint: Option<String>,
+    release_age_policy_key: Option<String>,
+}
+
+impl RecordedInstall {
+    /// The settings of `project_dir`'s install record, `None` without a
+    /// complete one: an install that omitted dependencies writes none.
+    pub(crate) fn read(project_dir: &Path) -> Option<Self> {
+        let record = lpm_common::read_text_file_capped(
+            &project_dir.join(".lpm").join("install-hash"),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let line = |prefix: &str| record.lines().find_map(|line| line.strip_prefix(prefix));
+        let security_analysis_policy = match line("a:")? {
+            "enabled" => lpm_store::SecurityAnalysisPolicy::Enabled,
+            "disabled" => lpm_store::SecurityAnalysisPolicy::Disabled,
+            _ => return None,
+        };
+        Some(Self {
+            linker_mode: lpm_linker::LinkerMode::parse_str(line("l:")?).ok()?,
+            object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy::parse(line("i:")?)?,
+            security_analysis_policy,
+            dependency_engine_key: line("e:")?.to_string(),
+            node_runtime_fingerprint: line("n:")
+                .filter(|fingerprint| *fingerprint != "none")
+                .map(str::to_string),
+            release_age_policy_key: crate::install_state::parse_release_age_policy_line(&record)
+                .map(str::to_string),
+        })
+    }
+
+    /// Records `project_dir`'s install as current again with these
+    /// settings, after a replay of its lockfile that changed only its
+    /// copies of local folders.
+    pub(crate) fn record_again(&self, project_dir: &Path) -> std::io::Result<()> {
+        if super::workspace::withhold_install_record(project_dir) {
+            return Ok(());
+        }
+        let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
+        write_post_install_hash_with_context_and_proof(
+            project_dir,
+            self.linker_mode,
+            self.object_integrity_policy,
+            self.security_analysis_policy,
+            &self.dependency_engine_key,
+            self.node_runtime_fingerprint.as_deref(),
+            self.release_age_policy_key.as_deref(),
+            &lock,
+            None,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_post_install_hash_with_context_and_proof(
     project_dir: &Path,

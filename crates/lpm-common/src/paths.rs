@@ -1081,6 +1081,12 @@ pub fn parent_install_lock_environment(project_root: &Path) -> Result<(String, S
     ))
 }
 
+/// Whether this process runs inside an installation, as a lifecycle script
+/// of one: it holds the install locks its parents took.
+pub fn runs_inside_an_install() -> bool {
+    !inherited_install_locks().is_empty()
+}
+
 fn inherits_install_lock(path: &Path) -> bool {
     let locks = inherited_install_locks();
     if locks.is_empty() {

@@ -368,6 +368,7 @@ pub fn run_watch(
                     &args,
                     mode.as_deref(),
                     super::TaskExecutionOptions {
+                        defer_json_report: false,
                         parallel,
                         continue_on_error,
                         stream,
@@ -377,11 +378,16 @@ pub fn run_watch(
                     &bin_hint,
                     None,
                 )?;
-                let succeeded = report.succeeded_tasks();
-                report.into_result()?;
-                super::sync_injected::refresh_after_blocking(
-                    &runtime, &dir, &succeeded, &client, false,
-                )
+                // A listed task that succeeded refreshes the copies, though a
+                // later one failed, as a run does.
+                let refreshed = super::sync_injected::refresh_after_blocking(
+                    &runtime,
+                    &dir,
+                    &report.succeeded_tasks(),
+                    &client,
+                    false,
+                );
+                report.outcome().and(refreshed)
             });
             match result {
                 Ok(()) => install_ui::done_line(crate::install_ui::terminal_line!(

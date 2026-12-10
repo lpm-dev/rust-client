@@ -95,6 +95,7 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
+pub(crate) use lockfile::lockfile_records_member_copy;
 use lockfile::*;
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -1040,56 +1041,70 @@ where
     Box::pin(make())
 }
 
-/// An offline install of the project at `project_dir` that links its
-/// lockfile's graph again from the store, so its copies of local folders
-/// and of injected workspace members hold those folders' files as they are
-/// now. It installs no other workspace project before or after, and leaves
-/// the lockfile and dependency skills alone.
+/// Links the lockfile graph of the project at `project_dir` again from the
+/// store, offline, so its copies of local folders and injected workspace
+/// members hold those folders' files as they are now, then records the
+/// install as current: with the settings of its install record, installing
+/// no other workspace project, leaving the lockfile and dependency skills
+/// alone, and reporting nothing. `Ok(false)` without changing anything when
+/// the project has no complete install record (an install that omitted
+/// dependencies writes none), whose options it couldn't repeat.
 pub(crate) async fn relink_local_copies(
     client: &RegistryClient,
     project_dir: &Path,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
+    let Some(recorded) = state::RecordedInstall::read(project_dir) else {
+        return Ok(false);
+    };
     let lpm_root = lpm_common::LpmRoot::from_env()?;
     let _member_installs = workspace::MemberInstallScope::enter();
     workspace::note_installed_project(project_dir);
-    Box::pin(run_install_pipeline(
-        client,
-        project_dir,
-        false, // json_output
-        true,  // offline
-        FrozenLockfileMode::Never,
-        false, // force
-        false, // allow_new
-        false, // strict_integrity
-        false, // no_engine_strict
-        None,  // strict_peer_dependencies_override
-        None,  // linker_override
-        crate::lpm_skills_config::LpmSkillsPreference::Config,
-        true,  // no_security_summary
-        false, // auto_build
-        None,  // target_set
-        None,  // direct_versions_out
-        None,  // requested_add_count
-        None,  // script_policy_override
-        None,  // advisor_override
-        None,  // min_release_age_override
-        &[],
-        crate::provenance_fetch::DriftIgnorePolicy::default(),
-        crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
-        InstallOmitPolicy::default(),
-        false, // strict_sandbox
-        false, // no_sandbox
-        false, // verbose
-        false, // audit_after_install
-        false, // timing
-        &[],   // compatibility_bin_names
-        false, // emit_install_report
-        false, // reserve_stdout
-        None,  // caller_context
-        lpm_root,
-    ))
+    // JSON mode with no report keeps the relink off the terminal; the
+    // capture keeps its warnings, which the next install reports.
+    let capture = report_capture::new_capture();
+    report_capture::scope(
+        capture,
+        Box::pin(run_install_pipeline(
+            client,
+            project_dir,
+            true, // json_output
+            true, // offline
+            FrozenLockfileMode::Never,
+            false, // force
+            false, // allow_new
+            false, // strict_integrity
+            false, // no_engine_strict
+            None,  // strict_peer_dependencies_override
+            Some(recorded.linker_mode),
+            crate::lpm_skills_config::LpmSkillsPreference::Config,
+            true,  // no_security_summary
+            false, // auto_build
+            None,  // target_set
+            None,  // direct_versions_out
+            None,  // requested_add_count
+            None,  // script_policy_override
+            None,  // advisor_override
+            None,  // min_release_age_override
+            &[],
+            crate::provenance_fetch::DriftIgnorePolicy::default(),
+            crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+            InstallOmitPolicy::default(),
+            false, // strict_sandbox
+            false, // no_sandbox
+            false, // verbose
+            false, // audit_after_install
+            false, // timing
+            &[],   // compatibility_bin_names
+            false, // emit_install_report
+            false, // reserve_stdout
+            None,  // caller_context
+            lpm_root,
+        )),
+    )
     .await?
-    .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+    .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+    recorded.record_again(project_dir)?;
+    Ok(true)
 }
 
 /// After the install of `project_dir` outside a recursive install, install

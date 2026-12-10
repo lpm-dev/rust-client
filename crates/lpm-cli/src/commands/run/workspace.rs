@@ -622,16 +622,20 @@ pub async fn run_workspace(
                         &required_task_identities[idx],
                     ));
                 }
-                completed_task_states[idx] = Some(report.task_states());
                 // A dependent runs next, so it must see the refreshed copies.
-                super::sync_injected::refresh_after(
-                    &ws_graph.members[idx].path,
-                    &report.succeeded_tasks(),
-                    client,
-                    json_output,
-                )
-                .await?;
-                if report.is_successful() {
+                let refreshed = refresh_outcome(
+                    super::sync_injected::refresh_after(
+                        &ws_graph.members[idx].path,
+                        &report.succeeded_tasks(),
+                        client,
+                        json_output,
+                    )
+                    .await,
+                    &ws_graph.members[idx].name,
+                    continue_on_error,
+                )?;
+                completed_task_states[idx] = Some(member_task_states(&report, refreshed));
+                if report.is_successful() && refreshed {
                     succeeded.fetch_add(1, Ordering::Relaxed);
                 } else {
                     failed_flag.store(true, Ordering::Relaxed);
@@ -697,12 +701,16 @@ pub async fn run_workspace(
                             )?;
                             // Before the member counts as done, so a
                             // dependent never starts on stale copies.
-                            super::sync_injected::refresh_after_blocking(
-                                &runtime,
-                                &member_dir,
-                                &report.succeeded_tasks(),
-                                &client,
-                                json_output,
+                            let refreshed = refresh_outcome(
+                                super::sync_injected::refresh_after_blocking(
+                                    &runtime,
+                                    &member_dir,
+                                    &report.succeeded_tasks(),
+                                    &client,
+                                    json_output,
+                                ),
+                                &member_name,
+                                continue_on_error,
                             )?;
                             let identities = if !no_cache {
                                 Some(required_cache_identities(
@@ -712,14 +720,14 @@ pub async fn run_workspace(
                             } else {
                                 None
                             };
-                            Ok((report, identities))
+                            Ok((report, identities, refreshed))
                         })
                     })
                 },
-                |idx, (report, identities), (completed_identities, completed_states)| {
+                |idx, (report, identities, refreshed), (completed_identities, completed_states)| {
                     completed_identities[idx] = identities;
-                    completed_states[idx] = Some(report.task_states());
-                    if report.is_successful() {
+                    completed_states[idx] = Some(member_task_states(&report, refreshed));
+                    if report.is_successful() && refreshed {
                         succeeded.fetch_add(1, Ordering::Relaxed);
                         true
                     } else {
@@ -754,6 +762,35 @@ pub async fn run_workspace(
     } else {
         Ok(())
     }
+}
+
+/// Whether a member's injected copies were refreshed after its tasks, from
+/// `refreshed`. Under `continue_on_error` a failed refresh fails the member
+/// (its dependents don't run on stale copies) and the run goes on;
+/// otherwise it ends the run.
+fn refresh_outcome(
+    refreshed: Result<(), LpmError>,
+    member_name: &str,
+    continue_on_error: bool,
+) -> Result<bool, LpmError> {
+    match refreshed {
+        Ok(()) => Ok(true),
+        Err(error) if continue_on_error => {
+            install_ui::detail_line(format_run_failure_detail(member_name, error));
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The states of `report`'s tasks as a dependent sees them: all failed when
+/// the member's copies couldn't be refreshed after them.
+fn member_task_states(report: &TaskRunReport, refreshed: bool) -> HashMap<String, bool> {
+    let mut states = report.task_states();
+    if !refreshed {
+        states.values_mut().for_each(|success| *success = false);
+    }
+    states
 }
 
 /// Execute scripts in a single workspace package with task-graph awareness.

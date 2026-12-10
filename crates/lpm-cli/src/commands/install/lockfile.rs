@@ -192,6 +192,27 @@ fn member_list(members: &[String]) -> String {
     )
 }
 
+/// Whether the lockfile of the project at `project_dir` records a copy, not
+/// a link, of the workspace member whose canonical folders (package and
+/// publish) are `member_folders`.
+pub(crate) fn lockfile_records_member_copy(project_dir: &Path, member_folders: &[PathBuf]) -> bool {
+    let Ok(project) = lpm_lockfile::Lockfile::read_for_project(project_dir) else {
+        return false;
+    };
+    project.lockfile.packages.iter().any(|row| {
+        let Some(Ok(lpm_lockfile::Source::Directory { path })) = row.source_kind() else {
+            return false;
+        };
+        let Ok(folder) = project_dir.join(&path).canonicalize() else {
+            return false;
+        };
+        member_folders.contains(&folder)
+            && read_local_manifest_semantics(&folder).is_ok_and(|semantics| {
+                row.manifest_fingerprint.as_deref() != Some(semantics.linked_fingerprint.as_str())
+            })
+    })
+}
+
 pub(super) const MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE: u32 = 2;
 
 pub(super) fn lockfile_needs_dependency_engine_repair(lockfile: &lpm_lockfile::Lockfile) -> bool {

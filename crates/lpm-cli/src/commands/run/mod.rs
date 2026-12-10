@@ -92,7 +92,7 @@ pub fn try_run_multi_sync(
         None,
         &plan,
     )
-    .result?;
+    .finish()?;
     Ok(Some(()))
 }
 
@@ -117,7 +117,7 @@ pub async fn run_multi(
     reject_direct_hidden_scripts(scripts)?;
 
     let plan = prepare_single_package_task_plan(project_dir, scripts)?;
-    let PlanRun { succeeded, result } = run_single_package_plan_sync(
+    let run = run_single_package_plan_sync(
         project_dir,
         scripts,
         extra_args,
@@ -131,24 +131,38 @@ pub async fn run_multi(
         session,
         &plan,
     );
-    let refreshed =
-        sync_injected::refresh_after(project_dir, &succeeded, client, json_output).await;
-    match result {
-        Ok(()) => refreshed,
-        Err(error) => {
-            if let Err(refresh_error) = refreshed {
-                install_ui::warn_untrusted(&refresh_error.to_string());
-            }
-            Err(error)
+    match sync_injected::refresh_after(project_dir, &run.succeeded, client, json_output).await {
+        Ok(()) => run.finish(),
+        // The failed refresh is the command's one outcome.
+        Err(refresh_error) if run.result.is_ok() => Err(refresh_error),
+        Err(refresh_error) => {
+            install_ui::warn_untrusted(&refresh_error.to_string());
+            run.finish()
         }
     }
 }
 
-/// What a run of a project's task plan did: the tasks that succeeded, and
-/// the run's outcome.
+/// What a run of a project's task plan did: the tasks that succeeded, the
+/// run's outcome, and with `--json` its report, which the caller prints
+/// once nothing after the run can fail the command.
 struct PlanRun {
     succeeded: Vec<String>,
     result: Result<(), LpmError>,
+    json_report: Option<(format::TaskRunReport, std::time::Duration)>,
+}
+
+impl PlanRun {
+    fn print_json_report(&self) {
+        if let Some((report, elapsed)) = &self.json_report {
+            report.print_json_summary(*elapsed);
+        }
+    }
+
+    /// The run's outcome, its JSON report printed.
+    fn finish(self) -> Result<(), LpmError> {
+        self.print_json_report();
+        self.result
+    }
 }
 
 /// Bare `lpm run`: the names `lpm run <name>` accepts. The terminal shows
@@ -235,15 +249,18 @@ fn run_single_package_plan_sync(
                 Vec::new()
             },
             result,
+            json_report: None,
         };
     }
 
+    let started = std::time::Instant::now();
     let report = match execute_single_package_task_plan(
         project_dir,
         plan,
         extra_args,
         env_mode,
         TaskExecutionOptions {
+            defer_json_report: json_output,
             parallel,
             continue_on_error,
             stream,
@@ -258,16 +275,21 @@ fn run_single_package_plan_sync(
             return PlanRun {
                 succeeded: Vec::new(),
                 result: Err(error),
+                json_report: None,
             };
         }
     };
     let succeeded = report.succeeded_tasks();
     let result = if total_tasks == 1 && scripts.len() == 1 {
-        report.into_single_result()
+        report.single_outcome()
     } else {
-        report.into_result()
+        report.outcome()
     };
-    PlanRun { succeeded, result }
+    PlanRun {
+        succeeded,
+        result,
+        json_report: json_output.then(|| (report, started.elapsed())),
+    }
 }
 
 struct SinglePackageTaskPlan {
@@ -390,6 +412,8 @@ fn prepare_single_package_task_plan_with_loaded(
 
 #[derive(Clone, Copy)]
 struct TaskExecutionOptions {
+    /// With `json_output`, leave the JSON report for the caller to print.
+    defer_json_report: bool,
     parallel: bool,
     continue_on_error: bool,
     stream: bool,
@@ -407,6 +431,7 @@ fn execute_single_package_task_plan(
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> Result<format::TaskRunReport, LpmError> {
     let TaskExecutionOptions {
+        defer_json_report,
         parallel,
         continue_on_error,
         stream,
@@ -428,6 +453,11 @@ fn execute_single_package_task_plan(
         None
     } else {
         cache::WorkspaceCacheContract::for_cached_project_run(project_dir, &mut no_cache)
+    };
+    let output_policy = if defer_json_report {
+        format::TaskOutputPolicy::standalone_unreported(json_output)
+    } else {
+        format::TaskOutputPolicy::standalone(json_output)
     };
     let report = if parallel || stream {
         let serial_levels;
@@ -455,7 +485,7 @@ fn execute_single_package_task_plan(
             no_cache,
             tasks,
             lpm_config,
-            format::TaskOutputPolicy::standalone(json_output),
+            output_policy,
             bin_hint,
             pkg_scripts,
             &initially_failed_tasks,
@@ -475,7 +505,7 @@ fn execute_single_package_task_plan(
             no_cache,
             tasks,
             lpm_config,
-            format::TaskOutputPolicy::standalone(json_output),
+            output_policy,
             bin_hint,
             pkg_scripts,
             &initially_failed_tasks,
@@ -546,7 +576,7 @@ pub fn try_run_external_shortcut_sync(
             None,
             &plan,
         )
-        .result?;
+        .finish()?;
         return Ok(Some(()));
     }
 

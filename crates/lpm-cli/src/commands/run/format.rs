@@ -59,6 +59,10 @@ impl TaskRunReport {
             .collect()
     }
 
+    pub(super) fn print_json_summary(&self, elapsed: std::time::Duration) {
+        print_json_summary(&self.results, elapsed);
+    }
+
     pub(super) fn task_states(&self) -> HashMap<String, bool> {
         self.results
             .iter()
@@ -73,7 +77,8 @@ impl TaskRunReport {
         self.cache_identities.get(task_name)
     }
 
-    pub(super) fn into_single_result(self) -> Result<(), LpmError> {
+    /// The outcome of a run of one task: its own failure's exit code.
+    pub(super) fn single_outcome(&self) -> Result<(), LpmError> {
         if let Some(result) = self.results.iter().find(|r| !r.success && !r.skipped) {
             Err(LpmError::ExitCode(result.exit_code.unwrap_or(1)))
         } else {
@@ -81,7 +86,7 @@ impl TaskRunReport {
         }
     }
 
-    pub(super) fn into_result(self) -> Result<(), LpmError> {
+    pub(super) fn outcome(&self) -> Result<(), LpmError> {
         let failure_count = self
             .results
             .iter()
@@ -326,6 +331,14 @@ impl TaskOutputPolicy {
             report_json: json,
         }
     }
+    /// [`Self::standalone`] whose JSON report the caller prints.
+    pub(super) fn standalone_unreported(json: bool) -> Self {
+        Self {
+            reserve_stdout: json,
+            report_json: false,
+        }
+    }
+
     pub(super) fn nested(json: bool) -> Self {
         Self {
             reserve_stdout: json,
