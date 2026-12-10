@@ -804,6 +804,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1196,6 +1197,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
@@ -1251,6 +1253,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {

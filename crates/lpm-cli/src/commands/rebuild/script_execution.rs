@@ -72,6 +72,7 @@ impl PreparedPackageScripts {
             read_project_full,
             secret_read_allow: extra_secret_read_allow.to_vec(),
             dependency_read_dirs: tools.sandbox_read_dirs(),
+            workspace_read_dirs: tools.workspace_read_dirs.clone(),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
         let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
@@ -432,6 +433,7 @@ pub(super) fn spawn_lifecycle_child(
         read_project_full,
         secret_read_allow: extra_secret_read_allow.to_vec(),
         dependency_read_dirs: dependency_read_dirs.to_vec(),
+        workspace_read_dirs: Vec::new(),
         extra_write_dirs: extra_write_dirs.to_vec(),
     };
     // thread the resolved `[sandbox] allow-degraded`
@@ -1066,6 +1068,7 @@ mod cancellation_tests {
                 root.path(),
                 super::super::lifecycle_tools::ToolScope::Dependencies,
                 None,
+                &Default::default(),
             )
             .unwrap(),
             "cancel-probe",

@@ -247,6 +247,13 @@ pub struct SandboxSpec {
     /// Validated installed dependency directories and lifecycle tool shims.
     /// Internal callers supply these read-only roots after resolving the package graph.
     pub dependency_read_dirs: Vec<PathBuf>,
+    /// Workspace folders the script's dependencies link to (workspace
+    /// members, or the root), which hold the user's files rather than store
+    /// content. Read-only like [`dependency_read_dirs`](Self::dependency_read_dirs),
+    /// and the secret files the project's are kept from (`.env`, `.npmrc`,
+    /// `.git/config`, …) stay unreadable under each, whatever
+    /// [`read_project_full`](Self::read_project_full) says.
+    pub workspace_read_dirs: Vec<PathBuf>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,
 }
@@ -1327,7 +1334,11 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             return Err(SandboxError::InvalidSpec { reason });
         }
     }
-    for path in &spec.dependency_read_dirs {
+    for path in spec
+        .dependency_read_dirs
+        .iter()
+        .chain(&spec.workspace_read_dirs)
+    {
         if !path.is_absolute()
             || path
                 .components()
@@ -1456,6 +1467,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1706,6 +1718,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![],
         };
         assert!(prepare_writable_dirs(&spec).is_err());
@@ -1728,6 +1741,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![],
         };
         assert!(prepare_writable_dirs(&spec).is_err());
@@ -1749,6 +1763,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1836,6 +1851,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1899,6 +1915,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![extra_a.clone(), extra_b.clone()],
         };
         std::fs::create_dir_all(&spec.package_dir).unwrap();

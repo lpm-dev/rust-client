@@ -112,6 +112,7 @@ pub(crate) fn describe_rules_with_isolation(
     rules.extend(
         spec.dependency_read_dirs
             .iter()
+            .chain(&spec.workspace_read_dirs)
             .cloned()
             .map(|path| (path, RuleAccess::Read)),
     );
@@ -207,6 +208,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }

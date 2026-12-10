@@ -153,6 +153,15 @@ pub(crate) fn render_profile_with_toolchain(
         let quoted = quoted_path(&canonical, "dependency read directory")?;
         push_subpath_rule(&mut out, &quoted);
     }
+    let workspace_read_dirs = spec
+        .workspace_read_dirs
+        .iter()
+        .map(|path| canonicalize_or_passthrough(path, "workspace read directory"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for canonical in &workspace_read_dirs {
+        let quoted = quoted_path(canonical, "workspace read directory")?;
+        push_subpath_rule(&mut out, &quoted);
+    }
     if build_cache_isolation {
         let dependency_root = quoted_path(
             &package_dependency_root(spec, &canon_package_dir),
@@ -226,6 +235,9 @@ pub(crate) fn render_profile_with_toolchain(
     // Specific approved files override these denials; full reads authorize the project.
     if !spec.read_project_full {
         render_secret_denies(&mut out, &canon_project_dir)?;
+    }
+    for canonical in &workspace_read_dirs {
+        render_secret_denies(&mut out, canonical)?;
     }
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
@@ -738,7 +750,33 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_workspace_folder_is_readable_with_its_secret_files_denied() {
+        let mut spec = spec();
+        spec.read_project_full = true;
+        spec.workspace_read_dirs = vec![PathBuf::from("/work/ws/packages/helper")];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(
+            profile.contains("(subpath \"/work/ws/packages/helper\")"),
+            "{profile}"
+        );
+        let denies = profile
+            .split("(deny file-read*")
+            .skip(1)
+            .collect::<String>();
+        for secret in [".env", ".npmrc", ".git/config"] {
+            assert!(
+                denies.contains(&format!("(literal \"/work/ws/packages/helper/{secret}\")")),
+                "{secret} stays unreadable under the member, though the project's are \
+                 readable in full:\n{profile}"
+            );
         }
     }
 

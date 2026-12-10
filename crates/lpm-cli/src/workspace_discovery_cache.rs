@@ -256,6 +256,20 @@ where
         .await
 }
 
+/// Run `f` in a discovery scope of `workspace`, as [`scope_discovery`] runs
+/// a future.
+pub(crate) fn with_discovery<R>(workspace: Arc<Workspace>, f: impl FnOnce() -> R) -> R {
+    let scope_root = workspace.root.clone();
+    ACTIVE_WORKSPACE.sync_scope(
+        ActiveWorkspaceContext {
+            workspace: Some(workspace),
+            scope_root,
+            freshness_cache: Arc::new(WorkspaceFreshnessCache::default()),
+        },
+        || ACTIVE_ROOT_PROVIDER_FINGERPRINT.sync_scope(None, f),
+    )
+}
+
 pub(crate) fn workspace_freshness_snapshot(
     start_dir: &Path,
     build: impl FnOnce() -> WorkspaceFreshnessSnapshot,

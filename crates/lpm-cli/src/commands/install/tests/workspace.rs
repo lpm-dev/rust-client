@@ -46,7 +46,10 @@ fn matching_semver_workspace_dependency_is_extracted_for_local_linking() {
     let members = all_workspace_members(Some(&workspace)).unwrap();
     let mut deps = HashMap::from([("app".to_string(), "^1.0.0".to_string())]);
 
-    let extracted = extract_matching_workspace_semver_deps(&mut deps, &members);
+    let extracted = extract_matching_workspace_semver_deps(
+        &mut deps,
+        &super::super::workspace::WorkspaceMemberIndex::new(members),
+    );
 
     assert!(deps.is_empty());
     assert_eq!(extracted.len(), 1);
@@ -66,7 +69,10 @@ fn incompatible_semver_workspace_dependency_remains_a_registry_dependency() {
     };
     let mut deps = HashMap::from([("app".to_string(), "^2.0.0".to_string())]);
 
-    let extracted = extract_matching_workspace_semver_deps(&mut deps, &[member]);
+    let extracted = extract_matching_workspace_semver_deps(
+        &mut deps,
+        &super::super::workspace::WorkspaceMemberIndex::new(vec![member]),
+    );
 
     assert!(extracted.is_empty());
     assert_eq!(deps.get("app").map(String::as_str), Some("^2.0.0"));
@@ -694,7 +700,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
         super::super::workspace::own_workspace_peer_links(
             &pkg,
             &workspace,
-            &super::super::workspace::members_by_name(&all_members),
+            &super::super::workspace::WorkspaceMemberIndex::new(all_members.clone()),
             omit_policy,
         )
         .0
@@ -732,7 +738,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
         super::super::workspace::own_workspace_peer_links(
             &pkg,
             &workspace,
-            &super::super::workspace::members_by_name(&all_members),
+            &super::super::workspace::WorkspaceMemberIndex::new(all_members.clone()),
             InstallOmitPolicy::default(),
         )
         .0
@@ -784,7 +790,7 @@ fn own_workspace_peer_links_report_a_required_peer_in_a_workspace_without_member
     let (links, warnings) = super::super::workspace::own_workspace_peer_links(
         &pkg,
         &workspace,
-        &super::super::workspace::members_by_name(&all_members),
+        &super::super::workspace::WorkspaceMemberIndex::new(all_members),
         InstallOmitPolicy::default(),
     );
 
@@ -1080,7 +1086,7 @@ fn file_link_member_extraction_skips_canonicalization_without_local_path_deps() 
     pre_extract_file_link_workspace_members_with(
         &mut deps,
         &mut workspace_member_deps,
-        &members,
+        &super::super::workspace::WorkspaceMemberIndex::new(members),
         Path::new("/workspace/packages/member-0"),
         true,
         |path| {
@@ -1129,7 +1135,7 @@ fn file_link_member_extraction_links_local_path_deps_that_resolve_to_members() {
     pre_extract_file_link_workspace_members(
         &mut deps,
         &mut workspace_member_deps,
-        &members,
+        &super::super::workspace::WorkspaceMemberIndex::new(members),
         &root,
         true,
     );

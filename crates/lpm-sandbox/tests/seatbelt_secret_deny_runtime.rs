@@ -43,6 +43,7 @@ fn fixture_spec(project_dir: &Path) -> SandboxSpec {
         read_project_full: false,
         secret_read_allow: Vec::new(),
         dependency_read_dirs: Vec::new(),
+        workspace_read_dirs: Vec::new(),
         extra_write_dirs: Vec::new(),
     }
 }
@@ -51,7 +52,10 @@ fn fixture_spec(project_dir: &Path) -> SandboxSpec {
 /// sandbox and return `(exit_code, stdout, stderr)`. The sandbox
 /// is constructed per call so individual tests get isolated state.
 fn cat_through_sandbox(project_dir: &Path, path_to_cat: &Path) -> (i32, Vec<u8>, Vec<u8>) {
-    let spec = fixture_spec(project_dir);
+    cat_through_sandbox_with(fixture_spec(project_dir), path_to_cat)
+}
+
+fn cat_through_sandbox_with(spec: SandboxSpec, path_to_cat: &Path) -> (i32, Vec<u8>, Vec<u8>) {
     let options = SandboxOptions {
         allow_degraded: false,
         deny_outbound_network: false,
@@ -255,4 +259,32 @@ fn seatbelt_secret_read_allow_restores_dotenv_at_runtime() {
         expected,
         "full .env contents must reach stdout when the file is on the override list"
     );
+}
+
+/// A workspace folder a dependency links to is readable, but its secret
+/// files stay denied like the project's own.
+#[test]
+fn seatbelt_reads_a_workspace_folder_but_denies_its_secret_files_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    std::fs::write(member.path().join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(member.path().join(".env"), "API_KEY=actually-secret\n").unwrap();
+    let spec = || {
+        let mut spec = fixture_spec(project.path());
+        spec.workspace_read_dirs = vec![member.path().to_path_buf()];
+        spec
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &member.path().join("index.js"));
+    assert_eq!(
+        code,
+        0,
+        "the member's code is readable: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(stdout, b"module.exports = 1;\n");
+
+    let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &member.path().join(".env"));
+    assert_ne!(code, 0, "the member's .env read must be denied");
+    assert!(stdout.is_empty(), "no .env bytes leak past the deny");
 }

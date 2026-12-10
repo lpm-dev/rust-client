@@ -195,6 +195,19 @@ pub(crate) fn enumerate_project_secrets(
     Ok(out)
 }
 
+/// The secret files under the spec's workspace read directories, which
+/// the script reads although they hold the user's files.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) fn enumerate_workspace_folder_secrets(
+    spec: &crate::SandboxSpec,
+) -> Result<Vec<PathBuf>, SecretOverlayBuildError> {
+    let mut paths = Vec::new();
+    for folder in &spec.workspace_read_dirs {
+        paths.extend(enumerate_project_secrets(folder, &[])?);
+    }
+    Ok(paths)
+}
+
 /// Enumerates only the project secret files that fall under at least one
 /// path in `readable_roots`. Avoids scanning project subtrees that the
 /// sandbox already withholds at the LSM layer.
@@ -496,15 +509,20 @@ impl SecretOverlaySpec {
         spec: &crate::SandboxSpec,
         readable: &[(PathBuf, crate::landlock_rules::RuleAccess)],
     ) -> Result<Option<Self>, SecretOverlayBuildError> {
-        if spec.read_project_full {
-            return Ok(None);
-        }
-        let readable_roots: Vec<&Path> = readable.iter().map(|(root, _)| root.as_path()).collect();
-        let paths = enumerate_project_secrets_within_roots(
-            &spec.project_dir,
-            &spec.secret_read_allow,
-            &readable_roots,
-        )?;
+        let mut paths = if spec.read_project_full {
+            Vec::new()
+        } else {
+            let readable_roots: Vec<&Path> =
+                readable.iter().map(|(root, _)| root.as_path()).collect();
+            enumerate_project_secrets_within_roots(
+                &spec.project_dir,
+                &spec.secret_read_allow,
+                &readable_roots,
+            )?
+        };
+        paths.extend(enumerate_workspace_folder_secrets(spec)?);
+        paths.sort_unstable();
+        paths.dedup();
         Self::from_paths(paths)
     }
 
@@ -752,6 +770,38 @@ mod tests {
 
     fn enumerate(project_dir: &Path, allow_list: &[PathBuf]) -> Vec<PathBuf> {
         enumerate_project_secrets(project_dir, allow_list).expect("enumerate project secrets")
+    }
+
+    #[test]
+    fn a_workspace_folder_a_script_reads_has_its_secret_files_enumerated() {
+        let project = with_project(|_| {});
+        let member = with_project(|root| {
+            fs::write(root.join(".env"), "SECRET=1").unwrap();
+            fs::write(root.join(".npmrc"), "//registry/:_authToken=x").unwrap();
+            fs::write(root.join("index.js"), "module.exports = 1;").unwrap();
+        });
+        let spec = crate::SandboxSpec {
+            package_dir: project.path().join("pkg"),
+            project_dir: project.path().to_path_buf(),
+            package_name: "pkg".into(),
+            package_version: "1.0.0".into(),
+            store_root: project.path().join("store"),
+            home_dir: project.path().join("home"),
+            tmpdir: project.path().join("tmp"),
+            read_project_full: true,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: vec![member.path().to_path_buf()],
+            extra_write_dirs: Vec::new(),
+        };
+
+        let mut secrets = enumerate_workspace_folder_secrets(&spec).unwrap();
+        secrets.sort();
+
+        assert_eq!(
+            secrets,
+            vec![member.path().join(".env"), member.path().join(".npmrc")]
+        );
     }
 
     #[test]

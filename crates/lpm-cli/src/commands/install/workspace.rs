@@ -67,7 +67,7 @@ pub(super) fn prepare_workspace_install_context(
     let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten();
-    let all_workspace_members = all_workspace_members(workspace.as_deref())?;
+    let members = WorkspaceMemberIndex::new(all_workspace_members(workspace.as_deref())?);
     let WorkspaceMemberLinks {
         member_deps: mut workspace_member_deps,
         own_peers: own_workspace_peers,
@@ -77,10 +77,11 @@ pub(super) fn prepare_workspace_install_context(
         pkg,
         deps,
         workspace.as_deref(),
-        &all_workspace_members,
+        &members,
         omit_policy,
         json_output,
     )?;
+    let all_workspace_members = members.into_members();
     let _ = requested_v2_mode;
     let direct_workspace_member_deps: Vec<WorkspaceMemberLink> = Vec::new();
     let mut own_workspace_peers = own_workspace_peers;
@@ -115,19 +116,18 @@ pub(super) struct WorkspaceMemberLinks {
 /// and install dependencies `deps`, links to their folders: through
 /// `workspace:`, a range a member's version satisfies, a `file:` or `link:`
 /// path, an alias, or an own peer. `deps` loses the dependencies a member
-/// answers. `all_workspace_members` are [`all_workspace_members`] of
-/// `workspace`.
+/// answers. `members` are [`all_workspace_members`] of `workspace`.
 pub(super) fn extract_workspace_member_links(
     project_dir: &Path,
     pkg: &lpm_workspace::PackageJson,
     deps: &mut HashMap<String, String>,
     workspace: Option<&lpm_workspace::Workspace>,
-    all_workspace_members: &[WorkspaceMemberLink],
+    members: &WorkspaceMemberIndex,
     omit_policy: InstallOmitPolicy,
     json_output: bool,
 ) -> Result<WorkspaceMemberLinks, LpmError> {
     let (mut workspace_member_deps, catalog_resolutions) = if let Some(ws) = workspace {
-        let extracted = extract_workspace_protocol_deps(deps, ws)?;
+        let extracted = extract_indexed_workspace_protocol_deps(deps, members)?;
         if !extracted.is_empty() && !json_output {
             for member in &extracted {
                 tracing::debug!(
@@ -147,8 +147,7 @@ pub(super) fn extract_workspace_member_links(
         (Vec::new(), catalog_resolutions)
     };
 
-    let semver_workspace_members =
-        extract_matching_workspace_semver_deps(deps, all_workspace_members);
+    let semver_workspace_members = extract_matching_workspace_semver_deps(deps, members);
     if !semver_workspace_members.is_empty() && !json_output {
         for member in &semver_workspace_members {
             tracing::debug!(
@@ -164,7 +163,7 @@ pub(super) fn extract_workspace_member_links(
     pre_extract_file_link_workspace_members(
         deps,
         &mut workspace_member_deps,
-        all_workspace_members,
+        members,
         project_dir,
         json_output,
     );
@@ -206,12 +205,7 @@ pub(super) fn extract_workspace_member_links(
             let (links, warnings) = if pkg.peer_dependencies.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
-                own_workspace_peer_links(
-                    pkg,
-                    workspace,
-                    &members_by_name(all_workspace_members),
-                    omit_policy,
-                )
+                own_workspace_peer_links(pkg, workspace, members, omit_policy)
             };
             OwnWorkspacePeers {
                 links,
@@ -249,9 +243,55 @@ pub(super) fn linked_member_dirs(
     dirs
 }
 
-/// [`linked_member_dirs`] of the workspace `project_dir` belongs to, built
-/// once per workspace an install scope sees.
-pub(super) fn workspace_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<PathBuf>> {
+/// The projects of the workspace `project_dir` belongs to that an install
+/// can link (the members, and the root when it has a name), by their
+/// canonical package and publish directories, each to its canonical package
+/// directory. Empty outside a workspace.
+pub(crate) fn workspace_project_folders(project_dir: &Path) -> HashMap<PathBuf, PathBuf> {
+    let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+    else {
+        return HashMap::new();
+    };
+    let Ok(members) = all_workspace_members(Some(&workspace)) else {
+        return HashMap::new();
+    };
+    let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+    let mut folders = HashMap::with_capacity(members.len() * 2);
+    for member in &members {
+        let package_dir = canonicalize(&member.package_dir);
+        if member.source_dir != member.package_dir {
+            folders.insert(canonicalize(&member.source_dir), package_dir.clone());
+        }
+        folders.insert(package_dir.clone(), package_dir);
+    }
+    folders
+}
+
+/// [`linked_member_dirs`] of an install's `workspace`, whose members are
+/// `all_workspace_members`; built once per workspace an install scope sees
+/// when the install copies no member from the store (`store_names`).
+pub(super) fn workspace_linked_member_dirs(
+    workspace: Option<&Arc<lpm_workspace::Workspace>>,
+    all_workspace_members: &[WorkspaceMemberLink],
+    store_names: &HashSet<String>,
+) -> Arc<HashSet<PathBuf>> {
+    let Some(workspace) = workspace else {
+        return Arc::clone(&NO_LINKED_MEMBER_DIRS);
+    };
+    if !store_names.is_empty() {
+        return Arc::new(linked_member_dirs(all_workspace_members, store_names));
+    }
+    crate::workspace_discovery_cache::linked_member_dirs(workspace, || {
+        linked_member_dirs(all_workspace_members, store_names)
+    })
+}
+
+/// [`linked_member_dirs`] of the workspace `project_dir` belongs to, for an
+/// install that copies no member from the store; built once per workspace
+/// an install scope sees.
+pub(super) fn project_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<PathBuf>> {
     let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten()
@@ -268,7 +308,7 @@ pub(super) fn workspace_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<Pa
 static NO_LINKED_MEMBER_DIRS: std::sync::LazyLock<Arc<HashSet<PathBuf>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// [`workspace_linked_member_dirs`] for the install of `project_dir` whose
+/// [`project_linked_member_dirs`] for the install of `project_dir` whose
 /// graph is `packages`, looked up only when a package there is a local
 /// folder that could be one of them.
 pub(super) fn linked_member_dirs_for_packages(
@@ -281,7 +321,7 @@ pub(super) fn linked_member_dirs_for_packages(
     if !has_local_folder {
         return Arc::clone(&NO_LINKED_MEMBER_DIRS);
     }
-    workspace_linked_member_dirs(project_dir)
+    project_linked_member_dirs(project_dir)
 }
 
 /// Report that `lpm.lock` records `members` as copies, which an install that
@@ -487,7 +527,7 @@ impl OwnWorkspacePeers {
 pub(super) fn own_workspace_peer_links(
     pkg: &lpm_workspace::PackageJson,
     workspace: &lpm_workspace::Workspace,
-    members_by_name: &MembersByName<'_>,
+    members: &WorkspaceMemberIndex,
     omit_policy: InstallOmitPolicy,
 ) -> (Vec<WorkspaceMemberLink>, Vec<String>) {
     let kept_dependency = |name: &str| {
@@ -526,7 +566,7 @@ pub(super) fn own_workspace_peer_links(
                 ));
             }
         };
-        let member = members_by_name.get(name).copied();
+        let member = members.named(name);
         let range = match lpm_workspace::resolve_catalog_reference(
             name,
             raw_range,
@@ -568,14 +608,60 @@ pub(super) fn own_workspace_peer_links(
     (links, warnings)
 }
 
-/// Workspace members by package name.
-pub(super) type MembersByName<'a> = HashMap<&'a str, &'a WorkspaceMemberLink>;
+/// The workspace projects an install can link ([`all_workspace_members`]),
+/// indexed once for the extraction of many projects' links.
+pub(super) struct WorkspaceMemberIndex {
+    members: Vec<WorkspaceMemberLink>,
+    by_name: HashMap<String, usize>,
+    by_canonical_dir: std::sync::OnceLock<HashMap<PathBuf, usize>>,
+}
 
-pub(super) fn members_by_name(all_workspace_members: &[WorkspaceMemberLink]) -> MembersByName<'_> {
-    all_workspace_members
-        .iter()
-        .map(|member| (member.name.as_str(), member))
-        .collect()
+impl WorkspaceMemberIndex {
+    pub(super) fn new(members: Vec<WorkspaceMemberLink>) -> Self {
+        let by_name = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| (member.name.clone(), index))
+            .collect();
+        Self {
+            members,
+            by_name,
+            by_canonical_dir: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn members(&self) -> &[WorkspaceMemberLink] {
+        &self.members
+    }
+
+    pub(super) fn into_members(self) -> Vec<WorkspaceMemberLink> {
+        self.members
+    }
+
+    /// The member named `name`; discovery refuses two of one name.
+    pub(super) fn named(&self, name: &str) -> Option<&WorkspaceMemberLink> {
+        self.by_name.get(name).map(|&index| &self.members[index])
+    }
+
+    /// The member whose package directory is the canonical `dir`. The
+    /// members' directories are canonicalized with `canonicalize` once, on
+    /// first use; one that can't be keeps its own path.
+    fn at_canonical_dir(
+        &self,
+        dir: &Path,
+        canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    ) -> Option<&WorkspaceMemberLink> {
+        let by_dir = self.by_canonical_dir.get_or_init(|| {
+            let mut by_dir = HashMap::with_capacity(self.members.len());
+            for (index, member) in self.members.iter().enumerate() {
+                let canonical = canonicalize(&member.package_dir)
+                    .unwrap_or_else(|_| member.package_dir.clone());
+                by_dir.entry(canonical).or_insert(index);
+            }
+            by_dir
+        });
+        by_dir.get(dir).map(|&index| &self.members[index])
+    }
 }
 
 /// Report a warning about workspace links: in the install's JSON report
@@ -1002,19 +1088,12 @@ pub(super) fn extract_workspace_protocol_deps(
         let (package, package_dir) = linkable_workspace_packages(workspace)
             .find(|(package, _)| package.name.as_deref() == Some(name.as_str()))
             .ok_or_else(|| {
-                let mut available: Vec<&str> = linkable_workspace_packages(workspace)
-                    .filter_map(|(package, _)| package.name.as_deref())
-                    .collect();
-                available.sort();
-                let available_str = if available.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    available.join(", ")
-                };
-                LpmError::Workspace(format!(
-                    "{range} references package '{name}' which is not a workspace member. \
-                     Available members: {available_str}"
-                ))
+                not_a_workspace_member(
+                    range,
+                    name,
+                    linkable_workspace_packages(workspace)
+                        .filter_map(|(package, _)| package.name.as_deref()),
+                )
             })?;
 
         let version = package.version.as_deref().unwrap_or("0.0.0").to_string();
@@ -1041,34 +1120,81 @@ pub(super) fn extract_workspace_protocol_deps(
     Ok(extracted)
 }
 
+/// [`extract_workspace_protocol_deps`] against `members`, the workspace's
+/// [`all_workspace_members`], which have passed its checks already.
+fn extract_indexed_workspace_protocol_deps(
+    deps: &mut HashMap<String, String>,
+    members: &WorkspaceMemberIndex,
+) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
+    let mut workspace_names: Vec<(&String, &String)> = deps
+        .iter()
+        .filter(|(_, range)| range.starts_with("workspace:"))
+        .collect();
+    if workspace_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    workspace_names.sort_unstable();
+    let mut extracted = Vec::with_capacity(workspace_names.len());
+    for (name, range) in workspace_names {
+        let member = members.named(name).ok_or_else(|| {
+            not_a_workspace_member(
+                range,
+                name,
+                members.members().iter().map(|member| member.name.as_str()),
+            )
+        })?;
+        lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
+            .map_err(LpmError::Workspace)?;
+        extracted.push(WorkspaceMemberLink {
+            link_name: name.clone(),
+            optional: false,
+            ..member.clone()
+        });
+    }
+    for member in &extracted {
+        deps.remove(&member.link_name);
+    }
+    Ok(extracted)
+}
+
+fn not_a_workspace_member<'a>(
+    range: &str,
+    name: &str,
+    available: impl Iterator<Item = &'a str>,
+) -> LpmError {
+    let mut available: Vec<&str> = available.collect();
+    available.sort_unstable();
+    let available = if available.is_empty() {
+        "(none)".to_string()
+    } else {
+        available.join(", ")
+    };
+    LpmError::Workspace(format!(
+        "{range} references package '{name}' which is not a workspace member. \
+         Available members: {available}"
+    ))
+}
+
 pub(super) fn extract_matching_workspace_semver_deps(
     deps: &mut HashMap<String, String>,
-    workspace_members: &[WorkspaceMemberLink],
+    members: &WorkspaceMemberIndex,
 ) -> Vec<WorkspaceMemberLink> {
-    if deps.is_empty() || workspace_members.is_empty() {
+    if deps.is_empty() || members.members().is_empty() {
         return Vec::new();
     }
-
-    let members_by_name: HashMap<&str, &WorkspaceMemberLink> = workspace_members
+    let mut matching: Vec<&WorkspaceMemberLink> = deps
         .iter()
-        .map(|member| (member.name.as_str(), member))
+        .filter_map(|(name, raw_specifier)| {
+            members
+                .named(name)
+                .filter(|member| member_satisfies_semver_range(member, raw_specifier))
+        })
         .collect();
-    let mut matching_names = Vec::new();
-
-    for (name, raw_specifier) in deps.iter() {
-        if members_by_name
-            .get(name.as_str())
-            .is_some_and(|member| member_satisfies_semver_range(member, raw_specifier))
-        {
-            matching_names.push(name.clone());
-        }
-    }
-
-    matching_names.sort_unstable();
-    let mut extracted = Vec::with_capacity(matching_names.len());
-    for name in matching_names {
-        deps.remove(&name);
-        extracted.push((*members_by_name[&name.as_str()]).clone());
+    matching.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    let mut extracted = Vec::with_capacity(matching.len());
+    for member in matching {
+        deps.remove(&member.name);
+        extracted.push(member.clone());
     }
     extracted
 }
@@ -1368,14 +1494,14 @@ pub(super) fn merge_workspace_member_links(
 pub(super) fn pre_extract_file_link_workspace_members(
     deps: &mut HashMap<String, String>,
     workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
-    all_workspace_members: &[WorkspaceMemberLink],
+    members: &WorkspaceMemberIndex,
     project_dir: &Path,
     json_output: bool,
 ) {
     pre_extract_file_link_workspace_members_with(
         deps,
         workspace_member_deps,
-        all_workspace_members,
+        members,
         project_dir,
         json_output,
         crate::workspace_discovery_cache::canonicalize_cached,
@@ -1385,12 +1511,12 @@ pub(super) fn pre_extract_file_link_workspace_members(
 pub(super) fn pre_extract_file_link_workspace_members_with(
     deps: &mut HashMap<String, String>,
     workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
-    all_workspace_members: &[WorkspaceMemberLink],
+    members: &WorkspaceMemberIndex,
     project_dir: &Path,
     json_output: bool,
     canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
 ) {
-    if all_workspace_members.is_empty() {
+    if members.members().is_empty() {
         return;
     }
     // Every importer of a recursive workspace install runs this, so
@@ -1421,10 +1547,6 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
     // permission-restricted intermediate dirs (rare but real on
     // monorepo CI).
     let canonicalize_path = |p: &Path| canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let canonical_members: Vec<(PathBuf, &WorkspaceMemberLink)> = all_workspace_members
-        .iter()
-        .map(|m| (canonicalize_path(&m.package_dir), m))
-        .collect();
 
     let mut to_remove: Vec<(String, WorkspaceMemberLink, String)> = Vec::new();
     for (local_name, raw, path_str) in local_path_deps {
@@ -1443,7 +1565,7 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
                 continue;
             }
         }
-        let Some((_, matched)) = canonical_members.iter().find(|(p, _)| *p == realpath) else {
+        let Some(matched) = members.at_canonical_dir(&realpath, &canonicalize) else {
             continue;
         };
         to_remove.push((

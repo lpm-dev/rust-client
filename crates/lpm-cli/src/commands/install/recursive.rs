@@ -253,7 +253,7 @@ async fn run_selected_workspace_install(
                 async {
         let discovery_started = Instant::now();
         let pre_discovery_root_stamp = capture_root_manifest_stamp(&workspace_root);
-        let workspace = discover_recursive_workspace(cwd)?;
+        let workspace = Arc::new(discover_recursive_workspace(cwd)?);
         let post_discovery_root_stamp = capture_root_manifest_stamp(&workspace.root);
         let root_manifest_stamp = stable_discovery_root_manifest_stamp(
             pre_discovery_root_stamp,
@@ -267,7 +267,10 @@ async fn run_selected_workspace_install(
                 workspace.root.display(),
             )));
         }
-        let mut targets = select_workspace_install_targets(&workspace, selection, options.omit_policy)?;
+        // One discovery scope, so the selection resolves each path once.
+        let mut targets = crate::workspace_discovery_cache::with_discovery(Arc::clone(&workspace), || {
+            select_workspace_install_targets(&workspace, selection, options.omit_policy)
+        })?;
         let discovery_ms = duration_ms(discovery_started.elapsed());
         let legacy_importers = workspace
             .members
@@ -446,11 +449,14 @@ async fn run_selected_workspace_install(
                 .iter()
                 .enumerate()
                 .filter_map(|(index, target)| {
-                    let scripts_allow_union = if target.kind == "root" {
-                        !target.lifecycle.has_dev_preinstall()
-                    } else {
-                        !target.lifecycle.has_scripts()
-                    };
+                    // The root's hooks wait for every target, unless a
+                    // member links it and needs them first.
+                    let scripts_allow_union =
+                        if target.kind == "root" && !target.has_workspace_dependents {
+                            !target.lifecycle.has_dev_preinstall()
+                        } else {
+                            !target.lifecycle.has_scripts()
+                        };
                     (target.has_registry_resolution_roots
                         && scripts_allow_union
                         && target.resolve_ahead_eligible)
@@ -620,7 +626,7 @@ async fn run_selected_workspace_install(
                 // onto the shared fetch semaphore before member replays flood it.
                 tokio::task::yield_now().await;
             }
-            let mut active_workspace = Arc::new(workspace);
+            let mut active_workspace = Arc::clone(&workspace);
             let target_count = targets.len();
             let replay_package_counts = lockfile_replay_ready.then(|| {
                 targets
@@ -691,6 +697,7 @@ async fn run_selected_workspace_install(
                         }
                         let plan = plans[index].take().expect("ready target plan present");
                         let defer_after_install = plan.kind == "root"
+                            && !plan.has_workspace_dependents
                             && plan.lifecycle.has_scripts()
                             && !plan.schedule_after.iter().all(|dep| done[*dep]);
                         started_at[index] = Some(Instant::now());
@@ -1571,10 +1578,7 @@ fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) ->
 fn scripted_local_source_provider_roots(targets: &[WorkspaceInstallTarget]) -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(targets.len());
     for target in targets {
-        if target.kind == "root"
-            || !target.has_workspace_dependents
-            || !target.lifecycle.has_scripts()
-        {
+        if !target.has_workspace_dependents || !target.lifecycle.has_scripts() {
             continue;
         }
         roots.push(
@@ -1828,18 +1832,15 @@ fn target_lockfile_is_replay_ready(
     )
 }
 
-/// Add to `selected` the members its members link that the workspace graph,
-/// which goes by declared names, leaves out (an alias, a `file:` or `link:`
-/// path to a member), and the members those link in turn, as their installs
-/// find them; a member in `production_only` links what its production
-/// dependencies name. Each linked member resolves its own dependencies from
-/// its own `node_modules`, which its own install provides.
 /// The workspace targets `selection` picks, in the order their links need:
-/// a project that links another installs after it. A filtered selection
-/// adds the projects the selected ones link (see
+/// a project that links another installs after it, and the projects of a
+/// cycle install one at a time in path order. A filtered selection adds the
+/// projects the selected ones' installs link (see
 /// [`super::member_closure::WorkspaceLinkGraph`]), the root among them when
 /// one links it; a project selected only through `filter_prod` follows its
-/// production links.
+/// production links. In a run of everything the root installs last, after
+/// every member, unless a member links it: then it installs before that
+/// member.
 fn select_workspace_install_targets(
     workspace: &lpm_workspace::Workspace,
     selection: TargetSelection<'_>,
@@ -1848,7 +1849,6 @@ fn select_workspace_install_targets(
     use super::member_closure::{ROOT, WorkspaceLinkGraph};
 
     let everything = selection.selects_everything();
-    let graph = WorkspaceGraph::from_workspace(workspace);
     let mut links = WorkspaceLinkGraph::new(workspace, omit_policy)?;
     let project_count = links.len();
     let mut selected = vec![false; project_count];
@@ -1864,6 +1864,7 @@ fn select_workspace_install_targets(
             changed_files_ignore_pattern,
             test_pattern,
         } => {
+            let graph = WorkspaceGraph::from_workspace(workspace);
             let select = |all: &[String], prod: &[String]| {
                 crate::workspace_select::select_workspace_target_set(
                     &graph,
@@ -1886,23 +1887,18 @@ fn select_workspace_install_targets(
             } else {
                 select(&[], filter_prod)?
             };
-            // Member `i` of the workspace graph is project `i + 1`.
+            // Member `i` of the workspace graph is project `i + 1`. A project
+            // reached only through `filter_prod` follows its production links.
             let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
             let mut visited: HashSet<(usize, bool)> = HashSet::new();
-            for id in with_all_edges
-                .iter()
-                .flat_map(|&id| std::iter::once(id).chain(graph.transitive_dependencies(id)))
-            {
-                if visited.insert((id + 1, false)) {
-                    queue.push_back((id + 1, false));
+            for &member in &with_all_edges {
+                if visited.insert((member + 1, false)) {
+                    queue.push_back((member + 1, false));
                 }
             }
-            for id in with_prod_edges
-                .iter()
-                .flat_map(|&id| std::iter::once(id).chain(graph.transitive_prod_dependencies(id)))
-            {
-                if !visited.contains(&(id + 1, false)) && visited.insert((id + 1, true)) {
-                    queue.push_back((id + 1, true));
+            for &member in &with_prod_edges {
+                if !visited.contains(&(member + 1, false)) && visited.insert((member + 1, true)) {
+                    queue.push_back((member + 1, true));
                 }
             }
             let mut production_links = None;
@@ -1940,31 +1936,33 @@ fn select_workspace_install_targets(
         }
     }
 
-    // The root installs last in a run of everything, after every member.
-    let ordered_members: Vec<usize> = (1..project_count)
-        .chain((!everything).then_some(ROOT))
-        .filter(|&id| selected[id])
-        .collect();
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); project_count];
-    for &id in &ordered_members {
+    let mut root_linked = false;
+    for id in (0..project_count).filter(|&id| selected[id]) {
         edges[id] = links
             .links(id)
             .iter()
             .copied()
-            .filter(|&linked| selected[linked] && (linked != ROOT || !everything))
+            .filter(|&linked| selected[linked])
             .collect();
+        root_linked |= id != ROOT && edges[id].contains(&ROOT);
     }
-    let (ordered_ids, edges_usable) = match topological_order(&ordered_members, &edges) {
-        Some(order) => (order, true),
-        None => {
-            tracing::warn!("workspace links are cyclic; using deterministic path order");
-            let mut ids = ordered_members.clone();
-            ids.sort_unstable_by(|left, right| links.path(*left).cmp(links.path(*right)));
-            (ids, false)
-        }
-    };
+    let root_last = everything && !root_linked;
+    if root_last {
+        edges[ROOT].clear();
+    }
+    let ordered_members: Vec<usize> = (1..project_count)
+        .chain((!root_last).then_some(ROOT))
+        .filter(|&id| selected[id])
+        .collect();
+    let components = ordered_components(&ordered_members, &edges, |id| links.path(id));
+    if components.iter().any(|component| component.len() > 1) {
+        tracing::warn!(
+            "workspace links are cyclic; installing each cycle's projects in path order"
+        );
+    }
     let mut dependents = vec![false; project_count];
-    for &id in &ordered_ids {
+    for &id in &ordered_members {
         for &linked in &edges[id] {
             dependents[linked] = true;
         }
@@ -1974,54 +1972,57 @@ fn select_workspace_install_targets(
         None => &workspace.root_package,
         Some(member) => &workspace.members[member].package,
     };
-    let mut targets = Vec::with_capacity(ordered_ids.len() + usize::from(everything));
+    let mut targets = Vec::with_capacity(ordered_members.len() + usize::from(root_last));
     let mut target_index_by_id = vec![None::<usize>; project_count];
-    for id in ordered_ids {
-        let path = links.path(id).to_path_buf();
-        let package = package_of(id);
-        target_index_by_id[id] = Some(targets.len());
-        targets.push(WorkspaceInstallTarget {
-            name: match id.checked_sub(1) {
-                None => package
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "(workspace root)".into()),
-                Some(member) => package
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| graph.members[member].name.clone()),
-            },
-            importer: workspace_lockfile::importer_key(&workspace.root, &path)?,
-            kind: if id == ROOT { "root" } else { "member" },
-            lifecycle: crate::commands::root_lifecycle::RootProjectLifecycle::from_package(
-                &path, package,
-            ),
-            dependency_count: package_install_dependency_count(package),
-            has_registry_resolution_roots: package_has_registry_resolution_roots(
-                package, workspace,
-            ),
-            resolve_ahead_eligible: package_allows_resolution_ahead(
-                package,
-                &workspace.root_package.catalogs,
-            ),
-            has_workspace_dependents: dependents[id]
-                || (everything
-                    && package.name.as_deref().is_some_and(|name| {
-                        package_declares_dependency(&workspace.root_package, name)
-                    })),
-            schedule_after: if edges_usable {
-                edges[id]
-                    .iter()
-                    .filter_map(|linked| target_index_by_id[*linked])
-                    .collect()
-            } else {
-                // Cyclic links: chain every target so execution stays
-                // sequential in the deterministic path order instead of
-                // deadlocking on cyclic edges.
-                targets.len().checked_sub(1).into_iter().collect()
-            },
-            path,
-        });
+    for component in &components {
+        let component_start = targets.len();
+        for &id in component {
+            let path = links.path(id).to_path_buf();
+            let package = package_of(id);
+            // Within a cycle each project waits for the one before it; the
+            // links that leave the cycle point at targets already placed.
+            let mut schedule_after: Vec<usize> = edges[id]
+                .iter()
+                .filter_map(|linked| target_index_by_id[*linked])
+                .filter(|&index| index < component_start)
+                .collect();
+            if targets.len() > component_start {
+                schedule_after.push(targets.len() - 1);
+            }
+            target_index_by_id[id] = Some(targets.len());
+            targets.push(WorkspaceInstallTarget {
+                name: match id.checked_sub(1) {
+                    None => package
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "(workspace root)".into()),
+                    Some(member) => package
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("unnamed-{member}")),
+                },
+                importer: workspace_lockfile::importer_key(&workspace.root, &path)?,
+                kind: if id == ROOT { "root" } else { "member" },
+                lifecycle: crate::commands::root_lifecycle::RootProjectLifecycle::from_package(
+                    &path, package,
+                ),
+                dependency_count: package_install_dependency_count(package),
+                has_registry_resolution_roots: package_has_registry_resolution_roots(
+                    package, workspace,
+                ),
+                resolve_ahead_eligible: package_allows_resolution_ahead(
+                    package,
+                    &workspace.root_package.catalogs,
+                ),
+                has_workspace_dependents: dependents[id]
+                    || (root_last
+                        && package.name.as_deref().is_some_and(|name| {
+                            package_declares_dependency(&workspace.root_package, name)
+                        })),
+                schedule_after,
+                path,
+            });
+        }
     }
 
     // Script-bearing targets stay sequential relative to each other so
@@ -2040,7 +2041,7 @@ fn select_workspace_install_targets(
         last_script_target = Some(index);
     }
 
-    if everything {
+    if root_last {
         let schedule_after = (0..targets.len()).collect();
         targets.push(WorkspaceInstallTarget {
             name: workspace
@@ -2072,44 +2073,131 @@ fn select_workspace_install_targets(
     Ok(targets)
 }
 
-/// `nodes` ordered so each comes after the nodes `edges` say it links, ties
-/// kept in `nodes` order; `None` when the links are cyclic.
-fn topological_order(nodes: &[usize], edges: &[Vec<usize>]) -> Option<Vec<usize>> {
-    let mut remaining: HashMap<usize, usize> = nodes
-        .iter()
-        .map(|&node| (node, edges[node].len()))
-        .collect();
-    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &node in nodes {
-        for &linked in &edges[node] {
-            dependents.entry(linked).or_default().push(node);
+/// The strongly connected components of `nodes` under `edges` (indexed by
+/// node; a node's edges are the nodes it links, all among `nodes`), each
+/// after the components it links, ties kept in `nodes` order. A cycle's
+/// nodes are in `path` order.
+fn ordered_components<'p>(
+    nodes: &[usize],
+    edges: &[Vec<usize>],
+    path: impl Fn(usize) -> &'p Path,
+) -> Vec<Vec<usize>> {
+    let components = strongly_connected_components(nodes, edges);
+    let mut component_of = vec![usize::MAX; edges.len()];
+    for (index, component) in components.iter().enumerate() {
+        for &node in component {
+            component_of[node] = index;
         }
     }
-    let position: HashMap<usize, usize> = nodes
+    let mut position = vec![usize::MAX; edges.len()];
+    for (index, &node) in nodes.iter().enumerate() {
+        position[node] = index;
+    }
+    let first_position: Vec<usize> = components
         .iter()
-        .enumerate()
-        .map(|(index, &node)| (node, index))
+        .map(|component| {
+            component
+                .iter()
+                .map(|&node| position[node])
+                .min()
+                .expect("components are never empty")
+        })
         .collect();
-    let mut ready: std::collections::BTreeSet<(usize, usize)> = nodes
-        .iter()
-        .filter(|node| remaining[node] == 0)
-        .map(|&node| (position[&node], node))
+    let mut remaining = vec![0usize; components.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); components.len()];
+    for (index, component) in components.iter().enumerate() {
+        let mut linked: Vec<usize> = component
+            .iter()
+            .flat_map(|&node| edges[node].iter().map(|&other| component_of[other]))
+            .filter(|&other| other != index)
+            .collect();
+        linked.sort_unstable();
+        linked.dedup();
+        remaining[index] = linked.len();
+        for other in linked {
+            dependents[other].push(index);
+        }
+    }
+    let mut ready: std::collections::BTreeSet<(usize, usize)> = (0..components.len())
+        .filter(|&index| remaining[index] == 0)
+        .map(|index| (first_position[index], index))
         .collect();
-    let mut order = Vec::with_capacity(nodes.len());
-    while let Some(first) = ready.pop_first() {
-        let node = first.1;
-        order.push(node);
-        for &dependent in dependents.get(&node).map(Vec::as_slice).unwrap_or_default() {
-            let count = remaining
-                .get_mut(&dependent)
-                .expect("every dependent is a node");
-            *count -= 1;
-            if *count == 0 {
-                ready.insert((position[&dependent], dependent));
+    let mut slots: Vec<Option<Vec<usize>>> = components.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    while let Some((_, index)) = ready.pop_first() {
+        let mut component = slots[index].take().expect("each component is ordered once");
+        if component.len() > 1 {
+            component.sort_by(|left, right| path(*left).cmp(path(*right)));
+        }
+        ordered.push(component);
+        for &dependent in &dependents[index] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.insert((first_position[dependent], dependent));
             }
         }
     }
-    (order.len() == nodes.len()).then_some(order)
+    ordered
+}
+
+/// Tarjan's strongly connected components of `nodes` under `edges` (both
+/// indexed by node), without recursion.
+fn strongly_connected_components(nodes: &[usize], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNVISITED: usize = usize::MAX;
+    let mut index_of = vec![UNVISITED; edges.len()];
+    let mut low = vec![0usize; edges.len()];
+    let mut on_stack = vec![false; edges.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut components = Vec::new();
+    let mut next_index = 0usize;
+    // Each frame is a node and how many of its edges it has followed.
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    for &start in nodes {
+        if index_of[start] != UNVISITED {
+            continue;
+        }
+        let mut descend = Some(start);
+        loop {
+            if let Some(node) = descend.take() {
+                index_of[node] = next_index;
+                low[node] = next_index;
+                next_index += 1;
+                stack.push(node);
+                on_stack[node] = true;
+                frames.push((node, 0));
+            }
+            let Some(frame) = frames.last_mut() else {
+                break;
+            };
+            let node = frame.0;
+            if let Some(&next) = edges[node].get(frame.1) {
+                frame.1 += 1;
+                if index_of[next] == UNVISITED {
+                    descend = Some(next);
+                } else if on_stack[next] {
+                    low[node] = low[node].min(index_of[next]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == index_of[node] {
+                let mut component = Vec::new();
+                loop {
+                    let member = stack.pop().expect("the node is on the stack");
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
+    }
+    components
 }
 
 const TARGET_REPORT_FIELDS: &[&str] = &[
@@ -2685,6 +2773,42 @@ mod tests {
         };
 
         assert!(!policy.parallel_fresh());
+    }
+
+    fn component_order(nodes: &[usize], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+        let paths: Vec<PathBuf> = (0..edges.len())
+            .map(|node| PathBuf::from(format!("/ws/{}", char::from(b'z' - node as u8))))
+            .collect();
+        ordered_components(nodes, edges, |node| paths[node].as_path())
+    }
+
+    #[test]
+    fn an_unrelated_cycle_keeps_the_order_of_the_links_outside_it() {
+        // 1 links 2; 3 and 4 link each other.
+        let edges = vec![vec![], vec![2], vec![], vec![4], vec![3]];
+        assert_eq!(
+            component_order(&[1, 2, 3, 4], &edges),
+            vec![vec![2], vec![1], vec![4, 3]],
+        );
+    }
+
+    #[test]
+    fn a_cycle_installs_after_what_it_links_and_before_what_links_it() {
+        // 1 links the cycle {2, 3}, which links 4.
+        let edges = vec![vec![], vec![2], vec![3], vec![2, 4], vec![]];
+        assert_eq!(
+            component_order(&[1, 2, 3, 4], &edges),
+            vec![vec![4], vec![3, 2], vec![1]],
+        );
+    }
+
+    #[test]
+    fn unlinked_projects_keep_their_given_order() {
+        let edges = vec![vec![], vec![], vec![], vec![]];
+        assert_eq!(
+            component_order(&[3, 1, 2], &edges),
+            vec![vec![3], vec![1], vec![2]],
+        );
     }
 
     #[test]

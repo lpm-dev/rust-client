@@ -4198,6 +4198,7 @@ fn tools_beside_a_node_with_npm(
         &scratch,
         scope,
         Some(node_bin.as_os_str()),
+        &Default::default(),
     )
     .unwrap();
     (root, tools)
@@ -4377,6 +4378,7 @@ fn a_build_that_leads_to_node_gyp_lacks_it_only_when_nothing_supplies_one() {
         &scratch,
         green_scope(&registry_packages, &native),
         Some(host_bin.as_os_str()),
+        &Default::default(),
     )
     .unwrap();
     let lacks = |scripts| tools.lacks_node_gyp(scripts, &project, Some(host_bin.as_os_str()));
@@ -4434,79 +4436,184 @@ fn stored_entry(
     (key, package_dir)
 }
 
+/// A registry `consumer` in a store whose dependency `helper` is a linked
+/// entry for the workspace member at `ws/packages/helper` (its publish
+/// directory `dist` when `publish_dir`), whose own install linked `leaf`
+/// from the store and holds a link to a stray folder elsewhere.
+#[cfg(unix)]
+struct LinkedMemberFixture {
+    root: tempfile::TempDir,
+    links_root: PathBuf,
+    consumer_key: std::sync::Arc<lpm_store::v2::GraphKey>,
+    consumer_dir: PathBuf,
+    /// The member's package directory, canonical.
+    member: PathBuf,
+    /// The folder the linked entry links to, canonical.
+    linked_folder: PathBuf,
+    leaf_dir: PathBuf,
+    stray: PathBuf,
+}
+
+#[cfg(unix)]
+impl LinkedMemberFixture {
+    fn new(publish_dir: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let store = lpm_store::v2::Store::at(root.path().join("store"));
+        let links_root = store.paths().links_root();
+        std::fs::create_dir_all(&links_root).unwrap();
+
+        let (_, leaf_dir) = stored_entry(&links_root, "leaf", Vec::new());
+        let member = root.path().join("ws/packages/helper");
+        std::fs::create_dir_all(member.join("node_modules")).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"helper","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&leaf_dir, member.join("node_modules/leaf")).unwrap();
+        let stray = root.path().join("elsewhere");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::os::unix::fs::symlink(&stray, member.join("node_modules/stray")).unwrap();
+        if publish_dir {
+            std::fs::create_dir_all(member.join("dist")).unwrap();
+            std::fs::write(
+                member.join("dist/package.json"),
+                r#"{"name":"helper","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        }
+        let member = member.canonicalize().unwrap();
+        let linked_folder = if publish_dir {
+            member.join("dist")
+        } else {
+            member.clone()
+        };
+        let helper_key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
+            &lpm_store::v2::GraphKeyInputs::new(
+                "helper",
+                "1.0.0",
+                lpm_store::v2::PlatformTuple::current(),
+                lpm_store::v2::LinkerModeTag::Isolated,
+            ),
+        ));
+        store
+            .populate_linked_directory_entry(lpm_store::v2::LinkedDirectoryEntryRequest {
+                graph_key: std::sync::Arc::clone(&helper_key),
+                source_sri: lpm_store::compute_sri_hash(b"linked helper"),
+                directory: linked_folder.clone(),
+                platform: std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
+                    os: "darwin".into(),
+                    cpu: "arm64".into(),
+                    libc: None,
+                }),
+            })
+            .unwrap();
+
+        let (consumer_key, consumer_dir) = stored_entry(
+            &links_root,
+            "consumer",
+            vec![lpm_store::v2::link_meta::LinkMetaDep {
+                local: "helper".into(),
+                target_graph_key: helper_key.digest_hex(),
+                target_name: "helper".into(),
+                target_version: "1.0.0".into(),
+            }],
+        );
+        std::os::unix::fs::symlink(
+            format!("../../{}/node_modules/helper", helper_key.dir_name()),
+            consumer_dir.parent().unwrap().join("helper"),
+        )
+        .unwrap();
+        let leaf_dir = leaf_dir.canonicalize().unwrap();
+        let stray = stray.canonicalize().unwrap();
+        Self {
+            root,
+            links_root,
+            consumer_key,
+            consumer_dir,
+            member,
+            linked_folder,
+            leaf_dir,
+            stray,
+        }
+    }
+
+    fn workspace_folders(&self) -> lifecycle_tools::WorkspaceFolders {
+        let mut folders = lifecycle_tools::WorkspaceFolders::new();
+        folders.insert(self.member.clone(), self.member.clone());
+        folders.insert(self.linked_folder.clone(), self.member.clone());
+        folders
+    }
+
+    fn prepare(
+        &self,
+        folders: &lifecycle_tools::WorkspaceFolders,
+    ) -> Result<lifecycle_tools::LifecycleTools, String> {
+        let scratch = self.root.path().join("scratch");
+        let _ = std::fs::create_dir(&scratch);
+        lifecycle_tools::LifecycleTools::prepare(
+            &self.consumer_dir,
+            Some(&self.consumer_key.digest_hex()),
+            &self.links_root,
+            &scratch,
+            lifecycle_tools::ToolScope::Dependencies,
+            None,
+            folders,
+        )
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it_installed() {
-    let root = tempfile::tempdir().unwrap();
-    let store = lpm_store::v2::Store::at(root.path().join("store"));
-    let links_root = store.paths().links_root();
-    std::fs::create_dir_all(&links_root).unwrap();
+    let fixture = LinkedMemberFixture::new(false);
 
-    // The member's own install links `leaf` from the store.
-    let (_, leaf_dir) = stored_entry(&links_root, "leaf", Vec::new());
-    let member = root.path().join("ws/packages/helper");
-    std::fs::create_dir_all(member.join("node_modules")).unwrap();
-    std::fs::write(
-        member.join("package.json"),
-        r#"{"name":"helper","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(&leaf_dir, member.join("node_modules/leaf")).unwrap();
-    let member = member.canonicalize().unwrap();
-    let helper_key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
-        &lpm_store::v2::GraphKeyInputs::new(
-            "helper",
-            "1.0.0",
-            lpm_store::v2::PlatformTuple::current(),
-            lpm_store::v2::LinkerModeTag::Isolated,
-        ),
-    ));
-    store
-        .populate_linked_directory_entry(lpm_store::v2::LinkedDirectoryEntryRequest {
-            graph_key: std::sync::Arc::clone(&helper_key),
-            source_sri: lpm_store::compute_sri_hash(b"linked helper"),
-            directory: member.clone(),
-            platform: std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
-                os: "darwin".into(),
-                cpu: "arm64".into(),
-                libc: None,
-            }),
-        })
-        .unwrap();
+    let tools = fixture
+        .prepare(&fixture.workspace_folders())
+        .expect("a linked member is a dependency the script may read");
 
-    // A registry package whose install script runs depends on the member.
-    let (consumer_key, consumer_dir) = stored_entry(
-        &links_root,
-        "consumer",
-        vec![lpm_store::v2::link_meta::LinkMetaDep {
-            local: "helper".into(),
-            target_graph_key: helper_key.digest_hex(),
-            target_name: "helper".into(),
-            target_version: "1.0.0".into(),
-        }],
-    );
-    std::os::unix::fs::symlink(
-        format!("../../{}/node_modules/helper", helper_key.dir_name()),
-        consumer_dir.parent().unwrap().join("helper"),
-    )
-    .unwrap();
-    let scratch = root.path().join("scratch");
-    std::fs::create_dir(&scratch).unwrap();
-
-    let tools = lifecycle_tools::LifecycleTools::prepare(
-        &consumer_dir,
-        Some(&consumer_key.digest_hex()),
-        &links_root,
-        &scratch,
-        lifecycle_tools::ToolScope::Dependencies,
-        None,
-    )
-    .expect("a linked member is a dependency the script may read");
-
+    assert_eq!(tools.workspace_read_dirs, vec![fixture.member.clone()]);
     let read_dirs = tools.sandbox_read_dirs();
-    assert!(read_dirs.contains(&member), "{read_dirs:?}");
     assert!(
-        read_dirs.contains(&leaf_dir.canonicalize().unwrap()),
+        !read_dirs.contains(&fixture.member),
+        "the member is read as a workspace folder: {read_dirs:?}"
+    );
+    assert!(
+        read_dirs.contains(&fixture.leaf_dir),
         "the member's own dependency is readable: {read_dirs:?}"
     );
+    assert!(
+        !read_dirs.contains(&fixture.stray) && !tools.workspace_read_dirs.contains(&fixture.stray),
+        "a folder the member's install didn't link stays unreadable"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lifecycle_package_reads_a_linked_members_publish_directory_and_what_its_project_installed() {
+    let fixture = LinkedMemberFixture::new(true);
+
+    let tools = fixture.prepare(&fixture.workspace_folders()).unwrap();
+
+    assert_eq!(
+        tools.workspace_read_dirs,
+        vec![fixture.linked_folder.clone()]
+    );
+    assert!(
+        tools.sandbox_read_dirs().contains(&fixture.leaf_dir),
+        "the member's project installed its dependencies beside the publish directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lifecycle_dependency_linking_a_folder_outside_the_workspace_is_refused() {
+    let fixture = LinkedMemberFixture::new(false);
+
+    let error = fixture
+        .prepare(&lifecycle_tools::WorkspaceFolders::new())
+        .err()
+        .expect("the linked folder is no workspace project's");
+
+    assert!(error.contains("outside the workspace"), "{error}");
 }

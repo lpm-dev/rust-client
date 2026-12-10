@@ -1331,7 +1331,7 @@ pub(super) async fn run_offline_install_phase(
     }
 
     // Offline replay cannot fresh-resolve, so it trusts lockfile-local source entries.
-    let linked_member_dirs = super::workspace::workspace_linked_member_dirs(project_dir);
+    let linked_member_dirs = super::workspace::project_linked_member_dirs(project_dir);
     let fast = try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
         lockfile_path,
         deps: lockfile_deps,

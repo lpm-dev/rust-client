@@ -3590,6 +3590,8 @@ fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() 
     let tool = member_with_bin(dir.path(), "tool", "tool");
     let shared = member_with_bin(dir.path(), "shared", "shared-cmd");
     // A dependency's shim already holds `shared-cmd`.
+    std::fs::create_dir_all(project.join("node_modules/dependency")).unwrap();
+    std::fs::write(project.join("node_modules/dependency/cli.js"), "").unwrap();
     std::os::unix::fs::symlink("../dependency/cli.js", bin_dir.join("shared-cmd")).unwrap();
     let sources = [
         WorkspaceMemberBinSource {
@@ -3642,6 +3644,171 @@ fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() 
         std::fs::read_link(bin_dir.join("tool")).unwrap(),
         Path::new("../other/cli.js")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn two_members_declaring_one_command_keep_the_same_owner_across_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let first = member_with_bin(dir.path(), "a-tool", "shared");
+    let second = member_with_bin(dir.path(), "b-tool", "shared");
+    let sources = [
+        WorkspaceMemberBinSource {
+            link_name: "a-tool",
+            folder: &first,
+        },
+        WorkspaceMemberBinSource {
+            link_name: "b-tool",
+            folder: &second,
+        },
+    ];
+    let shim = project.join("node_modules/.bin/shared");
+    for round in 0..3 {
+        assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_link(&shim).unwrap(),
+            Path::new("../a-tool/bin/cli.js"),
+            "round {round}"
+        );
+    }
+    let record =
+        std::fs::read_to_string(project.join("node_modules/.lpm/.workspace-member-bins")).unwrap();
+    assert_eq!(record.lines().count(), 1, "{record}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_member_linked_under_two_names_shims_its_commands_through_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    let sources = [
+        WorkspaceMemberBinSource {
+            link_name: "zz-tool",
+            folder: &tool,
+        },
+        WorkspaceMemberBinSource {
+            link_name: "tool",
+            folder: &tool,
+        },
+    ];
+    for _ in 0..2 {
+        link_workspace_member_bins(&project, &sources).unwrap();
+        assert_eq!(
+            std::fs::read_link(project.join("node_modules/.bin/tool")).unwrap(),
+            Path::new("../tool/bin/cli.js")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shim_left_pointing_at_nothing_gives_its_command_to_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let bin_dir = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    // A removed dependency's shim.
+    std::os::unix::fs::symlink("../../.lpm/wrappers/gone/cli.js", bin_dir.join("tool")).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &tool,
+    }];
+
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
+    assert_eq!(
+        std::fs::read_link(bin_dir.join("tool")).unwrap(),
+        Path::new("../tool/bin/cli.js")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn member_shims_never_touch_entries_through_linked_bin_or_state_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &tool,
+    }];
+    link_workspace_member_bins(&project, &sources).unwrap();
+    let shim_form = std::fs::read_link(project.join("node_modules/.bin/tool")).unwrap();
+
+    // `.bin` becomes a link to a folder elsewhere that holds an entry of the
+    // recorded form; the member drops its command.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&shim_form, elsewhere.join("tool")).unwrap();
+    std::fs::remove_dir_all(project.join("node_modules/.bin")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project.join("node_modules/.bin")).unwrap();
+    link_workspace_member_bins(&project, &[]).unwrap();
+    assert!(
+        elsewhere.join("tool").symlink_metadata().is_ok(),
+        "nothing is removed through a linked .bin"
+    );
+
+    // `.lpm` becomes a link to a folder elsewhere.
+    let state_elsewhere = dir.path().join("state-elsewhere");
+    std::fs::create_dir_all(&state_elsewhere).unwrap();
+    std::fs::remove_dir_all(project.join("node_modules/.lpm")).unwrap();
+    std::os::unix::fs::symlink(&state_elsewhere, project.join("node_modules/.lpm")).unwrap();
+    std::fs::remove_file(project.join("node_modules/.bin")).unwrap();
+    assert!(link_workspace_member_bins(&project, &sources).is_err());
+    assert!(
+        std::fs::read_dir(&state_elsewhere)
+            .unwrap()
+            .next()
+            .is_none(),
+        "no record is written through a linked .lpm"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrapped_member_shim_runs_after_the_workspace_moves() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let project = workspace.join("app");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let tool = workspace.join("packages/tool");
+    std::fs::create_dir_all(tool.join("bin")).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"bin/cli.sh"}}"#,
+    )
+    .unwrap();
+    // Not executable, so the shim wraps it in its shebang's interpreter.
+    std::fs::write(tool.join("bin/cli.sh"), "#!/bin/sh\necho member-ran\n").unwrap();
+    std::fs::set_permissions(
+        tool.join("bin/cli.sh"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../../packages/tool", project.join("node_modules/tool")).unwrap();
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &tool,
+    }];
+    link_workspace_member_bins(&project, &sources).unwrap();
+
+    let moved = dir.path().join("moved");
+    std::fs::rename(&workspace, &moved).unwrap();
+    let output = std::process::Command::new(moved.join("app/node_modules/.bin/tool"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "member-ran\n");
 }
 
 #[cfg(unix)]

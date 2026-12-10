@@ -1115,15 +1115,22 @@ pub(crate) fn active_workspace_root() -> Option<PathBuf> {
 /// when that mutation is of the workspace at `root`: a recursive install
 /// nested in it stages its importers there, for the mutation to commit with
 /// its own, rather than committing a lockfile the mutation would replace.
+/// A member install the mutation spawned onto its own task carries only the
+/// target, whose coordinator is the mutation's.
 pub(super) fn active_mutation_coordinator(
     root: &Path,
 ) -> Option<Arc<WorkspaceLockfileCoordinator>> {
+    let same_root = |coordinator: &Arc<WorkspaceLockfileCoordinator>| {
+        lpm_workspace::is_same_directory(&coordinator.root, root).then(|| Arc::clone(coordinator))
+    };
     ACTIVE_TRANSACTION
-        .try_with(|transaction| {
-            lpm_workspace::is_same_directory(&transaction.root, root)
-                .then(|| Arc::clone(&transaction.coordinator))
-        })
+        .try_with(|transaction| same_root(&transaction.coordinator))
         .ok()
+        .or_else(|| {
+            ACTIVE_TARGET
+                .try_with(|target| same_root(&target.coordinator))
+                .ok()
+        })
         .flatten()
 }
 

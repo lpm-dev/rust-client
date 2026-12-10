@@ -103,6 +103,7 @@ use manifest::*;
 pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filtered_add};
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
+pub(crate) use member_closure::workspace_linked_dependency_names;
 use package::*;
 use patches::*;
 pub(crate) use peer::peer_issues_json_value;
@@ -133,6 +134,7 @@ pub(crate) use validation::{FrozenLockfileMode, install_running_in_ci};
 use validation::{
     LockfileValidationInput, LockfileValidationState, validate_install_lockfile_state,
 };
+pub(crate) use workspace::workspace_project_folders;
 use workspace::*;
 pub(crate) use workspace::{MemberMutation, confirm_multi_member_mutation};
 
@@ -2144,7 +2146,11 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         required_member_sources: &required_member_sources,
-        linked_member_dirs: &workspace::workspace_linked_member_dirs(project_dir),
+        linked_member_dirs: &workspace::workspace_linked_member_dirs(
+            workspace.as_ref(),
+            &all_workspace_members,
+            &own_workspace_peers.store_names,
+        ),
         is_add_invocation,
         auto_install_peers,
         json_output,

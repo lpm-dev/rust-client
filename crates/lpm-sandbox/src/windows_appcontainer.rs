@@ -610,17 +610,24 @@ impl AppContainerSandbox {
         for (index, path) in self.spec.extra_write_dirs.iter().enumerate() {
             crate::config::revalidate_effective_write_dir(path, index)?;
         }
-        let secret_read_denied_paths = if self.spec.read_project_full {
+        let secret_policy_error = |error| SandboxError::InvalidSpec {
+            reason: format!("AppContainer secret-read policy preparation failed: {error}"),
+        };
+        let mut secret_read_denied_paths = if self.spec.read_project_full {
             Vec::new()
         } else {
             crate::linux_secret_overlay::enumerate_project_secrets(
                 &self.spec.project_dir,
                 &self.spec.secret_read_allow,
             )
-            .map_err(|error| SandboxError::InvalidSpec {
-                reason: format!("AppContainer secret-read policy preparation failed: {error}"),
-            })?
+            .map_err(secret_policy_error)?
         };
+        secret_read_denied_paths.extend(
+            crate::linux_secret_overlay::enumerate_workspace_folder_secrets(&self.spec)
+                .map_err(secret_policy_error)?,
+        );
+        secret_read_denied_paths.sort_unstable();
+        secret_read_denied_paths.dedup();
 
         let mut helper_cmd = Command::new(&self.helper_path);
 
@@ -888,6 +895,7 @@ pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(2);
     out.extend(crate::project_reads::allowed_project_reads(spec));
     out.extend(spec.dependency_read_dirs.iter().cloned());
+    out.extend(spec.workspace_read_dirs.iter().cloned());
     let nvm = spec.home_dir.join(".nvm").join("versions");
     out.push(nvm);
     out
@@ -1528,6 +1536,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }

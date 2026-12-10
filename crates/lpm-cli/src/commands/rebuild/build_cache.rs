@@ -759,6 +759,20 @@ pub(super) fn remove_build_marker_durably(marker_path: &Path) -> std::io::Result
     Ok(())
 }
 
+/// Why what a package's dependencies are keeps its build out of the cache;
+/// `None` when they allow it.
+fn dependency_bypass_reason(tools: &LifecycleTools) -> Option<&'static str> {
+    // Build artifacts cannot represent linker-owned links that escape the package tree.
+    if tools.has_nested_dependency {
+        return Some("package contains a nested same-name dependency link");
+    }
+    // A workspace folder is the user's live files, which no key stands for.
+    if !tools.workspace_read_dirs.is_empty() {
+        return Some("package depends on a linked workspace folder");
+    }
+    None
+}
+
 pub(super) fn build_key_for_package(
     invocation: &BuildCacheInvocation,
     package: &ScriptablePackage,
@@ -766,9 +780,8 @@ pub(super) fn build_key_for_package(
     tools: &LifecycleTools,
     scratch_path: &Path,
 ) -> Option<BuildCacheKey> {
-    // Build artifacts cannot represent linker-owned links that escape the package tree.
-    if tools.has_nested_dependency {
-        debug_bypass("package contains a nested same-name dependency link");
+    if let Some(reason) = dependency_bypass_reason(tools) {
+        debug_bypass(reason);
         return None;
     }
     let Some(graph_key_digest) = package.graph_key_digest.as_ref() else {
@@ -2457,6 +2470,29 @@ mod tests {
     }
 
     #[test]
+    fn a_package_depending_on_a_linked_workspace_folder_bypasses_the_build_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut tools = LifecycleTools::prepare(
+            temp.path(),
+            None,
+            temp.path(),
+            temp.path(),
+            super::super::lifecycle_tools::ToolScope::Dependencies,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(dependency_bypass_reason(&tools), None);
+
+        tools.workspace_read_dirs = vec![temp.path().join("packages/helper")];
+
+        assert_eq!(
+            dependency_bypass_reason(&tools),
+            Some("package depends on a linked workspace folder")
+        );
+    }
+
+    #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn runtime_only_key_is_rejected_when_project_node_shadows_trusted_runtime() {
         use std::os::unix::fs::PermissionsExt;
@@ -2534,6 +2570,7 @@ mod tests {
                     &project,
                     super::super::lifecycle_tools::ToolScope::Dependencies,
                     None,
+                    &Default::default(),
                 )
                 .unwrap(),
                 &project

@@ -16107,19 +16107,25 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
     assert_root_symlink_exists(&project, "foo");
     assert_root_symlink_missing(&project, "bar");
 
-    // Edit foo's manifest to add `bar: workspace:*`.
+    // Edit foo's manifest to add `bar: workspace:*` and a command, which
+    // the root's own install shims through its link to foo.
     project.write_file(
         "packages/foo/package.json",
         r#"{
   "name": "foo",
   "version": "1.0.0",
+  "bin": { "foo-cli": "cli.js" },
   "dependencies": { "bar": "workspace:*" }
 }"#,
     );
+    project.write_file(
+        "packages/foo/cli.js",
+        "#!/usr/bin/env node\nconsole.log('foo');\n",
+    );
 
-    // Second install must NOT take the up-to-date fast-exit; the
-    // member-manifest hash fold causes invalidation and foo's own install
-    // links bar.
+    // Second install must NOT take the root's up-to-date fast-exit: the
+    // member-manifest hash fold invalidates it, so the root relinks foo's
+    // command, and foo's own install links bar.
     let out2 = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -16130,6 +16136,20 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert_root_symlink_exists(&project, "foo");
+    let command = if cfg!(windows) {
+        "foo-cli.cmd"
+    } else {
+        "foo-cli"
+    };
+    assert!(
+        project
+            .path()
+            .join("node_modules/.bin")
+            .join(command)
+            .symlink_metadata()
+            .is_ok(),
+        "the root's install ran again and shimmed foo's new command"
+    );
     assert_member_link_resolves_to(
         &project,
         "packages/foo",

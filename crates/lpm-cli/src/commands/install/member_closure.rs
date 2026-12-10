@@ -7,11 +7,11 @@
 //! its importer in `lpm.lock` records it, so the installs after that put it
 //! in place first.
 
-use super::workspace::{WorkspaceMemberLink, WorkspaceMemberLinks};
+use super::workspace::{WorkspaceMemberIndex, WorkspaceMemberLinks};
 use super::{InstallCompletion, InstallOmitPolicy, RecursiveInstallOptions};
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -95,12 +95,17 @@ pub(super) struct WorkspaceLinkGraph<'w> {
     workspace: &'w lpm_workspace::Workspace,
     paths: Vec<PathBuf>,
     canonical: Vec<PathBuf>,
+    /// The projects' directories as the workspace discovered them, which
+    /// extraction's links carry, to their projects.
+    by_path: HashMap<PathBuf, usize>,
     /// Canonical package and publish directories, to their projects.
     by_dir: HashMap<PathBuf, usize>,
-    all_members: Vec<WorkspaceMemberLink>,
+    members: WorkspaceMemberIndex,
     omit_policy: InstallOmitPolicy,
     links: Vec<Option<Vec<usize>>>,
-    lockfile: Option<Option<Arc<lpm_lockfile::Lockfile>>>,
+    /// The projects each project's importer reaches, found for every
+    /// project at once from `lpm.lock`.
+    recorded_links: Option<HashMap<usize, Vec<usize>>>,
 }
 
 impl<'w> WorkspaceLinkGraph<'w> {
@@ -111,16 +116,22 @@ impl<'w> WorkspaceLinkGraph<'w> {
         omit_policy: InstallOmitPolicy,
     ) -> Result<Self, LpmError> {
         let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-        let all_members = super::workspace::all_workspace_members(Some(workspace))?;
+        let members =
+            WorkspaceMemberIndex::new(super::workspace::all_workspace_members(Some(workspace))?);
         let mut paths = Vec::with_capacity(workspace.members.len() + 1);
         paths.push(workspace.root.clone());
         paths.extend(workspace.members.iter().map(|member| member.path.clone()));
         let canonical: Vec<PathBuf> = paths.iter().map(|path| canonicalize(path)).collect();
+        let by_path = paths
+            .iter()
+            .enumerate()
+            .map(|(id, path)| (path.clone(), id))
+            .collect();
         let mut by_dir = HashMap::with_capacity(paths.len() * 2);
         for (id, dir) in canonical.iter().enumerate() {
             by_dir.insert(dir.clone(), id);
         }
-        for member in &all_members {
+        for member in members.members() {
             if member.source_dir == member.package_dir {
                 continue;
             }
@@ -133,11 +144,12 @@ impl<'w> WorkspaceLinkGraph<'w> {
             workspace,
             paths,
             canonical,
+            by_path,
             by_dir,
-            all_members,
+            members,
             omit_policy,
             links: vec![None; project_count],
-            lockfile: None,
+            recorded_links: None,
         })
     }
 
@@ -171,7 +183,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
     pub(super) fn links(&mut self, id: usize) -> &[usize] {
         if self.links[id].is_none() {
             let mut found = self.declared_links(id);
-            found.extend(self.lockfile_links(id));
+            found.extend_from_slice(self.lockfile_links(id));
             found.sort_unstable();
             found.dedup();
             found.retain(|&other| other != id);
@@ -201,7 +213,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             package,
             &mut deps,
             Some(self.workspace),
-            &self.all_members,
+            &self.members,
             self.omit_policy,
             true,
         )
@@ -215,41 +227,176 @@ impl<'w> WorkspaceLinkGraph<'w> {
         let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
         member_deps
             .iter()
-            .filter_map(|member| self.project_of(&canonicalize(&member.package_dir)))
+            .filter_map(|member| {
+                self.by_path
+                    .get(&member.package_dir)
+                    .copied()
+                    .or_else(|| self.project_of(&canonicalize(&member.package_dir)))
+            })
             .collect()
     }
 
     /// The projects packages in `id`'s graph reach, as its importer in
-    /// `lpm.lock` records them: the rows whose folder is a project's.
-    fn lockfile_links(&mut self, id: usize) -> Vec<usize> {
+    /// `lpm.lock` records them.
+    fn lockfile_links(&mut self, id: usize) -> &[usize] {
+        if self.recorded_links.is_none() {
+            self.recorded_links = Some(self.read_recorded_links());
+        }
+        self.recorded_links
+            .as_ref()
+            .and_then(|recorded| recorded.get(&id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// For each project whose importer in `lpm.lock` holds a row for a
+    /// project's folder, the projects such rows name that its install still
+    /// reaches. Most lockfiles hold no such row, which one pass over the
+    /// rows finds; only the importers holding one are walked.
+    fn read_recorded_links(&self) -> HashMap<usize, Vec<usize>> {
         let root = &self.workspace.root;
-        let union = self
-            .lockfile
-            .get_or_insert_with(|| {
-                lpm_lockfile::Lockfile::read_shared(&root.join(lpm_lockfile::LOCKFILE_NAME)).ok()
-            })
-            .clone();
-        let Some(union) = union else {
-            return Vec::new();
+        let mut found = HashMap::new();
+        let Ok(union) =
+            lpm_lockfile::Lockfile::read_shared(&root.join(lpm_lockfile::LOCKFILE_NAME))
+        else {
+            return found;
         };
-        let Ok(importer) = super::workspace_lockfile::importer_key(root, &self.paths[id]) else {
-            return Vec::new();
-        };
-        let Ok(projection) = union.project_importer(&importer) else {
-            return Vec::new();
-        };
-        let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-        projection
-            .packages
+        // Without instance ids the rows don't say which dependency reaches
+        // them; the next install records them with ids.
+        if union.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
+            return found;
+        }
+        if !union.has_workspace_projections() {
+            if union.packages.iter().any(|row| local_folder(row).is_some()) {
+                let reached = self.reached_projects(
+                    ROOT,
+                    union.importers.get("."),
+                    &union.root_resolutions,
+                    union.packages.iter(),
+                );
+                if !reached.is_empty() {
+                    found.insert(ROOT, reached);
+                }
+            }
+            return found;
+        }
+        let folder_rows: HashSet<&str> = union
+            .workspace_packages
             .iter()
-            .filter_map(|row| {
-                let source = row.source.as_deref()?;
-                let path = source
-                    .strip_prefix("directory+")
-                    .or_else(|| source.strip_prefix("link+"))?;
-                self.project_of(&canonicalize(&self.paths[id].join(path)))
+            .filter(|(_, row)| local_folder(row).is_some())
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if folder_rows.is_empty() {
+            return found;
+        }
+        let project_by_importer: HashMap<String, usize> = (0..self.len())
+            .filter_map(|id| {
+                let importer =
+                    super::workspace_lockfile::importer_key(root, &self.paths[id]).ok()?;
+                Some((importer, id))
             })
-            .collect()
+            .collect();
+        for (importer, snapshot) in &union.importers {
+            if !snapshot
+                .locked_packages
+                .iter()
+                .any(|key| folder_rows.contains(key.as_str()))
+            {
+                continue;
+            }
+            let Some(&id) = project_by_importer.get(importer) else {
+                continue;
+            };
+            let reached = self.reached_projects(
+                id,
+                Some(snapshot),
+                &snapshot.root_resolutions,
+                snapshot
+                    .locked_packages
+                    .iter()
+                    .filter_map(|key| union.workspace_packages.get(key)),
+            );
+            if !reached.is_empty() {
+                found.insert(id, reached);
+            }
+        }
+        found
+    }
+
+    /// The projects whose folders the rows of `id`'s importer name, reached
+    /// from the root resolutions of the dependencies its manifest still
+    /// declares as `recorded` records them and its install keeps, through
+    /// dependencies the install keeps.
+    fn reached_projects<'l>(
+        &self,
+        id: usize,
+        recorded: Option<&lpm_lockfile::ImporterSnapshot>,
+        root_resolutions: &lpm_lockfile::RootResolutions,
+        rows: impl Iterator<Item = &'l lpm_lockfile::LockedPackage>,
+    ) -> Vec<usize> {
+        let by_instance: HashMap<lpm_common::PackageInstanceId, &lpm_lockfile::LockedPackage> =
+            rows.filter_map(|row| Some((row.instance_id?, row)))
+                .collect();
+        let package = self.package(id);
+        let omit = self.omit_policy;
+        let kept = |name: &str| {
+            let declared =
+                |current: &HashMap<String, String>,
+                 recorded: Option<&std::collections::BTreeMap<String, String>>| {
+                    current.get(name).is_some_and(|spec| {
+                        recorded.is_none_or(|recorded| recorded.get(name) == Some(spec))
+                    })
+                };
+            declared(&package.dependencies, recorded.map(|r| &r.dependencies))
+                || declared(
+                    &package.peer_dependencies,
+                    recorded.map(|r| &r.peer_dependencies),
+                )
+                || (!omit.optional
+                    && declared(
+                        &package.optional_dependencies,
+                        recorded.map(|r| &r.optional_dependencies),
+                    ))
+                || (!omit.dev
+                    && declared(
+                        &package.dev_dependencies,
+                        recorded.map(|r| &r.dev_dependencies),
+                    ))
+        };
+        let mut seen = HashSet::new();
+        let mut pending: Vec<&lpm_lockfile::LockedPackage> = root_resolutions
+            .iter()
+            .filter(|(name, _)| kept(name))
+            .filter_map(|(_, root)| root.instance_id)
+            .filter(|instance| seen.insert(*instance))
+            .filter_map(|instance| by_instance.get(&instance).copied())
+            .collect();
+        let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+        let mut reached = Vec::new();
+        while let Some(row) = pending.pop() {
+            if omit.optional && row.optional {
+                continue;
+            }
+            if let Some(folder) = local_folder(row)
+                && let Some(project) = self.project_of(&canonicalize(&self.paths[id].join(folder)))
+            {
+                reached.push(project);
+            }
+            let dependencies = row
+                .dependency_targets
+                .iter()
+                .filter(|(local, _)| {
+                    !(omit.optional && row.optional_dependencies.binary_search(local).is_ok())
+                })
+                .map(|(_, target)| target);
+            for target in dependencies.chain(row.peer_targets.values()) {
+                if seen.insert(*target)
+                    && let Some(next) = by_instance.get(target)
+                {
+                    pending.push(next);
+                }
+            }
+        }
+        reached
     }
 
     /// The projects `starts` link, directly or through the projects they
@@ -276,6 +423,55 @@ impl<'w> WorkspaceLinkGraph<'w> {
         }
         reached
     }
+}
+
+/// The local names under which the install of the project at
+/// `project_dir`, whose manifest is `package`, links workspace projects to
+/// their folders: its lockfile keeps no row for them.
+pub(crate) fn workspace_linked_dependency_names(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+) -> HashSet<String> {
+    let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+    else {
+        return HashSet::new();
+    };
+    let Ok(members) = super::workspace::all_workspace_members(Some(&*workspace)) else {
+        return HashSet::new();
+    };
+    let members = WorkspaceMemberIndex::new(members);
+    let mut deps = super::manifest::manifest_install_deps(package);
+    let Ok(WorkspaceMemberLinks {
+        member_deps,
+        own_peers,
+        ..
+    }) = super::workspace::extract_workspace_member_links(
+        project_dir,
+        package,
+        &mut deps,
+        Some(&*workspace),
+        &members,
+        InstallOmitPolicy::default(),
+        true,
+    )
+    else {
+        return HashSet::new();
+    };
+    member_deps
+        .into_iter()
+        .chain(own_peers.links)
+        .map(|member| member.link_name)
+        .collect()
+}
+
+/// The folder a lockfile row names, relative to its importer's.
+fn local_folder(row: &lpm_lockfile::LockedPackage) -> Option<&str> {
+    let source = row.source.as_deref()?;
+    source
+        .strip_prefix("directory+")
+        .or_else(|| source.strip_prefix("link+"))
 }
 
 type MembersInstall<'a> = Pin<Box<dyn Future<Output = Result<(), LpmError>> + Send + 'a>>;

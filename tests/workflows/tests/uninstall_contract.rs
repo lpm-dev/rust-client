@@ -553,3 +553,60 @@ async fn uninstall_rejects_a_missing_required_root_and_restores_the_manifest() {
     assert_eq!(project.read_file("lpm.lock"), lock);
     assert!(project.file_exists("node_modules/remove-me/package.json"));
 }
+
+#[tokio::test]
+async fn uninstall_succeeds_in_a_project_that_links_workspace_members() {
+    let registry = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({"name":"leaf","version":"1.0.0","main":"index.js"}),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    );
+    registry.with_package("leaf", "1.0.0", &tarball).await;
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{"name":"rm-ws","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+        );
+        for name in ["by-protocol", "by-range", "by-path"] {
+            project.write_file(
+                &format!("packages/{name}/package.json"),
+                &format!(r#"{{"name":"@fixture/{name}","version":"1.0.0"}}"#),
+            );
+        }
+        project.write_file(
+            "packages/app/package.json",
+            r#"{"name":"@fixture/app","version":"1.0.0","dependencies":{"@fixture/by-protocol":"workspace:*","@fixture/by-range":"^1.0.0","@fixture/by-path":"file:../by-path","leaf":"1.0.0"}}"#,
+        );
+        let app = project.path().join("packages/app");
+        lpm_with_registry(&project, &registry.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(&app)
+            .args(["install", "--no-skills", "--no-security-summary"])
+            .assert()
+            .success();
+
+        let output = lpm_with_registry(&project, &registry.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(&app)
+            .args(["uninstall", "leaf", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{store_version}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&project.read_file("packages/app/package.json")).unwrap();
+        assert!(
+            manifest["dependencies"].get("leaf").is_none(),
+            "{store_version}"
+        );
+        for name in ["by-protocol", "by-range", "by-path"] {
+            assert!(
+                app.join("node_modules/@fixture").join(name).exists(),
+                "{store_version}: the linked member {name} stays linked"
+            );
+        }
+    }
+}

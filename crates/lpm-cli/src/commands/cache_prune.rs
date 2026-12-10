@@ -1642,18 +1642,30 @@ fn add_canonical_link_to_store(
     links_roots_canonical: &[PathBuf],
     outputs: &mut [HashSet<PathBuf>],
 ) -> Result<(), LpmError> {
-    let canonical = std::fs::canonicalize(candidate)
-        .map_err(|error| prune_inspection_error(candidate, error))?;
+    // A store entry that links a local folder resolves to that folder, or to
+    // nothing once the folder moves, so a project link to it is found by the
+    // entry it names.
+    let add_named_entry = |outputs: &mut [HashSet<PathBuf>]| {
+        let Some(entry_package_dir) = link_target_without_its_last_hop(candidate) else {
+            return false;
+        };
+        let mut found = false;
+        for (links_root, output) in links_roots_canonical.iter().zip(outputs) {
+            found |= add_canonical_if_link_descendant(&entry_package_dir, links_root, output);
+        }
+        found
+    };
+    let canonical = match std::fs::canonicalize(candidate) {
+        Ok(canonical) => canonical,
+        Err(_) if add_named_entry(outputs) => return Ok(()),
+        Err(error) => return Err(prune_inspection_error(candidate, error)),
+    };
     let mut found = false;
     for (links_root, output) in links_roots_canonical.iter().zip(outputs.iter_mut()) {
         found |= add_canonical_if_link_descendant(&canonical, links_root, output);
     }
-    // A store entry that links a local folder resolves to that folder, so
-    // a project link to it is found by the entry it names.
-    if !found && let Some(entry_package_dir) = link_target_without_its_last_hop(candidate) {
-        for (links_root, output) in links_roots_canonical.iter().zip(outputs) {
-            add_canonical_if_link_descendant(&entry_package_dir, links_root, output);
-        }
+    if !found {
+        add_named_entry(outputs);
     }
     Ok(())
 }
@@ -3306,6 +3318,25 @@ mod tests {
         let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
 
         assert_eq!(summary.link_entries_reachable, 2);
+        assert!(summary.link_entries_orphaned.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_keeps_a_linked_member_entry_a_project_links_after_its_folder_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let project = dir.path().join("project");
+        synthesize_project(&project, &store, &[("member", member_key)]);
+        known_projects::register(&root.known_projects(), &project).unwrap();
+        std::fs::rename(&member, dir.path().join("workspace-moved")).unwrap();
+
+        let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
+
+        assert_eq!(summary.link_entries_reachable, 1);
         assert!(summary.link_entries_orphaned.is_empty());
     }
 
