@@ -2677,13 +2677,13 @@ mod tests {
                 "a-package-with-a-long-name".repeat(4)
             ))
         };
-        let read_dirs: Vec<PathBuf> = (0..150).map(|index| entry(index).join("package")).collect();
-        let links: Vec<PathBuf> = (0..150)
+        let read_dirs: Vec<PathBuf> = (0..200).map(|index| entry(index).join("package")).collect();
+        let links: Vec<PathBuf> = (0..200)
             .map(|index| entry(index).join("dependency"))
             .collect();
+        // Only the folders ever went on the command line, as `--readable-dir`.
         let inline: usize = read_dirs
             .iter()
-            .chain(&links)
             .map(|path| path.as_os_str().len() + "--readable-dir ".len())
             .sum();
         assert!(inline > 32_767, "{inline} characters fit on a command line");

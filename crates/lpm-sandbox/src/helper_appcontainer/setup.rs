@@ -1961,6 +1961,65 @@ mod tests {
     }
 
     #[test]
+    fn a_run_records_the_links_it_will_resolve_before_it_grants_any() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let mut args = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version",
+                &crate::helper_protocol::PROTOCOL_VERSION.to_string(),
+                "--appcontainer-name",
+                "LpmRunLinkOrderTest",
+                "--stdio-stdin",
+                "null",
+                "--stdio-stdout",
+                "null",
+                "--stdio-stderr",
+                "null",
+                "--",
+                "cmd.exe",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        args.readable_links = vec![link.clone()];
+        let sid = derive_appcontainer_sid("LpmRunLinkOrderTest").unwrap();
+        let mut recorded = None;
+
+        let prepared = prepare(&args, &sid, |_, links| {
+            recorded = Some((links.to_vec(), link_grants(&link, sid.0, LINK_ACCESS)));
+            Err(AppContainerError::Setup {
+                reason: "the record can't be written".into(),
+            })
+        });
+
+        if let (Err(AppContainerError::SetupRequired { path }), None) = (&prepared, &recorded) {
+            eprintln!(
+                "skipping: without the sandbox setup this account can't pass through {}",
+                path.display()
+            );
+            return;
+        }
+        assert!(
+            matches!(prepared, Err(AppContainerError::Setup { .. })),
+            "a run that can't record its access sets none"
+        );
+        let canonical = link
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join("dependency");
+        assert_eq!(
+            recorded,
+            Some((vec![canonical], false)),
+            "the link is named before it is granted"
+        );
+        assert!(!link_grants(&link, sid.0, LINK_ACCESS));
+    }
+
+    #[test]
     fn a_listed_link_is_resolvable_for_the_run_and_what_it_leads_to_gets_nothing() {
         let root = tempfile::tempdir().unwrap();
         let (link, target) = store_link(root.path());
@@ -2652,10 +2711,18 @@ mod tests {
             outside_before,
             "the walk stops at the link"
         );
-        walk::children(&target, &entry.path, sid.raw(), None).unwrap();
+        // A removal saves what it replaces, as `--remove` does, to put it
+        // back if a later step fails.
+        let mut journal = Vec::new();
+        walk::children_saving(&target, &entry.path, sid.raw(), None, Some(&mut journal)).unwrap();
         assert!(
             !link_grants(&link, sid.raw(), LINK_ACCESS),
             "removing the tool's access takes it off the link too"
+        );
+        restore_saved(journal).unwrap();
+        assert!(
+            link_grants(&link, sid.raw(), LINK_ACCESS),
+            "undoing the removal puts the link's entry back"
         );
     }
 
