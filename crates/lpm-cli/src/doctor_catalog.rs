@@ -912,6 +912,18 @@ pub static LOCAL_SOURCE_LINK_MISSING: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static LOCAL_SOURCE_EMPTY_PATH: CheckEntry = CheckEntry {
+    code: "local_source_empty_path",
+    name: "Local sources",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "A `file:` / `link:` dependency names no path.",
+    when_fires: "The specifier is a bare `file:` or `link:`, which install refuses.",
+    remediation: "Add the path after `file:` or `link:` in package.json.",
+    possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
+
 pub static LOCAL_SOURCE_UNREADABLE: CheckEntry = CheckEntry {
     code: "local_source_unreadable",
     name: "Local sources",
@@ -2175,6 +2187,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &LOCAL_SOURCE_INVALID_TYPE,
     &LOCAL_SOURCE_LINK_TO_FILE,
     &LOCAL_SOURCE_LINK_MISSING,
+    &LOCAL_SOURCE_EMPTY_PATH,
     &LOCAL_SOURCE_UNREADABLE,
     // lpm.json
     &LPM_JSON_VALID,

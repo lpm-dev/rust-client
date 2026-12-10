@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use lpm_resolver::{Specifier, SpecifierParseError};
+
 use crate::commands::install::{LinkFolder, link_target};
 use crate::doctor_catalog;
 
@@ -17,6 +19,7 @@ use super::check::Check;
 ///   surfaces it pre-install so users can fix the package.json.
 /// - **Warn** instead for a missing `link:` folder, which the virtual
 ///   store links before it exists (a **Fail** under store v1).
+/// - **Fail** for a bare `file:` or `link:`, which names no path.
 /// - **Fail** for `file:` directory targets without `package.json`.
 /// - **Fail** for `link:` targets that resolve to a regular file, or
 ///   whose path goes through one (link: requires a directory).
@@ -54,15 +57,24 @@ fn check_local_source_paths_for_store(
         &package.optional_dependencies,
     ] {
         for (name, spec) in deps {
-            // Classify: file: (tarball or dir), link: (dir only),
-            // anything else → not our concern.
-            let (kind_label, expected_dir, path_str) = if let Some(p) = spec.strip_prefix("file:") {
-                ("file:", false, p) // false = could be tarball OR directory
-            } else if let Some(p) = spec.strip_prefix("link:") {
-                ("link:", true, p) // link: must be a directory
-            } else {
-                continue;
+            // Parsed as install parses it: a `file:` names a tarball or a
+            // directory, a `link:` a directory.
+            let (kind_label, expected_dir, path) = match Specifier::parse(spec) {
+                Ok(Specifier::File { path }) => ("file:", false, path),
+                Ok(Specifier::Link { path }) => ("link:", true, path),
+                Err(
+                    error @ (SpecifierParseError::FileEmptyPath
+                    | SpecifierParseError::LinkEmptyPath),
+                ) => {
+                    checks.push(Check::fail(
+                        &doctor_catalog::LOCAL_SOURCE_EMPTY_PATH,
+                        &format!("`{name}`: `{spec}` names no path ({error}) — install will error"),
+                    ));
+                    continue;
+                }
+                _ => continue,
             };
+            let path_str = path.as_str();
             let abs = project_dir.join(path_str);
             match std::fs::metadata(&abs) {
                 Ok(meta) if meta.is_dir() => {
@@ -347,6 +359,30 @@ mod tests {
                 check.detail
             );
         }
+    }
+
+    #[test]
+    fn a_local_source_without_a_path_fails_as_install_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pkg_json(
+            dir.path(),
+            r#"{"name":"app","dependencies":{"copied":"file:","linked":"link:"}}"#,
+        );
+
+        let mut checks = check_local_source_paths(dir.path());
+        checks.sort_by_key(|check| check.code());
+        assert_eq!(
+            checks
+                .iter()
+                .map(|check| (check.code(), check.severity))
+                .collect::<Vec<_>>(),
+            [
+                ("local_source_empty_path", Severity::Fail),
+                ("local_source_empty_path", Severity::Fail),
+            ],
+            "{:?}",
+            checks.iter().map(|check| &check.detail).collect::<Vec<_>>()
+        );
     }
 
     #[test]

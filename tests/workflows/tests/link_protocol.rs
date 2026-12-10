@@ -1340,6 +1340,48 @@ async fn doctor_reports_a_link_through_a_regular_file_as_the_link_to_a_file_inst
 }
 
 #[tokio::test]
+async fn doctor_fails_a_file_or_link_dependency_that_names_no_path() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "copied": "file:", "linked": "link:" } }"#,
+    );
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "doctor --json is no JSON ({error})\nstdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    let local_sources = json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .filter(|check| {
+            check["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("local_source_"))
+        })
+        .map(|check| {
+            (
+                check["code"].as_str().unwrap(),
+                check["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        local_sources,
+        [
+            ("local_source_empty_path", "fail"),
+            ("local_source_empty_path", "fail")
+        ],
+        "{json:#}"
+    );
+}
+
+#[tokio::test]
 async fn a_nested_link_to_a_regular_file_fails_the_install_before_writing_a_lockfile() {
     let mock = MockRegistry::start().await;
     for store_version in ["v1", "v2", "v3"] {
