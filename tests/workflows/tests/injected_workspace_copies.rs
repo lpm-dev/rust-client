@@ -1565,3 +1565,51 @@ fn members_a_copy_reaches_through_a_file_folder_or_an_alias_stay_out_of_the_cons
         );
     }
 }
+
+#[test]
+fn an_injected_members_unavailable_optional_git_and_tarball_dependencies_are_skipped() {
+    // The proxy refuses every connection, so nothing leaves the machine.
+    let offline_network = |command: &mut assert_cmd::Command| {
+        for proxy in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+            command.env(proxy, "http://127.0.0.1:9");
+        }
+        command.env_remove("NO_PROXY").env_remove("no_proxy");
+    };
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", LIB_INJECTED);
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "optionalDependencies": { "gitdep": "github:example/repo#0123456789abcdef0123456789abcdef01234567", "tb": "https://example.com/tb-1.0.0.tgz" } }"#,
+        );
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let context = format!("{store_version} {args:?}");
+            if !args.is_empty() && !project.path().join("lpm.lock").exists() {
+                continue;
+            }
+            let mut command = lpm_with_registry(&project, UNREACHABLE_REGISTRY);
+            command
+                .env("LPM_STORE_VERSION", store_version)
+                .current_dir(project.path().join("packages/app"))
+                .arg("install")
+                .args(args)
+                .args(INSTALL_FLAGS);
+            offline_network(&mut command);
+            let output = command.output().expect("run install");
+            assert_success(&output, &context);
+            if args.is_empty() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                for skipped in ["optional GitHub dependency", "dependency=tb"] {
+                    assert!(
+                        stderr.contains(skipped),
+                        "{context}: the install says it skipped {skipped}\n{stderr}"
+                    );
+                }
+            }
+            assert_eq!(
+                require(&project, "packages/app", "@fixture/lib"),
+                "first",
+                "{context}"
+            );
+        }
+    }
+}

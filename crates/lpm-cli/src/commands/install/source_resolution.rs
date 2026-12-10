@@ -2663,7 +2663,22 @@ fn source_dep_specs_from_value_with_bundled(
             // pointing at the offending source dir + dep key,
             // instead of a deep "invalid semver range" error from
             // inside the resolver.
-            let kind = classify_source_dep(source_dir, effective_raw, local_name)?;
+            let kind = match classify_source_dep(source_dir, effective_raw, local_name) {
+                Ok(kind) => kind,
+                // An optional dependency a local source's graph can't hold
+                // (a tarball, a missing `file:` folder) is left out, as an
+                // unavailable optional dependency of the project's own is.
+                Err(error) if field == "optionalDependencies" => {
+                    tracing::warn!(
+                        dependency = %local_name,
+                        source = %source_dir.display(),
+                        error = %error,
+                        "skipping unavailable optional dependency of a local source"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let optional_peer =
                 field == "peerDependencies" && optional_peer_names.contains(local_name.as_str());
             out.push(SourceDep {
@@ -4148,6 +4163,9 @@ fn required_local_sources<'a>(
     required_sources
 }
 
+/// Which roots the expansion promoted from local sources' dependencies
+/// (registry ranges, and Git sources, which the consumer fetches as its
+/// own) only optional edges reach, and which a required edge reaches.
 fn registry_root_optionality(
     packages: &[InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
@@ -4157,7 +4175,9 @@ fn registry_root_optionality(
     for (source, specs) in source_deps {
         let parent_required = required_sources.contains(source.as_str());
         for spec in specs {
-            if !matches!(spec.kind, DepKind::Registry) || matches!(spec.role, SourceDepRole::Peer) {
+            if !matches!(spec.kind, DepKind::Registry | DepKind::Git)
+                || matches!(spec.role, SourceDepRole::Peer)
+            {
                 continue;
             }
             if parent_required && !spec.optional {
