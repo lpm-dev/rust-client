@@ -4512,6 +4512,19 @@ impl LinkedMemberFixture {
     /// which the member's own install linked through `helper2`'s linked
     /// store entry.
     fn with_linked_sibling() -> Self {
+        Self::with_sibling(false)
+    }
+
+    /// A consumer whose linked `helper` loads `helper2` as in
+    /// [`Self::with_linked_sibling`], and which depends on `helper2` itself
+    /// too, through the same linked store entry. The consumer's edges are
+    /// walked by name, so `helper`'s install reaches `helper2` first.
+    #[cfg(unix)]
+    fn with_linked_sibling_the_consumer_needs_too() -> Self {
+        Self::with_sibling(true)
+    }
+
+    fn with_sibling(consumer_needs_it: bool) -> Self {
         let mut fixture = Self::new(false);
         let sibling = fixture.root.path().join("ws/packages/helper2");
         std::fs::create_dir_all(&sibling).unwrap();
@@ -4530,6 +4543,23 @@ impl LinkedMemberFixture {
             &fixture.member.join("node_modules/helper2"),
         )
         .unwrap();
+        if consumer_needs_it {
+            let consumer_links = fixture.consumer_dir.parent().unwrap();
+            let link_dir = consumer_links.parent().unwrap();
+            let mut meta = lpm_store::v2::LinkMeta::read_from(link_dir).unwrap();
+            meta.deps.push(lpm_store::v2::link_meta::LinkMetaDep {
+                local: "helper2".into(),
+                target_graph_key: key.digest_hex(),
+                target_name: "helper2".into(),
+                target_version: "1.0.0".into(),
+            });
+            meta.write_to(link_dir).unwrap();
+            lpm_common::create_dir_symlink_or_junction(
+                Path::new(&format!("../../{}/node_modules/helper2", key.dir_name())),
+                &consumer_links.join("helper2"),
+            )
+            .unwrap();
+        }
         fixture.sibling = Some(sibling);
         fixture
     }
@@ -5030,6 +5060,90 @@ fn a_link_folder_no_project_declares_grants_the_script_nothing_and_says_so() {
         "an unreadable folder offers no command"
     );
     assert_eq!(withheld_reasons(&tools), ["not declared by the project"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_link_folder_is_read_even_when_a_linked_folder_s_install_reaches_it_first() {
+    let fixture = LinkedMemberFixture::with_linked_sibling_the_consumer_needs_too();
+    let sibling = fixture.sibling.clone().unwrap();
+
+    let tools = fixture
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member, &sibling],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
+        .unwrap();
+
+    let granted: Vec<&Path> = tools
+        .workspace_read_dirs
+        .iter()
+        .map(|folder| folder.dir.as_path())
+        .collect();
+    assert_eq!(
+        granted,
+        [fixture.member.as_path(), sibling.as_path()],
+        "the project declares both folders, so the script reads both, whichever way the walk reaches them"
+    );
+    for link in [
+        consumer_links(&fixture).join("helper2"),
+        fixture.sibling_entry_link(),
+    ] {
+        assert!(
+            tools.dependency_links.contains(&link),
+            "{}: {:?}",
+            link.display(),
+            tools.dependency_links
+        );
+    }
+    assert!(
+        tools.withheld_links.is_empty(),
+        "{:?}",
+        tools.withheld_links
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_folder_only_a_linked_folder_s_install_reaches_is_withheld_and_said_so() {
+    let fixture = LinkedMemberFixture::with_linked_sibling();
+    let sibling = fixture.sibling.clone().unwrap();
+
+    let tools = fixture
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
+        .unwrap();
+
+    assert!(
+        !tools
+            .workspace_read_dirs
+            .iter()
+            .any(|folder| folder.dir == sibling),
+        "{:?}",
+        tools.workspace_read_dirs
+    );
+    assert!(
+        !tools
+            .dependency_links
+            .contains(&fixture.sibling_entry_link()),
+        "{:?}",
+        tools.dependency_links
+    );
+    assert_eq!(
+        tools.withheld_links,
+        [(sibling, "not declared by the project")],
+        "the script can't load what the linked folder loads, and the run says why"
+    );
 }
 
 #[cfg(unix)]

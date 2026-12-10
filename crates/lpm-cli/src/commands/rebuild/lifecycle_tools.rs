@@ -399,6 +399,23 @@ impl WorkspaceFolders {
         self.folders().get(dir)
     }
 
+    /// Whether a script may read the canonical linked folder `dir`: the
+    /// project it resolves its dependencies in, and below which of its
+    /// ancestors its path must hold no withheld name; or why not. A
+    /// workspace project's folder is read as the project's; any other by
+    /// [`Self::link_folder_access`].
+    fn linked_folder_access(
+        &self,
+        dir: &Path,
+        approved: bool,
+    ) -> Result<(PathBuf, PathBuf), WithheldReason> {
+        if let Some(project) = self.project_of(dir) {
+            return Ok((project.clone(), dir.to_path_buf()));
+        }
+        self.link_folder_access(dir, approved)
+            .map(|names_checked_below| (dir.to_path_buf(), names_checked_below))
+    }
+
     /// The package directories of the projects nested in `folder`, sorted.
     fn nested_in(&self, folder: &Path) -> Vec<PathBuf> {
         let mut nested: Vec<PathBuf> = self
@@ -599,18 +616,16 @@ impl LifecycleTools {
                 // The project a linked folder resolves its dependencies in,
                 // and below where its path holds no withheld name, when the
                 // script may read it.
-                let linked_project = provider_meta.linked_directory.then(|| {
-                    if let Some(project) = workspace_folders.project_of(&provider) {
-                        return Some((project.clone(), provider.clone()));
-                    }
-                    match workspace_folders.link_folder_access(&provider, approved) {
-                        Ok(names_checked_below) => Some((provider.clone(), names_checked_below)),
-                        Err(reason) => {
-                            tools.withheld_links.push((provider.clone(), reason));
-                            None
+                let linked_project =
+                    provider_meta.linked_directory.then(|| {
+                        match workspace_folders.linked_folder_access(&provider, approved) {
+                            Ok(access) => Some(access),
+                            Err(reason) => {
+                                tools.withheld_links.push((provider.clone(), reason));
+                                None
+                            }
                         }
-                    }
-                });
+                    });
                 let unreadable_link = matches!(linked_project, Some(None));
                 if !unreadable_link {
                     // A dependency named like its package is linked inside
@@ -659,9 +674,11 @@ impl LifecycleTools {
                 };
                 granted_folders.push((provider.clone(), names_checked_below));
                 // A linked folder's code reads what its own install linked
-                // into its project's folder: store packages, and the
-                // workspace projects it links. Nothing else there is the
-                // install's.
+                // into its project's folder: store packages, the workspace
+                // projects it links, and the folders it links through
+                // linked store entries, each read or withheld as an edge to
+                // it would be. Nothing else there is the install's, and it
+                // stays unvisited for an edge that reaches it to decide.
                 let mut projects = vec![(provider.clone(), project)];
                 while let Some((folder, project)) = projects.pop() {
                     // Node finds a publish directory's dependencies in its
@@ -670,22 +687,38 @@ impl LifecycleTools {
                         tools.read_dirs.push(project.join("node_modules"));
                     }
                     for (installed, dependency) in installed_dependencies(&project) {
-                        if let Ok(LinkedProvider::Folder(folder, _, link)) =
-                            linked_folder_provider(&installed, &root)
-                        {
-                            entries_between_folders
-                                .push((without_data_volume_prefix(&folder).into_owned(), link));
+                        if dependency.starts_with(&root) {
+                            if visited.insert(dependency.clone()) {
+                                let dependency_meta = read_graph(&dependency, &root)?;
+                                tools.record_dependency(&dependency, &dependency_meta);
+                                queue.push((dependency, dependency_meta));
+                            }
+                            continue;
                         }
+                        let (dependency, entry_meta) =
+                            match linked_folder_provider(&installed, &root) {
+                                Ok(LinkedProvider::Folder(folder, meta, link)) => {
+                                    let folder = without_data_volume_prefix(&folder).into_owned();
+                                    entries_between_folders.push((folder.clone(), link));
+                                    (folder, Some(meta))
+                                }
+                                _ if workspace_folders.project_of(&dependency).is_some() => {
+                                    (dependency, None)
+                                }
+                                _ => continue,
+                            };
                         if !visited.insert(dependency.clone()) {
                             continue;
                         }
-                        if dependency.starts_with(&root) {
-                            let dependency_meta = read_graph(&dependency, &root)?;
-                            tools.record_dependency(&dependency, &dependency_meta);
-                            queue.push((dependency, dependency_meta));
-                        } else if let Some(linked) = workspace_folders.project_of(&dependency) {
-                            granted_folders.push((dependency.clone(), dependency.clone()));
-                            projects.push((dependency, linked.clone()));
+                        if let Some(meta) = &entry_meta {
+                            tools.record_identity(&dependency, meta);
+                        }
+                        match workspace_folders.linked_folder_access(&dependency, approved) {
+                            Ok((linked, names_checked_below)) => {
+                                granted_folders.push((dependency.clone(), names_checked_below));
+                                projects.push((dependency, linked));
+                            }
+                            Err(reason) => tools.withheld_links.push((dependency, reason)),
                         }
                     }
                 }

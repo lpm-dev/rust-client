@@ -974,6 +974,113 @@ async fn an_approved_script_reads_only_the_link_folders_the_project_declares_and
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_folder_a_linked_folder_links_is_read_once_the_project_declares_it_and_named_until_then()
+{
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let outside = tempfile::Builder::new()
+            .prefix("lpm-links-")
+            .tempdir()
+            .unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let link = |name: &str| format!("link:{}", outside.join(name).display());
+        std::fs::create_dir_all(outside.join("shared2")).unwrap();
+        std::fs::write(
+            outside.join("shared2/package.json"),
+            r#"{ "name": "shared2", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("shared2/index.js"),
+            "module.exports = 'shared2';\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(outside.join("shared")).unwrap();
+        std::fs::write(
+            outside.join("shared/package.json"),
+            format!(
+                r#"{{ "name": "shared", "version": "1.0.0", "dependencies": {{ "shared2": "{}" }} }}"#,
+                link("shared2")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("shared/index.js"),
+            "module.exports = 'shared+' + require('shared2');\n",
+        )
+        .unwrap();
+        let project = TempProject::empty(&format!(
+            r#"{{ "name": "consumer", "version": "1.0.0", "dependencies": {{ "foo": "file:./vendor/foo", "shared": "{}" }} }}"#,
+            link("shared")
+        ));
+        project.write_file(
+            "vendor/foo/package.json",
+            &format!(
+                r#"{{ "name": "foo", "version": "1.0.0", "scripts": {{ "postinstall": "node probe.js" }}, "dependencies": {{ "shared": "{}" }} }}"#,
+                link("shared")
+            ),
+        );
+        project.write_file(
+            "vendor/foo/probe.js",
+            "let out;\n\
+             try { out = 'LOADED:' + require('shared'); } catch (error) { out = 'FAILED:' + error.code; }\n\
+             require('fs').writeFileSync('probe-result', out);\n",
+        );
+        let shared = outside.join("shared").display().to_string();
+        assert_succeeded(
+            &install(&project, &mock, &shared, store_version, &[]),
+            &format!("{store_version}: install in shared"),
+        );
+        assert_succeeded(
+            &install(&project, &mock, "", store_version, &[]),
+            store_version,
+        );
+        approve(&project, "", store_version, "foo");
+        let probe = || {
+            std::fs::read_to_string(project.path().join("node_modules/foo/probe-result"))
+                .unwrap_or_default()
+        };
+
+        let output = rebuild(&project, store_version, &[]);
+        assert_succeeded(&output, store_version);
+        assert!(
+            probe().starts_with("FAILED:"),
+            "{store_version}: only shared declares shared2: {}\n{}",
+            probe(),
+            printed(&output)
+        );
+        let shared2 = outside.join("shared2").display().to_string();
+        assert!(
+            printed(&output).lines().any(|line| {
+                line.contains("can't read the linked folder")
+                    && line.contains(&shared2)
+                    && line.contains("not declared by the project")
+            }),
+            "{store_version}: the folder shared loads is named, with why\n{}",
+            printed(&output)
+        );
+
+        add_dependency(&project, "", "shared2", &link("shared2"));
+        let output = install(&project, &mock, "", store_version, &[]);
+        assert_succeeded(&output, &format!("{store_version}: declare shared2"));
+        let output = rebuild(&project, store_version, &["--force"]);
+        assert_succeeded(&output, &format!("{store_version}: declare shared2"));
+        assert_eq!(
+            probe(),
+            "LOADED:shared+shared2",
+            "{store_version}: once the project declares it, shared loads it\n{}",
+            printed(&output)
+        );
+        assert!(
+            !printed(&output).contains("can't read the linked folder"),
+            "{store_version}\n{}",
+            printed(&output)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn rebuild_names_the_linked_folders_scripts_cannot_read_only_when_they_run() {
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
