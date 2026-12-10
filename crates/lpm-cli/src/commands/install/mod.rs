@@ -929,14 +929,16 @@ pub(crate) async fn run_with_options_with_lpm_root(
         verbose,
         audit_after_install,
     };
-    member_closure::install_workspace_dependency_members(
-        client,
-        project_dir,
-        closure_options.clone(),
-    )
+    boxed_future(|| {
+        member_closure::install_workspace_dependency_members(
+            client,
+            project_dir,
+            closure_options.clone(),
+        )
+    })
     .await?;
-    if dependency_skills_deferred() {
-        let result = Box::pin(run_install_pipeline(
+    let pipeline = boxed_future(|| {
+        run_install_pipeline(
             client,
             project_dir,
             json_output,
@@ -971,66 +973,33 @@ pub(crate) async fn run_with_options_with_lpm_root(
             reserve_stdout,
             caller_context,
             lpm_root,
-        ))
+        )
+    });
+    if dependency_skills_deferred() {
+        let result = pipeline.await;
+        return boxed_future(|| {
+            install_graph_linked_members_after(
+                client,
+                project_dir,
+                &member_installs,
+                closure_options,
+                result,
+            )
+        })
         .await;
-        return install_graph_linked_members_after(
+    }
+    let capture = report_capture::new_capture();
+    let result = report_capture::scope(capture.clone(), pipeline).await;
+    let installed = result.is_ok();
+    let result = boxed_future(|| {
+        install_graph_linked_members_after(
             client,
             project_dir,
             &member_installs,
             closure_options,
             result,
         )
-        .await;
-    }
-    let capture = report_capture::new_capture();
-    let result = report_capture::scope(
-        capture.clone(),
-        Box::pin(run_install_pipeline(
-            client,
-            project_dir,
-            json_output,
-            offline,
-            frozen_lockfile,
-            force,
-            allow_new,
-            strict_integrity,
-            cli_no_engine_strict,
-            strict_peer_dependencies_override,
-            linker_override,
-            lpm_skills_preference,
-            no_security_summary,
-            auto_build,
-            target_set,
-            direct_versions_out,
-            requested_add_count,
-            script_policy_override,
-            advisor_override,
-            min_release_age_override,
-            min_release_age_exclude,
-            drift_ignore_policy,
-            verify_policy,
-            omit_policy,
-            strict_sandbox,
-            no_sandbox,
-            verbose,
-            audit_after_install,
-            timing,
-            compatibility_bin_names,
-            emit_install_report,
-            reserve_stdout,
-            caller_context,
-            lpm_root,
-        )),
-    )
-    .await;
-    let installed = result.is_ok();
-    let result = install_graph_linked_members_after(
-        client,
-        project_dir,
-        &member_installs,
-        closure_options,
-        result,
-    )
+    })
     .await;
     let report = report_capture::take(&capture);
     if let Ok(completion) = &result {
@@ -1055,6 +1024,20 @@ pub(crate) async fn run_with_options_with_lpm_root(
     }
     report_capture::print_unreported_warnings(&capture);
     result
+}
+
+/// `make`'s future, built in this function's own frame, boxed and its type
+/// erased: an async body that awaits a large future built inline can keep
+/// room for it in its own state, which a recursive install holds once per
+/// workspace target, and the install's future types contain each other.
+#[inline(never)]
+pub(super) fn boxed_future<'a, F>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make())
 }
 
 /// After the install of `project_dir` outside a recursive install, install
