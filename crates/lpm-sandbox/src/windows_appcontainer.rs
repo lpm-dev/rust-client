@@ -300,6 +300,8 @@ struct StartedRun {
     record: PathBuf,
     job_name: String,
     job: ScriptJob,
+    /// Held until the run is over, then removed.
+    _workspace_lists: WorkspaceReadLists,
 }
 
 /// Runs by their helper's PID. An entry holds the helper's process open,
@@ -632,21 +634,19 @@ impl AppContainerSandbox {
             .arg(PROTOCOL_VERSION.to_string());
         let name = appcontainer_name_for(&self.spec.project_dir, &self.spec.package_name);
         helper_cmd.arg("--appcontainer-name").arg(&name);
-        let record = records.map(|records| {
-            helper_cmd
-                .arg("--identity-record")
-                .arg(identity_record_path(&records, &name))
-                .arg("--identity-project")
-                .arg(&self.spec.project_dir)
-                .arg("--identity-package")
-                .arg(&self.spec.package_name);
-            grant_record_path(&records, &name)
-        });
         // A run that records what it sets gets a Job this process holds
         // too, so the script can be ended, and shown to be gone, after
         // its helper is.
-        let started = match record {
-            Some(record) => {
+        let started = match records {
+            Some(records) => {
+                helper_cmd
+                    .arg("--identity-record")
+                    .arg(identity_record_path(&records, &name))
+                    .arg("--identity-project")
+                    .arg(&self.spec.project_dir)
+                    .arg("--identity-package")
+                    .arg(&self.spec.package_name);
+                let record = grant_record_path(&records, &name);
                 let job_name = run_job_name();
                 let job = ScriptJob::create(Some(&job_name)).map_err(|error| {
                     SandboxError::SpawnFailed {
@@ -655,15 +655,29 @@ impl AppContainerSandbox {
                 })?;
                 helper_cmd.arg("--grant-record").arg(&record);
                 helper_cmd.arg("--job").arg(&job_name);
+                let workspace_lists = WorkspaceReadLists::write(
+                    &records,
+                    &crate::workspace_reads::workspace_reads(&self.spec),
+                    &mut helper_cmd,
+                )?;
                 Some(StartedRun {
                     helper_path: self.helper_path.clone(),
                     name,
                     record,
                     job_name,
                     job,
+                    _workspace_lists: workspace_lists,
                 })
             }
-            None => None,
+            None => {
+                if !self.spec.workspace_read_dirs.is_empty() {
+                    tracing::warn!(
+                        "the LPM home can't be found, so the sandbox can't pass the workspace \
+                         folders a lifecycle script reads; it reads none of them"
+                    );
+                }
+                None
+            }
         };
         if let Some(record) = sweep_record() {
             helper_cmd.arg("--sweep-record").arg(record);
@@ -673,13 +687,6 @@ impl AppContainerSandbox {
         // contract). The helper applies DACL R+X ACEs on these.
         for dir in readable_allow_set(&self.spec) {
             helper_cmd.arg("--readable-dir").arg(dir);
-        }
-        // A workspace folder granted entry by entry can name more paths
-        // than a command line holds, so they go through a file.
-        let workspace = crate::workspace_reads::workspace_reads(&self.spec);
-        if !workspace.readable.is_empty() {
-            let list = write_readable_list(&self.spec.tmpdir, &workspace.readable)?;
-            helper_cmd.arg("--readable-dirs-file").arg(list);
         }
         // Tool-dir grants derived
         // from the lifecycle child's PATH, derived at spawn time.
@@ -900,31 +907,104 @@ pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     out
 }
 
-/// Write `paths`, one per line, to a new file in `scratch` for the
-/// helper's `--readable-dirs-file`, which removes it once read. A path that
-/// isn't valid Unicode can't be written as text and is left out, so it
+/// The files that pass a run's workspace reads to its helper
+/// ([`crate::workspace_reads`]): the paths it grants, which can be more
+/// than a command line holds, and the directories granted entry by entry,
+/// which it lets the script list. They are written in the directory of the
+/// identity records, which no sandboxed child can write: a child that could
+/// change a file before the helper, which runs with the user's token, reads
+/// it would grant itself whatever it named there. The helper removes them
+/// once read; these remove them when the run is over or never starts.
+#[derive(Default)]
+struct WorkspaceReadLists {
+    files: Vec<PathBuf>,
+}
+
+impl WorkspaceReadLists {
+    /// Writes the files for `reads` in `records` and names them on
+    /// `helper`, the helper's command.
+    fn write(
+        records: &Path,
+        reads: &crate::workspace_reads::WorkspaceReads,
+        helper: &mut Command,
+    ) -> Result<Self, SandboxError> {
+        let mut lists = Self::default();
+        if reads.readable.is_empty() && reads.split_dirs.is_empty() {
+            return Ok(lists);
+        }
+        std::fs::create_dir_all(records).map_err(|error| SandboxError::InvalidSpec {
+            reason: format!(
+                "cannot make {} for the workspace read lists: {error}",
+                records.display()
+            ),
+        })?;
+        if !reads.readable.is_empty() {
+            let paths = reads.readable.iter().map(PathBuf::as_path);
+            lists.add(records, "--readable-dirs-file", paths, helper)?;
+        }
+        if !reads.split_dirs.is_empty() {
+            let paths = reads.split_dirs.iter().map(|split| split.path.as_path());
+            lists.add(records, "--listable-dirs-file", paths, helper)?;
+        }
+        Ok(lists)
+    }
+
+    fn add<'a>(
+        &mut self,
+        directory: &Path,
+        flag: &str,
+        paths: impl Iterator<Item = &'a Path>,
+        helper: &mut Command,
+    ) -> Result<(), SandboxError> {
+        let file = write_path_list(directory, paths)?;
+        helper.arg(flag).arg(&file);
+        self.files.push(file);
+        Ok(())
+    }
+}
+
+impl Drop for WorkspaceReadLists {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Writes `paths`, one per line, to a new file in `directory` whose name no
+/// other process can guess, and returns the file. A path the helper
+/// couldn't read back as one line of text, one that isn't valid Unicode or
+/// holds a control character such as a line break, is left out, so it
 /// isn't granted.
-fn write_readable_list(scratch: &Path, paths: &[PathBuf]) -> Result<PathBuf, SandboxError> {
-    use std::io::Write;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn write_path_list<'a>(
+    directory: &Path,
+    paths: impl Iterator<Item = &'a Path>,
+) -> Result<PathBuf, SandboxError> {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::io::Write as _;
     let mut text = String::new();
     for path in paths {
-        if let Some(path) = path.to_str() {
+        if let Some(path) = path
+            .to_str()
+            .filter(|path| !path.chars().any(char::is_control))
+        {
             text.push_str(path);
             text.push('\n');
         }
     }
     let unable = |error: std::io::Error| SandboxError::InvalidSpec {
         reason: format!(
-            "cannot write the workspace read list in {}: {error}",
-            scratch.display()
+            "cannot write a workspace read list in {}: {error}",
+            directory.display()
         ),
     };
     loop {
-        let file = scratch.join(format!(
-            "lpm-workspace-reads-{}-{}.txt",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        let unguessed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let file = directory.join(format!(
+            "workspace-paths-{}-{unguessed:016x}.txt",
+            std::process::id()
         ));
         match std::fs::OpenOptions::new()
             .write(true)
@@ -932,7 +1012,11 @@ fn write_readable_list(scratch: &Path, paths: &[PathBuf]) -> Result<PathBuf, San
             .open(&file)
         {
             Ok(mut handle) => {
-                handle.write_all(text.as_bytes()).map_err(unable)?;
+                if let Err(error) = handle.write_all(text.as_bytes()) {
+                    drop(handle);
+                    let _ = std::fs::remove_file(&file);
+                    return Err(unable(error));
+                }
                 return Ok(file);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1731,6 +1815,7 @@ mod tests {
                 record: record_path,
                 job_name,
                 job,
+                _workspace_lists: WorkspaceReadLists::default(),
             },
         )
         .expect("keep the run");
@@ -1776,6 +1861,7 @@ mod tests {
             record: record.clone(),
             job: ScriptJob::create(Some(&job_name)).expect("make the run's Job"),
             job_name,
+            _workspace_lists: WorkspaceReadLists::default(),
         };
         let stopped_at_the_record = started(run_job_name());
         let ran_a_script = started(run_job_name());
@@ -2220,6 +2306,7 @@ mod tests {
                 record: folder.path().join("grants.json"),
                 job: ScriptJob::create(Some(&job_name)).expect("make the run's Job"),
                 job_name: job_name.clone(),
+                _workspace_lists: WorkspaceReadLists::default(),
             },
         )
         .expect("keep the run");
@@ -2246,24 +2333,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_workspace_read_list_names_a_folders_entries_without_its_secret_files() {
-        let member = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
-        std::fs::write(member.path().join(".env"), "SECRET=1").unwrap();
+    fn workspace_spec(member: &Path) -> SandboxSpec {
         let mut spec = make_spec();
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
-            dir: member.path().to_path_buf(),
+            dir: member.to_path_buf(),
             excluded: Vec::new(),
         }];
-        let reads = crate::workspace_reads::workspace_reads(&spec);
+        spec
+    }
 
-        let list = write_readable_list(scratch.path(), &reads.readable).unwrap();
+    /// The value `flag` has on `command`.
+    fn flag_value(command: &Command, flag: &str) -> Option<PathBuf> {
+        let mut args = command.get_args();
+        args.by_ref().find(|arg| *arg == flag)?;
+        args.next().map(PathBuf::from)
+    }
 
-        let text = std::fs::read_to_string(list).unwrap();
+    #[test]
+    fn the_workspace_read_lists_name_a_folders_entries_and_split_directories_in_the_records() {
+        let member = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(member.path().join(".env"), "SECRET=1").unwrap();
+        let reads = crate::workspace_reads::workspace_reads(&workspace_spec(member.path()));
+        let mut helper = Command::new("helper.exe");
+
+        let lists = WorkspaceReadLists::write(records.path(), &reads, &mut helper).unwrap();
+
         let member = member.path().canonicalize().unwrap();
-        assert_eq!(text, format!("{}\n", member.join("index.js").display()));
+        let readable = flag_value(&helper, "--readable-dirs-file").unwrap();
+        let listable = flag_value(&helper, "--listable-dirs-file").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&readable).unwrap(),
+            format!("{}\n", member.join("index.js").display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&listable).unwrap(),
+            format!("{}\n", member.display())
+        );
+        for file in [&readable, &listable] {
+            assert_eq!(file.parent(), Some(records.path()), "{}", file.display());
+        }
+        drop(lists);
+        assert!(
+            !readable.exists() && !listable.exists(),
+            "a finished run's lists go"
+        );
+    }
+
+    #[test]
+    fn two_workspace_read_lists_never_share_a_name() {
+        let records = tempfile::tempdir().unwrap();
+        let path = [Path::new(r"C:\ws\index.js")];
+
+        let first = write_path_list(records.path(), path.into_iter()).unwrap();
+        let second = write_path_list(records.path(), path.into_iter()).unwrap();
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_workspace_path_with_a_control_character_is_left_out_of_its_list() {
+        let records = tempfile::tempdir().unwrap();
+        let paths = [
+            PathBuf::from(r"C:\ws\ok.js"),
+            PathBuf::from("C:\\ws\\bad\nC:\\Users\\victim\\.ssh"),
+            PathBuf::from("C:\\ws\\cr\rC:\\Users\\victim\\.aws"),
+            PathBuf::from("C:\\ws\\tab\tname.js"),
+        ];
+
+        let list = write_path_list(records.path(), paths.iter().map(PathBuf::as_path)).unwrap();
+
+        assert_eq!(std::fs::read_to_string(list).unwrap(), "C:\\ws\\ok.js\n");
+    }
+
+    #[test]
+    fn a_run_passes_its_workspace_reads_through_the_records_and_without_them_none() {
+        let member = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
+        let sandbox = AppContainerSandbox {
+            spec: workspace_spec(member.path()),
+            mode: SandboxMode::Enforce,
+            posture: BackendPosture::Default,
+            helper_path: PathBuf::from(r"C:\lpm\lpm-sandbox-helper.exe"),
+        };
+        let script = SandboxedCommand::new("cmd.exe");
+
+        let (recorded, started) = sandbox
+            .helper_command(&script, Some(records.path().to_path_buf()))
+            .unwrap();
+        let (unrecorded, _) = sandbox.helper_command(&script, None).unwrap();
+
+        let list = flag_value(&recorded, "--readable-dirs-file").expect("a list");
+        assert_eq!(list.parent(), Some(records.path()));
+        assert!(list.exists());
+        drop(started);
+        assert!(!list.exists(), "the run's list goes with it");
+        assert_eq!(flag_value(&unrecorded, "--readable-dirs-file"), None);
+        assert_eq!(flag_value(&unrecorded, "--listable-dirs-file"), None);
     }
 
     #[test]

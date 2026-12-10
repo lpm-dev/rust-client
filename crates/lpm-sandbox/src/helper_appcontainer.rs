@@ -61,7 +61,6 @@
 use crate::windows_command_line::build_command_line_wide;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -86,9 +85,10 @@ use windows_sys::Win32::Security::{
     WELL_KNOWN_SID_TYPE, WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -1438,7 +1438,7 @@ fn grant_dacl_ace_to_tree(
         }
         Err(error) => return Ok(Some(format!("this user can't open it: {error}"))),
     };
-    if is_reparse_point(&meta) {
+    if is_link(&meta) {
         if strict_root {
             // Spec-derived entries are under the install pipeline's
             // control — a reparse-point root means the
@@ -1596,7 +1596,7 @@ fn visit_entries_below(
                 return None;
             }
         };
-        if is_reparse_point(&metadata) {
+        if is_link(&metadata) {
             return None;
         }
         visit(&path);
@@ -1826,8 +1826,39 @@ fn dacl_without_aces_where(
     })
 }
 
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+/// Whether `metadata`, read without following a link, is a link's: a name
+/// surrogate, such as a symbolic link or a junction, which leads to another
+/// name. Any other reparse point, such as a cloud file's placeholder or a
+/// deduplicated file, holds its own data and is the entry itself.
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Whether a reparse point tagged `tag` is a name surrogate, as
+/// `IsReparseTagNameSurrogate` reads a tag.
+const fn is_name_surrogate_tag(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// Whether `handle`, opened without following a reparse point, whose
+/// attributes are `attributes`, is a link (see [`is_link`]). A reparse
+/// point whose tag can't be read counts as one.
+fn opened_link(handle: HANDLE, attributes: u32) -> bool {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `handle` is open and `info` is writable storage of the size
+    // the call is given.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    read == 0 || is_name_surrogate_tag(info.ReparseTag)
 }
 
 // ── Attribute list (PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES) ──
@@ -3210,6 +3241,89 @@ mod tests {
             report.contains("lpm doctor sandbox-setup --tool-dir <directory>"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn only_a_name_surrogate_reparse_tag_is_a_link() {
+        // Symbolic links and junctions (mount points) lead to other names.
+        for link in [0xA000_000C, 0xA000_0003] {
+            assert!(is_name_surrogate_tag(link), "{link:#x}");
+        }
+        // A cloud file's placeholder, a deduplicated file, an app
+        // execution alias and a third party's tag hold their own data.
+        for entry in [0x9000_301A, 0x8000_0013, 0x8000_001B, 0x0000_7A01] {
+            assert!(!is_name_surrogate_tag(entry), "{entry:#x}");
+        }
+    }
+
+    /// Makes `file` a reparse point of a tag no filter handles that isn't
+    /// a name surrogate, as a cloud placeholder's isn't. `false` where the
+    /// system doesn't allow it.
+    fn make_placeholder(file: &Path) -> bool {
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const THIRD_PARTY_TAG: u32 = 0x0000_7A01;
+        let mut data = Vec::new();
+        data.extend_from_slice(&THIRD_PARTY_TAG.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&[0x5A; 16]);
+        data.extend_from_slice(&[1, 2, 3, 4]);
+        let wide = to_wide_with_nul(file.as_os_str());
+        // SAFETY: the path is terminated and no handle is inherited.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES
+                    | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let handle = HandleGuard(raw);
+        let mut returned = 0;
+        // SAFETY: the buffer and the output count live through the call.
+        unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                handle.as_raw(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            ) != 0
+        }
+    }
+
+    #[test]
+    fn a_reparse_point_that_is_not_a_link_is_granted_as_the_entry_it_is() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let placeholder = tmp.path().join("placeholder.js");
+        std::fs::write(&placeholder, "module.exports = 1;").unwrap();
+        if !make_placeholder(&placeholder) {
+            eprintln!("skipping: this system doesn't set third-party reparse points");
+            return;
+        }
+        assert!(!is_link(&std::fs::symlink_metadata(&placeholder).unwrap()));
+        let sid = create_or_reuse_appcontainer_sid("LpmHelperPlaceholderTest").expect("derive SID");
+
+        // The grant opens the root as itself, and only a link is refused.
+        let granted = grant_dacl_ace_to_tree(
+            &placeholder,
+            None,
+            sid.0,
+            FILE_GENERIC_READ,
+            /* strict_root */ true,
+        );
+
+        assert!(matches!(granted, Ok(None)), "{granted:?}");
     }
 
     /// Reparse-point roots must honor `strict_root` too: a junction

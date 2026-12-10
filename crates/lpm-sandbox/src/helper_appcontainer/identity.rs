@@ -636,7 +636,7 @@ fn revoke_tree(root: &Path, sid: PSID, every_entry: bool) -> Result<(), AppConta
             });
         }
     };
-    if is_reparse_point(&metadata) {
+    if is_link(&metadata) {
         return Ok(());
     }
     let sid_address = sid as usize;
@@ -721,7 +721,7 @@ fn sweep_tree(root: &Path, liveness: &Liveness) {
     let Ok(metadata) = std::fs::symlink_metadata(root) else {
         return;
     };
-    if is_reparse_point(&metadata) {
+    if is_link(&metadata) {
         return;
     }
     let sweep = |path: &Path| {
