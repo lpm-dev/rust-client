@@ -2,7 +2,10 @@
 
 mod support;
 
-use support::{TempProject, lpm, lpm_spawnable, write_npm_firewall_global_config};
+use support::{
+    TempProject, lpm, lpm_spawnable, plain_path, store_versions, symlinks_available,
+    write_npm_firewall_global_config,
+};
 
 const INSTALL_FLAGS: &[&str] = &[
     "--no-security-summary",
@@ -1339,10 +1342,9 @@ fn recursive_install_json_emits_one_workspace_envelope() {
 
     envelope["workspace_root"] = serde_json::json!("<workspace>");
     envelope["duration_ms"] = serde_json::json!("<duration>");
-    let canonical_workspace = std::fs::canonicalize(project.path())
-        .expect("temporary workspace should canonicalize")
-        .to_string_lossy()
-        .into_owned();
+    let canonical_workspace = plain_path(
+        &std::fs::canonicalize(project.path()).expect("temporary workspace should canonicalize"),
+    );
     for target in envelope["targets"]
         .as_array_mut()
         .expect("targets should be an array")
@@ -1350,7 +1352,9 @@ fn recursive_install_json_emits_one_workspace_envelope() {
         let path = target["path"]
             .as_str()
             .expect("target path should be a string");
-        let normalized = path.replacen(&canonical_workspace, "<workspace>", 1);
+        let normalized = path
+            .replacen(&canonical_workspace, "<workspace>", 1)
+            .replace('\\', "/");
         target["path"] = serde_json::json!(normalized);
         target["duration_ms"] = serde_json::json!("<duration>");
     }
@@ -3802,7 +3806,14 @@ async fn warm_recursive_replay_preserves_each_importers_root_links_and_bin_shims
         let node_modules = project.path().join(target).join("node_modules");
         assert!(
             node_modules.join("shared-tool/package.json").is_file()
-                && node_modules.join(".bin/shared-tool").exists(),
+                && node_modules
+                    .join(".bin")
+                    .join(if cfg!(windows) {
+                        "shared-tool.cmd"
+                    } else {
+                        "shared-tool"
+                    })
+                    .exists(),
             "{} must receive its own shared root link and bin shim",
             node_modules.display(),
         );
@@ -7595,7 +7606,7 @@ fn declared_and_reached_tokens(through_mid: bool) -> TempProject {
 #[tokio::test]
 async fn a_workspace_dependencys_own_member_never_replaces_a_dependency_the_project_declares() {
     let mock = MockRegistry::start().await;
-    for store_version in ["v1", "v2", "v3"] {
+    for store_version in store_versions(&["v1", "v2", "v3"]) {
         for through_mid in [false, true] {
             for (dir, recursive) in [("packages/app", false), ("", true)] {
                 let context =
@@ -8271,6 +8282,9 @@ async fn a_required_own_peer_declared_optional_keeps_its_members_optional_depend
 
 #[tokio::test]
 async fn the_json_report_lists_only_the_workspace_members_the_install_linked() {
+    if !symlinks_available() {
+        return;
+    }
     let mock = MockRegistry::start().await;
     let project = declared_and_reached_tokens(false);
     let output = lpm_with_registry(&project, &mock.url())
@@ -8334,7 +8348,7 @@ async fn a_required_peer_makes_a_member_required_only_when_its_range_selects_the
 #[tokio::test]
 async fn the_dependency_the_install_uses_holds_a_name_declared_twice() {
     let mock = MockRegistry::start().await;
-    for store_version in ["v1", "v2", "v3"] {
+    for store_version in store_versions(&["v1", "v2", "v3"]) {
         let project = declared_and_reached_tokens(false);
         project.write_file(
             "packages/app/package.json",
@@ -8603,7 +8617,7 @@ async fn a_registry_package_reaching_a_member_leaves_the_members_own_dependencie
         &[("index.js", b"exports.core = require('@fixture/core');\n")],
     )
     .await;
-    for store_version in ["v1", "v2", "v3"] {
+    for store_version in store_versions(&["v1", "v2", "v3"]) {
         let project = TempProject::empty(
             r#"{ "name": "plugin-peer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
         );
@@ -8663,7 +8677,7 @@ async fn a_member_gaining_a_dependency_leaves_a_lockfile_that_links_it_current()
         &[("index.js", b"module.exports = 'leaf';\n")],
     )
     .await;
-    for store_version in ["v1", "v2", "v3"] {
+    for store_version in store_versions(&["v1", "v2", "v3"]) {
         let project = TempProject::empty(
             r#"{ "name": "plugin-peer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
         );
@@ -8867,7 +8881,7 @@ async fn a_registry_package_peering_on_a_linked_member_shares_apps_live_instance
         &[("index.js", b"exports.core = require('@fixture/core');\n")],
     )
     .await;
-    for store_version in ["v1", "v2", "v3"] {
+    for store_version in store_versions(&["v1", "v2", "v3"]) {
         let project = TempProject::empty(
             r#"{ "name": "plugin-peer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
         );
@@ -9012,7 +9026,7 @@ async fn a_member_a_registry_package_depends_on_gets_its_own_install() {
             .expect("run node");
         assert_eq!(
             String::from_utf8_lossy(&resolved.stdout),
-            helper.to_string_lossy(),
+            plain_path(&helper),
             "{context}: the connector links the helper's directory\nstderr: {}",
             String::from_utf8_lossy(&resolved.stderr)
         );

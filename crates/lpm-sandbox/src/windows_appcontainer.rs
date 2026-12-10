@@ -2517,11 +2517,15 @@ mod tests {
 
     #[test]
     fn a_run_passes_its_workspace_reads_through_the_records_and_without_them_none() {
+        let project = tempfile::tempdir().unwrap();
         let member = tempfile::tempdir().unwrap();
         let records = tempfile::tempdir().unwrap();
         std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
         let sandbox = AppContainerSandbox {
-            spec: workspace_spec(member.path()),
+            spec: SandboxSpec {
+                project_dir: project.path().to_path_buf(),
+                ..workspace_spec(member.path())
+            },
             mode: SandboxMode::Enforce,
             posture: BackendPosture::Default,
             helper_path: PathBuf::from(r"C:\lpm\lpm-sandbox-helper.exe"),
