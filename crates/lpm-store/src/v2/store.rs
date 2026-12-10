@@ -2584,14 +2584,6 @@ impl Store {
             ));
         }
         timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-        if final_dir.symlink_metadata().is_ok() {
-            remove_path_entry_or_dir(&final_dir).map_err(|e| {
-                LpmError::Store(format!(
-                    "failed to remove stale virtual-store link entry at {}: {e}",
-                    final_dir.display()
-                ))
-            })?;
-        }
 
         let populate_start = std::time::Instant::now();
         if let Some(parent) = final_dir.parent() {
@@ -2643,6 +2635,17 @@ impl Store {
                 return Err(error);
             }
         };
+        // Replaced only once its successor is staged, so readers find the
+        // entry missing for as short a time as the swap takes.
+        if final_dir.symlink_metadata().is_ok()
+            && let Err(error) = lpm_common::remove_path_entry(&final_dir)
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(LpmError::Store(format!(
+                "failed to remove stale virtual-store link entry at {}: {error}",
+                final_dir.display()
+            )));
+        }
         if let Err(error) = std::fs::rename(&tmp_dir, &final_dir) {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(LpmError::Store(format!(
@@ -3256,6 +3259,10 @@ impl Store {
         version: &str,
     ) -> Result<Option<PathBuf>, LpmError> {
         for (link_dir, meta) in self.iter_link_entries()? {
+            // A linked directory's entry holds no package of its own.
+            if meta.linked_directory {
+                continue;
+            }
             if meta.name == name && meta.version == version {
                 return Ok(Some(link_dir.join(LINK_NODE_MODULES).join(name)));
             }
@@ -5268,7 +5275,8 @@ fn linked_directory_entry_mtime(
     directory: &Path,
 ) -> Option<Option<std::time::SystemTime>> {
     let package_dir = link_entry_package_dir(final_dir, graph_key);
-    if std::fs::read_link(&package_dir).ok()? != directory {
+    let linked = std::fs::read_link(&package_dir).ok()?;
+    if !lpm_common::link_targets_equivalent(&linked, &package_dir, directory) {
         return None;
     }
     let sidecar_path = final_dir.join(LINK_META_FILENAME);
@@ -5278,17 +5286,6 @@ fn linked_directory_entry_mtime(
             .and_then(|metadata| metadata.modified())
             .ok()
     })
-}
-
-/// Remove `path`, a directory tree or a single entry, without following a
-/// symlink at `path` itself.
-fn remove_path_entry_or_dir(path: &Path) -> std::io::Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata) {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
-    }
 }
 
 fn link_entry_package_dir(dir: &Path, key: &GraphKey) -> PathBuf {

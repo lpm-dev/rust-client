@@ -238,15 +238,20 @@ impl LifecycleTools {
         while let Some((directory, mut metadata)) = queue.pop() {
             metadata.deps.sort_unstable_by(|a, b| a.local.cmp(&b.local));
             for edge in &metadata.deps {
-                let provider = dependency_slot(&directory, &metadata.name, edge)?
-                    .canonicalize()
-                    .map_err(|error| {
-                        format!(
-                            "cannot resolve lifecycle dependency {}: {error}",
-                            edge.local
-                        )
-                    })?;
-                let provider_meta = read_graph(&provider, &root)?;
+                let slot = dependency_slot(&directory, &metadata.name, edge)?;
+                let (provider, provider_meta) = match linked_member_provider(&slot, &root)? {
+                    Some(member) => member,
+                    None => {
+                        let provider = slot.canonicalize().map_err(|error| {
+                            format!(
+                                "cannot resolve lifecycle dependency {}: {error}",
+                                edge.local
+                            )
+                        })?;
+                        let provider_meta = read_graph(&provider, &root)?;
+                        (provider, provider_meta)
+                    }
+                };
                 if provider_meta.graph_key_digest_hex != edge.target_graph_key
                     || provider_meta.name != edge.target_name
                     || provider_meta.version != edge.target_version
@@ -276,9 +281,31 @@ impl LifecycleTools {
                         });
                     }
                 }
-                if visited.insert(provider.clone()) {
-                    tools.record_dependency(&provider, &provider_meta);
+                if !visited.insert(provider.clone()) {
+                    continue;
+                }
+                tools.record_dependency(&provider, &provider_meta);
+                if !provider_meta.linked_directory {
                     queue.push((provider, provider_meta));
+                    continue;
+                }
+                // A member's code reads what its own install linked into
+                // its folder: store packages, and the members it links.
+                let mut members = vec![provider];
+                while let Some(member) = members.pop() {
+                    for dependency in installed_dependency_dirs(&member) {
+                        if !visited.insert(dependency.clone()) {
+                            continue;
+                        }
+                        if dependency.starts_with(&root) {
+                            let dependency_meta = read_graph(&dependency, &root)?;
+                            tools.record_dependency(&dependency, &dependency_meta);
+                            queue.push((dependency, dependency_meta));
+                        } else {
+                            tools.read_dirs.push(dependency.clone());
+                            members.push(dependency);
+                        }
+                    }
                 }
             }
         }
@@ -590,6 +617,87 @@ fn graph_node_modules(directory: &Path) -> Result<&Path, String> {
         .ancestors()
         .find(|p| p.file_name().is_some_and(|name| name == "node_modules"))
         .ok_or_else(|| "lifecycle package has no dependency directory".to_string())
+}
+
+/// The folder of the workspace member a dependency `slot` leads to through
+/// the member's store entry, and that entry's metadata; `None` when the slot
+/// leads to a package stored in the virtual store. The slot is read one link
+/// at a time, so the only link followed out of the store is the entry's own.
+fn linked_member_provider(
+    slot: &Path,
+    links_root: &Path,
+) -> Result<Option<(PathBuf, LinkMeta)>, String> {
+    let Ok(target) = std::fs::read_link(slot) else {
+        return Ok(None);
+    };
+    let target = if target.is_absolute() {
+        target
+    } else {
+        match slot.parent() {
+            Some(parent) => parent.join(target),
+            None => return Ok(None),
+        }
+    };
+    let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) else {
+        return Ok(None);
+    };
+    let Ok(mut entry_package_dir) = parent.canonicalize() else {
+        return Ok(None);
+    };
+    entry_package_dir.push(leaf);
+    if !entry_package_dir.starts_with(links_root) {
+        return Ok(None);
+    }
+    let meta = read_graph(&entry_package_dir, links_root)?;
+    if !meta.linked_directory {
+        return Ok(None);
+    }
+    let is_link = std::fs::symlink_metadata(&entry_package_dir)
+        .is_ok_and(|metadata| lpm_common::is_symlink_or_junction(&metadata));
+    if !is_link {
+        return Err("a linked member's store entry holds files instead of a link".into());
+    }
+    let folder = entry_package_dir.canonicalize().map_err(|error| {
+        format!(
+            "cannot resolve the workspace member {} a lifecycle dependency links: {error}",
+            meta.name
+        )
+    })?;
+    Ok(Some((folder, meta)))
+}
+
+/// The packages a project's install linked into `project_dir/node_modules`,
+/// by their real directories.
+fn installed_dependency_dirs(project_dir: &Path) -> Vec<PathBuf> {
+    let node_modules = project_dir.join("node_modules");
+    let Ok(entries) = std::fs::read_dir(&node_modules) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name.starts_with('@') {
+            let Ok(scoped) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            dirs.extend(
+                scoped
+                    .flatten()
+                    .filter_map(|entry| entry.path().canonicalize().ok()),
+            );
+        } else if let Ok(dir) = path.canonicalize() {
+            dirs.push(dir);
+        }
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs
 }
 
 fn read_graph(directory: &Path, links_root: &Path) -> Result<LinkMeta, String> {

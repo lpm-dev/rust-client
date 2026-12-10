@@ -706,29 +706,32 @@ impl InstallPackage {
         if linked_member_dirs.is_empty() {
             return None;
         }
-        let path = match self.source_kind().ok()? {
-            lpm_lockfile::Source::Directory { path } | lpm_lockfile::Source::Link { path } => path,
-            _ => return None,
-        };
+        let path = self.local_folder_source_path()?;
         let dir = crate::workspace_discovery_cache::canonicalize_or_original(&base_dir.join(path));
         linked_member_dirs.contains(&dir).then_some(dir)
     }
 
+    /// The path of this package's local folder source (`file:` or `link:`),
+    /// read without parsing the whole source.
+    #[inline]
+    pub(super) fn local_folder_source_path(&self) -> Option<&str> {
+        self.source
+            .strip_prefix("directory+")
+            .or_else(|| self.source.strip_prefix("link+"))
+            .filter(|path| !path.is_empty())
+    }
+
     /// The materialization of this package for a linker over the virtual
     /// store when `virtual_store`: a workspace member reached from the graph
-    /// is a [`lpm_linker::Materialization::LinkedDirectory`] there, and
+    /// (`linked_member`, see [`Self::linked_member_dir`]) is a
+    /// [`lpm_linker::Materialization::LinkedDirectory`] there, and
     /// everything else keeps [`Self::materialization_for_source`].
     pub(super) fn link_materialization(
         &self,
-        base_dir: &Path,
-        linked_member_dirs: &HashSet<PathBuf>,
+        linked_member: bool,
         virtual_store: bool,
     ) -> lpm_linker::Materialization {
-        if virtual_store
-            && self
-                .linked_member_dir(base_dir, linked_member_dirs)
-                .is_some()
-        {
+        if virtual_store && linked_member {
             lpm_linker::Materialization::LinkedDirectory
         } else {
             self.materialization_for_source()

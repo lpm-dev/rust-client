@@ -478,9 +478,13 @@ fn member_install_does_not_install_workspace_root_dev_dependencies_transitively(
   "private": true,
   "workspaces": ["packages/*"],
   "devDependencies": {
-    "build-only-package": "https://example.invalid/build-only-package.tgz"
+    "build-only-package": "file:./tools/build-only-package"
   }
 }"#,
+    );
+    project.write_file(
+        "tools/build-only-package/package.json",
+        r#"{ "name": "build-only-package", "version": "1.0.0" }"#,
     );
     project.write_file(
         "packages/member/package.json",
@@ -511,6 +515,24 @@ fn member_install_does_not_install_workspace_root_dev_dependencies_transitively(
     )
     .expect("linked workspace root should expose its package manifest");
     assert_eq!(linked_manifest["name"], "workspace-root");
+    assert!(
+        !project
+            .path()
+            .join("packages/member/node_modules/build-only-package")
+            .exists(),
+        "the root's dev dependency stays out of the member's node_modules"
+    );
+    let member_rows =
+        lpm_lockfile::Lockfile::read_for_project(&project.path().join("packages/member"))
+            .expect("the member's lockfile projection")
+            .lockfile
+            .packages;
+    assert!(
+        member_rows
+            .iter()
+            .all(|package| package.name != "build-only-package"),
+        "the root's dev dependency stays out of the member's graph"
+    );
 }
 
 #[test]
@@ -2477,17 +2499,15 @@ async fn json_union_workspace_install_reports_the_member_dependency_the_registry
 }
 
 #[test]
-fn json_member_install_names_a_sibling_members_invalid_jsr_spec_without_its_url_secrets() {
-    for (section, spec, shown) in [
+fn a_members_invalid_jsr_spec_fails_only_its_own_install_and_is_named_without_url_secrets() {
+    for (section, spec) in [
         (
             "dependencies",
             "jsr:https://lpm-test-user:lpm-test-secret@example.invalid/x?token=lpm-test-token",
-            "`jsr:https://example.invalid/x`",
         ),
         (
             "peerDependencies",
             "jsr:https://example.invalid/y?token=lpm-test-token",
-            "`jsr:https://example.invalid/y`",
         ),
     ] {
         let project =
@@ -2503,36 +2523,48 @@ fn json_member_install_names_a_sibling_members_invalid_jsr_spec_without_its_url_
         );
         project.write_file(
             "packages/web/package.json",
-            r#"{"name":"web","version":"1.0.0","dependencies":{"web-dep":"1.0.0"}}"#,
+            r#"{"name":"web","version":"1.0.0"}"#,
         );
+        let install = |member: &str| {
+            lpm_with_registry(&project, "http://127.0.0.1:1")
+                .current_dir(project.path().join("packages").join(member))
+                .args(["--json", "install"])
+                .args(INSTALL_FLAGS)
+                .output()
+                .expect("install a member")
+        };
 
-        let output = lpm_with_registry(&project, "http://127.0.0.1:1")
-            .current_dir(project.path().join("packages/web"))
-            .args(["--json", "install"])
-            .args(INSTALL_FLAGS)
-            .output()
-            .expect("install a member whose sibling has an invalid spec");
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{section}: {stdout}\n{stderr}"
-        );
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|error| panic!("one JSON envelope: {error}\n{stdout}"));
-        assert_eq!(json["error_code"], "workspace", "{section}: {json}");
+        let web = install("web");
         assert!(
-            json["error"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("has invalid spec {shown}")),
-            "{section}: {json}"
+            web.status.success(),
+            "{section}: a sibling's manifest is no part of web's install\n{}",
+            String::from_utf8_lossy(&web.stderr)
         );
-        for secret in ["lpm-test-secret@", "lpm-test-token"] {
-            assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
-            assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+        let core = install("core");
+        for output in [&web, &core] {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for secret in ["lpm-test-secret@", "lpm-test-token"] {
+                assert!(!stdout.contains(secret), "{secret} in stdout:\n{stdout}");
+                assert!(!stderr.contains(secret), "{secret} in stderr:\n{stderr}");
+            }
+        }
+        if section == "dependencies" {
+            assert_eq!(core.status.code(), Some(1), "{section}");
+            let json: serde_json::Value =
+                serde_json::from_slice(&core.stdout).unwrap_or_else(|error| {
+                    panic!(
+                        "one JSON envelope: {error}\n{}",
+                        String::from_utf8_lossy(&core.stdout)
+                    )
+                });
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("has invalid spec 'jsr:https://example.invalid/x'"),
+                "{section}: {json}"
+            );
         }
     }
 }
@@ -5509,7 +5541,7 @@ async fn a_peer_only_member_installs_offline_without_a_lockfile() {
 }
 
 #[tokio::test]
-async fn the_roots_own_install_takes_over_a_link_an_install_without_it_made() {
+async fn member_installs_leave_the_roots_node_modules_to_the_roots_own_install() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(
         r#"{
@@ -5565,22 +5597,37 @@ async fn the_roots_own_install_takes_over_a_link_an_install_without_it_made() {
         ],
     );
     let root_x = project.path().join("node_modules/@fixture/x");
+    let root_y = project.path().join("node_modules/@fixture/y");
 
     install_in(&project, &mock, "packages/m1", &[]);
+    assert!(
+        root_x.symlink_metadata().is_err(),
+        "a member's install links nothing in the root's node_modules"
+    );
+
     install_in(&project, &mock, "", &["--no-recursive", "--force"]);
-    let after_root = std::fs::canonicalize(&root_x).unwrap();
+    let after_root = std::fs::canonicalize(&root_y).unwrap();
     assert_eq!(
         after_root,
+        std::fs::canonicalize(project.path().join("packages/y")).unwrap(),
+        "the root's own install links the member it declares",
+    );
+    assert!(
+        root_x.symlink_metadata().is_err(),
+        "x is y's dependency, which y's own install links"
+    );
+    assert_eq!(
+        std::fs::canonicalize(project.path().join("packages/y/node_modules/@fixture/x")).unwrap(),
         std::fs::canonicalize(project.path().join("packages/x/dist")).unwrap(),
-        "the root's own install links x itself",
     );
 
     install_in(&project, &mock, "packages/m2", &[]);
     assert_eq!(
-        std::fs::canonicalize(&root_x).unwrap(),
+        std::fs::canonicalize(&root_y).unwrap(),
         after_root,
         "a link the root's own install made is the root's",
     );
+    assert!(root_x.symlink_metadata().is_err());
 }
 
 #[tokio::test]
@@ -8543,6 +8590,251 @@ async fn a_union_held_at_14_installs_a_resolved_members_optional_dependencies_th
 
 /// Whether `plugin`, installed from the registry into `packages/app`, sees the
 /// same `@fixture/core` instance app links, and what that instance exports.
+#[tokio::test]
+async fn a_registry_package_reaching_a_member_leaves_the_members_own_dependencies_to_its_install() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "@fixture/core": "^1.0.0" }
+        }),
+        &[("index.js", b"exports.core = require('@fixture/core');\n")],
+    )
+    .await;
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "plugin-peer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        // A local folder dependency is no registry range: a resolver that
+        // walked into the member would reject it.
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0", "dependencies": { "leaf": "file:./vendor/leaf" } }"#,
+        );
+        project.write_file(
+            "packages/core/vendor/leaf/package.json",
+            r#"{ "name": "leaf", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file(
+            "packages/core/vendor/leaf/index.js",
+            "module.exports = 'leaf';\n",
+        );
+        project.write_file(
+            "packages/core/index.js",
+            "exports.value = 'first+' + require('leaf');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/core": "workspace:*", "plugin": "1.0.0" }
+}"#,
+        );
+
+        let output = install_with(&project, &mock, "packages/app", store_version, &[]);
+
+        assert_install_succeeded(&output, store_version);
+        assert_eq!(
+            plugin_sees_apps_core(&project),
+            "same:first+leaf",
+            "{store_version}: the plugin loads the member, which resolves its own dependency"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_gaining_a_dependency_leaves_a_lockfile_that_links_it_current() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "@fixture/core": "^1.0.0" }
+        }),
+        &[("index.js", b"exports.core = require('@fixture/core');\n")],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "plugin-peer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0" }"#,
+        );
+        project.write_file("packages/core/index.js", "exports.value = 'first';\n");
+        project.write_file(
+            "packages/app/package.json",
+            r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/core": "workspace:*", "plugin": "1.0.0" }
+}"#,
+        );
+        let output = install_with(&project, &mock, "packages/app", store_version, &[]);
+        assert_install_succeeded(&output, &format!("{store_version}: cold"));
+
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
+        );
+        project.write_file(
+            "packages/core/index.js",
+            "exports.value = 'first+' + require('leaf');\n",
+        );
+        let output = install_with(&project, &mock, "packages/core", store_version, &[]);
+        assert_install_succeeded(
+            &output,
+            &format!("{store_version}: the member's own install"),
+        );
+
+        let output = install_with(
+            &project,
+            &mock,
+            "packages/app",
+            store_version,
+            &["--frozen-lockfile"],
+        );
+        assert_install_succeeded(
+            &output,
+            &format!("{store_version}: the app's lockfile still describes how it links the member"),
+        );
+        assert_eq!(
+            plugin_sees_apps_core(&project),
+            "same:first+leaf",
+            "{store_version}"
+        );
+    }
+}
+
+#[test]
+fn a_project_links_only_the_members_it_declares() {
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "declared-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        project.write_file(
+            "packages/m3/package.json",
+            r#"{ "name": "m3", "version": "1.0.0" }"#,
+        );
+        project.write_file("packages/m3/index.js", "module.exports = 'm3';\n");
+        project.write_file(
+            "packages/m2/package.json",
+            r#"{ "name": "m2", "version": "1.0.0", "dependencies": { "m3": "workspace:*" } }"#,
+        );
+        project.write_file(
+            "packages/m2/index.js",
+            "module.exports = 'm2+' + require('m3');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "m2": "workspace:*" } }"#,
+        );
+
+        let output = lpm(&project)
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/app"))
+            .arg("install")
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install in app");
+
+        assert_install_succeeded(&output, store_version);
+        assert_eq!(
+            node_require(&project, "packages/app", "m2"),
+            "m2+m3",
+            "{store_version}"
+        );
+        assert!(
+            project
+                .path()
+                .join("packages/app/node_modules/m3")
+                .symlink_metadata()
+                .is_err(),
+            "{store_version}: m3 is m2's dependency, linked in m2's own install"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_members_bins_run_from_the_projects_bin_directory_and_follow_its_edits() {
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "bin-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        project.write_file(
+            "packages/local-tool/package.json",
+            r#"{ "name": "local-tool", "version": "1.0.0", "bin": { "local-tool": "bin/tool.js" } }"#,
+        );
+        project.write_file(
+            "packages/local-tool/bin/tool.js",
+            "#!/usr/bin/env node\nprocess.stdout.write('first');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "local-tool": "workspace:*" } }"#,
+        );
+        let install = || {
+            let output = lpm(&project)
+                .env("LPM_STORE_VERSION", store_version)
+                .current_dir(project.path().join("packages/app"))
+                .arg("install")
+                .args(INSTALL_FLAGS)
+                .output()
+                .expect("run install in app");
+            assert_install_succeeded(&output, store_version);
+        };
+        let shim = project
+            .path()
+            .join("packages/app/node_modules/.bin/local-tool");
+        let run_tool = || {
+            let output = std::process::Command::new(&shim)
+                .current_dir(project.path().join("packages/app"))
+                .output()
+                .expect("run the member's bin");
+            assert!(
+                output.status.success(),
+                "{store_version}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+
+        install();
+        assert_eq!(run_tool(), "first", "{store_version}");
+
+        project.write_file(
+            "packages/local-tool/bin/tool.js",
+            "#!/usr/bin/env node\nprocess.stdout.write('edited');\n",
+        );
+        assert_eq!(
+            run_tool(),
+            "edited",
+            "{store_version}: the shim runs the member's script"
+        );
+
+        project.write_file(
+            "packages/local-tool/package.json",
+            r#"{ "name": "local-tool", "version": "1.0.0" }"#,
+        );
+        install();
+        assert!(
+            shim.symlink_metadata().is_err(),
+            "{store_version}: a bin the member no longer declares leaves the project"
+        );
+    }
+}
+
 fn plugin_sees_apps_core(project: &TempProject) -> String {
     let output = std::process::Command::new("node")
         .current_dir(project.path().join("packages/app"))
@@ -8769,21 +9061,53 @@ async fn a_filtered_install_installs_a_member_the_project_links_by_path_under_an
 /// A workspace whose `lpm.lock` records `@fixture/lib`, a member app links by
 /// path, as a copy with its own dependency, as a release that installed
 /// members from the store wrote it; lib's own install is in place.
+/// The shapes of `lib` an older lockfile records as a copy: with a
+/// dependency, its row has an edge; without one, a bare row.
+const RECORDED_LIB_SHAPES: [LibShape; 2] = [LibShape::WithDependency, LibShape::Bare];
+
+#[derive(Clone, Copy, Debug)]
+enum LibShape {
+    WithDependency,
+    Bare,
+}
+
+impl LibShape {
+    /// What `require('@fixture/lib')` returns.
+    fn exports(self) -> &'static str {
+        match self {
+            Self::WithDependency => "lib+leaf",
+            Self::Bare => "lib",
+        }
+    }
+}
+
 async fn workspace_with_a_lockfile_recording_a_member_copy(
     mock: &MockRegistry,
     store_version: &str,
+    shape: LibShape,
 ) -> TempProject {
     let project = TempProject::empty(
         r#"{ "name": "copy-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/app"] }"#,
     );
-    project.write_file(
-        "packages/lib/package.json",
-        r#"{ "name": "@fixture/lib", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
-    );
-    project.write_file(
-        "packages/lib/index.js",
-        "module.exports = 'lib+' + require('leaf');\n",
-    );
+    match shape {
+        LibShape::WithDependency => {
+            project.write_file(
+                "packages/lib/package.json",
+                r#"{ "name": "@fixture/lib", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
+            );
+            project.write_file(
+                "packages/lib/index.js",
+                "module.exports = 'lib+' + require('leaf');\n",
+            );
+        }
+        LibShape::Bare => {
+            project.write_file(
+                "packages/lib/package.json",
+                r#"{ "name": "@fixture/lib", "version": "1.0.0" }"#,
+            );
+            project.write_file("packages/lib/index.js", "module.exports = 'lib';\n");
+        }
+    }
     project.write_file(
         "packages/app/package.json",
         r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "file:../lib" } }"#,
@@ -8791,10 +9115,14 @@ async fn workspace_with_a_lockfile_recording_a_member_copy(
     let output = install_with(&project, mock, "packages/app", store_version, &[]);
     assert_install_succeeded(&output, "install with lib as a plain folder");
     let recorded = app_lockfile_package(&project, "@fixture/lib");
+    let expected: Vec<String> = match shape {
+        LibShape::WithDependency => vec!["leaf@1.0.0".to_string()],
+        LibShape::Bare => Vec::new(),
+    };
     assert_eq!(
         recorded.map(|package| package.dependencies),
-        Some(vec!["leaf@1.0.0".to_string()]),
-        "the copy is recorded with its dependency"
+        Some(expected),
+        "the copy is recorded"
     );
 
     project.write_file(
@@ -8836,11 +9164,15 @@ async fn a_frozen_or_offline_install_links_a_member_an_older_lockfile_records_as
         &[("index.js", b"module.exports = 'leaf';\n")],
     )
     .await;
-    for store_version in ["v2", "v3"] {
+    for (store_version, shape) in ["v2", "v3"]
+        .into_iter()
+        .flat_map(|store_version| RECORDED_LIB_SHAPES.map(|shape| (store_version, shape)))
+    {
         for args in [&["--frozen-lockfile"][..], &["--offline"][..]] {
-            let context = format!("{store_version} {args:?}");
+            let context = format!("{store_version} {shape:?} {args:?}");
             let project =
-                workspace_with_a_lockfile_recording_a_member_copy(&mock, store_version).await;
+                workspace_with_a_lockfile_recording_a_member_copy(&mock, store_version, shape)
+                    .await;
             let written = project.read_file(lpm_lockfile::LOCKFILE_NAME);
             remove_install_state(&project, "packages/app");
 
@@ -8855,7 +9187,7 @@ async fn a_frozen_or_offline_install_links_a_member_an_older_lockfile_records_as
             assert!(lib_is_linked_to_its_directory(&project), "{context}");
             assert_eq!(
                 node_require(&project, "packages/app", "@fixture/lib"),
-                "lib+leaf"
+                shape.exports()
             );
             assert_eq!(
                 project.read_file(lpm_lockfile::LOCKFILE_NAME),
@@ -8878,9 +9210,8 @@ async fn a_frozen_or_offline_install_links_a_member_an_older_lockfile_records_as
                 "{context}: online resolves again\n{stderr}"
             );
             assert!(
-                app_lockfile_package(&project, "@fixture/lib")
-                    .is_none_or(|package| package.dependencies.is_empty()),
-                "{context}: the rewritten lockfile records lib as a link"
+                app_lockfile_package(&project, "@fixture/lib").is_none(),
+                "{context}: the rewritten lockfile records lib as a link, with no row"
             );
             assert!(
                 app_lockfile_package(&project, "leaf").is_none(),
@@ -8916,7 +9247,9 @@ async fn a_recursive_frozen_install_withholds_the_record_of_a_member_an_older_lo
         &[("index.js", b"module.exports = 'leaf';\n")],
     )
     .await;
-    let project = workspace_with_a_lockfile_recording_a_member_copy(&mock, "v2").await;
+    let project =
+        workspace_with_a_lockfile_recording_a_member_copy(&mock, "v2", LibShape::WithDependency)
+            .await;
     remove_install_state(&project, "packages/app");
     let output = install_with(
         &project,
@@ -9110,5 +9443,437 @@ async fn an_up_to_date_install_that_copied_a_member_is_linked_again_once() {
     assert_eq!(
         report["up_to_date"], true,
         "the relink happens once: {report}"
+    );
+}
+
+/// A registry `connector` depending on member `@fixture/helper`, which
+/// depends on registry `leaf`.
+async fn mount_connector(mock: &MockRegistry) {
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "connector",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "@fixture/helper": "^1.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = 'connector+' + require('@fixture/helper');\n",
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+}
+
+/// A workspace whose `app` depends on the registry `connector`, which
+/// reaches member `helper`; `helper` also declares `helper_extra` (JSON
+/// object members, or empty).
+fn connector_workspace(helper_extra: &str) -> TempProject {
+    let project = TempProject::empty(
+        r#"{ "name": "connector-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/helper/package.json",
+        &format!(
+            r#"{{ "name": "@fixture/helper", "version": "1.0.0", "dependencies": {{ "leaf": "1.0.0" }}{helper_extra} }}"#
+        ),
+    );
+    project.write_file(
+        "packages/helper/index.js",
+        "module.exports = 'helper+' + require('leaf');\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "connector": "1.0.0" } }"#,
+    );
+    project
+}
+
+#[tokio::test]
+async fn a_member_a_projects_graph_reaches_is_repaired_by_the_projects_next_install() {
+    let mock = MockRegistry::start().await;
+    mount_connector(&mock).await;
+    for (store_version, dir, args) in [
+        ("v2", "packages/app", &[][..]),
+        ("v3", "packages/app", &[][..]),
+        ("v2", "", &["--recursive", "--filter", "@fixture/app"][..]),
+    ] {
+        let context = format!("{store_version} in {dir:?} with {args:?}");
+        let project = connector_workspace("");
+        assert_install_succeeded(
+            &install_with(&project, &mock, dir, store_version, args),
+            &context,
+        );
+        std::fs::remove_dir_all(project.path().join("packages/helper/node_modules")).unwrap();
+
+        assert_install_succeeded(
+            &install_with(&project, &mock, dir, store_version, args),
+            &format!("{context}: again"),
+        );
+        assert_eq!(
+            node_require(&project, "packages/app", "connector"),
+            "connector+helper+leaf",
+            "{context}: the app's lockfile names the helper, whose own install is put back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_install_of_a_reached_member_is_retried_by_the_next_install() {
+    let mock = MockRegistry::start().await;
+    mount_connector(&mock).await;
+    let project = connector_workspace(r#", "devDependencies": { "late": "1.0.0" }"#);
+
+    let first = install_with(&project, &mock, "packages/app", "v2", &[]);
+    assert!(
+        !first.status.success(),
+        "the helper's own install needs `late`, which the registry lacks yet"
+    );
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "late", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'late';\n")],
+    )
+    .await;
+
+    let retry = install_with(&project, &mock, "packages/app", "v2", &[]);
+    assert_install_succeeded(&retry, "the retry installs the helper");
+    assert_eq!(
+        node_require(&project, "packages/app", "connector"),
+        "connector+helper+leaf"
+    );
+}
+
+#[tokio::test]
+async fn adding_a_workspace_dependency_records_every_member_the_add_installs() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    for (dir, args) in [
+        ("packages/app", &["@fixture/lib@workspace:*"][..]),
+        (
+            "",
+            &["--filter", "@fixture/app", "@fixture/lib@workspace:*"][..],
+        ),
+    ] {
+        let context = format!("in {dir:?} with {args:?}");
+        let project = TempProject::empty(
+            r#"{ "name": "add-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
+        );
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = 'lib+' + require('leaf');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0" }"#,
+        );
+
+        assert_install_succeeded(&install_with(&project, &mock, dir, "v2", args), &context);
+        assert!(
+            target_has_lockfile_projection(&project, "packages/lib"),
+            "{context}: the member the add installed keeps its importer"
+        );
+        assert_install_succeeded(
+            &install_with(
+                &project,
+                &mock,
+                "packages/app",
+                "v2",
+                &["--frozen-lockfile"],
+            ),
+            &format!("{context}: the lockfile the add wrote replays"),
+        );
+        assert_eq!(
+            node_require(&project, "packages/app", "@fixture/lib"),
+            "lib+leaf"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_install_installs_a_path_linked_member_before_the_consumers_hooks() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{ "name": "hooks-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/lib/index.js",
+        "module.exports = 'lib+' + require('leaf');\n",
+    );
+    project.write_file(
+        "packages/a-app/package.json",
+        r#"{
+  "name": "@fixture/a-app",
+  "version": "1.0.0",
+  "dependencies": { "assist": "file:../lib" },
+  "scripts": { "postinstall": "node -e \"require('assist')\"" }
+}"#,
+    );
+
+    let output = install_with(
+        &project,
+        &mock,
+        "",
+        "v2",
+        &[
+            "--recursive",
+            "--filter",
+            "@fixture/a-app",
+            "--workspace-concurrency",
+            "1",
+        ],
+    );
+
+    assert_install_succeeded(&output, "the app's hook loads its linked member");
+}
+
+#[tokio::test]
+async fn a_failed_install_of_a_reached_member_is_the_recursive_runs_one_json_outcome() {
+    let mock = MockRegistry::start().await;
+    mount_connector(&mock).await;
+    let project =
+        connector_workspace(r#", "scripts": { "postinstall": "node -e \"process.exit(42)\"" }"#);
+
+    let output = install_with(
+        &project,
+        &mock,
+        "",
+        "v2",
+        &["--recursive", "--filter", "@fixture/app", "--json"],
+    );
+
+    assert!(!output.status.success());
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout is one JSON document: {error}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(
+        envelope["success"],
+        serde_json::json!(false),
+        "{envelope:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_member_only_install_installs_the_workspace_root_it_links() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    for (store_version, dir, args) in [
+        ("v2", "examples/basic", &[][..]),
+        ("v3", "examples/basic", &[][..]),
+        ("v2", "", &["--recursive", "--filter", "basic"][..]),
+    ] {
+        let context = format!("{store_version} in {dir:?} with {args:?}");
+        let project = TempProject::empty(
+            r#"{ "name": "mylib", "version": "1.0.0", "workspaces": ["examples/*"], "dependencies": { "leaf": "1.0.0" } }"#,
+        );
+        project.write_file("index.js", "module.exports = 'mylib+' + require('leaf');\n");
+        project.write_file(
+            "examples/basic/package.json",
+            r#"{ "name": "basic", "version": "1.0.0", "dependencies": { "mylib": "workspace:*" } }"#,
+        );
+
+        assert_install_succeeded(
+            &install_with(&project, &mock, dir, store_version, args),
+            &context,
+        );
+        assert_eq!(
+            node_require(&project, "examples/basic", "mylib"),
+            "mylib+leaf",
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn installing_a_member_in_a_cycle_runs_each_projects_hooks_once() {
+    let project = TempProject::empty(
+        r#"{ "name": "cycle-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    for (name, other) in [("app", "lib"), ("lib", "app")] {
+        project.write_file(
+            &format!("packages/{name}/package.json"),
+            &format!(
+                r#"{{
+  "name": "@fixture/{name}",
+  "version": "1.0.0",
+  "dependencies": {{ "@fixture/{other}": "workspace:*" }},
+  "scripts": {{ "postinstall": "node -e \"require('fs').appendFileSync('../../order.txt', '{name}\\n')\"" }}
+}}"#
+            ),
+        );
+    }
+
+    let output = lpm(&project)
+        .env("LPM_STORE_VERSION", "v2")
+        .current_dir(project.path().join("packages/app"))
+        .arg("install")
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install in app");
+
+    assert_install_succeeded(&output, "install a member in a cycle");
+    let order = project.read_file("order.txt");
+    assert_eq!(
+        order.lines().filter(|line| *line == "app").count(),
+        1,
+        "{order}"
+    );
+    assert_eq!(
+        order.lines().filter(|line| *line == "lib").count(),
+        1,
+        "{order}"
+    );
+}
+
+#[tokio::test]
+async fn omitting_optional_dependencies_leaves_an_optional_member_uninstalled() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{ "name": "optional-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/optlib/package.json",
+        r#"{ "name": "@fixture/optlib", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "optionalDependencies": { "@fixture/optlib": "workspace:*" } }"#,
+    );
+
+    let output = install_with(
+        &project,
+        &mock,
+        "packages/app",
+        "v2",
+        &["--omit", "optional"],
+    );
+
+    assert_install_succeeded(&output, "omit optional");
+    assert!(
+        project
+            .path()
+            .join("packages/app/node_modules/@fixture/optlib")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        !project.path().join("packages/optlib/node_modules").exists(),
+        "the omitted member gets no install of its own"
+    );
+}
+
+#[tokio::test]
+async fn a_forced_install_of_a_member_its_graph_reaches_through_its_publish_directory_terminates() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "@fixture/core": "^1.0.0" }
+        }),
+        &[("index.js", b"module.exports = 'plugin';\n")],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{ "name": "publish-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{ "name": "@fixture/core", "version": "1.0.0", "publishConfig": { "directory": "dist" }, "devDependencies": { "plugin": "1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/core/dist/package.json",
+        r#"{ "name": "@fixture/core", "version": "1.0.0" }"#,
+    );
+    assert_install_succeeded(
+        &install_with(&project, &mock, "packages/core", "v2", &[]),
+        "plain",
+    );
+
+    for args in [&["--force"][..], &["--offline"][..]] {
+        let output = install_with(&project, &mock, "packages/core", "v2", args);
+        assert_install_succeeded(&output, &format!("{args:?}"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .matches("Resolving dependencies")
+                .count()
+                <= 1,
+            "{args:?}: core installs once\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn an_up_to_date_member_install_keeps_the_workspace_record() {
+    let project = TempProject::empty(
+        r#"{ "name": "record-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0" }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*" } }"#,
+    );
+    let install = |dir: &str, args: &[&str]| {
+        let output = lpm(&project)
+            .env("LPM_STORE_VERSION", "v2")
+            .current_dir(project.path().join(dir))
+            .arg("install")
+            .args(args)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, &format!("{dir:?} {args:?}"));
+    };
+    install("", &["--recursive"]);
+    install("", &["--recursive"]);
+    let record = project.path().join(".lpm/workspace-sync-noop.json");
+    assert!(
+        record.exists(),
+        "the recursive install records the workspace"
+    );
+
+    install("packages/app", &[]);
+
+    assert!(
+        record.exists(),
+        "a member install that changes nothing leaves the record"
     );
 }

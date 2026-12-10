@@ -1,6 +1,6 @@
 use super::*;
 use lpm_task::graph::WorkspaceGraph;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,34 +150,78 @@ pub(crate) async fn run_recursive_workspace_install(
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
 ) -> Result<InstallCompletion, LpmError> {
-    let _member_installs = super::workspace::MemberInstallScope::enter();
-    let follow_up = options.clone();
-    let completion = run_selected_workspace_install(
+    run_selected_workspace_install(
         client,
         cwd,
-        filters,
-        filter_prod,
-        changed_files_ignore_pattern,
-        test_pattern,
+        TargetSelection::Filtered {
+            filters,
+            filter_prod,
+            changed_files_ignore_pattern,
+            test_pattern,
+        },
         fail_if_no_match,
         options,
     )
-    .await?;
-    super::member_closure::install_graph_linked_members(client, cwd, &follow_up).await?;
-    Ok(completion)
+    .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Install exactly the workspace projects at `dirs` (members, or the root),
+/// in the order their links need.
+pub(super) async fn run_workspace_install_for_projects(
+    client: &RegistryClient,
+    cwd: &Path,
+    dirs: &[PathBuf],
+    options: RecursiveInstallOptions,
+) -> Result<InstallCompletion, LpmError> {
+    run_selected_workspace_install(client, cwd, TargetSelection::Projects(dirs), false, options)
+        .await
+}
+
+/// Which workspace projects a recursive install installs.
+#[derive(Clone, Copy)]
+enum TargetSelection<'a> {
+    /// Every project, or those `filters` select with all their workspace
+    /// dependencies and `filter_prod` with their production ones, with the
+    /// projects they link.
+    Filtered {
+        filters: &'a [String],
+        filter_prod: &'a [String],
+        changed_files_ignore_pattern: &'a [String],
+        test_pattern: &'a [String],
+    },
+    /// Exactly these projects, by directory.
+    Projects(&'a [PathBuf]),
+}
+
+#[cfg(test)]
+const EVERYTHING: TargetSelection<'static> = TargetSelection::Filtered {
+    filters: &[],
+    filter_prod: &[],
+    changed_files_ignore_pattern: &[],
+    test_pattern: &[],
+};
+
+impl TargetSelection<'_> {
+    fn selects_everything(self) -> bool {
+        matches!(
+            self,
+            Self::Filtered {
+                filters: [],
+                filter_prod: [],
+                ..
+            }
+        )
+    }
+}
+
 async fn run_selected_workspace_install(
     client: &RegistryClient,
     cwd: &Path,
-    filters: &[String],
-    filter_prod: &[String],
-    changed_files_ignore_pattern: &[String],
-    test_pattern: &[String],
+    selection: TargetSelection<'_>,
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
 ) -> Result<InstallCompletion, LpmError> {
+    let member_installs = super::workspace::MemberInstallScope::enter();
     super::lockfile_libc::reset_report();
     let command_started = Instant::now();
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
@@ -223,13 +267,7 @@ async fn run_selected_workspace_install(
                 workspace.root.display(),
             )));
         }
-        let mut targets = select_workspace_install_targets(
-            &workspace,
-            filters,
-            filter_prod,
-            changed_files_ignore_pattern,
-            test_pattern,
-        )?;
+        let mut targets = select_workspace_install_targets(&workspace, selection, options.omit_policy)?;
         let discovery_ms = duration_ms(discovery_started.elapsed());
         let legacy_importers = workspace
             .members
@@ -289,11 +327,16 @@ async fn run_selected_workspace_install(
         )
         .await;
         let lockfile_coordinator_started = Instant::now();
-        let workspace_lockfile_coordinator =
-            Arc::new(workspace_lockfile::WorkspaceLockfileCoordinator::new(
+        let enclosing_mutation_coordinator =
+            workspace_lockfile::active_mutation_coordinator(&workspace.root);
+        let commits_lockfile = enclosing_mutation_coordinator.is_none();
+        let workspace_lockfile_coordinator = match enclosing_mutation_coordinator {
+            Some(coordinator) => coordinator,
+            None => Arc::new(workspace_lockfile::WorkspaceLockfileCoordinator::new(
                 &workspace.root,
                 &legacy_importers,
-            )?);
+            )?),
+        };
         let has_any_lockfile = workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
             || legacy_importers
                 .iter()
@@ -305,7 +348,7 @@ async fn run_selected_workspace_install(
         if workspace_frozen {
             workspace_lockfile_coordinator.mark_frozen();
             if targets.is_empty() {
-                if filters.is_empty() && filter_prod.is_empty() {
+                if selection.selects_everything() {
                     workspace_lockfile_coordinator.validate_frozen_preflight()?;
                 }
             } else {
@@ -784,7 +827,7 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|outcome| outcome.importer.clone())
             .collect::<Vec<_>>();
-        let lockfile_committed = if frozen_commit_validated {
+        let lockfile_committed = if frozen_commit_validated || !commits_lockfile {
             false
         } else {
             match workspace_lockfile_coordinator.commit(&required_importers) {
@@ -797,9 +840,17 @@ async fn run_selected_workspace_install(
                 }
             }
         };
+        let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
         if lockfile_committed && !workspace_frozen {
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
+        }
+        // The members the targets reached through packages in their graphs
+        // get their own installs before the run reports, so a failure among
+        // them is the run's one outcome.
+        if member_installs.is_outermost() {
+            super::member_closure::install_graph_linked_members(client, &workspace_root, &options)
+                .await?;
         }
 
         let known_project_paths: Vec<&Path> =
@@ -832,14 +883,18 @@ async fn run_selected_workspace_install(
                     .unwrap_or(false),
             })
             .collect();
+        // A filtered run that changed nothing leaves the record of the
+        // whole workspace's last run as it was.
+        let filtered_run_changed_nothing =
+            !selection.selects_everything() && !targets_changed_state;
         if install_records_withheld.load(Ordering::Acquire) {
             sync_noop::remove_workspace_sync_noop_state(&workspace_root);
-        } else {
+        } else if !filtered_run_changed_nothing {
             sync_noop::write_workspace_sync_noop_state_with_flags(
                 &active_workspace,
                 &sync_noop_targets,
                 &options,
-                filters.is_empty() && filter_prod.is_empty(),
+                selection.selects_everything(),
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
             );
         }
@@ -1640,9 +1695,8 @@ fn workspace_targets_are_lockfile_replay_ready(
 struct ReplayReadinessContext<'a> {
     client: &'a RegistryClient,
     workspace: &'a lpm_workspace::Workspace,
-    /// The workspace's members when a virtual-store install could install a
-    /// target's own workspace peers from the store, which the target's
-    /// lockfile must then record, and their names.
+    /// The global `auto-install-peers` setting, which a target's lockfile
+    /// records.
     global_auto_install_peers: Option<bool>,
     root_provider_fingerprint: Option<&'a str>,
     root_route_table: &'a RouteTable,
@@ -1780,174 +1834,193 @@ fn target_lockfile_is_replay_ready(
 /// find them; a member in `production_only` links what its production
 /// dependencies name. Each linked member resolves its own dependencies from
 /// its own `node_modules`, which its own install provides.
-fn select_linked_members(
+/// The workspace targets `selection` picks, in the order their links need:
+/// a project that links another installs after it. A filtered selection
+/// adds the projects the selected ones link (see
+/// [`super::member_closure::WorkspaceLinkGraph`]), the root among them when
+/// one links it; a project selected only through `filter_prod` follows its
+/// production links.
+fn select_workspace_install_targets(
     workspace: &lpm_workspace::Workspace,
-    selected: &mut HashSet<usize>,
-    production_only: &HashSet<usize>,
-) {
-    let index_by_name: HashMap<&str, usize> = workspace
-        .members
-        .iter()
-        .enumerate()
-        .filter_map(|(index, member)| member.package.name.as_deref().map(|name| (name, index)))
-        .collect();
-    let mut queue: Vec<(usize, bool)> = selected
-        .iter()
-        .map(|&id| (id, production_only.contains(&id)))
-        .collect();
-    let mut visited: HashSet<(usize, bool)> = queue.iter().copied().collect();
-    while let Some((id, production)) = queue.pop() {
-        let omit_policy = InstallOmitPolicy {
-            dev: production,
-            ..InstallOmitPolicy::default()
-        };
-        let Some(names) =
-            super::member_closure::linked_member_names(&workspace.members[id].path, omit_policy)
-        else {
-            continue;
-        };
-        for name in names {
-            let Some(&linked) = index_by_name.get(name.as_str()) else {
-                continue;
+    selection: TargetSelection<'_>,
+    omit_policy: InstallOmitPolicy,
+) -> Result<Vec<WorkspaceInstallTarget>, LpmError> {
+    use super::member_closure::{ROOT, WorkspaceLinkGraph};
+
+    let everything = selection.selects_everything();
+    let graph = WorkspaceGraph::from_workspace(workspace);
+    let mut links = WorkspaceLinkGraph::new(workspace, omit_policy)?;
+    let project_count = links.len();
+    let mut selected = vec![false; project_count];
+    match selection {
+        TargetSelection::Filtered {
+            filters: [],
+            filter_prod: [],
+            ..
+        } => selected.fill(true),
+        TargetSelection::Filtered {
+            filters,
+            filter_prod,
+            changed_files_ignore_pattern,
+            test_pattern,
+        } => {
+            let select = |all: &[String], prod: &[String]| {
+                crate::workspace_select::select_workspace_target_set(
+                    &graph,
+                    &workspace.root,
+                    all,
+                    prod,
+                    changed_files_ignore_pattern,
+                    test_pattern,
+                    false,
+                    "main",
+                )
             };
-            selected.insert(linked);
-            if visited.insert((linked, production)) {
-                queue.push((linked, production));
+            let with_all_edges = if filters.is_empty() {
+                HashSet::new()
+            } else {
+                select(filters, &[])?
+            };
+            let with_prod_edges = if filter_prod.is_empty() {
+                HashSet::new()
+            } else {
+                select(&[], filter_prod)?
+            };
+            // Member `i` of the workspace graph is project `i + 1`.
+            let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
+            let mut visited: HashSet<(usize, bool)> = HashSet::new();
+            for id in with_all_edges
+                .iter()
+                .flat_map(|&id| std::iter::once(id).chain(graph.transitive_dependencies(id)))
+            {
+                if visited.insert((id + 1, false)) {
+                    queue.push_back((id + 1, false));
+                }
+            }
+            for id in with_prod_edges
+                .iter()
+                .flat_map(|&id| std::iter::once(id).chain(graph.transitive_prod_dependencies(id)))
+            {
+                if !visited.contains(&(id + 1, false)) && visited.insert((id + 1, true)) {
+                    queue.push_back((id + 1, true));
+                }
+            }
+            let mut production_links = None;
+            while let Some((id, production)) = queue.pop_front() {
+                selected[id] = true;
+                let next = if production {
+                    let graph = match &mut production_links {
+                        Some(graph) => graph,
+                        None => production_links.insert(WorkspaceLinkGraph::new(
+                            workspace,
+                            InstallOmitPolicy {
+                                dev: true,
+                                ..omit_policy
+                            },
+                        )?),
+                    };
+                    graph.links(id).to_vec()
+                } else {
+                    links.links(id).to_vec()
+                };
+                for linked in next {
+                    if !visited.contains(&(linked, false)) && visited.insert((linked, production)) {
+                        queue.push_back((linked, production));
+                    }
+                }
+            }
+        }
+        TargetSelection::Projects(dirs) => {
+            let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+            for dir in dirs {
+                if let Some(id) = links.project_of(&canonicalize(dir)) {
+                    selected[id] = true;
+                }
             }
         }
     }
-}
 
-fn select_workspace_install_targets(
-    workspace: &lpm_workspace::Workspace,
-    filters: &[String],
-    filter_prod: &[String],
-    changed_files_ignore_pattern: &[String],
-    test_pattern: &[String],
-) -> Result<Vec<WorkspaceInstallTarget>, LpmError> {
-    let graph = WorkspaceGraph::from_workspace(workspace);
-    let filtered = !filters.is_empty() || !filter_prod.is_empty();
-    let mut selected = HashSet::new();
-
-    if filters.is_empty() && filter_prod.is_empty() {
-        selected.extend(0..graph.len());
-    } else {
-        let selected_with_all_edges = if filters.is_empty() {
-            HashSet::new()
-        } else {
-            crate::workspace_select::select_workspace_target_set(
-                &graph,
-                &workspace.root,
-                filters,
-                &[],
-                changed_files_ignore_pattern,
-                test_pattern,
-                false,
-                "main",
-            )?
-        };
-        let dependencies: HashSet<usize> = selected_with_all_edges
+    // The root installs last in a run of everything, after every member.
+    let ordered_members: Vec<usize> = (1..project_count)
+        .chain((!everything).then_some(ROOT))
+        .filter(|&id| selected[id])
+        .collect();
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); project_count];
+    for &id in &ordered_members {
+        edges[id] = links
+            .links(id)
             .iter()
-            .flat_map(|&id| graph.transitive_dependencies(id))
-            .collect();
-        selected.extend(selected_with_all_edges);
-        selected.extend(dependencies);
-
-        let selected_with_prod_edges = if filter_prod.is_empty() {
-            HashSet::new()
-        } else {
-            crate::workspace_select::select_workspace_target_set(
-                &graph,
-                &workspace.root,
-                &[],
-                filter_prod,
-                changed_files_ignore_pattern,
-                test_pattern,
-                false,
-                "main",
-            )?
-        };
-        let production_dependencies: HashSet<usize> = selected_with_prod_edges
-            .iter()
-            .flat_map(|&id| graph.transitive_prod_dependencies(id))
-            .collect();
-        let production_only: HashSet<usize> = selected_with_prod_edges
-            .iter()
-            .chain(&production_dependencies)
             .copied()
-            .filter(|id| !selected.contains(id))
+            .filter(|&linked| selected[linked] && (linked != ROOT || !everything))
             .collect();
-        selected.extend(selected_with_prod_edges);
-        selected.extend(production_dependencies);
-        select_linked_members(workspace, &mut selected, &production_only);
     }
-
-    let (ordered_ids, workspace_edges_usable) = match graph.topological_sort() {
-        Ok(ids) => (ids, true),
-        Err(error) => {
-            tracing::warn!(
-                "workspace dependency graph is cyclic; using deterministic path order: {error}"
-            );
-            let mut ids: Vec<_> = (0..graph.len()).collect();
-            ids.sort_unstable_by(|left, right| {
-                workspace.members[*left]
-                    .path
-                    .cmp(&workspace.members[*right].path)
-            });
+    let (ordered_ids, edges_usable) = match topological_order(&ordered_members, &edges) {
+        Some(order) => (order, true),
+        None => {
+            tracing::warn!("workspace links are cyclic; using deterministic path order");
+            let mut ids = ordered_members.clone();
+            ids.sort_unstable_by(|left, right| links.path(*left).cmp(links.path(*right)));
             (ids, false)
         }
     };
-
-    let root_capacity = usize::from(!filtered);
-    let mut targets = Vec::with_capacity(selected.len() + root_capacity);
-    let mut target_index_by_graph_id = vec![None::<usize>; graph.len()];
-    for id in ordered_ids {
-        if !selected.contains(&id) {
-            continue;
+    let mut dependents = vec![false; project_count];
+    for &id in &ordered_ids {
+        for &linked in &edges[id] {
+            dependents[linked] = true;
         }
-        let member = &workspace.members[id];
-        target_index_by_graph_id[id] = Some(targets.len());
+    }
+
+    let package_of = |id: usize| match id.checked_sub(1) {
+        None => &workspace.root_package,
+        Some(member) => &workspace.members[member].package,
+    };
+    let mut targets = Vec::with_capacity(ordered_ids.len() + usize::from(everything));
+    let mut target_index_by_id = vec![None::<usize>; project_count];
+    for id in ordered_ids {
+        let path = links.path(id).to_path_buf();
+        let package = package_of(id);
+        target_index_by_id[id] = Some(targets.len());
         targets.push(WorkspaceInstallTarget {
-            name: member
-                .package
-                .name
-                .clone()
-                .unwrap_or_else(|| graph.members[id].name.clone()),
-            importer: workspace_lockfile::importer_key(&workspace.root, &member.path)?,
-            path: member.path.clone(),
-            kind: "member",
+            name: match id.checked_sub(1) {
+                None => package
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "(workspace root)".into()),
+                Some(member) => package
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| graph.members[member].name.clone()),
+            },
+            importer: workspace_lockfile::importer_key(&workspace.root, &path)?,
+            kind: if id == ROOT { "root" } else { "member" },
             lifecycle: crate::commands::root_lifecycle::RootProjectLifecycle::from_package(
-                &member.path,
-                &member.package,
+                &path, package,
             ),
-            dependency_count: package_install_dependency_count(&member.package),
+            dependency_count: package_install_dependency_count(package),
             has_registry_resolution_roots: package_has_registry_resolution_roots(
-                &member.package,
-                workspace,
+                package, workspace,
             ),
             resolve_ahead_eligible: package_allows_resolution_ahead(
-                &member.package,
+                package,
                 &workspace.root_package.catalogs,
             ),
-            has_workspace_dependents: graph.reverse_edges[id]
-                .iter()
-                .any(|dependent| selected.contains(dependent))
-                || (!filtered
-                    && package_declares_dependency(
-                        &workspace.root_package,
-                        &graph.members[id].name,
-                    )),
-            schedule_after: if workspace_edges_usable {
-                graph.edges[id]
+            has_workspace_dependents: dependents[id]
+                || (everything
+                    && package.name.as_deref().is_some_and(|name| {
+                        package_declares_dependency(&workspace.root_package, name)
+                    })),
+            schedule_after: if edges_usable {
+                edges[id]
                     .iter()
-                    .filter_map(|dep| target_index_by_graph_id.get(*dep).copied().flatten())
+                    .filter_map(|linked| target_index_by_id[*linked])
                     .collect()
             } else {
-                // Cyclic workspace graph: chain every target so
-                // execution stays sequential in the deterministic
-                // path order instead of deadlocking on cyclic edges.
+                // Cyclic links: chain every target so execution stays
+                // sequential in the deterministic path order instead of
+                // deadlocking on cyclic edges.
                 targets.len().checked_sub(1).into_iter().collect()
             },
+            path,
         });
     }
 
@@ -1967,7 +2040,7 @@ fn select_workspace_install_targets(
         last_script_target = Some(index);
     }
 
-    if !filtered {
+    if everything {
         let schedule_after = (0..targets.len()).collect();
         targets.push(WorkspaceInstallTarget {
             name: workspace
@@ -1997,6 +2070,46 @@ fn select_workspace_install_targets(
     }
 
     Ok(targets)
+}
+
+/// `nodes` ordered so each comes after the nodes `edges` say it links, ties
+/// kept in `nodes` order; `None` when the links are cyclic.
+fn topological_order(nodes: &[usize], edges: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let mut remaining: HashMap<usize, usize> = nodes
+        .iter()
+        .map(|&node| (node, edges[node].len()))
+        .collect();
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &node in nodes {
+        for &linked in &edges[node] {
+            dependents.entry(linked).or_default().push(node);
+        }
+    }
+    let position: HashMap<usize, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, &node)| (node, index))
+        .collect();
+    let mut ready: std::collections::BTreeSet<(usize, usize)> = nodes
+        .iter()
+        .filter(|node| remaining[node] == 0)
+        .map(|&node| (position[&node], node))
+        .collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(first) = ready.pop_first() {
+        let node = first.1;
+        order.push(node);
+        for &dependent in dependents.get(&node).map(Vec::as_slice).unwrap_or_default() {
+            let count = remaining
+                .get_mut(&dependent)
+                .expect("every dependent is a node");
+            *count -= 1;
+            if *count == 0 {
+                ready.insert((position[&dependent], dependent));
+            }
+        }
+    }
+    (order.len() == nodes.len()).then_some(order)
 }
 
 const TARGET_REPORT_FIELDS: &[&str] = &[
@@ -2578,7 +2691,9 @@ mod tests {
     fn recursive_workspace_install_keeps_non_union_scripted_leaf_parallel() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace_with_scripted_member(directory.path(), false);
-        let targets = select_workspace_install_targets(&workspace, &[], &[], &[], &[]).unwrap();
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
         let policy = large_fresh_workspace_policy();
 
         assert_eq!(
@@ -2594,7 +2709,9 @@ mod tests {
     fn recursive_workspace_scripted_provider_disables_sharing_for_its_source_root() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace_with_scripted_member(directory.path(), true);
-        let targets = select_workspace_install_targets(&workspace, &[], &[], &[], &[]).unwrap();
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
 
         assert_eq!(
             scripted_local_source_provider_roots(&targets),

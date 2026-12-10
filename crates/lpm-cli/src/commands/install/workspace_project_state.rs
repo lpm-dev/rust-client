@@ -30,6 +30,17 @@ impl WorkspaceProjectStateCoordinator {
         }
     }
 
+    /// Whether any target began changing its project state, which an
+    /// install that finds its project up to date never does.
+    pub(super) fn any_target_changed(&self) -> bool {
+        self.transactions.iter().any(|transaction| {
+            transaction
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        })
+    }
+
     pub(super) fn commit(&self) {
         for transaction in &self.transactions {
             if let Some(transaction) = transaction

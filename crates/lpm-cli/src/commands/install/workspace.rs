@@ -67,8 +67,66 @@ pub(super) fn prepare_workspace_install_context(
     let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten();
+    let all_workspace_members = all_workspace_members(workspace.as_deref())?;
+    let WorkspaceMemberLinks {
+        member_deps: mut workspace_member_deps,
+        own_peers: own_workspace_peers,
+        catalog_resolutions,
+    } = extract_workspace_member_links(
+        project_dir,
+        pkg,
+        deps,
+        workspace.as_deref(),
+        &all_workspace_members,
+        omit_policy,
+        json_output,
+    )?;
+    let _ = requested_v2_mode;
+    let direct_workspace_member_deps: Vec<WorkspaceMemberLink> = Vec::new();
+    let mut own_workspace_peers = own_workspace_peers;
+    own_workspace_peers.store_names = store_entry_names(&direct_workspace_member_deps);
+    // A member installed from the store isn't also linked to its directory,
+    // unless it needs its unbuilt publish projection.
+    workspace_member_deps
+        .retain(|member| !own_workspace_peers.store_names.contains(&member.link_name));
 
-    let (mut workspace_member_deps, catalog_resolutions) = if let Some(ref ws) = workspace {
+    Ok(WorkspaceInstallContext {
+        workspace,
+        workspace_member_deps,
+        direct_workspace_member_deps,
+        own_workspace_peers,
+        all_workspace_members,
+        catalog_resolutions,
+    })
+}
+
+/// The workspace members an install links to their folders, as
+/// [`extract_workspace_member_links`] finds them.
+pub(super) struct WorkspaceMemberLinks {
+    /// The members the project depends on.
+    pub(super) member_deps: Vec<WorkspaceMemberLink>,
+    /// The members the project peers on.
+    pub(super) own_peers: OwnWorkspacePeers,
+    /// The `catalog:` dependencies resolved on the way.
+    pub(super) catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
+}
+
+/// The workspace members the install of `project_dir`, with manifest `pkg`
+/// and install dependencies `deps`, links to their folders: through
+/// `workspace:`, a range a member's version satisfies, a `file:` or `link:`
+/// path, an alias, or an own peer. `deps` loses the dependencies a member
+/// answers. `all_workspace_members` are [`all_workspace_members`] of
+/// `workspace`.
+pub(super) fn extract_workspace_member_links(
+    project_dir: &Path,
+    pkg: &lpm_workspace::PackageJson,
+    deps: &mut HashMap<String, String>,
+    workspace: Option<&lpm_workspace::Workspace>,
+    all_workspace_members: &[WorkspaceMemberLink],
+    omit_policy: InstallOmitPolicy,
+    json_output: bool,
+) -> Result<WorkspaceMemberLinks, LpmError> {
+    let (mut workspace_member_deps, catalog_resolutions) = if let Some(ws) = workspace {
         let extracted = extract_workspace_protocol_deps(deps, ws)?;
         if !extracted.is_empty() && !json_output {
             for member in &extracted {
@@ -89,9 +147,8 @@ pub(super) fn prepare_workspace_install_context(
         (Vec::new(), catalog_resolutions)
     };
 
-    let all_workspace_members = all_workspace_members(workspace.as_deref())?;
     let semver_workspace_members =
-        extract_matching_workspace_semver_deps(deps, &all_workspace_members);
+        extract_matching_workspace_semver_deps(deps, all_workspace_members);
     if !semver_workspace_members.is_empty() && !json_output {
         for member in &semver_workspace_members {
             tracing::debug!(
@@ -107,7 +164,7 @@ pub(super) fn prepare_workspace_install_context(
     pre_extract_file_link_workspace_members(
         deps,
         &mut workspace_member_deps,
-        &all_workspace_members,
+        all_workspace_members,
         project_dir,
         json_output,
     );
@@ -115,7 +172,7 @@ pub(super) fn prepare_workspace_install_context(
     // lists it in `optionalDependencies` too: the install keeps it under
     // every omit policy, and its own optional dependencies stay optional.
     let required_peer_selects = |member: &WorkspaceMemberLink| {
-        let Some(workspace) = workspace.as_deref() else {
+        let Some(workspace) = workspace else {
             return false;
         };
         pkg.peer_dependencies
@@ -144,7 +201,7 @@ pub(super) fn prepare_workspace_install_context(
                 || pkg.optional_dependencies.contains_key(&member.link_name)
         });
     }
-    let own_workspace_peers = match workspace.as_deref() {
+    let own_peers = match workspace {
         Some(workspace) => {
             let (links, warnings) = if pkg.peer_dependencies.is_empty() {
                 (Vec::new(), Vec::new())
@@ -152,7 +209,7 @@ pub(super) fn prepare_workspace_install_context(
                 own_workspace_peer_links(
                     pkg,
                     workspace,
-                    &members_by_name(&all_workspace_members),
+                    &members_by_name(all_workspace_members),
                     omit_policy,
                 )
             };
@@ -165,21 +222,9 @@ pub(super) fn prepare_workspace_install_context(
         }
         None => OwnWorkspacePeers::default(),
     };
-    let _ = requested_v2_mode;
-    let direct_workspace_member_deps: Vec<WorkspaceMemberLink> = Vec::new();
-    let mut own_workspace_peers = own_workspace_peers;
-    own_workspace_peers.store_names = store_entry_names(&direct_workspace_member_deps);
-    // A member installed from the store isn't also linked to its directory,
-    // unless it needs its unbuilt publish projection.
-    workspace_member_deps
-        .retain(|member| !own_workspace_peers.store_names.contains(&member.link_name));
-
-    Ok(WorkspaceInstallContext {
-        workspace,
-        workspace_member_deps,
-        direct_workspace_member_deps,
-        own_workspace_peers,
-        all_workspace_members,
+    Ok(WorkspaceMemberLinks {
+        member_deps: workspace_member_deps,
+        own_peers,
         catalog_resolutions,
     })
 }
@@ -191,43 +236,52 @@ pub(super) fn linked_member_dirs(
     store_names: &HashSet<String>,
 ) -> HashSet<PathBuf> {
     let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-    all_workspace_members
+    let mut dirs = HashSet::with_capacity(all_workspace_members.len());
+    for member in all_workspace_members
         .iter()
         .filter(|member| !store_names.contains(&member.link_name))
-        .flat_map(|member| {
-            [
-                canonicalize(&member.package_dir),
-                canonicalize(&member.source_dir),
-            ]
-        })
-        .collect()
+    {
+        dirs.insert(canonicalize(&member.package_dir));
+        if member.source_dir != member.package_dir {
+            dirs.insert(canonicalize(&member.source_dir));
+        }
+    }
+    dirs
 }
 
-/// [`linked_member_dirs`] for the install of `project_dir` whose graph is
-/// `packages`, read only when a package there is a local folder that could
-/// be one of them.
-pub(super) fn linked_member_dirs_for_packages(
-    project_dir: &Path,
-    packages: &[InstallPackage],
-) -> HashSet<PathBuf> {
-    let has_local_folder = packages.iter().any(|package| {
-        matches!(
-            package.source_kind(),
-            Ok(lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. })
-        )
-    });
-    if !has_local_folder {
-        return HashSet::new();
-    }
+/// [`linked_member_dirs`] of the workspace `project_dir` belongs to, built
+/// once per workspace an install scope sees.
+pub(super) fn workspace_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<PathBuf>> {
     let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten()
     else {
-        return HashSet::new();
+        return Arc::clone(&NO_LINKED_MEMBER_DIRS);
     };
-    all_workspace_members(Some(&workspace))
-        .map(|members| linked_member_dirs(&members, &HashSet::new()))
-        .unwrap_or_default()
+    crate::workspace_discovery_cache::linked_member_dirs(&workspace, || {
+        all_workspace_members(Some(&workspace))
+            .map(|members| linked_member_dirs(&members, &HashSet::new()))
+            .unwrap_or_default()
+    })
+}
+
+static NO_LINKED_MEMBER_DIRS: std::sync::LazyLock<Arc<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// [`workspace_linked_member_dirs`] for the install of `project_dir` whose
+/// graph is `packages`, looked up only when a package there is a local
+/// folder that could be one of them.
+pub(super) fn linked_member_dirs_for_packages(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+) -> Arc<HashSet<PathBuf>> {
+    let has_local_folder = packages
+        .iter()
+        .any(|package| package.local_folder_source_path().is_some());
+    if !has_local_folder {
+        return Arc::clone(&NO_LINKED_MEMBER_DIRS);
+    }
+    workspace_linked_member_dirs(project_dir)
 }
 
 /// Report that `lpm.lock` records `members` as copies, which an install that
@@ -646,7 +700,7 @@ pub(super) fn workspace_dependency_specs(
     ))
 }
 
-fn linkable_workspace_packages(
+pub(super) fn linkable_workspace_packages(
     workspace: &lpm_workspace::Workspace,
 ) -> impl Iterator<Item = (&lpm_workspace::PackageJson, &Path)> {
     std::iter::once((&workspace.root_package, workspace.root.as_path())).chain(
@@ -1048,134 +1102,45 @@ fn member_satisfies_semver_range(member: &WorkspaceMemberLink, raw_specifier: &s
     version_satisfies(&member.version, raw_specifier)
 }
 
-pub(super) fn workspace_member_cache_info(
+/// What the resolver knows of a workspace member: its version alone. An
+/// install links a member to its folder, where the member's own install
+/// resolves its dependencies and peers, so a graph that reaches a member ends
+/// there; the member's engines are checked when it is linked.
+fn workspace_member_cache_info(
     member: &WorkspaceMemberLink,
-) -> Result<Option<lpm_resolver::CachedPackageInfo>, LpmError> {
-    let Ok(version) = lpm_resolver::NpmVersion::parse(&member.version) else {
-        return Ok(None);
-    };
-    let pkg_json_path = member.resolution_dir().join("package.json");
-    let Ok(pkg) = lpm_workspace::read_package_json(&pkg_json_path) else {
-        return Ok(None);
-    };
-    let mut dependencies =
-        HashMap::with_capacity(pkg.dependencies.len() + pkg.optional_dependencies.len());
-    let mut aliases = HashMap::new();
-    let mut optional_names = HashSet::with_capacity(pkg.optional_dependencies.len());
-    {
-        let mut insert_dependency = |local_name: String,
-                                     raw_specifier: String|
-         -> Result<(), LpmError> {
-            let effective_specifier =
-                    lpm_resolver::normalize_jsr_dependency(&local_name, &raw_specifier)
-                        .map_err(|error| {
-                            LpmError::Workspace(format!(
-                                "workspace member `{}` dependency `{local_name}` has invalid spec `{}` in {}: {}",
-                                member.name,
-                                lpm_resolver::spec_without_url_secrets(&raw_specifier),
-                                pkg_json_path.display(),
-                                error.reason(),
-                            ))
-                        })?
-                        .unwrap_or(raw_specifier);
-
-            if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(&effective_specifier) {
-                aliases.insert(local_name.clone(), alias.target);
-                dependencies.insert(local_name, alias.range);
-            } else {
-                dependencies.insert(local_name, effective_specifier);
-            }
-            Ok(())
-        };
-        for (name, specifier) in pkg.dependencies {
-            insert_dependency(name, specifier)?;
-        }
-        for (name, specifier) in pkg.optional_dependencies {
-            optional_names.insert(name.clone());
-            insert_dependency(name, specifier)?;
-        }
-    }
-
-    let mut peer_deps_for_version = HashMap::with_capacity(pkg.peer_dependencies.len());
-    let mut peer_aliases = HashMap::new();
-    for (local_name, raw_specifier) in pkg.peer_dependencies {
-        let effective_specifier = lpm_resolver::normalize_jsr_dependency(&local_name, &raw_specifier)
-            .map_err(|error| {
-                LpmError::Workspace(format!(
-                    "workspace member `{}` peer dependency `{local_name}` has invalid spec `{}` in {}: {}",
-                    member.name,
-                    lpm_resolver::spec_without_url_secrets(&raw_specifier),
-                    pkg_json_path.display(),
-                    error.reason(),
-                ))
-            })?
-            .unwrap_or(raw_specifier);
-        if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(&effective_specifier) {
-            peer_aliases.insert(local_name.clone(), alias.target);
-            peer_deps_for_version.insert(local_name, alias.range);
-        } else {
-            peer_deps_for_version.insert(local_name, effective_specifier);
-        }
-    }
-    let optional_peers: HashSet<String> = pkg
-        .peer_dependencies_meta
-        .into_iter()
-        .filter_map(|(name, metadata)| metadata.optional.then_some(name))
-        .collect();
-    let manifest_dependencies = dependencies
-        .into_iter()
-        .map(|(name, range)| lpm_resolver::ManifestDependency {
-            alias: aliases.remove(&name),
-            optional: optional_names.contains(&name),
-            name,
-            range,
-            bundled: false,
-        })
-        .collect();
-    let manifest_peers = peer_deps_for_version
-        .into_iter()
-        .map(|(name, range)| lpm_resolver::ManifestPeerDependency {
-            alias: peer_aliases.remove(&name),
-            optional: optional_peers.contains(&name),
-            name,
-            range,
-        })
-        .collect();
+) -> Option<lpm_resolver::CachedPackageInfo> {
+    let version = lpm_resolver::NpmVersion::parse(&member.version).ok()?;
     let manifest = lpm_resolver::ManifestVersion {
         version: version.clone(),
-        dependencies: manifest_dependencies,
-        peer_dependencies: manifest_peers,
-        node_engine: pkg.engines.get("node").cloned(),
+        dependencies: Vec::new(),
+        peer_dependencies: Vec::new(),
+        node_engine: None,
         platform: None,
         dist: lpm_resolver::CachedDistInfo::default(),
     };
-
-    Ok(Some(
-        lpm_resolver::CachedPackageInfo::from_manifest_versions(
-            Some("1970-01-01T00:00:00.000Z".to_string()),
-            true,
-            false,
-            HashSet::new(),
-            HashSet::from([version]),
-            true,
-            None,
-            vec![manifest],
-        ),
+    Some(lpm_resolver::CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        false,
+        HashSet::new(),
+        HashSet::from([version]),
+        true,
+        None,
+        vec![manifest],
     ))
 }
 
 pub(super) fn seed_workspace_resolver_cache(
     shared_cache: &lpm_resolver::SharedCache,
     members: &[WorkspaceMemberLink],
-) -> Result<(), LpmError> {
+) {
     for member in members {
-        let Some(info) = workspace_member_cache_info(member)? else {
+        let Some(info) = workspace_member_cache_info(member) else {
             continue;
         };
         let key = lpm_resolver::CanonicalKey::from_dep_name(&member.name);
         shared_cache.insert(key, Arc::new(info));
     }
-    Ok(())
 }
 
 pub(super) fn validate_workspace_self_dependencies(
@@ -1525,208 +1490,9 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
     }
 }
 
-///
-///
-/// BFS over `workspace_member_deps` (the seed set: extracted top-
-/// level + any / the invariant additions merged in by the caller),
-/// reading each member's `package.json` and following its runtime
-/// `workspace:` dependencies to targets in `all_workspace_members`.
-/// New targets are appended to `workspace_member_deps` and enqueued
-/// so chains like `root → foo (workspace:*) → bar (workspace:*) →
-/// baz (workspace:*)` all end up root-linked. A consumed member's
-/// `devDependencies` are not transitives; direct target development
-/// dependencies have already been extracted into the seed set.
-///
-/// **Round 5 (online path)** added this BFS after pre_resolve +
-/// merge of `additional_workspace_links`. **Round 6** factored it
-/// into a helper so the offline path can run it too — pre-the invariant
-/// `run_link_and_finish` received the EXTRACTED top-level slice
-/// directly and missed transitive `workspace:` refs entirely. The
-/// regression reproduced this with `lpm install --offline`: a workspace
-/// where root depends on foo via `workspace:*` and foo's manifest
-/// declares `bar: workspace:*` — online install planted both root
-/// symlinks, offline install planted only `foo`.
-///
-/// **Invariant invariant — `(name, realpath)` dedupe + fail-closed
-/// on ghost members.** Pre-the invariant this BFS dedupe-keyed by canonical
-/// source path alone. That regressed the the invariant alias contract: if
-/// the consumer aliases a workspace member through `file:` (root has
-/// `"aliasfoo": "file:./packages/foo"`) AND a different member has
-/// a transitive `workspace:` ref to the canonical name (bar's pkg.json
-/// declares `"foo": "workspace:*"`), the seed set already contained
-/// foo's realpath under the alias name, so the BFS skipped queueing
-/// the canonical `node_modules/foo` link. `require('foo')` from
-/// inside bar then failed at runtime. Invariant keys visited by
-/// `(name, canonical realpath)` matching `pre_extract_file_link_workspace_members`'s
-/// dedupe (install.rs ~628) so distinct local names for the same
-/// member realpath each get their own root symlink.
-///
-/// Pre-the invariant the BFS also silently skipped transitive `workspace:`
-/// refs that didn't match any member. That's inconsistent with both
-/// `extract_workspace_protocol_deps` (root, errors) and
-/// `recurse_local_source_deps`'s the invariant reject (transitive
-/// file:/link: walker, errors). Invariant errors with the same shape
-/// as the the invariant reject — available-member list + source manifest
-/// path — so misconfigured workspace graphs fail at install time
-/// rather than break at runtime.
-pub(super) fn expand_workspace_member_deps_with_transitives(
-    workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
-    all_workspace_members: &[WorkspaceMemberLink],
-) -> Result<(), LpmError> {
-    if all_workspace_members.is_empty() || workspace_member_deps.is_empty() {
-        return Ok(());
-    }
-    let canonicalize_path = crate::workspace_discovery_cache::canonicalize_or_original;
-    let members_by_name: HashMap<&str, &WorkspaceMemberLink> = all_workspace_members
-        .iter()
-        .map(|member| (member.name.as_str(), member))
-        .collect();
-    // Visited key: `(local_name, canonical realpath)`. Distinct local
-    // names sharing one source dir (alias case — e.g.,
-    // `"aliasfoo": "file:./packages/foo"` plus `"foo": "workspace:*"`)
-    // each carry their own entry so `link_workspace_members` plants
-    // both `node_modules/aliasfoo` and `node_modules/foo`. Same as
-    // the dedupe shape in `pre_extract_file_link_workspace_members`.
-    let mut link_indexes: HashMap<(String, PathBuf), usize> = workspace_member_deps
-        .iter()
-        .enumerate()
-        .map(|(index, member)| {
-            (
-                (
-                    member.link_name.clone(),
-                    canonicalize_path(member.resolution_dir()),
-                ),
-                index,
-            )
-        })
-        .collect();
-    let mut queue: std::collections::VecDeque<WorkspaceMemberLink> =
-        workspace_member_deps.iter().cloned().collect();
-    while let Some(member) = queue.pop_front() {
-        let pkg_json_path = member.resolution_dir().join("package.json");
-        let content = match lpm_common::read_text_file_capped(
-            &pkg_json_path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
-            continue;
-        };
-        let optional_names: HashSet<&str> = value
-            .get("optionalDependencies")
-            .and_then(|dependencies| dependencies.as_object())
-            .into_iter()
-            .flat_map(|dependencies| dependencies.keys().map(String::as_str))
-            .collect();
-        let optional_peer_names: HashSet<&str> = value
-            .get("peerDependenciesMeta")
-            .and_then(|meta| meta.as_object())
-            .into_iter()
-            .flatten()
-            .filter(|(_, meta)| {
-                meta.get("optional")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .map(|(name, _)| name.as_str())
-            .collect();
-        for field in ["dependencies", "peerDependencies", "optionalDependencies"] {
-            let Some(deps_obj) = value.get(field).and_then(|v| v.as_object()) else {
-                continue;
-            };
-            let peers = field == "peerDependencies";
-            for (local_name, raw) in deps_obj {
-                let Some(raw_s) = raw.as_str() else {
-                    continue;
-                };
-                if !raw_s.starts_with("workspace:") {
-                    continue;
-                }
-                let target_member = members_by_name.get(local_name.as_str()).copied();
-                // A peer no member satisfies is an unmet peer, which the
-                // declaring member's own install reports.
-                if peers
-                    && target_member.is_none_or(|member| {
-                        lpm_workspace::validate_workspace_protocol_version(
-                            local_name,
-                            raw_s,
-                            &member.version,
-                        )
-                        .is_err()
-                    })
-                {
-                    continue;
-                }
-                let Some(target_member) = target_member else {
-                    // **Invariant invariant — fail closed.** Mirror
-                    // the the invariant reject in `recurse_local_source_deps`
-                    // (file:/link: walker) so unresolved transitive
-                    // `workspace:` refs surface a typed error at the
-                    // manifest-read boundary instead of producing a
-                    // silent success with missing root symlinks.
-                    let mut available: Vec<&str> = all_workspace_members
-                        .iter()
-                        .map(|m| m.name.as_str())
-                        .collect();
-                    available.sort();
-                    let available_str = if available.is_empty() {
-                        "(this project is not a workspace)".to_string()
-                    } else {
-                        available.join(", ")
-                    };
-                    return Err(LpmError::Workspace(format!(
-                        "transitive `workspace:` dep `{}` (\"{}\") declared in {} \
-                         references package `{}` which is not a workspace member. \
-                         Available members: {}. Workspace transitives only resolve \
-                         when the named package is a workspace member.",
-                        local_name,
-                        raw_s,
-                        pkg_json_path.display(),
-                        local_name,
-                        available_str,
-                    )));
-                };
-                lpm_workspace::validate_workspace_protocol_version(
-                    local_name,
-                    raw_s,
-                    &target_member.version,
-                )
-                .map_err(LpmError::Workspace)?;
-                let canonical = canonicalize_path(target_member.resolution_dir());
-                let key = (local_name.clone(), canonical);
-                let optional = member.optional
-                    || optional_names.contains(local_name.as_str())
-                    || (peers && optional_peer_names.contains(local_name.as_str()));
-                if let Some(&index) = link_indexes.get(&key) {
-                    if workspace_member_deps[index].optional && !optional {
-                        workspace_member_deps[index].optional = false;
-                        queue.push_back(workspace_member_deps[index].clone());
-                    }
-                    continue;
-                }
-                let entry = WorkspaceMemberLink {
-                    name: target_member.name.clone(),
-                    link_name: local_name.clone(),
-                    version: target_member.version.clone(),
-                    package_dir: target_member.package_dir.clone(),
-                    source_dir: target_member.source_dir.clone(),
-                    optional,
-                };
-                link_indexes.insert(key, workspace_member_deps.len());
-                workspace_member_deps.push(entry.clone());
-                queue.push_back(entry);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Leave out the optional members whose `engines.node` the policy rejects.
-/// In the virtual store the resolved graph checks the members it installs;
-/// the plain links it doesn't install need this.
+/// Check the `engines.node` of the members the project links against
+/// `policy`: one it rejects fails the install when the member is required,
+/// and is left out when it is optional.
 pub(super) fn enforce_required_workspace_member_engines(
     workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
     policy: &crate::engine_check::DependencyEnginePolicy,
@@ -1772,9 +1538,10 @@ impl RecursiveTarget {
     }
 }
 
-/// The workspace members this command installed, and the ones its installs
-/// linked from a package in their graphs (a member a registry package
-/// depends on or peers on), each of which needs its own install.
+/// The workspace projects this command installs, and the folders its
+/// installs linked from a package in their graphs (a member a registry
+/// package depends on or peers on), each of which needs its own install.
+/// Projects are named by their canonical package directories.
 #[derive(Default)]
 struct MemberInstalls {
     depth: usize,
@@ -1793,13 +1560,24 @@ fn member_installs() -> std::sync::MutexGuard<'static, MemberInstalls> {
 
 /// Held by every install of a project, and by every recursive install,
 /// while it runs: the record of [`MemberInstalls`] lasts until the
-/// outermost one finishes.
-pub(super) struct MemberInstallScope(());
+/// outermost one finishes, which installs the members the others reached.
+pub(super) struct MemberInstallScope {
+    outermost: bool,
+}
 
 impl MemberInstallScope {
     pub(super) fn enter() -> Self {
-        member_installs().depth += 1;
-        Self(())
+        let mut installs = member_installs();
+        installs.depth += 1;
+        Self {
+            outermost: installs.depth == 1,
+        }
+    }
+
+    /// Whether this is the command's outermost install, the one that
+    /// installs the members its installs reached once they finish.
+    pub(super) fn is_outermost(&self) -> bool {
+        self.outermost
     }
 }
 
@@ -1822,8 +1600,14 @@ pub(super) fn note_installed_project(project_dir: &Path) {
         ));
 }
 
-/// Record that an install linked the workspace members at `dirs`
-/// (canonical) from packages in its graph.
+/// Whether this command installs, or installed, the project at the
+/// canonical `project_dir`.
+pub(super) fn project_installed_by_command(project_dir: &Path) -> bool {
+    member_installs().installed.contains(project_dir)
+}
+
+/// Record that an install linked the workspace members whose folders,
+/// package or publish, are `dirs` (canonical), from packages in its graph.
 pub(super) fn note_graph_linked_members(dirs: impl IntoIterator<Item = PathBuf>) {
     let mut installs = member_installs();
     for dir in dirs {
@@ -1833,37 +1617,20 @@ pub(super) fn note_graph_linked_members(dirs: impl IntoIterator<Item = PathBuf>)
     }
 }
 
-/// The workspace members installs linked from their graphs that this
-/// command hasn't installed, which it no longer tracks as reached.
-pub(super) fn take_members_needing_install() -> Vec<PathBuf> {
-    let mut installs = member_installs();
-    let reached = std::mem::take(&mut installs.reached);
-    reached
+/// The folders installs linked from their graphs since the last call; the
+/// caller maps each to its project and skips those the command installed.
+pub(super) fn take_graph_linked_member_dirs() -> Vec<PathBuf> {
+    std::mem::take(&mut member_installs().reached)
         .into_iter()
-        .filter(|dir| !installs.installed.contains(dir))
         .collect()
 }
 
-/// The names of the members of `workspace` whose folders, package or
-/// publish, are among `dirs` (canonical).
-pub(super) fn member_names_for_dirs(
-    workspace: &lpm_workspace::Workspace,
-    dirs: &[PathBuf],
-) -> Result<Vec<String>, LpmError> {
-    let dirs: HashSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-    let mut names: Vec<String> = all_workspace_members(Some(workspace))?
-        .into_iter()
-        .filter(|member| {
-            dirs.contains(canonicalize(&member.package_dir).as_path())
-                || dirs.contains(canonicalize(&member.source_dir).as_path())
-        })
-        .map(|member| member.name)
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    Ok(names)
-}
+/// Serializes the installs of linked members a command starts outside the
+/// recursive engine, so two installs of one command never install the same
+/// member at once (an add to several members runs their installs side by
+/// side).
+pub(super) static LINKED_MEMBER_INSTALLS: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 /// Projects whose install record is withheld (see [`WithheldInstallRecord`]),
 /// and how many there are, so an install with none takes no lock.
@@ -2009,6 +1776,7 @@ pub(super) fn link_workspace_members(
         clear_root_member_links(&workspace.root)?;
     }
     if members.is_empty() && own_peers.links.is_empty() {
+        link_member_bins(project_dir, &[])?;
         return Ok(WorkspaceLinks::default());
     }
 
@@ -2021,6 +1789,8 @@ pub(super) fn link_workspace_members(
         .collect();
     let peer_named = |name: &str| plain_peers.contains(name);
     let mut links = WorkspaceLinks::default();
+    let mut linked: Vec<&WorkspaceMemberLink> =
+        Vec::with_capacity(members.len() + own_peers.links.len());
     for member in members {
         if peer_named(&member.link_name)
             || own_peers.store_names.contains(&member.link_name)
@@ -2029,6 +1799,7 @@ pub(super) fn link_workspace_members(
             continue;
         }
         link_member(&node_modules, member)?;
+        linked.push(member);
         links.linked += 1;
     }
     for peer in &own_peers.links {
@@ -2041,9 +1812,28 @@ pub(super) fn link_workspace_members(
             continue;
         }
         link_member(&node_modules, peer)?;
+        linked.push(peer);
         links.linked += 1;
     }
+    link_member_bins(project_dir, &linked)?;
     Ok(links)
+}
+
+/// Put the `.bin` shims of the members `linked` in place, and take away
+/// those of members the project no longer links.
+fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Result<(), LpmError> {
+    let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
+        .iter()
+        .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
+            link_name: &member.link_name,
+            folder: &member.source_dir,
+        })
+        .collect();
+    lpm_linker::v2::link_workspace_member_bins(project_dir, &sources)
+        .map(drop)
+        .map_err(|error| {
+            LpmError::Workspace(format!("failed to link workspace member bins: {error}"))
+        })
 }
 
 fn link_member(node_modules: &Path, member: &WorkspaceMemberLink) -> Result<(), LpmError> {

@@ -8134,6 +8134,10 @@ fn a_linked_directory_entry_links_its_folder_and_is_reused_until_the_folder_chan
         )
         .unwrap();
     }
+    // Installs link a member's canonical path: on Windows a verbatim
+    // `\\?\` path, which a link reads back in another spelling.
+    let first = std::fs::canonicalize(&first).unwrap();
+    let second = std::fs::canonicalize(&second).unwrap();
     let key = arc_key("@scope/member", "1.0.0");
     let request = |directory: &Path| LinkedDirectoryEntryRequest {
         graph_key: Arc::clone(&key),
@@ -8147,7 +8151,14 @@ fn a_linked_directory_entry_links_its_folder_and_is_reused_until_the_folder_chan
         .populate_linked_directory_entry(request(&first))
         .unwrap();
     assert!(created.freshly_populated);
-    assert_eq!(std::fs::read_link(&package_dir).unwrap(), first);
+    let links_to = |directory: &Path| {
+        lpm_common::link_targets_equivalent(
+            &std::fs::read_link(&package_dir).unwrap(),
+            &package_dir,
+            directory,
+        )
+    };
+    assert!(links_to(&first));
     let meta = LinkMeta::read_from(&store.paths().link_dir(&key)).unwrap();
     assert!(meta.linked_directory);
     assert!(meta.deps.is_empty());
@@ -8162,7 +8173,7 @@ fn a_linked_directory_entry_links_its_folder_and_is_reused_until_the_folder_chan
         .populate_linked_directory_entry(request(&second))
         .unwrap();
     assert!(replaced.freshly_populated);
-    assert_eq!(std::fs::read_link(&package_dir).unwrap(), second);
+    assert!(links_to(&second));
 }
 
 #[test]

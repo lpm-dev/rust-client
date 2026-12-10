@@ -404,9 +404,12 @@ fn verify_local_manifest_fingerprint(
         ))
     })?;
     let current = read_local_manifest_semantics(&source_base_dir.join(source_path))?;
+    // A linked member's row records its linked fingerprint, a copy's its
+    // full one; the two are domain-separated, so a row matches only the kind
+    // it was recorded with.
     if current.name != package.name
         || current.version != package.version
-        || current.fingerprint != expected
+        || (current.fingerprint != expected && current.linked_fingerprint != expected)
     {
         return Err(LpmError::DependencySource(format!(
             "local source for {}@{} changed during install; rerun `lpm install`",
@@ -1230,7 +1233,6 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) policy_extension_configs: &'a [policy_extensions::PolicyExtensionConfig],
     pub(super) workspace_member_deps: &'a mut Vec<WorkspaceMemberLink>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
-    pub(super) all_workspace_members: &'a [WorkspaceMemberLink],
     pub(super) v2_workspace_root_pre_resolve: &'a V2WorkspaceRootPreResolveResult,
     pub(super) start: Instant,
     pub(super) linker_mode: lpm_linker::LinkerMode,
@@ -1288,7 +1290,6 @@ pub(super) async fn run_offline_install_phase(
         policy_extension_configs,
         workspace_member_deps,
         own_workspace_peers,
-        all_workspace_members,
         v2_workspace_root_pre_resolve,
         start,
         linker_mode,
@@ -1330,10 +1331,7 @@ pub(super) async fn run_offline_install_phase(
     }
 
     // Offline replay cannot fresh-resolve, so it trusts lockfile-local source entries.
-    let linked_member_dirs = super::workspace::linked_member_dirs(
-        all_workspace_members,
-        &own_workspace_peers.store_names,
-    );
+    let linked_member_dirs = super::workspace::workspace_linked_member_dirs(project_dir);
     let fast = try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
         lockfile_path,
         deps: lockfile_deps,
@@ -1515,7 +1513,6 @@ pub(super) async fn run_offline_install_phase(
             .iter()
             .cloned(),
     );
-    expand_workspace_member_deps_with_transitives(workspace_member_deps, all_workspace_members)?;
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);
     }
@@ -2751,26 +2748,31 @@ fn prune_after_skipping(
     retain_packages(packages, &keep);
 }
 
-/// Keep the packages `retained` marks, with no edge to a package it drops.
 /// Leave the rows of the workspace members in `linked_member_dirs` without
 /// dependency or peer edges, and drop what only those edges reached: a
 /// member a package reaches is linked to its directory, where its own
 /// install provides its dependencies. Returns the members whose rows had
-/// edges, which a lockfile from an LPM CLI that installed members from the
-/// store records. `base_dir` is the directory the rows' sources are
-/// relative to.
+/// edges or that no package reaches, which a lockfile from an LPM CLI that
+/// installed members from the store records. `base_dir` is the directory
+/// the rows' sources are relative to.
 pub(super) fn leave_linked_members_bare(
     packages: &mut Vec<InstallPackage>,
     base_dir: &Path,
     linked_member_dirs: &HashSet<PathBuf>,
 ) -> Vec<String> {
     let mut names = Vec::new();
-    for package in packages.iter_mut() {
-        if (package.dependencies.is_empty() && package.peers.is_empty())
-            || package
-                .linked_member_dir(base_dir, linked_member_dirs)
-                .is_none()
-        {
+    let mut is_member = vec![false; packages.len()];
+    for (index, package) in packages.iter_mut().enumerate() {
+        let Some(member_dir) = package.linked_member_dir(base_dir, linked_member_dirs) else {
+            continue;
+        };
+        is_member[index] = true;
+        // The row records what a project that links the member relies on,
+        // so editing the member's own dependencies leaves it current.
+        if let Ok(semantics) = read_local_manifest_semantics(&member_dir) {
+            package.manifest_fingerprint = Some(semantics.linked_fingerprint);
+        }
+        if package.dependencies.is_empty() && package.peers.is_empty() {
             continue;
         }
         names.push(package.name.clone());
@@ -2783,11 +2785,9 @@ pub(super) fn leave_linked_members_bare(
             slots.clear();
         }
     }
-    if names.is_empty() {
+    if !is_member.contains(&true) {
         return names;
     }
-    names.sort_unstable();
-    names.dedup();
 
     let traversal = PackageTraversalIndex::new(packages);
     let mut kept = vec![false; packages.len()];
@@ -2821,10 +2821,23 @@ pub(super) fn leave_linked_members_bare(
         }
     }
     drop(traversal);
+    // A member the project depends on is linked outside the graph, so its
+    // row is one an older LPM CLI wrote even when it had no edges.
+    names.extend(
+        packages
+            .iter()
+            .zip(&kept)
+            .zip(&is_member)
+            .filter(|((_, kept), member)| !**kept && **member)
+            .map(|((package, _), _)| package.name.clone()),
+    );
+    names.sort_unstable();
+    names.dedup();
     retain_packages(packages, &kept);
     names
 }
 
+/// Keep the packages `retained` marks, with no edge to a package it drops.
 fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
     let kept_count = retained.iter().filter(|kept| **kept).count();
     let mut retained_instances = HashSet::with_capacity(kept_count);
@@ -4015,10 +4028,14 @@ impl<'a> LocalSourceReplayIndex<'a> {
             .is_some_and(|reachable| reachable.contains(target))
     }
 
+    /// Whether the folder at `canonical_source` still has the manifest
+    /// `package` recorded: a workspace member's row (`member`) may record
+    /// only what a project that links it relies on.
     fn local_manifest_matches_locked_package(
         &mut self,
         canonical_source: &Path,
         package: &lpm_lockfile::LockedPackage,
+        member: bool,
     ) -> bool {
         let semantics = if let Some(cached) = self.manifest_semantics.get(canonical_source) {
             cached.as_ref()
@@ -4038,7 +4055,10 @@ impl<'a> LocalSourceReplayIndex<'a> {
             && package
                 .manifest_fingerprint
                 .as_deref()
-                .is_some_and(|fingerprint| fingerprint == manifest.fingerprint)
+                .is_some_and(|fingerprint| {
+                    fingerprint == manifest.fingerprint
+                        || (member && fingerprint == manifest.linked_fingerprint)
+                })
     }
 
     fn allows_package(&mut self, package: &lpm_lockfile::LockedPackage) -> bool {
@@ -4091,17 +4111,18 @@ impl<'a> LocalSourceReplayIndex<'a> {
             return false;
         }
 
-        let allowed_source =
-            self.is_declared_workspace_source(&canonical_source, &package.name, &package.version)
-                || self
-                    .ensure_direct_local_sources()
-                    .contains(&canonical_source)
-                || self.is_reachable_from_declared_local_source(&canonical_source);
+        let member =
+            self.is_declared_workspace_source(&canonical_source, &package.name, &package.version);
+        let allowed_source = member
+            || self
+                .ensure_direct_local_sources()
+                .contains(&canonical_source)
+            || self.is_reachable_from_declared_local_source(&canonical_source);
         if !allowed_source {
             return false;
         }
 
-        self.local_manifest_matches_locked_package(&canonical_source, package)
+        self.local_manifest_matches_locked_package(&canonical_source, package, member)
     }
 }
 

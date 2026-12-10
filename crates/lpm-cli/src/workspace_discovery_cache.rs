@@ -37,6 +37,7 @@ struct CanonicalPathState {
     generation: u64,
     entries: std::collections::HashMap<PathBuf, PathBuf>,
     member_sets: Vec<(std::sync::Weak<Workspace>, MemberCanonicalSetSlot)>,
+    linked_member_sets: Vec<(std::sync::Weak<Workspace>, MemberCanonicalSetSlot)>,
 }
 
 #[derive(Default)]
@@ -65,6 +66,7 @@ impl WorkspaceFreshnessCache {
         state.generation = state.generation.wrapping_add(1);
         state.entries.clear();
         state.member_sets.clear();
+        state.linked_member_sets.clear();
     }
 
     fn get_or_init(
@@ -101,6 +103,36 @@ impl WorkspaceFreshnessCache {
             state.entries.insert(path.to_path_buf(), canonical.clone());
         }
         Ok(canonical)
+    }
+
+    fn linked_member_dirs(
+        &self,
+        workspace: &Arc<Workspace>,
+        build: impl FnOnce() -> std::collections::HashSet<PathBuf>,
+    ) -> Arc<std::collections::HashSet<PathBuf>> {
+        let slot = {
+            let mut state = self
+                .canonical_paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .linked_member_sets
+                .retain(|(weak, _)| weak.strong_count() > 0);
+            if let Some((_, existing)) = state
+                .linked_member_sets
+                .iter()
+                .find(|(weak, _)| weak.upgrade().is_some_and(|ws| Arc::ptr_eq(&ws, workspace)))
+            {
+                Arc::clone(existing)
+            } else {
+                let slot = Arc::new(std::sync::OnceLock::new());
+                state
+                    .linked_member_sets
+                    .push((Arc::downgrade(workspace), Arc::clone(&slot)));
+                slot
+            }
+        };
+        Arc::clone(slot.get_or_init(|| Arc::new(build())))
     }
 
     fn canonical_member_paths(
@@ -151,6 +183,19 @@ pub(crate) fn canonicalize_cached(path: &Path) -> std::io::Result<PathBuf> {
 
 pub(crate) fn canonicalize_or_original(path: &Path) -> PathBuf {
     canonicalize_cached(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The canonical folders of the projects of `workspace` installs link,
+/// built by `build` once per workspace an install scope sees, so a
+/// recursive install builds them once for all its targets.
+pub(crate) fn linked_member_dirs(
+    workspace: &Arc<Workspace>,
+    build: impl FnOnce() -> std::collections::HashSet<PathBuf>,
+) -> Arc<std::collections::HashSet<PathBuf>> {
+    match ACTIVE_WORKSPACE.try_with(|context| Arc::clone(&context.freshness_cache)) {
+        Ok(cache) => cache.linked_member_dirs(workspace, build),
+        Err(_) => Arc::new(build()),
+    }
 }
 
 struct ActiveWorkspaceContext {

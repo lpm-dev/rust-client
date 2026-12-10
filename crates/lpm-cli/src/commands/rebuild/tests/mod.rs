@@ -4392,3 +4392,121 @@ fn a_build_that_leads_to_node_gyp_lacks_it_only_when_nothing_supplies_one() {
     std::fs::write(host_bin.join(command), "").unwrap();
     assert!(!lacks(&native), "the caller's own node-gyp answers");
 }
+
+/// A store entry under `links_root` for `name`, with `deps`, whose package
+/// directory holds files.
+#[cfg(unix)]
+fn stored_entry(
+    links_root: &Path,
+    name: &str,
+    deps: Vec<lpm_store::v2::link_meta::LinkMetaDep>,
+) -> (std::sync::Arc<lpm_store::v2::GraphKey>, std::path::PathBuf) {
+    let key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
+        &lpm_store::v2::GraphKeyInputs::new(
+            name,
+            "1.0.0",
+            lpm_store::v2::PlatformTuple::current(),
+            lpm_store::v2::LinkerModeTag::Isolated,
+        ),
+    ));
+    let link_dir = links_root.join(key.dir_name());
+    let package_dir = link_dir.join("node_modules").join(name);
+    std::fs::create_dir_all(&package_dir).unwrap();
+    std::fs::write(
+        package_dir.join("package.json"),
+        format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+    )
+    .unwrap();
+    let sri = lpm_store::compute_sri_hash(name.as_bytes());
+    lpm_store::v2::LinkMeta::new(
+        &key,
+        sri.as_str(),
+        format!("objects/{sri}"),
+        deps,
+        std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
+            os: "darwin".into(),
+            cpu: "arm64".into(),
+            libc: None,
+        }),
+    )
+    .write_to(&link_dir)
+    .unwrap();
+    (key, package_dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let store = lpm_store::v2::Store::at(root.path().join("store"));
+    let links_root = store.paths().links_root();
+    std::fs::create_dir_all(&links_root).unwrap();
+
+    // The member's own install links `leaf` from the store.
+    let (_, leaf_dir) = stored_entry(&links_root, "leaf", Vec::new());
+    let member = root.path().join("ws/packages/helper");
+    std::fs::create_dir_all(member.join("node_modules")).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"helper","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&leaf_dir, member.join("node_modules/leaf")).unwrap();
+    let member = member.canonicalize().unwrap();
+    let helper_key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
+        &lpm_store::v2::GraphKeyInputs::new(
+            "helper",
+            "1.0.0",
+            lpm_store::v2::PlatformTuple::current(),
+            lpm_store::v2::LinkerModeTag::Isolated,
+        ),
+    ));
+    store
+        .populate_linked_directory_entry(lpm_store::v2::LinkedDirectoryEntryRequest {
+            graph_key: std::sync::Arc::clone(&helper_key),
+            source_sri: lpm_store::compute_sri_hash(b"linked helper"),
+            directory: member.clone(),
+            platform: std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
+                os: "darwin".into(),
+                cpu: "arm64".into(),
+                libc: None,
+            }),
+        })
+        .unwrap();
+
+    // A registry package whose install script runs depends on the member.
+    let (consumer_key, consumer_dir) = stored_entry(
+        &links_root,
+        "consumer",
+        vec![lpm_store::v2::link_meta::LinkMetaDep {
+            local: "helper".into(),
+            target_graph_key: helper_key.digest_hex(),
+            target_name: "helper".into(),
+            target_version: "1.0.0".into(),
+        }],
+    );
+    std::os::unix::fs::symlink(
+        format!("../../{}/node_modules/helper", helper_key.dir_name()),
+        consumer_dir.parent().unwrap().join("helper"),
+    )
+    .unwrap();
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+
+    let tools = lifecycle_tools::LifecycleTools::prepare(
+        &consumer_dir,
+        Some(&consumer_key.digest_hex()),
+        &links_root,
+        &scratch,
+        lifecycle_tools::ToolScope::Dependencies,
+        None,
+    )
+    .expect("a linked member is a dependency the script may read");
+
+    let read_dirs = tools.sandbox_read_dirs();
+    assert!(read_dirs.contains(&member), "{read_dirs:?}");
+    assert!(
+        read_dirs.contains(&leaf_dir.canonicalize().unwrap()),
+        "the member's own dependency is readable: {read_dirs:?}"
+    );
+}

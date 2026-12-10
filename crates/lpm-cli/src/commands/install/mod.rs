@@ -900,7 +900,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
     caller_context: Option<InstallCallerContext<'_>>,
     lpm_root: lpm_common::LpmRoot,
 ) -> Result<InstallCompletion, LpmError> {
-    let _member_installs = workspace::MemberInstallScope::enter();
+    let member_installs = workspace::MemberInstallScope::enter();
     workspace::note_installed_project(project_dir);
     let closure_options = member_closure::MemberClosureOptions {
         json_output: json_output || reserve_stdout,
@@ -913,6 +913,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
         strict_peer_dependencies_override,
         linker_override,
         lpm_skills_preference,
+        no_security_summary,
         auto_build,
         script_policy_override,
         advisor_override: advisor_override.clone(),
@@ -924,6 +925,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
         strict_sandbox,
         no_sandbox,
         verbose,
+        audit_after_install,
     };
     member_closure::install_workspace_dependency_members(
         client,
@@ -969,8 +971,14 @@ pub(crate) async fn run_with_options_with_lpm_root(
             lpm_root,
         ))
         .await;
-        return install_graph_linked_members_after(client, project_dir, closure_options, result)
-            .await;
+        return install_graph_linked_members_after(
+            client,
+            project_dir,
+            &member_installs,
+            closure_options,
+            result,
+        )
+        .await;
     }
     let capture = report_capture::new_capture();
     let result = report_capture::scope(
@@ -1013,8 +1021,15 @@ pub(crate) async fn run_with_options_with_lpm_root(
         )),
     )
     .await;
-    let result =
-        install_graph_linked_members_after(client, project_dir, closure_options, result).await;
+    let installed = result.is_ok();
+    let result = install_graph_linked_members_after(
+        client,
+        project_dir,
+        &member_installs,
+        closure_options,
+        result,
+    )
+    .await;
     let report = report_capture::take(&capture);
     if let Ok(completion) = &result {
         let reconciled =
@@ -1029,7 +1044,11 @@ pub(crate) async fn run_with_options_with_lpm_root(
                 None => {}
             }
         }
-    } else if let Some(report) = report {
+    } else if let Some(report) = report
+        && !installed
+    {
+        // A failed install reports itself; when the members it reached fail
+        // instead, their error is the command's one outcome.
         report_capture::emit_install_json(&report);
     }
     report_capture::print_unreported_warnings(&capture);
@@ -1042,11 +1061,12 @@ pub(crate) async fn run_with_options_with_lpm_root(
 async fn install_graph_linked_members_after(
     client: &RegistryClient,
     project_dir: &Path,
+    member_installs: &workspace::MemberInstallScope,
     options: member_closure::MemberClosureOptions<'_>,
     result: Result<InstallCompletion, LpmError>,
 ) -> Result<InstallCompletion, LpmError> {
     let completion = result?;
-    if !workspace::in_recursive_install() {
+    if member_installs.is_outermost() && !workspace::in_recursive_install() {
         member_closure::install_graph_linked_members(
             client,
             project_dir,
@@ -2084,7 +2104,6 @@ async fn run_with_options_under_store_lock(
             policy_extension_configs: &policy_extension_configs,
             workspace_member_deps: &mut workspace_member_deps,
             own_workspace_peers: &own_workspace_peers,
-            all_workspace_members: &all_workspace_members,
             v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
             start,
             linker_mode,
@@ -2125,10 +2144,7 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         required_member_sources: &required_member_sources,
-        linked_member_dirs: &workspace::linked_member_dirs(
-            &all_workspace_members,
-            &own_workspace_peers.store_names,
-        ),
+        linked_member_dirs: &workspace::workspace_linked_member_dirs(project_dir),
         is_add_invocation,
         auto_install_peers,
         json_output,
@@ -2324,10 +2340,6 @@ async fn run_with_options_under_store_lock(
                     .cloned(),
             ),
         );
-        expand_workspace_member_deps_with_transitives(
-            &mut workspace_member_deps,
-            &all_workspace_members,
-        )?;
         if omit_policy.optional {
             filter_optional_workspace_member_links(&mut workspace_member_deps);
         }

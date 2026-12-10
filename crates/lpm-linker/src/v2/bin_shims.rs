@@ -349,6 +349,251 @@ fn emit_bin_specs(
     Ok(count)
 }
 
+/// A workspace member a project links, by the name it links it under and
+/// the folder its link names.
+pub struct WorkspaceMemberBinSource<'a> {
+    pub link_name: &'a str,
+    pub folder: &'a Path,
+}
+
+/// Where the record of the member shims [`link_workspace_member_bins`]
+/// wrote lives: beside the shims, outside `.bin`, which the linker
+/// reconciles to its own.
+const WORKSPACE_MEMBER_BINS_RECORD: &str = ".lpm/.workspace-member-bins";
+
+/// Write `node_modules/.bin` shims for the bins of the workspace members a
+/// project links. Each reaches its script through the project's own link to
+/// the member, so an edit to the member's script is live.
+///
+/// A command a dependency's shim already holds keeps it. The shims this
+/// writes are recorded with their exact form, so a later install replaces or
+/// removes only a shim that is still its own: a shim another writer put in
+/// the same place since stays. Returns the number of member shims in place.
+pub fn link_workspace_member_bins(
+    project_dir: &Path,
+    members: &[WorkspaceMemberBinSource<'_>],
+) -> Result<usize, LpmError> {
+    let project_node_modules = project_dir.join("node_modules");
+    let bin_dir = project_node_modules.join(".bin");
+    let record_path = project_node_modules.join(WORKSPACE_MEMBER_BINS_RECORD);
+    let previous = read_member_bins_record(&record_path);
+
+    let mut desired: Vec<(String, MemberShim)> = Vec::new();
+    for member in members {
+        member_shims(&project_node_modules, &bin_dir, member, &mut desired);
+    }
+
+    let mut owned: Vec<(String, String)> = Vec::with_capacity(desired.len());
+    let wanted: HashSet<&str> = desired.iter().map(|(slot, _)| slot.as_str()).collect();
+    for (slot, recorded) in &previous {
+        if wanted.contains(slot.as_str()) {
+            continue;
+        }
+        let path = bin_dir.join(slot);
+        if shim_fingerprint(&path).as_deref() == Some(recorded.as_str()) {
+            remove_node_modules_entry(&path, "stale workspace member bin shim")?;
+        }
+    }
+    if !desired.is_empty() {
+        ensure_bin_dir(&bin_dir)?;
+    }
+    for (slot, shim) in desired {
+        let path = bin_dir.join(&slot);
+        let fingerprint = shim.fingerprint();
+        match shim_fingerprint(&path) {
+            None => {}
+            Some(current) if current == fingerprint => {
+                owned.push((slot, fingerprint));
+                continue;
+            }
+            Some(current) if previous.get(&slot) == Some(&current) => {
+                remove_node_modules_entry(&path, "stale workspace member bin shim")?;
+            }
+            Some(_) => continue,
+        }
+        shim.write(&path)?;
+        owned.push((slot, fingerprint));
+    }
+    write_member_bins_record(&record_path, &owned)?;
+    Ok(owned.len())
+}
+
+/// A member shim as it is written: a link to the script, or a file.
+enum MemberShim {
+    #[cfg(unix)]
+    Link(PathBuf),
+    File(String),
+}
+
+impl MemberShim {
+    fn fingerprint(&self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::Link(target) => link_fingerprint(target),
+            Self::File(content) => file_fingerprint(content.as_bytes()),
+        }
+    }
+
+    fn write(&self, path: &Path) -> Result<(), LpmError> {
+        match self {
+            #[cfg(unix)]
+            Self::Link(target) => std::os::unix::fs::symlink(target, path).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to create workspace member bin shim {} → {}: {e}",
+                    path.display(),
+                    target.display()
+                ))
+            }),
+            Self::File(content) => {
+                std::fs::write(path, content).map_err(|e| {
+                    LpmError::Store(format!(
+                        "failed to write workspace member bin shim at {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                #[cfg(unix)]
+                set_unix_bin_shim_executable(path)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The shims, by their place in `.bin`, for the bins `member` declares.
+fn member_shims(
+    project_node_modules: &Path,
+    bin_dir: &Path,
+    member: &WorkspaceMemberBinSource<'_>,
+    shims: &mut Vec<(String, MemberShim)>,
+) {
+    let Ok(content) = lpm_common::read_file_capped(
+        &member.folder.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return;
+    };
+    if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+        return;
+    }
+    let Ok(Some(bin_config)) = lpm_workspace::parse_bin_field(&content) else {
+        return;
+    };
+    let package_name = serde_json::from_slice::<serde_json::Value>(&content)
+        .ok()
+        .and_then(|manifest| manifest.get("name")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| member.link_name.to_string());
+    for (cmd_name, bin_rel_path) in bin_config.entries(&package_name) {
+        if let Err(reason) = validate_bin_name(&cmd_name, &package_name) {
+            tracing::warn!("workspace member bin \"{cmd_name}\" from {package_name}: {reason}");
+            continue;
+        }
+        if let Err(reason) = validate_bin_target_confined(member.folder, &bin_rel_path) {
+            tracing::warn!("workspace member bin {cmd_name} from {package_name}: {reason}");
+            continue;
+        }
+        // Through the project's link, so the shim follows the member.
+        let mut target = project_node_modules.join(member.link_name);
+        target.push(&bin_rel_path);
+        #[cfg(unix)]
+        {
+            let script = member.folder.join(&bin_rel_path);
+            let shim = match unix_bin_invocation(&script) {
+                Ok(UnixBinInvocation::Direct) => {
+                    MemberShim::Link(pathdiff::diff_paths(&target, bin_dir).unwrap_or(target))
+                }
+                Ok(invocation) => {
+                    MemberShim::File(unix_bin_wrapper_content(&target, None, &invocation))
+                }
+                Err(error) => {
+                    tracing::warn!("workspace member bin {cmd_name} from {package_name}: {error}");
+                    continue;
+                }
+            };
+            shims.push((cmd_name, shim));
+        }
+        #[cfg(windows)]
+        {
+            match crate::platform::windows_cmd_shim(bin_dir, &target, None) {
+                Ok(content) => shims.push((format!("{cmd_name}.cmd"), MemberShim::File(content))),
+                Err(reason) => {
+                    tracing::warn!("workspace member bin {cmd_name} from {package_name}: {reason}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn link_fingerprint(target: &Path) -> String {
+    let mut fingerprint = String::from("link:");
+    fingerprint.push_str(&target.to_string_lossy());
+    fingerprint
+}
+
+fn file_fingerprint(content: &[u8]) -> String {
+    use sha2::Digest;
+    format!("file:{}", hex::encode(sha2::Sha256::digest(content)))
+}
+
+/// The form of the entry at `path` as a member shim would record it; `None`
+/// when nothing is there.
+fn shim_fingerprint(path: &Path) -> Option<String> {
+    let metadata = path.symlink_metadata().ok()?;
+    if metadata.file_type().is_symlink() {
+        #[cfg(unix)]
+        return Some(
+            std::fs::read_link(path)
+                .map(|target| link_fingerprint(&target))
+                .unwrap_or_default(),
+        );
+        #[cfg(not(unix))]
+        return Some(String::new());
+    }
+    if metadata.is_file() {
+        return Some(
+            lpm_common::read_file_capped(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+                .map(|content| file_fingerprint(&content))
+                .unwrap_or_default(),
+        );
+    }
+    Some(String::new())
+}
+
+fn read_member_bins_record(path: &Path) -> std::collections::HashMap<String, String> {
+    let Ok(content) =
+        lpm_common::read_text_file_capped(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return std::collections::HashMap::new();
+    };
+    content
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(slot, _)| crate::validate_bin_name(slot.trim_end_matches(".cmd"), slot).is_ok())
+        .map(|(slot, fingerprint)| (slot.to_string(), fingerprint.to_string()))
+        .collect()
+}
+
+fn write_member_bins_record(path: &Path, owned: &[(String, String)]) -> Result<(), LpmError> {
+    if owned.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(LpmError::Io(error)),
+        };
+    }
+    let mut content = String::with_capacity(owned.len() * 96);
+    for (slot, fingerprint) in owned {
+        content.push_str(slot);
+        content.push('\t');
+        content.push_str(fingerprint);
+        content.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
+    }
+    lpm_common::write_file_atomic(path, content.as_bytes()).map_err(LpmError::Io)
+}
+
 /// An installed provider chosen by the caller from the consumer's dependency graph.
 pub struct LifecycleBinProvider<'a> {
     pub name: &'a str,

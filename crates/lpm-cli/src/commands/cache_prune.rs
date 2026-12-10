@@ -3167,21 +3167,7 @@ mod tests {
         let store = V2Store::from_lpm_root(&root);
         let member_key = key_for("member", "1.0.0");
         linked_member_entry(dir.path(), &store, &member_key);
-        let consumer_sri = synthetic_sri(b"linked/consumer");
-        write_object(&store, &consumer_sri);
-        let consumer_key = key_for("consumer", "1.0.0");
-        store
-            .populate_link_entry(LinkEntryRequest {
-                graph_key: consumer_key.clone(),
-                source_sri: consumer_sri.clone(),
-                object_dir: store.paths().object_dir(&consumer_sri).unwrap(),
-                deps: vec![DepLink {
-                    local: "member".into(),
-                    target: member_key,
-                }],
-                platform: Arc::new(sample_meta_platform()),
-            })
-            .unwrap();
+        let consumer_key = entry_depending_on_member(&store, &member_key);
         let project = dir.path().join("project");
         synthesize_project(&project, &store, &[("consumer", consumer_key)]);
         known_projects::register(&root.known_projects(), &project).unwrap();
@@ -3246,6 +3232,81 @@ mod tests {
             std::fs::read(member.join("package.json")).unwrap(),
             br#"{"name":"member","version":"1.0.0"}"#
         );
+    }
+
+    /// A registry package's entry depending on the linked member entry
+    /// `member_key`, keyed `consumer`.
+    #[cfg(unix)]
+    fn entry_depending_on_member(store: &V2Store, member_key: &Arc<GraphKey>) -> Arc<GraphKey> {
+        let consumer_sri = synthetic_sri(b"linked/consumer-of-member");
+        write_object(store, &consumer_sri);
+        let consumer_key = key_for("consumer", "1.0.0");
+        store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: consumer_key.clone(),
+                source_sri: consumer_sri.clone(),
+                object_dir: store.paths().object_dir(&consumer_sri).unwrap(),
+                deps: vec![DepLink {
+                    local: "member".into(),
+                    target: Arc::clone(member_key),
+                }],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        consumer_key
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_apply_removes_the_entries_of_a_removed_workspace_without_following_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let consumer_key = entry_depending_on_member(&store, &member_key);
+        let unrelated = dir.path().join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        known_projects::register(&root.known_projects(), &unrelated).unwrap();
+        std::fs::rename(&member, dir.path().join("workspace-moved")).unwrap();
+
+        let summary = run_locked(
+            &root,
+            &store,
+            &PruneFlags {
+                apply: true,
+                ..PruneFlags::default()
+            },
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(summary.link_entries_orphaned.len(), 2);
+        assert!(!store.paths().link_dir(&consumer_key).exists());
+        assert!(!store.paths().link_dir(&member_key).exists());
+        assert!(dir.path().join("workspace-moved/package.json").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_keeps_a_used_entry_whose_linked_member_folder_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let consumer_key = entry_depending_on_member(&store, &member_key);
+        let project = dir.path().join("project");
+        synthesize_project(&project, &store, &[("consumer", consumer_key)]);
+        known_projects::register(&root.known_projects(), &project).unwrap();
+        std::fs::rename(&member, dir.path().join("workspace-moved")).unwrap();
+
+        let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
+
+        assert_eq!(summary.link_entries_reachable, 2);
+        assert!(summary.link_entries_orphaned.is_empty());
     }
 
     #[test]

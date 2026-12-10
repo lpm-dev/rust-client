@@ -26,13 +26,27 @@ const COMPAT_ISLAND_COMPLETE_SCHEMA: u64 = 2;
 #[derive(Default)]
 pub(super) struct CompatibilityLinks {
     package_dirs_by_key: HashMap<String, PathBuf>,
+    linked_directories_by_key: HashMap<String, PathBuf>,
 }
 
 impl CompatibilityLinks {
-    fn with_capacity(capacity: usize) -> Self {
+    /// The links of an island holding `entries`, with the linked directories
+    /// they depend on and none of the entries' package directories yet.
+    fn for_entries(entries: &CompatibilityEntries<'_>) -> Self {
         Self {
-            package_dirs_by_key: HashMap::with_capacity(capacity),
+            package_dirs_by_key: HashMap::with_capacity(entries.len()),
+            linked_directories_by_key: entries
+                .linked_directories
+                .iter()
+                .map(|(key, directory)| (key.clone(), directory.to_path_buf()))
+                .collect(),
         }
+    }
+
+    fn linked_directory_for_key(&self, key: &GraphKey) -> Option<&Path> {
+        self.linked_directories_by_key
+            .get(key.dir_name())
+            .map(PathBuf::as_path)
     }
 
     fn insert(&mut self, key: &GraphKey, package_dir: PathBuf) {
@@ -50,6 +64,33 @@ impl CompatibilityLinks {
 struct CompatibilityEntry<'a> {
     target: &'a V2Target,
     key: Arc<GraphKey>,
+}
+
+/// The packages a compatibility island holds, and the linked directories
+/// (workspace members) they depend on, by graph key. A linked directory is
+/// the folder itself: the island links to it rather than holding a copy,
+/// which would go stale, and never reads its files. Its graph key, which
+/// every entry depending on it covers, carries the folder's path.
+struct CompatibilityEntries<'a> {
+    entries: Vec<CompatibilityEntry<'a>>,
+    linked_directories: HashMap<String, &'a Path>,
+}
+
+impl<'a> std::ops::Deref for CompatibilityEntries<'a> {
+    type Target = [CompatibilityEntry<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<'e, 'a> IntoIterator for &'e CompatibilityEntries<'a> {
+    type Item = &'e CompatibilityEntry<'a>;
+    type IntoIter = std::slice::Iter<'e, CompatibilityEntry<'a>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -286,7 +327,7 @@ pub(super) fn refresh_project_compatibility_links_for_mutations(
         .iter()
         .any(|entry| mutated_keys.contains(entry.key.dir_name()));
     if !any_entry_mutated && project_compat_matches_entries(&compatibility_root, &entries) {
-        let mut compatibility_links = CompatibilityLinks::with_capacity(entries.len());
+        let mut compatibility_links = CompatibilityLinks::for_entries(&entries);
         for entry in &entries {
             compatibility_links.insert(
                 &entry.key,
@@ -365,7 +406,7 @@ fn project_compat_matches_entries(
 /// Returns the `key → package dir` map used to rewire project roots.
 fn build_compat_island_at(
     compatibility_root: &Path,
-    entries: &[CompatibilityEntry<'_>],
+    entries: &CompatibilityEntries<'_>,
     store: &Store,
     key_map: &KeyMap,
     refresh_package_copies: bool,
@@ -379,7 +420,7 @@ fn build_compat_island_at(
     };
     #[cfg(target_os = "macos")]
     {
-        let mut compatibility_links = CompatibilityLinks::with_capacity(entries.len());
+        let mut compatibility_links = CompatibilityLinks::for_entries(entries);
         for entry in entries {
             let package_dir = ensure_compatibility_package_copy(
                 compatibility_root,
@@ -414,7 +455,7 @@ fn build_compat_island_at(
         } else {
             lpm_common::resources::effective_cpu_count().clamp(1, 8)
         };
-        let mut compatibility_links = CompatibilityLinks::with_capacity(entries.len());
+        let mut compatibility_links = CompatibilityLinks::for_entries(entries);
         if entries.len() >= PARALLEL_COMPAT_THRESHOLD && max_workers > 1 {
             let desired_helpers = max_workers.min(entries.len()).saturating_sub(1);
             let next_copy = AtomicUsize::new(0);
@@ -551,7 +592,7 @@ fn create_project_compatibility_links_in_place(
     project_dir: &Path,
     store: &Store,
     key_map: &KeyMap,
-    entries: &[CompatibilityEntry<'_>],
+    entries: &CompatibilityEntries<'_>,
     refresh_package_copies: bool,
     warm_link_keys: Option<&HashSet<String>>,
     mutated_keys: Option<&HashSet<&str>>,
@@ -583,7 +624,7 @@ fn create_project_compatibility_links_store_cached(
     project_dir: &Path,
     store: &Store,
     key_map: &KeyMap,
-    entries: &[CompatibilityEntry<'_>],
+    entries: &CompatibilityEntries<'_>,
     refresh_package_copies: bool,
     warm_link_keys: Option<&HashSet<String>>,
 ) -> Result<CompatibilityLinks, LpmError> {
@@ -601,7 +642,7 @@ fn create_project_compatibility_links_store_cached(
 
     let compatibility_root = materialize_island_into_project(project_dir, &store_island)?;
 
-    let mut compatibility_links = CompatibilityLinks::with_capacity(entries.len());
+    let mut compatibility_links = CompatibilityLinks::for_entries(entries);
     for entry in entries {
         compatibility_links.insert(
             &entry.key,
@@ -641,7 +682,7 @@ fn store_compat_island_key(
 #[cfg(target_os = "macos")]
 fn ensure_store_compat_island(
     store_island: &Path,
-    entries: &[CompatibilityEntry<'_>],
+    entries: &CompatibilityEntries<'_>,
     store: &Store,
     key_map: &KeyMap,
     force_refresh: bool,
@@ -749,6 +790,7 @@ fn compat_package_shallow_guard(package_dir: &Path) -> Option<CompatPackageShall
 fn compat_entry_sibling_links_match(
     store_island: &Path,
     entry: &CompatibilityEntry<'_>,
+    linked_directories: &HashMap<String, &Path>,
     key_map: &KeyMap,
 ) -> bool {
     let Ok(mut expected_links) = compatibility_dependency_links(entry.target, key_map) else {
@@ -810,11 +852,17 @@ fn compat_entry_sibling_links_match(
     }
 
     for (local, dep_key) in expected_links {
+        let link_path = node_modules.join(&local);
+        if let Some(directory) = linked_directories.get(dep_key.dir_name()) {
+            if std::fs::read_link(&link_path).ok().as_deref() != Some(*directory) {
+                return false;
+            }
+            continue;
+        }
         let target_package_dir = compatibility_package_dir(store_island, &dep_key);
         if target_package_dir == own_package_dir {
             continue;
         }
-        let link_path = node_modules.join(&local);
         let Ok(meta) = link_path.symlink_metadata() else {
             return false;
         };
@@ -832,7 +880,7 @@ fn compat_entry_sibling_links_match(
 #[cfg(target_os = "macos")]
 fn store_compat_island_complete(
     store_island: &Path,
-    entries: &[CompatibilityEntry<'_>],
+    entries: &CompatibilityEntries<'_>,
     store: &Store,
     key_map: &KeyMap,
 ) -> bool {
@@ -930,7 +978,12 @@ fn store_compat_island_complete(
                 .get("pkg_json_ctime_nanos")
                 .and_then(serde_json::Value::as_str)
                 == Some(current.pkg_json_ctime_nanos.to_string().as_str())
-            && compat_entry_sibling_links_match(store_island, entry, key_map)
+            && compat_entry_sibling_links_match(
+                store_island,
+                entry,
+                &entries.linked_directories,
+                key_map,
+            )
         {
             hit_shallow = true;
         }
@@ -1306,7 +1359,7 @@ fn collect_compatibility_entries<'a>(
     roots: Vec<&'a V2Target>,
     targets: &'a [Arc<V2Target>],
     key_map: &KeyMap,
-) -> Result<Vec<CompatibilityEntry<'a>>, LpmError> {
+) -> Result<CompatibilityEntries<'a>, LpmError> {
     let mut targets_by_key_dir: HashMap<String, &V2Target> = HashMap::with_capacity(targets.len());
     for v2t in targets {
         if let Some(key) = key_map.get_for(v2t) {
@@ -1317,6 +1370,7 @@ fn collect_compatibility_entries<'a>(
     let mut queue: VecDeque<&V2Target> = roots.into();
     let mut seen: HashSet<String> = HashSet::with_capacity(targets.len());
     let mut entries = Vec::new();
+    let mut linked_directories = HashMap::new();
     while let Some(v2t) = queue.pop_front() {
         let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
             LpmError::Store(format!(
@@ -1325,6 +1379,10 @@ fn collect_compatibility_entries<'a>(
             ))
         })?;
         if !seen.insert(key.dir_name().to_string()) {
+            continue;
+        }
+        if v2t.target.materialization == crate::Materialization::LinkedDirectory {
+            linked_directories.insert(key.dir_name().to_string(), v2t.target.store_path.as_path());
             continue;
         }
 
@@ -1341,7 +1399,10 @@ fn collect_compatibility_entries<'a>(
         }
         entries.push(CompatibilityEntry { target: v2t, key });
     }
-    Ok(entries)
+    Ok(CompatibilityEntries {
+        entries,
+        linked_directories,
+    })
 }
 
 fn compatibility_dependency_links(
@@ -1683,6 +1744,15 @@ fn sync_compatibility_entry_links(
 
     let own_package_dir = compatibility_package_dir(compatibility_root, &entry.key);
     for (local, dep_key) in links {
+        if let Some(directory) = compatibility_links.linked_directory_for_key(&dep_key) {
+            create_compatibility_link(
+                &node_modules,
+                &local,
+                directory,
+                CompatLinkTarget::Absolute,
+            )?;
+            continue;
+        }
         let Some(target_package_dir) = compatibility_links.package_dir_for_key(&dep_key) else {
             return Err(LpmError::Store(format!(
                 "virtual-store linker: compatibility link target {} for {}@{} was not materialized",
@@ -1694,7 +1764,12 @@ fn sync_compatibility_entry_links(
         if target_package_dir == own_package_dir {
             continue;
         }
-        create_compatibility_sibling_link(&node_modules, &local, target_package_dir)?;
+        create_compatibility_link(
+            &node_modules,
+            &local,
+            target_package_dir,
+            CompatLinkTarget::RelativeSibling,
+        )?;
     }
     Ok(())
 }
@@ -1729,10 +1804,22 @@ fn reconcile_compatibility_node_modules(
     Ok(())
 }
 
-fn create_compatibility_sibling_link(
+/// How a compatibility link names its target.
+#[derive(Clone, Copy)]
+enum CompatLinkTarget {
+    /// Relative, for a package in the same island: a whole-tree `clonefile`
+    /// of the island into a project (warm-install fast path) keeps every
+    /// sibling edge valid, because the link and its target move together.
+    RelativeSibling,
+    /// Absolute, for a linked directory outside the island.
+    Absolute,
+}
+
+fn create_compatibility_link(
     node_modules: &Path,
     local: &str,
     target_package_dir: &Path,
+    target_kind: CompatLinkTarget,
 ) -> Result<(), LpmError> {
     if !is_safe_root_link_name(local) {
         return Err(LpmError::Store(format!(
@@ -1747,13 +1834,13 @@ fn create_compatibility_sibling_link(
     if link_path.symlink_metadata().is_ok() {
         remove_node_modules_entry(&link_path, "stale compatibility sibling")?;
     }
-    // Relative target so the island is position-independent: a whole-tree
-    // `clonefile` of the island into a project (warm-install fast path)
-    // keeps every sibling edge valid, because the link and its target move
-    // together. Same canonicalize-then-`diff_paths` strategy the v1
-    // isolated linker uses for store symlinks.
-    let relative_target = relative_compat_sibling_target(&link_path, target_package_dir);
-    create_dir_symlink_or_junction(&relative_target, &link_path).map_err(|e| {
+    let link_target = match target_kind {
+        CompatLinkTarget::RelativeSibling => {
+            relative_compat_sibling_target(&link_path, target_package_dir)
+        }
+        CompatLinkTarget::Absolute => target_package_dir.to_path_buf(),
+    };
+    create_dir_symlink_or_junction(&link_target, &link_path).map_err(|e| {
         LpmError::Store(format!(
             "virtual-store linker: failed to create compatibility sibling {} -> {}: {e}",
             link_path.display(),
@@ -1932,19 +2019,14 @@ mod tests {
             .unwrap();
 
         let store_island = store.paths().compat_island_dir("test-island-refresh");
-        let entry = CompatibilityEntry {
-            target: &v2_target,
-            key: Arc::clone(&derived_key),
+        let entries = super::CompatibilityEntries {
+            entries: vec![CompatibilityEntry {
+                target: &v2_target,
+                key: Arc::clone(&derived_key),
+            }],
+            linked_directories: std::collections::HashMap::new(),
         };
-        ensure_store_compat_island(
-            &store_island,
-            std::slice::from_ref(&entry),
-            &store,
-            &key_map,
-            false,
-            None,
-        )
-        .unwrap();
+        ensure_store_compat_island(&store_island, &entries, &store, &key_map, false, None).unwrap();
 
         // Age the island's files and set captured_at_nanos equal to those old mtimes
         // (simulating the racy capture recorded at creation time).
@@ -1962,12 +2044,7 @@ mod tests {
         .unwrap();
         std::fs::set_times(&pkg_dir, std::fs::FileTimes::new().set_modified(old)).unwrap();
         // Rewrite completion manifest with the current aged metadata AND a racy captured_at_nanos.
-        super::write_store_compat_island_completion(
-            &store_island,
-            std::slice::from_ref(&entry),
-            &store,
-        )
-        .unwrap();
+        super::write_store_compat_island_completion(&store_island, &entries, &store).unwrap();
         let sentinel_path = store_island.join(COMPAT_ISLAND_COMPLETE_FILENAME);
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&sentinel_path).unwrap()).unwrap();
@@ -1977,7 +2054,7 @@ mod tests {
 
         assert!(store_compat_island_complete(
             &store_island,
-            std::slice::from_ref(&entry),
+            &entries,
             &store,
             &key_map,
         ));
@@ -2005,24 +2082,14 @@ mod tests {
             serde_json::Value::String("0".to_string());
         std::fs::write(&sentinel_path, serde_json::to_vec(&stale_strict).unwrap()).unwrap();
         assert!(
-            !store_compat_island_complete(
-                &store_island,
-                std::slice::from_ref(&entry),
-                &store,
-                &key_map,
-            ),
+            !store_compat_island_complete(&store_island, &entries, &store, &key_map,),
             "without LPM_TRUST_RESTORED_STORE, stale strict digest must miss"
         );
         #[cfg(debug_assertions)]
         {
             let _trust = lpm_store::v2::override_trust_restored_store_for_test(Some(true));
             assert!(
-                store_compat_island_complete(
-                    &store_island,
-                    std::slice::from_ref(&entry),
-                    &store,
-                    &key_map,
-                ),
+                store_compat_island_complete(&store_island, &entries, &store, &key_map,),
                 "with LPM_TRUST_RESTORED_STORE under Source policy, matching ctime-free digest must hit"
             );
             let after_trust: serde_json::Value =
@@ -2047,7 +2114,7 @@ mod tests {
                 .join(
                     store
                         .paths()
-                        .object_dir(&entry.target.source_sri)
+                        .object_dir(&entries[0].target.source_sri)
                         .unwrap()
                         .file_name()
                         .unwrap(),
@@ -2056,39 +2123,24 @@ mod tests {
             std::fs::create_dir_all(local_sentinel.parent().unwrap()).unwrap();
             std::fs::write(&local_sentinel, b"1").unwrap();
             assert!(
-                !store_compat_island_complete(
-                    &store_island,
-                    std::slice::from_ref(&entry),
-                    &store,
-                    &key_map,
-                ),
+                !store_compat_island_complete(&store_island, &entries, &store, &key_map,),
                 "local-source entry using Tree integrity must ignore LPM_TRUST_RESTORED_STORE"
             );
             std::fs::remove_file(&local_sentinel).unwrap();
         }
         assert!(
-            !store_compat_island_complete(
-                &store_island,
-                std::slice::from_ref(&entry),
-                &store,
-                &key_map,
-            ),
+            !store_compat_island_complete(&store_island, &entries, &store, &key_map,),
             "disabling LPM_TRUST_RESTORED_STORE must immediately re-enforce strict verification"
         );
 
         // Warm hit on a `.lpm-built` package (shallow-ineligible) must not rewrite `.complete.json`.
         std::fs::write(&sentinel_path, serde_json::to_vec(&refreshed).unwrap()).unwrap();
         std::fs::write(pkg_dir.join(".lpm-built"), b"1").unwrap();
-        super::write_store_compat_island_completion(
-            &store_island,
-            std::slice::from_ref(&entry),
-            &store,
-        )
-        .unwrap();
+        super::write_store_compat_island_completion(&store_island, &entries, &store).unwrap();
         std::fs::set_times(&sentinel_path, std::fs::FileTimes::new().set_modified(old)).unwrap();
         assert!(store_compat_island_complete(
             &store_island,
-            std::slice::from_ref(&entry),
+            &entries,
             &store,
             &key_map,
         ));

@@ -1412,15 +1412,16 @@ impl RootProviderSnapshot {
         let fingerprint = root_provider_fingerprint(&manifest, &direct, &rows, &local, omit_policy);
         // The members the root links provide peers as the root's own
         // dependencies do; their rows are no part of what the root locks.
+        let locked: HashSet<(&str, &str)> = packages
+            .iter()
+            .map(|package| (package.source.as_str(), package.name.as_str()))
+            .collect();
         let mut workspace_packages: Vec<InstallPackage> = workspace_packages
             .iter()
-            .filter(|member| {
-                !packages
-                    .iter()
-                    .any(|package| package.source == member.source && package.name == member.name)
-            })
+            .filter(|member| !locked.contains(&(member.source.as_str(), member.name.as_str())))
             .cloned()
             .collect();
+        drop(locked);
         super::ensure_install_package_instance_ids(&mut workspace_packages);
         packages.extend(workspace_packages);
         super::filter_omitted_packages(

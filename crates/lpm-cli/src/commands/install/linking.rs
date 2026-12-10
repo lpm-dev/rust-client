@@ -726,9 +726,14 @@ pub(super) async fn run_link_and_finish(
     let source_index = source_dependency_index(&packages);
     let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
     let virtual_store = store_version.uses_virtual_store();
+    let mut graph_linked_members = Vec::new();
     let link_targets: Vec<LinkTarget> = packages
         .iter()
         .map(|p| -> Result<LinkTarget, LpmError> {
+            let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
+            let materialization =
+                p.link_materialization(linked_member_dir.is_some(), virtual_store);
+            graph_linked_members.extend(linked_member_dir);
             // Typed-error path for the source-aware store path. See
             // `run_with_options` for the same conversion in the
             // cold-resolve link batch.
@@ -741,11 +746,7 @@ pub(super) async fn run_link_and_finish(
                 is_direct: p.is_direct,
                 root_link_names: p.root_link_names.clone(),
                 wrapper_id: p.wrapper_id_for_source(),
-                materialization: p.link_materialization(
-                    project_dir,
-                    &linked_member_dirs,
-                    virtual_store,
-                ),
+                materialization,
                 peers: p.peers.clone(),
                 patch_fingerprint: patch_fingerprints
                     .get(&(p.name.clone(), p.version.clone()))
@@ -753,11 +754,7 @@ pub(super) async fn run_link_and_finish(
             })
         })
         .collect::<Result<_, _>>()?;
-    workspace::note_graph_linked_members(
-        packages
-            .iter()
-            .filter_map(|p| p.linked_member_dir(project_dir, &linked_member_dirs)),
-    );
+    workspace::note_graph_linked_members(graph_linked_members);
 
     let link_start = Instant::now();
     let mut link_result = if store_version.uses_virtual_store() {

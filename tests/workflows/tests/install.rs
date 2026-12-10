@@ -14022,6 +14022,23 @@ fn assert_root_symlink_resolves_to(
     );
 }
 
+/// Assert `<member>/node_modules/<name>` resolves to `expected_target`: a
+/// member's own install links the members it depends on.
+fn assert_member_link_resolves_to(
+    project: &TempProject,
+    member: &str,
+    name: &str,
+    expected_target: &std::path::Path,
+) {
+    let link = project.path().join(member).join("node_modules").join(name);
+    assert_eq!(
+        link.canonicalize()
+            .unwrap_or_else(|e| panic!("failed to resolve {link:?}: {e}")),
+        expected_target.canonicalize().unwrap(),
+        "{member}/node_modules/{name}"
+    );
+}
+
 /// F9 immediate-file-dedupe path: a workspace where the root depends on
 /// `foo` via `file:./packages/foo` AND foo is a workspace member must
 /// plant `node_modules/foo` as a symlink — even though `foo` isn't a
@@ -14068,13 +14085,11 @@ fn install_workspace_file_dedupe_plants_root_symlink_for_member() {
     );
 }
 
-/// BFS over linked members' manifests: root depends on `foo` via
-/// `workspace:*`, and foo's manifest declares `bar: workspace:*` against
-/// a sibling member. Both `foo` AND `bar` must end up root-symlinked —
-/// the BFS continues into linked members rather than stopping at the
-/// top-level extracted set.
+/// Root depends on `foo` via `workspace:*`, and foo's manifest declares
+/// `bar: workspace:*` against a sibling member: the root links `foo`, and
+/// foo's own install links `bar`, which the root doesn't declare.
 #[test]
-fn store_v1_rollback_workspace_transitives_link_member_sources_at_root() {
+fn store_v1_rollback_links_a_members_workspace_dependency_in_its_own_install() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-transitive-root",
@@ -14111,7 +14126,8 @@ fn store_v1_rollback_workspace_transitives_link_member_sources_at_root() {
     );
 
     assert_root_symlink_resolves_to(&project, "foo", &foo_dir);
-    assert_root_symlink_resolves_to(&project, "bar", &bar_dir);
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
+    assert_root_symlink_missing(&project, "bar");
 }
 
 #[tokio::test]
@@ -14199,7 +14215,9 @@ async fn install_registry_transitive_keeps_registry_and_workspace_instances_sepa
         String::from_utf8_lossy(&output.stderr),
     );
     let app_dir = project.path().join("apps/app");
-    let cycle_b_link = app_dir.join("node_modules/@smoke/cycle-b");
+    let cycle_b_link = project
+        .path()
+        .join("packages/cycle-a/node_modules/@smoke/cycle-b");
     let cycle_b_resolved = cycle_b_link
         .canonicalize()
         .unwrap_or_else(|e| panic!("failed to resolve {}: {e}", cycle_b_link.display()));
@@ -14510,7 +14528,9 @@ async fn install_registry_transitive_keeps_registry_and_workspace_instances_sepa
     );
 
     let app_dir = project.path().join("apps/app");
-    let cycle_b_link = app_dir.join("node_modules/@smoke/cycle-b");
+    let cycle_b_link = project
+        .path()
+        .join("packages/cycle-a/node_modules/@smoke/cycle-b");
     let cycle_b_resolved = cycle_b_link
         .canonicalize()
         .unwrap_or_else(|e| panic!("failed to resolve {}: {e}", cycle_b_link.display()));
@@ -14521,7 +14541,7 @@ async fn install_registry_transitive_keeps_registry_and_workspace_instances_sepa
         .expect("resolve workspace cycle-b package");
     assert_eq!(
         cycle_b_resolved, cycle_b_expected,
-        "v2 install must still root-link the workspace member for direct workspace consumers",
+        "cycle-a's own install links the workspace member it depends on",
     );
 
     let runtime = std::process::Command::new("node")
@@ -14652,13 +14672,11 @@ fn install_workspace_dev_self_dependency_succeeds_without_creating_a_self_link()
     );
 }
 
-/// Three-deep chain combining both discovery paths: root → foo via
-/// `file:` (F9 path) → bar via `workspace:*` (BFS path) → baz via
-/// `workspace:*` (BFS path again). All three must root-symlink. Pre-fix
-/// the deepest link (baz) was lost when the BFS started from the
-/// extracted top-level set rather than from F9-discovered members.
+/// Three-deep chain: root → foo via `file:` → bar via `workspace:*` → baz
+/// via `workspace:*`. Each project's own install links the member it
+/// depends on, the deepest one included.
 #[test]
-fn store_v1_rollback_file_dedupe_transitives_link_member_sources_at_root() {
+fn store_v1_rollback_links_each_member_of_a_file_chain_in_its_own_install() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-chain-root",
@@ -14705,8 +14723,10 @@ fn store_v1_rollback_file_dedupe_transitives_link_member_sources_at_root() {
     );
 
     assert_root_symlink_resolves_to(&project, "foo", &foo_dir);
-    assert_root_symlink_resolves_to(&project, "bar", &bar_dir);
-    assert_root_symlink_resolves_to(&project, "baz", &baz_dir);
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
+    assert_member_link_resolves_to(&project, "packages/bar", "baz", &baz_dir);
+    assert_root_symlink_missing(&project, "bar");
+    assert_root_symlink_missing(&project, "baz");
 }
 
 // ─── install-hash freshness, offline, ghost members ───
@@ -16049,11 +16069,11 @@ async fn recursive_frozen_replay_ignores_registry_roots_injected_by_workspace_so
 }
 
 /// Install-hash must fold member manifests into its freshness key. A
-/// workspace member's `package.json` edit that introduces a transitive
-/// `workspace:` ref must invalidate the cached hash so the second
-/// install actually re-runs the BFS expansion. Pre-fix the member
-/// manifests were invisible to the install-hash and the second install
-/// hit "up to date (0ms)" — leaving the new sibling root symlink unset.
+/// workspace member's `package.json` edit that introduces a `workspace:`
+/// ref must invalidate the cached hash, so the second install puts the
+/// member's own install back, which links the new sibling. Pre-fix the
+/// member manifests were invisible to the install-hash and the second
+/// install hit "up to date (0ms)".
 #[test]
 fn install_hash_invalidates_on_workspace_member_manifest_change() {
     let project = TempProject::empty(
@@ -16073,8 +16093,8 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
         r#"{ "name": "bar", "version": "1.0.0" }"#,
     );
 
-    // First install — only foo gets root-linked (bar isn't yet a
-    // transitive `workspace:` ref of any linked member).
+    // First install — only foo is linked (bar isn't yet a `workspace:` ref
+    // of any linked member).
     let out1 = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -16098,8 +16118,8 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
     );
 
     // Second install must NOT take the up-to-date fast-exit; the
-    // member-manifest hash fold causes invalidation and the BFS plants
-    // the new bar symlink.
+    // member-manifest hash fold causes invalidation and foo's own install
+    // links bar.
     let out2 = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -16110,7 +16130,12 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert_root_symlink_exists(&project, "foo");
-    assert_root_symlink_exists(&project, "bar");
+    assert_member_link_resolves_to(
+        &project,
+        "packages/foo",
+        "bar",
+        &project.path().join("packages/bar"),
+    );
 }
 
 #[test]
@@ -17078,12 +17103,10 @@ async fn assert_forced_resolution_preserves_prior_unpacked_size(route: &str) {
     );
 }
 
-/// `lpm install --offline` re-runs the workspace-member BFS expansion
-/// rather than skipping it — pre-fix the offline branch handed the
-/// extracted top-level slice straight to `run_link_and_finish` and the
-/// transitively-discovered sibling member symlink was lost.
+/// `lpm install --offline` puts back the root's member links and the
+/// members' own installs, which link the members they depend on.
 #[test]
-fn offline_install_reruns_workspace_member_bfs_expansion() {
+fn offline_install_relinks_members_and_their_own_workspace_dependencies() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-offline-bfs",
@@ -17105,7 +17128,6 @@ fn offline_install_reruns_workspace_member_bfs_expansion() {
         r#"{ "name": "bar", "version": "1.2.3" }"#,
     );
 
-    // Online install plants both root symlinks (BFS expansion).
     let out_online = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -17115,11 +17137,13 @@ fn offline_install_reruns_workspace_member_bfs_expansion() {
         "online install failed:\n{}",
         String::from_utf8_lossy(&out_online.stderr)
     );
+    let bar_dir = project.path().join("packages/bar");
     assert_root_symlink_exists(&project, "foo");
-    assert_root_symlink_exists(&project, "bar");
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
 
-    // Wipe node_modules; offline install must rebuild both symlinks.
+    // Wipe both; offline install must rebuild both links.
     std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/foo/node_modules")).unwrap();
     let out_offline = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args([
             "install",
@@ -17135,7 +17159,8 @@ fn offline_install_reruns_workspace_member_bfs_expansion() {
         String::from_utf8_lossy(&out_offline.stderr)
     );
     assert_root_symlink_exists(&project, "foo");
-    assert_root_symlink_exists(&project, "bar");
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
+    assert_root_symlink_missing(&project, "bar");
 }
 
 /// `lpm install --offline` must accept a `file:` dep against a workspace
@@ -17452,12 +17477,11 @@ fn frozen_replay_rejects_local_manifest_mutation_before_materialization() {
     );
 }
 
-/// Both online and offline arms must plant the canonical AND the alias
-/// root link when they share a target. Pre-fix the shared BFS deduped
-/// only by canonical realpath, so the alias seed suppressed the
-/// canonical `node_modules/foo` link.
+/// Both online and offline arms link the alias the root declares, and bar's
+/// own install links foo under its canonical name, though the root
+/// already links foo's folder under the alias.
 #[test]
-fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
+fn store_v1_rollback_links_an_aliased_member_and_a_members_own_dependency() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-alias-transitive",
@@ -17479,7 +17503,6 @@ fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
 }"#,
     );
 
-    // Online: all three root links (canonical foo + alias aliasfoo + bar).
     let out = lpm_v1_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -17489,12 +17512,15 @@ fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
         "install failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let foo_dir = project.path().join("packages/foo");
     assert_root_symlink_exists(&project, "bar");
     assert_root_symlink_exists(&project, "aliasfoo");
-    assert_root_symlink_exists(&project, "foo");
+    assert_root_symlink_missing(&project, "foo");
+    assert_member_link_resolves_to(&project, "packages/bar", "foo", &foo_dir);
 
     // Offline rebuild must produce the same set.
     std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/bar/node_modules")).unwrap();
     let out_offline = lpm_v1_with_registry(&project, "http://127.0.0.1:1")
         .args([
             "install",
@@ -17512,7 +17538,8 @@ fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
     );
     assert_root_symlink_exists(&project, "bar");
     assert_root_symlink_exists(&project, "aliasfoo");
-    assert_root_symlink_exists(&project, "foo");
+    assert_root_symlink_missing(&project, "foo");
+    assert_member_link_resolves_to(&project, "packages/bar", "foo", &foo_dir);
 }
 
 /// A workspace member referencing a non-existent member via

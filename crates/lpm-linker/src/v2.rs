@@ -73,7 +73,10 @@ use crate::{
 };
 
 mod bin_shims;
-pub use bin_shims::{LifecycleBin, LifecycleBinProvider, create_lifecycle_bin_links};
+pub use bin_shims::{
+    LifecycleBin, LifecycleBinProvider, WorkspaceMemberBinSource, create_lifecycle_bin_links,
+    link_workspace_member_bins,
+};
 mod compat_island;
 mod keymap;
 mod reconcile;
@@ -1391,7 +1394,11 @@ fn ensure_existing_linked_directory(
     target: &LinkTarget,
 ) -> Result<(), LpmError> {
     match std::fs::read_link(package_dir) {
-        Ok(linked) if linked == target.store_path => Ok(()),
+        Ok(linked)
+            if lpm_common::link_targets_equivalent(&linked, package_dir, &target.store_path) =>
+        {
+            Ok(())
+        }
         Ok(linked) => Err(LpmError::Store(format!(
             "virtual-store linker: link entry for {}@{} at {} points at {} rather than {}",
             target.name,

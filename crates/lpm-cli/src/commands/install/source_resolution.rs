@@ -96,6 +96,10 @@ pub(super) struct LocalManifestSemantics {
     pub(super) node_engine: Option<String>,
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
     pub(super) fingerprint: String,
+    /// The fingerprint of the folder as a linked workspace member: what a
+    /// project that links it relies on (identity, engines, platform, bins),
+    /// without the dependencies the member's own install resolves.
+    pub(super) linked_fingerprint: String,
 }
 
 fn hash_local_manifest_field(hasher: &mut sha2::Sha256, value: &[u8]) {
@@ -190,22 +194,30 @@ pub(super) fn read_local_manifest_semantics(
         .map_or_else(Vec::new, |bin| bin.entries(&name));
     bins.sort_unstable();
 
+    let hash_identity = |hasher: &mut sha2::Sha256| {
+        hash_local_manifest_field(hasher, name.as_bytes());
+        hash_local_manifest_field(hasher, version.as_bytes());
+        hash_local_manifest_optional_field(hasher, node_engine.as_deref());
+        for values in [&os, &cpu, &libc] {
+            hasher.update((values.len() as u64).to_le_bytes());
+            for value in values {
+                hash_local_manifest_field(hasher, value.as_bytes());
+            }
+        }
+        hasher.update((bins.len() as u64).to_le_bytes());
+        for (command, path) in &bins {
+            hash_local_manifest_field(hasher, command.as_bytes());
+            hash_local_manifest_field(hasher, path.as_bytes());
+        }
+    };
+    let mut linked_hasher = sha2::Sha256::new();
+    linked_hasher.update(b"lpm-linked-manifest-fingerprint-v1\0");
+    hash_identity(&mut linked_hasher);
+    let linked_fingerprint = format!("sha256-{}", hex::encode(linked_hasher.finalize()));
+
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"lpm-local-manifest-fingerprint-v1\0");
-    hash_local_manifest_field(&mut hasher, name.as_bytes());
-    hash_local_manifest_field(&mut hasher, version.as_bytes());
-    hash_local_manifest_optional_field(&mut hasher, node_engine.as_deref());
-    for values in [&os, &cpu, &libc] {
-        hasher.update((values.len() as u64).to_le_bytes());
-        for value in values {
-            hash_local_manifest_field(&mut hasher, value.as_bytes());
-        }
-    }
-    hasher.update((bins.len() as u64).to_le_bytes());
-    for (command, path) in bins {
-        hash_local_manifest_field(&mut hasher, command.as_bytes());
-        hash_local_manifest_field(&mut hasher, path.as_bytes());
-    }
+    hash_identity(&mut hasher);
     hasher.update((dependency_specs.len() as u64).to_le_bytes());
     for dependency in dependency_specs {
         hash_local_manifest_field(&mut hasher, dependency.local_name.as_bytes());
@@ -232,6 +244,7 @@ pub(super) fn read_local_manifest_semantics(
         node_engine,
         platform,
         fingerprint,
+        linked_fingerprint,
     })
 }
 

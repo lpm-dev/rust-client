@@ -3562,3 +3562,124 @@ fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refres
         "compat island copy must refresh when matched through an in-tree alias"
     );
 }
+
+/// A workspace member folder `name` under `root` declaring the bin `cmd`.
+#[cfg(unix)]
+fn member_with_bin(root: &Path, name: &str, cmd: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = root.join("packages").join(name);
+    std::fs::create_dir_all(folder.join("bin")).unwrap();
+    std::fs::write(
+        folder.join("package.json"),
+        format!(r#"{{"name":"{name}","version":"1.0.0","bin":{{"{cmd}":"bin/cli.js"}}}}"#),
+    )
+    .unwrap();
+    let script = folder.join("bin/cli.js");
+    std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    folder
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let bin_dir = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    let shared = member_with_bin(dir.path(), "shared", "shared-cmd");
+    // A dependency's shim already holds `shared-cmd`.
+    std::os::unix::fs::symlink("../dependency/cli.js", bin_dir.join("shared-cmd")).unwrap();
+    let sources = [
+        WorkspaceMemberBinSource {
+            link_name: "tool",
+            folder: &tool,
+        },
+        WorkspaceMemberBinSource {
+            link_name: "shared",
+            folder: &shared,
+        },
+    ];
+
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
+    assert_eq!(
+        std::fs::read_link(bin_dir.join("tool")).unwrap(),
+        Path::new("../tool/bin/cli.js")
+    );
+    assert_eq!(
+        std::fs::read_link(bin_dir.join("shared-cmd")).unwrap(),
+        Path::new("../dependency/cli.js"),
+        "the dependency keeps its command"
+    );
+
+    // The member moves its script: its own shim follows.
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"bin/main.js"}}"#,
+    )
+    .unwrap();
+    std::fs::copy(tool.join("bin/cli.js"), tool.join("bin/main.js")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            tool.join("bin/main.js"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    link_workspace_member_bins(&project, &sources).unwrap();
+    assert_eq!(
+        std::fs::read_link(bin_dir.join("tool")).unwrap(),
+        Path::new("../tool/bin/main.js")
+    );
+
+    // Another writer takes the place; the member's removal leaves it.
+    std::fs::remove_file(bin_dir.join("tool")).unwrap();
+    std::os::unix::fs::symlink("../other/cli.js", bin_dir.join("tool")).unwrap();
+    link_workspace_member_bins(&project, &[]).unwrap();
+    assert_eq!(
+        std::fs::read_link(bin_dir.join("tool")).unwrap(),
+        Path::new("../other/cli.js")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_member_bin_the_member_drops_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &tool,
+    }];
+    link_workspace_member_bins(&project, &sources).unwrap();
+    assert!(
+        project
+            .join("node_modules/.bin/tool")
+            .symlink_metadata()
+            .is_ok()
+    );
+
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    link_workspace_member_bins(&project, &sources).unwrap();
+
+    assert!(
+        project
+            .join("node_modules/.bin/tool")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        project
+            .join("node_modules/.lpm/.workspace-member-bins")
+            .symlink_metadata()
+            .is_err()
+    );
+}

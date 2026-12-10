@@ -2861,3 +2861,86 @@ else {fs.writeFileSync('second-child','ran');setTimeout(()=>process.exit(0),1200
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("PATH"));
 }
+
+#[tokio::test]
+async fn dev_runs_a_compat_tool_against_the_workspace_member_it_depends_on() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "devtool",
+            "version": "1.0.0",
+            "bin": { "devtool": "bin/devtool.js" },
+            "dependencies": { "@fixture/helper": "^1.0.0" }
+        }),
+        &[(
+            "bin/devtool.js",
+            b"#!/usr/bin/env node\nconst fs = require('fs');\nfs.writeFileSync('devtool-out.txt', fs.realpathSync(require.resolve('@fixture/helper/package.json')) + '\\n' + require('@fixture/helper'));\n",
+        )],
+    )
+    .await;
+    for store_version in ["v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{"name":"dev-ws","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+        );
+        project.write_file(
+            "packages/helper/package.json",
+            r#"{"name":"@fixture/helper","version":"1.0.0","dependencies":{"leaf":"1.0.0"}}"#,
+        );
+        project.write_file(
+            "packages/helper/index.js",
+            "module.exports = 'helper+' + require('leaf');\n",
+        );
+        project.write_file("packages/helper/.env", "SECRET=member-only\n");
+        project.write_file(
+            "packages/app/package.json",
+            r#"{"name":"@fixture/app","version":"1.0.0","scripts":{"dev":"devtool"},"dependencies":{"devtool":"1.0.0"}}"#,
+        );
+
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/app"))
+            .args(["dev", "--no-open", "--no-dashboard", "--port", "4567"])
+            .output()
+            .expect("run lpm dev");
+
+        assert!(
+            output.status.success(),
+            "{store_version}: lpm dev runs the tool\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let helper = std::fs::canonicalize(project.path().join("packages/helper/package.json"))
+            .expect("the member's manifest");
+        assert_eq!(
+            project.read_file("packages/app/devtool-out.txt"),
+            format!("{}\nhelper+leaf", helper.display()),
+            "{store_version}: the tool loads the member itself"
+        );
+        let copied_secret = walkdir_contains(
+            &project.path().join("packages/app/node_modules/.lpm"),
+            ".env",
+        );
+        assert!(
+            !copied_secret,
+            "{store_version}: the compatibility island holds no copy of the member's files"
+        );
+    }
+}
+
+/// Whether a file named `name` sits anywhere under `root`, without following
+/// links.
+fn walkdir_contains(root: &std::path::Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        entry.file_name() == name
+            || (entry.file_type().is_ok_and(|kind| kind.is_dir()) && walkdir_contains(&path, name))
+    })
+}

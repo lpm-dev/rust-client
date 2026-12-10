@@ -255,7 +255,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 .cloned(),
         ),
     );
-    expand_workspace_member_deps_with_transitives(workspace_member_deps, all_workspace_members)?;
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);
     }
@@ -487,7 +486,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
 
                             let shared_cache: lpm_resolver::SharedCache = reused_delta_cache
                                 .unwrap_or_else(|| Arc::new(dashmap::DashMap::new()));
-                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members)?;
+                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members);
                             let (spec_tx, spawned_speculation) = if speculation_enabled {
                                 let (spec_tx, spec_rx) = tokio::sync::mpsc::channel::<(
                                     String,
@@ -789,7 +788,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 .collect();
                             use lpm_resolver::{BfsWalker, NotifyMap, SharedCache, WalkerDone};
                             let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
-                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members)?;
+                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members);
                             let notify_map: NotifyMap = Arc::new(dashmap::DashMap::new());
                             let walker_done: WalkerDone =
                                 Arc::new(std::sync::atomic::AtomicBool::new(false));
