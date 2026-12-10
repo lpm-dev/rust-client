@@ -140,7 +140,7 @@ impl WorkspaceFolders {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn from_folders(folders: HashMap<PathBuf, PathBuf>) -> Self {
         Self {
             project_dir: None,
