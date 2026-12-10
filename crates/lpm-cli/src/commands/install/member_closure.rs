@@ -592,29 +592,28 @@ impl<'w> WorkspaceLinkGraph<'w> {
     }
 }
 
-/// The local names under which the install of the project at
-/// `project_dir`, whose manifest is `package`, links workspace projects to
-/// their folders: its lockfile keeps no row for them. A member it copies
-/// keeps its row.
-pub(crate) fn workspace_linked_dependency_names(
+/// How the install of the project at `project_dir`, whose manifest is
+/// `package`, installs the workspace projects it depends on or peers on:
+/// the links, and the members it copies (see
+/// [`super::workspace::MemberCopies`]). `None` outside a workspace or when
+/// the manifest's workspace references can't be read.
+fn workspace_dependency_links(
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
-) -> HashSet<String> {
-    let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+) -> Option<(
+    Vec<super::workspace::WorkspaceMemberLink>,
+    Vec<super::workspace::WorkspaceMemberLink>,
+)> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
-        .flatten()
-    else {
-        return HashSet::new();
-    };
-    let Ok(members) = super::workspace::workspace_member_index(Some(&workspace)) else {
-        return HashSet::new();
-    };
+        .flatten()?;
+    let members = super::workspace::workspace_member_index(Some(&workspace)).ok()?;
     let mut deps = super::manifest::manifest_install_deps(package);
-    let Ok(WorkspaceMemberLinks {
+    let WorkspaceMemberLinks {
         mut member_deps,
         mut own_peers,
         ..
-    }) = super::workspace::extract_workspace_member_links(
+    } = super::workspace::extract_workspace_member_links(
         project_dir,
         package,
         &mut deps,
@@ -623,10 +622,8 @@ pub(crate) fn workspace_linked_dependency_names(
         InstallOmitPolicy::default(),
         true,
     )
-    else {
-        return HashSet::new();
-    };
-    if lpm_store::StoreVersion::from_env().uses_virtual_store() {
+    .ok()?;
+    let copies = if lpm_store::StoreVersion::from_env().uses_virtual_store() {
         super::workspace::take_member_copies(
             project_dir,
             package,
@@ -634,13 +631,53 @@ pub(crate) fn workspace_linked_dependency_names(
             &members,
             &mut member_deps,
             &mut own_peers,
-        );
+        )
+        .direct
+    } else {
+        Vec::new()
+    };
+    member_deps.extend(own_peers.links);
+    Some((member_deps, copies))
+}
+
+/// The local names under which the install of the project at
+/// `project_dir`, whose manifest is `package`, links workspace projects to
+/// their folders: its lockfile keeps no row for them. A member it copies
+/// keeps its row.
+pub(crate) fn workspace_linked_dependency_names(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+) -> HashSet<String> {
+    workspace_dependency_links(project_dir, package)
+        .map(|(linked, _)| linked.into_iter().map(|member| member.link_name).collect())
+        .unwrap_or_default()
+}
+
+/// The workspace members the install of the project at `project_dir`,
+/// whose manifest is `package`, copies as peers no dependency declares, by
+/// the names it peers on them: like its dependencies, roots of its lockfile
+/// graph.
+pub(crate) fn copied_workspace_peer_names(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+) -> HashSet<String> {
+    if package.peer_dependencies.is_empty() {
+        return HashSet::new();
     }
-    member_deps
-        .into_iter()
-        .chain(own_peers.links)
-        .map(|member| member.link_name)
-        .collect()
+    let declared = |name: &str| {
+        package.dependencies.contains_key(name)
+            || package.dev_dependencies.contains_key(name)
+            || package.optional_dependencies.contains_key(name)
+    };
+    workspace_dependency_links(project_dir, package)
+        .map(|(_, copied)| {
+            copied
+                .into_iter()
+                .map(|member| member.link_name)
+                .filter(|name| package.peer_dependencies.contains_key(name) && !declared(name))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The workspace lockfile the recorded links come from, and what reading

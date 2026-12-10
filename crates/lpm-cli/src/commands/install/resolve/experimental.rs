@@ -947,7 +947,11 @@ fn populate_v2_local_source_objects(
             lpm_linker::Materialization::DirectorySource
         ) {
             let sri = local_source_sri_for_target(target);
-            store_v2.populate_object_from_local_source(&target.store_path, &sri)?;
+            let population = store_v2.populate_local_source_object(&target.store_path, &sri)?;
+            crate::install_state::note_copied_local_folder(
+                &target.store_path,
+                population.fingerprint,
+            );
         }
     }
     Ok(())
@@ -1085,7 +1089,6 @@ async fn compute_parity_if_requested(
                     gate_stats: &gate_stats,
                     accept_unsafe_sources: true,
                     linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
-                    member_copies: None,
                 },
             )
             .map(|fast| fast.packages)

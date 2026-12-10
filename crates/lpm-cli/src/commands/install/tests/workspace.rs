@@ -1540,3 +1540,28 @@ fn inject_workspace_packages_copies_what_a_copied_member_depends_on_but_not_its_
         "the copies reach core but neither app itself nor lib's dev tooling"
     );
 }
+
+#[test]
+fn a_nested_member_copy_registration_restores_the_outer_one_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = |path: &str| {
+        Arc::new(super::super::workspace::CopiedMemberFolders {
+            all: HashSet::from([PathBuf::from(path)]),
+            sources: vec![PathBuf::from(path)],
+        })
+    };
+    let outer = folders("/outer");
+    let _outer = super::super::workspace::MemberCopyRegistration::register(dir.path(), &outer);
+    {
+        let inner = folders("/inner");
+        let _inner = super::super::workspace::MemberCopyRegistration::register(dir.path(), &inner);
+        assert_eq!(
+            super::super::workspace::member_copy_folders(dir.path()).sources,
+            [PathBuf::from("/inner")]
+        );
+    }
+    assert_eq!(
+        super::super::workspace::member_copy_folders(dir.path()).sources,
+        [PathBuf::from("/outer")]
+    );
+}

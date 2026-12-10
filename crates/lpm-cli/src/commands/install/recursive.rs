@@ -1757,10 +1757,11 @@ fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) ->
 }
 
 /// For each target, whether it links a target with lifecycle scripts (any
-/// target of a cycle it links counts): it waits for those scripts, since
-/// they may build what it links (a member's generated bin, its publish
-/// directory), even when it has no scripts itself. What a linked target
-/// links in turn is that target's to wait for.
+/// target of a cycle it links counts), or copies one (an injected
+/// workspace dependency, at any depth): it waits for those scripts, since
+/// they may build what it links or copies (a member's generated bin, its
+/// publish directory), even when it has no scripts itself. What a linked
+/// target links in turn is that target's to wait for.
 fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> {
     // Scripted targets before each index, so a linked range is checked at once.
     let mut scripted_before = Vec::with_capacity(targets.len() + 1);
@@ -1769,6 +1770,11 @@ fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> 
         let last = scripted_before[scripted_before.len() - 1];
         scripted_before.push(last + usize::from(target.lifecycle.has_scripts()));
     }
+    let scripted: Vec<PathBuf> = targets
+        .iter()
+        .filter(|target| target.lifecycle.has_scripts())
+        .map(|target| crate::workspace_discovery_cache::canonicalize_or_original(&target.path))
+        .collect();
     targets
         .iter()
         .map(|target| {
@@ -1776,6 +1782,7 @@ fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> 
                 .links
                 .iter()
                 .any(|&(start, end)| scripted_before[end + 1] > scripted_before[start])
+                || (!scripted.is_empty() && copies_any(&target.path, &scripted))
         })
         .collect()
 }
@@ -2014,6 +2021,13 @@ fn runs_hooks_in_task(target: &WorkspaceInstallTarget) -> bool {
     target.lifecycle.has_scripts() && !(target.kind == "root" && !target.has_workspace_dependents)
 }
 
+/// Whether the install of the project at `project_dir` copies a member
+/// whose folder is one of `folders` (canonical).
+fn copies_any(project_dir: &Path, folders: &[PathBuf]) -> bool {
+    let copies = workspace::member_copy_folders(project_dir);
+    !copies.is_empty() && folders.iter().any(|folder| copies.all.contains(folder))
+}
+
 /// A scripted root covers every folder under it: its hooks may rewrite any
 /// of them.
 fn scripted_local_source_provider_roots(targets: &[WorkspaceInstallTarget]) -> Vec<PathBuf> {
@@ -2037,9 +2051,11 @@ fn scripted_local_source_provider_roots(targets: &[WorkspaceInstallTarget]) -> V
 /// place once they have run: it then resolves with the members whose peers
 /// it provides. The targets that wait on the root start once those shims
 /// are in place, and its own hooks run after them, when they run last or it
-/// has none.
+/// has none. A root that copies a member never defers: its copy holds what
+/// the member's scripts build.
 fn root_defers_member_bins(root: &WorkspaceInstallTarget) -> bool {
-    !root.has_workspace_dependents || !root.lifecycle.has_scripts()
+    (!root.has_workspace_dependents || !root.lifecycle.has_scripts())
+        && workspace::member_copy_folders(&root.path).is_empty()
 }
 
 fn root_requires_serialized_provider_resolution(

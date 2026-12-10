@@ -711,7 +711,15 @@ fn prune_lockfile_with_state(
             &loaded_manifest
         }
     };
-    let direct_specs = collect_manifest_dependency_specs(manifest);
+    let mut direct_specs = collect_manifest_dependency_specs(manifest);
+    // A workspace peer the install copies is a root of the graph too.
+    if let Ok(package) = <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(manifest) {
+        for name in super::install::copied_workspace_peer_names(project_dir, &package) {
+            if let Some(spec) = package.peer_dependencies.get(&name) {
+                direct_specs.entry(name).or_insert_with(|| spec.clone());
+            }
+        }
+    }
     let mut retained_roots = direct_specs.keys().cloned().collect::<HashSet<_>>();
 
     let retained_skill_packages = direct_specs

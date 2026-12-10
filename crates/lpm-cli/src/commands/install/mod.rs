@@ -103,7 +103,7 @@ use manifest::*;
 pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filtered_add};
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
-pub(crate) use member_closure::workspace_linked_dependency_names;
+pub(crate) use member_closure::{copied_workspace_peer_names, workspace_linked_dependency_names};
 use package::*;
 use patches::*;
 pub(crate) use peer::peer_issues_json_value;

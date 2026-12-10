@@ -488,6 +488,65 @@ pub(crate) fn collect_file_link_manifest_bytes_shared(
     pkg_content: &str,
     store_version: lpm_store::StoreVersion,
 ) -> FileLinkManifestBytes {
+    collect_file_link_manifest_bytes_with(
+        project_dir,
+        pkg_content,
+        store_version,
+        CopyFingerprints::Current,
+    )
+}
+
+/// [`collect_file_link_manifest_bytes_shared`] for the record an install
+/// writes once it has linked: each copied folder's fingerprint is the one
+/// its copy was made from (see [`note_copied_local_folder`]), so an edit
+/// made while the install ran leaves the next one out of date.
+pub(crate) fn collect_installed_file_link_manifest_bytes(
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    store_version: lpm_store::StoreVersion,
+) -> FileLinkManifestBytes {
+    collect_file_link_manifest_bytes_with(
+        project_dir,
+        pkg_content,
+        store_version,
+        CopyFingerprints::AsCopied,
+    )
+}
+
+/// Which state of a copied folder its freshness bytes record.
+#[derive(Clone, Copy)]
+enum CopyFingerprints {
+    /// The folder as it is now.
+    Current,
+    /// The folder as this command's installs copied it, where one did.
+    AsCopied,
+}
+
+/// The fingerprint of the files each local folder's store copy holds, as
+/// this command's installs made the copies, by canonical folder.
+fn copied_local_folders_registry()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, Option<String>>> {
+    static REGISTRY: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Record that an install linked the store copy of the local folder
+/// `folder` made from the files whose fingerprint is `fingerprint`.
+pub(crate) fn note_copied_local_folder(folder: &std::path::Path, fingerprint: Option<String>) {
+    let folder = crate::workspace_discovery_cache::canonicalize_or_original(folder);
+    copied_local_folders_registry().insert(folder, fingerprint);
+}
+
+fn collect_file_link_manifest_bytes_with(
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    store_version: lpm_store::StoreVersion,
+    fingerprints: CopyFingerprints,
+) -> FileLinkManifestBytes {
     let mut buf: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
     if may_contain_local_source_specifier(pkg_content) {
         let mut visited: std::collections::HashSet<std::path::PathBuf> =
@@ -501,7 +560,13 @@ pub(crate) fn collect_file_link_manifest_bytes_shared(
         });
 
     let copies = if store_version.uses_virtual_store() {
-        local_folder_copy_fingerprints(project_dir, pkg_content, &buf, &workspace_snapshot)
+        local_folder_copy_fingerprints(
+            project_dir,
+            pkg_content,
+            &buf,
+            &workspace_snapshot,
+            fingerprints,
+        )
     } else {
         Vec::new()
     };
@@ -597,11 +662,24 @@ fn local_folder_copy_fingerprints(
     pkg_content: &str,
     walked: &[(std::path::PathBuf, Vec<u8>)],
     workspace_snapshot: &crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot,
+    fingerprints: CopyFingerprints,
 ) -> Vec<LocalFolderCopyFingerprint> {
     let mut folders = copied_local_folders(project_dir, pkg_content, walked);
     if may_copy_workspace_members(pkg_content, workspace_snapshot) {
         let members = crate::commands::install::member_copy_folders(project_dir);
         if !members.sources.is_empty() {
+            // A copied member's own `file:` and `link:` folders are copies in
+            // this project's graph too.
+            let mut frontier = Vec::new();
+            for source in &members.sources {
+                let manifest = lpm_common::read_file_capped(
+                    &source.join("package.json"),
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .unwrap_or_default();
+                frontier.extend(local_folder_dependencies(source, &manifest, false));
+            }
+            folders.extend(copied_folders_from(project_dir, frontier, walked));
             folders.extend(members.sources.iter().cloned());
             folders.sort_unstable();
             folders.dedup();
@@ -610,7 +688,12 @@ fn local_folder_copy_fingerprints(
     folders
         .into_iter()
         .map(|folder| {
-            let fingerprint = lpm_store::v2::local_source_fingerprint(&folder);
+            let copied = match fingerprints {
+                CopyFingerprints::AsCopied => copied_local_folders_registry().get(&folder).cloned(),
+                CopyFingerprints::Current => None,
+            };
+            let fingerprint =
+                copied.unwrap_or_else(|| lpm_store::v2::local_source_fingerprint(&folder));
             (folder, fingerprint)
         })
         .collect()
@@ -627,8 +710,28 @@ fn copied_local_folders(
     pkg_content: &str,
     walked: &[(std::path::PathBuf, Vec<u8>)],
 ) -> Vec<std::path::PathBuf> {
-    const MAX_DEPTH: usize = 3;
     if walked.is_empty() {
+        return Vec::new();
+    }
+    copied_folders_from(
+        project_dir,
+        local_folder_dependencies(project_dir, pkg_content.as_bytes(), true),
+        walked,
+    )
+}
+
+/// The canonical local folders in `frontier` that the install of
+/// `project_dir` copies, and theirs, three levels deep, sorted. `walked`
+/// holds manifests already read; any other is read from its folder. A
+/// workspace project's folder is linked rather than copied, and its own
+/// install holds the folders it names.
+fn copied_folders_from(
+    project_dir: &std::path::Path,
+    mut frontier: Vec<std::path::PathBuf>,
+    walked: &[(std::path::PathBuf, Vec<u8>)],
+) -> Vec<std::path::PathBuf> {
+    const MAX_DEPTH: usize = 3;
+    if frontier.is_empty() {
         return Vec::new();
     }
     let manifests: std::collections::HashMap<&std::path::Path, &[u8]> = walked
@@ -638,7 +741,6 @@ fn copied_local_folders(
     let workspace_projects = crate::commands::install::workspace_project_folders(project_dir);
     let mut copies = Vec::with_capacity(walked.len());
     let mut seen = std::collections::HashSet::with_capacity(walked.len());
-    let mut frontier = local_folder_dependencies(project_dir, pkg_content.as_bytes(), true);
     for depth in 0..MAX_DEPTH {
         let mut next = Vec::new();
         for folder in frontier {
@@ -5169,7 +5271,7 @@ mod tests {
             &snapshot
         ));
         assert!(may_copy_workspace_members(
-            r#"{"dependenciesMeta":{"lib":{"injected":true}}}"#,
+            r#"{"dependenciesMeta":{"lib":{"\u0069njected":true}}}"#,
             &snapshot
         ));
         assert!(!may_copy_workspace_members(
@@ -5210,6 +5312,36 @@ mod tests {
                 ("/ws/lib", r#"{"lpm":{"injectWorkspacePackages":true}}"#),
             ])
         ));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_install_record_holds_the_folder_as_copied_not_as_edited_since() {
+        let dir = TempDir::new().unwrap();
+        let local = make_dir_dep(dir.path(), "local", "1.0.0");
+        fs::write(local.join("index.js"), "one").unwrap();
+        let pkg = r#"{"dependencies":{"local":"file:./local"}}"#;
+        let store_version = lpm_store::StoreVersion::V2;
+        let as_copied = lpm_store::v2::local_source_fingerprint(&local);
+        note_copied_local_folder(&local, as_copied);
+        let recorded =
+            collect_installed_file_link_manifest_bytes(dir.path(), pkg, store_version).into_vec();
+        assert_eq!(
+            recorded,
+            collect_file_link_manifest_bytes(dir.path(), pkg, store_version)
+        );
+
+        fs::write(local.join("index.js"), "edited while the install ran").unwrap();
+        assert_eq!(
+            collect_installed_file_link_manifest_bytes(dir.path(), pkg, store_version).into_vec(),
+            recorded,
+            "the record keeps the copied state"
+        );
+        assert_ne!(
+            collect_file_link_manifest_bytes(dir.path(), pkg, store_version),
+            recorded,
+            "so the next check sees the edit"
+        );
     }
 
     #[test]

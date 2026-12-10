@@ -354,21 +354,32 @@ type MemberCopyRegistry = HashMap<PathBuf, Arc<CopiedMemberFolders>>;
 
 /// Holds an install's [`MemberCopies::folders`] in the registry
 /// [`member_copy_folders`] reads while the install runs.
+/// An install nested in another of the same project restores the outer
+/// one's entry when it ends.
 pub(super) struct MemberCopyRegistration {
     project: PathBuf,
+    previous: Option<Arc<CopiedMemberFolders>>,
 }
 
 impl MemberCopyRegistration {
     pub(super) fn register(project_dir: &Path, folders: &Arc<CopiedMemberFolders>) -> Self {
         let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
-        member_copy_registry().insert(project.clone(), Arc::clone(folders));
-        Self { project }
+        let previous = member_copy_registry().insert(project.clone(), Arc::clone(folders));
+        Self { project, previous }
     }
 }
 
 impl Drop for MemberCopyRegistration {
     fn drop(&mut self) {
-        member_copy_registry().remove(&self.project);
+        let mut registry = member_copy_registry();
+        match self.previous.take() {
+            Some(previous) => {
+                registry.insert(self.project.clone(), previous);
+            }
+            None => {
+                registry.remove(&self.project);
+            }
+        }
     }
 }
 
@@ -1660,6 +1671,33 @@ pub(super) fn append_workspace_links_from_local_packages(
             .or_default()
             .push(member);
     }
+    // A member only a copied member's own dependencies reach belongs to that
+    // copy's graph: the project gets no link to it.
+    let copies = member_copy_folders(project_dir);
+    let reached_through_copies: HashSet<(&str, &str)> = if copies.is_empty() {
+        HashSet::new()
+    } else {
+        packages
+            .iter()
+            .filter(|package| {
+                package
+                    .linked_member_dir(project_dir, &copies.all)
+                    .is_some()
+            })
+            .flat_map(|package| {
+                package
+                    .dependencies
+                    .iter()
+                    .map(|(name, version)| (name.as_str(), version.as_str()))
+                    .chain(
+                        package
+                            .peers
+                            .iter()
+                            .map(|peer| (peer.target_name.as_str(), peer.target_version.as_str())),
+                    )
+            })
+            .collect()
+    };
 
     for package in packages {
         let Some(candidates) =
@@ -1667,6 +1705,15 @@ pub(super) fn append_workspace_links_from_local_packages(
         else {
             continue;
         };
+        // An edge to a local package names it by its source's wrapper id.
+        if !package.is_direct
+            && (reached_through_copies.contains(&(package.name.as_str(), package.version.as_str()))
+                || package.wrapper_id_for_source().is_some_and(|wrapper_id| {
+                    reached_through_copies.contains(&(package.name.as_str(), wrapper_id.as_str()))
+                }))
+        {
+            continue;
+        }
         let Ok(source) = package.source_kind() else {
             continue;
         };

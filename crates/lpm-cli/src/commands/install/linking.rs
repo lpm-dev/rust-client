@@ -111,15 +111,26 @@ pub(super) async fn populate_local_folder_objects(
         )
     }) {
         let sri = local_source_sri_for_target(target);
-        if let Some(coordinator) = coordinator.as_ref() {
+        let population = if let Some(coordinator) = coordinator.as_ref() {
             let population = coordinator
                 .populate_local_source(target.store_path.clone(), sri, Arc::clone(store_v2))
                 .await?;
             performed += u64::from(population.performed);
+            population.value
         } else {
-            store_v2.populate_object_from_local_source(&target.store_path, &sri)?;
+            let store = Arc::clone(store_v2);
+            let source = target.store_path.clone();
+            let population = tokio::task::spawn_blocking(move || {
+                store.populate_local_source_object(&source, &sri)
+            })
+            .await
+            .map_err(|error| {
+                LpmError::Internal(format!("virtual-store local-source task panicked: {error}"))
+            })??;
             performed += 1;
-        }
+            population
+        };
+        crate::install_state::note_copied_local_folder(&target.store_path, population.fingerprint);
     }
     Ok(performed)
 }
@@ -707,6 +718,7 @@ pub(super) async fn run_link_and_finish(
     lpm_root: &lpm_common::LpmRoot,
     global_config: &crate::commands::config::GlobalConfig,
     object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     auto_build: bool,
     no_sandbox: bool,
     strict_sandbox: bool,
@@ -789,10 +801,11 @@ pub(super) async fn run_link_and_finish(
     let link_start = Instant::now();
     let mut link_result = if store_version.uses_virtual_store() {
         let store_v2 = Arc::new(
-            lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+            lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
                 lpm_root,
                 store_version,
                 object_integrity_policy,
+                security_analysis_policy,
             ),
         );
         // A replay links copies of local folders as the folders are now,

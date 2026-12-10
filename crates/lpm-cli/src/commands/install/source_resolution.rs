@@ -3062,7 +3062,6 @@ fn promote_workspace_member_source_graph(
     install_pkgs_out: &mut Vec<InstallPackage>,
     source_deps_out: &mut HashMap<String, Vec<SourceDep>>,
     visited: &mut HashMap<PathBuf, String>,
-    current_depth: u32,
     max_depth: u32,
     workspace_index: &WorkspaceOverlapIndex<'_>,
     json_output: bool,
@@ -3122,6 +3121,8 @@ fn promote_workspace_member_source_graph(
         metadata_checked_for_tarball: false,
         manifest_fingerprint: Some(semantics.fingerprint),
     });
+    // A member's dependencies expand as fully as a direct member's, however
+    // deep the chain that reached it: `visited` already ends a cycle.
     recurse_local_source_deps_with_index(
         project_dir,
         project_realpath,
@@ -3131,7 +3132,7 @@ fn promote_workspace_member_source_graph(
         install_pkgs_out,
         source_deps_out,
         visited,
-        current_depth + 1,
+        1,
         max_depth,
         workspace_index,
         json_output,
@@ -3260,7 +3261,14 @@ fn recurse_local_source_deps_with_index(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
                 ) && optional_path;
-                if !graph_backed_root_link {
+                // The source graph holds the edge to the member itself, so
+                // the consumer gets no root link for a member it doesn't
+                // declare.
+                let root_symlink_only = matches!(
+                    workspace_transitives,
+                    WorkspaceTransitiveMode::RootSymlinkOnly
+                );
+                if root_symlink_only && !graph_backed_root_link {
                     additional_workspace_links.push(WorkspaceMemberLink {
                         name: matched_member.name.clone(),
                         link_name: spec.local_name.clone(),
@@ -3289,7 +3297,6 @@ fn recurse_local_source_deps_with_index(
                     install_pkgs_out,
                     source_deps_out,
                     visited,
-                    current_depth,
                     max_depth,
                     workspace_index,
                     json_output,
@@ -3341,11 +3348,12 @@ fn recurse_local_source_deps_with_index(
                             ));
                         }
                         let optional_path = inherited_optional || spec.optional;
-                        let graph_backed_root_link = matches!(
+                        let root_symlink_only = matches!(
                             workspace_transitives,
                             WorkspaceTransitiveMode::RootSymlinkOnly
-                        ) && optional_path;
-                        if !graph_backed_root_link {
+                        );
+                        let graph_backed_root_link = root_symlink_only && optional_path;
+                        if root_symlink_only && !graph_backed_root_link {
                             additional_workspace_links.push(WorkspaceMemberLink {
                                 name: member.name.clone(),
                                 link_name: spec.local_name.clone(),
@@ -3370,7 +3378,6 @@ fn recurse_local_source_deps_with_index(
                                 install_pkgs_out,
                                 source_deps_out,
                                 visited,
-                                current_depth,
                                 max_depth,
                                 workspace_index,
                                 json_output,

@@ -200,7 +200,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             lock_stamp,
         ))
     });
-    let file_link_bytes = crate::install_state::collect_file_link_manifest_bytes_shared(
+    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
         project_dir,
         &pkg,
         lpm_store::StoreVersion::from_env(),
@@ -577,7 +577,6 @@ pub(super) async fn run_install_freshness_phase(
                             gate_stats: &gate_stats,
                             accept_unsafe_sources: false,
                             linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
-                            member_copies: None,
                         })
                         .and_then(|fast| {
                             let locked = fast.lockfile.importers.get(".").and_then(|importer| {

@@ -565,7 +565,14 @@ fn a_frozen_or_offline_install_links_a_member_the_lockfile_records_as_an_injecte
             );
 
             project.write_file("packages/app/package.json", APP_LINKS_LIB);
-            remove_install_state(&project, "packages/app");
+            let _ = std::fs::remove_dir_all(project.path().join("packages/app/node_modules"));
+            assert!(
+                project
+                    .path()
+                    .join("packages/app/.lpm/install-hash")
+                    .exists(),
+                "{context}: the copy's install left a record"
+            );
             let output = install(
                 &project,
                 UNREACHABLE_REGISTRY,
@@ -1054,5 +1061,399 @@ fn a_hoisted_install_copies_an_injected_member_and_refreshes_it() {
             "edited",
             "{store_version}: the install refreshes the copy"
         );
+    }
+}
+
+#[test]
+fn inject_workspace_packages_copies_member_chains_deeper_than_three_levels() {
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with(r#""injectWorkspacePackages": true"#, "");
+        project.write_file(
+            "packages/m5/package.json",
+            r#"{ "name": "@fixture/m5", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file("packages/m5/index.js", "module.exports = 'm5';\n");
+        for (member, dependency) in [("m4", "m5"), ("m3", "m4"), ("m2", "m3"), ("m1", "m2")] {
+            project.write_file(
+                &format!("packages/{member}/package.json"),
+                &format!(
+                    r#"{{ "name": "@fixture/{member}", "version": "1.0.0", "main": "index.js", "dependencies": {{ "@fixture/{dependency}": "workspace:*" }} }}"#
+                ),
+            );
+            project.write_file(
+                &format!("packages/{member}/index.js"),
+                &format!("module.exports = '{member}>' + require('@fixture/{dependency}');\n"),
+            );
+        }
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/m1": "workspace:*" } }"#,
+        );
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &[],
+            ),
+            store_version,
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/m1"),
+            "m1>m2>m3>m4>m5",
+            "{store_version}: every copy in the chain has its dependency"
+        );
+    }
+}
+
+#[test]
+fn a_workspace_root_copying_a_scripted_member_waits_for_its_postinstall() {
+    for store_version in ["v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "root-app", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "dependencies": { "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+        );
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('built.js', 'module.exports = \\'built\\';')\"" } }"#,
+        );
+        project.write_file("packages/lib/index.js", "module.exports = 'first';\n");
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "",
+                store_version,
+                &["--recursive"],
+            ),
+            store_version,
+        );
+        assert_eq!(
+            require(&project, "", "@fixture/lib/built.js"),
+            "built",
+            "{store_version}: the root's copy holds what lib's postinstall built"
+        );
+    }
+}
+
+#[test]
+fn uninstalling_another_dependency_keeps_an_injected_workspace_peer() {
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", "");
+        project.write_file(
+            "packages/other/package.json",
+            r#"{ "name": "@fixture/other", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file("packages/other/index.js", "module.exports = 'other';\n");
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/other": "workspace:*" }, "peerDependencies": { "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+        );
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &[],
+            ),
+            store_version,
+        );
+        let output = lpm_with_registry(&project, UNREACHABLE_REGISTRY)
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/app"))
+            .args(["uninstall", "@fixture/other"])
+            .output()
+            .expect("run uninstall");
+        assert_success(&output, &format!("{store_version}: uninstall"));
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/lib"),
+            "first",
+            "{store_version}: the copied peer stays installed"
+        );
+        assert_eq!(
+            lockfile_lib_rows(&project).len(),
+            1,
+            "{store_version}: and keeps its lockfile row"
+        );
+        remove_install_state(&project, "packages/app");
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &["--frozen-lockfile"],
+            ),
+            &format!("{store_version}: frozen after the uninstall"),
+        );
+    }
+}
+
+#[test]
+fn a_copied_members_own_workspace_dependencies_stay_out_of_the_consumers_node_modules() {
+    for (root_lpm, app_extra) in [
+        ("", LIB_INJECTED),
+        (r#""injectWorkspacePackages": true"#, ""),
+    ] {
+        for store_version in ["v2", "v3"] {
+            let context = format!("{store_version} with {root_lpm:?}");
+            let project = workspace_with(root_lpm, app_extra);
+            project.write_file(
+                "packages/core/package.json",
+                r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js" }"#,
+            );
+            project.write_file("packages/core/index.js", "module.exports = 'core';\n");
+            project.write_file(
+                "packages/lib/package.json",
+                r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/core": "workspace:*" } }"#,
+            );
+            project.write_file(
+                "packages/lib/index.js",
+                "module.exports = require('@fixture/core');\n",
+            );
+            assert_success(
+                &install(
+                    &project,
+                    UNREACHABLE_REGISTRY,
+                    "packages/app",
+                    store_version,
+                    &[],
+                ),
+                &context,
+            );
+            assert_eq!(require(&project, "packages/app", "@fixture/lib"), "core");
+            assert!(
+                std::fs::symlink_metadata(
+                    project
+                        .path()
+                        .join("packages/app/node_modules/@fixture/core")
+                )
+                .is_err(),
+                "{context}: app doesn't get core, which only lib declares"
+            );
+        }
+    }
+}
+
+#[test]
+fn editing_a_file_folder_a_copied_member_depends_on_refreshes_the_consumers_copy() {
+    const FOO: &str = "let peer = ''; try { peer = require('peer-a'); } catch {}\nmodule.exports = 'VALUE' + peer;\n";
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", "");
+        // app gives vendor-foo a peer lib doesn't, so app's copy of it is
+        // its own, which only app's install refreshes.
+        project.write_file(
+            "vendor/peer-a/package.json",
+            r#"{ "name": "peer-a", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file("vendor/peer-a/index.js", "module.exports = '+a';\n");
+        project.write_file(
+            "vendor/foo/package.json",
+            r#"{ "name": "vendor-foo", "version": "1.0.0", "main": "index.js", "peerDependencies": { "peer-a": "*" }, "peerDependenciesMeta": { "peer-a": { "optional": true } } }"#,
+        );
+        project.write_file("vendor/foo/index.js", &FOO.replace("VALUE", "first"));
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "dependencies": { "vendor-foo": "file:../../vendor/foo" } }"#,
+        );
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = require('vendor-foo');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            &format!(
+                r#"{{ "name": "@fixture/app", "version": "1.0.0", "dependencies": {{ "@fixture/lib": "workspace:*", "peer-a": "file:../../vendor/peer-a" }}{LIB_INJECTED} }}"#
+            ),
+        );
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &[],
+            ),
+            store_version,
+        );
+        assert_eq!(require(&project, "packages/app", "@fixture/lib"), "first+a");
+
+        project.write_file("vendor/foo/index.js", &FOO.replace("VALUE", "edited"));
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &[],
+            ),
+            &format!("{store_version}: after editing vendor/foo"),
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/lib"),
+            "edited+a",
+            "{store_version}: the install refreshes app's copy of vendor-foo"
+        );
+    }
+}
+
+#[test]
+fn a_workspace_install_copies_a_publish_directory_built_into_a_folder_that_existed() {
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", LIB_INJECTED);
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+        );
+        std::fs::create_dir_all(project.path().join("packages/lib/dist")).unwrap();
+        // A bare install, which the workspace's up-to-date record can answer.
+        let bare_install = || {
+            support::lpm(&project)
+                .env("LPM_STORE_VERSION", store_version)
+                .arg("install")
+                .output()
+                .expect("run install")
+        };
+        assert_success(
+            &bare_install(),
+            &format!("{store_version}: before the build"),
+        );
+        project.write_file(
+            "packages/lib/dist/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file(
+            "packages/lib/dist/index.js",
+            "module.exports = 'published';\n",
+        );
+        assert_success(
+            &bare_install(),
+            &format!("{store_version}: after the build"),
+        );
+        assert!(
+            !installed_at(&project, "packages/app", "@fixture/lib")
+                .starts_with(member_dir(&project, "lib")),
+            "{store_version}: app copies lib's built publish directory"
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/lib"),
+            "published"
+        );
+    }
+}
+
+#[test]
+fn a_frozen_or_offline_install_names_a_copied_member_whose_manifest_changed() {
+    for store_version in ["v2", "v3"] {
+        for args in [&["--frozen-lockfile"][..], &["--offline"][..]] {
+            let context = format!("{store_version} with {args:?}");
+            let project = workspace_with("", LIB_INJECTED);
+            assert_success(
+                &install(
+                    &project,
+                    UNREACHABLE_REGISTRY,
+                    "packages/app",
+                    store_version,
+                    &[],
+                ),
+                &context,
+            );
+            project.write_file(
+                "packages/lib/package.json",
+                r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "engines": { "node": ">=18" } }"#,
+            );
+            let output = install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                args,
+            );
+            assert!(!output.status.success(), "{context}: refused");
+            let text = output_text(&output);
+            assert!(
+                text.contains(
+                    "copy of workspace member @fixture/lib made from an older package.json"
+                ),
+                "{context}: the error names the member and why\n{text}"
+            );
+            assert!(
+                !text.contains("unsafe source URL"),
+                "{context}: and doesn't blame the row's source\n{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_consumer_of_a_copied_member_gives_it_its_own_instance_of_their_peer() {
+    let mock = MockRegistry::start().await;
+    let mut versions = serde_json::Map::new();
+    let mut tarballs = Vec::new();
+    for version in ["18.0.0", "18.2.0"] {
+        let main = format!("module.exports = {{ version: '{version}' }};\n");
+        let tarball = support::mock_registry::make_tarball_from_pkg_json(
+            serde_json::json!({ "name": "react", "version": version, "main": "main.js" }),
+            &[("main.js", main.as_bytes())],
+        );
+        versions.insert(
+            version.to_string(),
+            serde_json::json!({
+                "name": "react",
+                "version": version,
+                "main": "main.js",
+                "dist": {
+                    "tarball": mock.tarball_url("react", version),
+                    "integrity": support::mock_registry::compute_integrity(&tarball),
+                },
+            }),
+        );
+        tarballs.push((version, tarball));
+    }
+    mock.with_package_metadata_and_tarballs(
+        "react",
+        serde_json::json!({
+            "name": "react",
+            "dist-tags": { "latest": "18.2.0" },
+            "versions": versions,
+        }),
+        &tarballs,
+    )
+    .await;
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", "");
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "peerDependencies": { "react": "^18.0.0" } }"#,
+        );
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = require('react');\n",
+        );
+        for (consumer, react) in [("app", "18.0.0"), ("web", "18.2.0")] {
+            project.write_file(
+                &format!("packages/{consumer}/package.json"),
+                &format!(
+                    r#"{{ "name": "@fixture/{consumer}", "version": "1.0.0", "dependencies": {{ "@fixture/lib": "workspace:*", "react": "{react}" }}{LIB_INJECTED} }}"#
+                ),
+            );
+        }
+        assert_success(
+            &install(&project, &mock.url(), "", store_version, &["--recursive"]),
+            store_version,
+        );
+        for (consumer, react) in [("app", "18.0.0"), ("web", "18.2.0")] {
+            let dir = format!("packages/{consumer}");
+            assert_eq!(
+                node(
+                    &project,
+                    &dir,
+                    "process.stdout.write(require('@fixture/lib').version + ':' + String(require('@fixture/lib') === require('react')))",
+                ),
+                format!("{react}:true"),
+                "{store_version}: {consumer}'s copy of lib uses {consumer}'s react"
+            );
+        }
     }
 }

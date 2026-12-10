@@ -3183,7 +3183,6 @@ fn replay_keeps_ambient_peer_non_direct_when_optional_declaration_is_unresolved(
         gate_stats: &GateStats::default(),
         accept_unsafe_sources: false,
         linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
-        member_copies: None,
     })
     .expect("ambient peer graph remains replayable");
     let runtime = result
@@ -4114,7 +4113,7 @@ fn a_copied_members_row_with_the_full_manifest_fingerprint_records_its_copy() {
     let full = read_local_manifest_semantics(&lib).unwrap().fingerprint;
     let row = member_row("lib", "lib", &full);
     let copies = expected_copies(&[(&lib, "lib")]);
-    assert!(copies.locked_as_links(&[&row], root.path()).is_empty());
+    assert!(copies.check(&[&row], root.path()).is_empty());
 }
 
 #[test]
@@ -4126,7 +4125,9 @@ fn a_copied_members_row_with_the_linked_fingerprint_records_a_link() {
         .linked_fingerprint;
     let row = member_row("lib", "lib", &linked);
     let copies = expected_copies(&[(&lib, "lib")]);
-    assert_eq!(copies.locked_as_links(&[&row], root.path()), ["lib"]);
+    let issues = copies.check(&[&row], root.path());
+    assert_eq!(issues.as_links, ["lib"]);
+    assert!(issues.drifted.is_empty());
 }
 
 #[test]
@@ -4134,16 +4135,18 @@ fn a_copied_member_the_lockfile_has_no_row_for_is_recorded_as_a_link() {
     let root = tempfile::tempdir().unwrap();
     let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
     let copies = expected_copies(&[(&lib, "lib")]);
-    assert_eq!(copies.locked_as_links(&[], root.path()), ["lib"]);
+    assert_eq!(copies.check(&[], root.path()).as_links, ["lib"]);
 }
 
 #[test]
-fn a_copied_members_row_whose_manifest_changed_is_not_reported_as_a_link() {
+fn a_copied_members_row_whose_manifest_changed_is_a_drifted_copy_not_a_link() {
     let root = tempfile::tempdir().unwrap();
     let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
     let row = member_row("lib", "lib", "sha256-recorded-before-an-edit");
     let copies = expected_copies(&[(&lib, "lib")]);
-    assert!(copies.locked_as_links(&[&row], root.path()).is_empty());
+    let issues = copies.check(&[&row], root.path());
+    assert!(issues.as_links.is_empty());
+    assert_eq!(issues.drifted, ["lib"]);
 }
 
 #[test]
@@ -4156,7 +4159,7 @@ fn rows_of_members_an_install_links_are_not_checked_as_copies() {
     let row = member_row("lib", "lib", &linked);
     assert!(
         ExpectedMemberCopies::default()
-            .locked_as_links(&[&row], root.path())
+            .check(&[&row], root.path())
             .is_empty()
     );
 }
