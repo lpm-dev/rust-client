@@ -1293,7 +1293,61 @@ async fn a_direct_link_to_or_through_a_regular_file_needs_a_directory_in_every_s
                 "{context}"
             );
             assert!(!project.path().join("app/lpm.lock").exists(), "{context}");
+
+            let output = install(&project, &mock, "app", store_version, &["--json"]);
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                    panic!(
+                        "{context}: install --json is no JSON ({error})\nstdout: {}",
+                        String::from_utf8_lossy(&output.stdout)
+                    )
+                });
+            assert_eq!(json["error_code"], "dependency_source", "{context}: {json}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_direct_link_that_cannot_be_read_is_a_dependency_source_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2"] {
+        let project = TempProject::empty(r#"{ "name": "root", "version": "1.0.0" }"#);
+        project.write_file(
+            "locked/inside/package.json",
+            r#"{ "name": "bad", "version": "1.0.0" }"#,
+        );
+        project.write_file(
+            "app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "bad": "link:../locked/inside" } }"#,
+        );
+        let locked = project.path().join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::metadata(locked.join("inside")).is_ok();
+        let output = install(&project, &mock, "app", store_version, &["--json"]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable_anyway {
+            eprintln!("skipped: this user reads through a folder without permissions");
+            return;
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "{store_version}: install --json is no JSON ({error})\nstdout: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
+        assert_eq!(
+            json["error_code"], "dependency_source",
+            "{store_version}: {json}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("unreadable")),
+            "{store_version}: {json}"
+        );
     }
 }
 

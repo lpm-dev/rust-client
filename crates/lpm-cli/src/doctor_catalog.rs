@@ -906,7 +906,7 @@ pub static LOCAL_SOURCE_LINK_MISSING: CheckEntry = CheckEntry {
     category: Category::ProjectState,
     tier: Tier::Fast,
     description: "A `link:` dependency points at a folder that doesn't exist yet.",
-    when_fires: "The `link:` target is missing. Installs link it anyway, and it resolves once the folder exists; under store v1 (`LPM_STORE_VERSION=v1`) the install fails instead.",
+    when_fires: "The `link:` target is missing. Installs link it anyway, and it resolves once the folder exists; under store v1 (`LPM_STORE_VERSION=v1`) the install fails instead, or skips the dependency when it is optional.",
     remediation: "Create the folder or fix the path in package.json; with store v1, do so before installing.",
     possible_severities: &[Severity::Warn, Severity::Fail],
     auto_fix: None,

@@ -50,11 +50,11 @@ fn check_local_source_paths_for_store(
     virtual_store: bool,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
-    for deps in [
-        &package.dependencies,
-        &package.dev_dependencies,
-        &package.peer_dependencies,
-        &package.optional_dependencies,
+    for (deps, optional) in [
+        (&package.dependencies, false),
+        (&package.dev_dependencies, false),
+        (&package.peer_dependencies, false),
+        (&package.optional_dependencies, true),
     ] {
         for (name, spec) in deps {
             // Parsed as install parses it: a `file:` names a tarball or a
@@ -143,6 +143,14 @@ fn check_local_source_paths_for_store(
                             &format!(
                                 "`{name}`: {kind_label}{path_str} does not exist yet; install \
                                  links it anyway and it resolves once the folder is there",
+                            ),
+                        ),
+                        Ok(LinkFolder::Missing(_)) if optional => Check::warn(
+                            &doctor_catalog::LOCAL_SOURCE_LINK_MISSING,
+                            &format!(
+                                "`{name}`: {kind_label}{path_str} does not exist; store v1 \
+                                 can't link a missing folder, so install skips this optional \
+                                 dependency",
                             ),
                         ),
                         Ok(LinkFolder::Missing(_)) => Check::fail(
@@ -383,6 +391,28 @@ mod tests {
             "{:?}",
             checks.iter().map(|check| &check.detail).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_missing_optional_link_folder_only_warns_under_store_v1_as_install_skips_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pkg_json(
+            dir.path(),
+            r#"{"name":"app","optionalDependencies":{"later":"link:./later"}}"#,
+        );
+        let package = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+
+        for virtual_store in [true, false] {
+            let checks =
+                super::check_local_source_paths_for_store(dir.path(), &package, virtual_store);
+            assert_eq!(checks.len(), 1);
+            assert_eq!(
+                (checks[0].code(), checks[0].severity),
+                ("local_source_link_missing", Severity::Warn),
+                "virtual store {virtual_store}: {}",
+                checks[0].detail
+            );
+        }
     }
 
     #[test]

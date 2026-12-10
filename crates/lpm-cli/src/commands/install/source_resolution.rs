@@ -1582,7 +1582,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
                         return Err(link_target_error(local_name, &path, &abs_path, &error));
                     }
-                    Err(error) => Some(LpmError::PackageJson(format!(
+                    Err(error) => Some(LpmError::DependencySource(format!(
                         "dep '{local_name}' uses link: specifier '{path}' but the \
                          resolved path ({}) is unreadable: {error}",
                         link_folder_path(&abs_path).display()
@@ -1592,7 +1592,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     if inherited_optional_registry_roots.contains(local_name) {
                         tracing::warn!(
                             dependency = %local_name,
-                            path = %abs_path.display(),
+                            path = %link_folder_path(&abs_path).display(),
                             error = %error,
                             "skipping unavailable optional link dependency"
                         );
@@ -2402,12 +2402,8 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 warn_missing_link_folder(&local_name, &path, json_output);
                 None
             }
-            Ok(LinkFolder::Missing(_)) => {
-                return Err(LpmError::PackageJson(format!(
-                    "dep '{local_name}' uses link: specifier '{raw_path}' but {} does not exist; \
-                     store v1 links a folder's files, so the folder must exist",
-                    abs_path.display()
-                )));
+            Ok(LinkFolder::Missing(folder)) => {
+                return Err(store_v1_missing_link_error(&[(local_name, folder)]));
             }
             Err(error) => {
                 return Err(link_target_error(&local_name, &raw_path, &abs_path, &error));
