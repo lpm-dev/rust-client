@@ -3648,6 +3648,38 @@ fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() 
 
 #[cfg(unix)]
 #[test]
+fn relinking_through_a_symlinked_bin_directory_removes_the_link_and_nothing_behind_it() {
+    use sha2::Digest as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("app");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(project.join("node_modules/.lpm")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+    std::fs::write(outside.join("bait"), b"x").unwrap();
+    let digest = hex::encode(sha2::Sha256::digest(b"x"));
+    std::fs::write(
+        project.join("node_modules/.lpm/.workspace-member-bins"),
+        format!("bait\tfile:sha256-{digest}\nbait\tfile:{digest}\n"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, project.join("node_modules/.bin")).unwrap();
+
+    link_packages_v2(&project, Vec::new(), &store, LinkerMode::Isolated, None).unwrap();
+
+    assert!(outside.join("precious.txt").is_file());
+    assert!(outside.join("bait").is_file());
+    assert!(
+        project
+            .join("node_modules/.bin")
+            .symlink_metadata()
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn relinking_the_dependencies_keeps_the_workspace_member_shims_in_place() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));

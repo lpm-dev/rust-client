@@ -11302,6 +11302,235 @@ async fn a_member_only_the_roots_former_peer_provider_reached_is_not_installed_f
     );
 }
 
+/// Moves every project's `node_modules` (and the given extra folders) out,
+/// so the next install replays the lockfile from scratch.
+fn clear_installs(project: &TempProject, dirs: &[&str]) {
+    for dir in dirs {
+        std::fs::remove_dir_all(project.path().join(dir)).ok();
+    }
+}
+
+const DELAYED_BIN: &str = r#"node -e \"setTimeout(()=>{const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.writeFileSync('bin/cli.js','#!/usr/bin/env node\\n');fs.chmodSync('bin/cli.js',0o755)},1500)\""#;
+
+#[test]
+fn a_replay_waits_for_the_scripted_member_of_a_cycle_a_project_links() {
+    for (case, members) in [
+        // consumer links the cycle; the cycle's last project links no
+        // scripted project, so it finishes at once on a replay.
+        (
+            "a project outside the cycle",
+            &[
+                ("a-tool", "c"),
+                ("b", "a-tool"),
+                ("c", "b"),
+                ("consumer", "a-tool"),
+            ][..],
+        ),
+        // c links the scripted project before it in its own cycle.
+        (
+            "a project of the cycle",
+            &[
+                ("a-tool", "b"),
+                ("b", "c"),
+                ("c", "a-tool"),
+                ("consumer", "a-tool"),
+            ][..],
+        ),
+    ] {
+        let project = TempProject::empty(
+            r#"{ "name": "cycle-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        for (name, dependency) in members {
+            let scripted = if *name == "a-tool" {
+                format!(
+                    r#", "bin": {{ "cycle-tool": "bin/cli.js" }}, "scripts": {{ "postinstall": "{DELAYED_BIN}" }}"#
+                )
+            } else {
+                String::new()
+            };
+            project.write_file(
+                &format!("packages/{name}/package.json"),
+                &format!(
+                    r#"{{ "name": "{name}", "version": "1.0.0", "dependencies": {{ "{dependency}": "workspace:*" }}{scripted} }}"#
+                ),
+            );
+        }
+        let install = |extra: &[&str]| {
+            lpm(&project)
+                .env("LPM_STORE_VERSION", "v2")
+                .env("LPM_WORKSPACE_CONCURRENCY", "4")
+                .args(["install", "--recursive"])
+                .args(extra)
+                .args(INSTALL_FLAGS)
+                .output()
+                .expect("run install")
+        };
+        assert_install_succeeded(&install(&[]), &format!("{case}: cold"));
+        clear_installs(
+            &project,
+            &[
+                "node_modules",
+                "packages/a-tool/node_modules",
+                "packages/b/node_modules",
+                "packages/c/node_modules",
+                "packages/consumer/node_modules",
+                "packages/a-tool/bin",
+            ],
+        );
+
+        assert_install_succeeded(
+            &install(&["--frozen-lockfile"]),
+            &format!("{case}: frozen replay"),
+        );
+        for linker in ["packages/consumer", "packages/c"] {
+            if members.iter().any(|(name, dependency)| {
+                format!("packages/{name}") == linker && *dependency == "a-tool"
+            }) {
+                assert!(
+                    member_bin_shim(&project, linker, "cycle-tool")
+                        .symlink_metadata()
+                        .is_ok(),
+                    "{case}: {linker} shims the bin a-tool builds"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_frozen_replay_runs_a_cycle_members_hook_after_the_earlier_projects_of_its_cycle() {
+    let mock = MockRegistry::start().await;
+    let leaf = serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" });
+    let leaf_files: &[(&str, &[u8])] = &[("index.js", b"module.exports = 'leaf';\n")];
+    mock.with_manifest_package(leaf.clone(), leaf_files).await;
+    let project = TempProject::empty(
+        r#"{ "name": "cycle-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    // c-hook (scripted) -> b-bridge -> a-mid -> c-hook, installed in path order.
+    project.write_file(
+        "packages/a-mid/package.json",
+        r#"{ "name": "a-mid", "version": "1.0.0", "main": "index.js", "dependencies": { "c-hook": "workspace:*", "leaf": "1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/a-mid/index.js",
+        "module.exports = require('leaf');\n",
+    );
+    project.write_file(
+        "packages/b-bridge/package.json",
+        r#"{ "name": "b-bridge", "version": "1.0.0", "main": "index.js", "dependencies": { "a-mid": "workspace:*" } }"#,
+    );
+    project.write_file(
+        "packages/b-bridge/index.js",
+        "module.exports = require('a-mid');\n",
+    );
+    project.write_file(
+        "packages/c-hook/package.json",
+        r#"{ "name": "c-hook", "version": "1.0.0", "dependencies": { "b-bridge": "workspace:*" }, "scripts": { "postinstall": "node -e \"require('b-bridge')\"" } }"#,
+    );
+    let install = |extra: &[&str]| {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", "v2")
+            .env("LPM_WORKSPACE_CONCURRENCY", "4")
+            .args(["install", "--recursive"])
+            .args(extra)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install")
+    };
+    assert_install_succeeded(&install(&[]), "cold");
+    clear_installs(
+        &project,
+        &[
+            "node_modules",
+            "packages/a-mid/node_modules",
+            "packages/b-bridge/node_modules",
+            "packages/c-hook/node_modules",
+        ],
+    );
+    std::fs::remove_dir_all(project.store_dir()).unwrap();
+    // a-mid's own install takes a while, past b-bridge's.
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path(MockRegistry::tarball_path("leaf", "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(support::mock_registry::make_tarball_from_pkg_json(
+                    leaf, leaf_files,
+                ))
+                .insert_header("content-type", "application/octet-stream")
+                .set_delay(std::time::Duration::from_millis(1500)),
+        )
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+
+    assert_install_succeeded(
+        &install(&["--frozen-lockfile"]),
+        "c-hook's hook loads b-bridge, a-mid and leaf",
+    );
+}
+
+#[test]
+fn a_root_in_a_cycle_shims_the_bins_its_cycle_builds_after_deferring_them() {
+    let project = TempProject::empty(
+        r#"{ "name": "ws-root", "version": "1.0.0", "workspaces": ["packages/*"], "dependencies": { "a": "workspace:*", "b": "workspace:*" } }"#,
+    );
+    for (name, extra) in [
+        ("a", r#", "dependencies": { "ws-root": "workspace:*" }"#),
+        ("b", ""),
+    ] {
+        project.write_file(
+            &format!("packages/{name}/package.json"),
+            &format!(
+                r#"{{ "name": "{name}", "version": "1.0.0", "bin": {{ "{name}-cli": "bin/cli.js" }}, "scripts": {{ "postinstall": "{DELAYED_BIN}" }}{extra} }}"#
+            ),
+        );
+    }
+    let install = |extra: &[&str]| {
+        lpm(&project)
+            .env("LPM_STORE_VERSION", "v2")
+            .env("LPM_WORKSPACE_CONCURRENCY", "4")
+            .args(["install", "--recursive"])
+            .args(extra)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install")
+    };
+    for (context, extra) in [
+        ("cold", &[][..]),
+        ("frozen replay", &["--frozen-lockfile"][..]),
+    ] {
+        if extra.is_empty() {
+            clear_installs(&project, &[]);
+        } else {
+            clear_installs(
+                &project,
+                &[
+                    "node_modules",
+                    "packages/a/node_modules",
+                    "packages/b/node_modules",
+                    "packages/a/bin",
+                    "packages/b/bin",
+                ],
+            );
+        }
+        let output = install(extra);
+        assert_install_succeeded(&output, context);
+        for command in ["a-cli", "b-cli"] {
+            assert!(
+                member_bin_shim(&project, "", command)
+                    .symlink_metadata()
+                    .is_ok(),
+                "{context}: the root shims {command}"
+            );
+        }
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("cannot resolve bin target"),
+            "{context}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn installing_a_dependency_in_several_members_installs_a_target_another_target_links_once() {
     let mock = MockRegistry::start().await;

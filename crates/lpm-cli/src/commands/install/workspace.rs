@@ -1727,14 +1727,14 @@ impl DeferredMemberBins {
     }
 
     /// Put in place the shims the project's install left, if it linked
-    /// members: all of them, the members' bins built.
-    pub(super) fn link(&self) -> Result<(), LpmError> {
-        let Some(linked) = self
+    /// members, `missing` deciding whether a bin not built yet is reported.
+    /// The list stays, so a later pass can add the bins built since.
+    pub(super) fn link(&self, missing: lpm_linker::v2::MissingBinTarget) -> Result<(), LpmError> {
+        let linked = self
             .linked
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(linked) = linked.as_ref() else {
             return Ok(());
         };
         let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
@@ -1744,11 +1744,7 @@ impl DeferredMemberBins {
                 folder: &member.folder,
             })
             .collect();
-        link_member_bin_sources(
-            &self.project_dir,
-            &sources,
-            lpm_linker::v2::MissingBinTarget::Warn,
-        )
+        link_member_bin_sources(&self.project_dir, &sources, missing)
     }
 }
 

@@ -44,7 +44,7 @@ fn clear_bin_dir(project_dir: &Path) -> Result<(), LpmError> {
     if bin_dir.symlink_metadata().is_err() {
         return Ok(());
     }
-    if !recorded_member_shims(&bin_dir).is_empty() {
+    if is_real_dir(&bin_dir)? && !recorded_member_shims(&bin_dir).is_empty() {
         return reconcile_bin_dir(&bin_dir, &HashSet::new());
     }
     remove_node_modules_entry(&bin_dir, "stale bin directory")
@@ -58,6 +58,9 @@ fn recorded_member_shims(bin_dir: &Path) -> HashSet<String> {
     let Some(project_node_modules) = bin_dir.parent() else {
         return HashSet::new();
     };
+    if !is_real_dir(bin_dir).unwrap_or(false) {
+        return HashSet::new();
+    }
     let state_dir = project_node_modules.join(".lpm");
     if !is_real_dir(&state_dir).unwrap_or(false) {
         return HashSet::new();

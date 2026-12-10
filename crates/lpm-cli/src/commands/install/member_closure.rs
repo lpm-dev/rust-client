@@ -437,6 +437,11 @@ impl<'w> WorkspaceLinkGraph<'w> {
         // With optional dependencies left out, a required edge keeps the row
         // it reaches even when that row is optional; an optional row whose
         // slots aren't recorded then keeps every dependency (`promoted`).
+        // A peer the install placed at the importer's root, which it keeps
+        // although optional.
+        let ambient_peer = |row: &lpm_lockfile::LockedPackage| {
+            recorded.is_some_and(|recorded| recorded.ambient_peer_installs.contains(&row.name))
+        };
         let mut promoted_by_instance: HashMap<lpm_common::PackageInstanceId, bool> = HashMap::new();
         let mut pending: Vec<(&lpm_lockfile::LockedPackage, bool)> = Vec::new();
         let mut reach =
@@ -488,7 +493,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
                         next.optional && slots(next).is_none()
                     }
                     Some(None) => {
-                        if next.optional && !promoted {
+                        if next.optional && !promoted && !ambient_peer(next) {
                             continue;
                         }
                         next.optional && slots(next).is_none()
