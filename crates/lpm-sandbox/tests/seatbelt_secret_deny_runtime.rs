@@ -342,6 +342,51 @@ fn seatbelt_reads_a_workspace_folder_but_denies_its_secret_files_at_runtime() {
     }
 }
 
+/// A folder granted whole from its parent, as a `link:` to `.config` is,
+/// keeps what the catalog withholds by a path through the folder's own
+/// name: `.config/gcloud` inside it.
+#[test]
+fn seatbelt_denies_a_secret_named_through_a_granted_folders_own_name_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let tree = tempfile::tempdir().expect("tree tempdir");
+    let config = tree.path().join("ws/.config");
+    std::fs::create_dir_all(config.join("gcloud")).unwrap();
+    std::fs::write(
+        config.join("gcloud/application_default_credentials.json"),
+        "{\"refresh_token\":\"actually-secret\"}\n",
+    )
+    .unwrap();
+    std::fs::write(config.join("other.txt"), "plain\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![lpm_sandbox::WorkspaceReadDir {
+                dir: config.clone(),
+                excluded: Vec::new(),
+                names_checked_below: tree.path().join("ws"),
+            }],
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &config.join("other.txt"));
+    assert_eq!(
+        code,
+        0,
+        "the folder's other files are readable: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(stdout, b"plain\n");
+
+    let (code, stdout, _stderr) = cat_through_sandbox_with(
+        spec(),
+        &config.join("gcloud/application_default_credentials.json"),
+    );
+    assert_ne!(code, 0, ".config/gcloud inside the folder must be denied");
+    assert!(stdout.is_empty(), "no credential bytes leak past the deny");
+}
+
 /// A linked workspace root doesn't open the projects nested in it that the
 /// script doesn't read, nor their secret files.
 #[test]

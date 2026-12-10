@@ -17,7 +17,7 @@
 
 use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
 use crate::workspace_folders::{
-    BUILD_CACHE_NAMES, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
+    BUILD_CACHE_NAMES, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders, folded,
 };
 use crate::{SandboxError, SandboxSpec};
 use std::path::{Path, PathBuf};
@@ -424,7 +424,7 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
 /// nested project it withholds, that the profile can't spell isn't granted.
 fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
     let resolved = WorkspaceFolders::of(spec);
-    let mut levels: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
+    let mut levels: Vec<(Vec<&str>, Vec<&str>, Vec<String>)> = Vec::new();
     let mut holders: Vec<&Path> = Vec::new();
     for folder in &resolved.folders {
         let Some(text) = spelled_path(folder) else {
@@ -451,13 +451,18 @@ fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
         }
         levels[level].0.push(text);
         levels[level].1.extend(excluded);
+        if let Some(below) = resolved.names_checked_below.get(folder) {
+            levels[level]
+                .2
+                .extend(spanning_withheld_rule(text, folder, below));
+        }
     }
     if levels.is_empty() {
         return;
     }
     let shape = withheld_shape();
     let mut pattern = String::new();
-    for (folders, excluded) in &mut levels {
+    for (folders, excluded, spanning) in &mut levels {
         // Sorted by bytes, the paths that share a prefix are neighbours.
         folders.sort_unstable();
         for chunk in regex_path_chunks(folders) {
@@ -488,8 +493,83 @@ fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
             push_regex_filter(out, &pattern);
             out.push_str(")\n");
         }
+        for rule in spanning.iter() {
+            out.push_str("(deny file-read* ");
+            push_regex_filter(out, rule);
+            out.push_str(")\n");
+        }
     }
     out.push('\n');
+}
+
+/// A regex for what the folder spelled `text` at `folder` withholds by a
+/// name its own path begins, judged from its ancestor `names_checked_below`
+/// as the walk judges it: a catalog path of two or more parts whose first
+/// parts end the folder's path (`gcloud` inside a granted `.config`). The
+/// withheld shape is matched below the folder alone, so these get a rule
+/// of their own; `None` when there are none.
+fn spanning_withheld_rule(text: &str, folder: &Path, names_checked_below: &Path) -> Option<String> {
+    let own: Vec<&std::ffi::OsStr> = folder
+        .strip_prefix(names_checked_below)
+        .ok()?
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let rest_of = |catalog_path: &'static str| {
+        let parts: Vec<&str> = catalog_path.split('/').collect();
+        (0..own.len()).find_map(|start| {
+            let tail = &own[start..];
+            let starts_inside = parts.len() > tail.len()
+                && tail
+                    .iter()
+                    .zip(&parts)
+                    .all(|(name, part)| folded(name).eq_ignore_ascii_case(part.as_bytes()));
+            starts_inside.then(|| parts[tail.len()..].join("/"))
+        })
+    };
+    let directories: Vec<String> = SECRET_SUBPATH_DIRS
+        .iter()
+        .filter_map(|path| rest_of(path))
+        .collect();
+    let files: Vec<String> = SECRET_LITERAL_PATHS
+        .iter()
+        .filter(|path| path.contains('/'))
+        .filter_map(|path| rest_of(path))
+        .collect();
+    if directories.is_empty() && files.is_empty() {
+        return None;
+    }
+    let mut rule = String::from("^");
+    push_regex_escaped_str(&mut rule, text);
+    rule.push_str("/(");
+    if !directories.is_empty() {
+        rule.push('(');
+        push_folded_alternatives(
+            &mut rule,
+            directories
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .iter(),
+        );
+        rule.push_str(")(/.*)?");
+    }
+    if !files.is_empty() {
+        if !directories.is_empty() {
+            rule.push('|');
+        }
+        rule.push('(');
+        push_folded_alternatives(
+            &mut rule,
+            files.iter().map(String::as_str).collect::<Vec<_>>().iter(),
+        );
+        rule.push(')');
+    }
+    rule.push_str(")$");
+    Some(rule)
 }
 
 /// `path` as text the profile can hold, or `None`.
@@ -1279,6 +1359,28 @@ mod tests {
         regex_escape_literal_path(path.to_str().unwrap())
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
+    }
+
+    #[test]
+    fn a_folder_granted_from_its_parent_is_denied_what_a_path_through_its_own_name_withholds() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().canonicalize().unwrap();
+        let config = ws.join(".config");
+        std::fs::create_dir_all(&config).unwrap();
+        let rule_end = "[gG][cC][lL][oO][uU][dD])(/.*)?)$";
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: config.clone(),
+            excluded: Vec::new(),
+            names_checked_below: ws,
+        }];
+
+        let from_parent = render_profile(&spec, false).unwrap();
+        spec.workspace_read_dirs[0].names_checked_below = config;
+        let from_itself = render_profile(&spec, false).unwrap();
+
+        assert!(from_parent.contains(rule_end), "{from_parent}");
+        assert!(!from_itself.contains(rule_end), "{from_itself}");
     }
 
     #[test]
