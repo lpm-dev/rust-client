@@ -458,8 +458,11 @@ async fn run_selected_workspace_install(
         // The scripted targets a deferring root links still hold up what
         // waits on the root: a replay starts them first all the same.
         let awaited_scripts = waits_for_scripts.clone();
+        // A target's links leave out the projects placed after it in its own
+        // cycle, so a scripted one there counts for the root as well.
         let root_deferring_member_bins = root_target_index.filter(|&index| {
-            waits_for_scripts[index] && root_defers_member_bins(&targets[index])
+            root_defers_member_bins(&targets[index])
+                && (waits_for_scripts[index] || cycle_has_other_scripted_target(&targets, index))
         });
         if let Some(index) = root_deferring_member_bins {
             waits_for_scripts[index] = false;
@@ -691,7 +694,7 @@ async fn run_selected_workspace_install(
             )> = None;
             let mut deferred_root_member_bins = None::<super::workspace::DeferredMemberBins>;
             // The deferring root's cycle had projects left when its shims went
-            // in: their bins get linked once everything has installed.
+            // in: their bins get linked as each of them finishes.
             let mut relink_root_member_bins = false;
             let mut first_error: Option<LpmError> = None;
             // A member whose Pool attribution is unconfirmed finished: the
@@ -751,7 +754,8 @@ async fn run_selected_workspace_install(
                             Arc::clone(&install_records_withheld),
                         );
                         if root_deferring_member_bins == Some(index)
-                            && !plan.schedule_after.iter().all(|dep| finished[*dep])
+                            && (!cycles.links_finished(&plan)
+                                || cycles.cycle_has_others_unfinished(index))
                         {
                             let member_bins = super::workspace::DeferredMemberBins::new(&plan.path);
                             recursive_target =
@@ -795,6 +799,7 @@ async fn run_selected_workspace_install(
                 let Some(joined) = in_flight.join_next().await else {
                     break;
                 };
+                let mut joined_finished = None;
                 match joined {
                     (index, Ok(result)) => {
                         done[index] = true;
@@ -803,6 +808,7 @@ async fn run_selected_workspace_install(
                         {
                             finished[index] = true;
                             cycles.finish(index);
+                            joined_finished = Some(index);
                         }
                         completion.merge(result.completion);
                         if let Some(refreshed) = result.refreshed_workspace {
@@ -860,6 +866,27 @@ async fn run_selected_workspace_install(
                             cycles.finish(root);
                         }
                         Err(error) => first_error = Some(error),
+                    }
+                } else if first_error.is_none()
+                    && relink_root_member_bins
+                    && let (Some(root), Some(member_bins), Some(index)) = (
+                        root_deferring_member_bins,
+                        &deferred_root_member_bins,
+                        joined_finished,
+                    )
+                    && cycles.same_cycle(index, root)
+                {
+                    // A project of the root's cycle finished after the root's
+                    // shims went in: shim the bins its scripts built before
+                    // the targets waiting on that cycle start.
+                    relink_root_member_bins = cycles.cycle_has_others_unfinished(root);
+                    let missing = if relink_root_member_bins {
+                        lpm_linker::v2::MissingBinTarget::Skip
+                    } else {
+                        lpm_linker::v2::MissingBinTarget::Warn
+                    };
+                    if let Err(error) = member_bins.link(missing) {
+                        first_error = Some(error);
                     }
                 }
             }
@@ -1723,6 +1750,16 @@ fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> 
         .collect()
 }
 
+/// Whether the cycle of `targets[index]` holds a scripted target besides it.
+fn cycle_has_other_scripted_target(targets: &[WorkspaceInstallTarget], index: usize) -> bool {
+    let cycle_start = targets[index].cycle_start;
+    targets[cycle_start..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, target)| target.cycle_start == cycle_start)
+        .any(|(offset, target)| cycle_start + offset != index && target.lifecycle.has_scripts())
+}
+
 /// The workspace's cycles (a project outside one is its own), for knowing
 /// when everything a target links has installed, at any depth: a target
 /// that doesn't wait for scripts may finish before what it links does, so
@@ -1805,6 +1842,12 @@ impl TargetCycles {
     #[inline]
     fn earlier_in_cycle_finished(&self, target: usize) -> bool {
         self.finished_through[self.cycle_of[target]] >= target
+    }
+
+    /// Whether `a` and `b` are in one cycle.
+    #[inline]
+    fn same_cycle(&self, a: usize, b: usize) -> bool {
+        self.cycle_of[a] == self.cycle_of[b]
     }
 
     /// Whether `target`'s cycle holds an unfinished target besides it.

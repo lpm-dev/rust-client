@@ -1208,3 +1208,182 @@ fn a_declared_name_holds_only_against_another_member() {
         "a link: declaration of the member's publish directory"
     );
 }
+
+#[test]
+fn a_member_an_ambient_peer_instance_reaches_counts_with_optional_dependencies_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |relative: &str, contents: &str| {
+        let path = dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"ws-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"host-pkg":"1.0.0","side-pkg":"1.0.0"}}"#,
+    );
+    write(
+        "packages/member-a/package.json",
+        r#"{"name":"peer-pkg","version":"1.0.0"}"#,
+    );
+    write(
+        "packages/other-member/package.json",
+        r#"{"name":"other","version":"1.0.0"}"#,
+    );
+    // A standalone lockfile records the ambient peer installs at its top
+    // level. `host-pkg` reaches the ambient `peer-pkg` (the folder of
+    // `member-a`, an optional peer of `peer-consumer`); `side-pkg` reaches
+    // another, optional `peer-pkg` instance that the root doesn't link, and
+    // through it `other-member`.
+    let integrity = "sha512-P89FTDdrP04LGOE936XHhRWAWOFZT3NozKKk1byTY3bLEE4RwcJxRXbix144Uk+4osg9f6DONY5kuZnAHaQ3mg==";
+    let fingerprint = format!("sha256-{}", "0".repeat(64));
+    let id = |digit: char| digit.to_string().repeat(64);
+    let source_id = |source: &str| lpm_lockfile::Source::parse(source).unwrap().source_id();
+    write(
+        "lpm.lock",
+        &format!(
+            r#"ambient-peer-installs = ["peer-pkg"]
+
+[metadata]
+lockfile-version = 14
+resolved-with = "greedy-fusion"
+
+[importers."."]
+auto-install-peers = true
+
+[importers.".".dependencies]
+host-pkg = "1.0.0"
+side-pkg = "1.0.0"
+
+[[packages]]
+instance-id = "{host}"
+name = "host-pkg"
+version = "1.0.0"
+source = "registry+https://registry.npmjs.org"
+integrity = "{integrity}"
+dependencies = ["peer-consumer@1.0.0", "peer-pkg@{member_a_source}"]
+
+[packages.dependency-targets]
+peer-consumer = "{consumer}"
+peer-pkg = "{ambient}"
+
+[[packages]]
+instance-id = "{other}"
+name = "other"
+version = "1.0.0"
+source = "directory+packages/other-member"
+manifest-fingerprint = "{fingerprint}"
+
+[[packages]]
+instance-id = "{consumer}"
+name = "peer-consumer"
+version = "1.0.0"
+source = "registry+https://registry.npmjs.org"
+integrity = "{integrity}"
+
+[[packages.peer-edges]]
+local-name = "peer-pkg"
+target-name = "peer-pkg"
+target-version = "1.0.0"
+target-wrapper-id = "{member_a_source}"
+optional = true
+
+[packages.peer-targets]
+peer-pkg = "{ambient}"
+
+[[packages]]
+instance-id = "{ambient}"
+name = "peer-pkg"
+version = "1.0.0"
+source = "directory+packages/member-a"
+manifest-fingerprint = "{fingerprint}"
+optional = true
+
+[[packages]]
+instance-id = "{unlinked}"
+name = "peer-pkg"
+version = "2.0.0"
+source = "registry+https://registry.npmjs.org"
+integrity = "{integrity}"
+dependencies = ["other@{other_member_source}"]
+optional = true
+
+[packages.dependency-targets]
+other = "{other}"
+
+[[packages]]
+instance-id = "{side}"
+name = "side-pkg"
+version = "1.0.0"
+source = "registry+https://registry.npmjs.org"
+integrity = "{integrity}"
+dependencies = ["peer-pkg@2.0.0"]
+
+[packages.dependency-targets]
+peer-pkg = "{unlinked}"
+
+[root-resolutions.host-pkg]
+instance-id = "{host}"
+package = "host-pkg"
+version = "1.0.0"
+source = "registry+https://registry.npmjs.org"
+
+[root-resolutions.side-pkg]
+instance-id = "{side}"
+package = "side-pkg"
+version = "1.0.0"
+source = "registry+https://registry.npmjs.org"
+
+[root-resolutions.peer-pkg]
+instance-id = "{ambient}"
+package = "peer-pkg"
+version = "1.0.0"
+source = "directory+packages/member-a"
+"#,
+            host = id('1'),
+            ambient = id('2'),
+            side = id('3'),
+            unlinked = id('4'),
+            other = id('5'),
+            consumer = id('6'),
+            member_a_source = source_id("directory+packages/member-a"),
+            other_member_source = source_id("directory+packages/other-member"),
+        ),
+    );
+    let lockfile =
+        lpm_lockfile::Lockfile::read_shared(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("the lockfile parses");
+    assert!(!lockfile.has_workspace_projections());
+    let workspace = Arc::new(
+        lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .unwrap(),
+    );
+    let linked = |omit_policy: InstallOmitPolicy| {
+        let mut graph = member_closure::WorkspaceLinkGraph::new(&workspace, omit_policy).unwrap();
+        let links = graph.links(0).to_vec();
+        links
+            .iter()
+            .map(|&project| {
+                graph
+                    .path(project)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        linked(InstallOmitPolicy::default()),
+        ["member-a", "other-member"]
+    );
+    assert_eq!(
+        linked(InstallOmitPolicy {
+            optional: true,
+            ..InstallOmitPolicy::default()
+        }),
+        ["member-a"],
+        "the root links the ambient peer although optional, and not the other instance of its name"
+    );
+}

@@ -283,6 +283,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
                     union.importers.get("."),
                     &context(),
                     &union.root_resolutions,
+                    &union.ambient_peer_installs,
                     union.packages.iter(),
                 );
                 if !reached.is_empty() {
@@ -324,6 +325,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 Some(snapshot),
                 &context,
                 &snapshot.root_resolutions,
+                &snapshot.ambient_peer_installs,
                 snapshot
                     .locked_packages
                     .iter()
@@ -354,6 +356,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
         recorded: Option<&'l lpm_lockfile::ImporterSnapshot>,
         context: &RecordedLockfile<'_>,
         root_resolutions: &lpm_lockfile::RootResolutions,
+        ambient_peer_installs: &[String],
         rows: impl Iterator<Item = &'l lpm_lockfile::LockedPackage>,
     ) -> Vec<usize> {
         let package = self.package(id);
@@ -438,9 +441,24 @@ impl<'w> WorkspaceLinkGraph<'w> {
         // it reaches even when that row is optional; an optional row whose
         // slots aren't recorded then keeps every dependency (`promoted`).
         // A peer the install placed at the importer's root, which it keeps
-        // although optional.
+        // although optional: the instance the root links under a name the
+        // manifest doesn't declare.
+        let ambient_instances: HashSet<lpm_common::PackageInstanceId> = if omit.optional {
+            ambient_peer_installs
+                .iter()
+                .filter(|name| {
+                    !package.dependencies.contains_key(name.as_str())
+                        && !package.optional_dependencies.contains_key(name.as_str())
+                        && !package.dev_dependencies.contains_key(name.as_str())
+                })
+                .filter_map(|name| root_resolutions.get(name)?.instance_id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let ambient_peer = |row: &lpm_lockfile::LockedPackage| {
-            recorded.is_some_and(|recorded| recorded.ambient_peer_installs.contains(&row.name))
+            row.instance_id
+                .is_some_and(|instance| ambient_instances.contains(&instance))
         };
         let mut promoted_by_instance: HashMap<lpm_common::PackageInstanceId, bool> = HashMap::new();
         let mut pending: Vec<(&lpm_lockfile::LockedPackage, bool)> = Vec::new();

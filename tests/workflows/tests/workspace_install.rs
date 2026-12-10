@@ -11485,35 +11485,38 @@ fn a_root_in_a_cycle_shims_the_bins_its_cycle_builds_after_deferring_them() {
             ),
         );
     }
-    let install = |extra: &[&str]| {
+    let install = |concurrency: &str, extra: &[&str]| {
         lpm(&project)
             .env("LPM_STORE_VERSION", "v2")
-            .env("LPM_WORKSPACE_CONCURRENCY", "4")
+            .env("LPM_WORKSPACE_CONCURRENCY", concurrency)
             .args(["install", "--recursive"])
             .args(extra)
             .args(INSTALL_FLAGS)
             .output()
             .expect("run install")
     };
-    for (context, extra) in [
-        ("cold", &[][..]),
-        ("frozen replay", &["--frozen-lockfile"][..]),
+    // At one target at a time, `b` finishes before the root starts: the root
+    // still defers, for `a` of its own cycle.
+    for (context, concurrency, extra) in [
+        ("cold", "4", &[][..]),
+        ("frozen replay", "4", &["--frozen-lockfile"][..]),
+        (
+            "frozen replay one at a time",
+            "1",
+            &["--frozen-lockfile"][..],
+        ),
     ] {
-        if extra.is_empty() {
-            clear_installs(&project, &[]);
-        } else {
-            clear_installs(
-                &project,
-                &[
-                    "node_modules",
-                    "packages/a/node_modules",
-                    "packages/b/node_modules",
-                    "packages/a/bin",
-                    "packages/b/bin",
-                ],
-            );
-        }
-        let output = install(extra);
+        clear_installs(
+            &project,
+            &[
+                "node_modules",
+                "packages/a/node_modules",
+                "packages/b/node_modules",
+                "packages/a/bin",
+                "packages/b/bin",
+            ],
+        );
+        let output = install(concurrency, extra);
         assert_install_succeeded(&output, context);
         for command in ["a-cli", "b-cli"] {
             assert!(
@@ -11528,6 +11531,104 @@ fn a_root_in_a_cycle_shims_the_bins_its_cycle_builds_after_deferring_them() {
             "{context}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+#[test]
+fn a_root_shims_the_bin_a_scripted_project_later_in_its_own_cycle_builds() {
+    let project = TempProject::empty(
+        r#"{ "name": "ws-root", "version": "1.0.0", "workspaces": ["packages/*"], "dependencies": { "a": "workspace:*" } }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        &format!(
+            r#"{{ "name": "a", "version": "1.0.0", "bin": {{ "a-cli": "bin/cli.js" }}, "scripts": {{ "postinstall": "{DELAYED_BIN}" }}, "dependencies": {{ "ws-root": "workspace:*" }} }}"#
+        ),
+    );
+    for (context, concurrency, extra) in [
+        ("cold", "4", &[][..]),
+        ("frozen replay", "4", &["--frozen-lockfile"][..]),
+        ("cold one at a time", "1", &[][..]),
+        (
+            "frozen replay one at a time",
+            "1",
+            &["--frozen-lockfile"][..],
+        ),
+    ] {
+        let mut cleared = vec!["node_modules", "packages/a/node_modules", "packages/a/bin"];
+        if extra.is_empty() {
+            cleared.push("lpm.lock");
+        }
+        clear_installs(&project, &cleared);
+        let output = lpm(&project)
+            .env("LPM_STORE_VERSION", "v2")
+            .env("LPM_WORKSPACE_CONCURRENCY", concurrency)
+            .args(["install", "--recursive"])
+            .args(extra)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, context);
+        assert!(
+            member_bin_shim(&project, "", "a-cli")
+                .symlink_metadata()
+                .is_ok(),
+            "{context}: the root shims a-cli"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("cannot resolve bin target"),
+            "{context}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_hook_of_a_project_linking_a_deferring_root_finds_the_bins_its_cycle_built() {
+    let project = TempProject::empty(
+        r#"{ "name": "ws-root", "version": "1.0.0", "workspaces": ["packages/*"], "dependencies": { "a": "workspace:*", "b": "workspace:*" } }"#,
+    );
+    for (name, extra) in [
+        ("a", r#", "dependencies": { "ws-root": "workspace:*" }"#),
+        ("b", ""),
+    ] {
+        project.write_file(
+            &format!("packages/{name}/package.json"),
+            &format!(
+                r#"{{ "name": "{name}", "version": "1.0.0", "bin": {{ "{name}-cli": "bin/cli.js" }}, "scripts": {{ "postinstall": "{DELAYED_BIN}" }}{extra} }}"#
+            ),
+        );
+    }
+    project.write_file(
+        "packages/consumer/package.json",
+        r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "ws-root": "workspace:*" }, "scripts": { "postinstall": "a-cli && b-cli" } }"#,
+    );
+    let install = |extra: &[&str]| {
+        lpm(&project)
+            .env("LPM_STORE_VERSION", "v2")
+            .env("LPM_WORKSPACE_CONCURRENCY", "4")
+            .args(["install", "--recursive"])
+            .args(extra)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install")
+    };
+    for (context, extra) in [
+        ("cold", &[][..]),
+        ("frozen replay", &["--frozen-lockfile"][..]),
+    ] {
+        clear_installs(
+            &project,
+            &[
+                "node_modules",
+                "packages/a/node_modules",
+                "packages/b/node_modules",
+                "packages/consumer/node_modules",
+                "packages/a/bin",
+                "packages/b/bin",
+            ],
+        );
+        assert_install_succeeded(&install(extra), context);
     }
 }
 
