@@ -1,0 +1,10 @@
+---
+source: tests/workflows/tests/link_protocol.rs
+expression: "json[\"withheld_links\"]"
+---
+[
+  {
+    "folder": "[FOLDER]",
+    "reason": "not declared by the project"
+  }
+]

@@ -967,6 +967,52 @@ async fn an_approved_script_reads_only_the_link_folders_the_project_declares_and
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_names_the_linked_folders_scripts_cannot_read_only_when_they_run() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "foo": "file:./vendor/foo" } }"#,
+        );
+        project.write_file(
+            "vendor/foo/package.json",
+            r#"{ "name": "foo", "version": "1.0.0", "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('built', '')\"" }, "dependencies": { "gen": "link:../gen" } }"#,
+        );
+        project.write_file(
+            "vendor/gen/package.json",
+            r#"{ "name": "gen", "version": "1.0.0" }"#,
+        );
+        assert_succeeded(
+            &install(&project, &mock, "", store_version, &[]),
+            store_version,
+        );
+        approve(&project, "", store_version, "foo");
+
+        let output = rebuild(&project, store_version, &["--json"]);
+        assert_succeeded(&output, &format!("{store_version}: rebuild --json"));
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("can't read the linked folder"),
+            "{store_version}: JSON output carries no human line\n{}",
+            printed(&output)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{store_version}: {error}\n{}", printed(&output)));
+        insta::assert_json_snapshot!("rebuild_json_withheld_links", json["withheld_links"], {
+            "[].folder" => "[FOLDER]",
+        });
+
+        // The package is built, so a rebuild runs no script and says nothing.
+        let output = rebuild(&project, store_version, &[]);
+        assert_succeeded(&output, &format!("{store_version}: rebuild again"));
+        assert!(
+            !printed(&output).contains("can't read the linked folder"),
+            "{store_version}: no script ran\n{}",
+            printed(&output)
+        );
+    }
+}
+
 /// Copies `from` into `to`, files and directories, keeping what `to` holds.
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -1408,6 +1454,38 @@ async fn an_older_lockfile_whose_link_row_reaches_a_copy_replays_with_a_repair_h
                 "{step}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn store_v1_refuses_a_required_missing_link_inside_a_copy_fresh_and_replayed_alike() {
+    let mock = MockRegistry::start().await;
+    let refused = |output: &Output, context: &str| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && stderr.contains(
+                    "store v1 links a folder's files, so it can't link `link:` dependency 'gen'"
+                ),
+            "{context}: store v1 needs the folder's files\nstderr: {stderr}"
+        );
+    };
+    let project = TempProject::empty(
+        r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "foo": "file:./vendor/foo" } }"#,
+    );
+    project.write_file(
+        "vendor/foo/package.json",
+        r#"{ "name": "foo", "version": "1.0.0", "dependencies": { "gen": "link:../generated" } }"#,
+    );
+    refused(&install(&project, &mock, "", "v1", &[]), "fresh");
+
+    assert_succeeded(&install(&project, &mock, "", "v2", &[]), "v2");
+    for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+        remove_install_state(&project, "");
+        refused(
+            &install(&project, &mock, "", "v1", args),
+            &format!("replay with {args:?}"),
+        );
     }
 }
 

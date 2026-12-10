@@ -4670,3 +4670,213 @@ fn replay_refuses_a_copy_row_a_lockfile_hangs_on_a_declared_copy_beside_a_link()
         "a copy whose manifest doesn't name helper vouches for no helper row"
     );
 }
+
+/// A row of [`lockfile_of_rows`]: a folder at `path` holding `manifest`,
+/// recorded as a link or a copy, with edges to the rows named `edges`, a
+/// root of the project when `root`.
+struct FixtureRow<'a> {
+    name: &'a str,
+    link: bool,
+    path: &'a str,
+    manifest: &'a str,
+    edges: &'a [&'a str],
+    root: bool,
+}
+
+/// Writes the folders of `rows` below `root` and a lockfile that an LPM CLI
+/// which copied `link:` folders could have written for them, every row with
+/// its folder's full manifest fingerprint.
+fn lockfile_of_rows(root: &Path, rows: &[FixtureRow<'_>]) {
+    for row in rows {
+        let dir = root.join(row.path);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), row.manifest).unwrap();
+    }
+    let mut built = Vec::new();
+    for row in rows {
+        let dir = root.join(row.path);
+        let mut locked = if row.link {
+            locked_link_package(row.name, "1.0.0", row.path, None)
+        } else {
+            locked_directory_package(row.name, "1.0.0", row.path)
+        };
+        locked.manifest_fingerprint =
+            Some(read_local_manifest_semantics(&dir).unwrap().fingerprint);
+        locked.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            row.name,
+            "1.0.0",
+            locked.source.as_deref().unwrap(),
+            &format!("root/{}", row.path),
+        ));
+        built.push(locked);
+    }
+    let slots: HashMap<String, (String, lpm_common::PackageInstanceId)> = built
+        .iter()
+        .map(|row| {
+            (
+                row.name.clone(),
+                (
+                    format!(
+                        "{}@{}",
+                        row.name,
+                        row.source_kind().unwrap().unwrap().source_id()
+                    ),
+                    row.instance_id.unwrap(),
+                ),
+            )
+        })
+        .collect();
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    for (row, mut locked) in rows.iter().zip(built) {
+        for edge in row.edges {
+            let (slot, target) = &slots[*edge];
+            locked.dependencies.push(slot.clone());
+            locked
+                .dependency_targets
+                .insert((*edge).to_string(), *target);
+        }
+        if row.root {
+            lockfile.root_resolutions.insert(
+                locked.name.clone(),
+                lpm_lockfile::LockedRootResolution {
+                    instance_id: locked.instance_id,
+                    package: locked.name.clone(),
+                    version: locked.version.clone(),
+                    source: locked.source.clone(),
+                },
+            );
+        }
+        lockfile.add_package(locked);
+    }
+    lockfile.write_to_file(&root.join("lpm.lock")).unwrap();
+}
+
+fn replay_rows(root: &Path, deps: &[(&str, &str)]) -> Option<LockfileFastPath> {
+    let deps: HashMap<String, String> = deps
+        .iter()
+        .map(|(name, spec)| (name.to_string(), spec.to_string()))
+        .collect();
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+    try_lockfile_fast_path(
+        &root.join("lpm.lock"),
+        &deps,
+        &[],
+        None,
+        &client,
+        &gate_stats,
+        false,
+    )
+}
+
+#[test]
+fn replay_of_a_link_row_that_reaches_another_link_leaves_the_link_bare_and_reports_it() {
+    let tool_reaching = |edge: &str| {
+        format!(r#"{{ "name": "tool", "version": "1.0.0", "dependencies": {{ "{edge}" }} }}"#)
+    };
+    let link_to_inner = tool_reaching(r#"inner": "link:../inner"#);
+    let file_to_helper = tool_reaching(r#"helper": "file:../helper"#);
+    let inner = r#"{ "name": "inner", "version": "1.0.0" }"#;
+    let chains: [&[FixtureRow<'_>]; 2] = [
+        &[
+            FixtureRow {
+                name: "tool",
+                link: true,
+                path: "tool",
+                manifest: &link_to_inner,
+                edges: &["inner"],
+                root: true,
+            },
+            FixtureRow {
+                name: "inner",
+                link: true,
+                path: "inner",
+                manifest: inner,
+                edges: &[],
+                root: false,
+            },
+        ],
+        &[
+            FixtureRow {
+                name: "tool",
+                link: true,
+                path: "tool",
+                manifest: &file_to_helper,
+                edges: &["helper"],
+                root: true,
+            },
+            FixtureRow {
+                name: "helper",
+                link: false,
+                path: "helper",
+                manifest: r#"{ "name": "helper", "version": "1.0.0", "dependencies": { "inner": "link:../inner" } }"#,
+                edges: &["inner"],
+                root: false,
+            },
+            FixtureRow {
+                name: "inner",
+                link: true,
+                path: "inner",
+                manifest: inner,
+                edges: &[],
+                root: false,
+            },
+        ],
+    ];
+    for rows in chains {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        lockfile_of_rows(&root, rows);
+
+        let fast = replay_rows(&root, &[("tool", "link:./tool")])
+            .expect("what only the link row reaches is the folder's own to install");
+
+        assert_eq!(fast.linked_member_copies.links, ["tool"]);
+        let names: Vec<&str> = fast
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect();
+        assert_eq!(names, ["tool"], "{} rows", rows.len());
+    }
+}
+
+#[test]
+fn replay_refuses_a_link_row_a_lockfile_hangs_on_a_declared_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    lockfile_of_rows(
+        &root,
+        &[
+            FixtureRow {
+                name: "tool",
+                link: true,
+                path: "tool",
+                manifest: r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "inner": "link:../inner" } }"#,
+                edges: &["inner"],
+                root: true,
+            },
+            FixtureRow {
+                name: "copy",
+                link: false,
+                path: "copy",
+                manifest: r#"{ "name": "copy", "version": "1.0.0" }"#,
+                edges: &["inner"],
+                root: true,
+            },
+            FixtureRow {
+                name: "inner",
+                link: true,
+                path: "inner",
+                manifest: r#"{ "name": "inner", "version": "1.0.0" }"#,
+                edges: &[],
+                root: false,
+            },
+        ],
+    );
+
+    assert!(
+        replay_rows(&root, &[("tool", "link:./tool"), ("copy", "file:./copy")]).is_none(),
+        "a copy whose manifest doesn't name inner vouches for no inner row"
+    );
+}

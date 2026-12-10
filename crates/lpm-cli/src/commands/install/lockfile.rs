@@ -3336,6 +3336,23 @@ pub(super) fn leave_linked_members_bare(
     );
     copies.members.sort_unstable();
     copies.members.dedup();
+    // A link only another link's edges reached goes with them: the project
+    // links no such folder, so it records no copy of one.
+    let kept_links: HashSet<&str> = packages
+        .iter()
+        .zip(&kept)
+        .filter(|(package, kept)| **kept && package.is_link_source())
+        .map(|(package, _)| package.name.as_str())
+        .collect();
+    copies
+        .links
+        .retain(|name| kept_links.contains(name.as_str()));
+    copies
+        .links_locked_without_manifest
+        .retain(|name| kept_links.contains(name.as_str()));
+    copies
+        .links_with_dependencies
+        .retain(|(name, _)| kept_links.contains(name.as_str()));
     retain_packages(packages, &kept);
     copies
 }
@@ -4019,10 +4036,10 @@ fn rows_link_rows_reach(
     packages: &[&lpm_lockfile::LockedPackage],
 ) -> HashSet<lpm_common::PackageInstanceId> {
     let is_link = |package: &lpm_lockfile::LockedPackage| {
-        matches!(
-            package.source_kind(),
-            Some(Ok(lpm_lockfile::Source::Link { .. }))
-        )
+        package
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("link+"))
     };
     let targets = |package: &lpm_lockfile::LockedPackage| {
         package
@@ -4049,7 +4066,9 @@ fn rows_link_rows_reach(
         let Some(package) = by_instance.get(&instance) else {
             continue;
         };
-        if is_link(package) || !reached.insert(instance) {
+        // A link row reached so is the folder's own too; its own edges are
+        // its folder's.
+        if !reached.insert(instance) || is_link(package) {
             continue;
         }
         queue.extend(targets(package));
@@ -5032,11 +5051,13 @@ fn try_lockfile_fast_path_from_rows(
     } else {
         LinkedFolderCopies::default()
     };
-    if let Some(kept) = packages.iter().find(|package| {
-        package
-            .instance_id
-            .is_some_and(|instance| refused_unless_left_out.contains(&instance))
-    }) {
+    if !refused_unless_left_out.is_empty()
+        && let Some(kept) = packages.iter().find(|package| {
+            package
+                .instance_id
+                .is_some_and(|instance| refused_unless_left_out.contains(&instance))
+        })
+    {
         warn_unsafe_replay_source(&kept.name, &kept.version, &kept.source);
         return None;
     }

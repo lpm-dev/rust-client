@@ -218,23 +218,35 @@ async fn a_member_reached_through_a_copy_is_the_instance_the_project_links() {
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
         let project = workspace(MEMBER_EDGES[0], r#", "@fixture/lib": "workspace:*""#);
-        // An object, which only one loaded module can be.
-        project.write_file(
-            "packages/lib/index.js",
-            "module.exports = { tag: 'lib' };\n",
-        );
+        project.write_file("packages/lib/index.js", LIB_SAYING_WHERE);
         let output = install(&project, &mock, "packages/app", store_version, &[]);
         assert_succeeded(&output, store_version);
-        assert_eq!(
-            node_eval(
-                &project,
-                "packages/app",
-                "process.stdout.write(String(require('copied').lib === require('@fixture/lib')))",
-            ),
-            "true",
-            "{store_version}: the copy's lib is app's lib"
+        let (same, place) = lib_seen_from_app_and_copy(&project);
+        assert!(same, "{store_version}: the copy's lib is app's lib");
+        assert!(
+            place.starts_with(project.path().join("packages/lib").canonicalize().unwrap()),
+            "{store_version}: lib is linked to its folder: {}",
+            place.display()
         );
     }
+}
+
+/// lib's `index.js` as an object, which only one loaded module can be,
+/// saying where it was loaded from.
+const LIB_SAYING_WHERE: &str =
+    "module.exports = { where: __dirname, toString() { return 'lib'; } };\n";
+
+/// Whether app and the folder it copies load one lib, and where it lives.
+fn lib_seen_from_app_and_copy(project: &TempProject) -> (bool, std::path::PathBuf) {
+    let seen = node_eval(
+        project,
+        "packages/app",
+        "const lib = require('@fixture/lib'); const reached = require('copied').lib; \
+         process.stdout.write(JSON.stringify([lib === reached, lib.where, reached.where]))",
+    );
+    let (same, from_app, from_copy): (bool, String, String) = serde_json::from_str(&seen).unwrap();
+    assert_eq!(from_app, from_copy, "{seen}");
+    (same, std::path::PathBuf::from(from_app))
 }
 
 /// A workspace whose app declares the folder `packages/app/copied` in
@@ -475,20 +487,24 @@ async fn a_copy_reaching_a_member_the_project_injects_installs_and_replays() {
                     );
                     project
                 };
+                project.write_file("packages/lib/index.js", LIB_SAYING_WHERE);
                 for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
                     let step = format!("{store_version}, {}, {injection}, {args:?}", edge.spec);
                     remove_install_state(&project, "packages/app");
                     let output = install(&project, &mock, "packages/app", store_version, args);
                     assert_succeeded(&output, &step);
                     assert_eq!(copied_text(&project), "copied+lib", "{step}");
-                    assert_eq!(
-                        node_eval(
-                            &project,
-                            "packages/app",
-                            "process.stdout.write(String(require('copied').lib === require('@fixture/lib')))"
-                        ),
-                        "true",
+                    let (same, place) = lib_seen_from_app_and_copy(&project);
+                    assert!(
+                        same,
                         "{step}: the copied folder reaches the copy of lib the project installs"
+                    );
+                    assert!(
+                        !place.starts_with(
+                            project.path().join("packages/lib").canonicalize().unwrap()
+                        ),
+                        "{step}: lib is a copy: {}",
+                        place.display()
                     );
                 }
             }

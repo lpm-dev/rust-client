@@ -370,7 +370,7 @@ impl WorkspaceFolders {
 
     /// Say once per run that scripts can't read the linked folder `dir`,
     /// and why.
-    fn report_withheld(&self, dir: &Path, reason: WithheldReason) {
+    pub(super) fn report_withheld(&self, dir: &Path, reason: WithheldReason) {
         let first = self
             .reported
             .lock()
@@ -593,7 +593,6 @@ impl LifecycleTools {
                     match workspace_folders.link_folder_access(&provider, approved) {
                         Ok(names_checked_below) => Some((provider.clone(), names_checked_below)),
                         Err(reason) => {
-                            workspace_folders.report_withheld(&provider, reason);
                             tools.withheld_links.push((provider.clone(), reason));
                             None
                         }

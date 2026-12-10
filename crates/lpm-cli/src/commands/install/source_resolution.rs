@@ -4113,7 +4113,17 @@ fn recurse_local_source_deps_with_index(
                             ));
                             continue;
                         }
-                        Ok(LinkFolder::Missing(_)) => continue,
+                        // Store v1 links a folder's files: a required link
+                        // needs its folder, as its replay does.
+                        Ok(LinkFolder::Missing(folder)) => {
+                            if inherited_optional || spec.optional {
+                                continue;
+                            }
+                            return Err(store_v1_missing_link_error(&[(
+                                spec.local_name.clone(),
+                                folder,
+                            )]));
+                        }
                         Err(error) => {
                             return Err(link_target_error(
                                 &spec.local_name,
