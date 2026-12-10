@@ -74,7 +74,7 @@ pub fn run(
                 let permission = match grant.permission {
                     setup::Permission::Metadata => "directory metadata and traversal only",
                     setup::Permission::ToolReadExecute => {
-                        "tool tree read/execute, excluding links; no writes"
+                        "tool tree read/execute; the links inside can be resolved but are never followed; no writes"
                     }
                 };
                 println!(
@@ -82,6 +82,8 @@ pub fn run(
                     grant.path.display(),
                     if grant.configured {
                         "configured"
+                    } else if grant.links_need_apply {
+                        "configured by an earlier release: apply it again so the links inside can be resolved"
                     } else {
                         "not configured"
                     }
@@ -152,7 +154,8 @@ pub fn run(
                     "success": true, "supported": true, "operation": operation,
                     "user_sid": plan.user_sid,
                     "grants": plan.grants.iter().map(|grant| serde_json::json!({
-                        "path": grant.path, "permission": grant.permission, "configured": grant.configured
+                        "path": grant.path, "permission": grant.permission, "configured": grant.configured,
+                        "links_need_apply": grant.links_need_apply
                     })).collect::<Vec<_>>(),
                     "count": plan.grants.len(),
                     "apply_args": apply_args

@@ -72,6 +72,11 @@ pub struct Grant {
     pub permission: Permission,
     /// Whether the root currently carries the expected capability grant.
     pub configured: bool,
+    /// For a tool tree whose root carries its grant: whether a link inside
+    /// lacks the capability's [`LINK_ACCESS`], as an approval by an earlier
+    /// release, which skipped links, leaves it, so the tree needs applying
+    /// again. Such a tree isn't [`configured`](Self::configured).
+    pub links_need_apply: bool,
     #[serde(skip)]
     identity: Identity,
     #[serde(skip)]
@@ -365,6 +370,7 @@ fn grant_for(
         path,
         permission,
         configured,
+        links_need_apply: false,
         identity,
         capability_name,
     })
@@ -415,7 +421,12 @@ pub fn preview_paths(
     }
     let mut grants = Vec::new();
     for (path, permission) in paths {
-        let grant = grant_for(&path, permission, &user_sid)?;
+        let mut grant = grant_for(&path, permission, &user_sid)?;
+        if permission == Permission::ToolReadExecute && grant.configured {
+            let sid = capability_sid(&grant.capability_name)?;
+            grant.links_need_apply = holds_link_without(&grant.path, sid.raw())?;
+            grant.configured = !grant.links_need_apply;
+        }
         // A sandboxed run needs nothing on an ancestor every AppContainer
         // may traverse already, as `C:\Program Files` lets them, and such
         // a directory is often one administrators can't change.
@@ -428,6 +439,36 @@ pub fn preview_paths(
         grants.push(grant);
     }
     Ok(Plan { user_sid, grants })
+}
+
+/// Whether the tool tree `root` holds a link, anywhere below it and not
+/// through another link, that doesn't give `sid` [`LINK_ACCESS`]. It only
+/// reads, so a link swapped in meanwhile can't lead it to change anything.
+fn holds_link_without(root: &Path, sid: PSID) -> Result<bool, AppContainerError> {
+    let unreadable = |path: &Path, source| AppContainerError::InspectDaclPath {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).map_err(|error| unreadable(&directory, error))? {
+            let entry = entry.map_err(|error| unreadable(&directory, error))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|error| unreadable(&path, error))?;
+            if kind.is_symlink() {
+                if let Some((handle, _)) = open_object_permissions(&path, false, true)?
+                    && !has_grant(&handle, &path, sid, LINK_ACCESS, 0)?
+                {
+                    return Ok(true);
+                }
+            } else if kind.is_dir() {
+                directories.push(path);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every AppContainer may already read `path`'s metadata and
@@ -2675,6 +2716,44 @@ mod tests {
             "a removal that leaves the tool's entry on a link mustn't report success: {removed:?}"
         );
         assert!(link_grants(&link, sid.raw(), LINK_ACCESS));
+    }
+
+    #[test]
+    fn a_tool_approved_before_its_links_could_be_resolved_needs_applying_again() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tool");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        let link = root.join("node_modules").join("inner");
+        super::super::tests::make_junction(&link, &root.join("real"));
+        let user = current_user_sid().unwrap();
+        let entry = grant_for(&root, Permission::ToolReadExecute, &user).unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, target) = pin_grant(&entry).unwrap();
+        let tool_grant = Some((TOOL_ACCESS, entry.permission.inheritance()));
+        walk::children(&target, &entry.path, sid.raw(), tool_grant).unwrap();
+        update_pinned_ace(&target.handle, &entry.path, sid.raw(), tool_grant).unwrap();
+        let tool = || {
+            preview_paths(&[], std::slice::from_ref(&root), Some(&user))
+                .unwrap()
+                .grants
+                .into_iter()
+                .find(|grant| grant.permission == Permission::ToolReadExecute)
+                .unwrap()
+        };
+        let applied = tool();
+        // An earlier release's approval skipped every link.
+        // SAFETY: both SIDs are valid for the comparison.
+        remove_allowed_link_aces_where(&link, |ace| unsafe { EqualSid(ace, sid.raw()) != 0 })
+            .unwrap();
+
+        let earlier = tool();
+
+        assert!(applied.configured && !applied.links_need_apply);
+        assert!(
+            !earlier.configured && earlier.links_need_apply,
+            "a link inside can't be resolved until the tool is applied again"
+        );
     }
 
     #[test]
