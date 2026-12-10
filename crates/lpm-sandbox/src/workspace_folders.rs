@@ -7,10 +7,13 @@
 use crate::SandboxSpec;
 use std::path::{Path, PathBuf};
 
-/// Names withheld at any depth, whatever they name: git's own (a
-/// directory, or the file of a linked worktree or a submodule) and LPM's
+/// Git's own name: a directory, or the file of a linked worktree or a
+/// submodule.
+pub(crate) const GIT_NAME: &str = ".git";
+
+/// Names withheld at any depth, whatever they name: git's own and LPM's
 /// project state.
-pub(crate) const STATE_NAMES: &[&str] = &[".git", lpm_common::PROJECT_STATE_DIR];
+pub(crate) const STATE_NAMES: &[&str] = &[GIT_NAME, lpm_common::PROJECT_STATE_DIR];
 
 /// Build caches no script needs from a dependency's folder, which can hold
 /// trees too large to check: withheld at any depth, as nothing else goes by

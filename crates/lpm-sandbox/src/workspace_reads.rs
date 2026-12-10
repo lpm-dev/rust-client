@@ -16,7 +16,7 @@
 use crate::SandboxSpec;
 use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
 use crate::workspace_folders::{
-    BUILD_CACHE_NAMES, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
+    BUILD_CACHE_NAMES, GIT_NAME, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
     canonical_or_given,
 };
 use std::borrow::Cow;
@@ -73,6 +73,7 @@ fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
             .collect(),
         excluded: excluded.into_iter().collect(),
         folders: folders.iter().cloned().collect(),
+        folder_budget: budget,
         budget,
         cut: false,
         entered: Vec::new(),
@@ -84,19 +85,10 @@ fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
         if walk.entered.contains(folder) {
             continue;
         }
-        walk.budget = budget;
-        walk.cut = false;
-        match walk.readable_under(folder, folder, 0, true) {
+        match walk.readable_in_folder(folder) {
             Readable::Whole => walk.reads.readable.push(folder.clone()),
             Readable::Parts { parts, .. } => walk.reads.readable.extend(parts),
             Readable::Withheld => walk.reads.withheld.push(folder.clone()),
-        }
-        if walk.cut {
-            tracing::warn!(
-                "workspace folder {} is too large or too deep to check in full; \
-                 lifecycle scripts can't read the part left unchecked",
-                folder.display()
-            );
         }
     }
     let reads = &mut walk.reads;
@@ -133,6 +125,8 @@ struct Walk {
     excluded: HashSet<PathBuf>,
     /// The spec's folders.
     folders: HashSet<PathBuf>,
+    /// The entries each folder's walk may visit.
+    folder_budget: usize,
     /// The entries left to visit in the folder being walked.
     budget: usize,
     /// Whether the depth or the budget cut the folder being walked short.
@@ -167,8 +161,28 @@ impl Walk {
         Readable::Withheld
     }
 
+    /// What of `folder`, one of the spec's folders, may be read, walked as
+    /// a folder of its own wherever the walk meets it: with its own budget
+    /// and depth, its own top, and a warning when they cut it short. The
+    /// walk of a folder it is inside goes on with what that folder had left.
+    fn readable_in_folder(&mut self, folder: &Path) -> Readable {
+        let outer_budget = std::mem::replace(&mut self.budget, self.folder_budget);
+        let outer_cut = std::mem::replace(&mut self.cut, false);
+        let readable = self.readable_under(folder, folder, 0, true);
+        if self.cut {
+            tracing::warn!(
+                "workspace folder {} is too large or too deep to check in full; \
+                 lifecycle scripts can't read the part left unchecked",
+                folder.display()
+            );
+        }
+        self.budget = outer_budget;
+        self.cut = outer_cut;
+        readable
+    }
+
     /// What of `dir`, inside the folder `root`, may be read. `at_top` says
-    /// `dir` is one of the spec's folders.
+    /// `dir` is `root`.
     fn readable_under(&mut self, root: &Path, dir: &Path, depth: usize, at_top: bool) -> Readable {
         if depth > MAX_DEPTH || self.budget == 0 {
             self.cut = true;
@@ -196,12 +210,20 @@ impl Walk {
             let path = entry.path();
             let name = entry.file_name();
             let folded_name = folded(&name);
+            // A nested project the script doesn't read, or git's data, is
+            // kept from a listing too; LPM's state and build caches are
+            // withheld without hiding their names.
             if self.excluded.contains(&path)
                 || !name_is_portable(&name)
-                || is_withheld_name(&folded_name, at_top)
+                || folded_name.eq_ignore_ascii_case(GIT_NAME.as_bytes())
             {
                 withheld = true;
                 withheld_dir |= !entry.file_type().is_ok_and(|kind| kind.is_file());
+                self.reads.withheld.push(path);
+                continue;
+            }
+            if is_withheld_name(&folded_name, at_top) {
+                withheld = true;
                 self.reads.withheld.push(path);
                 continue;
             }
@@ -231,21 +253,20 @@ impl Walk {
                     parts.push(path);
                     continue;
                 }
-                let folder = self.folders.contains(&path);
-                match self.readable_under(root, &path, depth + 1, folder) {
-                    Readable::Whole => {
-                        if folder {
-                            self.entered.push(path.clone());
-                        }
-                        parts.push(path);
-                    }
+                // A folder of the spec's met here is walked as its own walk
+                // would, which then needn't run.
+                let readable = if self.folders.contains(&path) {
+                    self.entered.push(path.clone());
+                    self.readable_in_folder(&path)
+                } else {
+                    self.readable_under(root, &path, depth + 1, false)
+                };
+                match readable {
+                    Readable::Whole => parts.push(path),
                     Readable::Parts {
                         parts: inner,
                         holds_withheld_dir,
                     } => {
-                        if folder {
-                            self.entered.push(path);
-                        }
                         withheld = true;
                         withheld_dir |= holds_withheld_dir;
                         parts.extend(inner);
@@ -356,7 +377,7 @@ fn is_secret_file(folded_name: &[u8], relative: &Path) -> bool {
         }
     }) || SECRET_FILE_EXTENSIONS.iter().any(|extension| {
         let extension = extension.as_bytes();
-        folded_name.len() > extension.len()
+        folded_name.len() >= extension.len()
             && folded_name[folded_name.len() - extension.len()..].eq_ignore_ascii_case(extension)
     })
 }
@@ -415,6 +436,7 @@ mod tests {
             allowed: HashSet::new(),
             excluded: HashSet::new(),
             folders: HashSet::new(),
+            folder_budget: budget,
             budget,
             cut: false,
             entered: Vec::new(),
@@ -465,6 +487,8 @@ mod tests {
             "tools/.aws/credentials",
             "tools/build.js",
             "secrets/token",
+            ".pem",
+            "sub/.key",
         ] {
             write(&root, file);
         }
@@ -495,6 +519,8 @@ mod tests {
             "tools/.config/gcloud/credentials.db",
             "tools/.aws/credentials",
             "secrets/token",
+            ".pem",
+            "sub/.key",
         ] {
             let path = root.join(withheld);
             assert!(
@@ -754,6 +780,30 @@ mod tests {
 
         assert!(reads.withheld.contains(&root.join("large")), "{reads:?}");
         assert_eq!(reads.readable, vec![root.join("small")], "{reads:?}");
+    }
+
+    /// The budget and depth of a folder granted inside another are its
+    /// own: the outer folder's entries don't use them up, and the inner
+    /// folder's don't use up the outer one's.
+    #[test]
+    fn a_nested_folder_has_a_budget_of_its_own_separate_from_its_outer_folder() {
+        let (_temp, root) = temp_folder();
+        write(&root, "x.js");
+        // The inner folder holds one directory, so whatever order its
+        // entries come in, the walk of the outer one would cut it last.
+        for index in 0..5 {
+            write(&root, &format!("g/deep/{index}.js"));
+        }
+        let inner = root.join("g");
+        let spec = spec_reading(vec![folder(&root), folder(&inner)], Vec::new());
+
+        let reads = walk_workspace_folders(&spec, 6);
+
+        for index in 0..5 {
+            let file = inner.join(format!("deep/{index}.js"));
+            assert!(readable(&reads, &file), "{}: {reads:?}", file.display());
+        }
+        assert!(readable(&reads, &root.join("x.js")), "{reads:?}");
     }
 
     #[test]

@@ -618,8 +618,10 @@ fn seatbelt_withholds_what_a_workspace_folder_names_at_its_depth_at_runtime() {
         "apps/web/.next/server.js",
         "apps/web/.Svelte-Kit/out.js",
         "tools/.\u{212A}ube/config",
-        "tools/.\u{17F}sh/id_ed25519",
+        "tools/.\u{17F}sh/known_hosts",
         "deploy/Server.KEY",
+        ".pem",
+        "sub/.key",
         "node_modules/dep/.npmrc",
         "node_modules/dep/.git/config",
     ];
@@ -662,8 +664,10 @@ fn seatbelt_withholds_what_a_workspace_folder_names_at_its_depth_at_runtime() {
         "apps/web/.next/server.js",
         "apps/web/.Svelte-Kit/out.js",
         "tools/.\u{212A}ube/config",
-        "tools/.\u{17F}sh/id_ed25519",
+        "tools/.\u{17F}sh/known_hosts",
         "deploy/Server.KEY",
+        ".pem",
+        "sub/.key",
     ] {
         let (code, stdout, _) = cat_through_sandbox_with(spec(), &member.join(withheld));
         assert_ne!(code, 0, "{withheld} must stay unreadable");
@@ -776,4 +780,90 @@ fn seatbelt_reads_a_fully_approved_project_inside_a_withheld_one_at_runtime() {
         assert_ne!(code, 0, "{} must stay unreadable", withheld.display());
         assert!(stdout.is_empty());
     }
+}
+
+/// Installed packages under a folder's `node_modules` are the dependencies'
+/// own, so the folder's withheld names don't apply inside them, LPM's
+/// compatibility islands included. A `node_modules` inside something the
+/// folder withholds is withheld with it.
+#[test]
+fn seatbelt_denies_node_modules_inside_withheld_workspace_directories_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    let readable = [
+        "node_modules/dep/.npmrc",
+        "node_modules/.lpm/compat/index.js",
+        "node_modules/.lpm/compat/dep@1.0.0/node_modules/dep/index.js",
+        "node_modules/dep/secrets/token.js",
+        "lib/target/node_modules/dep/index.js",
+    ];
+    let withheld = [
+        ".lpm/wrappers/pkg/node_modules/pkg/state.json",
+        "secrets/node_modules/api.key",
+        "secrets/node_modules/token.txt",
+        ".git/node_modules/hook.js",
+        "target/node_modules/out.js",
+        "apps/web/.next/node_modules/chunk.js",
+    ];
+    for file in readable.iter().chain(&withheld) {
+        let path = member.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "content\n").unwrap();
+    }
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    for file in readable {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &member.join(file));
+        assert_eq!(code, 0, "{file}: {:?}", String::from_utf8_lossy(&stderr));
+    }
+    for file in withheld {
+        let (code, stdout, _) = cat_through_sandbox_with(spec(), &member.join(file));
+        assert_ne!(code, 0, "{file} must stay unreadable");
+        assert!(stdout.is_empty(), "{file} leaked bytes");
+    }
+}
+
+/// A workspace whose folders a script reads by the thousand still gets a
+/// profile the system applies: each folder's code is readable and its
+/// secrets aren't.
+#[test]
+fn seatbelt_reads_a_thousand_sibling_workspace_folders_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let packages = workspace.path().join("packages");
+    let folders: Vec<_> = (0..1_000)
+        .map(|index| packages.join(format!("member-with-a-descriptive-name-{index:04}")))
+        .collect();
+    for folder in &folders {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let last = folders.last().unwrap();
+    std::fs::write(last.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(last.join(".env"), "SECRET=1\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            folders
+                .iter()
+                .map(|folder| workspace_folder(folder, &[]))
+                .collect(),
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &last.join("index.js"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"module.exports = 1;\n");
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &last.join(".env"));
+    assert_ne!(code, 0, "the folder's secret stays denied");
+    assert!(stdout.is_empty());
 }

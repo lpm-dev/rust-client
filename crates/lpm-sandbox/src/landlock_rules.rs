@@ -308,6 +308,43 @@ mod tests {
         ));
     }
 
+    /// Every installed member has LPM's state, and many a build cache:
+    /// withheld, but nothing that needs hiding from a listing, so the
+    /// member can still be listed. A `.git` below can't be.
+    #[test]
+    fn a_folder_holding_only_project_state_and_caches_below_is_listable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for file in [
+            "member/index.js",
+            "member/.env",
+            "member/.lpm/install-state.json",
+            "member/.turbo/log",
+            "member/target/out.js",
+            "repo/index.js",
+            "repo/.git/refs/heads/main",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let folder = |dir: &str| crate::WorkspaceReadDir {
+            dir: root.join(dir),
+            excluded: Vec::new(),
+        };
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![folder("member"), folder("repo")];
+
+        let rules = workspace_read_rules(&spec);
+
+        let listed: Vec<_> = rules
+            .iter()
+            .filter(|(_, access)| *access == RuleAccess::List)
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(listed, vec![root.join("member")], "{rules:?}");
+    }
+
     #[test]
     fn package_dir_is_readwrite() {
         let rules = describe_rules(&spec());

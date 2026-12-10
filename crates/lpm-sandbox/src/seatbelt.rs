@@ -406,8 +406,8 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
 /// Allows the spec's workspace folders and denies, by the shape of a path,
 /// what each withholds ([`crate::workspace_folders`]): the secret catalog's
 /// names, `.git`, LPM's project state and build caches at the depth each
-/// is withheld at, all without regard to case and outside the installed
-/// packages under `node_modules`, and the nested projects the folders
+/// is withheld at, all without regard to case, outside the installed
+/// packages under its `node_modules`, and the nested projects the folders
 /// name. A shape also covers what appears after the profile is made, and
 /// the profile stays the same size however many files a folder holds.
 ///
@@ -418,26 +418,22 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
 /// of the folders hold them: a folder granted inside another, such as a
 /// publish directory inside a project the root withholds, is allowed after
 /// the outer one's denials and denied what it withholds itself after
-/// that. Folders of one level never hold one another, so one rule names
-/// them all. A folder, or a nested project it withholds, that the profile
-/// can't quote isn't granted.
+/// that. Folders of one level never hold one another, so a rule may name
+/// several, their shared prefixes spelled once; the rules of a level are
+/// cut to a size the kernel takes ([`REGEX_PATH_BUDGET`]). A folder, or a
+/// nested project it withholds, that the profile can't spell isn't granted.
 fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
-    struct Folder<'a> {
-        path: &'a Path,
-        quoted: String,
-        excluded: Vec<String>,
-    }
     let resolved = WorkspaceFolders::of(spec);
-    let mut levels: Vec<Vec<Folder<'_>>> = Vec::new();
+    let mut levels: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
     let mut holders: Vec<&Path> = Vec::new();
     for folder in &resolved.folders {
-        let Ok(quoted) = quoted_path(folder, "workspace folder") else {
+        let Some(text) = spelled_path(folder) else {
             continue;
         };
-        let Ok(excluded) = resolved
+        let Some(excluded) = resolved
             .excluded_in(folder)
-            .map(|path| quoted_path(path, "workspace project"))
-            .collect::<Result<Vec<_>, _>>()
+            .map(spelled_path)
+            .collect::<Option<Vec<_>>>()
         else {
             continue;
         };
@@ -451,57 +447,142 @@ fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
         let level = holders.len();
         holders.push(folder);
         if levels.len() <= level {
-            levels.resize_with(level + 1, Vec::new);
+            levels.resize_with(level + 1, Default::default);
         }
-        levels[level].push(Folder {
-            path: folder,
-            quoted,
-            excluded,
-        });
+        levels[level].0.push(text);
+        levels[level].1.extend(excluded);
     }
     if levels.is_empty() {
         return;
     }
-    let shapes = withheld_shapes();
-    let mut withheld = String::new();
-    let mut installed = String::new();
-    for level in &levels {
-        out.push_str("(allow file-read*\n");
-        for folder in level {
-            push_subpath_rule(out, &folder.quoted);
+    let shape = withheld_shape();
+    let mut pattern = String::new();
+    for (folders, excluded) in &mut levels {
+        // Sorted by bytes, the paths that share a prefix are neighbours.
+        folders.sort_unstable();
+        for chunk in regex_path_chunks(folders) {
+            pattern.clear();
+            pattern.push_str("^(");
+            push_factored_paths(&mut pattern, chunk);
+            pattern.push(')');
+            let anchored = pattern.len();
+            pattern.push_str("(/.*)?$");
+            out.push_str("(allow file-read* ");
+            push_regex_filter(out, &pattern);
+            out.push_str(")\n(deny file-read* ");
+            pattern.truncate(anchored);
+            pattern.push_str("/(");
+            pattern.push_str(&shape);
+            pattern.push_str(")$");
+            push_regex_filter(out, &pattern);
+            out.push_str(")\n");
         }
-        out.push_str(")\n");
-        withheld.clear();
-        withheld.push_str("^(");
-        for (index, folder) in level.iter().enumerate() {
-            if index > 0 {
-                withheld.push('|');
-            }
-            let path = folder.path.to_str().expect("a quoted path is UTF-8");
-            withheld.push_str(&regex_escape_literal_path(path));
-        }
-        withheld.push_str(")/");
-        installed.clear();
-        installed.push_str(&withheld);
-        installed.push_str("(.*/)?node_modules/");
-        withheld.push('(');
-        withheld.push_str(&shapes);
-        withheld.push_str(")$");
-        out.push_str("(deny file-read*\n  (require-all\n    ");
-        push_regex_filter(out, &withheld);
-        out.push_str("\n    (require-not ");
-        push_regex_filter(out, &installed);
-        out.push_str(")))\n");
-        let mut excluded = level.iter().flat_map(|folder| &folder.excluded).peekable();
-        if excluded.peek().is_some() {
-            out.push_str("(deny file-read*\n");
-            for quoted in excluded {
-                push_subpath_rule(out, quoted);
-            }
+        excluded.sort_unstable();
+        excluded.dedup();
+        for chunk in regex_path_chunks(excluded) {
+            pattern.clear();
+            pattern.push_str("^(");
+            push_factored_paths(&mut pattern, chunk);
+            pattern.push_str(")(/.*)?$");
+            out.push_str("(deny file-read* ");
+            push_regex_filter(out, &pattern);
             out.push_str(")\n");
         }
     }
     out.push('\n');
+}
+
+/// `path` as text the profile can hold, or `None`.
+fn spelled_path(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|text| scheme_quote_strict(text, "workspace path").is_ok())
+}
+
+/// About how many bytes of paths, in their shared-prefix form, one regex of
+/// the workspace rules holds. The kernel refuses a single regex a few times
+/// larger, and a profile of regexes about this size holds the most folders
+/// before it is too large to apply: some 8,500 of a monorepo's usual names,
+/// or 1,200 long paths that share nothing.
+const REGEX_PATH_BUDGET: usize = 8 * 1024;
+
+/// `paths`, sorted by bytes, cut into runs whose shared-prefix form fits in
+/// [`REGEX_PATH_BUDGET`]; a path longer than that alone makes a run.
+fn regex_path_chunks<'p, 'a>(paths: &'p [&'a str]) -> Vec<&'p [&'a str]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut size = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let shared = match index.checked_sub(1) {
+            Some(previous) if previous >= start => shared_prefix_len(paths[previous], path),
+            _ => 0,
+        };
+        let added = path.len() - shared + 2;
+        if index > start && size + added > REGEX_PATH_BUDGET {
+            chunks.push(&paths[start..index]);
+            start = index;
+            size = path.len() + 2;
+        } else {
+            size += added;
+        }
+    }
+    if start < paths.len() {
+        chunks.push(&paths[start..]);
+    }
+    chunks
+}
+
+/// The length of the prefix `a` and `b` share, ending at a character.
+fn shared_prefix_len(a: &str, b: &str) -> usize {
+    let mut length = a
+        .bytes()
+        .zip(b.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    while !a.is_char_boundary(length) {
+        length -= 1;
+    }
+    length
+}
+
+/// `paths`, sorted by bytes and distinct, as a regex that matches each of
+/// them and nothing else, a prefix several share spelled once.
+fn push_factored_paths(out: &mut String, paths: &[&str]) {
+    let Some((first, others)) = paths.split_first() else {
+        return;
+    };
+    let shared = others.iter().fold(first.len(), |length, path| {
+        shared_prefix_len(&first[..length], path)
+    });
+    for character in first[..shared].chars() {
+        push_regex_escaped(out, character);
+    }
+    // Of distinct paths at most one ends here, and it sorts first.
+    let ends_here = first.len() == shared;
+    let rests: Vec<&str> = paths
+        .iter()
+        .skip(usize::from(ends_here))
+        .map(|path| &path[shared..])
+        .collect();
+    if rests.is_empty() {
+        return;
+    }
+    out.push('(');
+    let mut start = 0;
+    for index in 1..=rests.len() {
+        let next_branch =
+            index == rests.len() || rests[index].chars().next() != rests[start].chars().next();
+        if next_branch {
+            if start > 0 {
+                out.push('|');
+            }
+            push_factored_paths(out, &rests[start..index]);
+            start = index;
+        }
+    }
+    out.push(')');
+    if ends_here {
+        out.push('?');
+    }
 }
 
 /// Pushes a `regex` filter for `pattern`. An SBPL string holds at most 1023
@@ -526,29 +607,57 @@ fn push_regex_filter(out: &mut String, pattern: &str) {
     out.push_str("\"))");
 }
 
-/// What a workspace folder withholds, as the alternatives of a regex
-/// matched against a path below the folder: the secret catalog's file
-/// names and extensions and its directories (and all inside them) at any
-/// depth, `.git`, LPM's project state and the unambiguous build caches at
-/// any depth, and the other build caches at the folder's top.
-fn withheld_shapes() -> String {
-    let mut shapes = String::with_capacity(2048);
-    shapes.push_str("(.*/)?(");
-    push_folded_alternatives(&mut shapes, SECRET_LITERAL_PATHS);
-    shapes.push_str(")|(.*/)?[^/]+(");
-    push_folded_alternatives(&mut shapes, SECRET_FILE_EXTENSIONS);
-    shapes.push_str(")|(.*/)?(");
+/// What a workspace folder withholds, as a regex matched against a path
+/// below the folder: a name of the secret catalog, a file with one of its
+/// extensions, one of its directories, `.git`, LPM's project state or an
+/// unambiguous build cache, with everything inside those, reached without
+/// passing through a `node_modules` directory, whose installed packages
+/// are their own (LPM's compatibility islands below `node_modules/.lpm`
+/// among them); or an ambiguous build cache at the folder's top.
+fn withheld_shape() -> String {
+    let mut shape = String::with_capacity(2560);
+    shape.push('(');
+    push_not_node_modules(&mut shape);
+    shape.push_str("/)*((");
+    push_folded_alternatives(&mut shape, SECRET_LITERAL_PATHS);
+    shape.push_str(")|[^/]*(");
+    push_folded_alternatives(&mut shape, SECRET_FILE_EXTENSIONS);
+    shape.push_str(")|(");
     push_folded_alternatives(
-        &mut shapes,
+        &mut shape,
         SECRET_SUBPATH_DIRS
             .iter()
             .chain(STATE_NAMES)
             .chain(BUILD_CACHE_NAMES),
     );
-    shapes.push_str(")(/.*)?|(");
-    push_folded_alternatives(&mut shapes, TOP_LEVEL_BUILD_CACHE_NAMES);
-    shapes.push_str(")(/.*)?");
-    shapes
+    shape.push_str(")(/.*)?)|(");
+    push_folded_alternatives(&mut shape, TOP_LEVEL_BUILD_CACHE_NAMES);
+    shape.push_str(")(/.*)?");
+    shape
+}
+
+/// A path component other than `node_modules`, as a regex: one that turns
+/// away from that name at some character, stops short of its end, or runs
+/// past it.
+fn push_not_node_modules(out: &mut String) {
+    const NAME: &str = "node_modules";
+    out.push('(');
+    for (index, character) in NAME.char_indices() {
+        if index > 0 {
+            out.push('|');
+        }
+        out.push_str(&NAME[..index]);
+        // A component can't be empty, but it can be a start of the name.
+        out.push_str(if index > 0 { "([^" } else { "[^" });
+        out.push(character);
+        out.push_str("/][^/]*");
+        if index > 0 {
+            out.push_str(")?");
+        }
+    }
+    out.push('|');
+    out.push_str(NAME);
+    out.push_str("[^/]+)");
 }
 
 /// `names` as regex alternatives that match each as a folding volume
@@ -925,6 +1034,14 @@ mod tests {
         }
     }
 
+    /// `path` as the workspace rules spell it inside an SBPL string: escaped
+    /// for a regex, then for the string.
+    fn spelled_in_rules(path: &Path) -> String {
+        regex_escape_literal_path(path.to_str().unwrap())
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+
     #[test]
     fn a_workspace_folder_is_allowed_and_denied_what_it_withholds_by_shape() {
         let temp = tempfile::tempdir().unwrap();
@@ -938,25 +1055,24 @@ mod tests {
 
         let profile = render_profile(&spec, false).unwrap();
 
+        let folder = spelled_in_rules(&member);
         let allow = profile
             .find(&format!(
-                "(allow file-read*\n  (subpath \"{}\")",
-                member.display()
+                "(allow file-read* (regex (string-append \"^({folder})(/.*)?$\")))"
             ))
             .expect("the folder is allowed");
-        let shapes = profile
-            .find(r"((.*/)?(\\.[eE][nN][vV]|")
-            .expect("the folder's secrets are denied by shape");
-        let outside_packages = profile
-            .find("(require-not (regex (string-append")
-            .expect("installed packages are left to their own grants");
+        let denial = profile
+            .find(&format!(
+                "(deny file-read* (regex (string-append \"^({folder})/((([^n/]"
+            ))
+            .expect("what the folder withholds is denied by shape");
         let nested = profile
             .find(&format!(
-                "(deny file-read*\n  (subpath \"{}\")",
-                billing.display()
+                "(deny file-read* (regex (string-append \"^({})(/.*)?$\")))",
+                spelled_in_rules(&billing)
             ))
             .expect("the nested project is denied");
-        assert!(allow < shapes && shapes < outside_packages && outside_packages < nested);
+        assert!(allow < denial && denial < nested, "{profile}");
     }
 
     #[test]
@@ -979,6 +1095,130 @@ mod tests {
     }
 
     #[test]
+    fn factored_paths_match_each_path_and_what_is_inside_it_and_nothing_else() {
+        let mut paths = vec![
+            "/ws/ui",
+            "/ws/ui-kit",
+            "/ws/api",
+            "/ws/a.b(c)",
+            "/ws/\u{fc}n\u{ef}",
+            "/ws/\u{fc}x",
+            "/other/tree",
+        ];
+        paths.sort_unstable();
+        let mut factored = String::from("^(");
+        push_factored_paths(&mut factored, &paths);
+        factored.push_str(")(/.*)?$");
+        let matcher = regex::Regex::new(&factored).unwrap();
+
+        for path in &paths {
+            assert!(matcher.is_match(path), "{path} in {factored}");
+            assert!(matcher.is_match(&format!("{path}/index.js")), "{factored}");
+        }
+        for other in [
+            "/ws/u",
+            "/ws/uix",
+            "/ws/ui-ki",
+            "/ws/ui-kitchen",
+            "/ws/axb(c)",
+            "/ws/\u{fc}",
+            "/ws",
+            "/other",
+            "/ws/apix/index.js",
+        ] {
+            assert!(!matcher.is_match(other), "{other} in {factored}");
+        }
+        assert!(factored.starts_with("^(/(other/tree|ws/("), "{factored}");
+    }
+
+    #[test]
+    fn workspace_rules_are_cut_into_runs_the_kernel_takes_covering_every_path() {
+        let names: Vec<String> = (0..3_000)
+            .map(|index| format!("/Users/someone/work/monorepo/packages/member-{index:05}"))
+            .collect();
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+
+        let chunks = regex_path_chunks(&paths);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), paths);
+        for chunk in &chunks {
+            let mut factored = String::new();
+            push_factored_paths(&mut factored, chunk);
+            assert!(
+                factored.len() <= 2 * REGEX_PATH_BUDGET,
+                "{}",
+                factored.len()
+            );
+        }
+        let long = "/l".repeat(REGEX_PATH_BUDGET);
+        assert_eq!(
+            regex_path_chunks(&[long.as_str()]),
+            vec![&[long.as_str()][..]]
+        );
+    }
+
+    #[test]
+    fn the_withheld_shape_matches_what_a_workspace_folder_withholds_below_it() {
+        let matcher = regex::Regex::new(&format!("^/ws/({})$", withheld_shape())).unwrap();
+
+        for withheld in [
+            ".env",
+            "config/.ENV.production",
+            ".pem",
+            "sub/.key",
+            "deploy/Server.KEY",
+            "tools/.aws/credentials",
+            "tools/.config/gcloud/creds.db",
+            "secrets/token",
+            ".git",
+            "vendor/.GIT/config",
+            "sub/.Lpm/state.json",
+            "target/debug/out.js",
+            "Coverage/lcov.info",
+            "apps/web/.next/server.js",
+            "tools/.\u{212A}ube/config",
+            "tools/.\u{17F}sh/known_hosts",
+            ".lpm/wrappers/pkg/node_modules/pkg/state.json",
+            "secrets/node_modules/api.key",
+            ".git/node_modules/hook.js",
+            "target/node_modules/out.js",
+            "apps/web/.next/node_modules/chunk.js",
+        ] {
+            assert!(matcher.is_match(&format!("/ws/{withheld}")), "{withheld}");
+        }
+        for readable in [
+            "index.js",
+            "lib/target/node.js",
+            "src/coverage/report.js",
+            "src/.cache/entry.js",
+            "x.pem.js",
+            "environment.js",
+            "node_modules/dep/.npmrc",
+            "node_modules/.lpm/compat/index.js",
+            "node_modules/.lpm/compat/dep@1.0.0/node_modules/dep/index.js",
+            "node_modules/dep/secrets/token.js",
+            "lib/target/node_modules/dep/index.js",
+            "node_modules_x/index.js",
+        ] {
+            assert!(!matcher.is_match(&format!("/ws/{readable}")), "{readable}");
+        }
+    }
+
+    /// A volume that folds names opens `.kube` by the Kelvin sign and `.ssh`
+    /// by the long s, so the shapes name them too.
+    #[test]
+    fn the_withheld_shape_spells_every_letter_as_a_folding_volume_reads_it() {
+        let shape = withheld_shape();
+
+        assert!(shape.contains("(k|K|\u{212A})"), "{shape}");
+        assert!(shape.contains("(s|S|\u{17F})"), "{shape}");
+        assert!(shape.contains(r"\.[eE][nN][vV]"), "{shape}");
+        assert!(!shape.contains("env"), "every letter is a class: {shape}");
+    }
+
+    #[test]
     fn a_fully_read_project_is_allowed_after_the_workspace_denials_it_overrides() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().canonicalize().unwrap();
@@ -988,13 +1228,15 @@ mod tests {
         spec.project_dir = project.clone();
         spec.read_project_full = true;
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
-            dir: member,
+            dir: member.clone(),
             excluded: Vec::new(),
         }];
 
         let profile = render_profile(&spec, false).unwrap();
 
-        let denial = profile.find("(require-all").expect("the member's denials");
+        let denial = profile
+            .find(&format!("^({})/(", spelled_in_rules(&member)))
+            .expect("the member's denials");
         let project_allow = profile
             .rfind(&format!("(subpath \"{}\")", project.display()))
             .expect("the project is allowed");
@@ -1029,23 +1271,20 @@ mod tests {
 
         let profile = render_profile(&spec, false).unwrap();
 
-        let allow = |dir: &Path| {
-            profile
-                .find(&format!("(subpath \"{}\")", dir.display()))
-                .unwrap()
-        };
-        let helper_denial = allow(&helper);
+        let root_allow = profile
+            .find(&format!("^({})(/.*)?$", spelled_in_rules(&root)))
+            .unwrap();
+        let helper_denial = profile
+            .find(&format!("^({})(/.*)?$", spelled_in_rules(&helper)))
+            .unwrap();
+        // `dist` and `other` don't hold each other: one rule names both.
+        let packages = spelled_in_rules(&root.join("packages"));
+        let level_allow = profile
+            .find(&format!("^({packages}/(helper/dist|other))(/.*)?$"))
+            .unwrap_or_else(|| panic!("folders of one level share a rule:\n{profile}"));
         assert!(
-            allow(&root) < helper_denial && helper_denial < allow(&dist),
+            root_allow < helper_denial && helper_denial < level_allow,
             "{profile}"
-        );
-        assert!(
-            profile.contains(&format!(
-                "(allow file-read*\n  (subpath \"{}\")\n  (subpath \"{}\")\n)",
-                dist.display(),
-                other.display()
-            )),
-            "folders that don't hold each other share one level:\n{profile}"
         );
     }
 
@@ -1083,7 +1322,7 @@ mod tests {
         let profile = render_profile(&spec, false).unwrap();
 
         let folder = profile
-            .find(&format!("(subpath \"{}\")", member.display()))
+            .find(&format!("^({})(/.*)?$", spelled_in_rules(&member)))
             .expect("the folder is allowed");
         let package = profile
             .find("(subpath \"/lpm-store/prisma@5.22.0\")")
