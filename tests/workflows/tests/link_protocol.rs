@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Output;
 
 use support::mock_registry::MockRegistry;
-use support::{TempProject, lpm, lpm_with_registry};
+use support::{TempProject, lpm, lpm_with_registry, store_versions};
 #[cfg(unix)]
 use support::{write_signed_unlock, write_signed_unlock_for};
 
@@ -236,7 +236,7 @@ async fn a_link_folder_is_a_live_symlink_whose_edits_need_no_install() {
 #[tokio::test]
 async fn a_link_folders_own_dependencies_and_peers_come_from_its_own_node_modules() {
     let mock = MockRegistry::start().await;
-    for store_version in ["v1", "v2", "v3"] {
+    for store_version in store_versions(&["v1", "v2", "v3"]) {
         for consumer in Consumer::ALL {
             let context = format!("{store_version}, {consumer:?}");
             // Neither package is on the registry: the consumer's install must
@@ -1221,7 +1221,7 @@ async fn an_approved_copy_whose_link_folder_is_missing_or_has_no_manifest_still_
 #[tokio::test]
 async fn a_link_folder_that_declares_dependencies_without_installing_them_is_named() {
     let mock = MockRegistry::start().await;
-    for store_version in ["v1", "v2"] {
+    for store_version in store_versions(&["v1", "v2"]) {
         for linker in ["hoisted", "isolated"] {
             let context = format!("{store_version}, {linker}");
             let project = consumer_of_tool(

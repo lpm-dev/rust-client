@@ -10,6 +10,7 @@ use std::process::Output;
 use support::TempProject;
 use support::lpm_with_registry;
 use support::mock_registry::{MockRegistry, make_tarball_from_pkg_json};
+use support::symlinks_available;
 
 const INSTALL_FLAGS: &[&str] = &[
     "--no-security-summary",
@@ -282,6 +283,9 @@ fn workspace_with_a_copy_inside_the_app(field: &str) -> TempProject {
 
 #[tokio::test]
 async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_projects_link() {
+    if !symlinks_available() {
+        return;
+    }
     let mock = MockRegistry::start().await;
     let project = workspace_with_a_copy_inside_the_app("dependencies");
     let output = install(&project, &mock, "packages/app", "v1", &[]);
@@ -299,6 +303,9 @@ async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_project
 
 #[tokio::test]
 async fn a_virtual_store_install_over_a_store_v1_lockfile_links_the_member_a_copy_needs() {
+    if !symlinks_available() {
+        return;
+    }
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
         let project = workspace_with_a_copy_inside_the_app("dependencies");
@@ -328,6 +335,9 @@ async fn a_virtual_store_install_over_a_store_v1_lockfile_links_the_member_a_cop
 
 #[tokio::test]
 async fn a_store_v1_replay_leaves_out_the_member_only_an_omitted_copy_needs() {
+    if !symlinks_available() {
+        return;
+    }
     let mock = MockRegistry::start().await;
     for args in [
         &["--omit=dev"][..],
