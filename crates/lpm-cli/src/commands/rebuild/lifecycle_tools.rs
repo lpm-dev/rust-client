@@ -191,7 +191,7 @@ impl WorkspaceFolders {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn from_folders(folders: HashMap<PathBuf, PathBuf>) -> Self {
         Self {
             folders: std::sync::OnceLock::from(folders),
@@ -201,7 +201,7 @@ impl WorkspaceFolders {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn with_declared_links(
         folders: HashMap<PathBuf, PathBuf>,
         declared_links: HashSet<PathBuf>,
@@ -433,12 +433,13 @@ pub(super) struct LifecycleTools {
     /// The linked folders the package's dependencies lead to that the script
     /// may not read, each with why.
     pub(super) withheld_links: Vec<(PathBuf, WithheldReason)>,
-    /// The store directories holding the links of the linked entries a
-    /// read linked folder is reached through. A script passes through them
-    /// to the folder, and the Windows sandbox lets it pass only through a
-    /// directory it may read or one above something it may: a linked
-    /// entry holds nothing else it reads. The link itself is never
-    /// followed by a grant, so this grants nothing of the folder.
+    /// The store directories holding the links a script passes through to
+    /// the dependencies it reads: each reading package's own dependency
+    /// links, and the link of a read linked folder's store entry. Node
+    /// stats a link before it reads through it, and the Windows sandbox
+    /// lets a script stat an entry only in a directory it may read. A
+    /// link is never followed by a grant, so this grants nothing of what
+    /// it leads to.
     pub(super) link_holders: Vec<PathBuf>,
 }
 
@@ -612,6 +613,11 @@ impl LifecycleTools {
                     tools.link_holders.extend(link_holder);
                 }
                 let unreadable_link = matches!(linked_project, Some(None));
+                if !unreadable_link {
+                    tools
+                        .link_holders
+                        .extend(slot.parent().map(Path::to_path_buf));
+                }
                 if directory == package_dir
                     && !unreadable_link
                     && (!provider_meta.linked_directory || provider.join("package.json").is_file())
