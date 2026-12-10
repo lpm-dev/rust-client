@@ -136,11 +136,14 @@ impl Target {
         }
     }
 
+    /// Opens the entry `name` of this directory; it must be a link when
+    /// `link`, and no link otherwise.
     fn child(
         &self,
         name: &OsStr,
         path: &Path,
         single_link: bool,
+        link: bool,
     ) -> Result<Self, AppContainerError> {
         let mut components = Path::new(name).components();
         if !matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -155,7 +158,7 @@ impl Target {
             true,
             true,
             single_link,
-            false,
+            link,
         )
     }
 
@@ -404,9 +407,26 @@ pub(super) fn children_saving(
         let child_path = directory.join(&name);
         // A file with names outside the tree is never granted, but removing
         // a grant can't widen access, so a removal passes it.
-        let child = match target.child(&name, &child_path, value.is_some()) {
+        let child = match target.child(&name, &child_path, value.is_some(), false) {
             Ok(child) => child,
-            Err(AppContainerError::ReparsePointRoot { .. }) => continue,
+            // A link gets what resolving it takes, on the link itself, and
+            // the walk doesn't follow it. One that changed since it was
+            // listed is passed.
+            Err(AppContainerError::ReparsePointRoot { .. }) => {
+                let Ok(link) = target.child(&name, &child_path, false, true) else {
+                    continue;
+                };
+                match (value, journal.as_deref_mut()) {
+                    (None, Some(journal)) => {
+                        remove_pinned_ace_saving(&link.handle, &child_path, sid, journal)?;
+                    }
+                    (None, None) => update_pinned_ace(&link.handle, &child_path, sid, None)?,
+                    (Some(_), _) => {
+                        update_pinned_ace(&link.handle, &child_path, sid, Some((LINK_ACCESS, 0)))?
+                    }
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
         match (value, journal.as_deref_mut()) {

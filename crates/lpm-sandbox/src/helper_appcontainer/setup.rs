@@ -2383,6 +2383,51 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_walk_lets_a_link_inside_be_resolved_without_reaching_what_it_leads_to() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tool");
+        let outside = temporary.path().join("outside");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let module = outside.join("index.js");
+        std::fs::write(&module, "module.exports = 1;").unwrap();
+        let link = root.join("node_modules").join("inner");
+        super::super::tests::make_junction(&link, &outside);
+        let outside_before = (aces(&outside), aces(&module));
+        let entry = grant_for(
+            &root,
+            Permission::ToolReadExecute,
+            &current_user_sid().unwrap(),
+        )
+        .unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, target) = pin_grant(&entry).unwrap();
+
+        walk::children(
+            &target,
+            &entry.path,
+            sid.raw(),
+            Some((TOOL_ACCESS, entry.permission.inheritance())),
+        )
+        .unwrap();
+
+        assert!(
+            link_grants(&link, sid.raw(), LINK_ACCESS),
+            "Node stats a link and reads where it leads before it reads through it"
+        );
+        assert_eq!(
+            (aces(&outside), aces(&module)),
+            outside_before,
+            "the walk stops at the link"
+        );
+        walk::children(&target, &entry.path, sid.raw(), None).unwrap();
+        assert!(
+            !link_grants(&link, sid.raw(), LINK_ACCESS),
+            "removing the tool's access takes it off the link too"
+        );
+    }
+
+    #[test]
     fn tool_permissions_apply_idempotently_and_remove_without_granting_writes() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("tool");
