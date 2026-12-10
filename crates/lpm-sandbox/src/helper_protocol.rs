@@ -40,8 +40,8 @@ use std::path::PathBuf;
 /// Bumping this constant requires coordinated work on both the
 /// parent serializer ([`crate`]-side `AppContainerSandbox::spawn`)
 /// and the helper-side parser; during development the only
-/// valid value is `6` (`--readable-links-file` arrived in 6).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// valid value is `7` (files of paths became UTF-16 in 7).
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The only argument with which `lpm-sandbox-helper.exe` prints
 /// [`HELPER_RELEASE`] and exits. A helper from before it knew this flag
@@ -380,9 +380,9 @@ pub enum ParseError {
 /// | `--take-back-run` | (flag) | optional cleanup run: no stdio flags, `--` or program |
 /// | `--sweep-record` | absolute path | optional, once |
 /// | `--readable-dir` | absolute path | zero+ (strict — root-grant failure is fatal) |
-/// | `--readable-dirs-file` | absolute path of a file of absolute paths, one per line, each read like `--readable-dir` | optional, once |
-/// | `--listable-dirs-file` | absolute path of a file of absolute directory paths, one per line, each listable for the run | optional, once |
-/// | `--readable-links-file` | absolute path of a file of absolute link paths, one per line, each resolvable for the run | optional, once |
+/// | `--readable-dirs-file` | absolute path of a file of absolute paths ([`read_path_list`]), each read like `--readable-dir` | optional, once |
+/// | `--listable-dirs-file` | absolute path of a file of absolute directory paths ([`read_path_list`]), each listable for the run | optional, once |
+/// | `--readable-links-file` | absolute path of a file of absolute link paths ([`read_path_list`]), each resolvable for the run | optional, once |
 /// | `--readable-dir-best-effort` | absolute path | zero+ (root-grant failure logs WARN + continues) |
 /// | `--writable-dir` | absolute path | zero+ |
 /// | `--secret-read-deny` | absolute path | zero+ |
@@ -720,28 +720,53 @@ where
     read_path_list(&file, flag)
 }
 
-/// The paths, one per line, in the file `flag` named; each must be
-/// absolute, as `--readable-dir`'s value must.
+/// The paths in the file `flag` named: each its UTF-16 units, little-endian,
+/// ended by a NUL, so that any name Windows allows comes through as it was.
+/// Each must be absolute, as `--readable-dir`'s value must.
 fn read_path_list(file: &std::path::Path, flag: &str) -> Result<Vec<PathBuf>, ParseError> {
-    let text = std::fs::read_to_string(file).map_err(|error| ParseError::UnreadablePathList {
+    let unreadable = |reason: String| ParseError::UnreadablePathList {
         flag: flag.to_string(),
         file: file.display().to_string(),
-        reason: error.to_string(),
-    })?;
-    text.lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let path = OsString::from(line);
+        reason,
+    };
+    let bytes = std::fs::read(file).map_err(|error| unreadable(error.to_string()))?;
+    if bytes.len() % 2 != 0 {
+        return Err(unreadable(
+            "it holds an odd number of bytes, so no UTF-16".to_string(),
+        ));
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    units
+        .split(|unit| *unit == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            let path = os_string_from_wide(path);
             if is_windows_absolute(&path) {
                 Ok(PathBuf::from(path))
             } else {
                 Err(ParseError::NotAbsolute {
                     flag: flag.to_string(),
-                    value: line.to_string(),
+                    value: path.to_string_lossy().into_owned(),
                 })
             }
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn os_string_from_wide(units: &[u16]) -> OsString {
+    std::os::windows::ffi::OsStringExt::from_wide(units)
+}
+
+/// Elsewhere the parser runs only in tests, whose paths are valid Unicode.
+#[cfg(not(windows))]
+fn os_string_from_wide(units: &[u16]) -> OsString {
+    OsString::from(String::from_utf16_lossy(units))
 }
 
 fn next_value<I>(it: &mut I, flag: &str) -> Result<OsString, ParseError>
@@ -837,7 +862,7 @@ mod tests {
     use super::*;
 
     /// [`PROTOCOL_VERSION`] as an argv value.
-    const VERSION: &str = "6";
+    const VERSION: &str = "7";
 
     #[test]
     fn the_tests_send_the_current_protocol_version() {
@@ -1501,11 +1526,41 @@ mod tests {
         make_argv(&flags)
     }
 
+    /// Writes `paths` to `file` as a file of paths ([`read_path_list`]).
+    fn write_list(file: &std::path::Path, paths: &[&str]) {
+        let bytes: Vec<u8> = paths
+            .iter()
+            .flat_map(|path| path.encode_utf16().chain([0]))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_paths_written_as_lines_of_text_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        for text in ["C:\\ws\n", "C:\\ws\\a\n\n"] {
+            let list = directory.path().join("reads.txt");
+            std::fs::write(&list, text).unwrap();
+            let list = absolute_argument(&list);
+
+            let parsed = parse_argv(argv_with(&["--readable-dirs-file", &list]));
+
+            assert!(
+                matches!(
+                    parsed,
+                    Err(ParseError::UnreadablePathList { .. } | ParseError::NotAbsolute { .. })
+                ),
+                "{text:?}: {parsed:?}"
+            );
+        }
+    }
+
     #[test]
     fn parse_argv_grants_the_paths_a_readable_dirs_file_names_after_the_readable_dirs() {
         let directory = tempfile::tempdir().unwrap();
         let list = directory.path().join("reads.txt");
-        std::fs::write(&list, "C:\\ws\\index.js\nC:\\ws\\src\n").unwrap();
+        write_list(&list, &["C:\\ws\\index.js", "C:\\ws\\src"]);
         let list = absolute_argument(&list);
 
         let parsed = parse_argv(argv_with(&[
@@ -1531,7 +1586,7 @@ mod tests {
     fn parse_argv_gives_the_directories_a_listable_dirs_file_names_listing_only() {
         let directory = tempfile::tempdir().unwrap();
         let list = directory.path().join("lists.txt");
-        std::fs::write(&list, "C:\\ws\nC:\\ws\\src\n").unwrap();
+        write_list(&list, &["C:\\ws", "C:\\ws\\src"]);
         let list = absolute_argument(&list);
 
         let parsed = parse_argv(argv_with(&["--listable-dirs-file", &list])).unwrap();
@@ -1547,11 +1602,13 @@ mod tests {
     fn parse_argv_gives_the_links_a_readable_links_file_names_to_resolve_and_no_more() {
         let directory = tempfile::tempdir().unwrap();
         let list = directory.path().join("links.txt");
-        std::fs::write(
+        write_list(
             &list,
-            "C:\\store\\a\\node_modules\\b\nC:\\store\\a\\node_modules\\@s\\c\n",
-        )
-        .unwrap();
+            &[
+                "C:\\store\\a\\node_modules\\b",
+                "C:\\store\\a\\node_modules\\@s\\c",
+            ],
+        );
         let list = absolute_argument(&list);
 
         let parsed = parse_argv(argv_with(&["--readable-links-file", &list])).unwrap();
@@ -1571,8 +1628,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.txt");
         let second = directory.path().join("second.txt");
-        std::fs::write(&first, "C:\\ws\\a\n").unwrap();
-        std::fs::write(&second, "C:\\ws\\b\n").unwrap();
+        write_list(&first, &["C:\\ws\\a"]);
+        write_list(&second, &["C:\\ws\\b"]);
         let (first, second) = (absolute_argument(&first), absolute_argument(&second));
 
         for flag in [
@@ -1621,7 +1678,7 @@ mod tests {
     fn a_readable_dirs_file_with_a_relative_path_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let list = directory.path().join("reads.txt");
-        std::fs::write(&list, "C:\\ws\\index.js\npackages\\helper\n").unwrap();
+        write_list(&list, &["C:\\ws\\index.js", "packages\\helper"]);
         let list = absolute_argument(&list);
 
         assert!(matches!(

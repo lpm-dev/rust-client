@@ -537,6 +537,18 @@ fn helper_readable_dir_grant_lets_lifecycle_child_read_preexisting_file() {
     );
 }
 
+/// Writes `paths` to `file` as lpm passes a run's paths to its helper: each
+/// path's UTF-16 units, little-endian, ended by a NUL.
+fn write_path_list(file: &std::path::Path, paths: &[&std::path::Path]) {
+    use std::os::windows::ffi::OsStrExt as _;
+    let bytes: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(file, bytes).expect("write a file of paths");
+}
+
 /// A workspace folder granted entry by entry: the script lists the folder
 /// and reads what it was granted, but neither reads a withheld file nor
 /// lists a withheld directory inside, and the run's listing comes off
@@ -553,12 +565,8 @@ fn a_workspace_folder_granted_entry_by_entry_is_listed_without_opening_what_it_w
     let lists = tempfile::tempdir().expect("list tempdir");
     let readable = lists.path().join("readable.txt");
     let listable = lists.path().join("listable.txt");
-    fs::write(
-        &readable,
-        format!("{}\n", canonical.join("index.js").display()),
-    )
-    .unwrap();
-    fs::write(&listable, format!("{}\n", canonical.display())).unwrap();
+    write_path_list(&readable, &[&canonical.join("index.js")]);
+    write_path_list(&listable, &[&canonical]);
     let shown = workspace.to_string_lossy().replace('\'', "''");
     let script = format!(
         r#"
