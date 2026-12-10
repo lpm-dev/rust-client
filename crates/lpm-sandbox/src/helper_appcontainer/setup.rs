@@ -5,7 +5,7 @@ use super::*;
 mod walk;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Security::{
     CopySid, DeriveCapabilitySidsFromName, GetLengthSid, GetSecurityDescriptorControl,
@@ -1422,12 +1422,24 @@ impl<'a> PreparedAccess<'a> {
     /// Lets the run's identity resolve each of `links` until the run ends
     /// (see [`resolve_link`]). One that is gone, or is no longer a link,
     /// gets nothing, as it holds nothing to take back.
+    /// Each parent is opened once for the links in it, which sit together
+    /// in a sorted list.
     fn resolve_links(&mut self, links: &[PathBuf]) -> Result<(), AppContainerError> {
-        for link in links {
-            match resolve_link(link, self.invocation.0) {
-                Ok(()) => self.links.push(link.clone()),
-                Err(error) if identity::left_the_tree(&error) => {}
+        for in_one_folder in links.chunk_by(|left, right| left.parent() == right.parent()) {
+            let Some(parent) = in_one_folder[0].parent() else {
+                continue;
+            };
+            let parent = match open_link_parent(parent) {
+                Ok(parent) => parent,
+                Err(error) if identity::left_the_tree(&error) => continue,
                 Err(error) => return Err(error),
+            };
+            for link in in_one_folder {
+                match resolve_link_in(&parent, link, self.invocation.0) {
+                    Ok(()) => self.links.push(link.clone()),
+                    Err(error) if identity::left_the_tree(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
@@ -1471,22 +1483,39 @@ impl<'a> PreparedAccess<'a> {
     }
 }
 
-/// Gives `sid` [`LINK_ACCESS`] on `link` itself, and nothing on what it
-/// leads to. The link is opened from its parent by a lookup that passes
-/// through no reparse point, and refused ([`AppContainerError::NotALink`])
-/// unless it is a link.
-pub(super) fn resolve_link(link: &Path, sid: PSID) -> Result<(), AppContainerError> {
-    let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
-        return Err(failure(format!("{} is no link", link.display())));
-    };
+/// Opens `parent`, the directory a listed link is in, to open its links
+/// from.
+fn open_link_parent(parent: &Path) -> Result<walk::Target, AppContainerError> {
     let (handle, identity) = open_permissions(parent, false)?;
-    let parent = walk::Target {
+    Ok(walk::Target {
         handle,
         identity,
         directory: true,
+    })
+}
+
+/// Gives `sid` [`LINK_ACCESS`] on `link`, an entry of `parent`, itself, and
+/// nothing on what it leads to. The link is opened from `parent` by a
+/// lookup that passes through no reparse point, and refused
+/// ([`AppContainerError::NotALink`]) unless it is a link.
+fn resolve_link_in(parent: &walk::Target, link: &Path, sid: PSID) -> Result<(), AppContainerError> {
+    let Some(name) = link.file_name() else {
+        return Err(AppContainerError::NotALink {
+            path: link.to_path_buf(),
+        });
     };
     let opened = parent.link_below(Path::new(name), link)?;
     update_pinned_ace(&opened.handle, link, sid, Some((LINK_ACCESS, 0)))
+}
+
+/// [`resolve_link_in`] for `link` alone, as a stopped run would have left
+/// it resolvable.
+#[cfg(test)]
+pub(super) fn resolve_link(link: &Path, sid: PSID) -> Result<(), AppContainerError> {
+    let parent = link.parent().ok_or_else(|| AppContainerError::NotALink {
+        path: link.to_path_buf(),
+    })?;
+    resolve_link_in(&open_link_parent(parent)?, link, sid)
 }
 
 /// What a run lets its identity reach outside its trees for as long as it
@@ -1530,61 +1559,81 @@ impl RunWay {
             .filter(|(_, is_dir)| *is_dir)
             .map(|(path, _)| path.as_path())
             .collect();
-        let outside_trees = |path: &Path| !path.ancestors().any(|tree| trees.contains(tree));
+        // The directories outside every tree on the way to a granted path.
+        // Each collected one has every ancestor outside the trees collected
+        // too, so a climb stops at the first it meets, and a path whose
+        // parent is collected lies outside the trees unless it is one.
+        let mut ancestors = std::collections::BTreeSet::<PathBuf>::new();
+        let collect = |directory: &Path, ancestors: &mut std::collections::BTreeSet<PathBuf>| {
+            let fresh = directory
+                .ancestors()
+                .take_while(|ancestor| !ancestors.contains(*ancestor))
+                .count();
+            // Those at or below the outermost tree among them are inside it.
+            let outside_from = directory
+                .ancestors()
+                .take(fresh)
+                .enumerate()
+                .filter(|(_, ancestor)| trees.contains(ancestor))
+                .last()
+                .map_or(0, |(at, _)| at + 1);
+            for ancestor in directory.ancestors().take(fresh).skip(outside_from) {
+                ancestors.insert(ancestor.to_path_buf());
+            }
+        };
+        let outside_trees = |path: &Path, ancestors: &std::collections::BTreeSet<PathBuf>| {
+            !trees.contains(path)
+                && path
+                    .parent()
+                    .is_none_or(|parent| ancestors.contains(parent))
+        };
+        for (path, _) in &granted {
+            if let Some(parent) = path.parent() {
+                collect(parent, &mut ancestors);
+            }
+        }
         // A directory inside a granted tree can list itself already.
-        let listable: std::collections::BTreeSet<PathBuf> = args
-            .listable_dirs
-            .iter()
-            .filter_map(|path| {
-                let metadata = std::fs::symlink_metadata(path).ok()?;
-                if is_link(&metadata) || !metadata.is_dir() {
-                    return None;
-                }
-                path.canonicalize().ok()
-            })
-            .filter(|path| outside_trees(path))
-            .collect();
+        let mut listable = std::collections::BTreeSet::new();
+        for path in &args.listable_dirs {
+            let Ok(metadata) = std::fs::symlink_metadata(path) else {
+                continue;
+            };
+            if is_link(&metadata) || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if let Some(parent) = path.parent() {
+                collect(parent, &mut ancestors);
+            }
+            if outside_trees(&path, &ancestors) {
+                listable.insert(path);
+            }
+        }
         // A link inside a granted tree is the tree's to grant, and one that
-        // is gone needs nothing. The link itself is never made canonical:
-        // that would follow it.
+        // is gone gets nothing when the run comes to it. The link itself is
+        // never made canonical: that would follow it. Its parent is, once
+        // for all the links in it.
+        let mut parents: HashMap<&Path, Option<PathBuf>> = HashMap::new();
         let mut links = std::collections::BTreeSet::new();
         for link in &args.readable_links {
-            match std::fs::symlink_metadata(link) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(AppContainerError::InspectDaclPath {
-                        path: link.clone(),
-                        source,
-                    });
-                }
-            }
             let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
                 continue;
             };
-            let Ok(parent) = parent.canonicalize() else {
-                continue;
-            };
-            let link = parent.join(name);
-            if outside_trees(&link) {
-                links.insert(link);
+            let parent = parents.entry(parent).or_insert_with(|| {
+                let parent = parent.canonicalize().ok()?;
+                collect(&parent, &mut ancestors);
+                ancestors.contains(&parent).then_some(parent)
+            });
+            if let Some(parent) = parent {
+                let link = parent.join(name);
+                if !trees.contains(link.as_path()) {
+                    links.insert(link);
+                }
             }
         }
         let links: Vec<PathBuf> = links.into_iter().collect();
-        let mut ancestors = std::collections::BTreeSet::new();
-        for path in granted
-            .iter()
-            .map(|(path, _)| path)
-            .chain(&listable)
-            .chain(&links)
-        {
-            ancestors.extend(
-                path.ancestors()
-                    .skip(1)
-                    .filter(|ancestor| outside_trees(ancestor))
-                    .map(Path::to_path_buf),
-            );
-        }
         let mut traversed = Vec::new();
         for path in ancestors {
             if listable.contains(&path) {
@@ -1761,6 +1810,112 @@ mod tests {
         (link, target)
     }
 
+    /// Makes `link` a junction to `target`, the directory `target` names,
+    /// without starting a process, for tests that need thousands.
+    fn junction(link: &Path, target: &Path) {
+        std::fs::create_dir(link).unwrap();
+        let mut substitute: Vec<u16> = target
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        substitute[1] = b'?' as u16;
+        let mut data = Vec::with_capacity(20 + substitute.len() * 2);
+        data.extend_from_slice(&0xa000_0003u32.to_le_bytes());
+        data.extend_from_slice(&((8 + (substitute.len() + 2) * 2) as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        for value in [
+            0,
+            (substitute.len() * 2) as u16,
+            ((substitute.len() + 1) * 2) as u16,
+            0,
+        ] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for unit in substitute {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        let wide = to_wide_with_nul(link.as_os_str());
+        // SAFETY: the path is terminated and no handle is inherited.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE, "{}", link.display());
+        let handle = HandleGuard(raw);
+        let mut returned = 0;
+        // SAFETY: the reparse buffer and the output count live through the call.
+        let set = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                handle.as_raw(),
+                0x000900a4,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(set, 0, "{}", link.display());
+    }
+
+    #[test]
+    fn a_run_finds_its_way_to_thousands_of_links_in_one_folder_in_time_linear_in_their_number() {
+        let root = tempfile::tempdir().unwrap();
+        let (first, target) = store_link(root.path());
+        let folder = first.parent().unwrap().to_path_buf();
+        let mut links = vec![first];
+        for index in 1..10_000 {
+            let link = folder.join(format!("dependency-{index:05}"));
+            junction(&link, &target);
+            links.push(link);
+        }
+        let mut args = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version",
+                &crate::helper_protocol::PROTOCOL_VERSION.to_string(),
+                "--appcontainer-name",
+                "LpmRunWayManyTest",
+                "--stdio-stdin",
+                "null",
+                "--stdio-stdout",
+                "null",
+                "--stdio-stderr",
+                "null",
+                "--",
+                "cmd.exe",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        args.readable_links = links;
+        let user = current_user_sid().unwrap();
+
+        let started = std::time::Instant::now();
+        let way = RunWay::of(&args, &user, &mut Vec::new()).unwrap();
+        let elapsed = started.elapsed();
+
+        eprintln!("10,000 links in one folder: the run's way found in {elapsed:?}");
+        assert_eq!(way.links.len(), 10_000);
+        // Tens of milliseconds when the folder is looked at once; seconds
+        // when each link climbs the folder's ancestors again.
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "finding the way to 10,000 links in one folder took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn a_listed_link_is_resolvable_for_the_run_and_what_it_leads_to_gets_nothing() {
         let root = tempfile::tempdir().unwrap();
@@ -1872,7 +2027,11 @@ mod tests {
             .map(std::ffi::OsString::from),
         )
         .unwrap();
-        args.readable_links = vec![link.clone(), inside, root.path().join("gone")];
+        args.readable_links = vec![
+            link.clone(),
+            inside,
+            root.path().join("gone").join("dependency"),
+        ];
 
         let way = RunWay::of(&args, &current_user_sid().unwrap(), &mut Vec::new()).unwrap();
 
@@ -1880,7 +2039,7 @@ mod tests {
         assert_eq!(
             way.links,
             [scope.join("dependency")],
-            "a link inside a tree is the tree's to grant, and one that is gone needs nothing"
+            "a link inside a tree is the tree's to grant, and one whose folder is gone needs nothing"
         );
         let node_modules = scope.parent().unwrap();
         for directory in [&scope, node_modules, node_modules.parent().unwrap()] {
