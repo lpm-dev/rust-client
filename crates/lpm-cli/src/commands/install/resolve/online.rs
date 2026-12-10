@@ -1030,6 +1030,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             project_dir,
             &linked_member_dirs,
             &mut LinkedManifestCache::default(),
+            &HashSet::new(),
         );
     }
 

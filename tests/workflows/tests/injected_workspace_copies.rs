@@ -1617,3 +1617,89 @@ fn an_injected_members_unavailable_optional_git_and_tarball_dependencies_are_ski
         }
     }
 }
+
+/// A workspace whose app injects core, which depends on the member lib
+/// (linked) and on the registry package leaf. core's build writes its
+/// `index.js` from `src.txt`, and the root lists the build in
+/// `syncInjectedDepsAfterScripts`.
+fn workspace_injecting_core_that_reaches_lib_and_leaf() -> TempProject {
+    let project = workspace_with(r#""syncInjectedDepsAfterScripts": ["build"]"#, "");
+    project.write_file("packages/lib/index.js", "module.exports = 'lib';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/core": "workspace:*" }, "dependenciesMeta": { "@fixture/core": { "injected": true } } }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/lib": "workspace:*", "leaf": "1.0.0" }, "scripts": { "build": "node build.js" } }"#,
+    );
+    project.write_file(
+        "packages/core/build.js",
+        "const fs = require('fs');\nconst text = JSON.stringify(fs.readFileSync('src.txt', 'utf8'));\nfs.writeFileSync('index.js', `module.exports = ${text} + '+' + require('@fixture/lib') + '+' + require('leaf');\\n`);\n",
+    );
+    project.write_file("packages/core/src.txt", "first");
+    project.write_file(
+        "packages/core/index.js",
+        "module.exports = 'first+' + require('@fixture/lib') + '+' + require('leaf');\n",
+    );
+    project
+}
+
+#[tokio::test]
+async fn an_injected_member_reaching_a_linked_member_and_a_registry_dep_replays_cleanly() {
+    let mock = registry_with_leaf().await;
+    for store_version in ["v2", "v3"] {
+        let project = workspace_injecting_core_that_reaches_lib_and_leaf();
+        assert_success(
+            &install(&project, &mock.url(), "packages/app", store_version, &[]),
+            store_version,
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/core"),
+            "first+lib+leaf"
+        );
+
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let context = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "packages/app");
+            let output = install(&project, &mock.url(), "packages/app", store_version, args);
+            assert_success(&output, &context);
+            let text = output_text(&output);
+            assert!(
+                !text.contains("records workspace member") && !text.contains("resolving again"),
+                "{context}: the lockfile records the copy and what it reaches\n{text}"
+            );
+            assert_eq!(
+                require(&project, "packages/app", "@fixture/core"),
+                "first+lib+leaf",
+                "{context}"
+            );
+        }
+
+        // The refresh after a listed script replays the app's lockfile
+        // offline, as its last install ran.
+        assert_success(
+            &install(&project, &mock.url(), "packages/app", store_version, &[]),
+            store_version,
+        );
+        project.write_file("packages/core/src.txt", "built");
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/core"))
+            .args(["run", "build"])
+            .output()
+            .expect("run core's build");
+        assert_success(&output, &format!("{store_version}: build"));
+        assert!(
+            !output_text(&output).contains("records workspace member"),
+            "{store_version}\n{}",
+            output_text(&output)
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/core"),
+            "built+lib+leaf",
+            "{store_version}: the copy is refreshed with what it reaches\n{}",
+            output_text(&output)
+        );
+    }
+}

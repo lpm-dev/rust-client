@@ -3211,12 +3211,14 @@ impl LinkedManifestCache {
 /// rows had edges or record more than the link relies on; and the links it
 /// records from before their folders held a manifest. `base_dir` is the
 /// directory the rows' sources are relative to; `manifests` holds the
-/// manifests already read.
+/// manifests already read; `installed_roots` are the packages the install
+/// roots outside its dependencies, by instance.
 pub(super) fn leave_linked_members_bare(
     packages: &mut Vec<InstallPackage>,
     base_dir: &Path,
     linked_member_dirs: &HashSet<PathBuf>,
     manifests: &mut LinkedManifestCache,
+    installed_roots: &HashSet<lpm_common::PackageInstanceId>,
 ) -> LinkedFolderCopies {
     let mut copies = LinkedFolderCopies::default();
     let mut is_member = vec![false; packages.len()];
@@ -3295,7 +3297,10 @@ pub(super) fn leave_linked_members_bare(
             || package
                 .root_link_names
                 .as_ref()
-                .is_some_and(|names| !names.is_empty());
+                .is_some_and(|names| !names.is_empty())
+            || package
+                .instance_id
+                .is_some_and(|instance| installed_roots.contains(&instance));
         if root {
             kept[idx] = true;
             queue.push_back(idx);
@@ -5022,6 +5027,7 @@ fn try_lockfile_fast_path_from_rows(
             lockfile_dir,
             &(input.linked_member_dirs)(),
             &mut linked_manifests,
+            &injected_member_roots(lockfile, &rows, input.deps, lockfile_dir),
         )
     } else {
         LinkedFolderCopies::default()
@@ -5043,6 +5049,44 @@ fn try_lockfile_fast_path_from_rows(
         linked_member_copies,
         local_source_specs,
     })
+}
+
+/// The rows the lockfile's root resolutions name for the workspace members
+/// the project at `project_dir` injects, by instance: a copy of such a
+/// member is installed apart from the dependencies `deps` roots, and
+/// roots what it reaches.
+fn injected_member_roots(
+    lockfile: &lpm_lockfile::Lockfile,
+    rows: &LockedRows<'_, '_>,
+    deps: &HashMap<String, String>,
+    project_dir: &Path,
+) -> HashSet<lpm_common::PackageInstanceId> {
+    let mut undeclared = lockfile
+        .root_resolutions
+        .iter()
+        .filter(|(name, _)| !deps.contains_key(*name))
+        .filter_map(|(_, resolution)| resolution.instance_id)
+        .peekable();
+    if undeclared.peek().is_none() {
+        return HashSet::new();
+    }
+    let copies = super::workspace::member_copy_folders(project_dir);
+    if copies.is_empty() {
+        return HashSet::new();
+    }
+    undeclared
+        .filter(|instance| {
+            rows.instance(*instance).is_some_and(|row| {
+                let Some(Ok(lpm_lockfile::Source::Directory { path })) = row.source_kind() else {
+                    return false;
+                };
+                project_dir
+                    .join(path)
+                    .canonicalize()
+                    .is_ok_and(|folder| copies.all.contains(&folder))
+            })
+        })
+        .collect()
 }
 
 pub(super) fn locked_package_to_install_package(

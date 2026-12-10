@@ -108,10 +108,9 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
         dst.integrity = src.integrity;
     }
     dst.unpacked_size = dst.unpacked_size.max(src.unpacked_size);
-    match (&dst.manifest_fingerprint, src.manifest_fingerprint) {
-        (None, fingerprint) => dst.manifest_fingerprint = fingerprint,
-        (Some(left), Some(right)) => debug_assert_eq!(left, &right),
-        (Some(_), None) => {}
+    // `validate_exact_edge_merge` refused two different fingerprints.
+    if dst.manifest_fingerprint.is_none() {
+        dst.manifest_fingerprint = src.manifest_fingerprint;
     }
     if dst.registry_signatures.is_empty() {
         dst.registry_signatures = src.registry_signatures;
@@ -204,10 +203,24 @@ fn validate_exact_edge_merge(
 ) -> Result<(), LpmError> {
     let mut dependency_targets = HashMap::with_capacity(packages.len());
     let mut peer_targets = HashMap::with_capacity(packages.len());
+    let mut manifest_fingerprints = HashMap::with_capacity(packages.len());
 
     for package in packages {
         let package_id =
             remapped_instance_id(install_package_instance_id(package), local_instance_remaps);
+        // One package recorded from two manifests (a linked member's and a
+        // copy's) would lock whichever row came first.
+        if let Some(fingerprint) = package.manifest_fingerprint.as_deref()
+            && let Some(previous) = manifest_fingerprints.insert(package_id, fingerprint)
+            && previous != fingerprint
+        {
+            return Err(LpmError::Internal(format!(
+                "resolved package graph records {}@{} from {} with two different manifests: {previous} and {fingerprint}",
+                package.name,
+                package.version,
+                lpm_common::sanitize_terminal_inline(&package.source),
+            )));
+        }
         for (local_name, target) in &package.dependency_targets {
             let target = remapped_instance_id(*target, local_instance_remaps);
             if let Some(previous) =

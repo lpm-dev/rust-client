@@ -1205,3 +1205,32 @@ fn merging_copies_keeps_optional_slots_recorded_only_while_they_cover_every_depe
         Some(vec!["b".to_string(), "c".to_string()])
     );
 }
+
+#[test]
+fn dedupe_install_packages_by_identity_refuses_one_folder_recorded_with_two_manifests() {
+    let row = |fingerprint: &str| {
+        let mut package = install_package_for_tarball("ignored", None);
+        package.name = "@fixture/lib".to_string();
+        package.version = "1.0.0".to_string();
+        package.source = "directory+packages/lib".to_string();
+        package.tarball_url = None;
+        package.manifest_fingerprint = Some(fingerprint.to_string());
+        package
+    };
+    let mut packages = vec![row("sha256-linked"), row("sha256-copied")];
+    let original = format!("{packages:?}");
+
+    let error = dedupe_install_packages_by_identity(&mut packages)
+        .expect_err("one folder recorded from two manifests must fail closed");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("@fixture/lib@1.0.0") && message.contains("manifest"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(format!("{packages:?}"), original);
+
+    let mut same = vec![row("sha256-copied"), row("sha256-copied")];
+    dedupe_install_packages_by_identity(&mut same).expect("one manifest merges");
+    assert_eq!(same.len(), 1);
+}

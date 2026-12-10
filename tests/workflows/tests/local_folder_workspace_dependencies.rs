@@ -443,6 +443,55 @@ async fn an_injected_member_links_the_member_it_reaches_without_walking_into_it(
                 "core+tarball",
                 "{step}"
             );
+            assert!(
+                std::fs::symlink_metadata(
+                    project
+                        .path()
+                        .join("packages/app/node_modules/@fixture/lib")
+                )
+                .is_err(),
+                "{step}: app declares no lib, so it gets no link to it"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_reaching_a_member_the_project_injects_installs_and_replays() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        for edge in &MEMBER_EDGES[..3] {
+            for injection in ["dependenciesMeta", "injectWorkspacePackages"] {
+                let project = if injection == "dependenciesMeta" {
+                    workspace(
+                        *edge,
+                        r#", "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true }"#,
+                    )
+                } else {
+                    let project = workspace(*edge, r#", "@fixture/lib": "workspace:*""#);
+                    project.write_file(
+                        "pnpm-workspace.yaml",
+                        "packages:\n  - \"packages/*\"\ninjectWorkspacePackages: true\n",
+                    );
+                    project
+                };
+                for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+                    let step = format!("{store_version}, {}, {injection}, {args:?}", edge.spec);
+                    remove_install_state(&project, "packages/app");
+                    let output = install(&project, &mock, "packages/app", store_version, args);
+                    assert_succeeded(&output, &step);
+                    assert_eq!(copied_text(&project), "copied+lib", "{step}");
+                    assert_eq!(
+                        node_eval(
+                            &project,
+                            "packages/app",
+                            "process.stdout.write(String(require('copied').lib === require('@fixture/lib')))"
+                        ),
+                        "true",
+                        "{step}: the copied folder reaches the copy of lib the project installs"
+                    );
+                }
+            }
         }
     }
 }

@@ -689,8 +689,8 @@ fn local_folder_copy_fingerprints(
     if may_copy_workspace_members(pkg_content, workspace_snapshot) {
         let members = crate::commands::install::member_copy_folders(project_dir);
         if !members.sources.is_empty() {
-            // A copied member's own `file:` and `link:` folders are copies in
-            // this project's graph too.
+            // A copied member's own `file:` folders are copies in this
+            // project's graph too; its `link:` folders are linked.
             let mut frontier = Vec::new();
             for source in &members.sources {
                 let manifest = lpm_common::read_file_capped(

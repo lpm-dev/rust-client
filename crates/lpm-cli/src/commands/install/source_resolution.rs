@@ -3763,6 +3763,20 @@ fn link_reached_workspace_member(
     Ok(())
 }
 
+/// Whether the install of `project_dir` copies the workspace member
+/// `member` (see [`super::workspace::member_copy_folders`]): a folder copy
+/// that reaches it then reaches that copy, walked like the project's own,
+/// so both describe one package.
+fn install_copies_member(project_dir: &Path, member: &WorkspaceMemberLink) -> bool {
+    crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir()).is_ok_and(
+        |realpath| {
+            super::workspace::member_copy_folders(project_dir)
+                .all
+                .contains(&realpath)
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_workspace_member_source_graph(
     project_dir: &Path,
@@ -3989,7 +4003,9 @@ fn recurse_local_source_deps_with_index(
                 )
                 .map_err(LpmError::Workspace)?;
                 let optional_path = inherited_optional || spec.optional;
-                if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember) {
+                if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember)
+                    && !install_copies_member(project_dir, matched_member)
+                {
                     link_reached_workspace_member(
                         project_dir,
                         spec,
@@ -4137,7 +4153,9 @@ fn recurse_local_source_deps_with_index(
                             ));
                         }
                         let optional_path = inherited_optional || spec.optional;
-                        if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember) {
+                        if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember)
+                            && !install_copies_member(project_dir, member)
+                        {
                             link_reached_workspace_member(
                                 project_dir,
                                 spec,
@@ -4163,8 +4181,14 @@ fn recurse_local_source_deps_with_index(
                                 optional: optional_path,
                             });
                         }
-                        if matches!(workspace_transitives, WorkspaceTransitiveMode::SourceGraph)
-                            || graph_backed_root_link
+                        // A copied folder reaches a member the install copies
+                        // through the copy, as the project's own dependency on
+                        // it does.
+                        if matches!(
+                            workspace_transitives,
+                            WorkspaceTransitiveMode::SourceGraph
+                                | WorkspaceTransitiveMode::LinkedMember
+                        ) || graph_backed_root_link
                         {
                             let root_link_name =
                                 graph_backed_root_link.then(|| spec.local_name.clone());

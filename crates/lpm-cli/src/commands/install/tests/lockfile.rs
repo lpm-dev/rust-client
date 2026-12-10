@@ -4299,6 +4299,7 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
         directory.path(),
         &no_members,
         &mut LinkedManifestCache::default(),
+        &HashSet::new(),
     );
     assert!(copies.is_empty(), "{copies:?}");
 
@@ -4320,6 +4321,7 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
         directory.path(),
         &no_members,
         &mut LinkedManifestCache::default(),
+        &HashSet::new(),
     );
     assert_eq!(copies.links, ["tool"]);
     assert_eq!(
@@ -4345,6 +4347,7 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
         directory.path(),
         &no_members,
         &mut LinkedManifestCache::default(),
+        &HashSet::new(),
     );
     assert_eq!(
         copies.links,
@@ -4461,6 +4464,7 @@ fn bare_link_rows_with_nothing_to_strip_leave_the_graph_and_report_nothing() {
         directory.path(),
         &HashSet::new(),
         &mut LinkedManifestCache::default(),
+        &HashSet::new(),
     );
 
     assert!(copies.is_empty(), "{copies:?}");
@@ -4503,6 +4507,7 @@ fn bare_link_rows_report_each_link_once_in_name_order_with_nothing_to_strip() {
         directory.path(),
         &HashSet::new(),
         &mut LinkedManifestCache::default(),
+        &HashSet::new(),
     );
 
     assert_eq!(copies.links_locked_without_manifest, ["alpha", "zeta"]);
@@ -4529,6 +4534,7 @@ fn a_link_locked_before_its_folder_had_a_manifest_is_reported_and_kept() {
         directory.path(),
         &HashSet::new(),
         &mut LinkedManifestCache::default(),
+        &HashSet::new(),
     );
 
     assert_eq!(copies.links_locked_without_manifest, ["tool"]);
