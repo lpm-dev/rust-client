@@ -508,11 +508,12 @@ fn spelled_path(path: &Path) -> Option<&str> {
 const REGEX_PATH_BUDGET: usize = 8 * 1024;
 
 /// How deep [`push_factored_paths`] nests its groups. The kernel's regex
-/// compiler crashes once it holds about 30 pending operators, two for
-/// each open group and one more for a group opened right after a `|`, as
-/// factoring names that start one another (`member-x`, `member-xx`, …)
-/// would make it; below this depth the rest of each name is spelled
-/// whole.
+/// compiler crashes once it holds 32 operators pending: each group holds
+/// two, one opened after a `|` and a character three, as the groups of a
+/// ladder of names (`a`, `ba`, `bba`, …) factored without a limit are. At
+/// this depth the rules peak at 19, one more for an alternative after a
+/// `|`; what is left of the tree is spelled whole, or factored again as an
+/// alternative of its own.
 const FACTORED_DEPTH: usize = 5;
 
 /// `paths`, sorted by bytes, cut into runs whose factored form
@@ -571,14 +572,103 @@ fn shared_prefix_len(a: &str, b: &str) -> usize {
 
 /// `paths`, sorted by bytes and distinct, as a regex that matches each of
 /// them and nothing else, a prefix several share spelled once, its groups
-/// nested at most [`FACTORED_DEPTH`] deep.
+/// nested at most [`FACTORED_DEPTH`] deep. Where that depth is reached, a
+/// part of the tree whose paths still share a prefix becomes an
+/// alternative of its own after the others, its whole prefix spelled once
+/// and factored from the top again, whenever that is shorter than spelling
+/// each of its paths whole there: folders under one long stem then spell
+/// the stem once, not once each.
 fn push_factored_paths(out: &mut String, paths: &[&str]) {
-    push_factored_paths_within(out, paths, 0, FACTORED_DEPTH);
+    push_factored_paths_capped(out, paths, FACTORED_DEPTH);
+}
+
+fn push_factored_paths_capped(out: &mut String, paths: &[&str], cap: usize) {
+    let mut writer = FactorWriter {
+        out,
+        roots: Vec::new(),
+        cap,
+    };
+    factor_node(&mut writer, paths, 0, cap);
+    while let Some((root, offset)) = writer.roots.pop() {
+        writer.out.push('|');
+        push_regex_escaped_str(writer.out, &root[0][..offset]);
+        factor_node(&mut writer, root, offset, cap);
+    }
 }
 
 /// The length [`push_factored_paths`] writes for `paths`.
 fn factored_len(paths: &[&str]) -> usize {
-    factored_len_within(paths, 0, FACTORED_DEPTH)
+    root_factored_len(paths, 0, FACTORED_DEPTH)
+}
+
+/// The length of `paths`, alike up to `offset`, written as an alternative
+/// of their own: their prefix spelled whole, then factored from the top.
+fn root_factored_len(paths: &[&str], offset: usize, cap: usize) -> usize {
+    let mut measure = FactorMeasure {
+        length: regex_escaped_len(&paths[0][..offset]),
+        cap,
+    };
+    factor_node(&mut measure, paths, offset, cap);
+    measure.length
+}
+
+/// Where the factoring of workspace paths goes: written into a regex, or
+/// measured. Both take the same steps, so the measure is what is written.
+trait FactorSink<'p, 'a> {
+    /// How deep the groups of an alternative nest.
+    fn cap(&self) -> usize;
+    fn escaped(&mut self, text: &str);
+    fn mark(&mut self, mark: char);
+    /// Takes `paths`, alike up to `offset`, as an alternative of their own,
+    /// `length` long with its separator.
+    fn alternative(&mut self, paths: &'p [&'a str], offset: usize, length: usize);
+}
+
+struct FactorWriter<'o, 'p, 'a> {
+    out: &'o mut String,
+    roots: Vec<(&'p [&'a str], usize)>,
+    cap: usize,
+}
+
+impl<'p, 'a> FactorSink<'p, 'a> for FactorWriter<'_, 'p, 'a> {
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn escaped(&mut self, text: &str) {
+        push_regex_escaped_str(self.out, text);
+    }
+
+    fn mark(&mut self, mark: char) {
+        self.out.push(mark);
+    }
+
+    fn alternative(&mut self, paths: &'p [&'a str], offset: usize, _length: usize) {
+        self.roots.push((paths, offset));
+    }
+}
+
+struct FactorMeasure {
+    length: usize,
+    cap: usize,
+}
+
+impl<'p, 'a> FactorSink<'p, 'a> for FactorMeasure {
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn escaped(&mut self, text: &str) {
+        self.length += regex_escaped_len(text);
+    }
+
+    fn mark(&mut self, _mark: char) {
+        self.length += 1;
+    }
+
+    fn alternative(&mut self, _paths: &'p [&'a str], _offset: usize, length: usize) {
+        self.length += length;
+    }
 }
 
 /// The paths the regex for `paths`, all alike up to `offset`, factors at
@@ -604,57 +694,115 @@ fn branches<'p, 'a>(
     rests.chunk_by(move |a, b| a[shared..].chars().next() == b[shared..].chars().next())
 }
 
-fn push_factored_paths_within(out: &mut String, paths: &[&str], offset: usize, depth: usize) {
+/// Factors `paths`, alike up to `offset`, into `sink` with groups at most
+/// `depth` deep.
+fn factor_node<'p, 'a>(
+    sink: &mut impl FactorSink<'p, 'a>,
+    paths: &'p [&'a str],
+    offset: usize,
+    depth: usize,
+) {
     let Some((shared, ends_here, rests)) = factoring_step(paths, offset) else {
         return;
     };
-    push_regex_escaped_str(out, &paths[0][offset..shared]);
+    sink.escaped(&paths[0][offset..shared]);
     if rests.is_empty() {
         return;
     }
-    out.push('(');
-    if depth <= 1 {
-        for (index, rest) in rests.iter().enumerate() {
-            if index > 0 {
-                out.push('|');
-            }
-            push_regex_escaped_str(out, &rest[shared..]);
-        }
-    } else {
+    if depth > 1 {
+        sink.mark('(');
         for (index, branch) in branches(rests, shared).enumerate() {
             if index > 0 {
-                out.push('|');
+                sink.mark('|');
             }
-            push_factored_paths_within(out, branch, shared, depth - 1);
+            factor_node(sink, branch, shared, depth - 1);
+        }
+        sink.mark(')');
+        if ends_here {
+            sink.mark('?');
+        }
+        return;
+    }
+    // The last group: each branch either spells its paths whole in it or,
+    // when that is longer, becomes an alternative of its own.
+    let whole = |paths: &[&str]| {
+        paths.len() - 1
+            + paths
+                .iter()
+                .map(|path| regex_escaped_len(&path[shared..]))
+                .sum::<usize>()
+    };
+    let cap = sink.cap();
+    let alone = |paths: &'p [&'a str]| Alternative {
+        paths,
+        length: 1 + root_factored_len(paths, shared, cap),
+    };
+    let mut choices: Vec<LastGroupChoice<'p, 'a>> = branches(rests, shared)
+        .map(|branch| match (branch.len() > 1).then(|| alone(branch)) {
+            Some(taken) if taken.length < whole(branch) => LastGroupChoice {
+                kept: &branch[..0],
+                taken: Some(taken),
+            },
+            _ => LastGroupChoice {
+                kept: branch,
+                taken: None,
+            },
+        })
+        .collect();
+    // A prefix that isn't a path keeps a path in its group, so that it never
+    // matches alone: the first of one branch, the rest of which is taken
+    // out, whichever costs least.
+    if !ends_here && choices.iter().all(|choice| choice.kept.is_empty()) {
+        let (index, kept, rest) = choices
+            .iter()
+            .enumerate()
+            .filter_map(|(index, choice)| {
+                let taken = choice.taken?;
+                let rest = alone(&taken.paths[1..]);
+                let kept = &taken.paths[..1];
+                let extra = (whole(kept) + rest.length) as isize - taken.length as isize;
+                Some((extra, index, kept, rest))
+            })
+            .min_by_key(|(extra, ..)| *extra)
+            .map(|(_, index, kept, rest)| (index, kept, rest))
+            .expect("a prefix that isn't a path has a branch");
+        choices[index] = LastGroupChoice {
+            kept,
+            taken: Some(rest),
+        };
+    }
+    if choices.iter().any(|choice| !choice.kept.is_empty()) {
+        sink.mark('(');
+        let mut first = true;
+        for path in choices.iter().flat_map(|choice| choice.kept) {
+            if !first {
+                sink.mark('|');
+            }
+            first = false;
+            sink.escaped(&path[shared..]);
+        }
+        sink.mark(')');
+        if ends_here {
+            sink.mark('?');
         }
     }
-    out.push(')');
-    if ends_here {
-        out.push('?');
+    for taken in choices.into_iter().filter_map(|choice| choice.taken) {
+        sink.alternative(taken.paths, shared, taken.length);
     }
 }
 
-fn factored_len_within(paths: &[&str], offset: usize, depth: usize) -> usize {
-    let Some((shared, ends_here, rests)) = factoring_step(paths, offset) else {
-        return 0;
-    };
-    let mut length = regex_escaped_len(&paths[0][offset..shared]);
-    if rests.is_empty() {
-        return length;
-    }
-    length += 2 + usize::from(ends_here);
-    if depth <= 1 {
-        length += rests.len() - 1;
-        length += rests
-            .iter()
-            .map(|rest| regex_escaped_len(&rest[shared..]))
-            .sum::<usize>();
-    } else {
-        for (index, branch) in branches(rests, shared).enumerate() {
-            length += usize::from(index > 0) + factored_len_within(branch, shared, depth - 1);
-        }
-    }
-    length
+/// Paths taken out of the last group as an alternative of their own, and
+/// its length with its separator.
+#[derive(Clone, Copy)]
+struct Alternative<'p, 'a> {
+    paths: &'p [&'a str],
+    length: usize,
+}
+
+/// What a branch of the last group spells in it, and what is taken out.
+struct LastGroupChoice<'p, 'a> {
+    kept: &'p [&'a str],
+    taken: Option<Alternative<'p, 'a>>,
 }
 
 fn push_regex_escaped_str(out: &mut String, text: &str) {
@@ -1222,8 +1370,9 @@ mod tests {
         assert!(factored.starts_with("^(/(other/tree|ws/("), "{factored}");
     }
 
-    /// The kernel's regex compiler crashes once groups nest about ten deep,
-    /// as factoring names that start one another would make them.
+    /// The kernel's regex compiler crashes once it holds about 30 pending
+    /// operators, some 14 nested groups of this output, as factoring names
+    /// that start one another without a limit would make it.
     #[test]
     fn factored_paths_nest_no_deeper_than_the_kernel_compiles() {
         let names: Vec<String> = (1..=32)
@@ -1250,7 +1399,7 @@ mod tests {
                 Some(*depth)
             })
             .max();
-        assert_eq!(deepest, Some(FACTORED_DEPTH), "{factored}");
+        assert!(deepest <= Some(FACTORED_DEPTH), "{factored}");
         let matcher = regex::Regex::new(&format!("^({factored})(/.*)?$")).unwrap();
         for path in &paths {
             assert!(matcher.is_match(path), "{path} in {factored}");
@@ -1381,37 +1530,111 @@ mod tests {
     }
 
     /// The most operators the kernel's regex compiler holds pending at once
-    /// for `regex`: two, two for each open group, and one more for a group
-    /// opened right after a `|`.
+    /// for `regex`, read as an operator stack: `(` binds loosest, then `|`,
+    /// then the concatenation between two atoms, and an operator pops those
+    /// on the stack that bind as tightly. The compiler crashes at 32.
     fn pending_operators(regex: &str) -> usize {
-        let mut open = Vec::new();
-        let (mut pending, mut most) = (2, 2);
-        let mut previous = None;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Operator {
+            Open,
+            Or,
+            Then,
+        }
+        let binding = |operator: Operator| match operator {
+            Operator::Open => 0,
+            Operator::Or => 1,
+            Operator::Then => 2,
+        };
+        let mut stack: Vec<Operator> = Vec::new();
+        let mut most = 0;
+        let mut push = |stack: &mut Vec<Operator>, operator: Operator| {
+            if operator != Operator::Open {
+                while stack
+                    .last()
+                    .is_some_and(|top| binding(*top) >= binding(operator))
+                {
+                    stack.pop();
+                }
+            }
+            stack.push(operator);
+            most = most.max(stack.len());
+        };
+        let mut after_atom = false;
         let mut characters = regex.chars();
         while let Some(character) = characters.next() {
             match character {
-                '\\' => {
-                    characters.next();
-                }
-                '[' => for _ in characters.by_ref().take_while(|inner| *inner != ']') {},
                 '(' => {
-                    let cost = 2 + usize::from(previous == Some('|'));
-                    open.push(cost);
-                    pending += cost;
-                    most = most.max(pending);
+                    if after_atom {
+                        push(&mut stack, Operator::Then);
+                    }
+                    push(&mut stack, Operator::Open);
+                    after_atom = false;
                 }
-                ')' => pending -= open.pop().unwrap(),
-                _ => {}
+                ')' => {
+                    while stack.pop().is_some_and(|top| top != Operator::Open) {}
+                    after_atom = true;
+                }
+                '|' => {
+                    push(&mut stack, Operator::Or);
+                    after_atom = false;
+                }
+                '?' | '*' | '+' => after_atom = true,
+                _ => {
+                    if after_atom {
+                        push(&mut stack, Operator::Then);
+                    }
+                    match character {
+                        '\\' => {
+                            characters.next();
+                        }
+                        '[' => for _ in characters.by_ref().take_while(|inner| *inner != ']') {},
+                        _ => {}
+                    }
+                    after_atom = true;
+                }
             }
-            previous = Some(character);
         }
         most
+    }
+
+    /// The counter matches what the compiler was seen to hold: a ladder
+    /// factored at this depth holds 19, more than if each group opened
+    /// right after its `|`; a level deeper passes the bound the rules are
+    /// held to, and ten deep reaches the 32 the compiler crashes at.
+    #[test]
+    fn the_operator_count_matches_what_the_kernel_compiler_holds() {
+        let ladder: Vec<String> = ladder(64)
+            .into_iter()
+            .map(|name| format!("/Users/someone/ws/{name}"))
+            .collect();
+        let mut paths: Vec<&str> = ladder.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        let regex = |cap: usize| {
+            let mut factored = String::new();
+            push_factored_paths_capped(&mut factored, &paths, cap);
+            format!("^({factored})(/.*)?$")
+        };
+
+        let at_this_depth = regex(FACTORED_DEPTH);
+        assert_eq!(pending_operators(&at_this_depth), 19, "{at_this_depth}");
+        assert!(pending_operators(&at_this_depth.replace("|b(", "|(")) < 19);
+        assert!(pending_operators(&regex(FACTORED_DEPTH + 1)) > 20);
+        assert!(pending_operators(&regex(10)) >= 32);
     }
 
     #[test]
     fn the_workspace_rules_hold_well_under_the_operators_the_kernel_compiles() {
         let shape = withheld_shape();
-        for names in [prefix_chain(64), ladder(64), random_ab_names(400, 20)] {
+        // Well under the 32 the compiler crashes at: the rules peak at 19,
+        // and a deeper factoring would pass this.
+        let most = 20;
+        let below = stems_below_the_factoring_depth("/Users/someone/ws", 4);
+        for names in [
+            prefix_chain(64),
+            ladder(64),
+            random_ab_names(400, 20),
+            below,
+        ] {
             let paths_owned: Vec<String> = names
                 .iter()
                 .map(|name| format!("/Users/someone/ws/{name}"))
@@ -1421,12 +1644,13 @@ mod tests {
             for chunk in regex_path_chunks(&paths) {
                 let mut factored = String::new();
                 push_factored_paths(&mut factored, chunk);
+                assert!(!factored.contains("|("), "{factored}");
                 for regex in [
                     format!("^({factored})(/.*)?$"),
                     format!("^({factored})/({shape})$"),
                 ] {
                     let operators = pending_operators(&regex);
-                    assert!(operators <= 20, "{operators} pending in {regex}");
+                    assert!(operators <= most, "{operators} pending in {regex}");
                 }
             }
         }
@@ -1502,6 +1726,61 @@ mod tests {
             .collect()
     }
 
+    /// Groups whose folders share a long stem just below the factoring
+    /// depth: a ladder of five names, then many folders under one stem.
+    fn stems_below_the_factoring_depth(root: &str, groups: usize) -> Vec<String> {
+        let stem = "longstem".repeat(23);
+        let mut folders = Vec::new();
+        for group in 0..groups {
+            for steps in 0..5 {
+                folders.push(format!("{root}/{group:02x}/{}a", "b".repeat(steps)));
+            }
+            for index in 0..34 {
+                folders.push(format!("{root}/{group:02x}/bbbbb/{stem}-{index:03}"));
+            }
+        }
+        folders
+    }
+
+    #[test]
+    fn a_stem_folders_share_below_the_factoring_depth_is_written_once() {
+        let names = stems_below_the_factoring_depth("/Users/someone/ws", 1);
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        let mut factored = String::new();
+
+        push_factored_paths(&mut factored, &paths);
+
+        assert_eq!(
+            factored.matches("longstem".repeat(23).as_str()).count(),
+            1,
+            "{factored}"
+        );
+        let matcher = regex::Regex::new(&format!("^({factored})(/.*)?$")).unwrap();
+        for path in &paths {
+            assert!(matcher.is_match(path), "{path} in {factored}");
+        }
+        for other in [
+            "/Users/someone/ws/00/bbbbb",
+            "/Users/someone/ws/00/bb",
+            "/Users/someone/ws/00/bbbbba",
+        ] {
+            assert!(!matcher.is_match(other), "{other} in {factored}");
+        }
+    }
+
+    #[test]
+    fn stems_below_the_factoring_depth_make_a_profile_that_applies_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folders: Vec<PathBuf> = stems_below_the_factoring_depth(root.to_str().unwrap(), 62)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
     #[test]
     fn the_measured_length_of_factored_paths_is_the_length_written() {
         let stems = long_stems_past_the_factoring_depth("/Users/some one/w.s", 40);
@@ -1518,7 +1797,8 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        for names in [stems, chain, mixed] {
+        let below = stems_below_the_factoring_depth("/Users/someone/ws", 2);
+        for names in [stems, chain, mixed, below] {
             let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
             paths.sort_unstable();
             for end in 1..=paths.len() {
