@@ -248,7 +248,9 @@ impl Target {
                 });
             }
             (false, true) => {
-                return Err(failure(format!("{} is no longer a link", path.display())));
+                return Err(AppContainerError::NotALink {
+                    path: path.to_path_buf(),
+                });
             }
             _ => {}
         }

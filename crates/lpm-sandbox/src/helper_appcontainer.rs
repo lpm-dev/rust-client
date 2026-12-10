@@ -278,6 +278,12 @@ pub enum AppContainerError {
         /// Path that resolved to a reparse point.
         path: PathBuf,
     },
+    /// A path a run was to resolve as a link is no longer one.
+    #[error("{path} is no longer a link")]
+    NotALink {
+        /// The path.
+        path: PathBuf,
+    },
     /// `InitializeProcThreadAttributeList` failed sizing or
     /// initializing the attribute list buffer.
     #[error("InitializeProcThreadAttributeList failed with Win32 error {last_error}")]

@@ -1420,18 +1420,23 @@ impl<'a> PreparedAccess<'a> {
     }
 
     /// Lets the run's identity resolve each of `links` until the run ends
-    /// (see [`resolve_link`]).
+    /// (see [`resolve_link`]). One that is gone, or is no longer a link,
+    /// gets nothing, as it holds nothing to take back.
     fn resolve_links(&mut self, links: &[PathBuf]) -> Result<(), AppContainerError> {
         for link in links {
-            resolve_link(link, self.invocation.0)?;
-            self.links.push(link.clone());
+            match resolve_link(link, self.invocation.0) {
+                Ok(()) => self.links.push(link.clone()),
+                Err(error) if identity::left_the_tree(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
 
     /// Takes back what this run set outside its trees, and says what it
     /// took back: the directories it passed through, then the links it
-    /// resolved. What it couldn't take back is logged.
+    /// resolved. A link that is gone, or is no longer a link, holds nothing
+    /// of the run. What it couldn't take back is logged.
     pub(super) fn release(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let sid = self.invocation.0;
         let mut released_links = Vec::with_capacity(self.links.len());
@@ -1439,6 +1444,7 @@ impl<'a> PreparedAccess<'a> {
             // SAFETY: both SIDs are valid for the comparison.
             match remove_allowed_link_aces_where(&link, |ace| unsafe { EqualSid(ace, sid) != 0 }) {
                 Ok(_) => released_links.push(link),
+                Err(error) if identity::left_the_tree(&error) => released_links.push(link),
                 Err(error) => {
                     tracing::warn!(
                         target: "lpm_sandbox::helper_appcontainer",
@@ -1467,7 +1473,8 @@ impl<'a> PreparedAccess<'a> {
 
 /// Gives `sid` [`LINK_ACCESS`] on `link` itself, and nothing on what it
 /// leads to. The link is opened from its parent by a lookup that passes
-/// through no reparse point, and refused unless it is a link.
+/// through no reparse point, and refused ([`AppContainerError::NotALink`])
+/// unless it is a link.
 pub(super) fn resolve_link(link: &Path, sid: PSID) -> Result<(), AppContainerError> {
     let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
         return Err(failure(format!("{} is no link", link.display())));
@@ -1776,23 +1783,45 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_path_that_is_not_a_link_is_refused() {
+    fn a_run_passes_over_a_listed_link_that_is_gone_or_no_longer_a_link() {
         let root = tempfile::tempdir().unwrap();
-        let (link, _) = store_link(root.path());
-        let plain = link.with_file_name("plain");
+        let (first, target) = store_link(root.path());
+        let second = first.with_file_name("second");
+        super::super::tests::make_junction(&second, &target);
+        let plain = first.with_file_name("plain");
         std::fs::create_dir(&plain).unwrap();
-        let before = aces(&plain);
+        let plain_before = aces(&plain);
+        let gone = first.with_file_name("gone");
         let sid = derive_appcontainer_sid("LpmRunNoLinkTest").unwrap();
         let mut access = PreparedAccess::new(&sid);
 
-        let refused = access.resolve_links(std::slice::from_ref(&plain));
+        let resolved = access.resolve_links(&[first.clone(), gone, plain.clone(), second.clone()]);
 
+        assert!(resolved.is_ok(), "{resolved:?}");
         assert!(
-            matches!(&refused, Err(AppContainerError::Setup { reason }) if reason.contains("no longer a link")),
-            "{refused:?}"
+            link_grants(&first, sid.0, LINK_ACCESS) && link_grants(&second, sid.0, LINK_ACCESS)
         );
-        assert_eq!(aces(&plain), before);
-        assert_eq!(access.release(), (Vec::new(), Vec::new()));
+        assert_eq!(aces(&plain), plain_before, "what isn't a link gets nothing");
+        assert_eq!(access.release(), (Vec::new(), vec![second, first]));
+    }
+
+    #[test]
+    fn a_run_that_ends_counts_a_link_that_is_gone_as_taken_back() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let sid = derive_appcontainer_sid("LpmRunLinkGoneTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+        resolve_link(&link, sid.0).unwrap();
+        access.links.push(link.clone());
+        std::fs::remove_dir(&link).unwrap();
+
+        let (_, released) = access.release();
+
+        assert_eq!(
+            released,
+            [link],
+            "a link that is gone holds nothing of the run, so its record can go"
+        );
     }
 
     #[test]

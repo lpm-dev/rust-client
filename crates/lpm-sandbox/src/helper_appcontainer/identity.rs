@@ -554,7 +554,8 @@ fn end_what_stopped_runs_left_running(
 
 /// Removes the identity's traversal of each directory `access` names, its
 /// access to each link, and its read denial on each secret. An entry that
-/// is gone, or became a link or stopped being one, holds none of it. Says what it couldn't take back, and the first
+/// is gone, or became a link or stopped being one, holds none of it
+/// ([`left_the_tree`]). Says what it couldn't take back, and the first
 /// reason. `held_jobs` are those of `access` that something still holds.
 fn take_back(
     access: &RunAccess,
@@ -701,11 +702,11 @@ fn revoke_tree(root: &Path, sid: PSID, every_entry: bool) -> Result<(), AppConta
     Ok(())
 }
 
-/// Whether `error` says an entry is gone or became a link since it was
-/// listed, so it holds no grant of the identity.
-fn left_the_tree(error: &AppContainerError) -> bool {
+/// Whether `error` says an entry is gone, became a link or stopped being
+/// one since it was listed, so it holds no grant of the identity.
+pub(super) fn left_the_tree(error: &AppContainerError) -> bool {
     match error {
-        AppContainerError::ReparsePointRoot { .. } => true,
+        AppContainerError::ReparsePointRoot { .. } | AppContainerError::NotALink { .. } => true,
         AppContainerError::ReadDacl { win32_error, .. }
         | AppContainerError::WriteDacl { win32_error, .. } => {
             matches!(*win32_error, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
