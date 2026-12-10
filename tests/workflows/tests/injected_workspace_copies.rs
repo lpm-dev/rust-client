@@ -397,16 +397,20 @@ fn a_member_an_injected_copy_depends_on_stays_linked_unless_every_dependency_is_
                 &context,
             );
             assert!(!app_links_lib(&project), "{context}: lib is copied");
-            let core_of_lib = node(
+            // Canonicalized as `member_dir` is, so both sides name the file the
+            // same way (Windows adds a `\\?\` prefix Node leaves out).
+            let core_of_lib = std::fs::canonicalize(node(
                 &project,
                 "packages/app",
                 "process.stdout.write(require('fs').realpathSync(require.resolve('@fixture/core', { paths: [require('path').dirname(require.resolve('@fixture/lib'))] })))",
-            );
+            ))
+            .unwrap();
             let core_folder = member_dir(&project, "core").join("index.js");
             assert_eq!(
-                Path::new(&core_of_lib) != core_folder,
+                core_of_lib != core_folder,
                 core_copied,
-                "{context}: lib's copy reaches core at {core_of_lib}"
+                "{context}: lib's copy reaches core at {}",
+                core_of_lib.display()
             );
             assert_eq!(
                 node(
