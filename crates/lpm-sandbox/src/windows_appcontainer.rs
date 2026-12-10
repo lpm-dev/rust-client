@@ -938,6 +938,7 @@ impl WorkspaceReadLists {
                 records.display()
             ),
         })?;
+        sweep_stale_path_lists(records);
         if !reads.readable.is_empty() {
             let paths = reads.readable.iter().map(PathBuf::as_path);
             lists.add(records, "--readable-dirs-file", paths, helper)?;
@@ -1003,7 +1004,7 @@ fn write_path_list<'a>(
             .build_hasher()
             .finish();
         let file = directory.join(format!(
-            "workspace-paths-{}-{unguessed:016x}.txt",
+            "{PATH_LIST_PREFIX}{}-{unguessed:016x}{PATH_LIST_SUFFIX}",
             std::process::id()
         ));
         match std::fs::OpenOptions::new()
@@ -1023,6 +1024,106 @@ fn write_path_list<'a>(
             Err(error) => return Err(unable(error)),
         }
     }
+}
+
+const PATH_LIST_PREFIX: &str = "workspace-paths-";
+const PATH_LIST_SUFFIX: &str = ".txt";
+
+/// How old a file of workspace paths is before a later run takes it for one
+/// no helper will read, whatever wrote it. A helper reads its files as it
+/// starts.
+const STALE_PATH_LIST_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes the files of workspace paths in `records` that runs left behind,
+/// as a parent killed between writing them and its helper reading them
+/// does. Nothing else in the directory is touched.
+fn sweep_stale_path_lists(records: &Path) {
+    let Ok(entries) = std::fs::read_dir(records) else {
+        return;
+    };
+    let files = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().into_string().ok()?;
+        let written = entry.metadata().ok()?.modified().ok()?;
+        Some((name, written))
+    });
+    let stale = stale_path_lists(
+        files,
+        std::time::SystemTime::now(),
+        std::process::id(),
+        process_is_running,
+    );
+    for name in stale {
+        let _ = std::fs::remove_file(records.join(name));
+    }
+}
+
+/// Which of `files`, names in the records directory with when each was
+/// written, are files of workspace paths no helper will read: those
+/// written by a process other than this one, `own`, that `is_running` says
+/// no longer runs, and those [`STALE_PATH_LIST_AGE`] old. This process's
+/// own may be waiting for a helper that is still starting.
+fn stale_path_lists(
+    files: impl IntoIterator<Item = (String, std::time::SystemTime)>,
+    now: std::time::SystemTime,
+    own: u32,
+    is_running: impl Fn(u32) -> bool,
+) -> Vec<String> {
+    files
+        .into_iter()
+        .filter(|(name, written)| {
+            let Some(writer) = path_list_writer(name) else {
+                return false;
+            };
+            let old = now
+                .duration_since(*written)
+                .is_ok_and(|age| age >= STALE_PATH_LIST_AGE);
+            old || (writer != own && !is_running(writer))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The process that wrote the file of workspace paths named `name`, or
+/// `None` for a name [`write_path_list`] doesn't give.
+fn path_list_writer(name: &str) -> Option<u32> {
+    let (writer, unguessed) = name
+        .strip_prefix(PATH_LIST_PREFIX)?
+        .strip_suffix(PATH_LIST_SUFFIX)?
+        .split_once('-')?;
+    let named = !writer.is_empty()
+        && writer.bytes().all(|byte| byte.is_ascii_digit())
+        && unguessed.len() == 16
+        && unguessed.bytes().all(|byte| byte.is_ascii_hexdigit());
+    named.then(|| writer.parse().ok()).flatten()
+}
+
+/// Whether a process with the id `pid` runs. One this user may not open
+/// counts as running.
+fn process_is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: OpenProcess takes no pointers.
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        // An id no process has is refused as an invalid parameter.
+        // SAFETY: reads this thread's last error.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: the handle is open, and a zero timeout only reads its state.
+    let ended = unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
+    // SAFETY: the handle was opened above and isn't used again.
+    unsafe { CloseHandle(process) };
+    !ended
 }
 
 /// The directories the lifecycle child may write, in a fixed order: the
@@ -2432,6 +2533,46 @@ mod tests {
         assert!(!list.exists(), "the run's list goes with it");
         assert_eq!(flag_value(&unrecorded, "--readable-dirs-file"), None);
         assert_eq!(flag_value(&unrecorded, "--listable-dirs-file"), None);
+    }
+
+    #[test]
+    fn the_sweep_takes_only_the_path_lists_no_helper_will_read() {
+        let now = std::time::SystemTime::now();
+        let hour = std::time::Duration::from_secs(60 * 60);
+        let list = |writer: u32| format!("workspace-paths-{writer}-0123456789abcdef.txt");
+        let files = [
+            (list(100), now),
+            (list(200), now),
+            (list(300), now - 25 * hour),
+            (list(7), now - 25 * hour),
+            (
+                "workspace-paths-7-fedcba9876543210.txt".to_owned(),
+                now - hour,
+            ),
+            ("pkg.identity.json".to_owned(), now - 100 * hour),
+            ("pkg.grants.json".to_owned(), now - 100 * hour),
+            ("workspace-paths-100-0123.txt".to_owned(), now - 100 * hour),
+            (
+                "workspace-paths-x-0123456789abcdef.txt".to_owned(),
+                now - 100 * hour,
+            ),
+            (
+                "workspace-paths-100-0123456789abcdef.txt.tmp".to_owned(),
+                now - 100 * hour,
+            ),
+        ];
+        let running = |pid: u32| pid == 200 || pid == 300;
+
+        let stale = stale_path_lists(files, now, 7, running);
+
+        assert_eq!(stale, vec![list(100), list(300), list(7)]);
+    }
+
+    #[test]
+    fn this_process_runs_and_an_id_no_process_has_does_not() {
+        assert!(process_is_running(std::process::id()));
+        // Windows gives process ids in multiples of four.
+        assert!(!process_is_running(u32::MAX - 2));
     }
 
     #[test]
