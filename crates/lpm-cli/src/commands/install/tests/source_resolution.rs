@@ -2683,10 +2683,13 @@ async fn pre_resolve_rejects_link_with_missing_path() {
         &[],
     )
     .await
-    .expect_err("missing link: target must error");
+    .expect_err("store v1 needs a link: folder to exist");
     let msg = err.to_string();
     assert!(msg.contains("missing"), "got: {msg}");
-    assert!(msg.contains("unreadable"), "got: {msg}");
+    assert!(
+        msg.contains("store v1 links a folder's files"),
+        "got: {msg}"
+    );
 }
 
 #[tokio::test]
@@ -2853,6 +2856,34 @@ async fn pre_resolve_links_a_link_folder_with_a_nameless_manifest_under_its_depe
     assert_eq!(
         package.manifest_fingerprint.as_deref(),
         Some(linked.fingerprint.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_direct_link_through_a_regular_file_needs_a_directory_named_where_it_points() {
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let client = Arc::new(RegistryClient::new());
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    std::fs::write(root.join("plain.txt"), b"not a folder").unwrap();
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+
+    let mut deps = HashMap::from([("bad".to_string(), "link:../plain.txt/inside".to_string())]);
+    let error = pre_resolve_non_registry_deps(&client, &store, &app, &mut deps, true, false, &[])
+        .await
+        .expect_err("a link through a file");
+
+    let message = error.to_string();
+    assert!(message.contains("link: requires a directory"), "{message}");
+    assert!(
+        message.contains(&root.join("plain.txt").join("inside").display().to_string()),
+        "the path is named as it resolves: {message}"
+    );
+    assert!(
+        !message.contains("app/..") && !message.contains("app\\.."),
+        "{message}"
     );
 }
 

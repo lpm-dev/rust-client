@@ -469,6 +469,10 @@ impl LinkFolder {
 pub(super) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => path.canonicalize().map(LinkFolder::Folder),
+        Ok(metadata) if metadata.is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "a regular file; use `file:` for a tarball, or for a folder to copy",
+        )),
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
             "not a directory",
@@ -1564,59 +1568,38 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 }
             }
             Ok(lpm_resolver::Specifier::Link { path }) => {
-                // () — link: deps land here. Unlike
-                // file: (which can be tarball OR directory), link: is
-                // ALWAYS a directory. Verify via stat; non-directory
-                // targets surface an actionable manifest-boundary error.
-                //
-                // The pre-flight loop only validates here; the
-                // partition + processing happen below alongside
-                // directory: deps (link: shares the same wrapper-
-                // routing path with `l-` prefix instead of `f-` —
-                // `Source::Link.source_id()` already produces this).
+                // A `link:` names a directory, judged as every other `link:`
+                // is (see [`link_target`]); the processing below links it.
                 let abs_path = project_dir.join(&path);
-                match tokio::fs::metadata(&abs_path).await {
-                    Ok(meta) if meta.is_dir() => {
-                        // Valid link: target — processed below.
-                    }
-                    Ok(meta) if meta.is_file() => {
-                        return Err(LpmError::PackageJson(format!(
-                            "dep '{local_name}' uses link: specifier '{path}' which \
-                             resolves to a regular file ({}). link: requires a directory. \
-                             Use `file:./<name>.tgz` for a local tarball or \
-                             `file:./<dir>` for a directory you want copied.",
-                            abs_path.display()
-                        )));
-                    }
-                    Ok(_) => {
-                        // Symlink-to-something-else / device file / etc.
-                        return Err(LpmError::PackageJson(format!(
-                            "dep '{local_name}' uses link: specifier '{path}' which \
-                             resolves to neither a regular file nor a directory ({}). \
-                             link: requires a directory.",
-                            abs_path.display()
-                        )));
-                    }
+                let unavailable = match link_target(&abs_path) {
+                    Ok(LinkFolder::Folder(_)) => None,
                     // The virtual store links a folder that isn't there yet,
                     // as pnpm does.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && store_v2.is_some() => {}
-                    Err(e) => {
-                        if inherited_optional_registry_roots.contains(local_name) {
-                            tracing::warn!(
-                                dependency = %local_name,
-                                path = %abs_path.display(),
-                                error = %e,
-                                "skipping unavailable optional link dependency"
-                            );
-                            unavailable_optional_sources.push(local_name.clone());
-                            continue;
-                        }
-                        return Err(LpmError::PackageJson(format!(
-                            "dep '{local_name}' uses link: specifier '{path}' but the \
-                             resolved path ({}) is unreadable: {e}",
-                            abs_path.display()
-                        )));
+                    Ok(LinkFolder::Missing(_)) if store_v2.is_some() => None,
+                    Ok(LinkFolder::Missing(folder)) => {
+                        Some(store_v1_missing_link_error(&[(local_name.clone(), folder)]))
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(link_target_error(local_name, &path, &abs_path, &error));
+                    }
+                    Err(error) => Some(LpmError::PackageJson(format!(
+                        "dep '{local_name}' uses link: specifier '{path}' but the \
+                         resolved path ({}) is unreadable: {error}",
+                        link_folder_path(&abs_path).display()
+                    ))),
+                };
+                if let Some(error) = unavailable {
+                    if inherited_optional_registry_roots.contains(local_name) {
+                        tracing::warn!(
+                            dependency = %local_name,
+                            path = %abs_path.display(),
+                            error = %error,
+                            "skipping unavailable optional link dependency"
+                        );
+                        unavailable_optional_sources.push(local_name.clone());
+                        continue;
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -3658,7 +3641,7 @@ fn link_target_error(
     LpmError::DependencySource(format!(
         "dep '{local_name}' uses link: specifier '{raw_path}', but {} is no directory ({error}); \
          link: requires a directory",
-        abs_path.display()
+        link_folder_path(abs_path).display()
     ))
 }
 

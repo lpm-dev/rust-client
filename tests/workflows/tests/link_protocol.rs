@@ -1269,6 +1269,35 @@ async fn a_link_folder_that_declares_dependencies_without_installing_them_is_nam
 }
 
 #[tokio::test]
+async fn a_direct_link_to_or_through_a_regular_file_needs_a_directory_in_every_store_layout() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        for target in ["../plain.txt", "../plain.txt/inside"] {
+            let context = format!("{store_version}, {target}");
+            let project = TempProject::empty(r#"{ "name": "root", "version": "1.0.0" }"#);
+            project.write_file("plain.txt", "not a folder\n");
+            project.write_file(
+                "app/package.json",
+                &format!(
+                    r#"{{ "name": "app", "version": "1.0.0", "dependencies": {{ "bad": "link:{target}" }} }}"#
+                ),
+            );
+            let output = install(&project, &mock, "app", store_version, &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains("link: requires a directory"),
+                "{context}\nstderr: {stderr}"
+            );
+            assert!(
+                std::fs::symlink_metadata(project.path().join("app/node_modules/bad")).is_err(),
+                "{context}"
+            );
+            assert!(!project.path().join("app/lpm.lock").exists(), "{context}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_nested_link_to_a_regular_file_fails_the_install_before_writing_a_lockfile() {
     let mock = MockRegistry::start().await;
     for store_version in ["v1", "v2", "v3"] {
