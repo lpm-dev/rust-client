@@ -594,7 +594,8 @@ impl<'w> WorkspaceLinkGraph<'w> {
 
 /// The local names under which the install of the project at
 /// `project_dir`, whose manifest is `package`, links workspace projects to
-/// their folders: its lockfile keeps no row for them.
+/// their folders: its lockfile keeps no row for them. A member it copies
+/// keeps its row.
 pub(crate) fn workspace_linked_dependency_names(
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
@@ -610,8 +611,8 @@ pub(crate) fn workspace_linked_dependency_names(
     };
     let mut deps = super::manifest::manifest_install_deps(package);
     let Ok(WorkspaceMemberLinks {
-        member_deps,
-        own_peers,
+        mut member_deps,
+        mut own_peers,
         ..
     }) = super::workspace::extract_workspace_member_links(
         project_dir,
@@ -625,6 +626,16 @@ pub(crate) fn workspace_linked_dependency_names(
     else {
         return HashSet::new();
     };
+    if lpm_store::StoreVersion::from_env().uses_virtual_store() {
+        super::workspace::take_member_copies(
+            project_dir,
+            package,
+            &workspace,
+            &members,
+            &mut member_deps,
+            &mut own_peers,
+        );
+    }
     member_deps
         .into_iter()
         .chain(own_peers.links)

@@ -50,7 +50,11 @@ impl WorkspaceMemberLink {
 pub(super) struct WorkspaceInstallContext {
     pub(super) workspace: Option<Arc<lpm_workspace::Workspace>>,
     pub(super) workspace_member_deps: Vec<WorkspaceMemberLink>,
+    /// The members the project depends on or peers on that a virtual-store
+    /// install installs as copies (see [`MemberCopies`]).
     pub(super) direct_workspace_member_deps: Vec<WorkspaceMemberLink>,
+    /// [`MemberCopies::folders`] of this install.
+    pub(super) member_copy_folders: Arc<CopiedMemberFolders>,
     pub(super) own_workspace_peers: OwnWorkspacePeers,
     pub(super) all_workspace_members: Arc<WorkspaceMemberIndex>,
     pub(super) catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
@@ -81,24 +85,291 @@ pub(super) fn prepare_workspace_install_context(
         omit_policy,
         json_output,
     )?;
-    let all_workspace_members = members;
-    let _ = requested_v2_mode;
-    let direct_workspace_member_deps: Vec<WorkspaceMemberLink> = Vec::new();
     let mut own_workspace_peers = own_workspace_peers;
-    own_workspace_peers.store_names = store_entry_names(&direct_workspace_member_deps);
-    // A member installed from the store isn't also linked to its directory,
-    // unless it needs its unbuilt publish projection.
-    workspace_member_deps
-        .retain(|member| !own_workspace_peers.store_names.contains(&member.link_name));
+    let copies = match workspace.as_deref() {
+        Some(workspace) if requested_v2_mode => take_member_copies(
+            project_dir,
+            pkg,
+            workspace,
+            &members,
+            &mut workspace_member_deps,
+            &mut own_workspace_peers,
+        ),
+        _ => MemberCopies::default(),
+    };
+    own_workspace_peers.store_names = copies
+        .direct
+        .iter()
+        .map(|member| member.link_name.clone())
+        .collect();
 
     Ok(WorkspaceInstallContext {
         workspace,
         workspace_member_deps,
-        direct_workspace_member_deps,
+        direct_workspace_member_deps: copies.direct,
+        member_copy_folders: copies.folders,
         own_workspace_peers,
-        all_workspace_members,
+        all_workspace_members: members,
         catalog_resolutions,
     })
+}
+
+/// The workspace members a virtual-store install of a project installs as
+/// copies of their files rather than links to their folders, as
+/// [`lpm_workspace::WorkspaceInjection`] decides it.
+#[derive(Default)]
+pub(super) struct MemberCopies {
+    /// The members the project depends on, or peers on as a required peer,
+    /// that it copies.
+    pub(super) direct: Vec<WorkspaceMemberLink>,
+    /// The folders of every member the install copies: the direct ones and,
+    /// under `injectWorkspacePackages`, the members their copies depend on
+    /// or peer on, at any depth. Every other member a package in the
+    /// install's graph reaches is linked to its folder.
+    pub(super) folders: Arc<CopiedMemberFolders>,
+}
+
+/// The folders of the workspace members an install copies (see
+/// [`MemberCopies::folders`]).
+#[derive(Debug, Default)]
+pub(crate) struct CopiedMemberFolders {
+    /// Each copied member's canonical package folder and, when it has one,
+    /// its publish folder: none of them is linked.
+    pub(crate) all: HashSet<PathBuf>,
+    /// The canonical folder each copy is made from (a member's publish
+    /// folder when it has one), sorted.
+    pub(crate) sources: Vec<PathBuf>,
+}
+
+impl CopiedMemberFolders {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+}
+
+/// Whether a project whose injection is `injection` installs `member`, which
+/// it depends on or peers on, as a copy. A member whose `publishConfig.directory`
+/// isn't built yet stays linked to it: there is nothing to copy until it is.
+fn copies_member(
+    injection: &lpm_workspace::WorkspaceInjection<'_>,
+    member: &WorkspaceMemberLink,
+) -> bool {
+    !member.needs_publish_projection_link() && injection.injects(&member.link_name)
+}
+
+/// Moves the members a virtual-store install of the project at
+/// `project_dir`, whose manifest is `pkg`, copies out of its member links
+/// `member_deps` and `own_peers` (see [`MemberCopies`]). An optional own
+/// peer, and one whose name the project declares for something else, stay
+/// links.
+pub(super) fn take_member_copies(
+    project_dir: &Path,
+    pkg: &lpm_workspace::PackageJson,
+    workspace: &lpm_workspace::Workspace,
+    members: &WorkspaceMemberIndex,
+    member_deps: &mut Vec<WorkspaceMemberLink>,
+    own_peers: &mut OwnWorkspacePeers,
+) -> MemberCopies {
+    let injection = lpm_workspace::WorkspaceInjection::new(&workspace.root_package, pkg);
+    if injection.is_none() {
+        return MemberCopies::default();
+    }
+    let mut direct = Vec::new();
+    member_deps.retain(|member| {
+        let copied = copies_member(&injection, member);
+        if copied {
+            direct.push(member.clone());
+        }
+        !copied
+    });
+    let declared = &own_peers.declared;
+    own_peers.links.retain(|peer| {
+        let copied =
+            !peer.optional && copies_member(&injection, peer) && !declared.hold_against(peer);
+        if copied {
+            direct.push(peer.clone());
+        }
+        !copied
+    });
+    let folders = reached_member_copy_folders(project_dir, workspace, members, &injection, &direct);
+    MemberCopies {
+        direct,
+        folders: Arc::new(folders),
+    }
+}
+
+/// [`MemberCopies::folders`] for the copies `direct` of the project at
+/// `project_dir`, whose injection is `injection`.
+fn reached_member_copy_folders(
+    project_dir: &Path,
+    workspace: &lpm_workspace::Workspace,
+    members: &WorkspaceMemberIndex,
+    injection: &lpm_workspace::WorkspaceInjection<'_>,
+    direct: &[WorkspaceMemberLink],
+) -> CopiedMemberFolders {
+    let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+    let project = canonicalize(project_dir);
+    let mut folders = CopiedMemberFolders {
+        all: HashSet::with_capacity(direct.len() * 2),
+        sources: Vec::with_capacity(direct.len()),
+    };
+    let packages: HashMap<PathBuf, &lpm_workspace::PackageJson> = if injection.injects_all() {
+        linkable_workspace_packages(workspace)
+            .map(|(package, dir)| (canonicalize(dir), package))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut queue: Vec<WorkspaceMemberLink> = direct.to_vec();
+    while let Some(member) = queue.pop() {
+        let package_dir = canonicalize(&member.package_dir);
+        if package_dir == project || !folders.all.insert(package_dir.clone()) {
+            continue;
+        }
+        if member.source_dir != member.package_dir {
+            folders.all.insert(canonicalize(&member.source_dir));
+        }
+        folders.sources.push(canonicalize(member.resolution_dir()));
+        if !injection.injects_all() {
+            continue;
+        }
+        let Some(&package) = packages.get(&package_dir) else {
+            continue;
+        };
+        // A copy holds what the member's manifest needs at run time: its
+        // dependencies and required peers, never its dev dependencies.
+        let mut deps = super::manifest_install_deps(package);
+        deps.retain(|name, _| {
+            package.dependencies.contains_key(name)
+                || package.optional_dependencies.contains_key(name)
+        });
+        let Ok(WorkspaceMemberLinks {
+            member_deps,
+            own_peers,
+            ..
+        }) = extract_workspace_member_links(
+            &member.package_dir,
+            package,
+            &mut deps,
+            Some(workspace),
+            members,
+            InstallOmitPolicy {
+                dev: true,
+                optional: false,
+            },
+            true,
+        )
+        else {
+            continue;
+        };
+        let member_injection =
+            lpm_workspace::WorkspaceInjection::new(&workspace.root_package, package);
+        queue.extend(
+            member_deps
+                .into_iter()
+                .chain(own_peers.links.into_iter().filter(|peer| !peer.optional))
+                .filter(|child| copies_member(&member_injection, child)),
+        );
+    }
+    folders.sources.sort_unstable();
+    folders.sources.dedup();
+    folders
+}
+
+/// [`MemberCopies::folders`] of the install of the project at
+/// `project_dir`: what this command's running install of it computed, or,
+/// outside one, what its manifest on disk asks for. Empty outside a
+/// workspace, under store v1, and for a project that injects nothing.
+pub(crate) fn member_copy_folders(project_dir: &Path) -> Arc<CopiedMemberFolders> {
+    let canonical = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    if let Some(registered) = member_copy_registry().get(&canonical) {
+        return Arc::clone(registered);
+    }
+    member_copy_folders_on_disk(project_dir)
+}
+
+fn member_copy_folders_on_disk(project_dir: &Path) -> Arc<CopiedMemberFolders> {
+    let none = || Arc::clone(&NO_MEMBER_COPIES);
+    if !lpm_store::StoreVersion::from_env().uses_virtual_store() {
+        return none();
+    }
+    let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+    else {
+        return none();
+    };
+    // The manifest as it is now: an install may have rewritten it since the
+    // workspace was discovered.
+    let Ok(manifest) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+        return none();
+    };
+    if lpm_workspace::WorkspaceInjection::new(&workspace.root_package, &manifest).is_none() {
+        return none();
+    }
+    let Ok(members) = workspace_member_index(Some(&workspace)) else {
+        return none();
+    };
+    let mut deps = super::manifest_install_deps(&manifest);
+    let Ok(WorkspaceMemberLinks {
+        mut member_deps,
+        mut own_peers,
+        ..
+    }) = extract_workspace_member_links(
+        project_dir,
+        &manifest,
+        &mut deps,
+        Some(&workspace),
+        &members,
+        InstallOmitPolicy::default(),
+        true,
+    )
+    else {
+        return none();
+    };
+    take_member_copies(
+        project_dir,
+        &manifest,
+        &workspace,
+        &members,
+        &mut member_deps,
+        &mut own_peers,
+    )
+    .folders
+}
+
+/// The [`MemberCopies::folders`] of the installs this command is running,
+/// by canonical project directory, so every step of an install decides
+/// which members it copies the way the install's own manifest did.
+fn member_copy_registry() -> std::sync::MutexGuard<'static, MemberCopyRegistry> {
+    static REGISTRY: std::sync::LazyLock<std::sync::Mutex<MemberCopyRegistry>> =
+        std::sync::LazyLock::new(Default::default);
+    REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+type MemberCopyRegistry = HashMap<PathBuf, Arc<CopiedMemberFolders>>;
+
+/// Holds an install's [`MemberCopies::folders`] in the registry
+/// [`member_copy_folders`] reads while the install runs.
+pub(super) struct MemberCopyRegistration {
+    project: PathBuf,
+}
+
+impl MemberCopyRegistration {
+    pub(super) fn register(project_dir: &Path, folders: &Arc<CopiedMemberFolders>) -> Self {
+        let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+        member_copy_registry().insert(project.clone(), Arc::clone(folders));
+        Self { project }
+    }
+}
+
+impl Drop for MemberCopyRegistration {
+    fn drop(&mut self) {
+        member_copy_registry().remove(&self.project);
+    }
 }
 
 /// The workspace members an install links to their folders, as
@@ -223,18 +494,15 @@ pub(super) fn extract_workspace_member_links(
     })
 }
 
-/// The canonical directories, package and publish, of the workspace members
-/// the install links to their directories rather than from the store.
+/// The canonical directories, package and publish, of every workspace
+/// member, each of which an install links to its directory unless it
+/// copies it (see [`project_linked_member_dirs`]).
 pub(super) fn linked_member_dirs(
     all_workspace_members: &[WorkspaceMemberLink],
-    store_names: &HashSet<String>,
 ) -> HashSet<PathBuf> {
     let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
     let mut dirs = HashSet::with_capacity(all_workspace_members.len());
-    for member in all_workspace_members
-        .iter()
-        .filter(|member| !store_names.contains(&member.link_name))
-    {
+    for member in all_workspace_members {
         dirs.insert(canonicalize(&member.package_dir));
         if member.source_dir != member.package_dir {
             dirs.insert(canonicalize(&member.source_dir));
@@ -269,28 +537,10 @@ pub(crate) fn workspace_project_folders(project_dir: &Path) -> HashMap<PathBuf, 
     folders
 }
 
-/// [`linked_member_dirs`] of an install's `workspace`, whose members are
-/// `all_workspace_members`; built once per workspace an install scope sees
-/// when the install copies no member from the store (`store_names`).
-pub(super) fn workspace_linked_member_dirs(
-    workspace: Option<&Arc<lpm_workspace::Workspace>>,
-    all_workspace_members: &[WorkspaceMemberLink],
-    store_names: &HashSet<String>,
-) -> Arc<HashSet<PathBuf>> {
-    let Some(workspace) = workspace else {
-        return Arc::clone(&NO_LINKED_MEMBER_DIRS);
-    };
-    if !store_names.is_empty() {
-        return Arc::new(linked_member_dirs(all_workspace_members, store_names));
-    }
-    crate::workspace_discovery_cache::linked_member_dirs(workspace, || {
-        linked_member_dirs(all_workspace_members, store_names)
-    })
-}
-
-/// [`linked_member_dirs`] of the workspace `project_dir` belongs to, for an
-/// install that copies no member from the store; built once per workspace
-/// an install scope sees.
+/// The canonical directories, package and publish, of the workspace members
+/// the install of the project at `project_dir` links to their directories:
+/// every member but the ones it copies (see [`member_copy_folders`]). The
+/// set of every member is built once per workspace an install scope sees.
 pub(super) fn project_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<PathBuf>> {
     let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
@@ -298,14 +548,22 @@ pub(super) fn project_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<Path
     else {
         return Arc::clone(&NO_LINKED_MEMBER_DIRS);
     };
-    crate::workspace_discovery_cache::linked_member_dirs(&workspace, || {
+    let every_member = crate::workspace_discovery_cache::linked_member_dirs(&workspace, || {
         workspace_member_index(Some(&workspace))
-            .map(|members| linked_member_dirs(members.members(), &HashSet::new()))
+            .map(|members| linked_member_dirs(members.members()))
             .unwrap_or_default()
-    })
+    });
+    let copied = member_copy_folders(project_dir);
+    if copied.is_empty() {
+        return every_member;
+    }
+    Arc::new(every_member.difference(&copied.all).cloned().collect())
 }
 
 static NO_LINKED_MEMBER_DIRS: std::sync::LazyLock<Arc<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+static NO_MEMBER_COPIES: std::sync::LazyLock<Arc<CopiedMemberFolders>> =
     std::sync::LazyLock::new(Default::default);
 
 /// [`project_linked_member_dirs`] for the install of `project_dir` whose
@@ -366,17 +624,6 @@ pub(super) fn declared_member_versions<'a>(
                 .ok()
                 .map(|version| (member.link_name.clone(), version))
         })
-}
-
-/// The names of the members a virtual-store install links from the store:
-/// every store entry except one that needs its unbuilt publish projection,
-/// which keeps a plain link to that directory.
-fn store_entry_names(direct_members: &[WorkspaceMemberLink]) -> HashSet<String> {
-    direct_members
-        .iter()
-        .filter(|member| !member.needs_publish_projection_link())
-        .map(|member| member.link_name.clone())
-        .collect()
 }
 
 /// The names a project declares as dependencies, each with the workspace
@@ -490,7 +737,8 @@ pub(super) struct OwnWorkspacePeers {
     pub(super) links: Vec<WorkspaceMemberLink>,
     /// The names the project declares.
     pub(super) declared: DeclaredNames,
-    /// Names a virtual-store install links from the store.
+    /// Names a virtual-store install links from the store: the members it
+    /// copies (see [`MemberCopies`]).
     pub(super) store_names: HashSet<String>,
     /// Why peers were left out, for the install to report.
     pub(super) warnings: Vec<String>,

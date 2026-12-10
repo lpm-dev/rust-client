@@ -501,7 +501,7 @@ pub(crate) fn collect_file_link_manifest_bytes_shared(
         });
 
     let copies = if store_version.uses_virtual_store() {
-        local_folder_copy_fingerprints(project_dir, pkg_content, &buf)
+        local_folder_copy_fingerprints(project_dir, pkg_content, &buf, &workspace_snapshot)
     } else {
         Vec::new()
     };
@@ -588,14 +588,26 @@ fn merge_local_manifest_entries(
 /// can't be fingerprinted.
 type LocalFolderCopyFingerprint = (std::path::PathBuf, Option<String>);
 
-/// [`copied_local_folders`] of the virtual-store install of `project_dir`,
-/// each with the fingerprint of the files its copy holds.
+/// The folders the virtual-store install of `project_dir` copies, sorted,
+/// each with the fingerprint of the files its copy holds: its
+/// [`copied_local_folders`], and the folders of the workspace members it
+/// copies (see [`crate::commands::install::member_copy_folders`]).
 fn local_folder_copy_fingerprints(
     project_dir: &std::path::Path,
     pkg_content: &str,
     walked: &[(std::path::PathBuf, Vec<u8>)],
+    workspace_snapshot: &crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot,
 ) -> Vec<LocalFolderCopyFingerprint> {
-    copied_local_folders(project_dir, pkg_content, walked)
+    let mut folders = copied_local_folders(project_dir, pkg_content, walked);
+    if may_copy_workspace_members(pkg_content, workspace_snapshot) {
+        let members = crate::commands::install::member_copy_folders(project_dir);
+        if !members.sources.is_empty() {
+            folders.extend(members.sources.iter().cloned());
+            folders.sort_unstable();
+            folders.dedup();
+        }
+    }
+    folders
         .into_iter()
         .map(|folder| {
             let fingerprint = lpm_store::v2::local_source_fingerprint(&folder);
@@ -698,6 +710,38 @@ fn local_folder_dependencies(
         }
     }
     folders
+}
+
+/// Whether the project whose manifest is `pkg_content`, in the workspace
+/// `workspace_snapshot` describes, may copy a workspace member: its manifest
+/// marks a dependency `injected`, or the workspace root's `package.json` or
+/// `pnpm-workspace.yaml` sets `injectWorkspacePackages`. Never false when it
+/// does; an escape sequence that could spell either counts as a mention.
+fn may_copy_workspace_members(
+    pkg_content: &str,
+    workspace_snapshot: &crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot,
+) -> bool {
+    if workspace_snapshot.entries.is_empty() {
+        return false;
+    }
+    if pkg_content.contains("\"injected\"") || pkg_content.contains("\\u") {
+        return true;
+    }
+    // The snapshot keys the root's files by their own paths and every member
+    // by its folder. Its package.json entry is re-serialized JSON, which
+    // spells every key out; YAML may escape one.
+    workspace_snapshot.entries.iter().any(|(path, content)| {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("package.json") => {
+                memchr::memmem::find(content, b"injectWorkspacePackages").is_some()
+            }
+            Some("pnpm-workspace.yaml") => {
+                memchr::memmem::find(content, b"injectWorkspacePackages").is_some()
+                    || memchr::memchr(b'\\', content).is_some()
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Appends `copies` to the freshness bytes. A folder without a fingerprint
@@ -2294,6 +2338,7 @@ pub(crate) fn package_json_needs_slow_freshness(pkg_content: &str) -> bool {
     pkg_content.contains("\"file:")
         || pkg_content.contains("\"link:")
         || pkg_content.contains("\"workspaces\"")
+        || pkg_content.contains("\"injected\"")
 }
 
 fn mtime_ns_from_metadata(metadata: &std::fs::Metadata) -> Option<u64> {
@@ -2707,7 +2752,8 @@ fn write_install_hash_with_metadata(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .is_ok_and(|s| package_json_needs_slow_freshness(&s))
-        || has_pnpm_workspace_yaml(project_dir);
+        || has_pnpm_workspace_yaml(project_dir)
+        || !crate::commands::install::member_copy_folders(project_dir).is_empty();
     if needs_slow_path {
         write_state_file_owner_only(&sentinel, b"")?;
     } else if sentinel.exists() {
@@ -5092,6 +5138,78 @@ mod tests {
             copied_local_folders(dir.path(), root_pkg, &walked),
             vec![vendor.join("own").canonicalize().unwrap()]
         );
+    }
+
+    fn snapshot_of(
+        entries: &[(&str, &str)],
+    ) -> crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot {
+        crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot::from_normalized_entries(
+            entries
+                .iter()
+                .map(|(path, content)| {
+                    (std::path::PathBuf::from(path), content.as_bytes().to_vec())
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_project_outside_a_workspace_copies_no_member() {
+        assert!(!may_copy_workspace_members(
+            r#"{"dependenciesMeta":{"lib":{"injected":true}}}"#,
+            &snapshot_of(&[])
+        ));
+    }
+
+    #[test]
+    fn a_project_marking_a_dependency_injected_may_copy_a_member() {
+        let snapshot = snapshot_of(&[("/ws/package.json", r#"{"workspaces":["*"]}"#)]);
+        assert!(may_copy_workspace_members(
+            r#"{"dependenciesMeta":{"lib":{"injected":true}}}"#,
+            &snapshot
+        ));
+        assert!(may_copy_workspace_members(
+            r#"{"dependenciesMeta":{"lib":{"injected":true}}}"#,
+            &snapshot
+        ));
+        assert!(!may_copy_workspace_members(
+            r#"{"dependencies":{"lib":"workspace:*"}}"#,
+            &snapshot
+        ));
+    }
+
+    #[test]
+    fn a_workspace_root_setting_inject_workspace_packages_may_copy_a_member() {
+        let manifest = r#"{"dependencies":{"lib":"workspace:*"}}"#;
+        assert!(may_copy_workspace_members(
+            manifest,
+            &snapshot_of(&[(
+                "/ws/package.json",
+                r#"{"lpm":{"injectWorkspacePackages":true}}"#
+            )])
+        ));
+        assert!(may_copy_workspace_members(
+            manifest,
+            &snapshot_of(&[("/ws/pnpm-workspace.yaml", "injectWorkspacePackages: true\n")])
+        ));
+        assert!(may_copy_workspace_members(
+            manifest,
+            &snapshot_of(&[(
+                "/ws/pnpm-workspace.yaml",
+                "\"inject\\x57orkspacePackages\": true\n"
+            )])
+        ));
+    }
+
+    #[test]
+    fn a_member_naming_inject_workspace_packages_does_not_make_others_copy() {
+        assert!(!may_copy_workspace_members(
+            r#"{"dependencies":{"lib":"workspace:*"}}"#,
+            &snapshot_of(&[
+                ("/ws/package.json", r#"{"workspaces":["*"]}"#),
+                ("/ws/lib", r#"{"lpm":{"injectWorkspacePackages":true}}"#),
+            ])
+        ));
     }
 
     #[test]

@@ -3183,6 +3183,7 @@ fn replay_keeps_ambient_peer_non_direct_when_optional_declaration_is_unresolved(
         gate_stats: &GateStats::default(),
         accept_unsafe_sources: false,
         linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
+        member_copies: None,
     })
     .expect("ambient peer graph remains replayable");
     let runtime = result
@@ -4071,5 +4072,91 @@ fn an_edgeless_row_without_recorded_slots_leaves_the_rest_of_the_graph_precise()
         names_of(&packages),
         ["consumer", "host", "child", "leaf"],
         "an older row for a package with no dependencies changes nothing"
+    );
+}
+
+fn member_folder(root: &Path, name: &str, manifest: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), manifest).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn member_row(name: &str, path: &str, fingerprint: &str) -> lpm_lockfile::LockedPackage {
+    lpm_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(format!("directory+{path}")),
+        manifest_fingerprint: Some(fingerprint.to_string()),
+        ..Default::default()
+    }
+}
+
+fn expected_copies(direct: &[(&PathBuf, &str)]) -> ExpectedMemberCopies {
+    let mut folders = super::super::workspace::CopiedMemberFolders::default();
+    for (folder, _) in direct {
+        folders.all.insert((*folder).clone());
+        folders.sources.push((*folder).clone());
+    }
+    ExpectedMemberCopies {
+        folders: Arc::new(folders),
+        direct: direct
+            .iter()
+            .map(|(folder, name)| ((*folder).clone(), (*name).to_string()))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_copied_members_row_with_the_full_manifest_fingerprint_records_its_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
+    let full = read_local_manifest_semantics(&lib).unwrap().fingerprint;
+    let row = member_row("lib", "lib", &full);
+    let copies = expected_copies(&[(&lib, "lib")]);
+    assert!(copies.locked_as_links(&[&row], root.path()).is_empty());
+}
+
+#[test]
+fn a_copied_members_row_with_the_linked_fingerprint_records_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
+    let linked = read_local_manifest_semantics(&lib)
+        .unwrap()
+        .linked_fingerprint;
+    let row = member_row("lib", "lib", &linked);
+    let copies = expected_copies(&[(&lib, "lib")]);
+    assert_eq!(copies.locked_as_links(&[&row], root.path()), ["lib"]);
+}
+
+#[test]
+fn a_copied_member_the_lockfile_has_no_row_for_is_recorded_as_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
+    let copies = expected_copies(&[(&lib, "lib")]);
+    assert_eq!(copies.locked_as_links(&[], root.path()), ["lib"]);
+}
+
+#[test]
+fn a_copied_members_row_whose_manifest_changed_is_not_reported_as_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
+    let row = member_row("lib", "lib", "sha256-recorded-before-an-edit");
+    let copies = expected_copies(&[(&lib, "lib")]);
+    assert!(copies.locked_as_links(&[&row], root.path()).is_empty());
+}
+
+#[test]
+fn rows_of_members_an_install_links_are_not_checked_as_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
+    let linked = read_local_manifest_semantics(&lib)
+        .unwrap()
+        .linked_fingerprint;
+    let row = member_row("lib", "lib", &linked);
+    assert!(
+        ExpectedMemberCopies::default()
+            .locked_as_links(&[&row], root.path())
+            .is_empty()
     );
 }

@@ -71,6 +71,7 @@ pub(super) fn load_lockfile_graph_packages(
             gate_stats,
             accept_unsafe_sources: false,
             linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
+            member_copies: None,
         },
     )
     .ok_or_else(|| {

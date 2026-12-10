@@ -970,6 +970,10 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             if manifest_has_local_file_or_link(&pkg_content) {
                 return Err(format!("local file/link dep in {}", pkg_path.display()));
             }
+            // A copied member's files change without any manifest changing.
+            if !super::member_copy_folders(input.path).is_empty() {
+                return Err(format!("injected workspace dep in {}", pkg_path.display()));
+            }
             let rel_path = if input.path == root {
                 ".".to_string()
             } else {

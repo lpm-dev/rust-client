@@ -1085,6 +1085,7 @@ async fn compute_parity_if_requested(
                     gate_stats: &gate_stats,
                     accept_unsafe_sources: true,
                     linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
+                    member_copies: None,
                 },
             )
             .map(|fast| fast.packages)
