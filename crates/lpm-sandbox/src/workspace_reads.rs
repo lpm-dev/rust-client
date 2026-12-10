@@ -211,8 +211,12 @@ impl Walk {
             let name = entry.file_name();
             let folded_name = folded(&name);
             // A nested project the script doesn't read, or git's data, is
-            // kept from a listing too; LPM's state and build caches are
-            // withheld without hiding their names.
+            // kept from a listing too. LPM's state and build caches are
+            // withheld without hiding their names: they aren't walked, and a
+            // listing grant reaches every directory below it, so hiding what
+            // is inside them, a checkout's `.git` in a tool's cache among it,
+            // would take listing from the folder above, which nearly every
+            // installed member holds them in. Their contents stay unreadable.
             if self.excluded.contains(&path)
                 || !name_is_portable(&name)
                 || folded_name.eq_ignore_ascii_case(GIT_NAME.as_bytes())

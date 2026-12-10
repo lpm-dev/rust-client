@@ -938,7 +938,8 @@ impl WorkspaceReadLists {
                 records.display()
             ),
         })?;
-        sweep_stale_path_lists(records);
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        sweep_stale_path_lists_once(&SWEPT, records);
         if !reads.readable.is_empty() {
             let paths = reads.readable.iter().map(PathBuf::as_path);
             lists.add(records, "--readable-dirs-file", paths, helper)?;
@@ -1033,6 +1034,12 @@ const PATH_LIST_SUFFIX: &str = ".txt";
 /// no helper will read, whatever wrote it. A helper reads its files as it
 /// starts.
 const STALE_PATH_LIST_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// [`sweep_stale_path_lists`] once for each `swept`: what runs of other
+/// processes left behind needs no second look from this one.
+fn sweep_stale_path_lists_once(swept: &std::sync::Once, records: &Path) {
+    swept.call_once(|| sweep_stale_path_lists(records));
+}
 
 /// Removes the files of workspace paths in `records` that runs left behind,
 /// as a parent killed between writing them and its helper reading them
@@ -2566,6 +2573,25 @@ mod tests {
         let stale = stale_path_lists(files, now, 7, running);
 
         assert_eq!(stale, vec![list(100), list(300), list(7)]);
+    }
+
+    #[test]
+    fn a_process_sweeps_the_path_lists_it_finds_once() {
+        let records = tempfile::tempdir().unwrap();
+        // No process has this id: Windows gives them in multiples of four.
+        let left = records.path().join(format!(
+            "workspace-paths-{}-0123456789abcdef.txt",
+            u32::MAX - 2
+        ));
+        let swept = std::sync::Once::new();
+        std::fs::write(&left, "C:\\ws\n").unwrap();
+
+        sweep_stale_path_lists_once(&swept, records.path());
+        assert!(!left.exists(), "the first sweep removes it");
+        std::fs::write(&left, "C:\\ws\n").unwrap();
+        sweep_stale_path_lists_once(&swept, records.path());
+
+        assert!(left.exists(), "a second sweep in the process doesn't run");
     }
 
     #[test]
