@@ -414,10 +414,11 @@ impl Sandbox for LandlockSandbox {
         for (index, path) in self.spec.extra_write_dirs.iter().enumerate() {
             crate::config::revalidate_effective_write_dir(path, index)?;
         }
-        let rules = crate::landlock_rules::describe_rules_with_isolation(
+        let mut rules = crate::landlock_rules::describe_rules_with_isolation(
             &self.spec,
             self.build_cache_isolation,
         );
+        rules.extend(crate::landlock_rules::workspace_read_rules(&self.spec)?);
         crate::mount_aliases::refuse_state_aliases(&self.spec, &rules)?;
 
         let mut command = Command::new(&cmd.program);

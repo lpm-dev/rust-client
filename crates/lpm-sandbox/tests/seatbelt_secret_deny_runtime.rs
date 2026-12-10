@@ -261,21 +261,51 @@ fn seatbelt_secret_read_allow_restores_dotenv_at_runtime() {
     );
 }
 
+/// A spec reading `folders`, whose scratch directory is `scratch` rather
+/// than the whole temp directory the fixtures live in, which the profile
+/// grants as scratch space.
+fn reading_workspace_folders(
+    project_dir: &Path,
+    scratch: &Path,
+    folders: Vec<lpm_sandbox::WorkspaceReadDir>,
+) -> SandboxSpec {
+    let mut spec = fixture_spec(project_dir);
+    spec.tmpdir = scratch.to_path_buf();
+    spec.workspace_read_dirs = folders;
+    spec
+}
+
+fn workspace_folder(dir: &Path, excluded: &[&Path]) -> lpm_sandbox::WorkspaceReadDir {
+    lpm_sandbox::WorkspaceReadDir {
+        dir: dir.to_path_buf(),
+        excluded: excluded.iter().map(|path| path.to_path_buf()).collect(),
+    }
+}
+
 /// A workspace folder a dependency links to is readable, but its secret
-/// files stay denied like the project's own.
+/// files stay denied at any depth, like the project's own.
 #[test]
 fn seatbelt_reads_a_workspace_folder_but_denies_its_secret_files_at_runtime() {
     let project = tempfile::tempdir().expect("project tempdir");
     let member = tempfile::tempdir().expect("member tempdir");
-    std::fs::write(member.path().join("index.js"), "module.exports = 1;\n").unwrap();
-    std::fs::write(member.path().join(".env"), "API_KEY=actually-secret\n").unwrap();
+    let member = member.path();
+    for dir in ["config", "examples/demo"] {
+        std::fs::create_dir_all(member.join(dir)).unwrap();
+    }
+    std::fs::write(member.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(member.join(".env"), "API_KEY=actually-secret\n").unwrap();
+    std::fs::write(member.join("config/.env.production"), "K=nested\n").unwrap();
+    std::fs::write(member.join("examples/demo/.npmrc"), "//r/:_authToken=x\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
     let spec = || {
-        let mut spec = fixture_spec(project.path());
-        spec.workspace_read_dirs = vec![member.path().to_path_buf()];
-        spec
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
     };
 
-    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &member.path().join("index.js"));
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &member.join("index.js"));
     assert_eq!(
         code,
         0,
@@ -284,7 +314,48 @@ fn seatbelt_reads_a_workspace_folder_but_denies_its_secret_files_at_runtime() {
     );
     assert_eq!(stdout, b"module.exports = 1;\n");
 
-    let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &member.path().join(".env"));
-    assert_ne!(code, 0, "the member's .env read must be denied");
-    assert!(stdout.is_empty(), "no .env bytes leak past the deny");
+    for secret in [".env", "config/.env.production", "examples/demo/.npmrc"] {
+        let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &member.join(secret));
+        assert_ne!(code, 0, "{secret} under the member must be denied");
+        assert!(stdout.is_empty(), "no {secret} bytes leak past the deny");
+    }
+}
+
+/// A linked workspace root doesn't open the projects nested in it that the
+/// script doesn't read, nor their secret files.
+#[test]
+fn seatbelt_denies_the_projects_nested_in_a_workspace_folder_at_runtime() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let root = workspace.path();
+    let app = root.join("packages/app");
+    let billing = root.join("packages/billing");
+    std::fs::create_dir_all(billing.join(".aws")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(root.join("index.js"), "module.exports = 'root';\n").unwrap();
+    std::fs::write(app.join("private.js"), "PRIVATE\n").unwrap();
+    std::fs::write(billing.join("index.js"), "BILLING\n").unwrap();
+    std::fs::write(billing.join(".env"), "BILLING_SECRET=1\n").unwrap();
+    std::fs::write(billing.join(".aws/credentials"), "aws_secret=1\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            &app,
+            scratch.path(),
+            vec![workspace_folder(root, &[app.as_path(), billing.as_path()])],
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &root.join("index.js"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"module.exports = 'root';\n");
+    for withheld in [
+        app.join("private.js"),
+        billing.join("index.js"),
+        billing.join(".env"),
+        billing.join(".aws/credentials"),
+    ] {
+        let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &withheld);
+        assert_ne!(code, 0, "{} must stay unreadable", withheld.display());
+        assert!(stdout.is_empty(), "{} leaked bytes", withheld.display());
+    }
 }

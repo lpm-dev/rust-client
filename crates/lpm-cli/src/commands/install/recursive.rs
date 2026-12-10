@@ -101,6 +101,9 @@ struct WorkspaceInstallTarget {
     // workspace dependency edges, the sequential chain between
     // script-bearing targets, and (for the root) every member.
     schedule_after: Vec<usize>,
+    // Indices of the earlier targets this one links: the projects it links,
+    // or the last target of a cycle it links.
+    links: Vec<usize>,
 }
 
 struct WorkspaceInstallOutcome {
@@ -267,10 +270,15 @@ async fn run_selected_workspace_install(
                 workspace.root.display(),
             )));
         }
-        // One discovery scope, so the selection resolves each path once.
-        let mut targets = crate::workspace_discovery_cache::with_discovery(Arc::clone(&workspace), || {
-            select_workspace_install_targets(&workspace, selection, options.omit_policy)
-        })?;
+        // One cache for the selection, the replay check and every target, so
+        // each path is resolved and the member index built once.
+        let workspace_freshness_cache =
+            Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default());
+        let mut targets = crate::workspace_discovery_cache::with_discovery(
+            Arc::clone(&workspace),
+            Arc::clone(&workspace_freshness_cache),
+            || select_workspace_install_targets(&workspace, selection, options.omit_policy),
+        )?;
         let discovery_ms = duration_ms(discovery_started.elapsed());
         let legacy_importers = workspace
             .members
@@ -400,13 +408,19 @@ async fn run_selected_workspace_install(
 
         let replay_check_started = Instant::now();
         let targets_need_materialization = workspace_targets_need_materialization(&targets);
-        let lockfile_replay_ready = workspace_targets_are_lockfile_replay_ready(
-            client,
-            &workspace,
-            &targets,
-            &options,
-            &workspace_lockfile_coordinator,
-            root_provider_fingerprint.as_deref(),
+        let lockfile_replay_ready = crate::workspace_discovery_cache::with_discovery(
+            Arc::clone(&workspace),
+            Arc::clone(&workspace_freshness_cache),
+            || {
+                workspace_targets_are_lockfile_replay_ready(
+                    client,
+                    &workspace,
+                    &targets,
+                    &options,
+                    &workspace_lockfile_coordinator,
+                    root_provider_fingerprint.as_deref(),
+                )
+            },
         );
         let replay_check_ms = duration_ms(replay_check_started.elapsed());
         let unshared_local_source_roots = scripted_local_source_provider_roots(&targets);
@@ -437,6 +451,7 @@ async fn run_selected_workspace_install(
             && targets
                 .iter()
                 .all(|target| !target.lifecycle.has_scripts() && target.resolve_ahead_eligible);
+        let waits_for_scripts = targets_waiting_for_scripts(&targets);
         let mut workspace_union_participants = if !lockfile_replay_ready
             && !options.offline
             && !options.force
@@ -459,6 +474,7 @@ async fn run_selected_workspace_install(
                         };
                     (target.has_registry_resolution_roots
                         && scripts_allow_union
+                        && !waits_for_scripts[index]
                         && target.resolve_ahead_eligible)
                         .then_some(index)
                 })
@@ -487,6 +503,7 @@ async fn run_selected_workspace_install(
                     && !lockfile_replay_ready
                     && !options.offline
                     && !targets[*index].lifecycle.has_scripts()
+                    && !waits_for_scripts[*index]
                     && targets[*index].resolve_ahead_eligible
             })
             .map(|_| {
@@ -597,8 +614,6 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|target| (target.path.clone(), target.lifecycle.has_dev_preinstall()))
             .collect();
-        let workspace_freshness_cache =
-            Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default());
         let any_script_ran = Arc::new(AtomicBool::new(false));
         let install_records_withheld = Arc::new(AtomicBool::new(false));
         let setup_timing = RecursiveSetupTiming {
@@ -688,7 +703,9 @@ async fn run_selected_workspace_install(
                                 root_target_index == Some(index)
                             } else {
                                 resolution_task_indices[index].is_some()
-                                    || (lockfile_replay_ready && !plan.lifecycle.has_scripts())
+                                    || (lockfile_replay_ready
+                                        && !plan.lifecycle.has_scripts()
+                                        && !waits_for_scripts[index])
                                     || plan.schedule_after.iter().all(|dep| done[*dep])
                             }
                         });
@@ -1575,6 +1592,23 @@ fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) ->
         .any(|target| !target.path.join("node_modules").is_dir())
 }
 
+/// For each target, whether it links, directly or through the targets it
+/// links, a target with lifecycle scripts: it waits for those scripts, since
+/// they may build what it links (a member's generated bin, its publish
+/// directory), even when it has no scripts itself.
+fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> {
+    let mut waits = vec![false; targets.len()];
+    for index in 0..targets.len() {
+        waits[index] = targets[index]
+            .links
+            .iter()
+            .any(|&linked| targets[linked].lifecycle.has_scripts() || waits[linked]);
+    }
+    waits
+}
+
+/// A scripted root covers every folder under it: its hooks may rewrite any
+/// of them.
 fn scripted_local_source_provider_roots(targets: &[WorkspaceInstallTarget]) -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(targets.len());
     for target in targets {
@@ -1610,16 +1644,10 @@ fn package_install_dependency_count(package: &lpm_workspace::PackageJson) -> usi
         .saturating_add(package.peer_dependencies.len())
 }
 
-fn package_declares_dependency(package: &lpm_workspace::PackageJson, name: &str) -> bool {
-    package.dependencies.contains_key(name)
-        || package.dev_dependencies.contains_key(name)
-        || package.optional_dependencies.contains_key(name)
-        || package.peer_dependencies.contains_key(name)
-}
-
 fn package_has_registry_resolution_roots(
     package: &lpm_workspace::PackageJson,
     workspace: &lpm_workspace::Workspace,
+    members: &workspace::WorkspaceMemberIndex,
 ) -> bool {
     let mut dependencies = manifest_install_deps(package);
     normalize_jsr_manifest_deps(&mut dependencies).is_ok()
@@ -1628,13 +1656,13 @@ fn package_has_registry_resolution_roots(
             &workspace.root_package.catalogs,
         )
         .is_ok()
-        && extract_workspace_protocol_deps(&mut dependencies, workspace).is_ok()
+        && workspace::extract_indexed_workspace_protocol_deps(&mut dependencies, members).is_ok()
         && !dependencies.is_empty()
 }
 
 fn workspace_targets_are_lockfile_replay_ready(
     client: &RegistryClient,
-    workspace: &lpm_workspace::Workspace,
+    workspace: &Arc<lpm_workspace::Workspace>,
     targets: &[WorkspaceInstallTarget],
     options: &RecursiveInstallOptions,
     lockfile_coordinator: &workspace_lockfile::WorkspaceLockfileCoordinator,
@@ -1675,9 +1703,13 @@ fn workspace_targets_are_lockfile_replay_ready(
     let Ok(root_route_table) = RouteTable::from_env_and_filesystem(&workspace.root) else {
         return false;
     };
+    let Ok(members) = workspace::workspace_member_index(Some(workspace)) else {
+        return false;
+    };
     let context = ReplayReadinessContext {
         client,
         workspace,
+        members: &members,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table: &root_route_table,
@@ -1699,6 +1731,7 @@ fn workspace_targets_are_lockfile_replay_ready(
 struct ReplayReadinessContext<'a> {
     client: &'a RegistryClient,
     workspace: &'a lpm_workspace::Workspace,
+    members: &'a workspace::WorkspaceMemberIndex,
     /// The global `auto-install-peers` setting, which a target's lockfile
     /// records.
     global_auto_install_peers: Option<bool>,
@@ -1730,6 +1763,7 @@ fn target_lockfile_is_replay_ready(
     let ReplayReadinessContext {
         client,
         workspace,
+        members,
         global_auto_install_peers,
         root_provider_fingerprint,
         root_route_table,
@@ -1759,7 +1793,7 @@ fn target_lockfile_is_replay_ready(
         || deps
             .values()
             .any(|specifier| specifier.starts_with("file:") || specifier.starts_with("link:"))
-        || extract_workspace_protocol_deps(&mut deps, workspace).is_err()
+        || workspace::extract_indexed_workspace_protocol_deps(&mut deps, members).is_err()
     {
         return false;
     }
@@ -1842,7 +1876,7 @@ fn target_lockfile_is_replay_ready(
 /// every member, unless a member links it: then it installs before that
 /// member.
 fn select_workspace_install_targets(
-    workspace: &lpm_workspace::Workspace,
+    workspace: &Arc<lpm_workspace::Workspace>,
     selection: TargetSelection<'_>,
     omit_policy: InstallOmitPolicy,
 ) -> Result<Vec<WorkspaceInstallTarget>, LpmError> {
@@ -1947,10 +1981,16 @@ fn select_workspace_install_targets(
             .collect();
         root_linked |= id != ROOT && edges[id].contains(&ROOT);
     }
-    let root_last = everything && !root_linked;
-    if root_last {
-        edges[ROOT].clear();
+    let mut dependents = vec![false; project_count];
+    for linked in edges.iter().flatten() {
+        dependents[*linked] = true;
     }
+    let root_last = everything && !root_linked;
+    let root_links = if root_last {
+        std::mem::take(&mut edges[ROOT])
+    } else {
+        Vec::new()
+    };
     let ordered_members: Vec<usize> = (1..project_count)
         .chain((!root_last).then_some(ROOT))
         .filter(|&id| selected[id])
@@ -1961,34 +2001,41 @@ fn select_workspace_install_targets(
             "workspace links are cyclic; installing each cycle's projects in path order"
         );
     }
-    let mut dependents = vec![false; project_count];
-    for &id in &ordered_members {
-        for &linked in &edges[id] {
-            dependents[linked] = true;
-        }
-    }
 
     let package_of = |id: usize| match id.checked_sub(1) {
         None => &workspace.root_package,
         Some(member) => &workspace.members[member].package,
     };
     let mut targets = Vec::with_capacity(ordered_members.len() + usize::from(root_last));
+    // The last target of the component each placed project belongs to: a
+    // project linking a cycle waits for all of it.
+    let mut component_end_by_id = vec![None::<usize>; project_count];
     let mut target_index_by_id = vec![None::<usize>; project_count];
     for component in &components {
         let component_start = targets.len();
+        // The cycle's first project waits for everything the cycle links
+        // outside itself; each later one waits for the one before it.
+        let mut outside: Vec<usize> = component
+            .iter()
+            .flat_map(|&id| edges[id].iter())
+            .filter_map(|&linked| component_end_by_id[linked])
+            .collect();
+        outside.sort_unstable();
+        outside.dedup();
         for &id in component {
             let path = links.path(id).to_path_buf();
             let package = package_of(id);
-            // Within a cycle each project waits for the one before it; the
-            // links that leave the cycle point at targets already placed.
-            let mut schedule_after: Vec<usize> = edges[id]
+            let schedule_after = if targets.len() == component_start {
+                std::mem::take(&mut outside)
+            } else {
+                vec![targets.len() - 1]
+            };
+            let mut linked_targets: Vec<usize> = edges[id]
                 .iter()
-                .filter_map(|linked| target_index_by_id[*linked])
-                .filter(|&index| index < component_start)
+                .filter_map(|&linked| component_end_by_id[linked].or(target_index_by_id[linked]))
                 .collect();
-            if targets.len() > component_start {
-                schedule_after.push(targets.len() - 1);
-            }
+            linked_targets.sort_unstable();
+            linked_targets.dedup();
             target_index_by_id[id] = Some(targets.len());
             targets.push(WorkspaceInstallTarget {
                 name: match id.checked_sub(1) {
@@ -2008,20 +2055,23 @@ fn select_workspace_install_targets(
                 ),
                 dependency_count: package_install_dependency_count(package),
                 has_registry_resolution_roots: package_has_registry_resolution_roots(
-                    package, workspace,
+                    package,
+                    workspace,
+                    links.members(),
                 ),
                 resolve_ahead_eligible: package_allows_resolution_ahead(
                     package,
                     &workspace.root_package.catalogs,
                 ),
-                has_workspace_dependents: dependents[id]
-                    || (root_last
-                        && package.name.as_deref().is_some_and(|name| {
-                            package_declares_dependency(&workspace.root_package, name)
-                        })),
+                has_workspace_dependents: dependents[id],
                 schedule_after,
+                links: linked_targets,
                 path,
             });
+        }
+        let component_end = targets.len() - 1;
+        for &id in component {
+            component_end_by_id[id] = Some(component_end);
         }
     }
 
@@ -2060,6 +2110,7 @@ fn select_workspace_install_targets(
             has_registry_resolution_roots: package_has_registry_resolution_roots(
                 &workspace.root_package,
                 workspace,
+                links.members(),
             ),
             resolve_ahead_eligible: package_allows_resolution_ahead(
                 &workspace.root_package,
@@ -2067,6 +2118,10 @@ fn select_workspace_install_targets(
             ),
             has_workspace_dependents: false,
             schedule_after,
+            links: root_links
+                .iter()
+                .filter_map(|&linked| component_end_by_id[linked])
+                .collect(),
         });
     }
 
@@ -2775,6 +2830,107 @@ mod tests {
         assert!(!policy.parallel_fresh());
     }
 
+    /// A workspace at `root` with members named and depending as `members`
+    /// say (`workspace:*` links), each scripted when its flag is set.
+    fn workspace_of(root: &Path, members: &[(&str, &[&str], bool)]) -> lpm_workspace::Workspace {
+        let members = members
+            .iter()
+            .map(|(name, links, scripted)| {
+                let path = root.join("packages").join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                let mut package = lpm_workspace::PackageJson {
+                    name: Some((*name).to_string()),
+                    version: Some("1.0.0".to_string()),
+                    ..lpm_workspace::PackageJson::default()
+                };
+                for linked in *links {
+                    package
+                        .dependencies
+                        .insert((*linked).to_string(), "workspace:*".to_string());
+                }
+                if *scripted {
+                    package
+                        .scripts
+                        .insert("postinstall".to_string(), "node -e 0".to_string());
+                }
+                lpm_workspace::WorkspaceMember { path, package }
+            })
+            .collect();
+        lpm_workspace::Workspace {
+            root: root.to_path_buf(),
+            root_package: lpm_workspace::PackageJson::default(),
+            members,
+        }
+    }
+
+    fn target_position(targets: &[WorkspaceInstallTarget], name: &str) -> usize {
+        targets
+            .iter()
+            .position(|target| target.name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_project_linking_a_cycle_waits_for_all_of_it_and_the_cycle_for_what_it_links() {
+        let directory = tempfile::tempdir().unwrap();
+        // app -> cycle-a <-> cycle-b -> dep-d
+        let workspace = workspace_of(
+            directory.path(),
+            &[
+                ("app", &["cycle-a"], false),
+                ("cycle-a", &["cycle-b"], false),
+                ("cycle-b", &["cycle-a", "dep-d"], false),
+                ("dep-d", &[], false),
+            ],
+        );
+
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+
+        let [app, cycle_a, cycle_b, dep_d] =
+            ["app", "cycle-a", "cycle-b", "dep-d"].map(|name| target_position(&targets, name));
+        assert!(dep_d < cycle_a && cycle_a < cycle_b && cycle_b < app);
+        assert_eq!(targets[cycle_a].schedule_after, vec![dep_d]);
+        assert_eq!(targets[cycle_b].schedule_after, vec![cycle_a]);
+        assert_eq!(targets[app].schedule_after, vec![cycle_b]);
+    }
+
+    #[test]
+    fn a_target_waits_for_scripted_targets_it_links_even_through_others() {
+        let directory = tempfile::tempdir().unwrap();
+        // app -> mid -> tool (scripted); other links nothing.
+        let workspace = workspace_of(
+            directory.path(),
+            &[
+                ("app", &["mid"], false),
+                ("mid", &["tool"], false),
+                ("other", &[], false),
+                ("tool", &[], true),
+            ],
+        );
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+
+        let waits = targets_waiting_for_scripts(&targets);
+
+        for (name, waiting) in [
+            ("app", true),
+            ("mid", true),
+            ("other", false),
+            ("tool", false),
+        ] {
+            assert_eq!(waits[target_position(&targets, name)], waiting, "{name}");
+        }
+    }
+
     fn component_order(nodes: &[usize], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
         let paths: Vec<PathBuf> = (0..edges.len())
             .map(|node| PathBuf::from(format!("/ws/{}", char::from(b'z' - node as u8))))
@@ -2815,9 +2971,12 @@ mod tests {
     fn recursive_workspace_install_keeps_non_union_scripted_leaf_parallel() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace_with_scripted_member(directory.path(), false);
-        let targets =
-            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
-                .unwrap();
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
         let policy = large_fresh_workspace_policy();
 
         assert_eq!(
@@ -2833,9 +2992,12 @@ mod tests {
     fn recursive_workspace_scripted_provider_disables_sharing_for_its_source_root() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace_with_scripted_member(directory.path(), true);
-        let targets =
-            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
-                .unwrap();
+        let targets = select_workspace_install_targets(
+            &Arc::new(workspace),
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
 
         assert_eq!(
             scripted_local_source_provider_roots(&targets),
@@ -3099,6 +3261,9 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
+                members: &workspace::WorkspaceMemberIndex::new(
+                    workspace::all_workspace_members(Some(&workspace)).unwrap(),
+                ),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -3129,6 +3294,9 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
+                members: &workspace::WorkspaceMemberIndex::new(
+                    workspace::all_workspace_members(Some(&workspace)).unwrap(),
+                ),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -3168,6 +3336,9 @@ mod tests {
                 ReplayReadinessContext {
                     client,
                     workspace: &workspace,
+                    members: &workspace::WorkspaceMemberIndex::new(
+                        workspace::all_workspace_members(Some(&workspace)).unwrap(),
+                    ),
                     global_auto_install_peers: None,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,
@@ -3211,6 +3382,9 @@ mod tests {
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
                 workspace: &workspace,
+                members: &workspace::WorkspaceMemberIndex::new(
+                    workspace::all_workspace_members(Some(&workspace)).unwrap(),
+                ),
                 global_auto_install_peers: None,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
@@ -3272,6 +3446,7 @@ mod tests {
             resolve_ahead_eligible: package_allows_resolution_ahead(package, &package.catalogs),
             has_workspace_dependents: false,
             schedule_after: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -3294,6 +3469,7 @@ mod tests {
             resolve_ahead_eligible: package_allows_resolution_ahead(package, &package.catalogs),
             has_workspace_dependents: false,
             schedule_after: Vec::new(),
+            links: Vec::new(),
         }
     }
 

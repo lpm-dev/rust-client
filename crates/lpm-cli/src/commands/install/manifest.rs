@@ -2393,6 +2393,11 @@ pub async fn run_install_filtered_add(
             // members they reach to the command, which installs them once
             // every member's install finished.
             let member_installs = super::workspace::MemberInstallScope::enter();
+            // Each target installs as itself, from its finished manifest, so
+            // another target that links it never installs it first.
+            for root in &member_install_roots {
+                super::workspace::note_installed_project(root);
+            }
             if concurrency > 1 {
                 let materialization = Arc::new(
                     super::workspace_materialization::WorkspaceMaterializationCoordinator::default(

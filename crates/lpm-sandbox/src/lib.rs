@@ -172,6 +172,13 @@ mod project_reads;
     all(test, not(target_os = "windows"))
 ))]
 mod secret_paths;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    all(test, not(target_os = "windows"))
+))]
+mod workspace_reads;
 
 // Shared project-secret enumerator plus the Linux bind-mount overlay.
 // Windows production consumes only `enumerate_project_secrets`; the
@@ -249,13 +256,27 @@ pub struct SandboxSpec {
     pub dependency_read_dirs: Vec<PathBuf>,
     /// Workspace folders the script's dependencies link to (workspace
     /// members, or the root), which hold the user's files rather than store
-    /// content. Read-only like [`dependency_read_dirs`](Self::dependency_read_dirs),
-    /// and the secret files the project's are kept from (`.env`, `.npmrc`,
-    /// `.git/config`, …) stay unreadable under each, whatever
+    /// content. The script reads each folder's own files only: not the
+    /// secret catalog's files and directories at any depth (`.env`,
+    /// `.npmrc`, `.ssh`, `*.pem`, …) unless
+    /// [`secret_read_allow`](Self::secret_read_allow) names them, not any
+    /// `.git`, and not the projects nested in it that a folder's
+    /// [`excluded`](WorkspaceReadDir::excluded) names, whatever
     /// [`read_project_full`](Self::read_project_full) says.
-    pub workspace_read_dirs: Vec<PathBuf>,
+    pub workspace_read_dirs: Vec<WorkspaceReadDir>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,
+}
+
+/// A workspace folder a lifecycle script reads (see
+/// [`SandboxSpec::workspace_read_dirs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceReadDir {
+    /// The folder, absolute.
+    pub dir: PathBuf,
+    /// The workspace projects nested in the folder that the script doesn't
+    /// read, absolute.
+    pub excluded: Vec<PathBuf>,
 }
 
 /// Caller-tunable knobs the sandbox factory consumes alongside
@@ -1334,11 +1355,21 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             return Err(SandboxError::InvalidSpec { reason });
         }
     }
-    for path in spec
-        .dependency_read_dirs
+    for folder in &spec.workspace_read_dirs {
+        if spec.home_dir.starts_with(&folder.dir) {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "workspace folder {} holds the home directory; a lifecycle script can't be given it",
+                    folder.dir.display()
+                ),
+            });
+        }
+    }
+    let workspace_paths = spec
+        .workspace_read_dirs
         .iter()
-        .chain(&spec.workspace_read_dirs)
-    {
+        .flat_map(|folder| std::iter::once(&folder.dir).chain(&folder.excluded));
+    for path in spec.dependency_read_dirs.iter().chain(workspace_paths) {
         if !path.is_absolute()
             || path
                 .components()

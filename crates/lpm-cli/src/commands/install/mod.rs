@@ -1813,7 +1813,7 @@ async fn run_with_options_under_store_lock(
         mut workspace_member_deps,
         direct_workspace_member_deps,
         mut own_workspace_peers,
-        all_workspace_members,
+        all_workspace_members: workspace_member_index,
         mut catalog_resolutions,
     } = prepare_workspace_install_context(
         project_dir,
@@ -1823,6 +1823,7 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         json_output,
     )?;
+    let all_workspace_members = workspace_member_index.members();
     for member in workspace_member_deps
         .iter()
         .filter(|member| !member.optional)
@@ -2009,7 +2010,7 @@ async fn run_with_options_under_store_lock(
             project_dir,
             &mut deps,
             &direct_workspace_member_deps,
-            &all_workspace_members,
+            all_workspace_members,
             &root_optional_dependency_names,
             json_output,
             auto_install_peers,
@@ -2146,11 +2147,13 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         required_member_sources: &required_member_sources,
-        linked_member_dirs: &workspace::workspace_linked_member_dirs(
-            workspace.as_ref(),
-            &all_workspace_members,
-            &own_workspace_peers.store_names,
-        ),
+        linked_member_dirs: &|| {
+            workspace::workspace_linked_member_dirs(
+                workspace.as_ref(),
+                all_workspace_members,
+                &own_workspace_peers.store_names,
+            )
+        },
         is_add_invocation,
         auto_install_peers,
         json_output,
@@ -2325,7 +2328,7 @@ async fn run_with_options_under_store_lock(
             &mut deps,
             json_output,
             strict_integrity,
-            &all_workspace_members,
+            all_workspace_members,
             &v2_workspace_root_pre_resolve.optional_registry_roots,
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
@@ -2437,7 +2440,7 @@ async fn run_with_options_under_store_lock(
         v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
         promoted_workspace_registry_roots: &promoted_workspace_registry_roots,
         workspace_member_deps: &mut workspace_member_deps,
-        all_workspace_members: &all_workspace_members,
+        all_workspace_members,
         store: store.clone(),
         store_v2_handle: store_v2_handle.clone(),
         fetch_semaphore: fetch_semaphore.clone(),
@@ -2657,7 +2660,7 @@ async fn run_with_options_under_store_lock(
         project_dir,
         &packages,
         &mut workspace_member_deps,
-        &all_workspace_members,
+        all_workspace_members,
         &direct_workspace_member_deps,
     );
 

@@ -100,7 +100,7 @@ pub(super) struct WorkspaceLinkGraph<'w> {
     by_path: HashMap<PathBuf, usize>,
     /// Canonical package and publish directories, to their projects.
     by_dir: HashMap<PathBuf, usize>,
-    members: WorkspaceMemberIndex,
+    members: Arc<WorkspaceMemberIndex>,
     omit_policy: InstallOmitPolicy,
     links: Vec<Option<Vec<usize>>>,
     /// The projects each project's importer reaches, found for every
@@ -112,12 +112,11 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// The graph of `workspace` for installs that leave out what
     /// `omit_policy` omits.
     pub(super) fn new(
-        workspace: &'w lpm_workspace::Workspace,
+        workspace: &'w Arc<lpm_workspace::Workspace>,
         omit_policy: InstallOmitPolicy,
     ) -> Result<Self, LpmError> {
         let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-        let members =
-            WorkspaceMemberIndex::new(super::workspace::all_workspace_members(Some(workspace))?);
+        let members = super::workspace::workspace_member_index(Some(workspace))?;
         let mut paths = Vec::with_capacity(workspace.members.len() + 1);
         paths.push(workspace.root.clone());
         paths.extend(workspace.members.iter().map(|member| member.path.clone()));
@@ -141,7 +140,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
         }
         let project_count = paths.len();
         Ok(Self {
-            workspace,
+            workspace: workspace.as_ref(),
             paths,
             canonical,
             by_path,
@@ -155,6 +154,11 @@ impl<'w> WorkspaceLinkGraph<'w> {
 
     pub(super) fn len(&self) -> usize {
         self.paths.len()
+    }
+
+    /// The workspace's projects an install can link, indexed.
+    pub(super) fn members(&self) -> &WorkspaceMemberIndex {
+        &self.members
     }
 
     /// The project whose package or publish directory is the canonical
@@ -325,42 +329,84 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// The projects whose folders the rows of `id`'s importer name, reached
     /// from the root resolutions of the dependencies its manifest still
     /// declares as `recorded` records them and its install keeps, through
-    /// dependencies the install keeps.
+    /// dependencies the install keeps. An optional peer never reaches its
+    /// provider, as the install keeps it only when something else does. None
+    /// when the overrides or resolutions the importer was resolved with have
+    /// changed, and no `catalog:` dependency counts once the catalogs have:
+    /// those can move a dependency off what the rows record. A folder row
+    /// counts only while its project still has the recorded version.
     fn reached_projects<'l>(
         &self,
         id: usize,
-        recorded: Option<&lpm_lockfile::ImporterSnapshot>,
+        recorded: Option<&'l lpm_lockfile::ImporterSnapshot>,
         root_resolutions: &lpm_lockfile::RootResolutions,
         rows: impl Iterator<Item = &'l lpm_lockfile::LockedPackage>,
     ) -> Vec<usize> {
+        let package = self.package(id);
+        let catalogs_changed = match recorded {
+            Some(recorded) => {
+                let Some(current) = self.resolution_settings(id) else {
+                    return Vec::new();
+                };
+                if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
+                    || !same_entries(&recorded.overrides, &current.overrides)
+                    || !same_entries(&recorded.resolutions, &current.resolutions)
+                {
+                    return Vec::new();
+                }
+                recorded.catalogs.len() != current.catalogs.len()
+                    || recorded.catalogs.iter().any(|(name, entries)| {
+                        current
+                            .catalogs
+                            .get(name)
+                            .is_none_or(|current| !same_entries(entries, current))
+                    })
+            }
+            None => false,
+        };
         let by_instance: HashMap<lpm_common::PackageInstanceId, &lpm_lockfile::LockedPackage> =
             rows.filter_map(|row| Some((row.instance_id?, row)))
                 .collect();
-        let package = self.package(id);
         let omit = self.omit_policy;
+        let optional_peer = |name: &str| {
+            package
+                .peer_dependencies_meta
+                .get(name)
+                .is_some_and(|meta| meta.optional)
+        };
+        // One spec per name, as the install takes it: an optional
+        // dependency's, then a dependency's, then a dev dependency's, then a
+        // required own peer's.
+        let current_spec = |name: &str| -> Option<&str> {
+            if let Some(spec) = package.optional_dependencies.get(name) {
+                return (!omit.optional).then_some(spec.as_str());
+            }
+            if let Some(spec) = package.dependencies.get(name) {
+                return Some(spec);
+            }
+            if let Some(spec) = package.dev_dependencies.get(name) {
+                return (!omit.dev).then_some(spec.as_str());
+            }
+            package
+                .peer_dependencies
+                .get(name)
+                .filter(|_| !optional_peer(name))
+                .map(String::as_str)
+        };
+        let recorded_spec = |recorded: &'l lpm_lockfile::ImporterSnapshot, name: &str| {
+            recorded
+                .optional_dependencies
+                .get(name)
+                .or_else(|| recorded.dependencies.get(name))
+                .or_else(|| recorded.dev_dependencies.get(name))
+                .or_else(|| recorded.peer_dependencies.get(name))
+                .map(String::as_str)
+        };
         let kept = |name: &str| {
-            let declared =
-                |current: &HashMap<String, String>,
-                 recorded: Option<&std::collections::BTreeMap<String, String>>| {
-                    current.get(name).is_some_and(|spec| {
-                        recorded.is_none_or(|recorded| recorded.get(name) == Some(spec))
-                    })
-                };
-            declared(&package.dependencies, recorded.map(|r| &r.dependencies))
-                || declared(
-                    &package.peer_dependencies,
-                    recorded.map(|r| &r.peer_dependencies),
-                )
-                || (!omit.optional
-                    && declared(
-                        &package.optional_dependencies,
-                        recorded.map(|r| &r.optional_dependencies),
-                    ))
-                || (!omit.dev
-                    && declared(
-                        &package.dev_dependencies,
-                        recorded.map(|r| &r.dev_dependencies),
-                    ))
+            current_spec(name).is_some_and(|spec| {
+                recorded.is_none_or(|recorded| recorded_spec(recorded, name) == Some(spec))
+                    && !(catalogs_changed && spec.starts_with("catalog:"))
+            })
         };
         let mut seen = HashSet::new();
         let mut pending: Vec<&lpm_lockfile::LockedPackage> = root_resolutions
@@ -378,6 +424,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             }
             if let Some(folder) = local_folder(row)
                 && let Some(project) = self.project_of(&canonicalize(&self.paths[id].join(folder)))
+                && self.package(project).version.as_deref().unwrap_or("0.0.0") == row.version
             {
                 reached.push(project);
             }
@@ -388,7 +435,16 @@ impl<'w> WorkspaceLinkGraph<'w> {
                     !(omit.optional && row.optional_dependencies.binary_search(local).is_ok())
                 })
                 .map(|(_, target)| target);
-            for target in dependencies.chain(row.peer_targets.values()) {
+            let peers = row
+                .peer_targets
+                .iter()
+                .filter(|(local, _)| {
+                    !row.peer_edges
+                        .iter()
+                        .any(|edge| edge.optional && edge.local_name == **local)
+                })
+                .map(|(_, target)| target);
+            for target in dependencies.chain(peers) {
                 if seen.insert(*target)
                     && let Some(next) = by_instance.get(target)
                 {
@@ -397,6 +453,32 @@ impl<'w> WorkspaceLinkGraph<'w> {
             }
         }
         reached
+    }
+
+    /// The catalogs, overrides and resolutions the install of `id` resolves
+    /// its dependencies with now, as its importer snapshot records them;
+    /// `None` when they don't resolve, which the install itself reports.
+    fn resolution_settings(&self, id: usize) -> Option<ResolutionSettings<'w>> {
+        let package = self.package(id);
+        let mut deps = super::manifest::manifest_install_deps(package);
+        let mut catalog_resolutions = lpm_workspace::resolve_catalog_protocol(
+            &mut deps,
+            &self.workspace.root_package.catalogs,
+        )
+        .ok()?;
+        let state = super::prepare_override_resolution_state(super::OverrideResolutionInput {
+            package,
+            workspace_root: Some(&self.workspace.root_package),
+            catalog_resolutions: &mut catalog_resolutions,
+        })
+        .ok()?;
+        Some(ResolutionSettings {
+            lpm_overrides: state.lpm_overrides,
+            overrides: state.overrides.into_owned(),
+            resolutions: state.resolutions.into_owned(),
+            // The catalogs overrides resolve against: the root's.
+            catalogs: &self.workspace.root_package.catalogs,
+        })
     }
 
     /// The projects `starts` link, directly or through the projects they
@@ -438,10 +520,9 @@ pub(crate) fn workspace_linked_dependency_names(
     else {
         return HashSet::new();
     };
-    let Ok(members) = super::workspace::all_workspace_members(Some(&*workspace)) else {
+    let Ok(members) = super::workspace::workspace_member_index(Some(&workspace)) else {
         return HashSet::new();
     };
-    let members = WorkspaceMemberIndex::new(members);
     let mut deps = super::manifest::manifest_install_deps(package);
     let Ok(WorkspaceMemberLinks {
         member_deps,
@@ -464,6 +545,25 @@ pub(crate) fn workspace_linked_dependency_names(
         .chain(own_peers.links)
         .map(|member| member.link_name)
         .collect()
+}
+
+/// What an importer's dependencies resolve with besides their specs.
+struct ResolutionSettings<'w> {
+    lpm_overrides: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+    resolutions: HashMap<String, String>,
+    catalogs: &'w HashMap<String, HashMap<String, String>>,
+}
+
+/// Whether `recorded` and `current` hold the same entries.
+fn same_entries(
+    recorded: &std::collections::BTreeMap<String, String>,
+    current: &HashMap<String, String>,
+) -> bool {
+    recorded.len() == current.len()
+        && recorded
+            .iter()
+            .all(|(key, value)| current.get(key) == Some(value))
 }
 
 /// The folder a lockfile row names, relative to its importer's.

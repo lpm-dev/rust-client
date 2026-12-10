@@ -153,13 +153,9 @@ pub(crate) fn render_profile_with_toolchain(
         let quoted = quoted_path(&canonical, "dependency read directory")?;
         push_subpath_rule(&mut out, &quoted);
     }
-    let workspace_read_dirs = spec
-        .workspace_read_dirs
-        .iter()
-        .map(|path| canonicalize_or_passthrough(path, "workspace read directory"))
-        .collect::<Result<Vec<_>, _>>()?;
-    for canonical in &workspace_read_dirs {
-        let quoted = quoted_path(canonical, "workspace read directory")?;
+    for path in crate::workspace_reads::readable_workspace_paths(spec)? {
+        let canonical = canonicalize_or_passthrough(&path, "workspace read path")?;
+        let quoted = quoted_path(&canonical, "workspace read path")?;
         push_subpath_rule(&mut out, &quoted);
     }
     if build_cache_isolation {
@@ -235,9 +231,6 @@ pub(crate) fn render_profile_with_toolchain(
     // Specific approved files override these denials; full reads authorize the project.
     if !spec.read_project_full {
         render_secret_denies(&mut out, &canon_project_dir)?;
-    }
-    for canonical in &workspace_read_dirs {
-        render_secret_denies(&mut out, canonical)?;
     }
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
@@ -756,28 +749,30 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_folder_is_readable_with_its_secret_files_denied() {
+    fn a_workspace_folder_is_read_by_its_entries_without_its_secret_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path().canonicalize().unwrap();
+        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(member.join(".env"), "SECRET=1").unwrap();
         let mut spec = spec();
         spec.read_project_full = true;
-        spec.workspace_read_dirs = vec![PathBuf::from("/work/ws/packages/helper")];
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: Vec::new(),
+        }];
 
         let profile = render_profile(&spec, false).unwrap();
 
+        let index = format!("(subpath \"{}\")", member.join("index.js").display());
+        assert!(profile.contains(&index), "{profile}");
         assert!(
-            profile.contains("(subpath \"/work/ws/packages/helper\")"),
+            !profile.contains(&format!("(subpath \"{}\")", member.display())),
+            "the folder isn't granted whole while it holds a secret file:\n{profile}"
+        );
+        assert!(
+            !profile.contains(&member.join(".env").display().to_string()),
             "{profile}"
         );
-        let denies = profile
-            .split("(deny file-read*")
-            .skip(1)
-            .collect::<String>();
-        for secret in [".env", ".npmrc", ".git/config"] {
-            assert!(
-                denies.contains(&format!("(literal \"/work/ws/packages/helper/{secret}\")")),
-                "{secret} stays unreadable under the member, though the project's are \
-                 readable in full:\n{profile}"
-            );
-        }
     }
 
     #[test]

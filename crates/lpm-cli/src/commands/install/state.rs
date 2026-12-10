@@ -573,7 +573,7 @@ pub(super) async fn run_install_freshness_phase(
                             client: input.client,
                             gate_stats: &gate_stats,
                             accept_unsafe_sources: false,
-                            linked_member_dirs: &HashSet::new(),
+                            linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                         })
                         .and_then(|fast| {
                             let locked = fast.lockfile.importers.get(".").and_then(|importer| {

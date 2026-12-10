@@ -71,7 +71,7 @@ pub(super) struct LockfileSelectionInput<'a> {
     /// [`member_required_but_locked_optional`]).
     pub(super) required_member_sources: &'a HashSet<String>,
     /// See [`TryLockfileFastPathInput::linked_member_dirs`].
-    pub(super) linked_member_dirs: &'a HashSet<PathBuf>,
+    pub(super) linked_member_dirs: LinkedMemberDirs<'a>,
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) json_output: bool,
@@ -1331,7 +1331,6 @@ pub(super) async fn run_offline_install_phase(
     }
 
     // Offline replay cannot fresh-resolve, so it trusts lockfile-local source entries.
-    let linked_member_dirs = super::workspace::project_linked_member_dirs(project_dir);
     let fast = try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
         lockfile_path,
         deps: lockfile_deps,
@@ -1342,7 +1341,7 @@ pub(super) async fn run_offline_install_phase(
         client,
         gate_stats,
         accept_unsafe_sources: true,
-        linked_member_dirs: &linked_member_dirs,
+        linked_member_dirs: &|| super::workspace::project_linked_member_dirs(project_dir),
     })
     .ok_or_else(|| {
         LpmError::Lockfile(
@@ -4197,7 +4196,7 @@ pub(super) fn try_lockfile_fast_path(
         client,
         gate_stats,
         accept_unsafe_sources,
-        linked_member_dirs: &HashSet::new(),
+        linked_member_dirs: &|| Arc::new(HashSet::new()),
     })
 }
 
@@ -4213,8 +4212,12 @@ pub(super) struct TryLockfileFastPathInput<'a> {
     pub(super) gate_stats: &'a GateStats,
     pub(super) accept_unsafe_sources: bool,
     /// Canonical directories of the workspace members the install links.
-    pub(super) linked_member_dirs: &'a HashSet<PathBuf>,
+    pub(super) linked_member_dirs: LinkedMemberDirs<'a>,
 }
+
+/// The canonical directories of the workspace members an install links,
+/// found only when a lockfile row is a local folder that could be one.
+pub(super) type LinkedMemberDirs<'a> = &'a dyn Fn() -> Arc<HashSet<PathBuf>>;
 
 pub(super) fn try_lockfile_fast_path_with_optional_roots(
     input: TryLockfileFastPathInput<'_>,
@@ -4354,8 +4357,14 @@ fn try_lockfile_fast_path_from_rows(
         })
         .collect();
 
-    let linked_member_copies =
-        leave_linked_members_bare(&mut packages, lockfile_dir, input.linked_member_dirs);
+    let linked_member_copies = if packages
+        .iter()
+        .any(|package| package.local_folder_source_path().is_some())
+    {
+        leave_linked_members_bare(&mut packages, lockfile_dir, &(input.linked_member_dirs)())
+    } else {
+        Vec::new()
+    };
 
     Some(LockfileFastPath {
         packages,

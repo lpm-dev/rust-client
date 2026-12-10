@@ -406,7 +406,7 @@ async fn run_under_store_lock(
         lifecycle_tools::project_tool_publishers(&lockfile, |instance_id| {
             Some(instance_baselines.get(&instance_id)?.package_dir.clone())
         });
-    let workspace_folders = crate::commands::install::workspace_project_folders(project_dir);
+    let workspace_folders = lifecycle_tools::WorkspaceFolders::of_project(project_dir);
 
     // Collect packages that have lifecycle scripts.
     // When specific package names are requested, inspect only matching packages

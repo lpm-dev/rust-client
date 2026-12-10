@@ -52,7 +52,7 @@ pub(super) struct WorkspaceInstallContext {
     pub(super) workspace_member_deps: Vec<WorkspaceMemberLink>,
     pub(super) direct_workspace_member_deps: Vec<WorkspaceMemberLink>,
     pub(super) own_workspace_peers: OwnWorkspacePeers,
-    pub(super) all_workspace_members: Vec<WorkspaceMemberLink>,
+    pub(super) all_workspace_members: Arc<WorkspaceMemberIndex>,
     pub(super) catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
 }
 
@@ -67,7 +67,7 @@ pub(super) fn prepare_workspace_install_context(
     let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten();
-    let members = WorkspaceMemberIndex::new(all_workspace_members(workspace.as_deref())?);
+    let members = workspace_member_index(workspace.as_ref())?;
     let WorkspaceMemberLinks {
         member_deps: mut workspace_member_deps,
         own_peers: own_workspace_peers,
@@ -81,7 +81,7 @@ pub(super) fn prepare_workspace_install_context(
         omit_policy,
         json_output,
     )?;
-    let all_workspace_members = members.into_members();
+    let all_workspace_members = members;
     let _ = requested_v2_mode;
     let direct_workspace_member_deps: Vec<WorkspaceMemberLink> = Vec::new();
     let mut own_workspace_peers = own_workspace_peers;
@@ -608,6 +608,22 @@ pub(super) fn own_workspace_peer_links(
     (links, warnings)
 }
 
+/// The [`WorkspaceMemberIndex`] of `workspace`, built once per workspace an
+/// install scope sees; empty outside a workspace.
+pub(super) fn workspace_member_index(
+    workspace: Option<&Arc<lpm_workspace::Workspace>>,
+) -> Result<Arc<WorkspaceMemberIndex>, LpmError> {
+    let Some(workspace) = workspace else {
+        return Ok(Arc::clone(&NO_WORKSPACE_MEMBERS));
+    };
+    crate::workspace_discovery_cache::memoized(workspace, || {
+        all_workspace_members(Some(workspace)).map(WorkspaceMemberIndex::new)
+    })
+}
+
+static NO_WORKSPACE_MEMBERS: std::sync::LazyLock<Arc<WorkspaceMemberIndex>> =
+    std::sync::LazyLock::new(|| Arc::new(WorkspaceMemberIndex::new(Vec::new())));
+
 /// The workspace projects an install can link ([`all_workspace_members`]),
 /// indexed once for the extraction of many projects' links.
 pub(super) struct WorkspaceMemberIndex {
@@ -632,10 +648,6 @@ impl WorkspaceMemberIndex {
 
     pub(super) fn members(&self) -> &[WorkspaceMemberLink] {
         &self.members
-    }
-
-    pub(super) fn into_members(self) -> Vec<WorkspaceMemberLink> {
-        self.members
     }
 
     /// The member named `name`; discovery refuses two of one name.
@@ -1122,7 +1134,7 @@ pub(super) fn extract_workspace_protocol_deps(
 
 /// [`extract_workspace_protocol_deps`] against `members`, the workspace's
 /// [`all_workspace_members`], which have passed its checks already.
-fn extract_indexed_workspace_protocol_deps(
+pub(super) fn extract_indexed_workspace_protocol_deps(
     deps: &mut HashMap<String, String>,
     members: &WorkspaceMemberIndex,
 ) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
@@ -1584,6 +1596,7 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
     if to_remove.is_empty() {
         return;
     }
+    to_remove.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     // Apply the extraction: remove the dep + push the member link
     // (deduped against existing workspace_member_deps).

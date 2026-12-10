@@ -82,6 +82,18 @@ pub(crate) fn describe_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
     describe_rules_with_isolation(spec, false)
 }
 
+/// The read rules for the spec's workspace folders: the paths of each the
+/// script may read (see [`crate::workspace_reads`]), so Landlock, which
+/// can't subtract from a grant, never grants a withheld file.
+pub(crate) fn workspace_read_rules(
+    spec: &SandboxSpec,
+) -> Result<Vec<(PathBuf, RuleAccess)>, crate::SandboxError> {
+    Ok(crate::workspace_reads::readable_workspace_paths(spec)?
+        .into_iter()
+        .map(|path| (path, RuleAccess::Read))
+        .collect())
+}
+
 pub(crate) fn describe_rules_with_isolation(
     spec: &SandboxSpec,
     build_cache_isolation: bool,
@@ -112,7 +124,6 @@ pub(crate) fn describe_rules_with_isolation(
     rules.extend(
         spec.dependency_read_dirs
             .iter()
-            .chain(&spec.workspace_read_dirs)
             .cloned()
             .map(|path| (path, RuleAccess::Read)),
     );
@@ -217,6 +228,23 @@ mod tests {
         rules
             .iter()
             .any(|(p, a)| p.as_os_str() == path && *a == access)
+    }
+
+    #[test]
+    fn a_workspace_folder_is_read_by_its_entries_without_its_secret_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path();
+        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(member.join(".env"), "SECRET=1").unwrap();
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.to_path_buf(),
+            excluded: Vec::new(),
+        }];
+
+        let rules = workspace_read_rules(&spec).unwrap();
+
+        assert_eq!(rules, vec![(member.join("index.js"), RuleAccess::Read)]);
     }
 
     #[test]

@@ -395,10 +395,16 @@ pub fn link_workspace_member_bins(
         member_shims(&project_node_modules, &bin_dir, member, &mut desired);
     }
     let desired = one_shim_per_slot(desired);
+    if desired.is_empty() && previous.is_empty() {
+        return Ok(0);
+    }
 
     let bin_dir_is_real = if desired.is_empty() {
         is_real_dir(&bin_dir)?
     } else {
+        // The record goes beside the shims; a state directory it can't go
+        // in stops the run before any shim is written.
+        crate::validation::ensure_child_dir(&state_dir, "project state")?;
         ensure_bin_dir(&bin_dir)?;
         true
     };
@@ -434,12 +440,15 @@ pub fn link_workspace_member_bins(
             owned.push((slot, fingerprint));
         }
     }
+    let unchanged = owned.len() == previous.len()
+        && owned
+            .iter()
+            .all(|(slot, fingerprint)| previous.get(slot) == Some(fingerprint));
     if owned.is_empty() {
-        if state_dir_is_real {
+        if state_dir_is_real && !previous.is_empty() {
             remove_member_bins_record(&record_path)?;
         }
-    } else {
-        crate::validation::ensure_child_dir(&state_dir, "project state")?;
+    } else if !unchanged {
         write_member_bins_record(&record_path, &owned)?;
     }
     Ok(owned.len())
@@ -466,16 +475,26 @@ fn is_link_to_nothing(path: &Path) -> bool {
         && matches!(path.metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// A member shim for one place in `.bin`, and whether its member is linked
-/// under the member's own name.
+/// A member shim for one place in `.bin`, the name its member is linked
+/// under, and whether that is the member's own name.
 struct MemberShimCandidate {
     slot: String,
     shim: MemberShim,
+    link_name: String,
     linked_under_own_name: bool,
 }
 
-/// `candidates` with one shim per place in `.bin`: the first linked under
-/// its member's own name, else the first.
+impl MemberShimCandidate {
+    /// The order in which candidates for one place win: a member linked
+    /// under its own name first, then by the name it is linked under, so the
+    /// winner doesn't depend on the order members are given in.
+    fn precedence(&self) -> (bool, &str) {
+        (!self.linked_under_own_name, &self.link_name)
+    }
+}
+
+/// `candidates` with one shim per place in `.bin` (see
+/// [`MemberShimCandidate::precedence`]).
 fn one_shim_per_slot(candidates: Vec<MemberShimCandidate>) -> Vec<MemberShimCandidate> {
     let mut index_by_slot: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(candidates.len());
@@ -487,7 +506,7 @@ fn one_shim_per_slot(candidates: Vec<MemberShimCandidate>) -> Vec<MemberShimCand
                 kept.push(candidate);
             }
             Some(&index) => {
-                if candidate.linked_under_own_name && !kept[index].linked_under_own_name {
+                if candidate.precedence() < kept[index].precedence() {
                     kept[index] = candidate;
                 }
             }
@@ -573,7 +592,9 @@ fn member_shims(
         #[cfg(unix)]
         {
             let script = member.folder.join(&bin_rel_path);
-            let relative = pathdiff::diff_paths(&target, bin_dir).unwrap_or(target);
+            let Some(relative) = pathdiff::diff_paths(&target, bin_dir) else {
+                continue;
+            };
             let shim = match unix_bin_invocation(&script) {
                 Ok(UnixBinInvocation::Direct) => MemberShim::Link(relative),
                 Ok(invocation) => {
@@ -587,6 +608,7 @@ fn member_shims(
             shims.push(MemberShimCandidate {
                 slot: cmd_name,
                 shim,
+                link_name: member.link_name.to_string(),
                 linked_under_own_name,
             });
         }
@@ -596,6 +618,7 @@ fn member_shims(
                 Ok(content) => shims.push(MemberShimCandidate {
                     slot: format!("{cmd_name}.cmd"),
                     shim: MemberShim::File(content),
+                    link_name: member.link_name.to_string(),
                     linked_under_own_name,
                 }),
                 Err(reason) => {
@@ -638,28 +661,32 @@ fn file_fingerprint(content: &[u8]) -> String {
     format!("file:{}", hex::encode(sha2::Sha256::digest(content)))
 }
 
+/// What a record holds for an entry no member shim writes; it never
+/// matches a recorded shim, which is a link or a file.
+const NOT_A_SHIM: &str = "other";
+
 /// The form of the entry at `path` as a member shim would record it; `None`
 /// when nothing is there.
 fn shim_fingerprint(path: &Path) -> Option<String> {
     let metadata = path.symlink_metadata().ok()?;
     if metadata.file_type().is_symlink() {
         #[cfg(unix)]
-        return Some(
-            std::fs::read_link(path)
-                .map(|target| link_fingerprint(&target))
-                .unwrap_or_default(),
-        );
+        return Some(std::fs::read_link(path).map_or_else(
+            |_| NOT_A_SHIM.to_string(),
+            |target| link_fingerprint(&target),
+        ));
         #[cfg(not(unix))]
-        return Some(String::new());
+        return Some(NOT_A_SHIM.to_string());
     }
     if metadata.is_file() {
         return Some(
-            lpm_common::read_file_capped(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
-                .map(|content| file_fingerprint(&content))
-                .unwrap_or_default(),
+            lpm_common::read_file_capped(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES).map_or_else(
+                |_| NOT_A_SHIM.to_string(),
+                |content| file_fingerprint(&content),
+            ),
         );
     }
-    Some(String::new())
+    Some(NOT_A_SHIM.to_string())
 }
 
 fn read_member_bins_record(path: &Path) -> std::collections::HashMap<String, String> {
@@ -671,7 +698,10 @@ fn read_member_bins_record(path: &Path) -> std::collections::HashMap<String, Str
     content
         .lines()
         .filter_map(|line| line.split_once('\t'))
-        .filter(|(slot, _)| crate::validate_bin_name(slot.trim_end_matches(".cmd"), slot).is_ok())
+        .filter(|(slot, fingerprint)| {
+            (fingerprint.starts_with("link:") || fingerprint.starts_with("file:"))
+                && crate::validate_bin_name(slot.trim_end_matches(".cmd"), slot).is_ok()
+        })
         .map(|(slot, fingerprint)| (slot.to_string(), fingerprint.to_string()))
         .collect()
 }

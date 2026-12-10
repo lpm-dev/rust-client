@@ -123,16 +123,68 @@ pub(super) enum ToolScope<'a> {
 
 /// The workspace projects a lifecycle dependency may link to, by their
 /// canonical package and publish directories, each to its canonical package
-/// directory (see [`crate::commands::install::workspace_project_folders`]).
-pub(super) type WorkspaceFolders = HashMap<PathBuf, PathBuf>;
+/// directory (see [`crate::commands::install::workspace_project_folders`]),
+/// found when first asked for.
+#[derive(Default)]
+pub(super) struct WorkspaceFolders {
+    project_dir: Option<PathBuf>,
+    folders: std::sync::OnceLock<HashMap<PathBuf, PathBuf>>,
+}
+
+impl WorkspaceFolders {
+    /// The folders of the workspace `project_dir` belongs to.
+    pub(super) fn of_project(project_dir: &Path) -> Self {
+        Self {
+            project_dir: Some(project_dir.to_path_buf()),
+            folders: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_folders(folders: HashMap<PathBuf, PathBuf>) -> Self {
+        Self {
+            project_dir: None,
+            folders: std::sync::OnceLock::from(folders),
+        }
+    }
+
+    fn folders(&self) -> &HashMap<PathBuf, PathBuf> {
+        self.folders.get_or_init(|| {
+            self.project_dir
+                .as_deref()
+                .map(crate::commands::install::workspace_project_folders)
+                .unwrap_or_default()
+        })
+    }
+
+    /// The package directory of the project whose package or publish
+    /// directory is the canonical `dir`.
+    fn project_of(&self, dir: &Path) -> Option<&PathBuf> {
+        self.folders().get(dir)
+    }
+
+    /// The package directories of the projects nested in `folder`.
+    fn nested_in(&self, folder: &Path) -> Vec<PathBuf> {
+        let mut nested: Vec<PathBuf> = self
+            .folders()
+            .values()
+            .filter(|project| project.starts_with(folder) && project.as_path() != folder)
+            .cloned()
+            .collect();
+        nested.sort_unstable();
+        nested.dedup();
+        nested
+    }
+}
 
 pub(super) struct LifecycleTools {
     pub(super) bin_dir: PathBuf,
     pub(super) bins: Vec<LifecycleBin>,
     pub(super) read_dirs: Vec<PathBuf>,
     /// The workspace folders the package's dependencies link to, which the
-    /// sandbox lets the script read without their secret files.
-    pub(super) workspace_read_dirs: Vec<PathBuf>,
+    /// sandbox lets the script read without their secret files or the
+    /// projects nested in them.
+    pub(super) workspace_read_dirs: Vec<lpm_sandbox::WorkspaceReadDir>,
     pub(super) graph_identities: Vec<String>,
     pub(super) has_nested_dependency: bool,
     /// Whether the script's `PATH` is npm's: the project's
@@ -211,6 +263,7 @@ impl LifecycleTools {
         let mut queue = vec![(package_dir.clone(), metadata)];
         let mut visited = HashSet::new();
         visited.insert(package_dir.clone());
+        let mut granted_folders: Vec<PathBuf> = Vec::new();
         if let ToolScope::GreenTools {
             registry_packages,
             project_publishers,
@@ -299,18 +352,24 @@ impl LifecycleTools {
                     queue.push((provider, provider_meta));
                     continue;
                 }
-                let Some(project) = workspace_folders.get(&provider) else {
+                let Some(project) = workspace_folders.project_of(&provider) else {
                     return Err(format!(
                         "lifecycle dependency {} links a folder outside the workspace",
                         edge.local
                     ));
                 };
-                tools.record_workspace_folder(&provider, &provider_meta);
+                tools.record_identity(&provider, &provider_meta);
+                granted_folders.push(provider.clone());
                 // A member's code reads what its own install linked into
                 // its project's folder: store packages, and the workspace
                 // projects it links. Nothing else there is the install's.
-                let mut projects = vec![project.clone()];
-                while let Some(project) = projects.pop() {
+                let mut projects = vec![(provider.clone(), project.clone())];
+                while let Some((folder, project)) = projects.pop() {
+                    // Node finds a publish directory's dependencies in its
+                    // project's `node_modules`, outside the folder.
+                    if folder != project {
+                        tools.read_dirs.push(project.join("node_modules"));
+                    }
                     for dependency in installed_dependency_dirs(&project) {
                         if !visited.insert(dependency.clone()) {
                             continue;
@@ -319,9 +378,9 @@ impl LifecycleTools {
                             let dependency_meta = read_graph(&dependency, &root)?;
                             tools.record_dependency(&dependency, &dependency_meta);
                             queue.push((dependency, dependency_meta));
-                        } else if let Some(linked) = workspace_folders.get(&dependency) {
-                            tools.workspace_read_dirs.push(dependency.clone());
-                            projects.push(linked.clone());
+                        } else if let Some(linked) = workspace_folders.project_of(&dependency) {
+                            granted_folders.push(dependency.clone());
+                            projects.push((dependency, linked.clone()));
                         }
                     }
                 }
@@ -352,7 +411,16 @@ impl LifecycleTools {
             .map_err(|e| e.to_string())?;
         tools.read_dirs.push(tools.bin_dir.clone());
         tools.read_dirs.sort_unstable();
-        tools.workspace_read_dirs.sort_unstable();
+        tools.read_dirs.dedup();
+        granted_folders.sort_unstable();
+        granted_folders.dedup();
+        tools.workspace_read_dirs = granted_folders
+            .into_iter()
+            .map(|dir| lpm_sandbox::WorkspaceReadDir {
+                excluded: workspace_folders.nested_in(&dir),
+                dir,
+            })
+            .collect();
         tools.graph_identities.sort_unstable();
         tools.offer_node_gyp(may_need_node_gyp, host_tools)?;
         Ok(tools)
@@ -432,11 +500,6 @@ impl LifecycleTools {
     fn record_dependency(&mut self, directory: &Path, metadata: &LinkMeta) {
         self.record_identity(directory, metadata);
         self.read_dirs.push(directory.to_path_buf());
-    }
-
-    fn record_workspace_folder(&mut self, folder: &Path, metadata: &LinkMeta) {
-        self.record_identity(folder, metadata);
-        self.workspace_read_dirs.push(folder.to_path_buf());
     }
 
     fn record_identity(&mut self, directory: &Path, metadata: &LinkMeta) {

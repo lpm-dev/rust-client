@@ -3182,7 +3182,7 @@ fn replay_keeps_ambient_peer_non_direct_when_optional_declaration_is_unresolved(
         client: &client,
         gate_stats: &GateStats::default(),
         accept_unsafe_sources: false,
-        linked_member_dirs: &HashSet::new(),
+        linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
     })
     .expect("ambient peer graph remains replayable");
     let runtime = result

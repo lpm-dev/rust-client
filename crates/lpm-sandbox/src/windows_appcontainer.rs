@@ -610,24 +610,17 @@ impl AppContainerSandbox {
         for (index, path) in self.spec.extra_write_dirs.iter().enumerate() {
             crate::config::revalidate_effective_write_dir(path, index)?;
         }
-        let secret_policy_error = |error| SandboxError::InvalidSpec {
-            reason: format!("AppContainer secret-read policy preparation failed: {error}"),
-        };
-        let mut secret_read_denied_paths = if self.spec.read_project_full {
+        let secret_read_denied_paths = if self.spec.read_project_full {
             Vec::new()
         } else {
             crate::linux_secret_overlay::enumerate_project_secrets(
                 &self.spec.project_dir,
                 &self.spec.secret_read_allow,
             )
-            .map_err(secret_policy_error)?
+            .map_err(|error| SandboxError::InvalidSpec {
+                reason: format!("AppContainer secret-read policy preparation failed: {error}"),
+            })?
         };
-        secret_read_denied_paths.extend(
-            crate::linux_secret_overlay::enumerate_workspace_folder_secrets(&self.spec)
-                .map_err(secret_policy_error)?,
-        );
-        secret_read_denied_paths.sort_unstable();
-        secret_read_denied_paths.dedup();
 
         let mut helper_cmd = Command::new(&self.helper_path);
 
@@ -678,7 +671,7 @@ impl AppContainerSandbox {
 
         // Broad-read grants (the cross-platform "reads broad"
         // contract). The helper applies DACL R+X ACEs on these.
-        for dir in readable_allow_set(&self.spec) {
+        for dir in readable_allow_set(&self.spec)? {
             helper_cmd.arg("--readable-dir").arg(dir);
         }
         // Tool-dir grants derived
@@ -891,14 +884,14 @@ fn stdio_for_argv(s: SandboxStdio) -> StdioMode {
 /// The writable directories in the project ([`writable_allow_set`]) are
 /// granted after these; DACLs are additive, so an overlap keeps write
 /// access.
-pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
+pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Result<Vec<PathBuf>, SandboxError> {
     let mut out = Vec::with_capacity(2);
     out.extend(crate::project_reads::allowed_project_reads(spec));
     out.extend(spec.dependency_read_dirs.iter().cloned());
-    out.extend(spec.workspace_read_dirs.iter().cloned());
+    out.extend(crate::workspace_reads::readable_workspace_paths(spec)?);
     let nvm = spec.home_dir.join(".nvm").join("versions");
     out.push(nvm);
-    out
+    Ok(out)
 }
 
 /// The directories the lifecycle child may write, in a fixed order: the
@@ -2207,9 +2200,30 @@ mod tests {
     }
 
     #[test]
+    fn readable_set_grants_a_workspace_folders_entries_without_its_secret_files() {
+        let member = tempfile::tempdir().unwrap();
+        std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(member.path().join(".env"), "SECRET=1").unwrap();
+        let mut spec = make_spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.path().to_path_buf(),
+            excluded: Vec::new(),
+        }];
+
+        let set = readable_allow_set(&spec).unwrap();
+
+        assert!(set.contains(&member.path().join("index.js")), "{set:?}");
+        assert!(
+            !set.iter()
+                .any(|path| path == member.path() || *path == member.path().join(".env")),
+            "{set:?}"
+        );
+    }
+
+    #[test]
     fn narrow_readable_set_excludes_project_root_but_keeps_toolchains() {
         let spec = make_spec();
-        let set = readable_allow_set(&spec);
+        let set = readable_allow_set(&spec).unwrap();
         assert!(
             !set.iter().any(|p| p == &spec.project_dir),
             "narrow reads must exclude the project root; got: {set:?}",

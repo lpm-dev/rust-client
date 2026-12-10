@@ -4539,10 +4539,10 @@ impl LinkedMemberFixture {
     }
 
     fn workspace_folders(&self) -> lifecycle_tools::WorkspaceFolders {
-        let mut folders = lifecycle_tools::WorkspaceFolders::new();
+        let mut folders = HashMap::new();
         folders.insert(self.member.clone(), self.member.clone());
         folders.insert(self.linked_folder.clone(), self.member.clone());
-        folders
+        lifecycle_tools::WorkspaceFolders::from_folders(folders)
     }
 
     fn prepare(
@@ -4572,7 +4572,13 @@ fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it
         .prepare(&fixture.workspace_folders())
         .expect("a linked member is a dependency the script may read");
 
-    assert_eq!(tools.workspace_read_dirs, vec![fixture.member.clone()]);
+    assert_eq!(
+        tools.workspace_read_dirs,
+        vec![lpm_sandbox::WorkspaceReadDir {
+            dir: fixture.member.clone(),
+            excluded: Vec::new(),
+        }]
+    );
     let read_dirs = tools.sandbox_read_dirs();
     assert!(
         !read_dirs.contains(&fixture.member),
@@ -4583,7 +4589,11 @@ fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it
         "the member's own dependency is readable: {read_dirs:?}"
     );
     assert!(
-        !read_dirs.contains(&fixture.stray) && !tools.workspace_read_dirs.contains(&fixture.stray),
+        !read_dirs.contains(&fixture.stray)
+            && !tools
+                .workspace_read_dirs
+                .iter()
+                .any(|folder| folder.dir == fixture.stray),
         "a folder the member's install didn't link stays unreadable"
     );
 }
@@ -4597,12 +4607,51 @@ fn a_lifecycle_package_reads_a_linked_members_publish_directory_and_what_its_pro
 
     assert_eq!(
         tools.workspace_read_dirs,
-        vec![fixture.linked_folder.clone()]
+        vec![lpm_sandbox::WorkspaceReadDir {
+            dir: fixture.linked_folder.clone(),
+            excluded: Vec::new(),
+        }]
     );
+    let read_dirs = tools.sandbox_read_dirs();
     assert!(
-        tools.sandbox_read_dirs().contains(&fixture.leaf_dir),
+        read_dirs.contains(&fixture.leaf_dir),
         "the member's project installed its dependencies beside the publish directory"
     );
+    assert!(
+        read_dirs.contains(&fixture.member.join("node_modules")),
+        "the script can reach them through the project's node_modules: {read_dirs:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_workspace_root_leaves_out_the_projects_nested_in_it() {
+    let fixture = LinkedMemberFixture::new(false);
+    let root = fixture
+        .member
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let other = root.join("packages/other");
+    let mut folders = HashMap::new();
+    folders.insert(fixture.member.clone(), fixture.member.clone());
+    folders.insert(other.clone(), other.clone());
+    folders.insert(root.clone(), root.clone());
+    // The member's own install links the workspace root.
+    std::os::unix::fs::symlink(&root, fixture.member.join("node_modules/root")).unwrap();
+
+    let tools = fixture
+        .prepare(&lifecycle_tools::WorkspaceFolders::from_folders(folders))
+        .unwrap();
+
+    let root_grant = tools
+        .workspace_read_dirs
+        .iter()
+        .find(|folder| folder.dir == root)
+        .expect("the root the member links is read");
+    assert_eq!(root_grant.excluded, vec![fixture.member, other]);
 }
 
 #[cfg(unix)]
@@ -4611,7 +4660,9 @@ fn a_lifecycle_dependency_linking_a_folder_outside_the_workspace_is_refused() {
     let fixture = LinkedMemberFixture::new(false);
 
     let error = fixture
-        .prepare(&lifecycle_tools::WorkspaceFolders::new())
+        .prepare(&lifecycle_tools::WorkspaceFolders::from_folders(
+            HashMap::new(),
+        ))
         .err()
         .expect("the linked folder is no workspace project's");
 

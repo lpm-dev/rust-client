@@ -38,7 +38,10 @@ struct CanonicalPathState {
     entries: std::collections::HashMap<PathBuf, PathBuf>,
     member_sets: Vec<(std::sync::Weak<Workspace>, MemberCanonicalSetSlot)>,
     linked_member_sets: Vec<(std::sync::Weak<Workspace>, MemberCanonicalSetSlot)>,
+    memos: Vec<(std::sync::Weak<Workspace>, std::any::TypeId, Memo)>,
 }
+
+type Memo = Arc<dyn std::any::Any + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceFreshnessCache {
@@ -67,6 +70,44 @@ impl WorkspaceFreshnessCache {
         state.entries.clear();
         state.member_sets.clear();
         state.linked_member_sets.clear();
+        state.memos.clear();
+    }
+
+    fn memoized<T, E>(
+        &self,
+        workspace: &Arc<Workspace>,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: Send + Sync + 'static,
+    {
+        let type_id = std::any::TypeId::of::<T>();
+        {
+            let mut state = self
+                .canonical_paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.memos.retain(|(weak, _, _)| weak.strong_count() > 0);
+            let found = state.memos.iter().find(|(weak, kind, _)| {
+                *kind == type_id && weak.upgrade().is_some_and(|ws| Arc::ptr_eq(&ws, workspace))
+            });
+            if let Some(value) =
+                found.and_then(|(_, _, memo)| Arc::clone(memo).downcast::<T>().ok())
+            {
+                return Ok(value);
+            }
+        }
+        let value = Arc::new(build()?);
+        self.canonical_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .memos
+            .push((
+                Arc::downgrade(workspace),
+                type_id,
+                Arc::clone(&value) as Memo,
+            ));
+        Ok(value)
     }
 
     fn get_or_init(
@@ -198,6 +239,22 @@ pub(crate) fn linked_member_dirs(
     }
 }
 
+/// `build`'s value for `workspace`, built once per workspace an install
+/// scope sees (until its cache is invalidated); outside a scope, built each
+/// time. A failed build isn't kept.
+pub(crate) fn memoized<T, E>(
+    workspace: &Arc<Workspace>,
+    build: impl FnOnce() -> Result<T, E>,
+) -> Result<Arc<T>, E>
+where
+    T: Send + Sync + 'static,
+{
+    match ACTIVE_WORKSPACE.try_with(|context| Arc::clone(&context.freshness_cache)) {
+        Ok(cache) => cache.memoized(workspace, build),
+        Err(_) => build().map(Arc::new),
+    }
+}
+
 struct ActiveWorkspaceContext {
     workspace: Option<Arc<Workspace>>,
     scope_root: PathBuf,
@@ -256,15 +313,19 @@ where
         .await
 }
 
-/// Run `f` in a discovery scope of `workspace`, as [`scope_discovery`] runs
-/// a future.
-pub(crate) fn with_discovery<R>(workspace: Arc<Workspace>, f: impl FnOnce() -> R) -> R {
+/// Run `f` in a discovery scope of `workspace` that keeps what it learns in
+/// `freshness_cache`, as [`scope`] runs a future.
+pub(crate) fn with_discovery<R>(
+    workspace: Arc<Workspace>,
+    freshness_cache: Arc<WorkspaceFreshnessCache>,
+    f: impl FnOnce() -> R,
+) -> R {
     let scope_root = workspace.root.clone();
     ACTIVE_WORKSPACE.sync_scope(
         ActiveWorkspaceContext {
             workspace: Some(workspace),
             scope_root,
-            freshness_cache: Arc::new(WorkspaceFreshnessCache::default()),
+            freshness_cache,
         },
         || ACTIVE_ROOT_PROVIDER_FINGERPRINT.sync_scope(None, f),
     )

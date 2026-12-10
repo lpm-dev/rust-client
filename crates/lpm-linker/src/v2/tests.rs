@@ -3767,6 +3767,94 @@ fn member_shims_never_touch_entries_through_linked_bin_or_state_directories() {
             .is_none(),
         "no record is written through a linked .lpm"
     );
+    assert!(
+        project
+            .join("node_modules/.bin/tool")
+            .symlink_metadata()
+            .is_err(),
+        "no shim is left that no record names"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn two_members_declaring_one_command_choose_one_owner_whatever_their_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = member_with_bin(dir.path(), "a-tool", "shared");
+    let second = member_with_bin(dir.path(), "b-tool", "shared");
+    let forward = [
+        WorkspaceMemberBinSource {
+            link_name: "a-tool",
+            folder: &first,
+        },
+        WorkspaceMemberBinSource {
+            link_name: "b-tool",
+            folder: &second,
+        },
+    ];
+    let backward = [
+        WorkspaceMemberBinSource {
+            link_name: "b-tool",
+            folder: &second,
+        },
+        WorkspaceMemberBinSource {
+            link_name: "a-tool",
+            folder: &first,
+        },
+    ];
+    let mut owners = Vec::new();
+    for (index, sources) in [&forward[..], &backward[..]].into_iter().enumerate() {
+        let project = dir.path().join(format!("app{index}"));
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        link_workspace_member_bins(&project, sources).unwrap();
+        owners.push(std::fs::read_link(project.join("node_modules/.bin/shared")).unwrap());
+    }
+
+    assert_eq!(owners[0], owners[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn aliased_members_declaring_one_command_choose_one_owner_whatever_their_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = member_with_bin(dir.path(), "a", "shared");
+    let second = member_with_bin(dir.path(), "b", "shared");
+    let mut owners = Vec::new();
+    for (index, order) in [
+        [("alias-a", &first), ("alias-b", &second)],
+        [("alias-b", &second), ("alias-a", &first)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sources =
+            order.map(|(link_name, folder)| WorkspaceMemberBinSource { link_name, folder });
+        let project = dir.path().join(format!("app{index}"));
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        link_workspace_member_bins(&project, &sources).unwrap();
+        owners.push(std::fs::read_link(project.join("node_modules/.bin/shared")).unwrap());
+    }
+
+    assert_eq!(owners[0], owners[1]);
+    assert_eq!(owners[0], Path::new("../alias-a/bin/cli.js"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_line_without_a_shim_form_never_removes_an_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules/.lpm")).unwrap();
+    std::fs::create_dir_all(project.join("node_modules/.bin/keep")).unwrap();
+    std::fs::write(
+        project.join("node_modules/.lpm/.workspace-member-bins"),
+        "keep\t\n",
+    )
+    .unwrap();
+
+    link_workspace_member_bins(&project, &[]).unwrap();
+
+    assert!(project.join("node_modules/.bin/keep").is_dir());
 }
 
 #[cfg(unix)]

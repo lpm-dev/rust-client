@@ -1126,12 +1126,13 @@ pub(super) fn active_mutation_coordinator(
     ACTIVE_TRANSACTION
         .try_with(|transaction| same_root(&transaction.coordinator))
         .ok()
+        .flatten()
         .or_else(|| {
             ACTIVE_TARGET
                 .try_with(|target| same_root(&target.coordinator))
                 .ok()
+                .flatten()
         })
-        .flatten()
 }
 
 pub(crate) fn active_install_root() -> Option<PathBuf> {
