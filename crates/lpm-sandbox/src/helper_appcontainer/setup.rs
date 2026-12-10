@@ -1518,12 +1518,12 @@ impl RunWay {
                 Some((path.canonicalize().ok()?, metadata.is_dir()))
             })
             .collect();
-        let roots: Vec<&PathBuf> = granted
+        let trees: HashSet<&Path> = granted
             .iter()
             .filter(|(_, is_dir)| *is_dir)
-            .map(|(path, _)| path)
+            .map(|(path, _)| path.as_path())
             .collect();
-        let outside_trees = |path: &Path| !roots.iter().any(|root| path.starts_with(root));
+        let outside_trees = |path: &Path| !path.ancestors().any(|tree| trees.contains(tree));
         // A directory inside a granted tree can list itself already.
         let listable: std::collections::BTreeSet<PathBuf> = args
             .listable_dirs
