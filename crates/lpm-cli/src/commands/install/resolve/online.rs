@@ -196,11 +196,19 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         resolved_git_sources,
         fresh_non_registry_materialized,
         socket_precheck,
-    } = if lockfile_result.is_some() {
+    } = if let Some(fast) = lockfile_result.as_ref() {
         NonRegistryPreResolveResult {
             install_pkgs: Vec::new(),
             source_deps: HashMap::new(),
-            additional_workspace_links: Vec::new(),
+            additional_workspace_links: if store_v2_handle.is_none() {
+                replayed_root_symlink_member_links(
+                    project_dir,
+                    &fast.packages,
+                    all_workspace_members,
+                )?
+            } else {
+                Vec::new()
+            },
             optional_registry_roots: v2_workspace_root_pre_resolve
                 .optional_registry_roots
                 .clone(),

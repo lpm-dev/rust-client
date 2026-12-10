@@ -1767,12 +1767,22 @@ pub(super) async fn run_offline_install_phase(
         )));
     }
 
+    let replayed_member_links = if store_version.uses_virtual_store() {
+        Vec::new()
+    } else {
+        let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+            .ok()
+            .flatten();
+        let members = super::workspace::workspace_member_index(workspace.as_ref())?;
+        replayed_root_symlink_member_links(project_dir, &locked, members.members())?
+    };
     merge_workspace_member_links(
         workspace_member_deps,
         v2_workspace_root_pre_resolve
             .additional_workspace_links
             .iter()
-            .cloned(),
+            .cloned()
+            .chain(replayed_member_links),
     );
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);

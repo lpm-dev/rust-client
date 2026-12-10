@@ -1593,3 +1593,67 @@ fn member_copy_registrations_ending_out_of_order_keep_the_live_one_and_leave_non
         "nothing registered stays behind once both end"
     );
 }
+
+#[test]
+fn under_the_virtual_store_only_a_member_the_graph_roots_at_the_project_is_linked_there() {
+    let project = tempfile::tempdir().unwrap();
+    let lib_dir = project.path().join("packages/lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::write(
+        lib_dir.join("package.json"),
+        r#"{"name":"lib","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let lib = WorkspaceMemberLink {
+        name: "lib".to_string(),
+        link_name: "lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: lib_dir.clone(),
+        source_dir: lib_dir,
+        optional: false,
+    };
+    let mut reached = fake_pkg("lib", "1.0.0", false);
+    reached.source = "directory+packages/lib".to_string();
+    reached.root_link_names = Some(Vec::new());
+
+    let mut linked = Vec::new();
+    append_workspace_links_from_local_packages(
+        project.path(),
+        std::slice::from_ref(&reached),
+        &mut linked,
+        std::slice::from_ref(&lib),
+        &[],
+        true,
+    );
+    assert!(
+        linked.is_empty(),
+        "a member only a package reaches is linked from that package's entry"
+    );
+
+    append_workspace_links_from_local_packages(
+        project.path(),
+        std::slice::from_ref(&reached),
+        &mut linked,
+        std::slice::from_ref(&lib),
+        &[],
+        false,
+    );
+    assert_eq!(
+        linked.len(),
+        1,
+        "store v1's copies find the members their graph holds at the root"
+    );
+    linked.clear();
+
+    reached.root_link_names = Some(vec!["lib".to_string()]);
+    append_workspace_links_from_local_packages(
+        project.path(),
+        std::slice::from_ref(&reached),
+        &mut linked,
+        std::slice::from_ref(&lib),
+        &[],
+        true,
+    );
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].link_name, "lib");
+}

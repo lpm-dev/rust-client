@@ -1724,21 +1724,28 @@ pub(super) fn rewrite_workspace_resolved_sources(
     Ok(())
 }
 
+/// Add to `workspace_member_deps` the workspace members the graph
+/// `packages` links at the project's root. Under the virtual store
+/// (`virtual_store`), a member only a package reaches is linked from that
+/// package's own entry, not at the root; store v1's copied folders find
+/// every member their graph holds through the project's root.
 pub(super) fn append_workspace_links_from_local_packages(
     project_dir: &Path,
     packages: &[InstallPackage],
     workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
     all_workspace_members: &[WorkspaceMemberLink],
     skip_workspace_members: &[WorkspaceMemberLink],
+    virtual_store: bool,
 ) {
-    if all_workspace_members.is_empty()
-        || !packages.iter().any(|package| {
-            matches!(
-                package.source_kind(),
-                Ok(lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. })
-            )
-        })
-    {
+    let rooted_local_folder = |package: &InstallPackage| {
+        package.local_folder_source_path().is_some()
+            && (!virtual_store
+                || package
+                    .root_link_names
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty()))
+    };
+    if all_workspace_members.is_empty() || !packages.iter().any(rooted_local_folder) {
         return;
     }
     let canonicalize_path = crate::workspace_discovery_cache::canonicalize_or_original;
@@ -1770,7 +1777,11 @@ pub(super) fn append_workspace_links_from_local_packages(
     let reached_outside_copies = (!copies.is_empty())
         .then(|| packages_reached_outside_copies(project_dir, packages, &copies.all));
 
-    for (index, package) in packages.iter().enumerate() {
+    for (index, package) in packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| rooted_local_folder(package))
+    {
         let Some(candidates) =
             members_by_identity.get(&(package.name.as_str(), package.version.as_str()))
         else {

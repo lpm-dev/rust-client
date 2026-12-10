@@ -1933,6 +1933,121 @@ fn v2_direct_workspace_pre_resolve_promotes_workspace_child_to_source_graph() {
     );
 }
 
+fn copied_folder_reaching_a_member(
+    edge: &str,
+) -> (tempfile::TempDir, WorkspaceMemberLink, InstallPackage) {
+    let project_dir = tempfile::tempdir().unwrap();
+    let packages = project_dir.path().join("packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let lib_dir = make_local_pkg(&packages, "lib", "1.0.0", r#"{"lib-dep":"^1.0.0"}"#);
+    make_local_pkg(
+        &project_dir.path().join("vendor"),
+        "copied",
+        "1.0.0",
+        &format!(r#"{{"lib":"{edge}"}}"#),
+    );
+    let lib = WorkspaceMemberLink {
+        name: "lib".to_string(),
+        link_name: "lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: lib_dir.clone(),
+        source_dir: lib_dir,
+        optional: false,
+    };
+    let mut copied = fake_pkg("copied", "1.0.0", true);
+    copied.source = "directory+vendor/copied".to_string();
+    copied.root_link_names = Some(vec!["copied".to_string()]);
+    (project_dir, lib, copied)
+}
+
+#[test]
+fn the_virtual_stores_walk_links_a_member_a_copied_folder_reaches_without_walking_it() {
+    for edge in [
+        "workspace:*",
+        "file:../../packages/lib",
+        "link:../../packages/lib",
+    ] {
+        let (project_dir, lib, copied) = copied_folder_reaching_a_member(edge);
+        let mut packages = vec![copied];
+        let mut deps = HashMap::new();
+
+        let expansion = expand_local_source_install_packages(
+            project_dir.path(),
+            &mut deps,
+            &mut packages,
+            std::slice::from_ref(&lib),
+            true,
+            WorkspaceTransitiveMode::LinkedMember,
+            true,
+        )
+        .expect("walk the copied folder");
+
+        assert!(
+            expansion.additional_workspace_links.is_empty(),
+            "{edge}: nothing is linked at the project's root"
+        );
+        assert!(
+            deps.is_empty(),
+            "{edge}: the member's own dependencies are its own install's: {deps:?}"
+        );
+        let lib_source = workspace_member_source(project_dir.path(), &lib.source_dir);
+        let [_, member] = packages.as_slice() else {
+            panic!("{edge}: the copy and the member: {packages:?}");
+        };
+        assert_eq!(member.source, lib_source, "{edge}");
+        assert!(!member.is_direct && member.root_link_names.as_deref() == Some(&[][..]));
+        let linked = read_linked_manifest_semantics(&lib.source_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            member.manifest_fingerprint.as_deref(),
+            Some(linked.fingerprint.as_str()),
+            "{edge}: the row records what the copy relies on"
+        );
+        assert!(!expansion.source_deps.contains_key(&lib_source), "{edge}");
+        let spec = &expansion.source_deps["directory+vendor/copied"][0];
+        assert_eq!(
+            spec.target_source.as_deref(),
+            Some(lib_source.as_str()),
+            "{edge}"
+        );
+
+        apply_post_resolve_directory_link_fixup(&mut packages, &expansion.source_deps).unwrap();
+        let lib_id = lpm_lockfile::Source::parse(&lib_source)
+            .unwrap()
+            .source_id();
+        assert_eq!(
+            packages[0].dependencies,
+            vec![("lib".to_string(), lib_id)],
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn store_v1s_walk_links_a_member_a_copied_folder_reaches_at_the_projects_root() {
+    let (project_dir, lib, copied) = copied_folder_reaching_a_member("workspace:*");
+    let mut packages = vec![copied];
+    let mut deps = HashMap::new();
+
+    let expansion = expand_local_source_install_packages(
+        project_dir.path(),
+        &mut deps,
+        &mut packages,
+        std::slice::from_ref(&lib),
+        true,
+        WorkspaceTransitiveMode::RootSymlinkOnly,
+        true,
+    )
+    .expect("walk the copied folder");
+
+    assert_eq!(packages.len(), 1, "no member package: {packages:?}");
+    let [root_link] = expansion.additional_workspace_links.as_slice() else {
+        panic!("one root link: {:?}", expansion.additional_workspace_links);
+    };
+    assert_eq!(root_link.link_name, "lib");
+}
+
 /// when a local source's
 /// `package.json` declares `"<name>": "workspace:*"` but no
 /// workspace member matches (e.g., the consumer's project is

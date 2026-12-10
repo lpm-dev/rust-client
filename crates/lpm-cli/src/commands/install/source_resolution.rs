@@ -90,8 +90,11 @@ pub(super) enum WorkspaceTransitiveMode {
     /// reaches is linked at the project's root, where the folder's files,
     /// symlinked from where they live, find it.
     RootSymlinkOnly,
-    /// The virtual store's walk of copied folders, which also links a
-    /// `link:` folder that doesn't exist yet.
+    /// The virtual store's walk of copied folders: a copy lives in the store,
+    /// where no link at the project's root reaches it, so a workspace member
+    /// it reaches is a package of the graph linked to the member's folder,
+    /// whose own install provides its dependencies. A `link:` folder that
+    /// doesn't exist yet is linked too.
     LinkedMember,
     /// The walk of workspace members the virtual store copies: a member
     /// they reach is copied too.
@@ -826,6 +829,41 @@ pub(super) fn expand_local_source_install_packages(
         additional_workspace_links,
         promoted_git_root_names,
     })
+}
+
+/// The workspace members store v1 links at `project_dir`'s root for the
+/// copied folders the project declares in the replayed graph `packages`:
+/// the walk of those folders adds them (see
+/// [`WorkspaceTransitiveMode::RootSymlinkOnly`]) and the lockfile records
+/// none of them, so a replay walks the folders again for them.
+pub(super) fn replayed_root_symlink_member_links(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    workspace_members: &[WorkspaceMemberLink],
+) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
+    if workspace_members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut copied_roots: Vec<InstallPackage> = packages
+        .iter()
+        .filter(|package| package.is_direct && package.source.starts_with("directory+"))
+        .cloned()
+        .collect();
+    if copied_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut deps = HashMap::new();
+    // Quiet: the install that wrote the lockfile reported what the walk notes.
+    let expansion = expand_local_source_install_packages(
+        project_dir,
+        &mut deps,
+        &mut copied_roots,
+        workspace_members,
+        true,
+        WorkspaceTransitiveMode::RootSymlinkOnly,
+        true,
+    )?;
+    Ok(expansion.additional_workspace_links)
 }
 
 /// The workspace members `members` link at `project_dir`'s root, as bare
@@ -3320,6 +3358,68 @@ fn warn_missing_link_folder(local_name: &str, path: &Path, json_output: bool) {
     ));
 }
 
+/// Make the workspace member `member`, which a copied folder reaches
+/// through `spec`, a package of the graph that the linker links to the
+/// member's folder (see [`InstallPackage::linked_member_dir`]): the copy
+/// lives in the store, where no link at the project's root reaches it, so
+/// its own entry links the member. The member's own install provides its
+/// dependencies, so nothing in it is walked; one package serves every copy
+/// that reaches it.
+fn link_reached_workspace_member(
+    project_dir: &Path,
+    spec: &mut SourceDep,
+    member: &WorkspaceMemberLink,
+    install_pkgs_out: &mut Vec<InstallPackage>,
+    visited: &mut VisitedFolders,
+    optional: bool,
+) -> Result<(), LpmError> {
+    let Ok(realpath) =
+        crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir())
+    else {
+        return Ok(());
+    };
+    if let Some(existing_source) = visited.directories.get(&realpath) {
+        spec.target_source = Some(existing_source.clone());
+        return Ok(());
+    }
+    let linked = read_linked_manifest_semantics(member.resolution_dir())?.ok_or_else(|| {
+        LpmError::Workspace(format!(
+            "workspace member {} has no package.json at {}",
+            member.name,
+            member.resolution_dir().display()
+        ))
+    })?;
+    let source = workspace_member_source(project_dir, member.resolution_dir());
+    visited.directories.insert(realpath, source.clone());
+    spec.target_source = Some(source.clone());
+    install_pkgs_out.push(InstallPackage {
+        instance_id: None,
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        name: member.name.clone(),
+        version: member.version.clone(),
+        source,
+        dependencies: Vec::new(),
+        aliases: HashMap::new(),
+        root_link_names: Some(Vec::new()),
+        is_direct: false,
+        is_lpm: false,
+        optional_dependencies: Some(Vec::new()),
+        peers: Vec::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: linked.platform,
+        node_engine: linked.node_engine,
+        optional,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: Some(linked.fingerprint),
+    });
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_workspace_member_source_graph(
     project_dir: &Path,
@@ -3529,10 +3629,20 @@ fn recurse_local_source_deps_with_index(
                 )
                 .map_err(LpmError::Workspace)?;
                 let optional_path = inherited_optional || spec.optional;
+                if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember) {
+                    link_reached_workspace_member(
+                        project_dir,
+                        spec,
+                        matched_member,
+                        install_pkgs_out,
+                        visited,
+                        optional_path,
+                    )?;
+                    continue;
+                }
                 let graph_backed_root_link = matches!(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
-                        | WorkspaceTransitiveMode::LinkedMember
                 ) && optional_path;
                 // The source graph holds the edge to the member itself, so
                 // the consumer gets no root link for a member it doesn't
@@ -3554,7 +3664,6 @@ fn recurse_local_source_deps_with_index(
                 if matches!(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
-                        | WorkspaceTransitiveMode::LinkedMember
                 ) && !optional_path
                 {
                     continue;
@@ -3651,10 +3760,20 @@ fn recurse_local_source_deps_with_index(
                             ));
                         }
                         let optional_path = inherited_optional || spec.optional;
+                        if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember) {
+                            link_reached_workspace_member(
+                                project_dir,
+                                spec,
+                                member,
+                                install_pkgs_out,
+                                visited,
+                                optional_path,
+                            )?;
+                            continue;
+                        }
                         let root_symlink_only = matches!(
                             workspace_transitives,
                             WorkspaceTransitiveMode::RootSymlinkOnly
-                                | WorkspaceTransitiveMode::LinkedMember
                         );
                         let graph_backed_root_link = root_symlink_only && optional_path;
                         if root_symlink_only && !graph_backed_root_link {

@@ -2839,6 +2839,7 @@ async fn run_with_options_under_store_lock(
         &mut workspace_member_deps,
         all_workspace_members,
         &direct_workspace_member_deps,
+        store_version.uses_virtual_store(),
     );
 
     if verify_registry_signatures {
