@@ -670,14 +670,16 @@ impl AppContainerSandbox {
                     _path_lists: path_lists,
                 })
             }
+            // Without the LPM home there is no store either, so a script
+            // has no dependency to read.
             None => {
                 if !self.spec.workspace_read_dirs.is_empty()
+                    || !self.spec.dependency_read_dirs.is_empty()
                     || !self.spec.dependency_links.is_empty()
                 {
                     tracing::warn!(
-                        "the LPM home can't be found, so the sandbox can't pass the workspace \
-                         folders a lifecycle script reads, or the links to its dependencies; it \
-                         gets none of them"
+                        "the LPM home can't be found, so the sandbox can't pass the dependencies \
+                         and workspace folders a lifecycle script reads; it reads none of them"
                     );
                 }
                 None
@@ -901,21 +903,20 @@ fn stdio_for_argv(s: SandboxStdio) -> StdioMode {
 ///
 /// The writable directories in the project ([`writable_allow_set`]) are
 /// granted after these; DACLs are additive, so an overlap keeps write
-/// access.
+/// access. The dependency directories go to the helper in a file
+/// ([`PathLists`]), as there can be more than a command line holds.
 pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(2);
     out.extend(crate::project_reads::allowed_project_reads(spec));
-    out.extend(spec.dependency_read_dirs.iter().cloned());
     let nvm = spec.home_dir.join(".nvm").join("versions");
     out.push(nvm);
     out
 }
 
-/// The files that pass a run's workspace reads to its helper
-/// ([`crate::workspace_reads`]): the paths it grants, which can be more
-/// than a command line holds, the directories granted entry by entry, which
-/// it lets the script list, and the links to its dependencies it lets the
-/// script resolve.
+/// The files that pass a run's dependency and workspace reads to its
+/// helper ([`crate::workspace_reads`]): the paths it grants, which can be
+/// more than a command line holds, the directories granted entry by entry,
+/// which it lets the script list, and the links it lets the script resolve.
 /// They are written in the directory of the identity records, which no
 /// sandboxed child can write: a child that could change a file before the
 /// helper, which runs with the user's token, reads it would grant itself
@@ -927,16 +928,21 @@ struct PathLists {
 }
 
 impl PathLists {
-    /// Writes the files for `spec`'s dependency links and its workspace
-    /// reads `reads` in `records`, and names them on `helper`, the helper's
-    /// command.
+    /// Writes the files for `spec`'s dependency reads and links and its
+    /// workspace reads `reads` in `records`, and names them on `helper`,
+    /// the helper's command.
     fn write(
         records: &Path,
         spec: &SandboxSpec,
         reads: &crate::workspace_reads::WorkspaceReads,
         helper: &mut Command,
     ) -> Result<Self, SandboxError> {
-        let readable: Vec<&Path> = reads.readable.iter().map(PathBuf::as_path).collect();
+        let readable: Vec<&Path> = spec
+            .dependency_read_dirs
+            .iter()
+            .chain(&reads.readable)
+            .map(PathBuf::as_path)
+            .collect();
         let listable: Vec<&Path> = reads
             .split_dirs
             .iter()
@@ -2535,14 +2541,16 @@ mod tests {
     }
 
     #[test]
-    fn a_run_passes_its_workspace_reads_and_links_through_the_records_and_without_them_none() {
+    fn a_run_passes_its_dependency_and_workspace_reads_through_the_records_and_without_them_none() {
         let project = tempfile::tempdir().unwrap();
         let member = tempfile::tempdir().unwrap();
         let records = tempfile::tempdir().unwrap();
         std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
+        let dependency = PathBuf::from(r"C:\store\links\dep@1\node_modules\dep");
         let sandbox = AppContainerSandbox {
             spec: SandboxSpec {
                 project_dir: project.path().to_path_buf(),
+                dependency_read_dirs: vec![dependency.clone()],
                 dependency_links: vec![PathBuf::from(r"C:\store\links\pkg@1\node_modules\dep")],
                 ..workspace_spec(member.path())
             },
@@ -2573,6 +2581,76 @@ mod tests {
         ] {
             assert_eq!(flag_value(&unrecorded, flag), None);
         }
+        assert!(
+            !unrecorded
+                .get_args()
+                .any(|arg| arg == dependency.as_os_str()),
+            "without the LPM home there is no store to read from"
+        );
+    }
+
+    #[test]
+    fn a_run_whose_dependency_paths_overflow_a_command_line_still_starts_its_helper() {
+        let project = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        let entry = |index: usize| {
+            PathBuf::from(format!(
+                r"C:\Users\someone\.lpm\store\v2\links\{}-{index:03}@1.0.0+0123456789abcdef\node_modules",
+                "a-package-with-a-long-name".repeat(4)
+            ))
+        };
+        let read_dirs: Vec<PathBuf> = (0..150).map(|index| entry(index).join("package")).collect();
+        let links: Vec<PathBuf> = (0..150)
+            .map(|index| entry(index).join("dependency"))
+            .collect();
+        let inline: usize = read_dirs
+            .iter()
+            .chain(&links)
+            .map(|path| path.as_os_str().len() + "--readable-dir ".len())
+            .sum();
+        assert!(inline > 32_767, "{inline} characters fit on a command line");
+        let sandbox = AppContainerSandbox {
+            spec: SandboxSpec {
+                project_dir: project.path().to_path_buf(),
+                dependency_read_dirs: read_dirs.clone(),
+                dependency_links: links.clone(),
+                ..make_spec()
+            },
+            mode: SandboxMode::Enforce,
+            posture: BackendPosture::Default,
+            // Any program shows whether Windows starts one with this
+            // command line.
+            helper_path: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\whoami.exe"),
+        };
+
+        let (mut helper, started) = sandbox
+            .helper_command(
+                &SandboxedCommand::new("cmd.exe"),
+                Some(records.path().to_path_buf()),
+            )
+            .unwrap();
+        let spawned = helper
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+
+        assert!(spawned.is_ok(), "{spawned:?}");
+        spawned.unwrap().wait().unwrap();
+        let listed = |flag: &str| {
+            let list = flag_value(&helper, flag).unwrap_or_else(|| panic!("no {flag}"));
+            std::fs::read_to_string(list).unwrap()
+        };
+        let text = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| format!("{}\n", path.display()))
+                .collect::<String>()
+        };
+        assert_eq!(listed("--readable-dirs-file"), text(&read_dirs));
+        assert_eq!(listed("--readable-links-file"), text(&links));
+        drop(started);
     }
 
     #[test]
