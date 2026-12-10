@@ -2025,6 +2025,52 @@ fn the_virtual_stores_walk_links_a_member_a_copied_folder_reaches_without_walkin
 }
 
 #[test]
+fn a_copy_reaching_an_injected_member_with_a_git_dependency_walks_it_in_the_source_graph() {
+    for edge in [
+        "workspace:*",
+        "file:../../packages/lib",
+        "link:../../packages/lib",
+    ] {
+        let (project_dir, lib, copied) = copied_folder_reaching_a_member(edge);
+        std::fs::write(
+            lib.source_dir.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","dependencies":{"lib-dep":"^1.0.0"},"optionalDependencies":{"git-dep":"github:example/git-dep"}}"#,
+        )
+        .unwrap();
+        let canonical_lib = lib.source_dir.canonicalize().unwrap();
+        let copies = Arc::new(super::super::workspace::CopiedMemberFolders {
+            all: HashSet::from([canonical_lib.clone()]),
+            sources: vec![canonical_lib],
+        });
+        let _injected =
+            super::super::workspace::MemberCopyRegistration::register(project_dir.path(), &copies);
+        let mut packages = vec![copied];
+        let mut deps = HashMap::new();
+
+        let expansion = expand_local_source_install_packages(
+            project_dir.path(),
+            &mut deps,
+            &mut packages,
+            std::slice::from_ref(&lib),
+            true,
+            WorkspaceTransitiveMode::LinkedMember,
+            true,
+        )
+        .unwrap_or_else(|error| panic!("{edge}: the injected member is walked as a copy: {error}"));
+
+        let lib_source = workspace_member_source(project_dir.path(), &lib.source_dir);
+        let walked: Vec<&str> = expansion.source_deps[&lib_source]
+            .iter()
+            .map(|spec| spec.local_name.as_str())
+            .collect();
+        assert!(
+            walked.contains(&"lib-dep") && walked.contains(&"git-dep"),
+            "{edge}: the copy's own dependencies are walked: {walked:?}"
+        );
+    }
+}
+
+#[test]
 fn store_v1s_walk_links_a_member_a_copied_folder_reaches_at_the_projects_root() {
     let (project_dir, lib, copied) = copied_folder_reaching_a_member("workspace:*");
     let mut packages = vec![copied];

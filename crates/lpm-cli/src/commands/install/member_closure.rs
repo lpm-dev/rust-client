@@ -224,6 +224,9 @@ impl<'w> WorkspaceLinkGraph<'w> {
         else {
             return Vec::new();
         };
+        if self.omit_policy.dev {
+            super::workspace::leave_out_dev_member_links(package, &mut member_deps);
+        }
         member_deps.extend(own_peers.links);
         if self.omit_policy.optional {
             super::workspace::filter_optional_workspace_member_links(&mut member_deps);

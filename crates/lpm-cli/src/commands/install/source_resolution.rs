@@ -3777,6 +3777,16 @@ fn install_copies_member(project_dir: &Path, member: &WorkspaceMemberLink) -> bo
     )
 }
 
+/// The mode a member promoted from `workspace_transitives` is walked in:
+/// one a folder copy reaches in [`WorkspaceTransitiveMode::LinkedMember`]
+/// is a member the install copies, walked as the project's own copy is.
+fn copied_member_walk(workspace_transitives: WorkspaceTransitiveMode) -> WorkspaceTransitiveMode {
+    match workspace_transitives {
+        WorkspaceTransitiveMode::LinkedMember => WorkspaceTransitiveMode::SourceGraph,
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_workspace_member_source_graph(
     project_dir: &Path,
@@ -4061,7 +4071,7 @@ fn recurse_local_source_deps_with_index(
                     json_output,
                     node_modules_warned,
                     additional_workspace_links,
-                    workspace_transitives,
+                    copied_member_walk(workspace_transitives),
                     promoted_git_root_names,
                     optional_path,
                     auto_install_peers,
@@ -4207,7 +4217,7 @@ fn recurse_local_source_deps_with_index(
                                 json_output,
                                 node_modules_warned,
                                 additional_workspace_links,
-                                workspace_transitives,
+                                copied_member_walk(workspace_transitives),
                                 promoted_git_root_names,
                                 optional_path,
                                 auto_install_peers,

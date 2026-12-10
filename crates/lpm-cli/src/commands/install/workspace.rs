@@ -97,6 +97,9 @@ pub(super) fn prepare_workspace_install_context(
         ),
         _ => MemberCopies::default(),
     };
+    if omit_policy.dev {
+        leave_out_dev_member_links(pkg, &mut workspace_member_deps);
+    }
     own_workspace_peers.store_names = copies
         .direct
         .iter()
@@ -329,7 +332,7 @@ fn reached_member_copy_folders(
                 || package.optional_dependencies.contains_key(name)
         });
         let Ok(WorkspaceMemberLinks {
-            member_deps,
+            mut member_deps,
             own_peers,
             ..
         }) = extract_workspace_member_links(
@@ -347,6 +350,7 @@ fn reached_member_copy_folders(
         else {
             continue;
         };
+        leave_out_dev_member_links(package, &mut member_deps);
         let member_injection =
             lpm_workspace::WorkspaceInjection::new(&workspace.root_package, package);
         queue.extend(
@@ -566,14 +570,6 @@ pub(super) fn extract_workspace_member_links(
         member.optional = pkg.optional_dependencies.contains_key(&member.link_name)
             && !required_peer_selects(member);
     }
-    // A member only a dev dependency declares stays out of an install that
-    // omits dev dependencies, as the packages the resolver finds do.
-    if omit_policy.dev {
-        workspace_member_deps.retain(|member| {
-            pkg.dependencies.contains_key(&member.link_name)
-                || pkg.optional_dependencies.contains_key(&member.link_name)
-        });
-    }
     let own_peers = match workspace {
         Some(workspace) => {
             let (links, warnings) = if pkg.peer_dependencies.is_empty() {
@@ -595,6 +591,21 @@ pub(super) fn extract_workspace_member_links(
         own_peers,
         catalog_resolutions,
     })
+}
+
+/// Leave out of the linked members `member_deps` of the project whose
+/// manifest is `pkg` those only a dev dependency declares, for an install
+/// that omits dev dependencies, as the packages the resolver finds are. A
+/// member the install copies is no linked member: its copy stays in the
+/// lockfile, and the omit filters leave it out of what is installed.
+pub(super) fn leave_out_dev_member_links(
+    pkg: &lpm_workspace::PackageJson,
+    member_deps: &mut Vec<WorkspaceMemberLink>,
+) {
+    member_deps.retain(|member| {
+        pkg.dependencies.contains_key(&member.link_name)
+            || pkg.optional_dependencies.contains_key(&member.link_name)
+    });
 }
 
 /// The canonical directories, package and publish, of every workspace
