@@ -724,7 +724,7 @@ fn local_folder_copy_fingerprints(
         .collect()
 }
 
-/// The canonical `file:` and `link:` folders the virtual-store install of
+/// The canonical `file:` folders the virtual-store install of
 /// `project_dir`, whose manifest is `pkg_content`, links from store copies,
 /// sorted: its own, then theirs, three levels deep as
 /// [`walk_file_link_deps`] reads them, whose manifests `walked` holds. A
@@ -797,8 +797,8 @@ fn copied_folders_from(
 }
 
 /// The canonical folders `manifest`, the package.json of the project at
-/// `base_dir`, names through `file:` and `link:` specifiers, in its
-/// dependency maps (`devDependencies` only with `include_dev`).
+/// `base_dir`, names through `file:` specifiers, in its dependency maps
+/// (`devDependencies` only with `include_dev`).
 fn local_folder_dependencies(
     base_dir: &std::path::Path,
     manifest: &[u8],
@@ -822,10 +822,9 @@ fn local_folder_dependencies(
             continue;
         };
         for spec in dependencies.values().filter_map(|spec| spec.as_str()) {
-            let Some(path) = spec
-                .strip_prefix("file:")
-                .or_else(|| spec.strip_prefix("link:"))
-            else {
+            // A `link:` folder is linked itself: its files never make an
+            // install stale, and nothing in it is copied.
+            let Some(path) = spec.strip_prefix("file:") else {
                 continue;
             };
             let folder = base_dir.join(path);
@@ -5222,18 +5221,21 @@ mod tests {
     }
 
     #[test]
-    fn copied_local_folders_follow_a_folders_dependencies_but_not_its_dev_dependencies() {
+    fn copied_local_folders_follow_a_folders_file_dependencies_but_not_its_links_or_dev_dependencies()
+     {
         let dir = TempDir::new().unwrap();
         let a = make_dir_dep(dir.path(), "a", "1.0.0");
         let _ = make_dir_dep(dir.path(), "b", "1.0.0");
         let _ = make_dir_dep(dir.path(), "c", "1.0.0");
         let _ = make_dir_dep(dir.path(), "d", "1.0.0");
+        let _ = make_dir_dep(dir.path(), "e", "1.0.0");
+        let _ = make_dir_dep(dir.path(), "linked", "1.0.0");
         fs::write(
             a.join("package.json"),
-            r#"{"name":"a","version":"1.0.0","dependencies":{"b":"link:../b"},"devDependencies":{"c":"file:../c"}}"#,
+            r#"{"name":"a","version":"1.0.0","dependencies":{"b":"file:../b","linked":"link:../linked"},"devDependencies":{"c":"file:../c"}}"#,
         )
         .unwrap();
-        let pkg = r#"{"dependencies":{"a":"file:./a"},"devDependencies":{"d":"file:./d"}}"#;
+        let pkg = r#"{"dependencies":{"a":"file:./a","e":"link:./e"},"devDependencies":{"d":"file:./d"}}"#;
         let mut walked = Vec::new();
         walk_file_link_deps(
             dir.path(),
