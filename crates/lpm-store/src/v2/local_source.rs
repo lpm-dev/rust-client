@@ -52,6 +52,16 @@ pub(crate) fn stored_local_source_fingerprint_matches(
         .is_some_and(|stored| stored.trim() == fingerprint.0)
 }
 
+/// The fingerprint of the files the local-source object at `object_dir` was
+/// made from, as it recorded it.
+pub(crate) fn stored_local_source_fingerprint(object_dir: &Path) -> Option<String> {
+    let path = local_source_fingerprint_path(object_dir).ok()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|stored| stored.trim().to_owned())
+        .filter(|stored| !stored.is_empty())
+}
+
 pub(crate) fn write_local_source_fingerprint(
     object_dir: &Path,
     fingerprint: &LocalSourceFingerprint,

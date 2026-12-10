@@ -2227,11 +2227,27 @@ impl Drop for MemberInstallScope {
 
 /// Record that this command installs the project at `project_dir`.
 pub(super) fn note_installed_project(project_dir: &Path) {
-    member_installs()
-        .installed
-        .insert(crate::workspace_discovery_cache::canonicalize_or_original(
+    let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    COMMAND_INSTALLED_PROJECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(project.clone());
+    member_installs().installed.insert(project);
+}
+
+/// Every project this command's installs installed, kept after they end.
+static COMMAND_INSTALLED_PROJECTS: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether one of this command's installs installed the project at
+/// `project_dir`.
+pub(crate) fn installed_by_this_command(project_dir: &Path) -> bool {
+    COMMAND_INSTALLED_PROJECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&crate::workspace_discovery_cache::canonicalize_or_original(
             project_dir,
-        ));
+        ))
 }
 
 /// Whether this command installs, or installed, the project at the

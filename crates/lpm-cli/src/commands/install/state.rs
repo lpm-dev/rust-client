@@ -88,58 +88,95 @@ pub(super) fn write_post_install_hash_with_context(
 
 /// The settings the install record of a project holds, which an install
 /// that repeats that install, such as a refresh of its copies, uses again.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordedInstall {
     pub(crate) linker_mode: lpm_linker::LinkerMode,
-    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
-    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
-    dependency_engine_key: String,
-    node_runtime_fingerprint: Option<String>,
+    pub(crate) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    pub(crate) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     release_age_policy_key: Option<String>,
+    /// The store generation the install used; `None` in a record written
+    /// before records held it.
+    pub(crate) store_version: Option<lpm_store::StoreVersion>,
+    /// The options of the command that installed it.
+    pub(crate) options: super::replay::ReplayedInstallOptions,
+}
+
+/// Why a project's install record can't be replayed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnrepeatableInstall {
+    /// It has no complete record: an install that left something out, such
+    /// as its dev dependencies, writes none.
+    NoRecord,
+    /// The record names an option this version can't repeat.
+    UnknownOptions,
 }
 
 impl RecordedInstall {
-    /// The settings of `project_dir`'s install record, `None` without a
-    /// complete one: an install that omitted dependencies writes none.
-    pub(crate) fn read(project_dir: &Path) -> Option<Self> {
-        let record = lpm_common::read_text_file_capped(
+    /// The text of `project_dir`'s install record, if it has one.
+    pub(crate) fn read_text(project_dir: &Path) -> Option<String> {
+        lpm_common::read_text_file_capped(
             &project_dir.join(".lpm").join("install-hash"),
             lpm_common::STATE_FILE_SIZE_CAP_BYTES,
         )
-        .ok()?;
-        let line = |prefix: &str| record.lines().find_map(|line| line.strip_prefix(prefix));
-        let security_analysis_policy = match line("a:")? {
-            "enabled" => lpm_store::SecurityAnalysisPolicy::Enabled,
-            "disabled" => lpm_store::SecurityAnalysisPolicy::Disabled,
-            _ => return None,
-        };
-        Some(Self {
-            linker_mode: lpm_linker::LinkerMode::parse_str(line("l:")?).ok()?,
-            object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy::parse(line("i:")?)?,
-            security_analysis_policy,
-            dependency_engine_key: line("e:")?.to_string(),
-            node_runtime_fingerprint: line("n:")
-                .filter(|fingerprint| *fingerprint != "none")
-                .map(str::to_string),
-            release_age_policy_key: crate::install_state::parse_release_age_policy_line(&record)
-                .map(str::to_string),
-        })
+        .ok()
     }
 
-    /// Records `project_dir`'s install as current again with these
-    /// settings, after a replay of its lockfile that changed only its
-    /// copies of local folders.
-    pub(crate) fn record_again(&self, project_dir: &Path) -> std::io::Result<()> {
+    /// The settings an install record whose text is `record` holds.
+    pub(crate) fn parse(record: &str) -> Result<Self, UnrepeatableInstall> {
+        let line = |prefix: &str| record.lines().find_map(|line| line.strip_prefix(prefix));
+        let complete = || -> Option<Self> {
+            let security_analysis_policy = match line("a:")? {
+                "enabled" => lpm_store::SecurityAnalysisPolicy::Enabled,
+                "disabled" => lpm_store::SecurityAnalysisPolicy::Disabled,
+                _ => return None,
+            };
+            // A complete record has its engine line; a replay records the
+            // engine it checks against itself.
+            line("e:")?;
+            Some(Self {
+                linker_mode: lpm_linker::LinkerMode::parse_str(line("l:")?).ok()?,
+                object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy::parse(line("i:")?)?,
+                security_analysis_policy,
+                release_age_policy_key: crate::install_state::parse_release_age_policy_line(record)
+                    .map(str::to_string),
+                store_version: line("v:").map(|value| lpm_store::StoreVersion::parse(Some(value))),
+                options: super::replay::ReplayedInstallOptions::default(),
+            })
+        };
+        let mut recorded = complete().ok_or(UnrepeatableInstall::NoRecord)?;
+        if let Some(options) = line("o:") {
+            recorded.options = super::replay::ReplayedInstallOptions::from_record_value(options)
+                .ok_or(UnrepeatableInstall::UnknownOptions)?;
+        }
+        Ok(recorded)
+    }
+
+    /// Records `project_dir`'s install as current after a replay of its
+    /// lockfile with these settings, which changed only its copies of local
+    /// folders: with the settings and the engine checks (`dependency_engine_policy`)
+    /// the replay used. A replay applies no release-age policy, so the
+    /// record keeps the one the install applied.
+    pub(crate) fn record_again(
+        &self,
+        project_dir: &Path,
+        dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
+    ) -> std::io::Result<()> {
         if super::workspace::withhold_install_record(project_dir) {
             return Ok(());
         }
         let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
+        let dependency_engine_key = dependency_engine_policy.freshness_key(&lock.content);
+        let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+            "none" | "legacy" => None,
+            _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
+        };
         write_post_install_hash_with_context_and_proof(
             project_dir,
             self.linker_mode,
             self.object_integrity_policy,
             self.security_analysis_policy,
-            &self.dependency_engine_key,
-            self.node_runtime_fingerprint.as_deref(),
+            &dependency_engine_key,
+            node_runtime_fingerprint,
             self.release_age_policy_key.as_deref(),
             &lock,
             None,

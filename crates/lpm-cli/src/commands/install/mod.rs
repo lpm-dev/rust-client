@@ -45,6 +45,7 @@ mod peer;
 pub(crate) mod policy_extensions;
 mod ready_file_admission;
 mod recursive;
+mod replay;
 mod report_capture;
 mod reporting;
 mod resolve;
@@ -95,7 +96,6 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
-pub(crate) use lockfile::lockfile_records_member_copy;
 use lockfile::*;
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -115,6 +115,7 @@ use policy_extensions::{
     reject_remote_tarball_url_deps_with_policy_extensions, run_policy_extensions,
 };
 pub(crate) use recursive::{RecursiveInstallOptions, run_recursive_workspace_install};
+pub(crate) use replay::{ReplayStop, running_install_options};
 use reporting::*;
 use resolve::experimental as experimental_resolver;
 use resolve::*;
@@ -124,6 +125,7 @@ use skills::*;
 pub(crate) use socket_firewall::SocketMaterialization;
 pub(crate) use source_resolution::registry_source_url_for;
 use source_resolution::*;
+pub(crate) use state::UnrepeatableInstall;
 use state::*;
 use swift::*;
 use test_support::{
@@ -135,6 +137,7 @@ pub(crate) use validation::{FrozenLockfileMode, install_running_in_ci};
 use validation::{
     LockfileValidationInput, LockfileValidationState, validate_install_lockfile_state,
 };
+pub(crate) use workspace::installed_by_this_command;
 use workspace::*;
 pub(crate) use workspace::{MemberMutation, confirm_multi_member_mutation};
 pub(crate) use workspace::{member_copy_folders, workspace_project_folders};
@@ -1041,29 +1044,79 @@ where
     Box::pin(make())
 }
 
+/// What a refresh of one consumer's copies of a member did (see
+/// [`relink_local_copies`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Relinked {
+    /// Its copies of the member hold the member's files as they are now.
+    Refreshed,
+    /// Its install under store v1 links the member: nothing to refresh.
+    Linked,
+    /// Left as it was.
+    Skipped(RelinkSkip),
+}
+
+/// Why a refresh left a consumer as it was.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RelinkSkip {
+    /// Its install can't be repeated (see [`state::UnrepeatableInstall`]).
+    Unrepeatable(state::UnrepeatableInstall),
+    /// Its record doesn't say which store generation it used, and its
+    /// `node_modules` doesn't show one.
+    StoreGenerationUnknown,
+    /// The replay stopped (see [`replay::ReplayStop`]).
+    Stopped(replay::ReplayStop),
+}
+
 /// Links the lockfile graph of the project at `project_dir` again from the
-/// store, offline, so its copies of local folders and injected workspace
-/// members hold those folders' files as they are now, then records the
-/// install as current: with the settings of its install record, installing
-/// no other workspace project, leaving the lockfile and dependency skills
-/// alone, and reporting nothing. `Ok(false)` without changing anything when
-/// the project has no complete install record (an install that omitted
-/// dependencies writes none), whose options it couldn't repeat.
+/// store, offline, so its copies of the member `member_name`, whose
+/// canonical folders are `member_folders`, hold the member's files as they
+/// are now; every other copy it links stays as the store holds it. The
+/// install repeats the one its record holds (store generation, linker,
+/// policies and command options), installs no other workspace project,
+/// leaves the lockfile and dependency skills alone, reports nothing, and is
+/// recorded as current unless the replay withholds the record. It never
+/// waits for another install to release the project.
 pub(crate) async fn relink_local_copies(
     client: &RegistryClient,
     project_dir: &Path,
-) -> Result<bool, LpmError> {
-    let Some(recorded) = state::RecordedInstall::read(project_dir) else {
-        return Ok(false);
+    member_name: &str,
+    member_folders: &[PathBuf],
+) -> Result<Relinked, LpmError> {
+    let Some(record_text) = state::RecordedInstall::read_text(project_dir) else {
+        return Ok(Relinked::Skipped(RelinkSkip::Unrepeatable(
+            state::UnrepeatableInstall::NoRecord,
+        )));
     };
+    let recorded = match state::RecordedInstall::parse(&record_text) {
+        Ok(recorded) => recorded,
+        Err(problem) => return Ok(Relinked::Skipped(RelinkSkip::Unrepeatable(problem))),
+    };
+    let Some(store_version) = recorded
+        .store_version
+        .or_else(|| installed_store_generation(project_dir))
+    else {
+        return Ok(Relinked::Skipped(RelinkSkip::StoreGenerationUnknown));
+    };
+    if !store_version.uses_virtual_store() {
+        return Ok(Relinked::Linked);
+    }
     let lpm_root = lpm_common::LpmRoot::from_env()?;
+    let options = recorded.options.clone();
+    let linker_mode = recorded.linker_mode;
+    let refresh = Arc::new(replay::RefreshReplay::new(
+        member_name.to_owned(),
+        member_folders.to_vec(),
+        recorded,
+        record_text,
+    ));
+    let _store_generation = store_version.replay_in_process();
     let _member_installs = workspace::MemberInstallScope::enter();
     workspace::note_installed_project(project_dir);
     // JSON mode with no report keeps the relink off the terminal; the
     // capture keeps its warnings, which the next install reports.
-    let capture = report_capture::new_capture();
-    report_capture::scope(
-        capture,
+    let pipeline = report_capture::scope(
+        report_capture::new_capture(),
         Box::pin(run_install_pipeline(
             client,
             project_dir,
@@ -1073,24 +1126,24 @@ pub(crate) async fn relink_local_copies(
             false, // force
             false, // allow_new
             false, // strict_integrity
-            false, // no_engine_strict
-            None,  // strict_peer_dependencies_override
-            Some(recorded.linker_mode),
+            options.no_engine_strict,
+            options.strict_peer_dependencies,
+            Some(linker_mode),
             crate::lpm_skills_config::LpmSkillsPreference::Config,
             true,  // no_security_summary
             false, // auto_build
             None,  // target_set
             None,  // direct_versions_out
             None,  // requested_add_count
-            None,  // script_policy_override
-            None,  // advisor_override
-            None,  // min_release_age_override
+            options.script_policy,
+            None, // advisor_override
+            None, // min_release_age_override
             &[],
             crate::provenance_fetch::DriftIgnorePolicy::default(),
             crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
             InstallOmitPolicy::default(),
-            false, // strict_sandbox
-            false, // no_sandbox
+            options.strict_sandbox,
+            options.no_sandbox,
             false, // verbose
             false, // audit_after_install
             false, // timing
@@ -1100,11 +1153,66 @@ pub(crate) async fn relink_local_copies(
             None,  // caller_context
             lpm_root,
         )),
+    );
+    let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let installed = workspace_lockfile::without_waiting_for_install_lock(
+        Arc::clone(&lock_held),
+        replay::with_refresh(Arc::clone(&refresh), pipeline),
     )
-    .await?
-    .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
-    recorded.record_again(project_dir)?;
-    Ok(true)
+    .await;
+    if lock_held.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(Relinked::Skipped(RelinkSkip::Stopped(
+            replay::ReplayStop::InstallRunning,
+        )));
+    }
+    if let Some(stop) = refresh.stopped() {
+        return Ok(Relinked::Skipped(RelinkSkip::Stopped(stop)));
+    }
+    installed?.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+    Ok(Relinked::Refreshed)
+}
+
+/// The store generation the `node_modules` of the project at `project_dir`
+/// links into, when every link into an LPM store there agrees on one.
+fn installed_store_generation(project_dir: &Path) -> Option<lpm_store::StoreVersion> {
+    let node_modules = std::fs::read_dir(project_dir.join("node_modules")).ok()?;
+    let mut links = Vec::new();
+    for entry in node_modules.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('@') {
+            if let Ok(scoped) = std::fs::read_dir(&path) {
+                links.extend(scoped.flatten().map(|entry| entry.path()));
+            }
+        } else {
+            links.push(path);
+        }
+    }
+    let mut found = None;
+    for link in links {
+        let Ok(target) = std::fs::read_link(&link) else {
+            continue;
+        };
+        let components: Vec<_> = target
+            .components()
+            .map(|c| c.as_os_str().to_owned())
+            .collect();
+        let generation = components.windows(2).find_map(|pair| {
+            (pair[0] == "store")
+                .then(|| match pair[1].to_str() {
+                    Some("v2") => Some(lpm_store::StoreVersion::V2),
+                    Some("v3") => Some(lpm_store::StoreVersion::V3),
+                    _ => None,
+                })
+                .flatten()
+        });
+        match (found, generation) {
+            (_, None) => {}
+            (None, Some(generation)) => found = Some(generation),
+            (Some(seen), Some(generation)) if seen == generation => {}
+            (Some(_), Some(_)) => return None,
+        }
+    }
+    found
 }
 
 /// After the install of `project_dir` outside a recursive install, install
@@ -1309,6 +1417,13 @@ async fn run_install_pipeline(
     // the inner future and releases when the future returns.
     let store_lock_path = lpm_root.store_lock();
     let verification_route_table = preloaded_route_table.clone();
+    let recorded_options = replay::ReplayedInstallOptions {
+        no_engine_strict: cli_no_engine_strict,
+        strict_peer_dependencies: strict_peer_dependencies_override,
+        script_policy: script_policy_override,
+        no_sandbox,
+        strict_sandbox,
+    };
     let released_firewall_bypasses = OPEN_RELEASES.open();
     // Declared before the install so it reports after the install, and the
     // streaming check it owns, are dropped.
@@ -1362,7 +1477,9 @@ async fn run_install_pipeline(
     );
     // The transaction verifies the libc rows of the lockfiles it loads, under
     // its lock and before its coordinator snapshots them.
-    lockfile_libc::scope_verification(
+    let verified: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<InstallCompletion, LpmError>> + Send + '_>,
+    > = Box::pin(lockfile_libc::scope_verification(
         client,
         verification_route_table.as_ref(),
         offline,
@@ -1371,8 +1488,8 @@ async fn run_install_pipeline(
             project_dir,
             install,
         )),
-    )
-    .await
+    ));
+    replay::with_install_options(recorded_options, verified).await
 }
 
 /// Adds what the command's libc verification found to its JSON `report`.
@@ -1719,16 +1836,24 @@ async fn run_with_options_under_store_lock(
         None
     };
     let policy_package = caller_policy_package.as_ref().unwrap_or(&pkg);
-    let security_analysis_policy =
-        if crate::source_analysis_config::resolve_install_time_source_analysis(
-            &global_config,
-            policy_project_dir,
-            json_output,
-        )? {
-            lpm_store::SecurityAnalysisPolicy::Enabled
-        } else {
-            lpm_store::SecurityAnalysisPolicy::Disabled
-        };
+    // A refresh replays the install with the policies its record holds.
+    let refresh_replay = replay::refresh_replay();
+    let object_integrity_policy = refresh_replay
+        .as_ref()
+        .map_or(object_integrity_policy, |replay| {
+            replay.planned.object_integrity_policy
+        });
+    let security_analysis_policy = if let Some(replay) = refresh_replay.as_ref() {
+        replay.planned.security_analysis_policy
+    } else if crate::source_analysis_config::resolve_install_time_source_analysis(
+        &global_config,
+        policy_project_dir,
+        json_output,
+    )? {
+        lpm_store::SecurityAnalysisPolicy::Enabled
+    } else {
+        lpm_store::SecurityAnalysisPolicy::Disabled
+    };
     let fetch_lpm_security_insights =
         crate::lpm_insights_config::read_fetch_lpm_security_insights(&global_config)?;
     let requested_v2_mode = store_version.uses_virtual_store();

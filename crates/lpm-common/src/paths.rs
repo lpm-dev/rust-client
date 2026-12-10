@@ -1915,6 +1915,24 @@ pub async fn with_project_exclusive_lock_async<R>(
     body.await
 }
 
+/// [`with_project_exclusive_lock_async`] that never waits: `Ok(None)`
+/// without running `body` when another holder has the lock.
+pub async fn try_with_project_exclusive_lock_async<R>(
+    lock_directory: ProjectLockDirectory,
+    kind: ProjectLockKind,
+    body: impl std::future::Future<Output = Result<R, LpmError>>,
+) -> Result<Option<R>, LpmError> {
+    let source = CapabilityLockFileSource::new(lock_directory, kind);
+    let handle = acquire_on_blocking_pool("project lock task join", move || {
+        try_acquire_exclusive_from_source(&source)
+    })
+    .await?;
+    let Some(_handle) = handle else {
+        return Ok(None);
+    };
+    body.await.map(Some)
+}
+
 /// Non-blocking variant of [`with_exclusive_lock`]. Returns `Ok(Some(R))`
 /// if the lock was acquired and `body` ran to completion; `Ok(None)`
 /// if the lock was already held by another process (caller should

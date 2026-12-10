@@ -156,6 +156,12 @@ impl CopyRecordIssues {
         parts.join("; ")
     }
 
+    /// Whether the lockfile records the copied workspace member `name` as a
+    /// link.
+    fn links(&self, name: &str) -> bool {
+        self.as_links.iter().any(|member| member == name)
+    }
+
     /// The info line an online install prints before it resolves again.
     fn resolving_again(&self) -> &'static str {
         if self.as_links.is_empty() {
@@ -174,8 +180,10 @@ impl CopyRecordIssues {
 
     fn offline_error(&self) -> LpmError {
         LpmError::Lockfile(format!(
-            "--offline: {}. Run `lpm install` online to record the current copies, then retry --offline.",
-            self.describe()
+            "{}: {}. Run `lpm install` online to record the current copies{}.",
+            offline_subject(),
+            self.describe(),
+            then_retry_offline(),
         ))
     }
 }
@@ -192,25 +200,24 @@ fn member_list(members: &[String]) -> String {
     )
 }
 
-/// Whether the lockfile of the project at `project_dir` records a copy, not
-/// a link, of the workspace member whose canonical folders (package and
-/// publish) are `member_folders`.
-pub(crate) fn lockfile_records_member_copy(project_dir: &Path, member_folders: &[PathBuf]) -> bool {
-    let Ok(project) = lpm_lockfile::Lockfile::read_for_project(project_dir) else {
-        return false;
-    };
-    project.lockfile.packages.iter().any(|row| {
-        let Some(Ok(lpm_lockfile::Source::Directory { path })) = row.source_kind() else {
-            return false;
-        };
-        let Ok(folder) = project_dir.join(&path).canonicalize() else {
-            return false;
-        };
-        member_folders.contains(&folder)
-            && read_local_manifest_semantics(&folder).is_ok_and(|semantics| {
-                row.manifest_fingerprint.as_deref() != Some(semantics.linked_fingerprint.as_str())
-            })
-    })
+/// How an offline replay's errors name what ran: `--offline`, which the
+/// user typed, or the refresh of injected copies a listed script started.
+fn offline_subject() -> &'static str {
+    if super::replay::refresh_replay().is_some() {
+        "the refresh"
+    } else {
+        "--offline"
+    }
+}
+
+/// What an offline replay's errors ask the user to do once they have
+/// reconciled the lockfile: retry `--offline`, unless the user never typed it.
+fn then_retry_offline() -> &'static str {
+    if super::replay::refresh_replay().is_some() {
+        ""
+    } else {
+        ", then retry --offline"
+    }
 }
 
 pub(super) const MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE: u32 = 2;
@@ -1513,28 +1520,53 @@ pub(super) async fn run_offline_install_phase(
 
     if override_drift.changed() {
         return Err(LpmError::Lockfile(format!(
-            "--offline: {}. Run `lpm install` online to re-resolve, then retry --offline.",
-            override_drift.offline_detail(override_set)
+            "{}: {}. Run `lpm install` online to re-resolve{}.",
+            offline_subject(),
+            override_drift.offline_detail(override_set),
+            then_retry_offline(),
         )));
     }
 
-    let offline_lockfile = workspace_lockfile::read_full_shared(lockfile_path).map_err(|error| {
-        LpmError::Lockfile(format!(
-            "--offline could not load the lockfile: {error}. Run `lpm install` online to repair it, then retry --offline."
-        ))
-    })?;
+    let offline_lockfile =
+        workspace_lockfile::read_full_shared(lockfile_path).map_err(|error| {
+            LpmError::Lockfile(format!(
+                "{} could not load the lockfile: {error}. Run `lpm install` online to repair it{}.",
+                offline_subject(),
+                then_retry_offline(),
+            ))
+        })?;
     if offline_lockfile.metadata.lockfile_version
         < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
     {
         return Err(LpmError::Lockfile(format!(
-            "--offline cannot safely replay lockfile v{} because it has no exact package-instance graph. Run `lpm install` online once to upgrade to v{}, then retry --offline.",
+            "{} cannot safely replay lockfile v{} because it has no exact package-instance graph. Run `lpm install` online once to upgrade to v{}{}.",
+            offline_subject(),
             offline_lockfile.metadata.lockfile_version,
             lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
+            then_retry_offline(),
         )));
     }
 
+    let refresh = super::replay::refresh_replay();
+    if let Some(refresh) = refresh.as_ref()
+        && !refresh.record_unchanged(project_dir)
+    {
+        // An install recorded the project anew since the refresh read its
+        // record; its copies are its own.
+        refresh.stop(super::replay::ReplayStop::InstallRunning);
+        return Err(LpmError::Lockfile(
+            "the project was installed again while its copies were being refreshed".into(),
+        ));
+    }
     let copy_record = member_copies.check_at(lockfile_path);
     if !copy_record.is_empty() {
+        if let Some(refresh) = refresh.as_ref() {
+            refresh.stop(if copy_record.links(&refresh.member_name) {
+                super::replay::ReplayStop::LockfileLinksMember
+            } else {
+                super::replay::ReplayStop::LockfileOutOfDate
+            });
+        }
         return Err(copy_record.offline_error());
     }
     // Offline replay cannot fresh-resolve, so it trusts lockfile-local source entries.
@@ -1551,14 +1583,14 @@ pub(super) async fn run_offline_install_phase(
         linked_member_dirs: &|| super::workspace::project_linked_member_dirs(project_dir),
     })
     .ok_or_else(|| {
-        LpmError::Lockfile(
-            "--offline could not load the lockfile. Possible causes: (1) lpm.lock is \
-                     missing — run `lpm install` online first; (2) lpm.lock is corrupted — \
-                     delete it and re-run online; (3) a root dependency in package.json is \
-                     absent from the lockfile (e.g., declared but never installed online). \
-                     Run `lpm install` online to reconcile."
-                .into(),
-        )
+        LpmError::Lockfile(format!(
+            "{} could not load the lockfile. Possible causes: (1) lpm.lock is \
+             missing — run `lpm install` online first; (2) lpm.lock is corrupted — \
+             delete it and re-run online; (3) a root dependency in package.json is \
+             absent from the lockfile (e.g., declared but never installed online). \
+             Run `lpm install` online to reconcile.",
+            offline_subject(),
+        ))
     })?;
     if let Some(member) =
         member_required_but_locked_optional(&fast.packages, required_member_sources)
@@ -1571,22 +1603,25 @@ pub(super) async fn run_offline_install_phase(
     });
 
     if lockfile_needs_peer_state_repair(&fast.lockfile, auto_install_peers) {
-        return Err(LpmError::Lockfile(
-            "--offline cannot use a pre-R2.5 lockfile under \
+        return Err(LpmError::Lockfile(format!(
+            "{} cannot use a pre-R2.5 lockfile under \
              `lpm.autoInstallPeers = true`: the lockfile may be missing \
              ambient-peer-install state. Run \
              `lpm install` (online) once to re-derive and upgrade the \
-             lockfile to v2, then retry --offline. To bypass this check \
+             lockfile to v2{}. To bypass this check \
              and accept warn-only peer semantics, set \
-             `lpm.autoInstallPeers = false` in package.json."
-                .into(),
-        ));
+             `lpm.autoInstallPeers = false` in package.json.",
+            offline_subject(),
+            then_retry_offline(),
+        )));
     }
     if lockfile_needs_dependency_engine_repair(&fast.lockfile) {
         return Err(LpmError::Lockfile(format!(
-            "--offline cannot use lockfile v{} because it predates dependency engine metadata. Run `lpm install` online once to upgrade to v{}, then retry --offline.",
+            "{} cannot use lockfile v{} because it predates dependency engine metadata. Run `lpm install` online once to upgrade to v{}{}.",
+            offline_subject(),
             fast.lockfile.metadata.lockfile_version,
             lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES,
+            then_retry_offline(),
         )));
     }
     if let Some(locked_importer) = fast
@@ -1602,16 +1637,18 @@ pub(super) async fn run_offline_install_phase(
             .workspace_root_peer_providers_fingerprint
             .as_deref();
         if current_root_providers != locked_root_providers {
-            return Err(LpmError::Lockfile(
-                "--offline: workspace root peer-provider state differs from this importer's lockfile. Run `lpm install --recursive` online to reconcile the workspace, then retry --offline."
-                    .to_string(),
-            ));
+            return Err(LpmError::Lockfile(format!(
+                "{}: workspace root peer-provider state differs from this importer's lockfile. Run `lpm install --recursive` online to reconcile the workspace{}.",
+                offline_subject(),
+                then_retry_offline(),
+            )));
         }
         if locked_importer != current_importer_snapshot {
-            return Err(LpmError::Lockfile(
-                "--offline: package.json differs from this importer's lockfile. Run `lpm install` online to reconcile the manifest, then retry --offline."
-                    .to_string(),
-            ));
+            return Err(LpmError::Lockfile(format!(
+                "{}: package.json differs from this importer's lockfile. Run `lpm install` online to reconcile the manifest{}.",
+                offline_subject(),
+                then_retry_offline(),
+            )));
         }
     }
 
@@ -1706,7 +1743,8 @@ pub(super) async fn run_offline_install_phase(
     }
     if !missing.is_empty() {
         return Err(LpmError::NotFound(format!(
-            "--offline: {} package(s) not in the global store under the integrity lpm.lock pins: {}",
+            "{}: {} package(s) not in the global store under the integrity lpm.lock pins: {}",
+            offline_subject(),
             missing.len(),
             missing[..missing.len().min(5)].join(", ")
         )));
@@ -1816,9 +1854,19 @@ pub(super) async fn run_offline_install_phase(
         route_table,
     )
     .await;
-    // A withheld replay leaves no earlier record claiming the tree is current.
-    if linked.is_ok() && withheld_record.is_some() {
-        super::workspace::withhold_install_record(project_dir);
+    if linked.is_ok() {
+        if withheld_record.is_some() {
+            // A withheld replay leaves no earlier record claiming the tree
+            // is current.
+            super::workspace::withhold_install_record(project_dir);
+        } else if let Some(refresh) = refresh.as_ref() {
+            // Recorded with the settings the replay used, while the install
+            // lock it holds keeps any other install out.
+            refresh
+                .planned
+                .record_again(project_dir, dependency_engine_policy)
+                .map_err(LpmError::Io)?;
+        }
     }
     linked
 }

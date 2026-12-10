@@ -379,15 +379,25 @@ pub fn run_watch(
                     None,
                 )?;
                 // A listed task that succeeded refreshes the copies, though a
-                // later one failed, as a run does.
-                let refreshed = super::sync_injected::refresh_after_blocking(
+                // later one failed, as a run does; a failed refresh is printed
+                // when the cycle fails anyway.
+                let refreshed = super::sync_injected::refresh_member_after_blocking(
                     &runtime,
                     &dir,
                     &report.succeeded_tasks(),
                     &client,
                     false,
-                );
-                report.outcome().and(refreshed)
+                    false,
+                )
+                .into_result();
+                match (report.outcome(), refreshed) {
+                    (Ok(()), refreshed) => refreshed.map(drop),
+                    (Err(task_error), Err(refresh_error)) => {
+                        crate::cli::render_lpm_error(&refresh_error);
+                        Err(task_error)
+                    }
+                    (Err(task_error), Ok(_)) => Err(task_error),
+                }
             });
             match result {
                 Ok(()) => install_ui::done_line(crate::install_ui::terminal_line!(

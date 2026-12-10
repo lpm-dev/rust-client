@@ -9,6 +9,7 @@ use std::sync::Arc;
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 
+use crate::commands::install::{RelinkSkip, Relinked};
 use crate::install_ui;
 
 /// Whether running any of `tasks` in the project at `project_dir` can call
@@ -34,40 +35,164 @@ fn listed_script(project_dir: &Path, tasks: &[&str]) -> Option<String> {
 pub(super) struct InjectedCopyRefresh {
     script: String,
     member_name: String,
+    /// The member's canonical folders, package and publish.
+    member_folders: Vec<PathBuf>,
     consumers: Vec<Consumer>,
-    /// Installed projects that copy the member but that a refresh leaves as
-    /// they are, each with why.
-    skipped: Vec<(Consumer, SkipReason)>,
 }
 
+#[derive(Clone)]
 struct Consumer {
     dir: PathBuf,
     name: String,
 }
 
-enum SkipReason {
-    /// Its install links the member, as an unbuilt publish directory is.
-    NoCopyYet,
-    /// Its install has no record of its options, as one that omitted
-    /// dependencies has.
-    NoInstallRecord,
+/// The copies one or more refreshes refreshed and left as they were, for a
+/// run's report.
+#[derive(Debug, Default)]
+pub(super) struct RefreshReport {
+    refreshed: Vec<(String, String)>,
+    skipped: Vec<(String, String, Skip)>,
+}
+
+impl RefreshReport {
+    pub(super) fn is_empty(&self) -> bool {
+        self.refreshed.is_empty() && self.skipped.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.refreshed.extend(other.refreshed);
+        self.skipped.extend(other.skipped);
+    }
+
+    /// The `injected_copies` value of a run's JSON report.
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "refreshed": self
+                .refreshed
+                .iter()
+                .map(|(member, project)| serde_json::json!({ "member": member, "project": project }))
+                .collect::<Vec<_>>(),
+            "skipped": self
+                .skipped
+                .iter()
+                .map(|(member, project, skip)| {
+                    serde_json::json!({ "member": member, "project": project, "reason": skip.code() })
+                })
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// What a refresh did: its report, and the consumers whose copies it
+/// couldn't refresh, each with why.
+pub(super) struct RefreshOutcome {
+    pub(super) report: RefreshReport,
+    pub(super) failures: Vec<(PathBuf, LpmError)>,
+}
+
+impl RefreshOutcome {
+    /// The report, or the first failure.
+    pub(super) fn into_result(self) -> Result<RefreshReport, LpmError> {
+        match self.failures.into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(self.report),
+        }
+    }
+}
+
+/// Why a refresh left a consumer's copy as it was.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Skip {
+    /// Its lockfile records the member as a link, as before its first
+    /// install that copies it.
+    LinksMember,
+    /// Its lockfile records another member differently from its manifest.
+    LockfileOutOfDate,
+    /// Another install holds it.
+    InstallRunning,
+    /// It was installed with options a refresh can't repeat, or by an
+    /// `lpm` whose options this one can't read.
+    InstallNotRepeatable,
+    /// Its install doesn't say which store generation it used.
+    StoreGenerationUnknown,
+}
+
+impl Skip {
+    fn from_relink(skip: RelinkSkip) -> Self {
+        use crate::commands::install::{ReplayStop, UnrepeatableInstall};
+        match skip {
+            RelinkSkip::Stopped(ReplayStop::LockfileLinksMember) => Self::LinksMember,
+            RelinkSkip::Stopped(ReplayStop::LockfileOutOfDate) => Self::LockfileOutOfDate,
+            RelinkSkip::Stopped(ReplayStop::InstallRunning) => Self::InstallRunning,
+            RelinkSkip::Unrepeatable(
+                UnrepeatableInstall::NoRecord | UnrepeatableInstall::UnknownOptions,
+            ) => Self::InstallNotRepeatable,
+            RelinkSkip::StoreGenerationUnknown => Self::StoreGenerationUnknown,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::LinksMember => "links_member",
+            Self::LockfileOutOfDate => "lockfile_out_of_date",
+            Self::InstallRunning => "install_running",
+            Self::InstallNotRepeatable => "install_not_repeatable",
+            Self::StoreGenerationUnknown => "store_generation_unknown",
+        }
+    }
+
+    fn warning(self, consumer: &Consumer, member: &str) -> String {
+        let dir = consumer.dir.display();
+        let name = &consumer.name;
+        match self {
+            Self::LinksMember => format!(
+                "{name} links {member} until its next install: run `lpm install` in {dir} to copy it"
+            ),
+            Self::LockfileOutOfDate => format!(
+                "{name}'s lockfile doesn't match its package.json: run `lpm install` in {dir} to copy {member} again"
+            ),
+            Self::InstallRunning => format!(
+                "another install holds {name}: run `lpm install` in {dir} once it finishes to copy {member} again"
+            ),
+            Self::InstallNotRepeatable => format!(
+                "{name} was installed with options a refresh can't repeat, such as leaving out its dev dependencies: install it again with the same options to copy {member} again"
+            ),
+            Self::StoreGenerationUnknown => format!(
+                "{name}'s install doesn't say which store it used: run `lpm install` in {dir} to copy {member} again"
+            ),
+        }
+    }
 }
 
 impl InjectedCopyRefresh {
     /// The refresh due once the tasks `succeeded` ran in the project at
-    /// `project_dir`: `None` when its workspace lists none of them, no
-    /// installed project of the workspace copies it, or this runs inside an
-    /// install, which copies the member itself once its scripts ran.
+    /// `project_dir`: `None` when its workspace lists none of them or no
+    /// installed project of the workspace copies it. Inside an install
+    /// (a lifecycle script of one), the refresh is left to that install:
+    /// it copies the members it installs itself, and refreshes the
+    /// projects it doesn't once it ends.
     pub(super) fn after(project_dir: &Path, succeeded: &[&str]) -> Option<Self> {
         let script = listed_script(project_dir, succeeded)?;
         if lpm_common::runs_inside_an_install() {
+            pending::record(project_dir, &script);
             return None;
         }
+        Self::for_member_dir(project_dir, script)
+    }
+
+    fn for_member_dir(project_dir: &Path, script: String) -> Option<Self> {
         let workspace = Arc::new(
             lpm_workspace::discover_workspace(project_dir)
                 .ok()
                 .flatten()?,
         );
+        let anything_injected = workspace.root_package.inject_workspace_packages()
+            || std::iter::once(&workspace.root_package)
+                .chain(workspace.members.iter().map(|member| &member.package))
+                .any(|package| package.dependencies_meta.values().any(|meta| meta.injected));
+        if !anything_injected {
+            return None;
+        }
         let projects: Vec<(PathBuf, Option<String>)> =
             std::iter::once((workspace.root.clone(), workspace.root_package.name.clone()))
                 .chain(
@@ -77,13 +202,6 @@ impl InjectedCopyRefresh {
                         .map(|member| (member.path.clone(), member.package.name.clone())),
                 )
                 .collect();
-        let anything_injected = workspace.root_package.inject_workspace_packages()
-            || std::iter::once(&workspace.root_package)
-                .chain(workspace.members.iter().map(|member| &member.package))
-                .any(|package| package.dependencies_meta.values().any(|meta| meta.injected));
-        if !anything_injected {
-            return None;
-        }
         crate::workspace_discovery_cache::with_discovery(
             Arc::clone(&workspace),
             Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default()),
@@ -109,86 +227,92 @@ impl InjectedCopyRefresh {
                 .filter(|(_, package_dir)| *package_dir == member)
                 .map(|(folder, _)| folder)
                 .collect();
-        let mut consumers = Vec::new();
-        let mut skipped = Vec::new();
-        for (dir, name) in projects {
-            if canonicalize(dir) == member || !dir.join("node_modules").is_dir() {
-                continue;
-            }
-            let copies = crate::commands::install::member_copy_folders(dir);
-            if !copies
-                .sources
-                .iter()
-                .any(|source| member_folders.contains(source))
-            {
-                continue;
-            }
-            let consumer = Consumer {
+        let consumers: Vec<Consumer> = projects
+            .iter()
+            .filter(|(dir, _)| canonicalize(dir) != member && dir.join("node_modules").is_dir())
+            .filter(|(dir, _)| {
+                crate::commands::install::member_copy_folders(dir)
+                    .sources
+                    .iter()
+                    .any(|source| member_folders.contains(source))
+            })
+            .map(|(dir, name)| Consumer {
                 dir: dir.clone(),
                 name: name.clone().unwrap_or_else(|| dir.display().to_string()),
-            };
-            if !crate::commands::install::lockfile_records_member_copy(dir, &member_folders) {
-                skipped.push((consumer, SkipReason::NoCopyYet));
-            } else {
-                consumers.push(consumer);
-            }
-        }
-        (!consumers.is_empty() || !skipped.is_empty()).then_some(Self {
+            })
+            .collect();
+        (!consumers.is_empty()).then_some(Self {
             script,
             member_name,
+            member_folders,
             consumers,
-            skipped,
         })
     }
 
-    /// Refreshes each consumer's copies by linking its lockfile's graph
-    /// again from the store, offline, with the options its install record
-    /// holds (see [`crate::commands::install::relink_local_copies`]). One
-    /// refresh runs at a time.
+    /// Refreshes each consumer's copies of the member by linking its
+    /// lockfile's graph again, offline, as its install record says (see
+    /// [`crate::commands::install::relink_local_copies`]). One refresh runs
+    /// at a time. A failure ends the refresh unless `keep_going`, which
+    /// refreshes the other consumers.
     pub(super) async fn run(
-        mut self,
+        self,
         client: Arc<RegistryClient>,
         json_output: bool,
-    ) -> Result<(), LpmError> {
+        keep_going: bool,
+    ) -> RefreshOutcome {
         static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _turn = ONE_AT_A_TIME.lock().await;
-        for consumer in std::mem::take(&mut self.consumers) {
-            let refreshed = crate::commands::install::relink_local_copies(&client, &consumer.dir)
-                .await
-                .map_err(|error| self.failure(&consumer, &error))?;
-            if !refreshed {
-                self.skipped.push((consumer, SkipReason::NoInstallRecord));
-                continue;
-            }
-            if !json_output {
-                crate::output::info_line(install_ui::terminal_line!(
-                    "Refreshed the injected copy of {} in {}",
-                    install_ui::bold(&self.member_name),
-                    install_ui::bold(&consumer.name)
-                ));
-            }
-        }
-        if !json_output {
-            for (consumer, reason) in &self.skipped {
-                let why = match reason {
-                    SkipReason::NoCopyYet => "links it until its next install",
-                    SkipReason::NoInstallRecord => {
-                        "was installed with options a refresh can't repeat"
+        let mut outcome = RefreshOutcome {
+            report: RefreshReport::default(),
+            failures: Vec::new(),
+        };
+        for consumer in &self.consumers {
+            let relinked = crate::commands::install::relink_local_copies(
+                &client,
+                &consumer.dir,
+                &self.member_name,
+                &self.member_folders,
+            )
+            .await;
+            match relinked {
+                Ok(Relinked::Refreshed) => {
+                    if !json_output {
+                        crate::output::info_line(install_ui::terminal_line!(
+                            "Refreshed the injected copy of {} in {}",
+                            install_ui::bold(&self.member_name),
+                            install_ui::bold(&consumer.name)
+                        ));
                     }
-                };
-                install_ui::warn_untrusted(&format!(
-                    "{} {why}: run `lpm install` in {} to copy {} again",
-                    consumer.name,
-                    consumer.dir.display(),
-                    self.member_name,
-                ));
+                    outcome
+                        .report
+                        .refreshed
+                        .push((self.member_name.clone(), consumer.name.clone()));
+                }
+                Ok(Relinked::Linked) => {}
+                Ok(Relinked::Skipped(skip)) => {
+                    let skip = Skip::from_relink(skip);
+                    install_ui::warn_untrusted(&skip.warning(consumer, &self.member_name));
+                    outcome.report.skipped.push((
+                        self.member_name.clone(),
+                        consumer.name.clone(),
+                        skip,
+                    ));
+                }
+                Err(error) => {
+                    outcome
+                        .failures
+                        .push((consumer.dir.clone(), self.failure(consumer, &error)));
+                    if !keep_going {
+                        break;
+                    }
+                }
             }
         }
-        Ok(())
+        outcome
     }
 
     fn failure(&self, consumer: &Consumer, error: &LpmError) -> LpmError {
-        LpmError::Workspace(format!(
+        LpmError::InjectedCopyRefresh(format!(
             "`{}` succeeded in {}, but refreshing its injected copy in {} failed: {error}\n  hint        run `lpm install` in {}",
             self.script,
             self.member_name,
@@ -199,42 +323,71 @@ impl InjectedCopyRefresh {
 }
 
 /// Runs the refresh `syncInjectedDepsAfterScripts` calls for once the tasks
-/// `succeeded` ran in the project at `project_dir`, if any.
+/// `succeeded` ran in the project at `project_dir`, if any: its report, or
+/// its first failure.
 pub(super) async fn refresh_after(
     project_dir: &Path,
     succeeded: &[String],
     client: &RegistryClient,
     json_output: bool,
-) -> Result<(), LpmError> {
+) -> Result<RefreshReport, LpmError> {
     match due(project_dir, succeeded) {
-        Some(refresh) => {
-            refresh
-                .run(Arc::new(client.clone_with_config()), json_output)
-                .await
-        }
-        None => Ok(()),
+        Some(refresh) => refresh
+            .run(Arc::new(client.clone_with_config()), json_output, false)
+            .await
+            .into_result(),
+        None => Ok(RefreshReport::default()),
     }
 }
 
-/// [`refresh_after`] from a thread that doesn't drive async work, such as
-/// a workspace task worker or a watch cycle. The refresh runs on
+/// [`refresh_after`] for a member of a workspace run, keeping going past a
+/// failed consumer when `keep_going`.
+pub(super) async fn refresh_member_after(
+    project_dir: &Path,
+    succeeded: &[String],
+    client: Arc<RegistryClient>,
+    json_output: bool,
+    keep_going: bool,
+) -> RefreshOutcome {
+    match due(project_dir, succeeded) {
+        Some(refresh) => refresh.run(client, json_output, keep_going).await,
+        None => RefreshOutcome {
+            report: RefreshReport::default(),
+            failures: Vec::new(),
+        },
+    }
+}
+
+/// [`refresh_member_after`] from a thread that doesn't drive async work,
+/// such as a workspace task worker or a watch cycle. The refresh runs on
 /// `runtime`'s workers, whose stacks an install needs; this thread only
 /// waits for it.
-pub(super) fn refresh_after_blocking(
+pub(super) fn refresh_member_after_blocking(
     runtime: &tokio::runtime::Handle,
     project_dir: &Path,
     succeeded: &[String],
     client: &Arc<RegistryClient>,
     json_output: bool,
-) -> Result<(), LpmError> {
+    keep_going: bool,
+) -> RefreshOutcome {
     let Some(refresh) = due(project_dir, succeeded) else {
-        return Ok(());
+        return RefreshOutcome {
+            report: RefreshReport::default(),
+            failures: Vec::new(),
+        };
     };
     let client = Arc::clone(client);
-    let task = runtime.spawn(async move { refresh.run(client, json_output).await });
-    tokio::task::block_in_place(|| runtime.block_on(task)).map_err(|error| {
-        LpmError::Internal(format!("injected copy refresh task failed: {error}"))
-    })?
+    let task = runtime.spawn(async move { refresh.run(client, json_output, keep_going).await });
+    match tokio::task::block_in_place(|| runtime.block_on(task)) {
+        Ok(outcome) => outcome,
+        Err(error) => RefreshOutcome {
+            report: RefreshReport::default(),
+            failures: vec![(
+                project_dir.to_path_buf(),
+                LpmError::Internal(format!("injected copy refresh task failed: {error}")),
+            )],
+        },
+    }
 }
 
 fn due(project_dir: &Path, succeeded: &[String]) -> Option<InjectedCopyRefresh> {
@@ -243,6 +396,122 @@ fn due(project_dir: &Path, succeeded: &[String]) -> Option<InjectedCopyRefresh> 
     }
     let succeeded: Vec<&str> = succeeded.iter().map(String::as_str).collect();
     InjectedCopyRefresh::after(project_dir, &succeeded)
+}
+
+/// Refreshes the copies listed scripts run inside this command's installs
+/// left to them, once those installs have ended (see
+/// [`InjectedCopyRefresh::after`]): every consumer of each such member that
+/// the command didn't install. A failed refresh doesn't stop the others;
+/// the first failure is returned.
+pub(crate) async fn refresh_left_by_installs(
+    client: &RegistryClient,
+    start_dir: &Path,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let client = Arc::new(client.clone_with_config());
+    let mut first_failure = None;
+    for (member_dir, script) in pending::take(start_dir) {
+        let Some(mut refresh) = InjectedCopyRefresh::for_member_dir(&member_dir, script) else {
+            continue;
+        };
+        refresh
+            .consumers
+            .retain(|consumer| !crate::commands::install::installed_by_this_command(&consumer.dir));
+        if refresh.consumers.is_empty() {
+            continue;
+        }
+        let outcome = refresh.run(Arc::clone(&client), json_output, true).await;
+        for (_, error) in outcome.failures {
+            if first_failure.is_none() {
+                first_failure = Some(error);
+            } else {
+                crate::cli::render_lpm_error(&error);
+            }
+        }
+    }
+    match first_failure {
+        // The install printed its JSON document; the failure goes to stderr.
+        Some(error) if json_output => {
+            crate::cli::render_lpm_error(&error);
+            Err(LpmError::ExitCode(1))
+        }
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// The refreshes listed scripts run inside an install leave to it, kept in
+/// the workspace's state directory so the install that ran them (another
+/// process) finds them once it ends.
+mod pending {
+    use std::path::{Path, PathBuf};
+
+    fn dir(project_dir: &Path) -> Option<PathBuf> {
+        let root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+            .ok()
+            .flatten()?;
+        Some(root.join(".lpm").join("pending-injected-refreshes"))
+    }
+
+    /// Leaves the refresh `script`, which ran in the member at
+    /// `member_dir`, to the install running it.
+    pub(super) fn record(member_dir: &Path, script: &str) {
+        let Some(dir) = dir(member_dir) else {
+            return;
+        };
+        let entry = serde_json::json!({
+            "member": crate::workspace_discovery_cache::canonicalize_or_original(member_dir),
+            "script": script,
+        });
+        let name = format!(
+            "{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| lpm_common::write_file_atomic(&dir.join(name), entry.to_string()));
+        if let Err(error) = written {
+            tracing::warn!(
+                "failed to leave an injected copy refresh to the running install: {error}"
+            );
+        }
+    }
+
+    /// The refreshes left in the workspace of `start_dir`, as (member
+    /// directory, script), each taken out of the directory.
+    pub(super) fn take(start_dir: &Path) -> Vec<(PathBuf, String)> {
+        let Some(dir) = dir(start_dir) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut pending: Vec<(PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let read =
+                lpm_common::read_text_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES);
+            let _ = std::fs::remove_file(&path);
+            let Ok(value) = read.map(|text| serde_json::from_str::<serde_json::Value>(&text))
+            else {
+                continue;
+            };
+            let Ok(value) = value else {
+                continue;
+            };
+            if let (Some(member), Some(script)) =
+                (value["member"].as_str(), value["script"].as_str())
+            {
+                let entry = (PathBuf::from(member), script.to_owned());
+                if !pending.contains(&entry) {
+                    pending.push(entry);
+                }
+            }
+        }
+        pending
+    }
 }
 
 #[cfg(test)]
@@ -321,18 +590,8 @@ mod tests {
             .expect("app copies lib");
         assert_eq!(refresh.member_name, "lib");
         assert_eq!(refresh.script, "build");
-        assert!(refresh.consumers.is_empty(), "no lockfile records a copy");
-        let skipped: Vec<(&str, bool)> = refresh
-            .skipped
-            .iter()
-            .map(|(consumer, reason)| {
-                (
-                    consumer.name.as_str(),
-                    matches!(reason, SkipReason::NoCopyYet),
-                )
-            })
-            .collect();
-        assert_eq!(skipped, [("app", true)], "web links lib");
+        let consumers: Vec<&str> = refresh.consumers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(consumers, ["app"], "web links lib");
 
         std::fs::remove_dir_all(dir.path().join("packages/app/node_modules")).unwrap();
         assert!(

@@ -54,7 +54,7 @@ pub use integrity::{
 pub use security_analysis::SecurityAnalysisPolicy;
 pub use store::PackageStore;
 pub use timings::StageTimings;
-pub use version::StoreVersion;
+pub use version::{StoreVersion, StoreVersionReplay};
 
 pub(crate) use layout::is_complete_package_dir;
 pub(crate) use version::STORE_VERSION;

@@ -1,0 +1,37 @@
+---
+source: tests/workflows/tests/json_output.rs
+expression: json
+---
+{
+  "success": true,
+  "tasks": [
+    {
+      "name": "build",
+      "success": true,
+      "cached": false,
+      "skipped": false,
+      "duration_ms": 0
+    }
+  ],
+  "total": 1,
+  "passed": 1,
+  "failed": 0,
+  "skipped": 0,
+  "cached": 0,
+  "duration_ms": 0,
+  "injected_copies": {
+    "refreshed": [
+      {
+        "member": "@fixture/lib",
+        "project": "@fixture/app"
+      }
+    ],
+    "skipped": [
+      {
+        "member": "@fixture/lib",
+        "project": "@fixture/web",
+        "reason": "links_member"
+      }
+    ]
+  }
+}

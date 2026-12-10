@@ -9,6 +9,7 @@ mod sequential;
 mod single;
 pub(crate) use single::run_with_reserved_stdout;
 mod sync_injected;
+pub(crate) use sync_injected::refresh_left_by_installs;
 mod task;
 mod workspace;
 
@@ -132,11 +133,11 @@ pub async fn run_multi(
         &plan,
     );
     match sync_injected::refresh_after(project_dir, &run.succeeded, client, json_output).await {
-        Ok(()) => run.finish(),
+        Ok(injected_copies) => run.finish_with(&injected_copies),
         // The failed refresh is the command's one outcome.
         Err(refresh_error) if run.result.is_ok() => Err(refresh_error),
         Err(refresh_error) => {
-            install_ui::warn_untrusted(&refresh_error.to_string());
+            crate::cli::render_lpm_error(&refresh_error);
             run.finish()
         }
     }
@@ -152,15 +153,17 @@ struct PlanRun {
 }
 
 impl PlanRun {
-    fn print_json_report(&self) {
-        if let Some((report, elapsed)) = &self.json_report {
-            report.print_json_summary(*elapsed);
-        }
-    }
-
     /// The run's outcome, its JSON report printed.
     fn finish(self) -> Result<(), LpmError> {
-        self.print_json_report();
+        self.finish_with(&sync_injected::RefreshReport::default())
+    }
+
+    /// [`Self::finish`], the report holding the copies a refresh after the
+    /// run refreshed and left.
+    fn finish_with(self, injected_copies: &sync_injected::RefreshReport) -> Result<(), LpmError> {
+        if let Some((report, elapsed)) = &self.json_report {
+            report.print_json_summary(*elapsed, injected_copies);
+        }
         self.result
     }
 }

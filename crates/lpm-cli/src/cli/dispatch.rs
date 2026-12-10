@@ -1183,7 +1183,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 auto_build: auto_build || cfg.get_bool("autoBuild").unwrap_or(false),
             };
 
-            if packages.is_empty() {
+            let installed = if packages.is_empty() {
                 let manifest_declares_workspaces = match lpm_workspace::read_package_json(
                     &cwd.join("package.json"),
                 )
@@ -1457,7 +1457,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     )
                     .await
                 }
-            }
+            };
+            installed?;
+            // Refreshes listed scripts run inside the install left to it.
+            commands::run::refresh_left_by_installs(&client, &cwd, cli.json).await
         }.await,
         Commands::Uninstall(args) => {
             let lifecycle_args::UninstallArgs {
@@ -3146,7 +3149,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
             };
 
-            if recursive_install {
+            let installed = if recursive_install {
                 Box::pin(commands::install::run_recursive_workspace_install(
                     &client,
                     &cwd,
@@ -3233,7 +3236,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     Ok(completion)
                 })
                 .await
-            }
+            };
+            installed?;
+            // Refreshes listed scripts run inside the install left to it.
+            commands::run::refresh_left_by_installs(&client, &cwd, cli.json).await
         }.await,
         Commands::Dev(args) => {
             let build_args::DevArgs {

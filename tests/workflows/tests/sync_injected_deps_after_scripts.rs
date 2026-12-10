@@ -50,6 +50,25 @@ fn install(project: &TempProject, dir: &str, store_version: &str) {
     assert_success(&output, &format!("{store_version}: install in {dir:?}"));
 }
 
+/// `lpm install` in `dir` with `args`, under store v2.
+fn install_with(project: &TempProject, dir: &str, args: &[&str]) {
+    let output = lpm_with_registry(project, UNREACHABLE_REGISTRY)
+        .env("LPM_STORE_VERSION", "v2")
+        .current_dir(project.path().join(dir))
+        .arg("install")
+        .args(args)
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install");
+    assert_success(&output, &format!("install in {dir:?} with {args:?}"));
+}
+
+/// Sets `~/.lpm/config.toml` to `content`.
+fn write_global_config(project: &TempProject, content: &str) {
+    std::fs::create_dir_all(project.home().join(".lpm")).unwrap();
+    std::fs::write(project.home().join(".lpm/config.toml"), content).unwrap();
+}
+
 fn run(
     project: &TempProject,
     dir: &str,
@@ -243,6 +262,9 @@ fn a_refresh_that_cannot_replay_the_consumers_lockfile_fails_the_run_and_says_wh
             && text.contains("lpm install"),
         "{text}"
     );
+    for misleading in ["Workspace error", "workspace configuration", "--offline"] {
+        assert!(!text.contains(misleading), "says {misleading:?}\n{text}");
+    }
 }
 
 #[test]
@@ -398,7 +420,8 @@ fn the_first_listed_build_of_an_unbuilt_publish_directory_succeeds_and_says_how_
 }
 
 #[test]
-fn a_refresh_keeps_the_options_a_consumer_was_installed_with() {
+fn a_refresh_leaves_a_consumer_installed_without_dev_dependencies_alone_and_says_to_install_it_the_same_way()
+ {
     let project = workspace_with(SYNC_BUILD);
     project.write_file(
         "packages/devtool/package.json",
@@ -429,9 +452,194 @@ fn a_refresh_keeps_the_options_a_consumer_was_installed_with() {
         "the refresh doesn't add app's dev dependencies"
     );
     assert!(
-        output_text(&output).contains("run `lpm install`"),
+        output_text(&output).contains("install it again with the same options"),
         "the run says how to refresh app\n{}",
         output_text(&output)
+    );
+}
+
+#[test]
+fn a_refresh_keeps_a_consumers_no_engine_strict_install_working() {
+    let project = workspace_with(SYNC_BUILD);
+    project.write_file(
+        "vendor/old/package.json",
+        r#"{ "name": "old-engine", "version": "1.0.0", "main": "index.js", "engines": { "node": "<1" } }"#,
+    );
+    project.write_file("vendor/old/index.js", "module.exports = 'old';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "old-engine": "file:../../vendor/old" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+    );
+    install_with(&project, "packages/app", &["--no-engine-strict"]);
+    project.write_file("packages/lib/src.txt", "built");
+    assert_success(&run(&project, "packages/lib", "v2", &["build"]), "build");
+    assert_eq!(app_sees(&project), "built");
+}
+
+#[test]
+fn a_refresh_keeps_a_consumers_no_strict_peer_dependencies_install_working() {
+    let project = workspace_with(SYNC_BUILD);
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "peerDependencies": { "missing-peer": "^1.0.0" }, "scripts": { "build": "node build.js" } }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } }, "lpm": { "strictPeerDependencies": true, "autoInstallPeers": false } }"#,
+    );
+    install_with(&project, "packages/app", &["--no-strict-peer-dependencies"]);
+    project.write_file("packages/lib/src.txt", "built");
+    assert_success(&run(&project, "packages/lib", "v2", &["build"]), "build");
+    assert_eq!(app_sees(&project), "built");
+}
+
+#[test]
+fn a_refresh_keeps_the_script_policy_a_consumer_was_installed_with() {
+    let project = workspace_with(SYNC_BUILD);
+    let marker = project.path().join("script-ran.txt");
+    project.write_file(
+        "vendor/dep/package.json",
+        r#"{ "name": "vendor-dep", "version": "1.0.0", "main": "index.js", "scripts": { "postinstall": "node mark.js" } }"#,
+    );
+    project.write_file(
+        "vendor/dep/mark.js",
+        &format!(
+            "require('fs').writeFileSync({}, 'ran');\n",
+            serde_json::to_string(&marker.display().to_string()).unwrap()
+        ),
+    );
+    project.write_file("vendor/dep/index.js", "module.exports = 'dep';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "vendor-dep": "file:../../vendor/dep" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } }, "lpm": { "scriptPolicy": "allow" } }"#,
+    );
+    install_with(&project, "packages/app", &["--policy=deny"]);
+    project.write_file("packages/lib/src.txt", "built");
+    assert_success(&run(&project, "packages/lib", "v2", &["build"]), "build");
+    assert_eq!(app_sees(&project), "built");
+    assert!(!marker.exists(), "the refresh runs no dependency script");
+}
+
+#[test]
+fn a_refresh_analyses_the_copy_as_the_consumers_install_did() {
+    let project = workspace_with(SYNC_BUILD);
+    write_global_config(&project, "install-time-source-analysis = true\n");
+    install(&project, "packages/app", "v2");
+    write_global_config(&project, "install-time-source-analysis = false\n");
+    project.write_file("packages/lib/src.txt", "built");
+    assert_success(&run(&project, "packages/lib", "v2", &["build"]), "build");
+    assert_eq!(app_sees(&project), "built");
+    let copy = std::fs::canonicalize(
+        project
+            .path()
+            .join("packages/app/node_modules/@fixture/lib"),
+    )
+    .unwrap();
+    assert!(
+        store_object_of(&project, &copy)
+            .join(".lpm-security.json")
+            .is_file(),
+        "the refreshed copy is analysed, as app's install was"
+    );
+}
+
+/// The store object a link entry's package directory `entry` was made from.
+fn store_object_of(project: &TempProject, entry: &std::path::Path) -> std::path::PathBuf {
+    let index = std::fs::read(entry.join("index.js")).unwrap();
+    let mut pending = vec![project.store_dir()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in entries.flatten() {
+            let path = child.path();
+            if path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                if path
+                    .components()
+                    .any(|component| component.as_os_str() == "objects")
+                    && path.join(".integrity").is_file()
+                    && std::fs::read(path.join("index.js")).is_ok_and(|bytes| bytes == index)
+                {
+                    return path;
+                }
+                pending.push(path);
+            }
+        }
+    }
+    panic!("no store object holds {}", entry.display());
+}
+
+#[test]
+fn a_refresh_keeps_the_store_generation_a_consumer_was_installed_with() {
+    let project = workspace_with(SYNC_BUILD);
+    install(&project, "packages/app", "v3");
+    let copy = || {
+        std::fs::canonicalize(
+            project
+                .path()
+                .join("packages/app/node_modules/@fixture/lib"),
+        )
+        .unwrap()
+    };
+    let before = copy();
+    project.write_file("packages/lib/src.txt", "built");
+    let output = lpm_with_registry(&project, UNREACHABLE_REGISTRY)
+        .env_remove("LPM_STORE_VERSION")
+        .current_dir(project.path().join("packages/lib"))
+        .args(["run", "build"])
+        .output()
+        .expect("run lpm run");
+    assert_success(&output, "build under the default store");
+    assert_eq!(
+        copy(),
+        before,
+        "app's copy stays where its v3 install put it"
+    );
+    assert_eq!(app_sees(&project), "built");
+}
+
+#[test]
+fn a_refresh_never_records_a_consumer_whose_lockfile_still_copies_a_member_it_now_links() {
+    let project = workspace_with(SYNC_BUILD);
+    project.write_file(
+        "packages/lib2/package.json",
+        r#"{ "name": "@fixture/lib2", "version": "1.0.0", "main": "index.js" }"#,
+    );
+    project.write_file("packages/lib2/index.js", "module.exports = 'lib2';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "@fixture/lib2": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true }, "@fixture/lib2": { "injected": true } } }"#,
+    );
+    install(&project, "packages/app", "v2");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "@fixture/lib2": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+    );
+    project.write_file("packages/lib/src.txt", "built");
+    assert_success(&run(&project, "packages/lib", "v2", &["build"]), "build");
+    assert!(
+        !project
+            .path()
+            .join("packages/app/.lpm/install-hash")
+            .exists(),
+        "a replay that links lib2 the lockfile copies leaves no install record"
+    );
+    let output = lpm_with_registry(&project, UNREACHABLE_REGISTRY)
+        .env("LPM_STORE_VERSION", "v2")
+        .current_dir(project.path().join("packages/app"))
+        .args(["install", "--json"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install");
+    assert_success(&output, "next install");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_ne!(result["up_to_date"], true, "{result}");
+    assert!(
+        !project.read_file("lpm.lock").contains("directory+../lib2"),
+        "the next install records lib2 as a link"
     );
 }
 
@@ -483,20 +691,38 @@ fn a_failed_refresh_with_json_output_prints_one_document() {
 }
 
 #[test]
-fn a_failed_refresh_under_no_bail_fails_that_member_and_the_run_goes_on() {
+fn a_failed_refresh_under_no_bail_blocks_the_members_that_copy_it_and_the_run_goes_on() {
     let project = workspace_with(SYNC_BUILD);
+    project.write_file("packages/app/package.json", APP_BUILD_SEES_LIB);
+    // web runs its build after app's, which never runs.
+    project.write_file(
+        "packages/web/package.json",
+        r#"{ "name": "@fixture/web", "version": "1.0.0", "dependencies": { "@fixture/app": "workspace:*" }, "scripts": { "build": "node -e \"require('fs').writeFileSync('ran.txt', 'yes')\"" } }"#,
+    );
+    project.write_file(
+        "packages/web/lpm.json",
+        r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
+    );
     project.write_file(
         "packages/other/package.json",
         r#"{ "name": "@fixture/other", "version": "1.0.0", "scripts": { "build": "node -e \"require('fs').writeFileSync('ran.txt', 'yes')\"" } }"#,
     );
     install(&project, "", "v2");
-    project.write_file(
-        "packages/app/package.json",
-        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "left-pad": "1.0.0" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+    // app's lockfile no longer covers its manifest, so its refresh fails.
+    let app_with_new_dependency = APP_BUILD_SEES_LIB.replace(
+        r#""@fixture/lib": "workspace:*" }"#,
+        r#""@fixture/lib": "workspace:*", "left-pad": "1.0.0" }"#,
     );
+    project.write_file("packages/app/package.json", &app_with_new_dependency);
     project.write_file("packages/lib/src.txt", "built");
     for concurrency in ["1", "4"] {
-        let _ = std::fs::remove_file(project.path().join("packages/other/ran.txt"));
+        for ran in [
+            "packages/app/seen.txt",
+            "packages/web/ran.txt",
+            "packages/other/ran.txt",
+        ] {
+            let _ = std::fs::remove_file(project.path().join(ran));
+        }
         let output = run(
             &project,
             "",
@@ -509,11 +735,31 @@ fn a_failed_refresh_under_no_bail_fails_that_member_and_the_run_goes_on() {
                 concurrency,
             ],
         );
-        assert!(!output.status.success(), "{concurrency}: the run fails");
+        let text = output_text(&output);
+        assert!(
+            !output.status.success(),
+            "{concurrency}: the run fails\n{text}"
+        );
+        assert!(
+            !project.path().join("packages/app/seen.txt").exists(),
+            "{concurrency}: app's build never runs on its stale copy\n{text}"
+        );
+        assert!(
+            !project.path().join("packages/web/ran.txt").exists(),
+            "{concurrency}: web's build, after app's, never runs\n{text}"
+        );
         assert!(
             project.path().join("packages/other/ran.txt").exists(),
-            "{concurrency}: an unrelated member still runs\n{}",
-            output_text(&output)
+            "{concurrency}: an unrelated member still runs\n{text}"
+        );
+        assert!(
+            text.contains("4 packages, 1 succeeded"),
+            "{concurrency}: lib, app and web fail\n{text}"
+        );
+        assert!(
+            text.contains("refreshing its injected copy in @fixture/app failed")
+                && !text.contains(".?"),
+            "{concurrency}: the failure prints whole\n{text}"
         );
     }
 }
@@ -572,4 +818,160 @@ fn a_watch_cycle_refreshes_the_copies_after_a_listed_dependency_though_the_watch
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_parallel_run_refreshes_one_members_copies_while_another_injected_member_still_builds() {
+    let project = workspace_with(SYNC_BUILD);
+    project.write_file(
+        "packages/slow/package.json",
+        r#"{ "name": "@fixture/slow", "version": "1.0.0", "main": "index.js", "scripts": { "build": "node build.js" } }"#,
+    );
+    // Writes into its folder for three seconds, then its export.
+    project.write_file(
+        "packages/slow/build.js",
+        "const fs = require('fs');\nfs.mkdirSync('out', { recursive: true });\nconst end = Date.now() + 3000;\nlet i = 0;\nwhile (Date.now() < end) { fs.writeFileSync('out/f' + (i % 50) + '.js', 'x' + i); i++; }\nfs.writeFileSync('index.js', \"module.exports = 'slow';\\n\");\n",
+    );
+    project.write_file("packages/slow/index.js", "module.exports = 'first';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "@fixture/slow": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true }, "@fixture/slow": { "injected": true } }, "scripts": { "build": "node -e \"require('fs').writeFileSync('seen.txt', require('@fixture/lib') + require('@fixture/slow'))\"" } }"#,
+    );
+    install(&project, "", "v2");
+    project.write_file("packages/lib/src.txt", "built");
+
+    let output = run(
+        &project,
+        "",
+        "v2",
+        &["build", "--all", "--workspace-concurrency", "4"],
+    );
+    assert_success(&output, "parallel run");
+    assert_eq!(
+        project.read_file("packages/app/seen.txt"),
+        "builtslow",
+        "app's build saw both members' refreshed copies"
+    );
+}
+
+/// lib whose postinstall runs its listed build through `lpm`, the command
+/// prefixed by `wrapper`.
+fn lib_building_on_postinstall(project: &TempProject, wrapper: &str) {
+    project.write_file(
+        "packages/lib/package.json",
+        &format!(
+            r#"{{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "scripts": {{ "build": "node build.js", "postinstall": "{wrapper}{} run build" }} }}"#,
+            support::lpm_binary().display()
+        ),
+    );
+}
+
+#[test]
+fn a_listed_build_a_filtered_install_runs_refreshes_the_consumers_outside_its_selection() {
+    let project = workspace_with(SYNC_BUILD);
+    lib_building_on_postinstall(&project, "");
+    install(&project, "", "v2");
+    project.write_file("packages/lib/src.txt", "built");
+    install_with(&project, "", &["--recursive", "--filter", "@fixture/lib"]);
+    assert_eq!(
+        app_sees(&project),
+        "built",
+        "app, which the install didn't select, gets lib's build"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_listed_build_that_lost_its_install_marker_never_waits_for_the_install_running_it() {
+    let project = workspace_with(SYNC_BUILD);
+    install(&project, "", "v2");
+    lib_building_on_postinstall(&project, "env -u LPM_INTERNAL_PARENT_INSTALL_LOCKS ");
+    project.write_file("packages/lib/src.txt", "built");
+    let mut command = support::lpm_spawnable_with_registry(&project, UNREACHABLE_REGISTRY);
+    command
+        .env("LPM_STORE_VERSION", "v2")
+        .args(["install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut install = Watcher(command.spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = install.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the install waits on its own nested refresh"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success(), "the install finishes: {status}");
+}
+
+#[test]
+fn a_watch_cycle_reports_a_failed_refresh_though_a_later_task_failed_too() {
+    let project = workspace_with(SYNC_BUILD);
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "scripts": { "build": "node build.js", "check": "node -e \"process.exit(1)\"" } }"#,
+    );
+    project.write_file_and_sync(
+        "packages/lib/lpm.json",
+        r#"{ "tasks": { "build": { "inputs": ["src.txt"] }, "check": { "dependsOn": ["build"], "inputs": ["src.txt"] } } }"#,
+    );
+    install(&project, "packages/app", "v2");
+    // app's lockfile no longer covers its manifest, so its refresh fails.
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "left-pad": "1.0.0" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+    );
+    project.write_file_and_sync("packages/lib/src.txt", "watched");
+
+    let log = project.path().join("watch.log");
+    let mut command = lpm_spawnable(&project);
+    command
+        .current_dir(project.path().join("packages/lib"))
+        .env("LPM_STORE_VERSION", "v2")
+        .args(["run", "check", "--watch"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap());
+    let mut watcher = Watcher(command.spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("Waiting for changes") {
+            assert!(
+                text.contains("refreshing its injected copy in @fixture/app failed"),
+                "the cycle reports the failed refresh\n{text}"
+            );
+            break;
+        }
+        assert!(
+            watcher.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+            "the cycle didn't finish: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_member_that_adopts_a_publish_directory_warns_its_consumers_instead_of_failing_the_build() {
+    let project = workspace_with(SYNC_BUILD);
+    project.write_file(
+        "packages/lib/build-dist.js",
+        "const fs = require('fs');\nfs.mkdirSync('dist', { recursive: true });\nfs.writeFileSync('dist/package.json', JSON.stringify({ name: '@fixture/lib', version: '1.0.0', main: 'index.js' }));\nfs.writeFileSync('dist/index.js', \"module.exports = 'dist';\\n\");\n",
+    );
+    install(&project, "packages/app", "v2");
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "publishConfig": { "directory": "dist" }, "scripts": { "build": "node build-dist.js" } }"#,
+    );
+    let output = run(&project, "packages/lib", "v2", &["build"]);
+    assert_success(&output, "the first build into the publish directory");
+    assert!(
+        output_text(&output).contains("run `lpm install`"),
+        "{}",
+        output_text(&output)
+    );
 }

@@ -14,9 +14,9 @@ use lpm_common::LpmError;
 use lpm_runner::bin_path::ManagedRuntimeHint;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 struct WorkspaceMemberTaskConfig {
     package_scripts: HashMap<String, String>,
@@ -567,6 +567,11 @@ pub async fn run_workspace(
         (0..ws_graph.members.len()).map(|_| None).collect();
 
     let env_access = lpm_runner::env_access::EnvAccessScope::current_or_new();
+    let shared_client = Arc::new(client.clone_with_config());
+    // Consumers whose copies a refresh failed to update: under --no-bail
+    // they don't run on stale copies.
+    let stale_consumers: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    let injected_copies: Arc<Mutex<super::sync_injected::RefreshReport>> = Arc::default();
 
     if total > 0 {
         let runnable_dag = (workspace_concurrency > 1)
@@ -595,8 +600,14 @@ pub async fn run_workspace(
                     &ws_graph,
                     &completed_task_identities,
                 );
-                let initially_failed_tasks =
+                let mut initially_failed_tasks =
                     blocked_workspace_tasks(member_task_plan, &completed_task_states);
+                block_stale_consumer(
+                    &mut initially_failed_tasks,
+                    member_task_plan,
+                    &ws_graph.members[idx].path,
+                    &stale_consumers,
+                );
                 let report = env_access.run(|| {
                     run_workspace_package(
                         &ws_graph.members[idx].path,
@@ -623,15 +634,17 @@ pub async fn run_workspace(
                     ));
                 }
                 // A dependent runs next, so it must see the refreshed copies.
-                let refreshed = refresh_outcome(
-                    super::sync_injected::refresh_after(
+                let refreshed = settle_refresh(
+                    super::sync_injected::refresh_member_after(
                         &ws_graph.members[idx].path,
                         &report.succeeded_tasks(),
-                        client,
+                        Arc::clone(&shared_client),
                         json_output,
+                        continue_on_error,
                     )
                     .await,
-                    &ws_graph.members[idx].name,
+                    &stale_consumers,
+                    &injected_copies,
                     continue_on_error,
                 )?;
                 completed_task_states[idx] = Some(member_task_states(&report, refreshed));
@@ -643,7 +656,6 @@ pub async fn run_workspace(
             }
         } else {
             let runnable_dag = runnable_dag.expect("DAG constructed for workspace_concurrency > 1");
-            let shared_client = Arc::new(client.clone_with_config());
             let mut dag_state = (&mut completed_task_identities, &mut completed_task_states);
             runnable_dag.execute_parallel(
                 workspace_concurrency,
@@ -668,9 +680,17 @@ pub async fn run_workspace(
                         &ws_graph,
                         completed_identities,
                     );
-                    let initially_failed_tasks =
+                    let mut initially_failed_tasks =
                         blocked_workspace_tasks(member_task_plan.as_ref(), completed_states);
+                    block_stale_consumer(
+                        &mut initially_failed_tasks,
+                        member_task_plan.as_ref(),
+                        &ws_graph.members[idx].path,
+                        &stale_consumers,
+                    );
                     let member_dir = ws_graph.members[idx].path.clone();
+                    let stale_consumers = Arc::clone(&stale_consumers);
+                    let injected_copies = Arc::clone(&injected_copies);
                     let args_owned = extra_args.to_vec();
                     let mode_owned = env_mode.map(str::to_owned);
                     let workspace_contract = workspace_contract.clone();
@@ -701,15 +721,17 @@ pub async fn run_workspace(
                             )?;
                             // Before the member counts as done, so a
                             // dependent never starts on stale copies.
-                            let refreshed = refresh_outcome(
-                                super::sync_injected::refresh_after_blocking(
+                            let refreshed = settle_refresh(
+                                super::sync_injected::refresh_member_after_blocking(
                                     &runtime,
                                     &member_dir,
                                     &report.succeeded_tasks(),
                                     &client,
                                     json_output,
+                                    continue_on_error,
                                 ),
-                                &member_name,
+                                &stale_consumers,
+                                &injected_copies,
                                 continue_on_error,
                             )?;
                             let identities = if !no_cache {
@@ -743,12 +765,20 @@ pub async fn run_workspace(
     let total_succeeded = succeeded.load(Ordering::Relaxed);
     let has_failed = failed_flag.load(Ordering::Relaxed);
     if json_output {
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "success": !has_failed,
             "packages": total,
             "succeeded": total_succeeded,
             "duration_ms": elapsed.as_millis() as u64,
         });
+        let injected_copies = std::mem::take(
+            &mut *injected_copies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !injected_copies.is_empty() {
+            json["injected_copies"] = injected_copies.to_json();
+        }
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     } else {
         install_ui::done_untrusted(&format!(
@@ -764,22 +794,61 @@ pub async fn run_workspace(
     }
 }
 
-/// Whether a member's injected copies were refreshed after its tasks, from
-/// `refreshed`. Under `continue_on_error` a failed refresh fails the member
-/// (its dependents don't run on stale copies) and the run goes on;
-/// otherwise it ends the run.
-fn refresh_outcome(
-    refreshed: Result<(), LpmError>,
-    member_name: &str,
+/// Whether a member's injected copies were all refreshed after its tasks,
+/// from the refresh's `outcome`, whose report joins `injected_copies`. Under
+/// `continue_on_error` a failed refresh fails the member, is printed whole,
+/// and leaves its consumers in `stale_consumers`, so they don't run on the
+/// stale copies while the rest of the run goes on; otherwise it ends the
+/// run.
+fn settle_refresh(
+    outcome: super::sync_injected::RefreshOutcome,
+    stale_consumers: &Mutex<HashSet<PathBuf>>,
+    injected_copies: &Mutex<super::sync_injected::RefreshReport>,
     continue_on_error: bool,
 ) -> Result<bool, LpmError> {
-    match refreshed {
-        Ok(()) => Ok(true),
-        Err(error) if continue_on_error => {
-            install_ui::detail_line(format_run_failure_detail(member_name, error));
-            Ok(false)
-        }
-        Err(error) => Err(error),
+    let super::sync_injected::RefreshOutcome { report, failures } = outcome;
+    injected_copies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(report);
+    if failures.is_empty() {
+        return Ok(true);
+    }
+    if !continue_on_error {
+        return Err(failures
+            .into_iter()
+            .next()
+            .map(|(_, error)| error)
+            .expect("a failure"));
+    }
+    let mut stale = stale_consumers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (consumer, error) in failures {
+        crate::cli::render_lpm_error(&error);
+        stale.insert(crate::workspace_discovery_cache::canonicalize_or_original(
+            &consumer,
+        ));
+    }
+    Ok(false)
+}
+
+/// Marks every task of the member at `member_dir` failed before it runs
+/// when a refresh left its copies stale (see [`settle_refresh`]).
+fn block_stale_consumer(
+    initially_failed_tasks: &mut HashSet<String>,
+    member_task_plan: &WorkspaceMemberTaskPlan,
+    member_dir: &Path,
+    stale_consumers: &Mutex<HashSet<PathBuf>>,
+) {
+    let stale = stale_consumers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&crate::workspace_discovery_cache::canonicalize_or_original(
+            member_dir,
+        ));
+    if stale {
+        initially_failed_tasks.extend(member_task_plan.task_levels.iter().flatten().cloned());
     }
 }
 
