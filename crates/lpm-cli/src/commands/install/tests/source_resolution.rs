@@ -2930,7 +2930,7 @@ async fn a_copied_folders_link_dependency_is_a_bare_package_whose_folder_is_not_
     for (dir, manifest) in [
         (
             "parent",
-            r#"{ "name": "parent", "version": "1.0.0", "dependencies": { "child": "link:../child", "later": "link:../later" } }"#,
+            r#"{ "name": "parent", "version": "1.0.0", "dependencies": { "child": "link:../child" }, "optionalDependencies": { "later": "link:../later" } }"#,
         ),
         (
             "child",
@@ -2972,7 +2972,7 @@ async fn a_copied_folders_link_dependency_is_a_bare_package_whose_folder_is_not_
         sources,
         ["directory+./parent", "link+child"],
         "the link is a package of its own, its `file:` dependency isn't, and store v1 \
-         skips a link: folder that doesn't exist"
+         leaves out an optional link: folder that doesn't exist"
     );
     let child = &result.install_pkgs[1];
     assert!(child.dependencies.is_empty() && !child.is_direct);
@@ -4954,21 +4954,13 @@ async fn pre_resolve_local_tarball_streams_into_v2_store_and_reuses_cached_objec
     }
 }
 
-fn linked_with_dependencies(
-    dependencies: &[&str],
-    optional_dependencies: &[&str],
-) -> super::super::source_resolution::LinkedManifestSemantics {
-    super::super::source_resolution::LinkedManifestSemantics {
-        name: "tool".into(),
-        version: "1.0.0".into(),
-        node_engine: None,
-        platform: None,
-        fingerprint: String::new(),
-        dependencies: dependencies.iter().map(|name| name.to_string()).collect(),
-        optional_dependencies: optional_dependencies
-            .iter()
-            .map(|name| name.to_string())
-            .collect(),
+fn linked_with_dependencies<'a>(
+    dependencies: &[&'a str],
+    optional_dependencies: &[&'a str],
+) -> super::super::source_resolution::DeclaredDependencies<'a> {
+    super::super::source_resolution::DeclaredDependencies {
+        required: dependencies.to_vec(),
+        optional: optional_dependencies.to_vec(),
     }
 }
 

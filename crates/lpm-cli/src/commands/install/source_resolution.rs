@@ -123,11 +123,13 @@ pub(super) struct LinkedManifestSemantics {
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
     /// The same fingerprint as [`LocalManifestSemantics::linked_fingerprint`].
     pub(super) fingerprint: String,
-    /// The dependencies the manifest declares, which the folder's own
-    /// install provides, by name.
-    pub(super) dependencies: Vec<String>,
-    /// The optional dependencies it declares, by name.
-    pub(super) optional_dependencies: Vec<String>,
+}
+
+/// The dependencies a linked folder's manifest declares, by name, which the
+/// folder's own install provides.
+pub(super) struct DeclaredDependencies<'a> {
+    pub(super) required: Vec<&'a str>,
+    pub(super) optional: Vec<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +213,7 @@ impl LocalManifestIdentity {
         }
     }
 
-    fn linked_fingerprint(&self) -> String {
+    pub(super) fn linked_fingerprint(&self) -> String {
         use sha2::Digest;
         let mut hasher = sha2::Sha256::new();
         hasher.update(b"lpm-linked-manifest-fingerprint-v1\0");
@@ -314,21 +316,27 @@ pub(super) fn read_local_manifest_identity(
 impl LocalManifestIdentity {
     /// What a project that links the folder relies on.
     pub(super) fn linked(&self) -> LinkedManifestSemantics {
-        let names = |field: &str| {
-            self.pkg_json
-                .get(field)
-                .and_then(serde_json::Value::as_object)
-                .map(|dependencies| dependencies.keys().cloned().collect())
-                .unwrap_or_default()
-        };
         LinkedManifestSemantics {
             name: self.name.clone(),
             version: self.version.clone(),
             node_engine: self.node_engine.clone(),
             platform: self.platform(),
             fingerprint: self.linked_fingerprint(),
-            dependencies: names("dependencies"),
-            optional_dependencies: names("optionalDependencies"),
+        }
+    }
+
+    /// The dependencies the manifest declares, by name.
+    pub(super) fn declared_dependencies(&self) -> DeclaredDependencies<'_> {
+        let names = |field: &str| {
+            self.pkg_json
+                .get(field)
+                .and_then(serde_json::Value::as_object)
+                .map(|dependencies| dependencies.keys().map(String::as_str).collect())
+                .unwrap_or_default()
+        };
+        DeclaredDependencies {
+            required: names("dependencies"),
+            optional: names("optionalDependencies"),
         }
     }
 
@@ -2405,16 +2413,16 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         };
         let linked = match &realpath {
             Some(realpath) => {
-                let linked = read_linked_manifest_semantics(realpath, &local_name)?;
-                if let Some(linked) = &linked {
+                let identity = read_local_manifest_identity(realpath, Some(&local_name))?;
+                if let Some(identity) = &identity {
                     warn_link_folder_without_its_dependencies(
                         &local_name,
-                        linked,
+                        identity,
                         realpath,
                         json_output,
                     );
                 }
-                linked
+                identity.map(|identity| identity.linked())
             }
             None => None,
         };
@@ -3640,14 +3648,14 @@ fn link_target_error(
 /// which only its own install provides.
 fn warn_link_folder_without_its_dependencies(
     local_name: &str,
-    linked: &LinkedManifestSemantics,
+    identity: &LocalManifestIdentity,
     folder: &Path,
     json_output: bool,
 ) {
     if json_output {
         return;
     }
-    let missing = dependencies_node_cannot_find(linked, folder);
+    let missing = dependencies_node_cannot_find(&identity.declared_dependencies(), folder);
     if missing.is_empty() {
         return;
     }
@@ -3665,9 +3673,12 @@ fn warn_link_folder_without_its_dependencies(
 /// An optional one counts only when no such `node_modules` exists at all,
 /// as the folder's own install may leave it out.
 pub(super) fn dependencies_node_cannot_find<'a>(
-    linked: &'a LinkedManifestSemantics,
+    declared: &DeclaredDependencies<'a>,
     folder: &Path,
 ) -> Vec<&'a str> {
+    if declared.required.is_empty() && declared.optional.is_empty() {
+        return Vec::new();
+    }
     let node_modules = folder
         .ancestors()
         .map(|dir| dir.join("node_modules"))
@@ -3675,15 +3686,15 @@ pub(super) fn dependencies_node_cannot_find<'a>(
         .collect::<Vec<_>>();
     let found = |name: &str| node_modules.iter().any(|dir| dir.join(name).exists());
     let optional = if node_modules.is_empty() {
-        linked.optional_dependencies.as_slice()
+        declared.optional.as_slice()
     } else {
         &[]
     };
-    linked
-        .dependencies
+    declared
+        .required
         .iter()
         .chain(optional)
-        .map(String::as_str)
+        .copied()
         .filter(|name| !found(name))
         .collect()
 }
@@ -4242,15 +4253,15 @@ fn recurse_local_source_deps_with_index(
                 if link {
                     // The folder's own dependencies come from its own
                     // `node_modules`: nothing in it is walked.
-                    let linked = identity.map(|identity| identity.linked());
-                    if let Some(linked) = &linked {
+                    if let Some(identity) = &identity {
                         warn_link_folder_without_its_dependencies(
                             &spec.local_name,
-                            linked,
+                            identity,
                             &realpath,
                             json_output,
                         );
                     }
+                    let linked = identity.map(|identity| identity.linked());
                     let source_string = format!("link+{source_path}");
                     spec.target_source = Some(source_string.clone());
                     visited.links.insert(realpath, source_string.clone());

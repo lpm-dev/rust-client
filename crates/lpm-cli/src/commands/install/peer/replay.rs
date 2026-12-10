@@ -287,9 +287,10 @@ fn source_peer_matches(
         // the installing project's workspace links, which its row records
         // by its folder; a copy of any other folder is no link.
         (Specifier::Link { path }, Source::Directory { path: provider }) => {
+            let canonical = crate::workspace_discovery_cache::canonicalize_cached;
             let (Ok(provider), Ok(peer_folder)) = (
-                project_dir.join(provider).canonicalize(),
-                consumer_dir.join(path).canonicalize(),
+                canonical(&project_dir.join(provider)),
+                canonical(&consumer_dir.join(path)),
             ) else {
                 return Ok(false);
             };
@@ -297,9 +298,9 @@ fn source_peer_matches(
                 .map_err(|error| LpmError::Workspace(error.to_string()))?;
             let members = workspace::workspace_member_index(workspace.as_ref())?;
             Ok(members.members().iter().any(|member| {
-                let dirs =
-                    [&member.package_dir, &member.source_dir].map(|dir| dir.canonicalize().ok());
-                dirs.contains(&Some(provider.clone())) && dirs.contains(&Some(peer_folder.clone()))
+                let dirs = [&member.package_dir, &member.source_dir].map(|dir| canonical(dir).ok());
+                let names = |folder: &PathBuf| dirs.iter().flatten().any(|dir| dir == folder);
+                names(&provider) && names(&peer_folder)
             }))
         }
         (Specifier::Git { url, refspec }, Source::Git { url: provider }) => Ok(

@@ -81,16 +81,21 @@ impl ExpectedMemberCopies {
                 continue;
             }
             let fingerprint = row.manifest_fingerprint.as_deref();
+            let identity = read_local_manifest_identity(&folder, Some(&row.name))
+                .ok()
+                .flatten();
             // A link is recorded by the identity alone, which reads whatever
             // the member's dependencies are.
-            if read_linked_manifest_semantics(&folder, &row.name).is_ok_and(|linked| {
-                linked.is_some_and(|linked| fingerprint == Some(linked.fingerprint.as_str()))
-            }) {
+            if identity
+                .as_ref()
+                .is_some_and(|identity| fingerprint == Some(identity.linked_fingerprint().as_str()))
+            {
                 issues.as_links.push(row.name.clone());
                 continue;
             }
-            if read_local_manifest_semantics(&folder)
-                .is_ok_and(|semantics| fingerprint != Some(semantics.fingerprint.as_str()))
+            if identity
+                .and_then(|identity| identity.semantics(&folder).ok())
+                .is_some_and(|semantics| fingerprint != Some(semantics.fingerprint.as_str()))
             {
                 issues.drifted.push(row.name.clone());
             }
