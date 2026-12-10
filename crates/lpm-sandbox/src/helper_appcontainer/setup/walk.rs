@@ -47,7 +47,7 @@ impl Target {
         }
         // The object manager uses \??\ for the Win32 extended-path prefix.
         name[1] = b'?' as u16;
-        Self::open_name(ptr::null_mut(), name, path, write, pin, write)
+        Self::open_name(ptr::null_mut(), name, path, write, pin, write, false)
     }
 
     /// Opens `relative`, a path of plain names below this directory, by a
@@ -57,6 +57,37 @@ impl Target {
     /// a permission update without denying delete sharing, and may have
     /// several hard links.
     pub(super) fn below(&self, relative: &Path, path: &Path) -> Result<Self, AppContainerError> {
+        Self::open_name(
+            self.handle.as_raw(),
+            Self::relative_name(relative, path)?,
+            path,
+            true,
+            false,
+            false,
+            false,
+        )
+    }
+
+    /// Opens `relative`, a link below this directory, as the link itself,
+    /// by the same lookup as [`Target::below`]: no component on the way may
+    /// be a reparse point, and the entry must be a link.
+    pub(super) fn link_below(
+        &self,
+        relative: &Path,
+        path: &Path,
+    ) -> Result<Self, AppContainerError> {
+        Self::open_name(
+            self.handle.as_raw(),
+            Self::relative_name(relative, path)?,
+            path,
+            true,
+            false,
+            false,
+            true,
+        )
+    }
+
+    fn relative_name(relative: &Path, path: &Path) -> Result<Vec<u16>, AppContainerError> {
         let mut name = Vec::new();
         for component in relative.components() {
             let std::path::Component::Normal(part) = component else {
@@ -73,7 +104,7 @@ impl Target {
         if name.is_empty() {
             return Err(failure("a sandbox grant entry needs a name below its root"));
         }
-        Self::open_name(self.handle.as_raw(), name, path, true, false, false)
+        Ok(name)
     }
 
     pub(super) fn canonical_directory(&self) -> Result<PathBuf, AppContainerError> {
@@ -124,9 +155,13 @@ impl Target {
             true,
             true,
             single_link,
+            false,
         )
     }
 
+    /// Opens `name` below `parent` without following a reparse point in
+    /// any component; the entry must be a link when `link`, and no link
+    /// otherwise.
     fn open_name(
         parent: HANDLE,
         mut name: Vec<u16>,
@@ -134,6 +169,7 @@ impl Target {
         write: bool,
         pin: bool,
         single_link: bool,
+        link: bool,
     ) -> Result<Self, AppContainerError> {
         let length = name
             .len()
@@ -202,10 +238,16 @@ impl Target {
         if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
             return Err(last_error("inspect a sandbox setup target"));
         }
-        if opened_link(raw, info.dwFileAttributes) {
-            return Err(AppContainerError::ReparsePointRoot {
-                path: path.to_path_buf(),
-            });
+        match (opened_link(raw, info.dwFileAttributes), link) {
+            (true, false) => {
+                return Err(AppContainerError::ReparsePointRoot {
+                    path: path.to_path_buf(),
+                });
+            }
+            (false, true) => {
+                return Err(failure(format!("{} is no longer a link", path.display())));
+            }
+            _ => {}
         }
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         if single_link && !directory && info.nNumberOfLinks > 1 {

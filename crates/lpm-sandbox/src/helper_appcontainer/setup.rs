@@ -21,6 +21,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(super) const METADATA_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+/// What a granted tree gives a link inside it, on the link itself: its
+/// attributes, and a handle to read where it leads, as resolving a real
+/// path takes. What the link leads to is granted, or not, on its own.
+pub(super) const LINK_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 /// Listing a directory, and nothing inside it, granted for a run without
 /// inheritance: a workspace directory whose entries are granted one by one.
 pub(super) const LIST_ACCESS: u32 =
@@ -262,6 +266,21 @@ fn open_permissions(
     path: &Path,
     write: bool,
 ) -> Result<(HandleGuard, Identity), AppContainerError> {
+    open_object_permissions(path, write, false)?.ok_or_else(|| {
+        AppContainerError::ReparsePointRoot {
+            path: path.to_path_buf(),
+        }
+    })
+}
+
+/// Opens `path` for its permissions without following its final component;
+/// `None` when it is a link and `link` says it isn't, or the other way
+/// round.
+fn open_object_permissions(
+    path: &Path,
+    write: bool,
+    link: bool,
+) -> Result<Option<(HandleGuard, Identity)>, AppContainerError> {
     let path_wide = to_wide_with_nul(path.as_os_str());
     // SAFETY: no handle is inherited; the final component is opened without following links.
     let raw = unsafe {
@@ -290,18 +309,25 @@ fn open_permissions(
     if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
         return Err(last_error("inspect a sandbox permission target"));
     }
-    if opened_link(raw, info.dwFileAttributes) {
-        return Err(AppContainerError::ReparsePointRoot {
-            path: path.to_path_buf(),
-        });
+    if opened_link(raw, info.dwFileAttributes) != link {
+        return Ok(None);
     }
-    Ok((
+    Ok(Some((
         handle,
         Identity {
             volume: info.dwVolumeSerialNumber,
             index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
         },
-    ))
+    )))
+}
+
+/// Whether `path`, a link, gives `sid` `mask` on the link itself.
+#[cfg(test)]
+pub(super) fn link_grants(path: &Path, sid: PSID, mask: u32) -> bool {
+    match open_object_permissions(path, false, true) {
+        Ok(Some((handle, _))) => has_grant(&handle, path, sid, mask, 0).unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn grant_for(
@@ -749,6 +775,16 @@ pub(super) fn remove_allowed_aces_where(
     remove_aces_where(path, super::ACCESS_ALLOWED_ACE_TYPE, drops)
 }
 
+/// [`remove_allowed_aces_where`] on `path` itself, a link, which a granted
+/// tree gives [`LINK_ACCESS`]. An entry that is no longer a link holds
+/// none of that access.
+pub(super) fn remove_allowed_link_aces_where(
+    path: &Path,
+    drops: impl Fn(PSID) -> bool,
+) -> Result<usize, AppContainerError> {
+    remove_object_aces_where(path, true, super::ACCESS_ALLOWED_ACE_TYPE, drops)
+}
+
 /// [`remove_allowed_aces_where`] for the ACEs of `ace_type`, an allow or
 /// a deny type.
 fn remove_aces_where(
@@ -756,15 +792,38 @@ fn remove_aces_where(
     ace_type: u8,
     drops: impl Fn(PSID) -> bool,
 ) -> Result<usize, AppContainerError> {
-    let (handle, identity) = match open_permissions(path, true) {
-        Ok(opened) => opened,
+    remove_object_aces_where(path, false, ace_type, drops)
+}
+
+/// [`remove_aces_where`] on `path` when it is a link exactly when `link`
+/// says.
+fn remove_object_aces_where(
+    path: &Path,
+    link: bool,
+    ace_type: u8,
+    drops: impl Fn(PSID) -> bool,
+) -> Result<usize, AppContainerError> {
+    let not_the_entry = || {
+        if link {
+            Ok(0)
+        } else {
+            Err(AppContainerError::ReparsePointRoot {
+                path: path.to_path_buf(),
+            })
+        }
+    };
+    let (handle, identity) = match open_object_permissions(path, true, link) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return not_the_entry(),
         Err(
             error @ AppContainerError::WriteDacl {
                 win32_error: ERROR_ACCESS_DENIED,
                 ..
             },
         ) => {
-            let (handle, _) = open_permissions(path, false)?;
+            let Some((handle, _)) = open_object_permissions(path, false, link)? else {
+                return not_the_entry();
+            };
             let (old, _descriptor) = read_dacl(&handle, path)?;
             let held = super::dacl_without_aces_where(path, old, ace_type, &drops)?.removed;
             return if held == 0 { Ok(0) } else { Err(error) };
@@ -968,15 +1027,26 @@ impl GrantTree {
         sid: PSID,
         grant: (u32, u32),
     ) -> Result<(), AppContainerError> {
-        let relative = path.strip_prefix(&self.path).map_err(|_| {
+        let entry = self.root.below(self.relative(path)?, path)?;
+        update_pinned_ace(&entry.handle, path, sid, Some(grant))
+    }
+
+    /// Gives `sid` [`LINK_ACCESS`] on `path`, a link below the root, opened
+    /// as the link itself without passing through a reparse point on the
+    /// way. Nothing is set on what the link leads to.
+    pub(super) fn grant_link(&self, path: &Path, sid: PSID) -> Result<(), AppContainerError> {
+        let link = self.root.link_below(self.relative(path)?, path)?;
+        update_pinned_ace(&link.handle, path, sid, Some((LINK_ACCESS, 0)))
+    }
+
+    fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, AppContainerError> {
+        path.strip_prefix(&self.path).map_err(|_| {
             failure(format!(
                 "{} is outside the sandbox grant root {}",
                 path.display(),
                 self.path.display()
             ))
-        })?;
-        let entry = self.root.below(relative, path)?;
-        update_pinned_ace(&entry.handle, path, sid, Some(grant))
+        })
     }
 }
 

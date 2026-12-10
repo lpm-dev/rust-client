@@ -645,9 +645,11 @@ fn revoke_tree(root: &Path, sid: PSID, every_entry: bool) -> Result<(), AppConta
     setup::remove_allowed_aces_where(root, granted)?;
     if metadata.is_dir() {
         let failed = Mutex::new(None);
-        let unvisited = visit_entries_below(root, &|path| match setup::remove_allowed_aces_where(
-            path, granted,
-        ) {
+        let unvisited = visit_entries_below(root, &|path, link| match if link {
+            setup::remove_allowed_link_aces_where(path, granted)
+        } else {
+            setup::remove_allowed_aces_where(path, granted)
+        } {
             Ok(_) => {}
             Err(error) if every_entry && !left_the_tree(&error) => {
                 failed
@@ -724,14 +726,18 @@ fn sweep_tree(root: &Path, liveness: &Liveness) {
     if is_link(&metadata) {
         return;
     }
-    let sweep = |path: &Path| {
-        if let Err(error) =
-            setup::remove_allowed_aces_where(path, |sid| liveness.is_dead_package(sid))
-        {
+    let sweep = |path: &Path, link: bool| {
+        let dead = |sid| liveness.is_dead_package(sid);
+        let swept = if link {
+            setup::remove_allowed_link_aces_where(path, dead)
+        } else {
+            setup::remove_allowed_aces_where(path, dead)
+        };
+        if let Err(error) = swept {
             tracing::debug!(path = %path.display(), "skip DACL sweep: {error}");
         }
     };
-    sweep(root);
+    sweep(root, false);
     if metadata.is_dir() {
         visit_entries_below(root, &sweep);
     }
@@ -906,6 +912,56 @@ mod tests {
         assert!(!grants(&dropped, sid.0));
         assert!(!grants(&dropped.join("inner").join("file.txt"), sid.0));
         delete_profile(&name);
+    }
+
+    /// A tree below `root` named `name`, and its link `inner\dependency` to
+    /// a folder outside it.
+    fn tree_with_a_link(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let tree = tree_with_a_file(root, name);
+        let elsewhere = root.join(format!("{name}-elsewhere"));
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = tree.join("inner").join("dependency");
+        super::super::tests::make_junction(&link, &elsewhere);
+        (tree, link)
+    }
+
+    #[test]
+    fn revoking_a_tree_takes_the_access_off_the_links_inside_it_too() {
+        let name = unique_name("LpmIdentityLinks");
+        let sid = create_or_reuse_appcontainer_sid(&name).unwrap();
+        let _profile = Profile(name);
+        let root = tempfile::tempdir().unwrap();
+        let (tree, link) = tree_with_a_link(root.path(), "dropped");
+        grant_dacl_ace_to_tree(&tree, None, sid.0, FILE_GENERIC_READ, true).unwrap();
+        assert!(setup::link_grants(&link, sid.0, setup::LINK_ACCESS));
+        let record = root.path().join("grants.json");
+        record_grants(&record, std::slice::from_ref(&tree)).unwrap();
+
+        revoke_stale_grants(&record, &[], sid.0).unwrap();
+
+        assert!(!setup::link_grants(&link, sid.0, setup::LINK_ACCESS));
+        assert!(!grants(&tree, sid.0));
+    }
+
+    #[test]
+    fn a_sweep_takes_a_dead_profiles_access_off_the_links_inside_a_tree_too() {
+        let live_name = unique_name("LpmSweepLinkLive");
+        let live = create_or_reuse_appcontainer_sid(&live_name).unwrap();
+        let _profile = Profile(live_name);
+        let dead = derive_appcontainer_sid(&unique_name("LpmSweepLinkDead")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (tree, link) = tree_with_a_link(root.path(), "swept");
+        grant_dacl_ace_to_tree(&tree, None, dead.0, FILE_GENERIC_READ, true).unwrap();
+        assert!(setup::link_grants(&link, dead.0, setup::LINK_ACCESS));
+
+        sweep_dead_grants(
+            &root.path().join("swept.json"),
+            std::slice::from_ref(&tree),
+            live.0,
+        )
+        .unwrap();
+
+        assert!(!setup::link_grants(&link, dead.0, setup::LINK_ACCESS));
     }
 
     #[test]

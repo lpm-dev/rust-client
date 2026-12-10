@@ -1413,6 +1413,10 @@ fn build_capability_attr(
 /// `SET_ACCESS` replaces prior explicit entries for this SID while
 /// preserving every other trustee's ACL entries.
 ///
+/// A link inside the tree gets [`setup::LINK_ACCESS`] on the link itself,
+/// so a script can stat it and read where it leads, and nothing on what it
+/// leads to.
+///
 /// A best-effort root it can't grant isn't an error: why comes back for
 /// the caller to report if the script fails. A link, or a path through
 /// one, is skipped silently.
@@ -1518,8 +1522,13 @@ fn grant_dacl_ace_to_tree(
     if tree.is_directory() {
         // The SID remains owned by the caller until the walk completes.
         let sid_address = sid as usize;
-        visit_entries_below(root, &|path| {
-            if let Err(error) = tree.grant_entry(path, sid_address as PSID, grant) {
+        visit_entries_below(root, &|path, link| {
+            let granted = if link {
+                tree.grant_link(path, sid_address as PSID)
+            } else {
+                tree.grant_entry(path, sid_address as PSID, grant)
+            };
+            if let Err(error) = granted {
                 tracing::debug!(path = %path.display(), "skip DACL grant: {error}");
             }
         });
@@ -1562,7 +1571,7 @@ fn outermost_writable_ancestor<'a>(root: &Path, writable: &'a [PathBuf]) -> Opti
         .min_by_key(|base| base.components().count())
 }
 
-/// Calls `visit` on every entry below `root` that isn't a reparse point,
+/// Calls `visit` on every entry below `root`, with whether it is a link,
 /// descending into its directories but not through a link, a few
 /// directories' entries at a time in parallel. The listing goes by path,
 /// so a name may lead elsewhere by the time `visit` sees it: `visit` must
@@ -1572,7 +1581,7 @@ fn outermost_writable_ancestor<'a>(root: &Path, writable: &'a [PathBuf]) -> Opti
 /// gone since it was listed isn't among them.
 fn visit_entries_below(
     root: &Path,
-    visit: &(dyn Fn(&Path) + Sync),
+    visit: &(dyn Fn(&Path, bool) + Sync),
 ) -> Vec<(PathBuf, std::io::Error)> {
     use rayon::prelude::*;
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
@@ -1597,9 +1606,10 @@ fn visit_entries_below(
             }
         };
         if is_link(&metadata) {
+            visit(&path, true);
             return None;
         }
-        visit(&path);
+        visit(&path, false);
         metadata.is_dir().then_some(path)
     };
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -2614,7 +2624,7 @@ mod tests {
         })
     }
 
-    fn make_junction(link: &Path, target: &Path) {
+    pub(super) fn make_junction(link: &Path, target: &Path) {
         let output = std::process::Command::new("cmd.exe")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(link)
@@ -3324,6 +3334,38 @@ mod tests {
         );
 
         assert!(matches!(granted, Ok(None)), "{granted:?}");
+    }
+
+    #[test]
+    fn a_tree_grant_lets_a_link_inside_be_resolved_without_granting_what_it_leads_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(tree.join("node_modules")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = tree.join("node_modules").join("dependency");
+        make_junction(&link, &outside);
+        let outside_before = security_descriptor(&outside);
+        let sid = create_or_reuse_appcontainer_sid("LpmHelperLinkInTreeTest").unwrap();
+
+        grant_dacl_ace_to_tree(
+            &tree,
+            None,
+            sid.0,
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            setup::link_grants(&link, sid.0, setup::LINK_ACCESS),
+            "Node stats a link and reads where it leads before it reads through it"
+        );
+        assert_eq!(
+            security_descriptor(&outside),
+            outside_before,
+            "the grant stops at the link"
+        );
     }
 
     /// Reparse-point roots must honor `strict_root` too: a junction
