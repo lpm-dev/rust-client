@@ -1565,3 +1565,31 @@ fn a_nested_member_copy_registration_restores_the_outer_one_when_it_ends() {
         [PathBuf::from("/outer")]
     );
 }
+
+#[test]
+fn member_copy_registrations_ending_out_of_order_keep_the_live_one_and_leave_none_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = |path: &str| {
+        Arc::new(super::super::workspace::CopiedMemberFolders {
+            all: HashSet::from([PathBuf::from(path)]),
+            sources: vec![PathBuf::from(path)],
+        })
+    };
+    let first =
+        super::super::workspace::MemberCopyRegistration::register(dir.path(), &folders("/first"));
+    let second =
+        super::super::workspace::MemberCopyRegistration::register(dir.path(), &folders("/second"));
+    drop(first);
+    assert_eq!(
+        super::super::workspace::member_copy_folders(dir.path()).sources,
+        [PathBuf::from("/second")],
+        "the earlier registration ending leaves the live one"
+    );
+    drop(second);
+    assert!(
+        super::super::workspace::member_copy_folders(dir.path())
+            .sources
+            .is_empty(),
+        "nothing registered stays behind once both end"
+    );
+}

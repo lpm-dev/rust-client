@@ -623,7 +623,7 @@ pub(in crate::commands::install) async fn run(
     )?;
     stage_timings.link_targets_ms = link_targets_start.elapsed().as_millis();
     if let Some(store_v2) = store_v2_handle.as_ref() {
-        populate_v2_local_source_objects(&link_targets, store_v2)?;
+        populate_v2_local_source_objects(project_dir, &link_targets, store_v2)?;
     }
     let v2_event_plan = match store_v2_handle.as_ref() {
         Some(store_v2) if stored_integrities_known(&install_packages, &link_targets) => {
@@ -938,6 +938,7 @@ fn merge_pre_resolved_packages(
 }
 
 fn populate_v2_local_source_objects(
+    project_dir: &Path,
     link_targets: &[LinkTarget],
     store_v2: &lpm_store::v2::Store,
 ) -> Result<(), LpmError> {
@@ -949,6 +950,7 @@ fn populate_v2_local_source_objects(
             let sri = local_source_sri_for_target(target);
             let population = store_v2.populate_local_source_object(&target.store_path, &sri)?;
             crate::install_state::note_copied_local_folder(
+                project_dir,
                 &target.store_path,
                 population.fingerprint,
             );

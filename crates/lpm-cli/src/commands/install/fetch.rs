@@ -1163,7 +1163,7 @@ pub(super) async fn run_online_fetch_phase(
     let v2_mode = store_v2_handle.is_some();
     if let Some(store_v2) = store_v2_handle.as_ref() {
         fetch_stage_timings.local_source_count +=
-            populate_local_folder_objects(&link_targets, store_v2).await?;
+            populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
     }
     // Under v2 mode, `link_packages_v2` needs the full LinkTarget set in one
     // batch so the GraphKey pre-pass can resolve cross-references. The v2

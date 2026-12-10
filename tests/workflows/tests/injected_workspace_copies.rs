@@ -1457,3 +1457,111 @@ async fn each_consumer_of_a_copied_member_gives_it_its_own_instance_of_their_pee
         }
     }
 }
+
+#[test]
+fn a_workspace_root_copying_a_publish_directory_its_member_builds_waits_for_the_build() {
+    // lib's postinstall builds its publish directory, a moment after it
+    // starts: on the first install (`cold`), or on a later one once it is
+    // switched on (`warm`, the directory existing empty until then).
+    let publish = r#"const fs = require('fs');
+if (process.argv[2] === 'cold' || fs.existsSync('enable-build')) {
+  setTimeout(() => {
+    fs.mkdirSync('dist', { recursive: true });
+    fs.writeFileSync('dist/package.json', JSON.stringify({ name: '@fixture/lib', version: '1.0.0', main: 'index.js' }));
+    fs.writeFileSync('dist/index.js', "module.exports = 'built';\n");
+  }, 300);
+}
+"#;
+    for store_version in ["v2", "v3"] {
+        for case in ["cold", "warm"] {
+            let context = format!("{store_version} {case}");
+            let project = TempProject::empty(
+                r#"{ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "dependencies": { "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+            );
+            project.write_file(
+                "packages/lib/package.json",
+                &format!(
+                    r#"{{ "name": "@fixture/lib", "version": "1.0.0", "publishConfig": {{ "directory": "dist" }}, "scripts": {{ "postinstall": "node publish.js {case}" }} }}"#
+                ),
+            );
+            project.write_file("packages/lib/publish.js", publish);
+            project.write_file(
+                "packages/sib/package.json",
+                r#"{ "name": "@fixture/sib", "version": "1.0.0" }"#,
+            );
+            let args = ["--recursive", "--workspace-concurrency", "4"];
+            if case == "warm" {
+                std::fs::create_dir_all(project.path().join("packages/lib/dist")).unwrap();
+                assert_success(
+                    &install(&project, UNREACHABLE_REGISTRY, "", store_version, &args),
+                    &format!("{context}: before the build is switched on"),
+                );
+                project.write_file("packages/lib/enable-build", "");
+            }
+            assert_success(
+                &install(&project, UNREACHABLE_REGISTRY, "", store_version, &args),
+                &context,
+            );
+            let installed = installed_at(&project, "", "@fixture/lib");
+            assert!(
+                !under(&installed, &member_dir(&project, "lib")),
+                "{context}: the root copies lib's built publish directory, not {}",
+                installed.display()
+            );
+            assert_eq!(require(&project, "", "@fixture/lib"), "built", "{context}");
+        }
+    }
+}
+
+#[test]
+fn members_a_copy_reaches_through_a_file_folder_or_an_alias_stay_out_of_the_consumers_node_modules()
+{
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with(r#""injectWorkspacePackages": true"#, "");
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file("packages/core/index.js", "module.exports = 'core';\n");
+        project.write_file(
+            "vendor/mid/package.json",
+            r#"{ "name": "vendor-mid", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/core": "workspace:*" } }"#,
+        );
+        project.write_file(
+            "vendor/mid/index.js",
+            "module.exports = require('@fixture/core');\n",
+        );
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "dependencies": { "vendor-mid": "file:../../vendor/mid", "core-alias": "file:../core" } }"#,
+        );
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = require('vendor-mid') + ':' + require('core-alias');\n",
+        );
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &[],
+            ),
+            store_version,
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/lib"),
+            "core:core",
+            "{store_version}"
+        );
+        assert!(
+            std::fs::symlink_metadata(
+                project
+                    .path()
+                    .join("packages/app/node_modules/@fixture/core")
+            )
+            .is_err(),
+            "{store_version}: app doesn't depend on core, so its node_modules doesn't hold it"
+        );
+    }
+}

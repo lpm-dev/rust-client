@@ -165,6 +165,13 @@ fn an_offline_install_rebuilds_a_file_folder_copy_missing_from_the_store() {
 fn installing_a_file_folder_never_writes_where_its_links_point() {
     for store_version in ["v2", "v3"] {
         let project = project_with_a_file_folder();
+        // Source analysis writes the `.lpm-security.json` a link here names.
+        std::fs::create_dir_all(project.home().join(".lpm")).unwrap();
+        std::fs::write(
+            project.home().join(".lpm/config.toml"),
+            "install-time-source-analysis = true\n",
+        )
+        .unwrap();
         let outside = project.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         for name in [".integrity", ".lpm-security.json"] {
@@ -184,6 +191,39 @@ fn installing_a_file_folder_never_writes_where_its_links_point() {
             0,
             "{store_version}: nothing is written where the folder's links point"
         );
+        assert!(
+            store_copy_holds_analysis(&project, "local"),
+            "{store_version}: the store's copy has its own analysis file"
+        );
         assert_eq!(node_require(&project, "local"), "first");
     }
+}
+
+/// Whether a store object of the package `name` holds a `.lpm-security.json`
+/// that is a file, not a link.
+fn store_copy_holds_analysis(project: &TempProject, name: &str) -> bool {
+    let mut pending = vec![project.store_dir()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = path.symlink_metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|file| file == ".lpm-security.json")
+                && std::fs::read_to_string(dir.join("package.json"))
+                    .is_ok_and(|manifest| manifest.contains(&format!(r#""name": "{name}""#)))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }

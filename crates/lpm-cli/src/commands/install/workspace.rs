@@ -148,14 +148,26 @@ impl CopiedMemberFolders {
     }
 }
 
+/// When a member counts as copied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CopyTiming {
+    /// As an install now makes it: a member whose `publishConfig.directory`
+    /// isn't built yet stays linked to it, as there is nothing to copy.
+    Now,
+    /// Once every member's publish directory is built, as its own lifecycle
+    /// scripts may do during the install.
+    OnceBuilt,
+}
+
 /// Whether a project whose injection is `injection` installs `member`, which
-/// it depends on or peers on, as a copy. A member whose `publishConfig.directory`
-/// isn't built yet stays linked to it: there is nothing to copy until it is.
+/// it depends on or peers on, as a copy, at `timing`.
 fn copies_member(
     injection: &lpm_workspace::WorkspaceInjection<'_>,
     member: &WorkspaceMemberLink,
+    timing: CopyTiming,
 ) -> bool {
-    !member.needs_publish_projection_link() && injection.injects(&member.link_name)
+    (timing == CopyTiming::OnceBuilt || !member.needs_publish_projection_link())
+        && injection.injects(&member.link_name)
 }
 
 /// Moves the members a virtual-store install of the project at
@@ -177,7 +189,7 @@ pub(super) fn take_member_copies(
     }
     let mut direct = Vec::new();
     member_deps.retain(|member| {
-        let copied = copies_member(&injection, member);
+        let copied = copies_member(&injection, member, CopyTiming::Now);
         if copied {
             direct.push(member.clone());
         }
@@ -185,28 +197,100 @@ pub(super) fn take_member_copies(
     });
     let declared = &own_peers.declared;
     own_peers.links.retain(|peer| {
-        let copied =
-            !peer.optional && copies_member(&injection, peer) && !declared.hold_against(peer);
+        let copied = copies_own_peer(&injection, declared, peer, CopyTiming::Now);
         if copied {
             direct.push(peer.clone());
         }
         !copied
     });
-    let folders = reached_member_copy_folders(project_dir, workspace, members, &injection, &direct);
+    let folders = reached_member_copy_folders(
+        project_dir,
+        workspace,
+        members,
+        &injection,
+        &direct,
+        CopyTiming::Now,
+    );
     MemberCopies {
         direct,
         folders: Arc::new(folders),
     }
 }
 
+fn copies_own_peer(
+    injection: &lpm_workspace::WorkspaceInjection<'_>,
+    declared: &DeclaredNames,
+    peer: &WorkspaceMemberLink,
+    timing: CopyTiming,
+) -> bool {
+    !peer.optional && copies_member(injection, peer, timing) && !declared.hold_against(peer)
+}
+
+/// The canonical package folders of the members the install of the
+/// project at `project_dir`, whose manifest is `manifest`, copies, counting
+/// the ones it copies once their publish directory is built: what a
+/// member's lifecycle scripts produce can end up in such a copy. Read from
+/// `workspace` as loaded, without touching the disk for manifests.
+pub(super) fn members_meant_to_be_copied(
+    project_dir: &Path,
+    manifest: &lpm_workspace::PackageJson,
+    workspace: &lpm_workspace::Workspace,
+    members: &WorkspaceMemberIndex,
+) -> HashSet<PathBuf> {
+    let injection = lpm_workspace::WorkspaceInjection::new(&workspace.root_package, manifest);
+    if injection.is_none() {
+        return HashSet::new();
+    }
+    let mut deps = super::manifest_install_deps(manifest);
+    let Ok(WorkspaceMemberLinks {
+        member_deps,
+        own_peers,
+        ..
+    }) = extract_workspace_member_links(
+        project_dir,
+        manifest,
+        &mut deps,
+        Some(workspace),
+        members,
+        InstallOmitPolicy::default(),
+        true,
+    )
+    else {
+        return HashSet::new();
+    };
+    let direct: Vec<WorkspaceMemberLink> = member_deps
+        .into_iter()
+        .filter(|member| copies_member(&injection, member, CopyTiming::OnceBuilt))
+        .chain(
+            own_peers
+                .links
+                .iter()
+                .filter(|peer| {
+                    copies_own_peer(&injection, &own_peers.declared, peer, CopyTiming::OnceBuilt)
+                })
+                .cloned(),
+        )
+        .collect();
+    reached_member_copy_folders(
+        project_dir,
+        workspace,
+        members,
+        &injection,
+        &direct,
+        CopyTiming::OnceBuilt,
+    )
+    .all
+}
+
 /// [`MemberCopies::folders`] for the copies `direct` of the project at
-/// `project_dir`, whose injection is `injection`.
+/// `project_dir`, whose injection is `injection`, counted at `timing`.
 fn reached_member_copy_folders(
     project_dir: &Path,
     workspace: &lpm_workspace::Workspace,
     members: &WorkspaceMemberIndex,
     injection: &lpm_workspace::WorkspaceInjection<'_>,
     direct: &[WorkspaceMemberLink],
+    timing: CopyTiming,
 ) -> CopiedMemberFolders {
     let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
     let project = canonicalize(project_dir);
@@ -269,7 +353,7 @@ fn reached_member_copy_folders(
             member_deps
                 .into_iter()
                 .chain(own_peers.links.into_iter().filter(|peer| !peer.optional))
-                .filter(|child| copies_member(&member_injection, child)),
+                .filter(|child| copies_member(&member_injection, child, timing)),
         );
     }
     folders.sources.sort_unstable();
@@ -283,7 +367,10 @@ fn reached_member_copy_folders(
 /// workspace, under store v1, and for a project that injects nothing.
 pub(crate) fn member_copy_folders(project_dir: &Path) -> Arc<CopiedMemberFolders> {
     let canonical = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
-    if let Some(registered) = member_copy_registry().get(&canonical) {
+    if let Some((_, registered)) = member_copy_registry()
+        .get(&canonical)
+        .and_then(|registrations| registrations.last())
+    {
         return Arc::clone(registered);
     }
     member_copy_folders_on_disk(project_dir)
@@ -350,33 +437,38 @@ fn member_copy_registry() -> std::sync::MutexGuard<'static, MemberCopyRegistry> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-type MemberCopyRegistry = HashMap<PathBuf, Arc<CopiedMemberFolders>>;
+/// The live registrations of each project, oldest first, each with its
+/// token. The newest one answers; one ends without disturbing the others,
+/// whatever order they end in. (Not a task-local: steps of an install read
+/// it from blocking threads and tasks it spawns.)
+type MemberCopyRegistry = HashMap<PathBuf, Vec<(u64, Arc<CopiedMemberFolders>)>>;
 
 /// Holds an install's [`MemberCopies::folders`] in the registry
 /// [`member_copy_folders`] reads while the install runs.
-/// An install nested in another of the same project restores the outer
-/// one's entry when it ends.
 pub(super) struct MemberCopyRegistration {
     project: PathBuf,
-    previous: Option<Arc<CopiedMemberFolders>>,
+    token: u64,
 }
 
 impl MemberCopyRegistration {
     pub(super) fn register(project_dir: &Path, folders: &Arc<CopiedMemberFolders>) -> Self {
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
-        let previous = member_copy_registry().insert(project.clone(), Arc::clone(folders));
-        Self { project, previous }
+        let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        member_copy_registry()
+            .entry(project.clone())
+            .or_default()
+            .push((token, Arc::clone(folders)));
+        Self { project, token }
     }
 }
 
 impl Drop for MemberCopyRegistration {
     fn drop(&mut self) {
         let mut registry = member_copy_registry();
-        match self.previous.take() {
-            Some(previous) => {
-                registry.insert(self.project.clone(), previous);
-            }
-            None => {
+        if let Some(registrations) = registry.get_mut(&self.project) {
+            registrations.retain(|(token, _)| *token != self.token);
+            if registrations.is_empty() {
                 registry.remove(&self.project);
             }
         }
@@ -1671,46 +1763,23 @@ pub(super) fn append_workspace_links_from_local_packages(
             .or_default()
             .push(member);
     }
-    // A member only a copied member's own dependencies reach belongs to that
-    // copy's graph: the project gets no link to it.
+    // A member only copied members' own graphs reach (through their
+    // dependencies, `file:` folders or aliases, at any depth) belongs to
+    // those copies: the project gets no link to it.
     let copies = member_copy_folders(project_dir);
-    let reached_through_copies: HashSet<(&str, &str)> = if copies.is_empty() {
-        HashSet::new()
-    } else {
-        packages
-            .iter()
-            .filter(|package| {
-                package
-                    .linked_member_dir(project_dir, &copies.all)
-                    .is_some()
-            })
-            .flat_map(|package| {
-                package
-                    .dependencies
-                    .iter()
-                    .map(|(name, version)| (name.as_str(), version.as_str()))
-                    .chain(
-                        package
-                            .peers
-                            .iter()
-                            .map(|peer| (peer.target_name.as_str(), peer.target_version.as_str())),
-                    )
-            })
-            .collect()
-    };
+    let reached_outside_copies = (!copies.is_empty())
+        .then(|| packages_reached_outside_copies(project_dir, packages, &copies.all));
 
-    for package in packages {
+    for (index, package) in packages.iter().enumerate() {
         let Some(candidates) =
             members_by_identity.get(&(package.name.as_str(), package.version.as_str()))
         else {
             continue;
         };
-        // An edge to a local package names it by its source's wrapper id.
         if !package.is_direct
-            && (reached_through_copies.contains(&(package.name.as_str(), package.version.as_str()))
-                || package.wrapper_id_for_source().is_some_and(|wrapper_id| {
-                    reached_through_copies.contains(&(package.name.as_str(), wrapper_id.as_str()))
-                }))
+            && reached_outside_copies
+                .as_ref()
+                .is_some_and(|reached| !reached.contains(&index))
         {
             continue;
         }
@@ -1737,6 +1806,66 @@ pub(super) fn append_workspace_links_from_local_packages(
             workspace_member_deps.push(member.clone());
         }
     }
+}
+
+/// The indices of the `packages` the install of `project_dir` reaches from
+/// its direct dependencies along dependency and peer edges without passing
+/// through a member it copies (one whose folder is in `copied`).
+fn packages_reached_outside_copies(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    copied: &HashSet<PathBuf>,
+) -> HashSet<usize> {
+    let mut by_instance = HashMap::with_capacity(packages.len());
+    let mut by_identity: HashMap<(&str, String), usize> = HashMap::with_capacity(packages.len());
+    for (index, package) in packages.iter().enumerate() {
+        if let Some(instance_id) = package.instance_id {
+            by_instance.insert(instance_id, index);
+        }
+        by_identity.insert((package.name.as_str(), package.version.clone()), index);
+        // An edge to a local package names it by its source's wrapper id.
+        if let Some(wrapper_id) = package.wrapper_id_for_source() {
+            by_identity.insert((package.name.as_str(), wrapper_id), index);
+        }
+    }
+    let is_copy: Vec<bool> = packages
+        .iter()
+        .map(|package| package.linked_member_dir(project_dir, copied).is_some())
+        .collect();
+    let target = |exact: Option<&lpm_common::PackageInstanceId>, name: &str, version: &str| {
+        exact
+            .and_then(|instance_id| by_instance.get(instance_id).copied())
+            .or_else(|| by_identity.get(&(name, version.to_string())).copied())
+    };
+
+    let mut reached = HashSet::with_capacity(packages.len());
+    let mut queue: Vec<usize> = (0..packages.len())
+        .filter(|&index| packages[index].is_direct && !is_copy[index])
+        .collect();
+    while let Some(index) = queue.pop() {
+        if !reached.insert(index) {
+            continue;
+        }
+        let package = &packages[index];
+        let dependencies = package.dependencies.iter().map(|(local, version)| {
+            let name = package.aliases.get(local).unwrap_or(local);
+            target(package.dependency_targets.get(local), name, version)
+        });
+        let peers = package.peers.iter().map(|peer| {
+            target(
+                package.peer_targets.get(&peer.local_name),
+                &peer.target_name,
+                &peer.target_version,
+            )
+        });
+        queue.extend(
+            dependencies
+                .chain(peers)
+                .flatten()
+                .filter(|&next| !is_copy[next] && !reached.contains(&next)),
+        );
+    }
+    reached
 }
 
 pub(super) fn merge_workspace_member_links(

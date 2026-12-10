@@ -522,23 +522,44 @@ enum CopyFingerprints {
     AsCopied,
 }
 
-/// The fingerprint of the files each local folder's store copy holds, as
-/// this command's installs made the copies, by canonical folder.
+/// A project's copy of a local folder, as canonical (project, folder).
+type CopiedFolderKey = (std::path::PathBuf, std::path::PathBuf);
+
+/// The fingerprint of the files each project's store copy of each local
+/// folder holds, as that project's current install made it. Keyed by
+/// project too: two projects of one recursive install can copy one folder
+/// before and after it changes.
 fn copied_local_folders_registry()
--> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, Option<String>>> {
+-> std::sync::MutexGuard<'static, std::collections::HashMap<CopiedFolderKey, Option<String>>> {
     static REGISTRY: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>,
+        std::sync::Mutex<std::collections::HashMap<CopiedFolderKey, Option<String>>>,
     > = std::sync::LazyLock::new(Default::default);
     REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Record that an install linked the store copy of the local folder
-/// `folder` made from the files whose fingerprint is `fingerprint`.
-pub(crate) fn note_copied_local_folder(folder: &std::path::Path, fingerprint: Option<String>) {
-    let folder = crate::workspace_discovery_cache::canonicalize_or_original(folder);
-    copied_local_folders_registry().insert(folder, fingerprint);
+fn copied_folder_key(project_dir: &std::path::Path, folder: &std::path::Path) -> CopiedFolderKey {
+    let canonical = crate::workspace_discovery_cache::canonicalize_or_original;
+    (canonical(project_dir), canonical(folder))
+}
+
+/// Record that the install of `project_dir` linked the store copy of the
+/// local folder `folder` made from the files whose fingerprint is
+/// `fingerprint`.
+pub(crate) fn note_copied_local_folder(
+    project_dir: &std::path::Path,
+    folder: &std::path::Path,
+    fingerprint: Option<String>,
+) {
+    copied_local_folders_registry().insert(copied_folder_key(project_dir, folder), fingerprint);
+}
+
+/// Forget the copies earlier installs of `project_dir` in this process
+/// noted, as an install of it starts.
+pub(crate) fn forget_copied_local_folders(project_dir: &std::path::Path) {
+    let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    copied_local_folders_registry().retain(|(noted_project, _), _| *noted_project != project);
 }
 
 fn collect_file_link_manifest_bytes_with(
@@ -677,7 +698,9 @@ fn local_folder_copy_fingerprints(
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
                 )
                 .unwrap_or_default();
-                frontier.extend(local_folder_dependencies(source, &manifest, false));
+                if std::str::from_utf8(&manifest).is_ok_and(may_contain_local_source_specifier) {
+                    frontier.extend(local_folder_dependencies(source, &manifest, false));
+                }
             }
             folders.extend(copied_folders_from(project_dir, frontier, walked));
             folders.extend(members.sources.iter().cloned());
@@ -689,7 +712,9 @@ fn local_folder_copy_fingerprints(
         .into_iter()
         .map(|folder| {
             let copied = match fingerprints {
-                CopyFingerprints::AsCopied => copied_local_folders_registry().get(&folder).cloned(),
+                CopyFingerprints::AsCopied => copied_local_folders_registry()
+                    .get(&copied_folder_key(project_dir, &folder))
+                    .cloned(),
                 CopyFingerprints::Current => None,
             };
             let fingerprint =
@@ -5323,7 +5348,7 @@ mod tests {
         let pkg = r#"{"dependencies":{"local":"file:./local"}}"#;
         let store_version = lpm_store::StoreVersion::V2;
         let as_copied = lpm_store::v2::local_source_fingerprint(&local);
-        note_copied_local_folder(&local, as_copied);
+        note_copied_local_folder(dir.path(), &local, as_copied);
         let recorded =
             collect_installed_file_link_manifest_bytes(dir.path(), pkg, store_version).into_vec();
         assert_eq!(
@@ -5342,6 +5367,48 @@ mod tests {
             recorded,
             "so the next check sees the edit"
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn each_projects_install_record_holds_its_own_copy_of_a_folder_both_copy() {
+        let dir = TempDir::new().unwrap();
+        let local = make_dir_dep(dir.path(), "local", "1.0.0");
+        fs::write(local.join("index.js"), "one").unwrap();
+        let pkg = r#"{"dependencies":{"local":"file:../local"}}"#;
+        let store_version = lpm_store::StoreVersion::V2;
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        for project in [&first, &second] {
+            fs::create_dir_all(project).unwrap();
+            fs::write(project.join("package.json"), pkg).unwrap();
+        }
+
+        // `first` copies the folder, it changes, then `second` copies it.
+        note_copied_local_folder(
+            &first,
+            &local,
+            lpm_store::v2::local_source_fingerprint(&local),
+        );
+        let first_as_copied = collect_file_link_manifest_bytes(&first, pkg, store_version);
+        fs::write(local.join("index.js"), "edited between the two copies").unwrap();
+        note_copied_local_folder(
+            &second,
+            &local,
+            lpm_store::v2::local_source_fingerprint(&local),
+        );
+
+        assert_eq!(
+            collect_installed_file_link_manifest_bytes(&first, pkg, store_version).into_vec(),
+            first_as_copied,
+            "the first project's record holds the copy it linked"
+        );
+        assert_eq!(
+            collect_installed_file_link_manifest_bytes(&second, pkg, store_version).into_vec(),
+            collect_file_link_manifest_bytes(&second, pkg, store_version),
+            "the second project's record holds the copy it linked"
+        );
+        forget_copied_local_folders(&first);
+        forget_copied_local_folders(&second);
     }
 
     #[test]

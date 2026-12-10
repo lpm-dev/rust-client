@@ -99,6 +99,7 @@ pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
 /// with the other targets of a recursive install. Returns how many
 /// populations this install performed.
 pub(super) async fn populate_local_folder_objects(
+    project_dir: &Path,
     link_targets: &[LinkTarget],
     store_v2: &Arc<lpm_store::v2::Store>,
 ) -> Result<u64, LpmError> {
@@ -130,7 +131,11 @@ pub(super) async fn populate_local_folder_objects(
             performed += 1;
             population
         };
-        crate::install_state::note_copied_local_folder(&target.store_path, population.fingerprint);
+        crate::install_state::note_copied_local_folder(
+            project_dir,
+            &target.store_path,
+            population.fingerprint,
+        );
     }
     Ok(performed)
 }
@@ -810,7 +815,7 @@ pub(super) async fn run_link_and_finish(
         );
         // A replay links copies of local folders as the folders are now,
         // and makes a copy no earlier install left in the store.
-        populate_local_folder_objects(&link_targets, &store_v2).await?;
+        populate_local_folder_objects(project_dir, &link_targets, &store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
         lpm_linker::v2::link_packages_v2(
             project_dir,

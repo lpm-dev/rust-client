@@ -1213,6 +1213,7 @@ async fn run_install_pipeline(
     crate::release_plan::ensure_no_pending_release_transaction(&transaction_root)?;
     validation::validate_project_layout(project_dir)?;
     workspace_project_state::sweep_stale_rollback_dirs(project_dir);
+    crate::install_state::forget_copied_local_folders(project_dir);
     // `--force` probes Node again, so a reinstall can always refresh the version.
     let node_versions = if force {
         crate::engine_check::NodeVersionReuse::refreshing()

@@ -454,14 +454,16 @@ async fn run_selected_workspace_install(
             && targets
                 .iter()
                 .all(|target| !target.lifecycle.has_scripts() && target.resolve_ahead_eligible);
-        let mut waits_for_scripts = targets_waiting_for_scripts(&targets);
+        let script_waits = targets_waiting_for_scripts(&workspace, &targets);
+        let mut waits_for_scripts: Vec<bool> =
+            script_waits.iter().map(|wait| wait.waits()).collect();
         // The scripted targets a deferring root links still hold up what
         // waits on the root: a replay starts them first all the same.
         let awaited_scripts = waits_for_scripts.clone();
         // A target's links leave out the projects placed after it in its own
         // cycle, so a scripted one there counts for the root as well.
         let root_deferring_member_bins = root_target_index.filter(|&index| {
-            root_defers_member_bins(&targets[index])
+            root_defers_member_bins(&targets[index], script_waits[index])
                 && (waits_for_scripts[index] || cycle_has_other_scripted_target(&targets, index))
         });
         if let Some(index) = root_deferring_member_bins {
@@ -1762,7 +1764,27 @@ fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) ->
 /// they may build what it links or copies (a member's generated bin, its
 /// publish directory), even when it has no scripts itself. What a linked
 /// target links in turn is that target's to wait for.
-fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> {
+/// Why a target waits for the scripted targets of its install to finish
+/// before it starts.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScriptWait {
+    /// It links a scripted target, or a cycle holding one.
+    links_scripted: bool,
+    /// It copies a scripted member, or will once the member's publish
+    /// directory is built: the copy holds what the member's scripts build.
+    copies_scripted: bool,
+}
+
+impl ScriptWait {
+    fn waits(self) -> bool {
+        self.links_scripted || self.copies_scripted
+    }
+}
+
+fn targets_waiting_for_scripts(
+    workspace: &Arc<lpm_workspace::Workspace>,
+    targets: &[WorkspaceInstallTarget],
+) -> Vec<ScriptWait> {
     // Scripted targets before each index, so a linked range is checked at once.
     let mut scripted_before = Vec::with_capacity(targets.len() + 1);
     scripted_before.push(0usize);
@@ -1775,14 +1797,20 @@ fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> 
         .filter(|target| target.lifecycle.has_scripts())
         .map(|target| crate::workspace_discovery_cache::canonicalize_or_original(&target.path))
         .collect();
+    let copies_scripted = if scripted.is_empty() {
+        vec![false; targets.len()]
+    } else {
+        targets_copying_any(workspace, targets, &scripted)
+    };
     targets
         .iter()
-        .map(|target| {
-            target
+        .zip(copies_scripted)
+        .map(|(target, copies_scripted)| ScriptWait {
+            links_scripted: target
                 .links
                 .iter()
-                .any(|&(start, end)| scripted_before[end + 1] > scripted_before[start])
-                || (!scripted.is_empty() && copies_any(&target.path, &scripted))
+                .any(|&(start, end)| scripted_before[end + 1] > scripted_before[start]),
+            copies_scripted,
         })
         .collect()
 }
@@ -2021,11 +2049,54 @@ fn runs_hooks_in_task(target: &WorkspaceInstallTarget) -> bool {
     target.lifecycle.has_scripts() && !(target.kind == "root" && !target.has_workspace_dependents)
 }
 
-/// Whether the install of the project at `project_dir` copies a member
-/// whose folder is one of `folders` (canonical).
-fn copies_any(project_dir: &Path, folders: &[PathBuf]) -> bool {
-    let copies = workspace::member_copy_folders(project_dir);
-    !copies.is_empty() && folders.iter().any(|folder| copies.all.contains(folder))
+/// Which `targets` copy a member whose folder is one of `folders`
+/// (canonical), or will once its publish directory is built: judged from
+/// the manifests `workspace` loaded, in its discovery scope, so no target
+/// reads the workspace from disk again.
+fn targets_copying_any(
+    workspace: &Arc<lpm_workspace::Workspace>,
+    targets: &[WorkspaceInstallTarget],
+    folders: &[PathBuf],
+) -> Vec<bool> {
+    let none = || vec![false; targets.len()];
+    let injects_anything = workspace.root_package.inject_workspace_packages()
+        || std::iter::once(&workspace.root_package)
+            .chain(workspace.members.iter().map(|member| &member.package))
+            .any(|package| package.dependencies_meta.values().any(|meta| meta.injected));
+    if !injects_anything || !lpm_store::StoreVersion::from_env().uses_virtual_store() {
+        return none();
+    }
+    crate::workspace_discovery_cache::with_discovery(Arc::clone(workspace), Arc::default(), || {
+        let Ok(members) = workspace::workspace_member_index(Some(workspace)) else {
+            return none();
+        };
+        let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+        let manifests: HashMap<PathBuf, &lpm_workspace::PackageJson> =
+            std::iter::once((canonicalize(&workspace.root), &workspace.root_package))
+                .chain(
+                    workspace
+                        .members
+                        .iter()
+                        .map(|member| (canonicalize(&member.path), &member.package)),
+                )
+                .collect();
+        targets
+            .iter()
+            .map(|target| {
+                manifests
+                    .get(&canonicalize(&target.path))
+                    .is_some_and(|manifest| {
+                        let copies = workspace::members_meant_to_be_copied(
+                            &target.path,
+                            manifest,
+                            workspace,
+                            &members,
+                        );
+                        folders.iter().any(|folder| copies.contains(folder))
+                    })
+            })
+            .collect()
+    })
 }
 
 /// A scripted root covers every folder under it: its hooks may rewrite any
@@ -2051,11 +2122,10 @@ fn scripted_local_source_provider_roots(targets: &[WorkspaceInstallTarget]) -> V
 /// place once they have run: it then resolves with the members whose peers
 /// it provides. The targets that wait on the root start once those shims
 /// are in place, and its own hooks run after them, when they run last or it
-/// has none. A root that copies a member never defers: its copy holds what
-/// the member's scripts build.
-fn root_defers_member_bins(root: &WorkspaceInstallTarget) -> bool {
-    (!root.has_workspace_dependents || !root.lifecycle.has_scripts())
-        && workspace::member_copy_folders(&root.path).is_empty()
+/// has none. A root that copies a scripted member never defers: its copy
+/// holds what the member's scripts build.
+fn root_defers_member_bins(root: &WorkspaceInstallTarget, wait: ScriptWait) -> bool {
+    (!root.has_workspace_dependents || !root.lifecycle.has_scripts()) && !wait.copies_scripted
 }
 
 fn root_requires_serialized_provider_resolution(
@@ -3321,12 +3391,11 @@ mod tests {
             ],
         );
 
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
 
         let [app, cycle_a, cycle_b, dep_d] =
             ["app", "cycle-a", "cycle-b", "dep-d"].map(|name| target_position(&targets, name));
@@ -3350,14 +3419,12 @@ mod tests {
                 ("tool", &[], true),
             ],
         );
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
 
-        let waits = targets_waiting_for_scripts(&targets);
+        let waits = targets_waiting_for_scripts(&workspace, &targets);
 
         for (name, waiting) in [
             ("app", false),
@@ -3365,7 +3432,11 @@ mod tests {
             ("other", false),
             ("tool", false),
         ] {
-            assert_eq!(waits[target_position(&targets, name)], waiting, "{name}");
+            assert_eq!(
+                waits[target_position(&targets, name)].waits(),
+                waiting,
+                "{name}"
+            );
         }
     }
 
@@ -3382,14 +3453,12 @@ mod tests {
                 ("tool", &[], true),
             ],
         );
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
 
-        let waits = targets_waiting_for_scripts(&targets);
+        let waits = targets_waiting_for_scripts(&workspace, &targets);
 
         for (name, waiting) in [
             ("app", false),
@@ -3397,7 +3466,11 @@ mod tests {
             ("cycle-b", true),
             ("tool", false),
         ] {
-            assert_eq!(waits[target_position(&targets, name)], waiting, "{name}");
+            assert_eq!(
+                waits[target_position(&targets, name)].waits(),
+                waiting,
+                "{name}"
+            );
         }
         let [cycle_b, tool] = ["cycle-b", "tool"].map(|name| target_position(&targets, name));
         assert!(targets[cycle_b].schedule_after.contains(&tool));
@@ -3415,12 +3488,10 @@ mod tests {
                 ("cycle-b", &["cycle-a"], false),
             ],
         );
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
 
         let app = target_position(&targets, "app");
         let [cycle_a, cycle_b] = ["cycle-a", "cycle-b"].map(|name| target_position(&targets, name));
@@ -3430,7 +3501,7 @@ mod tests {
             "the scripted project starts the cycle"
         );
         assert_eq!(targets[app].links, vec![(cycle_a, cycle_b)]);
-        assert!(targets_waiting_for_scripts(&targets)[app]);
+        assert!(targets_waiting_for_scripts(&workspace, &targets)[app].waits());
     }
 
     #[test]
@@ -3478,18 +3549,16 @@ mod tests {
                 ("cycle-c", &["cycle-a"], false),
             ],
         );
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
         let [a, b, c] =
             ["cycle-a", "cycle-b", "cycle-c"].map(|name| target_position(&targets, name));
 
-        let waits = targets_waiting_for_scripts(&targets);
+        let waits = targets_waiting_for_scripts(&workspace, &targets);
 
-        assert!(!waits[b] && waits[c]);
+        assert!(!waits[b].waits() && waits[c].waits());
         assert!(targets[c].schedule_after.contains(&a));
     }
 
@@ -3564,12 +3633,10 @@ mod tests {
                 ("tool-b", &[], true),
             ],
         );
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
         let [app, big, tool_a, tool_b] =
             ["app", "big", "tool-a", "tool-b"].map(|name| target_position(&targets, name));
         assert!(targets[tool_b].schedule_after.contains(&tool_a));
@@ -3579,7 +3646,10 @@ mod tests {
 
         let order = workspace_target_scheduling_order(
             &targets,
-            &targets_waiting_for_scripts(&targets),
+            &targets_waiting_for_scripts(&workspace, &targets)
+                .iter()
+                .map(|wait| wait.waits())
+                .collect::<Vec<_>>(),
             false,
             Some(&counts),
         );
@@ -3598,12 +3668,10 @@ mod tests {
                 ("tool", &[], true),
             ],
         );
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
         let [app, big, tool] = ["app", "big", "tool"].map(|name| target_position(&targets, name));
         let root = targets
             .iter()
@@ -3617,7 +3685,10 @@ mod tests {
         assert_eq!(
             workspace_target_scheduling_order(
                 &targets,
-                &targets_waiting_for_scripts(&targets),
+                &targets_waiting_for_scripts(&workspace, &targets)
+                    .iter()
+                    .map(|wait| wait.waits())
+                    .collect::<Vec<_>>(),
                 false,
                 Some(&counts)
             ),
@@ -3651,8 +3722,9 @@ mod tests {
                     .scripts
                     .insert("postinstall".to_string(), "node -e 0".to_string());
             }
+            let workspace = Arc::new(workspace);
             let targets = select_workspace_install_targets(
-                &Arc::new(workspace),
+                &workspace,
                 EVERYTHING,
                 InstallOmitPolicy::default(),
             )
@@ -3662,9 +3734,115 @@ mod tests {
                 .position(|target| target.kind == "root")
                 .unwrap();
 
-            assert!(targets_waiting_for_scripts(&targets)[root], "{case}");
-            assert_eq!(root_defers_member_bins(&targets[root]), defers, "{case}");
+            let wait = targets_waiting_for_scripts(&workspace, &targets)[root];
+            assert!(wait.waits(), "{case}");
+            assert_eq!(
+                root_defers_member_bins(&targets[root], wait),
+                defers,
+                "{case}"
+            );
         }
+    }
+
+    /// Writes the manifests of `workspace` (made by [`workspace_of`]) where
+    /// they belong, `root_extra` added to the root's.
+    fn write_manifests(workspace: &lpm_workspace::Workspace, root_extra: &str) {
+        std::fs::write(
+            workspace.root.join("package.json"),
+            format!(r#"{{ "name": "root", "version": "1.0.0", "workspaces": ["packages/*"]{root_extra} }}"#),
+        )
+        .unwrap();
+        for member in &workspace.members {
+            let dependencies: Vec<String> = member
+                .package
+                .dependencies
+                .keys()
+                .map(|name| format!(r#""{name}": "workspace:*""#))
+                .collect();
+            let scripts = if member.package.scripts.is_empty() {
+                ""
+            } else {
+                r#", "scripts": { "postinstall": "node -e 0" }"#
+            };
+            std::fs::write(
+                member.path.join("package.json"),
+                format!(
+                    r#"{{ "name": "{}", "version": "1.0.0", "dependencies": {{ {} }}{scripts} }}"#,
+                    member.package.name.as_deref().unwrap(),
+                    dependencies.join(", ")
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_root_copying_only_unscripted_members_still_defers_its_bins() {
+        let _store = crate::test_env::ScopedEnv::set([("LPM_STORE_VERSION", "v2".into())]);
+        let directory = tempfile::tempdir().unwrap();
+        let mut workspace = workspace_of(
+            directory.path(),
+            &[("tool", &[], true), ("util", &[], false)],
+        );
+        workspace.root_package.name = Some("root".to_string());
+        workspace.root_package.version = Some("1.0.0".to_string());
+        for (field, name) in [("devDependencies", "tool"), ("dependencies", "util")] {
+            let deps = if field == "dependencies" {
+                &mut workspace.root_package.dependencies
+            } else {
+                &mut workspace.root_package.dev_dependencies
+            };
+            deps.insert(name.to_string(), "workspace:*".to_string());
+        }
+        workspace.root_package.dependencies_meta.insert(
+            "util".to_string(),
+            lpm_workspace::DependencyMeta { injected: true },
+        );
+        write_manifests(
+            &workspace,
+            r#", "dependencies": { "util": "workspace:*" }, "devDependencies": { "tool": "workspace:*" }, "dependenciesMeta": { "util": { "injected": true } }"#,
+        );
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
+        let root = targets
+            .iter()
+            .position(|target| target.kind == "root")
+            .unwrap();
+
+        let wait = targets_waiting_for_scripts(&workspace, &targets)[root];
+        assert!(wait.waits());
+        assert!(
+            root_defers_member_bins(&targets[root], wait),
+            "the root's copy of util holds nothing tool's scripts build"
+        );
+    }
+
+    #[test]
+    fn deciding_which_targets_wait_for_scripts_uses_the_workspace_already_discovered() {
+        let _store = crate::test_env::ScopedEnv::set([("LPM_STORE_VERSION", "v2".into())]);
+        let directory = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..12).map(|index| format!("member-{index:02}")).collect();
+        let mut members: Vec<(&str, &[&str], bool)> = names
+            .iter()
+            .map(|name| (name.as_str(), &[][..], false))
+            .collect();
+        members.push(("tool", &[], true));
+        let workspace = workspace_of(directory.path(), &members);
+        write_manifests(&workspace, "");
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
+
+        let before = crate::workspace_discovery_cache::unscoped_discoveries();
+        let _ = targets_waiting_for_scripts(&workspace, &targets);
+        assert_eq!(
+            crate::workspace_discovery_cache::unscoped_discoveries() - before,
+            0,
+            "no target's decision discovers the workspace from disk again"
+        );
     }
 
     fn component_order(nodes: &[usize], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
@@ -3707,12 +3885,10 @@ mod tests {
     fn recursive_workspace_install_keeps_non_union_scripted_leaf_parallel() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace_with_scripted_member(directory.path(), false);
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
         let policy = large_fresh_workspace_policy();
 
         assert_eq!(
@@ -3728,12 +3904,10 @@ mod tests {
     fn recursive_workspace_scripted_provider_disables_sharing_for_its_source_root() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace_with_scripted_member(directory.path(), true);
-        let targets = select_workspace_install_targets(
-            &Arc::new(workspace),
-            EVERYTHING,
-            InstallOmitPolicy::default(),
-        )
-        .unwrap();
+        let workspace = Arc::new(workspace);
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
 
         assert_eq!(
             scripted_local_source_provider_roots(&targets),
@@ -3758,12 +3932,21 @@ mod tests {
         let root = workspace_target("root", "root", &scripted_root_package);
         let targets = [member, root];
         let policy = large_fresh_workspace_policy();
+        // Nothing in it injects a member.
+        let workspace = Arc::new(lpm_workspace::Workspace {
+            root: PathBuf::from("/ws"),
+            root_package: lpm_workspace::PackageJson::default(),
+            members: Vec::new(),
+        });
 
         assert!(policy.parallel_fresh());
         assert_eq!(
             workspace_target_scheduling_order(
                 &targets,
-                &targets_waiting_for_scripts(&targets),
+                &targets_waiting_for_scripts(&workspace, &targets)
+                    .iter()
+                    .map(|wait| wait.waits())
+                    .collect::<Vec<_>>(),
                 false,
                 None
             ),
