@@ -1200,6 +1200,100 @@ mod tests {
         }
     }
 
+    /// Reads `path` with `/bin/cat` in `sandbox`: the exit code and output.
+    fn cat_in(sandbox: &dyn crate::Sandbox, path: &Path) -> (i32, Vec<u8>) {
+        let mut command = crate::SandboxedCommand::new("/bin/cat");
+        command.args.push(path.into());
+        command.stdout = crate::SandboxStdio::Piped;
+        command.stderr = crate::SandboxStdio::Piped;
+        let output = sandbox
+            .spawn(command)
+            .expect("sandbox-exec spawn")
+            .wait_with_output()
+            .expect("collect output");
+        (output.status.code().unwrap_or(-1), output.stdout)
+    }
+
+    /// A workspace whose folders a script reads by the thousand gets a
+    /// profile of several rules that the system applies: the folders at the
+    /// ends of each rule, and the first and last, are read and their
+    /// secrets aren't, and a folder no rule names isn't read at all.
+    #[test]
+    fn a_thousand_workspace_folders_split_across_rules_are_each_read_at_runtime() {
+        let project = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let packages = workspace.path().canonicalize().unwrap().join("packages");
+        // Names that differ from their first character share little, so a
+        // rule holds a few hundred of them.
+        let folders: Vec<PathBuf> = (0..1_000)
+            .map(|index| packages.join(format!("{index:04}-member-with-a-descriptive-name")))
+            .collect();
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("index.js"), "module.exports = 1;\n").unwrap();
+            std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+        }
+        let ungranted = packages.join("0500-ungranted-member");
+        std::fs::create_dir_all(&ungranted).unwrap();
+        std::fs::write(ungranted.join("index.js"), "UNGRANTED\n").unwrap();
+        let home = dirs::home_dir().unwrap();
+        let spec = SandboxSpec {
+            package_dir: home.join(".lpm/store/testpkg@0.1.0"),
+            project_dir: project.path().to_path_buf(),
+            package_name: "testpkg".into(),
+            package_version: "0.1.0".into(),
+            store_root: home.join(".lpm/store"),
+            home_dir: home,
+            tmpdir: scratch.path().to_path_buf(),
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: folders
+                .iter()
+                .map(|folder| crate::WorkspaceReadDir {
+                    dir: folder.clone(),
+                    excluded: Vec::new(),
+                })
+                .collect(),
+            extra_write_dirs: Vec::new(),
+        };
+        let mut sorted: Vec<&str> = folders
+            .iter()
+            .map(|folder| folder.to_str().unwrap())
+            .collect();
+        sorted.sort_unstable();
+        let chunks = regex_path_chunks(&sorted);
+        assert!(
+            chunks.len() > 2,
+            "the folders take several rules: {}",
+            chunks.len()
+        );
+        let mut checked = vec![sorted[0], sorted[sorted.len() - 1]];
+        for pair in chunks.windows(2) {
+            checked.push(pair[0][pair[0].len() - 1]);
+            checked.push(pair[1][0]);
+        }
+        let sandbox = crate::new_for_platform_with_options(
+            spec,
+            crate::SandboxMode::Enforce,
+            crate::SandboxOptions::default(),
+        )
+        .unwrap();
+
+        for folder in checked.iter().map(Path::new) {
+            let (code, stdout) = cat_in(&*sandbox, &folder.join("index.js"));
+            assert_eq!(code, 0, "{}", folder.display());
+            assert_eq!(stdout, b"module.exports = 1;\n");
+            let (code, stdout) = cat_in(&*sandbox, &folder.join(".env"));
+            assert_ne!(code, 0, "{}: its secret stays denied", folder.display());
+            assert!(stdout.is_empty());
+        }
+        let (code, stdout) = cat_in(&*sandbox, &ungranted.join("index.js"));
+        assert_ne!(code, 0, "a folder no rule names isn't read");
+        assert!(stdout.is_empty());
+    }
+
     #[test]
     fn workspace_rules_are_cut_into_runs_the_kernel_takes_covering_every_path() {
         let names: Vec<String> = (0..3_000)

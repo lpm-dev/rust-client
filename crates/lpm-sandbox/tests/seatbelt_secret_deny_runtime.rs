@@ -831,43 +831,6 @@ fn seatbelt_denies_node_modules_inside_withheld_workspace_directories_at_runtime
     }
 }
 
-/// A workspace whose folders a script reads by the thousand still gets a
-/// profile the system applies: each folder's code is readable and its
-/// secrets aren't.
-#[test]
-fn seatbelt_reads_a_thousand_sibling_workspace_folders_at_runtime() {
-    let project = tempfile::tempdir().expect("project tempdir");
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
-    let packages = workspace.path().join("packages");
-    let folders: Vec<_> = (0..1_000)
-        .map(|index| packages.join(format!("member-with-a-descriptive-name-{index:04}")))
-        .collect();
-    for folder in &folders {
-        std::fs::create_dir_all(folder).unwrap();
-    }
-    let last = folders.last().unwrap();
-    std::fs::write(last.join("index.js"), "module.exports = 1;\n").unwrap();
-    std::fs::write(last.join(".env"), "SECRET=1\n").unwrap();
-    let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let spec = || {
-        reading_workspace_folders(
-            project.path(),
-            scratch.path(),
-            folders
-                .iter()
-                .map(|folder| workspace_folder(folder, &[]))
-                .collect(),
-        )
-    };
-
-    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &last.join("index.js"));
-    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
-    assert_eq!(stdout, b"module.exports = 1;\n");
-    let (code, stdout, _) = cat_through_sandbox_with(spec(), &last.join(".env"));
-    assert_ne!(code, 0, "the folder's secret stays denied");
-    assert!(stdout.is_empty());
-}
-
 /// Folders named as starts of one another's names (`member-x`,
 /// `member-xx`, …) get a profile the system applies.
 #[test]
