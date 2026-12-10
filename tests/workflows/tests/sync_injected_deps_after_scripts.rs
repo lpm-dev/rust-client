@@ -374,14 +374,7 @@ fn a_parallel_workspace_run_refreshes_copies_and_keeps_every_members_output() {
 #[test]
 fn a_listed_script_a_members_own_postinstall_runs_leaves_the_workspace_install_working() {
     let project = workspace_with(SYNC_BUILD);
-    let lpm = support::lpm_binary();
-    project.write_file(
-        "packages/lib/package.json",
-        &format!(
-            r#"{{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "scripts": {{ "build": "node build.js", "postinstall": "{} run build" }} }}"#,
-            lpm.display()
-        ),
-    );
+    lib_building_on_postinstall(&project, "");
     install(&project, "packages/app", "v2");
     project.write_file("packages/lib/src.txt", "built");
     for attempt in ["once", "again"] {
@@ -854,16 +847,23 @@ fn a_parallel_run_refreshes_one_members_copies_while_another_injected_member_sti
     );
 }
 
-/// lib whose postinstall runs its listed build through `lpm`, the command
-/// prefixed by `wrapper`.
+/// lib whose postinstall runs its listed build through the `lpm` under
+/// test, the command prefixed by `wrapper`. The binary's path is quoted for
+/// the shell and escaped for the manifest (a Windows path holds `\`).
 fn lib_building_on_postinstall(project: &TempProject, wrapper: &str) {
-    project.write_file(
-        "packages/lib/package.json",
-        &format!(
-            r#"{{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "scripts": {{ "build": "node build.js", "postinstall": "{wrapper}{} run build" }} }}"#,
-            support::lpm_binary().display()
-        ),
-    );
+    let manifest = serde_json::json!({
+        "name": "@fixture/lib",
+        "version": "1.0.0",
+        "main": "index.js",
+        "scripts": {
+            "build": "node build.js",
+            "postinstall": format!(
+                "{wrapper}\"{}\" run build",
+                support::lpm_binary().display()
+            ),
+        },
+    });
+    project.write_file("packages/lib/package.json", &manifest.to_string());
 }
 
 #[test]
