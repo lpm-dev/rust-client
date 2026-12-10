@@ -4613,6 +4613,49 @@ fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it
     );
 }
 
+/// The store directory holding the link of the linked entry the fixture's
+/// consumer reaches its helper through.
+#[cfg(unix)]
+fn linked_entry_holder(fixture: &LinkedMemberFixture) -> PathBuf {
+    let slot = fixture.consumer_dir.parent().unwrap().join("helper");
+    let entry_link = slot
+        .parent()
+        .unwrap()
+        .join(std::fs::read_link(&slot).unwrap());
+    entry_link.parent().unwrap().canonicalize().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_may_pass_through_the_store_entry_of_a_linked_folder_it_reads_but_not_of_one_withheld() {
+    let fixture = LinkedMemberFixture::new(false);
+    let holder = linked_entry_holder(&fixture);
+
+    let read = fixture.prepare(&fixture.workspace_folders()).unwrap();
+    let read_dirs = read.sandbox_read_dirs();
+    assert!(read_dirs.contains(&holder), "{read_dirs:?}");
+    assert!(
+        !read_dirs.iter().any(|dir| dir.starts_with(&fixture.member)),
+        "the folder itself is read as a workspace folder, not a dependency: {read_dirs:?}"
+    );
+
+    let withheld = fixture
+        .prepare(&link_folders(
+            &fixture,
+            &[],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
+        .unwrap();
+    assert!(
+        !withheld.sandbox_read_dirs().contains(&holder),
+        "{:?}",
+        withheld.sandbox_read_dirs()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_lifecycle_package_reads_a_linked_members_publish_directory_and_what_its_project_installed() {

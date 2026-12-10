@@ -433,6 +433,13 @@ pub(super) struct LifecycleTools {
     /// The linked folders the package's dependencies lead to that the script
     /// may not read, each with why.
     pub(super) withheld_links: Vec<(PathBuf, WithheldReason)>,
+    /// The store directories holding the links of the linked entries a
+    /// read linked folder is reached through. A script passes through them
+    /// to the folder, and the Windows sandbox lets it pass only through a
+    /// directory it may read or one above something it may: a linked
+    /// entry holds nothing else it reads. The link itself is never
+    /// followed by a grant, so this grants nothing of the folder.
+    pub(super) link_holders: Vec<PathBuf>,
 }
 
 /// npm's own `node-gyp` as a script gets it: a command in a directory of
@@ -477,6 +484,7 @@ impl LifecycleTools {
             project_bins: matches!(scope, ToolScope::Dependencies),
             node_gyp: None,
             withheld_links: Vec::new(),
+            link_holders: Vec::new(),
         };
         // An approved script may start `node-gyp` from anywhere in what it
         // runs. A script that runs on its green tier starts only the tools
@@ -556,8 +564,10 @@ impl LifecycleTools {
                         edge.local
                     )
                 };
+                let mut link_holder = None;
                 let (provider, provider_meta) = match linked_folder_provider(&slot, &root)? {
-                    LinkedProvider::Folder(folder, meta) => {
+                    LinkedProvider::Folder(folder, meta, holder) => {
+                        link_holder = Some(holder);
                         (without_data_volume_prefix(&folder).into_owned(), meta)
                     }
                     // A link to a folder that doesn't exist yet: nothing to
@@ -598,6 +608,9 @@ impl LifecycleTools {
                         }
                     }
                 });
+                if matches!(linked_project, Some(Some(_))) {
+                    tools.link_holders.extend(link_holder);
+                }
                 let unreadable_link = matches!(linked_project, Some(None));
                 if directory == package_dir
                     && !unreadable_link
@@ -786,7 +799,16 @@ impl LifecycleTools {
     /// given.
     pub(super) fn sandbox_read_dirs(&self) -> Vec<PathBuf> {
         let offered = self.node_gyp.iter().flat_map(|offered| &offered.read_dirs);
-        self.read_dirs.iter().chain(offered).cloned().collect()
+        let mut dirs: Vec<PathBuf> = self
+            .read_dirs
+            .iter()
+            .chain(offered)
+            .chain(&self.link_holders)
+            .cloned()
+            .collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        dirs
     }
 
     fn record_dependency(&mut self, directory: &Path, metadata: &LinkMeta) {
@@ -1007,8 +1029,8 @@ enum LinkedProvider {
     /// To a package stored in the virtual store.
     Stored,
     /// Through a linked store entry to this folder, with the entry's
-    /// metadata.
-    Folder(PathBuf, LinkMeta),
+    /// metadata and the store directory that holds the entry's link.
+    Folder(PathBuf, LinkMeta, PathBuf),
     /// Through a linked store entry to a folder that doesn't exist yet.
     Missing(LinkMeta),
 }
@@ -1032,10 +1054,10 @@ fn linked_folder_provider(slot: &Path, links_root: &Path) -> Result<LinkedProvid
     let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) else {
         return Ok(LinkedProvider::Stored);
     };
-    let Ok(mut entry_package_dir) = parent.canonicalize() else {
+    let Ok(link_holder) = parent.canonicalize() else {
         return Ok(LinkedProvider::Stored);
     };
-    entry_package_dir.push(leaf);
+    let entry_package_dir = link_holder.join(leaf);
     if !entry_package_dir.starts_with(links_root) {
         return Ok(LinkedProvider::Stored);
     }
@@ -1049,7 +1071,7 @@ fn linked_folder_provider(slot: &Path, links_root: &Path) -> Result<LinkedProvid
         return Err("a linked folder's store entry holds files instead of a link".into());
     }
     match entry_package_dir.canonicalize() {
-        Ok(folder) => Ok(LinkedProvider::Folder(folder, meta)),
+        Ok(folder) => Ok(LinkedProvider::Folder(folder, meta, link_holder)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(LinkedProvider::Missing(meta))
         }
