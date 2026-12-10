@@ -16,7 +16,7 @@
 
 use super::*;
 use crate::helper_protocol::IdentityOwner;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -70,7 +70,7 @@ impl RunAccess {
     /// Names `other`'s entries too, each once.
     fn add(&mut self, other: &Self) {
         fn add<T: Clone + Eq + std::hash::Hash>(held: &mut Vec<T>, more: &[T]) {
-            let mut named: std::collections::HashSet<&T> = held.iter().collect();
+            let mut named: HashSet<&T> = held.iter().collect();
             let fresh: Vec<T> = more
                 .iter()
                 .filter(|entry| named.insert(*entry))
@@ -87,7 +87,7 @@ impl RunAccess {
     /// Stops naming `other`'s entries.
     fn remove(&mut self, other: &Self) {
         fn remove<T: Eq + std::hash::Hash>(held: &mut Vec<T>, gone: &[T]) {
-            let gone: std::collections::HashSet<&T> = gone.iter().collect();
+            let gone: HashSet<&T> = gone.iter().collect();
             held.retain(|entry| !gone.contains(entry));
         }
         remove(&mut self.traversed, &other.traversed);
@@ -200,15 +200,25 @@ fn comparable(path: &Path) -> String {
     text.trim_end_matches('\\').to_owned()
 }
 
-/// Whether `path` is one of `trees` or inside one of them.
-fn is_covered(path: &Path, trees: &[String]) -> bool {
+/// `trees` as [`is_covered`] looks them up.
+fn covering(trees: &[PathBuf]) -> HashSet<String> {
+    trees.iter().map(|tree| comparable(tree)).collect()
+}
+
+/// Whether `path` is one of `trees` or inside one of them, each tree as
+/// [`comparable`] spells it: whether it or one of its ancestors is.
+fn is_covered(path: &Path, trees: &HashSet<String>) -> bool {
     let path = comparable(path);
-    trees.iter().any(|tree| {
-        path == *tree
-            || path
-                .strip_prefix(tree.as_str())
-                .is_some_and(|rest| rest.starts_with('\\'))
-    })
+    let mut ancestor = path.as_str();
+    loop {
+        if trees.contains(ancestor) {
+            return true;
+        }
+        match ancestor.rfind('\\') {
+            Some(end) => ancestor = &ancestor[..end],
+            None => return false,
+        }
+    }
 }
 
 /// The project and package an identity belongs to, kept beside its grant
@@ -397,7 +407,7 @@ pub(super) fn revoke_stale_grants(
     sid: PSID,
 ) -> Result<(), AppContainerError> {
     let previous = read_record_strictly(record)?;
-    let covering: Vec<String> = current.iter().map(|tree| comparable(tree)).collect();
+    let covering = covering(current);
     let stale: Vec<PathBuf> = previous
         .trees
         .iter()
@@ -717,7 +727,7 @@ pub(super) fn sweep_dead_grants(
 ) -> Result<(), AppContainerError> {
     let _lock = setup::lock_named(r"Global\LpmSandboxSweep")?;
     let mut swept = read_record(record).trees;
-    let covering: Vec<String> = swept.iter().map(|tree| comparable(tree)).collect();
+    let covering = covering(&swept);
     let pending: Vec<&PathBuf> = trees
         .iter()
         .filter(|tree| !is_covered(tree, &covering))
@@ -1530,7 +1540,7 @@ mod tests {
 
     #[test]
     fn a_tree_covers_itself_and_what_is_inside_it_in_any_spelling() {
-        let trees = vec![comparable(Path::new(r"C:\Users\Me\project\node_modules"))];
+        let trees = covering(&[PathBuf::from(r"C:\Users\Me\project\node_modules")]);
         for path in [
             r"C:\Users\Me\project\node_modules",
             r"c:/users/me/project/node_modules/",
@@ -1852,6 +1862,28 @@ mod tests {
         assert!(
             added + removed < std::time::Duration::from_millis(250),
             "naming 5,000 links took {added:?}, forgetting them {removed:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_finds_its_stale_trees_among_thousands_in_time_linear_in_their_number() {
+        let sid = derive_appcontainer_sid(&unique_name("LpmIdentityManyTrees")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("grants.json");
+        let trees = store_links(20_000);
+        record_grants(&record, &trees).unwrap();
+
+        let started = std::time::Instant::now();
+        revoke_stale_grants(&record, &trees, sid.0).unwrap();
+        let elapsed = started.elapsed();
+
+        eprintln!("20,000 trees checked in {elapsed:?}");
+        assert_eq!(read_record(&record).trees, trees, "none is stale");
+        // A few milliseconds when each tree's ancestors are looked up once;
+        // seconds when each tree is compared with every other.
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "finding the stale trees among 20,000 took {elapsed:?}"
         );
     }
 
