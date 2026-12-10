@@ -1909,6 +1909,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "times the helper on a runner of its own; release verification runs it"]
     fn a_run_record_names_and_forgets_thousands_of_links_in_time_linear_in_their_number() {
         let access = RunAccess {
             links: store_links(5_000),
@@ -1936,6 +1937,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "times the helper on a runner of its own; release verification runs it"]
     fn a_run_finds_its_stale_trees_among_thousands_in_time_linear_in_their_number() {
         let sid = derive_appcontainer_sid(&unique_name("LpmIdentityManyTrees")).unwrap();
         let directory = tempfile::tempdir().unwrap();

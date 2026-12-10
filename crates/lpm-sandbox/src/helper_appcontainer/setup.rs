@@ -1914,6 +1914,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "times the helper on a runner of its own; release verification runs it"]
     fn a_run_finds_its_way_to_thousands_of_links_in_one_folder_in_time_linear_in_their_number() {
         let root = tempfile::tempdir().unwrap();
         let (first, target) = store_link(root.path());

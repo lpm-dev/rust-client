@@ -9,9 +9,11 @@ on:
         default: windows-latest
       stress-tests:
         description: >-
-          Whether the 100,000-file extractor stress tests run. They take five to
-          ten minutes on NTFS, and a 64-file test checks the same limit logic on
-          every run, so only release verification runs them.
+          Whether the stress tests run, which only release verification does:
+          the 100,000-file extractor tests, which take five to ten minutes on
+          NTFS while a 64-file test checks the same limit logic on every run,
+          and the sandbox helper's timing tests, which need the runner to
+          themselves.
         type: boolean
         default: false
 
@@ -114,6 +116,14 @@ jobs:
           python scripts/ci/nextest-run.py --locked -p lpm-extractor --run-ignored only
           -E 'test(extract_accepts_exact_max_file_count) |
           test(extract_rejects_more_than_max_file_count)'
+          --test-threads=1
+          --no-fail-fast --status-level slow --final-status-level fail
+
+      - name: Windows sandbox helper timing tests
+        if: inputs.stress-tests
+        run: >-
+          python scripts/ci/nextest-run.py --locked -p lpm-sandbox --lib --run-ignored only
+          -E 'test(/in_time_linear_in_their_number$/)'
           --test-threads=1
           --no-fail-fast --status-level slow --final-status-level fail
 
