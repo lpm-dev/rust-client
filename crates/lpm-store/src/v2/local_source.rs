@@ -1260,13 +1260,16 @@ pub(crate) mod walk_hook {
     }
 
     /// Runs `hook` on this thread's copy walks until the guard drops.
+    #[cfg(unix)]
     pub(crate) fn set(hook: impl FnMut(Event, &Path) + 'static) -> Guard {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         Guard
     }
 
+    #[cfg(unix)]
     pub(crate) struct Guard;
 
+    #[cfg(unix)]
     impl Drop for Guard {
         fn drop(&mut self) {
             HOOK.with(|slot| slot.borrow_mut().take());

@@ -201,6 +201,7 @@ fn installing_a_file_folder_never_writes_where_its_links_point() {
 
 /// Whether a store object of the package `name` holds a `.lpm-security.json`
 /// that is a file, not a link.
+#[cfg(unix)]
 fn store_copy_holds_analysis(project: &TempProject, name: &str) -> bool {
     let mut pending = vec![project.store_dir()];
     while let Some(dir) = pending.pop() {
