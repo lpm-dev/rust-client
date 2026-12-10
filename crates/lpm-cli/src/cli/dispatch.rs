@@ -2445,7 +2445,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     });
                 }
                 let bin_hint = commands::run::prepare_runtime(&cwd, cli.json).await?;
-                commands::run::run_watch(&cwd, &scripts[0], &args, env.as_deref(), bin_hint, parallel, continue_on_error, stream)
+                commands::run::run_watch(&cwd, &scripts[0], &args, env.as_deref(), bin_hint, parallel, continue_on_error, stream, std::sync::Arc::new(client.clone_with_config()))
             } else if workspace_mode {
                 // Workspace mode: run scripts across packages with task graph
                 commands::run::run_workspace(
@@ -2467,6 +2467,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     stream,
                     cli.json,
                     client.session().cloned(),
+                    &client,
                 )
                 .await
             } else {
@@ -2482,6 +2483,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     no_cache,
                     cli.json,
                     client.session().cloned(),
+                    &client,
                 )
                 .await
             }
@@ -3645,6 +3647,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 &args,
                 cli.json,
                 client.session().cloned(),
+                &client,
             )
             .await
         }

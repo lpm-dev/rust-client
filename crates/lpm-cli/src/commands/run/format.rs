@@ -50,6 +50,15 @@ impl TaskRunReport {
         self.results.iter().all(|result| result.success)
     }
 
+    /// The tasks that succeeded.
+    pub(super) fn succeeded_tasks(&self) -> Vec<String> {
+        self.results
+            .iter()
+            .filter(|result| result.success)
+            .map(|result| result.name.clone())
+            .collect()
+    }
+
     pub(super) fn task_states(&self) -> HashMap<String, bool> {
         self.results
             .iter()

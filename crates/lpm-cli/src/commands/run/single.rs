@@ -303,7 +303,9 @@ pub fn run_watch(
     parallel: bool,
     continue_on_error: bool,
     stream: bool,
+    client: std::sync::Arc<lpm_registry::RegistryClient>,
 ) -> Result<(), LpmError> {
+    let runtime = tokio::runtime::Handle::current();
     let script = script_name.to_string();
     let filter = match lpm_runner::lpm_json::read_lpm_json_detailed(project_dir) {
         Ok(config) => {
@@ -360,7 +362,7 @@ pub fn run_watch(
                     config,
                 )?;
                 cycle_filter.replace(task_watch_filter(&dir, &plan)?);
-                super::execute_single_package_task_plan(
+                let report = super::execute_single_package_task_plan(
                     &dir,
                     &plan,
                     &args,
@@ -374,8 +376,12 @@ pub fn run_watch(
                     },
                     &bin_hint,
                     None,
-                )?
-                .into_result()
+                )?;
+                let succeeded = report.succeeded_tasks();
+                report.into_result()?;
+                super::sync_injected::refresh_after_blocking(
+                    &runtime, &dir, &succeeded, &client, false,
+                )
             });
             match result {
                 Ok(()) => install_ui::done_line(crate::install_ui::terminal_line!(

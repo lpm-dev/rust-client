@@ -8,6 +8,7 @@ mod runtime;
 mod sequential;
 mod single;
 pub(crate) use single::run_with_reserved_stdout;
+mod sync_injected;
 mod task;
 mod workspace;
 
@@ -67,6 +68,10 @@ pub fn try_run_multi_sync(
     if !no_cache && crate::commands::remote_cache::remote_cache_requested(plan.config.as_ref()) {
         return Ok(None);
     }
+    // Refreshing injected copies installs, which runs async.
+    if sync_injected::may_follow(project_dir, &plan.task_names()) {
+        return Ok(None);
+    }
     // Authorize the project folder before probing project-local `node_modules/.bin/node`.
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
@@ -86,7 +91,8 @@ pub fn try_run_multi_sync(
         &bin_hint,
         None,
         &plan,
-    )?;
+    )
+    .result?;
     Ok(Some(()))
 }
 
@@ -102,6 +108,7 @@ pub async fn run_multi(
     no_cache: bool,
     json_output: bool,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    client: &lpm_registry::RegistryClient,
 ) -> Result<(), LpmError> {
     if scripts.is_empty() {
         return list_scripts(project_dir, json_output);
@@ -110,7 +117,7 @@ pub async fn run_multi(
     reject_direct_hidden_scripts(scripts)?;
 
     let plan = prepare_single_package_task_plan(project_dir, scripts)?;
-    run_single_package_plan_sync(
+    let PlanRun { succeeded, result } = run_single_package_plan_sync(
         project_dir,
         scripts,
         extra_args,
@@ -123,7 +130,25 @@ pub async fn run_multi(
         &bin_hint,
         session,
         &plan,
-    )
+    );
+    let refreshed =
+        sync_injected::refresh_after(project_dir, &succeeded, client, json_output).await;
+    match result {
+        Ok(()) => refreshed,
+        Err(error) => {
+            if let Err(refresh_error) = refreshed {
+                install_ui::warn_untrusted(&refresh_error.to_string());
+            }
+            Err(error)
+        }
+    }
+}
+
+/// What a run of a project's task plan did: the tasks that succeeded, and
+/// the run's outcome.
+struct PlanRun {
+    succeeded: Vec<String>,
+    result: Result<(), LpmError>,
 }
 
 /// Bare `lpm run`: the names `lpm run <name>` accepts. The terminal shows
@@ -176,7 +201,7 @@ fn run_single_package_plan_sync(
     bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     session: Option<Arc<lpm_auth::SessionManager>>,
     plan: &SinglePackageTaskPlan,
-) -> Result<(), LpmError> {
+) -> PlanRun {
     let tasks = plan.tasks();
     let levels = &plan.levels;
 
@@ -191,7 +216,7 @@ fn run_single_package_plan_sync(
             .is_some()
     });
     if total_tasks == 1 && scripts.len() == 1 && !json_output && !stream && !has_lpm_task_command {
-        return single::run_with_loaded_context(
+        let result = single::run_with_loaded_context(
             project_dir,
             &scripts[0],
             extra_args,
@@ -203,9 +228,17 @@ fn run_single_package_plan_sync(
             plan.config.as_ref(),
             plan.package.as_ref(),
         );
+        return PlanRun {
+            succeeded: if result.is_ok() {
+                vec![scripts[0].clone()]
+            } else {
+                Vec::new()
+            },
+            result,
+        };
     }
 
-    let report = execute_single_package_task_plan(
+    let report = match execute_single_package_task_plan(
         project_dir,
         plan,
         extra_args,
@@ -219,12 +252,22 @@ fn run_single_package_plan_sync(
         },
         bin_hint,
         session,
-    )?;
-    if total_tasks == 1 && scripts.len() == 1 {
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            return PlanRun {
+                succeeded: Vec::new(),
+                result: Err(error),
+            };
+        }
+    };
+    let succeeded = report.succeeded_tasks();
+    let result = if total_tasks == 1 && scripts.len() == 1 {
         report.into_single_result()
     } else {
         report.into_result()
-    }
+    };
+    PlanRun { succeeded, result }
 }
 
 struct SinglePackageTaskPlan {
@@ -235,6 +278,11 @@ struct SinglePackageTaskPlan {
 }
 
 impl SinglePackageTaskPlan {
+    /// Every task the plan runs.
+    fn task_names(&self) -> Vec<&str> {
+        self.levels.iter().flatten().map(String::as_str).collect()
+    }
+
     fn tasks(&self) -> &HashMap<String, lpm_runner::lpm_json::TaskConfig> {
         static EMPTY: std::sync::OnceLock<HashMap<String, lpm_runner::lpm_json::TaskConfig>> =
             std::sync::OnceLock::new();
@@ -481,6 +529,9 @@ pub fn try_run_external_shortcut_sync(
         };
         let scripts = std::slice::from_ref(command_name);
         let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)?;
+        if sync_injected::may_follow(project_dir, &plan.task_names()) {
+            return Ok(None);
+        }
         run_single_package_plan_sync(
             project_dir,
             scripts,
@@ -494,7 +545,8 @@ pub fn try_run_external_shortcut_sync(
             &bin_hint,
             None,
             &plan,
-        )?;
+        )
+        .result?;
         return Ok(Some(()));
     }
 
@@ -533,6 +585,7 @@ pub async fn run_external_shortcut(
     args: &[String],
     json_output: bool,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    client: &lpm_registry::RegistryClient,
 ) -> Result<(), LpmError> {
     let Some(command_name) = args.first() else {
         return Ok(());
@@ -552,6 +605,7 @@ pub async fn run_external_shortcut(
             false,
             json_output,
             session,
+            client,
         )
         .await;
     }

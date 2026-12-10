@@ -1040,6 +1040,58 @@ where
     Box::pin(make())
 }
 
+/// An offline install of the project at `project_dir` that links its
+/// lockfile's graph again from the store, so its copies of local folders
+/// and of injected workspace members hold those folders' files as they are
+/// now. It installs no other workspace project before or after, and leaves
+/// the lockfile and dependency skills alone.
+pub(crate) async fn relink_local_copies(
+    client: &RegistryClient,
+    project_dir: &Path,
+) -> Result<(), LpmError> {
+    let lpm_root = lpm_common::LpmRoot::from_env()?;
+    let _member_installs = workspace::MemberInstallScope::enter();
+    workspace::note_installed_project(project_dir);
+    Box::pin(run_install_pipeline(
+        client,
+        project_dir,
+        false, // json_output
+        true,  // offline
+        FrozenLockfileMode::Never,
+        false, // force
+        false, // allow_new
+        false, // strict_integrity
+        false, // no_engine_strict
+        None,  // strict_peer_dependencies_override
+        None,  // linker_override
+        crate::lpm_skills_config::LpmSkillsPreference::Config,
+        true,  // no_security_summary
+        false, // auto_build
+        None,  // target_set
+        None,  // direct_versions_out
+        None,  // requested_add_count
+        None,  // script_policy_override
+        None,  // advisor_override
+        None,  // min_release_age_override
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+        InstallOmitPolicy::default(),
+        false, // strict_sandbox
+        false, // no_sandbox
+        false, // verbose
+        false, // audit_after_install
+        false, // timing
+        &[],   // compatibility_bin_names
+        false, // emit_install_report
+        false, // reserve_stdout
+        None,  // caller_context
+        lpm_root,
+    ))
+    .await?
+    .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+}
+
 /// After the install of `project_dir` outside a recursive install, install
 /// the workspace members it linked from its graph that this command hasn't
 /// installed (see [`member_closure::install_graph_linked_members`]).

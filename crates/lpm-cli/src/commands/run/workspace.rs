@@ -395,8 +395,10 @@ pub async fn run_workspace(
     stream: bool,
     json_output: bool,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    client: &lpm_registry::RegistryClient,
 ) -> Result<(), LpmError> {
     reject_direct_hidden_scripts(scripts)?;
+    let runtime = tokio::runtime::Handle::current();
 
     // Capture the root hint so members without their own version pin can
     // inherit it; members with local pins still resolve themselves.
@@ -621,6 +623,14 @@ pub async fn run_workspace(
                     ));
                 }
                 completed_task_states[idx] = Some(report.task_states());
+                // A dependent runs next, so it must see the refreshed copies.
+                super::sync_injected::refresh_after(
+                    &ws_graph.members[idx].path,
+                    &report.succeeded_tasks(),
+                    client,
+                    json_output,
+                )
+                .await?;
                 if report.is_successful() {
                     succeeded.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -629,6 +639,7 @@ pub async fn run_workspace(
             }
         } else {
             let runnable_dag = runnable_dag.expect("DAG constructed for workspace_concurrency > 1");
+            let shared_client = Arc::new(client.clone_with_config());
             let mut dag_state = (&mut completed_task_identities, &mut completed_task_states);
             runnable_dag.execute_parallel(
                 workspace_concurrency,
@@ -663,6 +674,8 @@ pub async fn run_workspace(
                     let member_runtime_hint = Arc::clone(&member_runtime_hints[idx]);
                     let required_task_identities = required_task_identities[idx].clone();
                     let worker_env_access = env_access.clone();
+                    let runtime = runtime.clone();
+                    let client = Arc::clone(&shared_client);
                     Ok(move || {
                         worker_env_access.run(|| {
                             let report = run_workspace_package(
@@ -681,6 +694,15 @@ pub async fn run_workspace(
                                 &workspace_dependency_identities,
                                 &initially_failed_tasks,
                                 session,
+                            )?;
+                            // Before the member counts as done, so a
+                            // dependent never starts on stale copies.
+                            super::sync_injected::refresh_after_blocking(
+                                &runtime,
+                                &member_dir,
+                                &report.succeeded_tasks(),
+                                &client,
+                                json_output,
                             )?;
                             let identities = if !no_cache {
                                 Some(required_cache_identities(
