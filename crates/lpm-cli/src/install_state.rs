@@ -486,6 +486,7 @@ fn may_contain_local_source_specifier(pkg_content: &str) -> bool {
 pub(crate) fn collect_file_link_manifest_bytes_shared(
     project_dir: &std::path::Path,
     pkg_content: &str,
+    store_version: lpm_store::StoreVersion,
 ) -> FileLinkManifestBytes {
     let mut buf: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
     if may_contain_local_source_specifier(pkg_content) {
@@ -499,6 +500,28 @@ pub(crate) fn collect_file_link_manifest_bytes_shared(
             collect_workspace_freshness_snapshot(project_dir)
         });
 
+    let copies = if store_version.uses_virtual_store() {
+        local_folder_copy_fingerprints(project_dir, pkg_content, &buf)
+    } else {
+        Vec::new()
+    };
+    let manifests = merge_local_manifest_entries(buf, workspace_snapshot);
+    if copies.is_empty() {
+        return manifests;
+    }
+    let mut out = manifests.into_vec();
+    append_local_folder_copy_section(&mut out, &copies);
+    FileLinkManifestBytes::Owned(out)
+}
+
+/// `buf`'s local folder manifests merged into the workspace snapshot's
+/// entries by path, borrowing the snapshot when they add nothing to it.
+fn merge_local_manifest_entries(
+    buf: Vec<(std::path::PathBuf, Vec<u8>)>,
+    workspace_snapshot: std::sync::Arc<
+        crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot,
+    >,
+) -> FileLinkManifestBytes {
     if buf.is_empty() {
         return FileLinkManifestBytes::Shared(workspace_snapshot);
     }
@@ -560,6 +583,151 @@ pub(crate) fn collect_file_link_manifest_bytes_shared(
     FileLinkManifestBytes::Owned(out)
 }
 
+/// What a store copy of a local folder holds, by folder: its
+/// [`lpm_store::v2::local_source_fingerprint`], or `None` when the folder
+/// can't be fingerprinted.
+type LocalFolderCopyFingerprint = (std::path::PathBuf, Option<String>);
+
+/// [`copied_local_folders`] of the virtual-store install of `project_dir`,
+/// each with the fingerprint of the files its copy holds.
+fn local_folder_copy_fingerprints(
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    walked: &[(std::path::PathBuf, Vec<u8>)],
+) -> Vec<LocalFolderCopyFingerprint> {
+    copied_local_folders(project_dir, pkg_content, walked)
+        .into_iter()
+        .map(|folder| {
+            let fingerprint = lpm_store::v2::local_source_fingerprint(&folder);
+            (folder, fingerprint)
+        })
+        .collect()
+}
+
+/// The canonical `file:` and `link:` folders the virtual-store install of
+/// `project_dir`, whose manifest is `pkg_content`, links from store copies,
+/// sorted: its own, then theirs, three levels deep as
+/// [`walk_file_link_deps`] reads them, whose manifests `walked` holds. A
+/// workspace project's folder is linked rather than copied, and its own
+/// install holds the folders it names.
+fn copied_local_folders(
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    walked: &[(std::path::PathBuf, Vec<u8>)],
+) -> Vec<std::path::PathBuf> {
+    const MAX_DEPTH: usize = 3;
+    if walked.is_empty() {
+        return Vec::new();
+    }
+    let manifests: std::collections::HashMap<&std::path::Path, &[u8]> = walked
+        .iter()
+        .map(|(folder, manifest)| (folder.as_path(), manifest.as_slice()))
+        .collect();
+    let workspace_projects = crate::commands::install::workspace_project_folders(project_dir);
+    let mut copies = Vec::with_capacity(walked.len());
+    let mut seen = std::collections::HashSet::with_capacity(walked.len());
+    let mut frontier = local_folder_dependencies(project_dir, pkg_content.as_bytes(), true);
+    for depth in 0..MAX_DEPTH {
+        let mut next = Vec::new();
+        for folder in frontier {
+            if workspace_projects.contains_key(&folder) || !seen.insert(folder.clone()) {
+                continue;
+            }
+            if depth + 1 < MAX_DEPTH {
+                let read;
+                let manifest = match manifests.get(folder.as_path()) {
+                    Some(manifest) => *manifest,
+                    None => {
+                        read = lpm_common::read_file_capped(
+                            &folder.join("package.json"),
+                            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                        )
+                        .unwrap_or_default();
+                        &read
+                    }
+                };
+                // A local folder's own devDependencies are never installed.
+                next.extend(local_folder_dependencies(&folder, manifest, false));
+            }
+            copies.push(folder);
+        }
+        frontier = next;
+    }
+    copies.sort_unstable();
+    copies
+}
+
+/// The canonical folders `manifest`, the package.json of the project at
+/// `base_dir`, names through `file:` and `link:` specifiers, in its
+/// dependency maps (`devDependencies` only with `include_dev`).
+fn local_folder_dependencies(
+    base_dir: &std::path::Path,
+    manifest: &[u8],
+    include_dev: bool,
+) -> Vec<std::path::PathBuf> {
+    let manifest = manifest.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(manifest);
+    let Ok(serde_json::Value::Object(document)) = serde_json::from_slice(manifest) else {
+        return Vec::new();
+    };
+    let mut folders = Vec::new();
+    for field in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if field == "devDependencies" && !include_dev {
+            continue;
+        }
+        let Some(dependencies) = document.get(field).and_then(|value| value.as_object()) else {
+            continue;
+        };
+        for spec in dependencies.values().filter_map(|spec| spec.as_str()) {
+            let Some(path) = spec
+                .strip_prefix("file:")
+                .or_else(|| spec.strip_prefix("link:"))
+            else {
+                continue;
+            };
+            let folder = base_dir.join(path);
+            if folder.is_dir()
+                && let Ok(folder) = folder.canonicalize()
+            {
+                folders.push(folder);
+            }
+        }
+    }
+    folders
+}
+
+/// Appends `copies` to the freshness bytes. A folder without a fingerprint
+/// gets a value no other computation repeats, so an install that copies it
+/// never counts as up to date.
+fn append_local_folder_copy_section(out: &mut Vec<u8>, copies: &[LocalFolderCopyFingerprint]) {
+    out.extend_from_slice(b"\0lpm-local-folder-copies-v1\0");
+    for (folder, fingerprint) in copies {
+        out.extend_from_slice(folder.as_os_str().as_encoded_bytes());
+        out.push(0);
+        match fingerprint {
+            Some(fingerprint) => out.extend_from_slice(fingerprint.as_bytes()),
+            None => out.extend_from_slice(unrepeatable_fingerprint().as_bytes()),
+        }
+        out.push(0);
+    }
+}
+
+fn unrepeatable_fingerprint() -> String {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "unknown-{}-{nanos}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 #[inline]
 fn append_manifest_wire_entry(out: &mut Vec<u8>, path: &std::path::Path, normalized: &[u8]) {
     out.extend_from_slice(path.to_string_lossy().as_bytes());
@@ -571,8 +739,9 @@ fn append_manifest_wire_entry(out: &mut Vec<u8>, path: &std::path::Path, normali
 pub fn collect_file_link_manifest_bytes(
     project_dir: &std::path::Path,
     pkg_content: &str,
+    store_version: lpm_store::StoreVersion,
 ) -> Vec<u8> {
-    collect_file_link_manifest_bytes_shared(project_dir, pkg_content).into_vec()
+    collect_file_link_manifest_bytes_shared(project_dir, pkg_content, store_version).into_vec()
 }
 
 fn collect_workspace_freshness_snapshot(
@@ -861,7 +1030,11 @@ pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -
 fn invalid_linker_state(project_dir: &Path, pkg_content: &str) -> InstallState {
     let lock_content =
         crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir);
-    let file_link_bytes = collect_file_link_manifest_bytes_shared(project_dir, pkg_content);
+    let file_link_bytes = collect_file_link_manifest_bytes_shared(
+        project_dir,
+        pkg_content,
+        lpm_store::StoreVersion::from_env(),
+    );
     let platform = PlatformTuple::current();
     let placeholder = compute_install_hash_v8(
         pkg_content,
@@ -884,7 +1057,11 @@ fn invalid_integrity_state(
 ) -> InstallState {
     let lock_content =
         crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir);
-    let file_link_bytes = collect_file_link_manifest_bytes_shared(project_dir, pkg_content);
+    let file_link_bytes = collect_file_link_manifest_bytes_shared(
+        project_dir,
+        pkg_content,
+        lpm_store::StoreVersion::from_env(),
+    );
     let platform = PlatformTuple::current();
     let placeholder = compute_install_hash_v8(
         pkg_content,
@@ -1042,7 +1219,8 @@ fn check_install_state_with_paths(
     // Local directory source manifests participate in freshness. Empty
     // bytes for projects without local-source deps preserve the common
     // no-local-source path.
-    let file_link_bytes = collect_file_link_manifest_bytes_shared(project_dir, pkg_content);
+    let file_link_bytes =
+        collect_file_link_manifest_bytes_shared(project_dir, pkg_content, store_version);
     let current_hash = compute_install_hash_v10(
         pkg_content,
         &lock_content,
@@ -3266,7 +3444,7 @@ mod tests {
         let hash = compute_install_hash_v6(
             pkg,
             lock,
-            &collect_file_link_manifest_bytes(p, pkg),
+            &collect_file_link_manifest_bytes(p, pkg, lpm_store::StoreVersion::from_env()),
             lpm_linker::LinkerMode::default(),
         );
         let content = format!(
@@ -3372,8 +3550,16 @@ mod tests {
         .unwrap();
         let manifest = r#"{"name":"app","dependencies":{"local":"file:./local"}}"#;
 
-        let plain = collect_file_link_manifest_bytes(dir.path(), manifest);
-        let marked = collect_file_link_manifest_bytes(dir.path(), &format!("\u{feff}{manifest}"));
+        let plain = collect_file_link_manifest_bytes(
+            dir.path(),
+            manifest,
+            lpm_store::StoreVersion::from_env(),
+        );
+        let marked = collect_file_link_manifest_bytes(
+            dir.path(),
+            &format!("\u{feff}{manifest}"),
+            lpm_store::StoreVersion::from_env(),
+        );
 
         assert!(!plain.is_empty());
         assert_eq!(marked, plain);
@@ -4524,7 +4710,8 @@ mod tests {
         // bytes buffer — preserves the v2 hash semantic (post-tag-bump).
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"dependencies":{"lodash":"^4.0.0"}}"#;
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         assert!(bytes.is_empty());
     }
 
@@ -4535,7 +4722,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let _ = make_dir_dep(dir.path(), "local-dep", "1.0.0");
         let pkg = r#"{"dependencies":{"local-dep":"file:./local-dep"}}"#;
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         assert!(!bytes.is_empty());
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.contains("local-dep"));
@@ -4549,7 +4737,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let _ = make_dir_dep(dir.path(), "linked", "0.5.0");
         let pkg = r#"{"dependencies":{"linked":"link:./linked"}}"#;
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.contains("linked"));
         assert!(s.contains("0.5.0"));
@@ -4563,7 +4752,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("foo.tgz"), b"fake tarball bytes").unwrap();
         let pkg = r#"{"dependencies":{"foo":"file:./foo.tgz"}}"#;
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         assert!(bytes.is_empty(), "file: tarball must not contribute to F7a");
     }
 
@@ -4581,7 +4771,8 @@ mod tests {
         )
         .unwrap();
         let pkg = r#"{"dependencies":{"B":"file:./B"}}"#;
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.contains("\"name\":\"B\""), "B's manifest must appear");
         assert!(s.contains("\"name\":\"C\""), "C's manifest must appear");
@@ -4608,7 +4799,8 @@ mod tests {
         // If cycle-detect is broken, this hangs forever or stack-
         // overflows. Test passes if it returns within a reasonable
         // time budget (test harness's ~60s default).
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         let s = String::from_utf8_lossy(&bytes);
         // Both A and B appear exactly once.
         assert_eq!(s.matches("\"name\":\"A\"").count(), 1);
@@ -4645,7 +4837,8 @@ mod tests {
         )
         .unwrap();
         let pkg = r#"{"dependencies":{"A":"file:./A"}}"#;
-        let bytes = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.contains("\"name\":\"A\""));
         assert!(s.contains("\"name\":\"B\""));
@@ -4666,8 +4859,10 @@ mod tests {
         let _ = make_dir_dep(dir.path(), "beta", "1.0.0");
         let pkg = r#"{"dependencies":{"alpha":"file:./alpha","beta":"file:./beta"}}"#;
 
-        let b1 = collect_file_link_manifest_bytes(dir.path(), pkg);
-        let b2 = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let b1 =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
+        let b2 =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         assert_eq!(b1, b2, "F7a output must be deterministic");
         assert!(!b1.is_empty());
     }
@@ -4681,7 +4876,8 @@ mod tests {
         let local = make_dir_dep(dir.path(), "local", "1.0.0");
         let pkg = r#"{"dependencies":{"local":"file:./local"}}"#;
 
-        let bytes_before = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes_before =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         let hash_before = compute_install_hash_v3(pkg, "lock", &bytes_before);
 
         // Edit the source's package.json (bump version, add a dep, etc.).
@@ -4691,7 +4887,8 @@ mod tests {
         )
         .unwrap();
 
-        let bytes_after = collect_file_link_manifest_bytes(dir.path(), pkg);
+        let bytes_after =
+            collect_file_link_manifest_bytes(dir.path(), pkg, lpm_store::StoreVersion::from_env());
         let hash_after = compute_install_hash_v3(pkg, "lock", &bytes_after);
 
         assert_ne!(
@@ -4715,7 +4912,7 @@ mod tests {
 
         // Compute and write the v3 hash AS THE INSTALL PIPELINE
         // WOULD (with file/link bytes folded in).
-        let bytes = collect_file_link_manifest_bytes(p, pkg);
+        let bytes = collect_file_link_manifest_bytes(p, pkg, lpm_store::StoreVersion::from_env());
         let initial_hash = compute_install_hash_v3(pkg, &lock, &bytes);
         write_install_hash(p, &initial_hash, lpm_linker::LinkerMode::Isolated).unwrap();
         let _home = scoped_home_for(p);
@@ -4770,7 +4967,11 @@ mod tests {
         )
         .unwrap();
 
-        let bytes_initial = collect_file_link_manifest_bytes(dir.path(), root_pkg);
+        let bytes_initial = collect_file_link_manifest_bytes(
+            dir.path(),
+            root_pkg,
+            lpm_store::StoreVersion::from_env(),
+        );
         assert!(
             !bytes_initial.is_empty(),
             "round-6 fix: workspace member manifests must contribute to the install-hash buffer \
@@ -4796,12 +4997,111 @@ mod tests {
             r#"{"name":"foo","version":"1.0.0","dependencies":{"bar":"workspace:*"}}"#,
         )
         .unwrap();
-        let bytes_after = collect_file_link_manifest_bytes(dir.path(), root_pkg);
+        let bytes_after = collect_file_link_manifest_bytes(
+            dir.path(),
+            root_pkg,
+            lpm_store::StoreVersion::from_env(),
+        );
         assert_ne!(
             bytes_initial, bytes_after,
             "round-6 fix: editing a workspace member's package.json must change the manifest \
              buffer so the install-hash invalidates",
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn editing_a_copied_folders_files_changes_freshness_only_under_a_virtual_store() {
+        let dir = TempDir::new().unwrap();
+        let local = make_dir_dep(dir.path(), "local", "1.0.0");
+        fs::create_dir_all(local.join("lib")).unwrap();
+        fs::write(local.join("lib/index.js"), "one").unwrap();
+        let pkg = r#"{"dependencies":{"local":"file:./local"}}"#;
+        let collect =
+            |store_version| collect_file_link_manifest_bytes(dir.path(), pkg, store_version);
+
+        let (v1_before, v2_before, v3_before) = (
+            collect(lpm_store::StoreVersion::V1),
+            collect(lpm_store::StoreVersion::V2),
+            collect(lpm_store::StoreVersion::V3),
+        );
+        assert_eq!(collect(lpm_store::StoreVersion::V2), v2_before);
+        fs::write(local.join("lib/index.js"), "two!").unwrap();
+
+        assert_eq!(collect(lpm_store::StoreVersion::V1), v1_before);
+        assert_ne!(collect(lpm_store::StoreVersion::V2), v2_before);
+        assert_ne!(collect(lpm_store::StoreVersion::V3), v3_before);
+    }
+
+    #[test]
+    fn copied_local_folders_follow_a_folders_dependencies_but_not_its_dev_dependencies() {
+        let dir = TempDir::new().unwrap();
+        let a = make_dir_dep(dir.path(), "a", "1.0.0");
+        let _ = make_dir_dep(dir.path(), "b", "1.0.0");
+        let _ = make_dir_dep(dir.path(), "c", "1.0.0");
+        let _ = make_dir_dep(dir.path(), "d", "1.0.0");
+        fs::write(
+            a.join("package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"b":"link:../b"},"devDependencies":{"c":"file:../c"}}"#,
+        )
+        .unwrap();
+        let pkg = r#"{"dependencies":{"a":"file:./a"},"devDependencies":{"d":"file:./d"}}"#;
+        let mut walked = Vec::new();
+        walk_file_link_deps(
+            dir.path(),
+            pkg,
+            0,
+            3,
+            &mut std::collections::HashSet::new(),
+            &mut walked,
+        );
+
+        let canonical = |name: &str| dir.path().join(name).canonicalize().unwrap();
+        assert_eq!(
+            copied_local_folders(dir.path(), pkg, &walked),
+            vec![canonical("a"), canonical("b"), canonical("d")]
+        );
+    }
+
+    #[test]
+    fn copied_local_folders_leave_out_workspace_members_and_the_folders_they_name() {
+        let dir = TempDir::new().unwrap();
+        let root_pkg = r#"{"name":"root","workspaces":["packages/*"],"dependencies":{"foo":"file:./packages/foo","own":"file:./vendor/own"}}"#;
+        fs::write(dir.path().join("package.json"), root_pkg).unwrap();
+        fs::create_dir_all(dir.path().join("packages/foo")).unwrap();
+        fs::write(
+            dir.path().join("packages/foo/package.json"),
+            r#"{"name":"foo","version":"1.0.0","dependencies":{"theirs":"file:../../vendor/theirs"}}"#,
+        )
+        .unwrap();
+        let vendor = dir.path().join("vendor");
+        fs::create_dir_all(&vendor).unwrap();
+        let _ = make_dir_dep(&vendor, "own", "1.0.0");
+        let _ = make_dir_dep(&vendor, "theirs", "1.0.0");
+        let mut walked = Vec::new();
+        walk_file_link_deps(
+            dir.path(),
+            root_pkg,
+            0,
+            3,
+            &mut std::collections::HashSet::new(),
+            &mut walked,
+        );
+
+        assert_eq!(
+            copied_local_folders(dir.path(), root_pkg, &walked),
+            vec![vendor.join("own").canonicalize().unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_copied_folder_without_a_fingerprint_never_repeats_its_freshness_bytes() {
+        let copies = vec![(std::path::PathBuf::from("/folder"), None)];
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        append_local_folder_copy_section(&mut first, &copies);
+        append_local_folder_copy_section(&mut second, &copies);
+        assert_ne!(first, second);
     }
 
     /// Round-6: when a member is ALSO referenced via `file:` from the
@@ -4820,7 +5120,11 @@ mod tests {
         )
         .unwrap();
 
-        let bytes = collect_file_link_manifest_bytes(dir.path(), root_pkg);
+        let bytes = collect_file_link_manifest_bytes(
+            dir.path(),
+            root_pkg,
+            lpm_store::StoreVersion::from_env(),
+        );
         let s = String::from_utf8_lossy(&bytes).to_string();
         // Foo must appear ONCE — once as file:, then deduped on the
         // workspace pass.
@@ -5227,8 +5531,10 @@ mod tests {
         )
         .unwrap();
 
-        let uncached_a = collect_file_link_manifest_bytes(&member_a, pkg_a);
-        let uncached_b = collect_file_link_manifest_bytes(&member_b, pkg_b);
+        let uncached_a =
+            collect_file_link_manifest_bytes(&member_a, pkg_a, lpm_store::StoreVersion::from_env());
+        let uncached_b =
+            collect_file_link_manifest_bytes(&member_b, pkg_b, lpm_store::StoreVersion::from_env());
 
         let workspace =
             std::sync::Arc::new(lpm_workspace::discover_workspace(root).unwrap().unwrap());
@@ -5237,14 +5543,22 @@ mod tests {
         );
 
         crate::workspace_discovery_cache::scope(workspace, None, freshness_cache, async {
-            let shared_a = collect_file_link_manifest_bytes_shared(&member_a, pkg_a);
+            let shared_a = collect_file_link_manifest_bytes_shared(
+                &member_a,
+                pkg_a,
+                lpm_store::StoreVersion::from_env(),
+            );
             assert!(
                 matches!(shared_a, FileLinkManifestBytes::Shared(_)),
                 "member without file:/link: specs must borrow the cached workspace snapshot"
             );
             assert_eq!(shared_a.as_ref(), uncached_a.as_slice());
 
-            let shared_b = collect_file_link_manifest_bytes_shared(&member_b, pkg_b);
+            let shared_b = collect_file_link_manifest_bytes_shared(
+                &member_b,
+                pkg_b,
+                lpm_store::StoreVersion::from_env(),
+            );
             assert_eq!(shared_b.as_ref(), uncached_b.as_slice());
         })
         .await;

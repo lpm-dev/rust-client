@@ -94,6 +94,36 @@ pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
     )
 }
 
+/// Refreshes the store object of every target linked from a copy of a local
+/// folder from the folder's files as they are now, sharing each population
+/// with the other targets of a recursive install. Returns how many
+/// populations this install performed.
+pub(super) async fn populate_local_folder_objects(
+    link_targets: &[LinkTarget],
+    store_v2: &Arc<lpm_store::v2::Store>,
+) -> Result<u64, LpmError> {
+    let coordinator = super::workspace_materialization::current();
+    let mut performed = 0u64;
+    for target in link_targets.iter().filter(|target| {
+        matches!(
+            target.materialization,
+            lpm_linker::Materialization::DirectorySource
+        )
+    }) {
+        let sri = local_source_sri_for_target(target);
+        if let Some(coordinator) = coordinator.as_ref() {
+            let population = coordinator
+                .populate_local_source(target.store_path.clone(), sri, Arc::clone(store_v2))
+                .await?;
+            performed += u64::from(population.performed);
+        } else {
+            store_v2.populate_object_from_local_source(&target.store_path, &sri)?;
+            performed += 1;
+        }
+    }
+    Ok(performed)
+}
+
 const LOCAL_SOURCE_DOMAIN: &str = "lpm-v2-local-source";
 const LINKED_DIRECTORY_DOMAIN: &str = "lpm-v2-linked-directory";
 
@@ -758,11 +788,16 @@ pub(super) async fn run_link_and_finish(
 
     let link_start = Instant::now();
     let mut link_result = if store_version.uses_virtual_store() {
-        let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
-            lpm_root,
-            store_version,
-            object_integrity_policy,
+        let store_v2 = Arc::new(
+            lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+                lpm_root,
+                store_version,
+                object_integrity_policy,
+            ),
         );
+        // A replay links copies of local folders as the folders are now,
+        // and makes a copy no earlier install left in the store.
+        populate_local_folder_objects(&link_targets, &store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
         lpm_linker::v2::link_packages_v2(
             project_dir,

@@ -56,6 +56,20 @@ pub(crate) fn write_local_source_fingerprint(
     })
 }
 
+/// A stat-only fingerprint of the files a store copy of the folder at
+/// `source_root` holds: the entries [`super::Store::populate_object_from_local_source`]
+/// copies, each by name, kind, identity, size, mode and timestamps. Editing,
+/// adding, removing or renaming any of them changes it; reading them doesn't.
+///
+/// `None` when this platform can't fingerprint a folder this way or the walk
+/// fails. Callers treat that as a folder that may have changed.
+pub fn local_source_fingerprint(source_root: &Path) -> Option<String> {
+    compute_local_source_fingerprint(source_root)
+        .ok()
+        .flatten()
+        .map(|fingerprint| fingerprint.0)
+}
+
 #[cfg(unix)]
 pub(crate) fn compute_local_source_fingerprint(
     source_root: &Path,
@@ -858,7 +872,7 @@ fn materialize_local_source_file(src: &Path, dst: &Path) -> Result<(), LpmError>
 
 #[cfg(test)]
 mod tests {
-    use super::is_excluded_local_source_entry;
+    use super::{is_excluded_local_source_entry, local_source_fingerprint};
     use std::ffi::OsStr;
 
     #[test]
@@ -866,5 +880,57 @@ mod tests {
         assert!(is_excluded_local_source_entry(OsStr::new(
             ".lpm-0123456789abcdef"
         )));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn folder_with_files() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"a"}"#).unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("lib/index.js"), "one").unwrap();
+        dir
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn local_source_fingerprint_is_stable_while_the_folder_is_unchanged() {
+        let dir = folder_with_files();
+        let first = local_source_fingerprint(dir.path()).expect("fingerprint");
+        let _ = std::fs::read(dir.path().join("lib/index.js")).unwrap();
+        assert_eq!(local_source_fingerprint(dir.path()), Some(first));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn local_source_fingerprint_changes_when_a_nested_file_is_edited_added_or_removed() {
+        let dir = folder_with_files();
+        let initial = local_source_fingerprint(dir.path()).unwrap();
+        std::fs::write(dir.path().join("lib/index.js"), "two!").unwrap();
+        let edited = local_source_fingerprint(dir.path()).unwrap();
+        assert_ne!(edited, initial);
+        std::fs::write(dir.path().join("lib/extra.js"), "").unwrap();
+        let added = local_source_fingerprint(dir.path()).unwrap();
+        assert_ne!(added, edited);
+        std::fs::remove_file(dir.path().join("lib/extra.js")).unwrap();
+        assert_ne!(local_source_fingerprint(dir.path()).unwrap(), added);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn local_source_fingerprint_ignores_what_a_store_copy_leaves_out() {
+        let dir = folder_with_files();
+        let initial = local_source_fingerprint(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/dep")).unwrap();
+        std::fs::write(dir.path().join("node_modules/dep/index.js"), "").unwrap();
+        std::fs::create_dir(dir.path().join(".lpm")).unwrap();
+        std::fs::write(dir.path().join(".lpm/install-hash"), "").unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "").unwrap();
+        assert_eq!(local_source_fingerprint(dir.path()), Some(initial));
+    }
+
+    #[test]
+    fn local_source_fingerprint_of_a_missing_folder_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(local_source_fingerprint(&dir.path().join("missing")), None);
     }
 }
