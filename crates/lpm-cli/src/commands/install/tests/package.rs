@@ -572,26 +572,99 @@ fn store_path_or_err_returns_typed_error_for_tarball_without_sri() {
     );
 }
 
+fn local_folder_package(source: &str) -> InstallPackage {
+    let mut pkg = install_package_for_tarball("ignored", None);
+    pkg.source = source.to_string();
+    pkg.name = "local-lib".to_string();
+    pkg.version = "1.0.0".to_string();
+    pkg.tarball_url = None;
+    pkg
+}
+
 #[test]
 fn store_path_or_err_reports_a_vanished_directory_source_as_a_dependency_source_error() {
     let dir = tempfile::tempdir().unwrap();
     let store = PackageStore::at(dir.path());
-    for source in ["directory+../vanished", "link+../vanished"] {
-        let mut pkg = install_package_for_tarball("ignored", None);
-        pkg.source = source.to_string();
-        pkg.name = "local-lib".to_string();
-        pkg.version = "1.0.0".to_string();
-        pkg.tarball_url = None;
+    let pkg = local_folder_package("directory+../vanished");
 
-        let err = pkg
-            .store_path_or_err(&store, dir.path(), None)
-            .expect_err("a missing source directory can't be linked");
+    let err = pkg
+        .store_path_or_err(&store, dir.path(), None)
+        .expect_err("a missing source directory can't be copied");
 
-        assert_eq!(err.error_code(), "dependency_source", "{source}: {err}");
-        let msg = err.to_string();
-        assert!(msg.contains("../vanished"), "{source}: {msg}");
-        assert!(!msg.contains("invariant"), "{source}: {msg}");
-    }
+    assert_eq!(err.error_code(), "dependency_source", "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("../vanished"), "{msg}");
+    assert!(!msg.contains("invariant"), "{msg}");
+}
+
+#[test]
+fn a_missing_link_folder_is_linked_where_it_will_be_and_counts_as_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(dir.path());
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let pkg = local_folder_package("link+../vendor/./later/../tool");
+
+    let path = pkg
+        .store_path_or_err(&store, &project, None)
+        .expect("a `link:` folder is linked before it exists");
+
+    assert_eq!(path, dir.path().canonicalize().unwrap().join("vendor/tool"));
+    assert!(pkg.store_has_source_aware(&store, &project));
+    assert!(
+        !local_folder_package("directory+../vendor/tool").store_has_source_aware(&store, &project)
+    );
+}
+
+#[test]
+fn link_folder_path_is_canonical_once_the_folder_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.path().join("real")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("alias")).unwrap();
+
+    assert_eq!(
+        link_folder_path(&dir.path().join("real")),
+        canonical.join("real")
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        link_folder_path(&dir.path().join("alias/missing/../tool")),
+        canonical.join("real/tool"),
+        "the existing part resolves its links; the missing rest is joined as written"
+    );
+    assert_eq!(
+        link_folder_path(&dir.path().join("gone/deeper")),
+        canonical.join("gone/deeper")
+    );
+}
+
+#[test]
+fn only_a_link_folder_is_linked_itself_under_the_virtual_store() {
+    let link = local_folder_package("link+../tool");
+    let copy = local_folder_package("directory+../tool");
+
+    assert!(link.is_link_source());
+    assert!(!copy.is_link_source());
+    assert_eq!(
+        link.link_materialization(false, true),
+        lpm_linker::Materialization::LinkedDirectory
+    );
+    assert_eq!(
+        link.link_materialization(false, false),
+        lpm_linker::Materialization::DirectorySource,
+        "store v1 links the folder's files"
+    );
+    assert_eq!(
+        copy.link_materialization(false, true),
+        lpm_linker::Materialization::DirectorySource
+    );
+    assert_eq!(
+        copy.link_materialization(true, true),
+        lpm_linker::Materialization::LinkedDirectory,
+        "a workspace member reached from the graph is linked too"
+    );
 }
 
 #[test]

@@ -466,19 +466,16 @@ impl InstallPackage {
                 .integrity
                 .as_deref()
                 .is_some_and(|sri| store.has_tarball(sri)),
-            Ok(lpm_lockfile::Source::Directory { path })
-            | Ok(lpm_lockfile::Source::Link { path }) => {
-                // () — directory and link deps live
-                // OUTSIDE the global store. "Has it" means: the source
-                // path resolves to a directory containing a
-                // `package.json` at install time. If the source dir was
-                // moved or deleted between resolve and link, this
-                // returns false so the install pipeline surfaces a
-                // clear error rather than linking against a dangling
-                // path.
+            Ok(lpm_lockfile::Source::Directory { path }) => {
+                // A `file:` folder is copied from where it lives, so "has it"
+                // means the folder still holds a `package.json`; one moved or
+                // deleted between resolve and link fails the install with a
+                // clear error instead.
                 let abs = project_dir.join(&path);
                 abs.is_dir() && abs.join("package.json").is_file()
             }
+            // A `link:` folder is linked as it is, even before it exists.
+            Ok(lpm_lockfile::Source::Link { .. }) => true,
             // A registry coordinate names no bytes: a different registry route
             // or a republished version can put another archive under it.
             Ok(lpm_lockfile::Source::Registry { .. }) => {
@@ -573,21 +570,24 @@ impl InstallPackage {
                 .and_then(|sri| store.tarball_store_path(sri).ok()),
             Ok(lpm_lockfile::Source::Directory { path })
             | Ok(lpm_lockfile::Source::Link { path }) => {
-                // () — directory + link deps live
-                // OUTSIDE the global store. The "store path" is the
-                // canonicalized source directory; the linker
-                // materializes per-file symlinks pointing at it.
+                // The "store path" of a local folder is the canonical folder
+                // itself, which the linker copies or links (see
+                // `link_materialization`).
                 //
                 // Canonicalize to make the path stable across symlink
                 // chains in the source tree (e.g., a workspace symlink
-                // pointing into a sibling project). Returns None on a
-                // missing/unreadable path — same posture as the
-                // tarball arm with no SRI: the typed-error variant
-                // `store_path_or_err` surfaces a clear message, the
-                // `Option`-returning variant signals "not yet
-                // available" to the offline gate.
+                // pointing into a sibling project). A missing `file:`
+                // folder returns None — same posture as the tarball arm
+                // with no SRI: the typed-error variant `store_path_or_err`
+                // surfaces a clear message, the `Option`-returning variant
+                // signals "not yet available" to the offline gate. A
+                // missing `link:` folder is linked where it will be.
                 let abs = project_dir.join(&path);
-                let canonical = abs.canonicalize().ok()?;
+                let canonical = if self.is_link_source() {
+                    link_folder_path(&abs)
+                } else {
+                    abs.canonicalize().ok()?
+                };
                 if let Ok(project_canonical) =
                     crate::workspace_discovery_cache::canonicalize_cached(project_dir)
                     && !canonical.starts_with(&project_canonical)
@@ -711,6 +711,13 @@ impl InstallPackage {
         linked_member_dirs.contains(&dir).then_some(dir)
     }
 
+    /// Whether this package is a `link:` folder, read without parsing the
+    /// whole source.
+    #[inline]
+    pub(super) fn is_link_source(&self) -> bool {
+        self.source.starts_with("link+")
+    }
+
     /// The path of this package's local folder source (`file:` or `link:`),
     /// read without parsing the whole source.
     #[inline]
@@ -722,16 +729,18 @@ impl InstallPackage {
     }
 
     /// The materialization of this package for a linker over the virtual
-    /// store when `virtual_store`: a workspace member reached from the graph
-    /// (`linked_member`, see [`Self::linked_member_dir`]) is a
-    /// [`lpm_linker::Materialization::LinkedDirectory`] there, and
-    /// everything else keeps [`Self::materialization_for_source`].
+    /// store when `virtual_store`: a `link:` folder and a workspace member
+    /// reached from the graph (`linked_member`, see
+    /// [`Self::linked_member_dir`]) are each a
+    /// [`lpm_linker::Materialization::LinkedDirectory`] there, a live link
+    /// to the folder, and everything else keeps
+    /// [`Self::materialization_for_source`].
     pub(super) fn link_materialization(
         &self,
         linked_member: bool,
         virtual_store: bool,
     ) -> lpm_linker::Materialization {
-        if virtual_store && linked_member {
+        if virtual_store && (linked_member || self.is_link_source()) {
             lpm_linker::Materialization::LinkedDirectory
         } else {
             self.materialization_for_source()
@@ -745,10 +754,11 @@ impl InstallPackage {
     /// `Source::Directory` (`file:` dir) and `Source::Link` (`link:`).
     /// The v1 isolated linker walks the source realpath and creates
     /// per-file absolute symlinks under the wrapper, so edits to the
-    /// source are visible without re-running `lpm install`. The v2 and
-    /// v3 store linkers ignore it: they link a store copy of the
-    /// folder, refreshed from the folder's files whenever the install
-    /// pipeline links it.
+    /// source's files are visible without re-running `lpm install`. The
+    /// v2 and v3 store linkers link a store copy of a `file:` folder,
+    /// refreshed from the folder's files whenever the install pipeline
+    /// links it; a `link:` folder is linked itself there (see
+    /// [`Self::link_materialization`]).
     ///
     /// Returns [`lpm_linker::Materialization::CasBacked`] (the
     /// default) for every CAS-backed source — Registry, Tarball
@@ -769,4 +779,22 @@ impl InstallPackage {
             _ => lpm_linker::Materialization::CasBacked,
         }
     }
+}
+
+/// Where the `link:` folder at `path` is: its canonical path, or, for a
+/// folder that doesn't exist (yet), the canonical path of its nearest
+/// existing parent joined with the rest of `path`.
+pub(super) fn link_folder_path(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        let Ok(canonical) = ancestor.canonicalize() else {
+            continue;
+        };
+        return match path.strip_prefix(ancestor) {
+            Ok(rest) if !rest.as_os_str().is_empty() => {
+                lpm_common::lexically_clean(&canonical.join(rest))
+            }
+            _ => canonical,
+        };
+    }
+    lpm_common::lexically_clean(path)
 }

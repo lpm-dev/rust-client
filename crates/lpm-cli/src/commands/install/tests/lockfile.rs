@@ -4163,3 +4163,141 @@ fn rows_of_members_an_install_links_are_not_checked_as_copies() {
             .is_empty()
     );
 }
+
+fn locked_link_package(
+    name: &str,
+    version: &str,
+    path: &str,
+    fingerprint: Option<String>,
+) -> lpm_lockfile::LockedPackage {
+    let mut package = locked_directory_package(name, version, path);
+    package.source = Some(format!("link+{path}"));
+    package.manifest_fingerprint = fingerprint;
+    package
+}
+
+#[test]
+fn replay_accepts_a_link_row_by_its_linked_identity_and_a_folder_that_does_not_exist_yet() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("vendor/tool");
+    std::fs::create_dir_all(&tool).expect("create tool");
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "dep": "^1.0.0" } }"#,
+    )
+    .expect("write tool manifest");
+    let linked = read_linked_manifest_semantics(&tool).unwrap().unwrap();
+    let full = read_local_manifest_semantics(&tool).unwrap();
+    let deps = HashMap::from([
+        ("tool".to_string(), "link:./vendor/tool".to_string()),
+        ("later".to_string(), "link:./vendor/later".to_string()),
+    ]);
+    let allowed = |package: &lpm_lockfile::LockedPackage| {
+        online_local_source_is_allowed(package, directory.path(), &deps, None)
+    };
+
+    assert!(allowed(&locked_link_package(
+        "tool",
+        "1.0.0",
+        "vendor/tool",
+        Some(linked.fingerprint.clone())
+    )));
+    assert!(
+        allowed(&locked_link_package(
+            "tool",
+            "1.0.0",
+            "vendor/tool",
+            Some(full.fingerprint)
+        )),
+        "an older CLI's row is replayed, and the install reports it as a copy"
+    );
+    assert!(!allowed(&locked_link_package(
+        "tool",
+        "2.0.0",
+        "vendor/tool",
+        Some(linked.fingerprint.clone())
+    )));
+    assert!(
+        !allowed(&locked_link_package(
+            "tool",
+            "1.0.0",
+            "vendor/elsewhere",
+            Some(linked.fingerprint)
+        )),
+        "a link the project doesn't declare is no row of its"
+    );
+    assert!(
+        allowed(&locked_link_package(
+            "later",
+            UNNAMED_LINK_VERSION,
+            "vendor/later",
+            Some(unnamed_link_fingerprint())
+        )),
+        "a declared folder that doesn't exist yet is linked as it is"
+    );
+}
+
+fn link_install_package_for(path: &str, fingerprint: Option<String>) -> InstallPackage {
+    let mut package = fake_pkg("tool", "1.0.0", true);
+    package.source = format!("link+{path}");
+    package.root_link_names = Some(vec!["tool".to_string()]);
+    package.manifest_fingerprint = fingerprint;
+    package
+}
+
+#[test]
+fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("tool");
+    std::fs::create_dir_all(&tool).expect("create tool");
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "dep": "^1.0.0" } }"#,
+    )
+    .expect("write tool manifest");
+    let linked = read_linked_manifest_semantics(&tool).unwrap().unwrap();
+    let full = read_local_manifest_semantics(&tool).unwrap();
+    let no_members = HashSet::new();
+
+    let mut current = vec![link_install_package_for(
+        "tool",
+        Some(linked.fingerprint.clone()),
+    )];
+    let copies = leave_linked_members_bare(&mut current, directory.path(), &no_members);
+    assert!(copies.is_empty(), "{copies:?}");
+
+    let mut dep = fake_pkg("dep", "1.0.0", false);
+    dep.instance_id = Some(lpm_common::PackageInstanceId::derive(
+        "dep",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/dep",
+    ));
+    let mut with_edges = link_install_package_for("tool", Some(full.fingerprint.clone()));
+    with_edges.dependencies = vec![("dep".to_string(), "1.0.0".to_string())];
+    with_edges
+        .dependency_targets
+        .insert("dep".to_string(), dep.instance_id.unwrap());
+    let mut older = vec![with_edges, dep];
+    let copies = leave_linked_members_bare(&mut older, directory.path(), &no_members);
+    assert_eq!(copies.links, ["tool"]);
+    assert!(copies.members.is_empty());
+    assert_eq!(
+        older.len(),
+        1,
+        "what only the copy's edges reached is dropped"
+    );
+    assert!(older[0].dependencies.is_empty() && older[0].dependency_targets.is_empty());
+    assert_eq!(
+        older[0].manifest_fingerprint.as_deref(),
+        Some(linked.fingerprint.as_str())
+    );
+
+    let mut full_without_edges = vec![link_install_package_for("tool", Some(full.fingerprint))];
+    let copies = leave_linked_members_bare(&mut full_without_edges, directory.path(), &no_members);
+    assert_eq!(
+        copies.links,
+        ["tool"],
+        "a row recording the folder's dependencies is a copy's, edges or not"
+    );
+}

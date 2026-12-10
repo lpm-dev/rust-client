@@ -2529,10 +2529,9 @@ async fn pre_resolve_rejects_link_with_missing_path() {
 }
 
 #[tokio::test]
-async fn pre_resolve_rejects_link_without_package_json() {
-    // link: directory must contain package.json (read for name/
-    // version). Missing manifest → typed error, NOT a downstream
-    // panic.
+async fn pre_resolve_links_a_link_folder_without_package_json_under_its_dependency_name() {
+    // pnpm links a folder that holds no manifest, named by the dependency
+    // at 0.0.0.
     let store_root = tempfile::tempdir().unwrap();
     let store = PackageStore::at(store_root.path());
     let client = Arc::new(RegistryClient::new());
@@ -2542,8 +2541,8 @@ async fn pre_resolve_rejects_link_without_package_json() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("README.md"), b"no manifest").unwrap();
 
-    let mut deps = HashMap::from([("broken".to_string(), "link:./no-manifest".to_string())]);
-    let err = pre_resolve_non_registry_deps(
+    let mut deps = HashMap::from([("unnamed".to_string(), "link:./no-manifest".to_string())]);
+    let result = pre_resolve_non_registry_deps(
         &client,
         &store,
         project_dir.path(),
@@ -2553,12 +2552,214 @@ async fn pre_resolve_rejects_link_without_package_json() {
         &[],
     )
     .await
-    .expect_err("link: target without package.json must error");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("package.json") || msg.contains("read"),
-        "got: {msg}",
+    .expect("a link: folder without package.json is linked as it is");
+
+    assert!(deps.is_empty());
+    let [package] = result.install_pkgs.as_slice() else {
+        panic!("one package: {:?}", result.install_pkgs);
+    };
+    assert_eq!(package.name, "unnamed");
+    assert_eq!(package.version, UNNAMED_LINK_VERSION);
+    assert_eq!(package.source, "link+./no-manifest");
+    assert_eq!(
+        package.manifest_fingerprint.as_deref(),
+        Some(unnamed_link_fingerprint().as_str())
     );
+    assert!(package.dependencies.is_empty());
+}
+
+#[tokio::test]
+async fn pre_resolve_reads_a_link_folder_for_its_identity_and_leaves_its_dependencies_to_it() {
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let client = Arc::new(RegistryClient::new());
+    let project_dir = tempfile::tempdir().unwrap();
+    let tool = project_dir.path().join("tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    // A tarball URL dependency is no spec a consumer's graph can hold, so
+    // reading it would fail the install: the folder's own install owns it.
+    std::fs::write(
+        tool.join("package.json"),
+        br#"{
+          "name": "tool",
+          "version": "1.2.3",
+          "dependencies": { "tool-dep": "^1.0.0", "remote": "https://example.com/remote.tgz" },
+          "peerDependencies": { "tool-peer": "^2.0.0" }
+        }"#,
+    )
+    .unwrap();
+    assert!(read_local_manifest_semantics(&tool).is_err());
+
+    let mut deps = HashMap::from([("tool".to_string(), "link:./tool".to_string())]);
+    let result = pre_resolve_non_registry_deps(
+        &client,
+        &store,
+        project_dir.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+    )
+    .await
+    .expect("a link: folder's own dependencies don't concern the consumer");
+
+    assert!(
+        deps.is_empty(),
+        "nothing of the folder's reaches the resolver: {deps:?}"
+    );
+    assert!(result.source_deps.is_empty());
+    let [package] = result.install_pkgs.as_slice() else {
+        panic!("one package: {:?}", result.install_pkgs);
+    };
+    assert_eq!(
+        (package.name.as_str(), package.version.as_str()),
+        ("tool", "1.2.3")
+    );
+    let linked = read_linked_manifest_semantics(&tool)
+        .unwrap()
+        .expect("the folder has a manifest");
+    assert_eq!(
+        package.manifest_fingerprint.as_deref(),
+        Some(linked.fingerprint.as_str())
+    );
+}
+
+#[test]
+fn a_linked_manifest_carries_the_linked_fingerprint_and_is_absent_without_package_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("tool");
+    assert_eq!(read_linked_manifest_semantics(&folder).unwrap(), None);
+    std::fs::create_dir_all(&folder).unwrap();
+    assert_eq!(read_linked_manifest_semantics(&folder).unwrap(), None);
+
+    std::fs::write(
+        folder.join("package.json"),
+        br#"{ "name": "tool", "version": "1.0.0", "bin": { "tool": "cli.js" }, "dependencies": { "dep": "^1.0.0" } }"#,
+    )
+    .unwrap();
+    let linked = read_linked_manifest_semantics(&folder).unwrap().unwrap();
+    let full = read_local_manifest_semantics(&folder).unwrap();
+    assert_eq!(linked.fingerprint, full.linked_fingerprint);
+    assert_ne!(linked.fingerprint, full.fingerprint);
+    assert_ne!(linked.fingerprint, unnamed_link_fingerprint());
+
+    std::fs::write(folder.join("package.json"), b"{ not json").unwrap();
+    assert!(
+        read_linked_manifest_semantics(&folder).is_err(),
+        "a broken manifest is an error, not an absent one"
+    );
+}
+
+#[tokio::test]
+async fn a_copied_folders_link_dependency_is_a_bare_package_whose_folder_is_not_walked() {
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let client = Arc::new(RegistryClient::new());
+    let project_dir = tempfile::tempdir().unwrap();
+    for (dir, manifest) in [
+        (
+            "parent",
+            r#"{ "name": "parent", "version": "1.0.0", "dependencies": { "child": "link:../child", "later": "link:../later" } }"#,
+        ),
+        (
+            "child",
+            r#"{ "name": "child", "version": "2.0.0", "dependencies": { "child-dep": "^1.0.0", "grandchild": "file:../grandchild" } }"#,
+        ),
+        (
+            "grandchild",
+            r#"{ "name": "grandchild", "version": "1.0.0" }"#,
+        ),
+    ] {
+        let folder = project_dir.path().join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("package.json"), manifest).unwrap();
+    }
+
+    let mut deps = HashMap::from([("parent".to_string(), "file:./parent".to_string())]);
+    let result = pre_resolve_non_registry_deps(
+        &client,
+        &store,
+        project_dir.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+    )
+    .await
+    .expect("pre-resolve a copied folder with a link: dependency");
+
+    assert!(
+        deps.is_empty(),
+        "the link's own dependencies reach no resolver: {deps:?}"
+    );
+    let sources: Vec<&str> = result
+        .install_pkgs
+        .iter()
+        .map(|package| package.source.as_str())
+        .collect();
+    assert_eq!(
+        sources,
+        ["directory+./parent", "link+child"],
+        "the link is a package of its own, its `file:` dependency isn't, and store v1 \
+         skips a link: folder that doesn't exist"
+    );
+    let child = &result.install_pkgs[1];
+    assert!(child.dependencies.is_empty() && !child.is_direct);
+    assert_eq!(child.root_link_names.as_deref(), Some(&[][..]));
+    assert!(!result.source_deps.contains_key("link+child"));
+    let edge = result.source_deps["directory+./parent"]
+        .iter()
+        .find(|spec| spec.local_name == "child")
+        .unwrap();
+    assert_eq!(edge.target_source.as_deref(), Some("link+child"));
+}
+
+#[tokio::test]
+async fn a_link_and_a_copy_of_one_folder_are_separate_packages() {
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let client = Arc::new(RegistryClient::new());
+    let project_dir = tempfile::tempdir().unwrap();
+    for (dir, manifest) in [
+        ("tool", r#"{ "name": "tool", "version": "1.0.0" }"#),
+        (
+            "wrapper",
+            r#"{ "name": "wrapper", "version": "1.0.0", "dependencies": { "tool": "file:../tool" } }"#,
+        ),
+    ] {
+        let folder = project_dir.path().join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("package.json"), manifest).unwrap();
+    }
+
+    let mut deps = HashMap::from([
+        ("tool".to_string(), "link:./tool".to_string()),
+        ("wrapper".to_string(), "file:./wrapper".to_string()),
+    ]);
+    let result = pre_resolve_non_registry_deps(
+        &client,
+        &store,
+        project_dir.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+    )
+    .await
+    .expect("pre-resolve a link and a copy of one folder");
+
+    let mut sources: Vec<&str> = result
+        .install_pkgs
+        .iter()
+        .map(|package| package.source.as_str())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(
+        sources,
+        ["directory+./wrapper", "directory+tool", "link+./tool"]
+    );
+    let edge = &result.source_deps["directory+./wrapper"][0];
+    assert_eq!(edge.target_source.as_deref(), Some("directory+tool"));
 }
 
 #[tokio::test]

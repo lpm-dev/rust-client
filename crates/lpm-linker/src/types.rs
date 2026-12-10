@@ -165,20 +165,23 @@ pub enum Materialization {
     /// Tarball (remote + local), and Git sources.
     #[default]
     CasBacked,
-    /// Local-source directory: [`materialize_directory_source`]
-    /// builds the wrapper as per-file absolute symlinks pointing at
-    /// `store_path` (the source's realpath, OUTSIDE the global
-    /// store). Used for `Source::Directory` (`file:`) and
-    /// `Source::Link` (`link:`). Edits to the source are visible
-    /// through the wrapper without re-running `lpm install`.
+    /// Local-source directory, `store_path` being the folder's realpath
+    /// outside the global store. Used for `Source::Directory` (`file:`)
+    /// and, under the v1 linkers, `Source::Link` (`link:`). The v1 isolated
+    /// linker builds the wrapper as per-file absolute symlinks pointing at
+    /// the folder ([`materialize_directory_source`]), so edits to its files
+    /// are visible through the wrapper without re-running `lpm install`.
+    /// The virtual-store linkers link a store copy of the folder, which the
+    /// install refreshes from the folder.
     DirectorySource,
-    /// A workspace member the install links to its folder, reached from a
-    /// package in the graph (a dependency or peer of a registry package).
-    /// The virtual-store linkers make its link entry's package folder a
-    /// symlink to `store_path`, the member's folder, so the package that
-    /// reaches it shares the one live instance the workspace's own links
-    /// point at, and the member resolves its own dependencies from its own
-    /// `node_modules`. The v1 linkers treat it as [`Self::DirectorySource`].
+    /// A local folder the install links itself: a `link:` folder, or a
+    /// workspace member reached from a package in the graph (a dependency
+    /// or peer of a registry package or of a copied folder). The
+    /// virtual-store linkers make its link entry's package folder a symlink
+    /// to `store_path`, the folder, so edits to it are live, everything that
+    /// reaches it shares one instance, and it resolves its own dependencies
+    /// from its own `node_modules`. The folder may not exist yet. The v1
+    /// linkers treat it as [`Self::DirectorySource`].
     LinkedDirectory,
 }
 

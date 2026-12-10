@@ -517,17 +517,18 @@ pub struct LocalSourcePopulation {
     pub fingerprint: Option<String>,
 }
 
-/// A link entry whose package folder is a symlink to `directory`, a
-/// workspace member's folder: whatever reaches the entry runs the member
-/// itself, which resolves its own dependencies from its own `node_modules`,
-/// so the entry has no dependency links.
+/// A link entry whose package folder is a symlink to `directory`, a local
+/// folder linked itself (a `link:` folder or a workspace member's folder):
+/// whatever reaches the entry runs the folder itself, which resolves its own
+/// dependencies from its own `node_modules`, so the entry has no dependency
+/// links.
 #[derive(Debug, Clone)]
 pub struct LinkedDirectoryEntryRequest {
     pub graph_key: Arc<GraphKey>,
-    /// Identity of the member's folder; its graph key covers the folder's
-    /// absolute path, so the entry is the one project's alone.
+    /// Identity of the folder; its graph key covers the folder's absolute
+    /// path, so the entry is the one project's alone.
     pub source_sri: String,
-    /// Absolute path of the member's folder.
+    /// Absolute path of the folder, which may not exist yet.
     pub directory: PathBuf,
     pub platform: Arc<LinkMetaPlatform>,
 }
@@ -2564,8 +2565,8 @@ impl Store {
         )
     }
 
-    /// Populate the link entry of a workspace member linked to its folder
-    /// (see [`LinkedDirectoryEntryRequest`]). An entry already holding the
+    /// Populate the link entry of a local folder linked itself (see
+    /// [`LinkedDirectoryEntryRequest`]). An entry already holding the
     /// link is reused; anything else at its path is replaced.
     pub fn populate_linked_directory_entry(
         &self,

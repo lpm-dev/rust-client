@@ -685,31 +685,31 @@ pub(super) fn linked_member_dirs_for_packages(
     project_linked_member_dirs(project_dir)
 }
 
-/// Report that `lpm.lock` records `members` as copies, which an install that
-/// replays it links to their directories instead.
-pub(super) fn report_linked_member_copies(members: &[String], json_output: bool) {
-    report_workspace_link_warning(
-        format!(
-            "lpm.lock records workspace {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
-            if members.len() == 1 {
-                "member"
-            } else {
-                "members"
-            },
-            members.join(", "),
-            if members.len() == 1 {
-                "a copy"
-            } else {
-                "copies"
-            },
-            if members.len() == 1 {
-                "its directory"
-            } else {
-                "their directories"
-            },
+/// Report that `lpm.lock` records the local folders `copies` as copies,
+/// which an install that replays it links to their directories instead.
+pub(super) fn report_linked_member_copies(copies: &LinkedFolderCopies, json_output: bool) {
+    for (names, kind) in [
+        (&copies.members, ("workspace member", "workspace members")),
+        (
+            &copies.links,
+            ("`link:` dependency", "`link:` dependencies"),
         ),
-        json_output,
-    );
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let one = names.len() == 1;
+        report_workspace_link_warning(
+            format!(
+                "lpm.lock records {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
+                if one { kind.0 } else { kind.1 },
+                names.join(", "),
+                if one { "a copy" } else { "copies" },
+                if one { "its directory" } else { "their directories" },
+            ),
+            json_output,
+        );
+    }
 }
 
 /// The versions of the workspace members the project declares and links,

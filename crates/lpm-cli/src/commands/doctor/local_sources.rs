@@ -10,10 +10,12 @@ use super::check::Check;
 /// What's reported:
 /// - **Pass** when every local-source dep resolves to a valid target
 ///   (regular file for file: tarballs, directory containing
-///   package.json for file:/link: directory deps).
+///   package.json for file: directory deps, any directory for link:).
 /// - **Fail** for paths that don't exist or are unreadable —
 ///   `lpm install` would error at the manifest boundary; doctor
 ///   surfaces it pre-install so users can fix the package.json.
+/// - **Warn** instead for a missing `link:` folder, which the virtual
+///   store links before it exists (a **Fail** under store v1).
 /// - **Fail** for `file:` directory targets without `package.json`.
 /// - **Fail** for `link:` targets that resolve to a regular file
 ///   (link: requires a directory).
@@ -30,6 +32,18 @@ use super::check::Check;
 pub(super) fn check_local_source_paths(
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
+) -> Vec<Check> {
+    check_local_source_paths_for_store(
+        project_dir,
+        package,
+        lpm_store::StoreVersion::from_env().uses_virtual_store(),
+    )
+}
+
+fn check_local_source_paths_for_store(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    virtual_store: bool,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     for deps in [
@@ -51,8 +65,9 @@ pub(super) fn check_local_source_paths(
             let abs = project_dir.join(path_str);
             match std::fs::metadata(&abs) {
                 Ok(meta) if meta.is_dir() => {
-                    // Directory target — must have package.json.
-                    if !abs.join("package.json").is_file() {
+                    // A copied directory needs its package.json; a linked
+                    // one is linked as it is.
+                    if !expected_dir && !abs.join("package.json").is_file() {
                         checks.push(Check::fail(
                             &doctor_catalog::LOCAL_SOURCE_DIR_NO_PKG,
                             &format!(
@@ -94,6 +109,25 @@ pub(super) fn check_local_source_paths(
                              will error",
                         ),
                     ));
+                }
+                Err(e) if expected_dir && e.kind() == std::io::ErrorKind::NotFound => {
+                    if virtual_store {
+                        checks.push(Check::warn(
+                            &doctor_catalog::LOCAL_SOURCE_LINK_MISSING,
+                            &format!(
+                                "`{name}`: {kind_label}{path_str} does not exist yet; install \
+                                 links it anyway and it resolves once the folder is there",
+                            ),
+                        ));
+                    } else {
+                        checks.push(Check::fail(
+                            &doctor_catalog::LOCAL_SOURCE_LINK_MISSING,
+                            &format!(
+                                "`{name}`: {kind_label}{path_str} does not exist; store v1 \
+                                 can't link a missing folder — install will error",
+                            ),
+                        ));
+                    }
                 }
                 Err(e) => {
                     checks.push(Check::fail(
@@ -222,6 +256,42 @@ mod tests {
         assert!(matches!(checks[0].severity, Severity::Fail));
         assert!(checks[0].detail.contains("link:"));
         assert!(checks[0].detail.contains("regular file"));
+    }
+
+    #[test]
+    fn a_link_folder_without_package_json_passes_and_a_missing_one_warns_under_the_virtual_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        write_pkg_json(
+            dir.path(),
+            r#"{"name":"app","dependencies":{"assets":"link:./assets","later":"link:./later"}}"#,
+        );
+        let package = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+        let by_code = |virtual_store: bool| {
+            let mut checks =
+                super::check_local_source_paths_for_store(dir.path(), &package, virtual_store);
+            checks.sort_by_key(|check| check.code());
+            checks
+                .into_iter()
+                .map(|check| (check.code(), check.severity))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            by_code(true),
+            [
+                ("local_source_dir_ok", Severity::Pass),
+                ("local_source_link_missing", Severity::Warn),
+            ]
+        );
+        assert_eq!(
+            by_code(false),
+            [
+                ("local_source_dir_ok", Severity::Pass),
+                ("local_source_link_missing", Severity::Fail),
+            ],
+            "store v1 links a folder's files, so it needs the folder"
+        );
     }
 
     #[test]

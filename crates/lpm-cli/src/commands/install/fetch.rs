@@ -1130,8 +1130,10 @@ pub(super) async fn run_online_fetch_phase(
             // keyed CAS.
             // - Source::Tarball (file:) routes to the local-CAS
             // ( follow-up).
-            // - Source::Directory / Link routes to the source's
-            // canonicalized realpath .
+            // - Source::Directory routes to the folder's canonical
+            // path, which the virtual store copies from; Source::Link
+            // routes to the folder itself (where it will be, before it
+            // exists), which the virtual store links.
             // - Source::Registry routes to the
             // (name, version)-keyed slot.
             Ok(LinkTarget {
@@ -3104,10 +3106,22 @@ fn verify_local_packages_match_resolution(
     project_dir: &Path,
     packages: &[InstallPackage],
 ) -> Result<(), LpmError> {
+    let changed = |package: &InstallPackage| {
+        LpmError::DependencySource(format!(
+            "local source for {}@{} changed before materialization; rerun `lpm install`",
+            package.name, package.version
+        ))
+    };
     for package in packages {
         let source_path = match package.source_kind() {
-            Ok(lpm_lockfile::Source::Directory { path })
-            | Ok(lpm_lockfile::Source::Link { path }) => path,
+            Ok(lpm_lockfile::Source::Directory { path }) => path,
+            Ok(lpm_lockfile::Source::Link { path }) => {
+                if !link_folder_still_matches(&link_folder_path(&project_dir.join(path)), package)?
+                {
+                    return Err(changed(package));
+                }
+                continue;
+            }
             Ok(_) | Err(_) => continue,
         };
         let expected = package.manifest_fingerprint.as_deref().ok_or_else(|| {
@@ -3135,10 +3149,7 @@ fn verify_local_packages_match_resolution(
             || current.version != package.version
             || (current.fingerprint != expected && current.linked_fingerprint != expected)
         {
-            return Err(LpmError::DependencySource(format!(
-                "local source for {}@{} changed before materialization; rerun `lpm install`",
-                package.name, package.version
-            )));
+            return Err(changed(package));
         }
     }
     Ok(())

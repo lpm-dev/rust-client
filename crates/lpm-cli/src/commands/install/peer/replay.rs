@@ -52,7 +52,18 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
     });
     let mut tag_metadata = HashMap::new();
     let mut warnings = Vec::new();
+    let linked_member_dirs =
+        workspace::linked_member_dirs_for_packages(context.project_dir, packages);
     for consumer in packages {
+        // A `link:` folder or a linked workspace member resolves its own
+        // peers from its own `node_modules`.
+        if consumer.is_link_source()
+            || consumer
+                .linked_member_dir(context.project_dir, &linked_member_dirs)
+                .is_some()
+        {
+            continue;
+        }
         let source = consumer
             .source_kind()
             .map_err(|error| LpmError::PeerDependency(error.to_string()))?;

@@ -4660,15 +4660,30 @@ fn a_linked_workspace_root_leaves_out_the_projects_nested_in_it() {
 
 #[cfg(unix)]
 #[test]
-fn a_lifecycle_dependency_linking_a_folder_outside_the_workspace_is_refused() {
+fn a_lifecycle_dependency_on_a_link_folder_outside_the_workspace_reads_the_folder_and_what_it_installed()
+ {
     let fixture = LinkedMemberFixture::new(false);
 
-    let error = fixture
+    let tools = fixture
         .prepare(&lifecycle_tools::WorkspaceFolders::from_folders(
             HashMap::new(),
         ))
-        .err()
-        .expect("the linked folder is no workspace project's");
+        .expect("a `link:` folder is a dependency the script may read");
 
-    assert!(error.contains("outside the workspace"), "{error}");
+    assert_eq!(
+        tools.workspace_read_dirs,
+        vec![lpm_sandbox::WorkspaceReadDir {
+            dir: fixture.member.clone(),
+            excluded: Vec::new(),
+        }]
+    );
+    let read_dirs = tools.sandbox_read_dirs();
+    assert!(
+        read_dirs.contains(&fixture.leaf_dir),
+        "the folder's own dependency is readable: {read_dirs:?}"
+    );
+    assert!(
+        !read_dirs.contains(&fixture.stray),
+        "a folder the folder's install didn't link stays unreadable: {read_dirs:?}"
+    );
 }

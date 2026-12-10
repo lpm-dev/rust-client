@@ -352,18 +352,19 @@ impl LifecycleTools {
                     queue.push((provider, provider_meta));
                     continue;
                 }
-                let Some(project) = workspace_folders.project_of(&provider) else {
-                    return Err(format!(
-                        "lifecycle dependency {} links a folder outside the workspace",
-                        edge.local
-                    ));
-                };
+                // A `link:` folder that is no workspace project's is a
+                // project of its own.
+                let project = workspace_folders
+                    .project_of(&provider)
+                    .cloned()
+                    .unwrap_or_else(|| provider.clone());
                 tools.record_identity(&provider, &provider_meta);
                 granted_folders.push(provider.clone());
-                // A member's code reads what its own install linked into
-                // its project's folder: store packages, and the workspace
-                // projects it links. Nothing else there is the install's.
-                let mut projects = vec![(provider.clone(), project.clone())];
+                // A linked folder's code reads what its own install linked
+                // into its project's folder: store packages, and the
+                // workspace projects it links. Nothing else there is the
+                // install's.
+                let mut projects = vec![(provider.clone(), project)];
                 while let Some((folder, project)) = projects.pop() {
                     // Node finds a publish directory's dependencies in its
                     // project's `node_modules`, outside the folder.

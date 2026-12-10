@@ -817,9 +817,11 @@ async fn strict_replay_rejects_substituted_local_peer_source() {
     // lockfile could substitute.
     for protocol in ["file:", "link:"] {
         let peer_slot = "peer-alias";
-        let project = TempProject::empty(
-            r#"{"name":"consumer","dependencies":{"host":"file:./packages/host","other":"file:./packages/other","expected":"file:./packages/expected"}}"#,
-        );
+        // The project declares the peer's folder by the same protocol: a link
+        // and a copy of one folder are different packages.
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"consumer","dependencies":{{"host":"file:./packages/host","other":"file:./packages/other","expected":"{protocol}./packages/expected"}}}}"#
+        ));
         project.write_file(
             "packages/expected/package.json",
             r#"{"name":"expected","version":"1.0.0"}"#,

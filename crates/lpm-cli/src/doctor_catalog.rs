@@ -845,7 +845,7 @@ pub static LOCAL_SOURCE_DIR_OK: CheckEntry = CheckEntry {
     name: "Local sources",
     category: Category::ProjectState,
     tier: Tier::Fast,
-    description: "A `file:` / `link:` dependency points at a directory with a readable `package.json`.",
+    description: "A `file:` dependency points at a directory with a readable `package.json`, or a `link:` dependency at a directory.",
     when_fires: "All resolved local source paths are healthy directories.",
     remediation: "No action — informational pass.",
     possible_severities: &[Severity::Pass],
@@ -869,7 +869,7 @@ pub static LOCAL_SOURCE_DIR_NO_PKG: CheckEntry = CheckEntry {
     name: "Local sources",
     category: Category::ProjectState,
     tier: Tier::Fast,
-    description: "A `file:` / `link:` dependency points at a directory with no `package.json`.",
+    description: "A `file:` dependency points at a directory with no `package.json`.",
     when_fires: "Resolved local source path lacks the manifest LPM CLI needs to install it.",
     remediation: "Add `package.json` to the local path or update the dep target.",
     possible_severities: &[Severity::Fail],
@@ -897,6 +897,18 @@ pub static LOCAL_SOURCE_LINK_TO_FILE: CheckEntry = CheckEntry {
     when_fires: "`link:` resolved to a non-directory target.",
     remediation: "`link:` must reference a project directory; switch to `file:` for tarballs.",
     possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
+
+pub static LOCAL_SOURCE_LINK_MISSING: CheckEntry = CheckEntry {
+    code: "local_source_link_missing",
+    name: "Local sources",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "A `link:` dependency points at a folder that doesn't exist yet.",
+    when_fires: "The `link:` target is missing. Installs link it anyway, and it resolves once the folder exists; under store v1 (`LPM_STORE_VERSION=v1`) the install fails instead.",
+    remediation: "Create the folder or fix the path in package.json; with store v1, do so before installing.",
+    possible_severities: &[Severity::Warn, Severity::Fail],
     auto_fix: None,
 };
 
@@ -2162,6 +2174,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &LOCAL_SOURCE_DIR_NO_PKG,
     &LOCAL_SOURCE_INVALID_TYPE,
     &LOCAL_SOURCE_LINK_TO_FILE,
+    &LOCAL_SOURCE_LINK_MISSING,
     &LOCAL_SOURCE_UNREADABLE,
     // lpm.json
     &LPM_JSON_VALID,
