@@ -430,15 +430,6 @@ pub fn link_workspace_member_bins_with(
     crate::validation::validate_project_node_modules(project_dir)?;
     let project_node_modules = project_dir.join("node_modules");
     let bin_dir = project_node_modules.join(".bin");
-    let state_dir = project_node_modules.join(".lpm");
-    let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
-    let state_dir_is_real = is_real_dir(&state_dir)?;
-    let previous = if state_dir_is_real {
-        read_member_bins_record(&record_path)
-    } else {
-        std::collections::HashMap::new()
-    };
-
     let mut desired: Vec<MemberShimCandidate> = Vec::new();
     for member in members {
         member_shims(
@@ -449,6 +440,101 @@ pub fn link_workspace_member_bins_with(
             &mut desired,
         );
     }
+    write_member_shims(&project_node_modules, desired)
+}
+
+/// The member shims a project's linked workspace members call for, kept
+/// between passes of [`WorkspaceMemberBinPlan::link`] so that a pass reads
+/// again only the members that may have changed since: a project whose
+/// members build their bins one after another relinks after each without
+/// reading every member's manifest each time.
+pub struct WorkspaceMemberBinPlan {
+    project_dir: PathBuf,
+    members: Vec<PlannedMemberBins>,
+}
+
+struct PlannedMemberBins {
+    link_name: String,
+    folder: PathBuf,
+    /// The member's shims as last read; `None` until read.
+    shims: Option<Vec<MemberShimCandidate>>,
+    /// Whether that read left out a bin whose script didn't exist yet.
+    left_out_missing: bool,
+}
+
+impl WorkspaceMemberBinPlan {
+    pub fn new(project_dir: &Path, members: &[WorkspaceMemberBinSource<'_>]) -> Self {
+        Self {
+            project_dir: project_dir.to_path_buf(),
+            members: members
+                .iter()
+                .map(|member| PlannedMemberBins {
+                    link_name: member.link_name.to_string(),
+                    folder: member.folder.to_path_buf(),
+                    shims: None,
+                    left_out_missing: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// [`link_workspace_member_bins_with`] for the plan's members, reading
+    /// again those never read, those whose folder `reread` picks, and, when
+    /// `missing` is [`MissingBinTarget::Warn`], those whose last read left
+    /// out a bin not built yet. Precedence among members declaring one
+    /// command is decided over all of them on every pass.
+    pub fn link(
+        &mut self,
+        missing: MissingBinTarget,
+        reread: impl Fn(&Path) -> bool,
+    ) -> Result<usize, LpmError> {
+        crate::validation::validate_project_node_modules(&self.project_dir)?;
+        let project_node_modules = self.project_dir.join("node_modules");
+        let bin_dir = project_node_modules.join(".bin");
+        let mut wanted = 0;
+        for member in &mut self.members {
+            let stale = member.shims.is_none()
+                || reread(&member.folder)
+                || (missing == MissingBinTarget::Warn && member.left_out_missing);
+            if stale {
+                let mut shims = Vec::new();
+                member.left_out_missing = member_shims(
+                    &project_node_modules,
+                    &bin_dir,
+                    &WorkspaceMemberBinSource {
+                        link_name: &member.link_name,
+                        folder: &member.folder,
+                    },
+                    missing,
+                    &mut shims,
+                );
+                member.shims = Some(shims);
+            }
+            wanted += member.shims.as_ref().map_or(0, Vec::len);
+        }
+        let mut desired = Vec::with_capacity(wanted);
+        for member in &self.members {
+            desired.extend(member.shims.iter().flatten().cloned());
+        }
+        write_member_shims(&project_node_modules, desired)
+    }
+}
+
+/// Put `desired` in `project_node_modules/.bin`, one shim per command, and
+/// remove the shims an earlier pass recorded that it no longer holds.
+fn write_member_shims(
+    project_node_modules: &Path,
+    desired: Vec<MemberShimCandidate>,
+) -> Result<usize, LpmError> {
+    let bin_dir = project_node_modules.join(".bin");
+    let state_dir = project_node_modules.join(".lpm");
+    let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
+    let state_dir_is_real = is_real_dir(&state_dir)?;
+    let previous = if state_dir_is_real {
+        read_member_bins_record(&record_path)
+    } else {
+        std::collections::HashMap::new()
+    };
     let desired = one_shim_per_slot(desired);
     if desired.is_empty() && previous.is_empty() {
         return Ok(0);
@@ -532,6 +618,7 @@ fn is_link_to_nothing(path: &Path) -> bool {
 
 /// A member shim for one place in `.bin`, the name its member is linked
 /// under, and whether that is the member's own name.
+#[derive(Clone)]
 struct MemberShimCandidate {
     slot: String,
     shim: MemberShim,
@@ -571,6 +658,7 @@ fn one_shim_per_slot(candidates: Vec<MemberShimCandidate>) -> Vec<MemberShimCand
 }
 
 /// A member shim as it is written: a link to the script, or a file.
+#[derive(Clone)]
 enum MemberShim {
     #[cfg(unix)]
     Link(PathBuf),
@@ -612,24 +700,27 @@ impl MemberShim {
 }
 
 /// The shims, by their place in `.bin`, for the bins `member` declares.
+/// Returns whether one was left out because its script doesn't exist yet
+/// (with [`MissingBinTarget::Skip`]).
 fn member_shims(
     project_node_modules: &Path,
     bin_dir: &Path,
     member: &WorkspaceMemberBinSource<'_>,
     missing: MissingBinTarget,
     shims: &mut Vec<MemberShimCandidate>,
-) {
+) -> bool {
+    let mut left_out_missing = false;
     let Ok(content) = lpm_common::read_file_capped(
         &member.folder.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) else {
-        return;
+        return left_out_missing;
     };
     if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
-        return;
+        return left_out_missing;
     }
     let Ok((name, Some(bin_config))) = lpm_workspace::parse_name_and_bin_field(&content) else {
-        return;
+        return left_out_missing;
     };
     let package_name = name.unwrap_or_else(|| member.link_name.to_string());
     let linked_under_own_name = package_name == member.link_name;
@@ -641,6 +732,7 @@ fn member_shims(
         if missing == MissingBinTarget::Skip
             && std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err()
         {
+            left_out_missing = true;
             continue;
         }
         if let Err(reason) = validate_bin_target_confined(member.folder, &bin_rel_path) {
@@ -688,6 +780,7 @@ fn member_shims(
             }
         }
     }
+    left_out_missing
 }
 
 /// A wrapper that runs `invocation` on the script at `relative`, a path

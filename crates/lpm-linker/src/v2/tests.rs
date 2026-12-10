@@ -3582,6 +3582,66 @@ fn member_with_bin(root: &Path, name: &str, cmd: &str) -> PathBuf {
 
 #[cfg(unix)]
 #[test]
+fn a_member_bin_plan_reads_a_member_again_only_when_picked_or_when_reporting_a_script_it_lacked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let bin_dir = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    let late = member_with_bin(dir.path(), "late", "late");
+    std::fs::remove_file(late.join("bin/cli.js")).unwrap();
+    let sources = [
+        WorkspaceMemberBinSource {
+            link_name: "tool",
+            folder: &tool,
+        },
+        WorkspaceMemberBinSource {
+            link_name: "late",
+            folder: &late,
+        },
+    ];
+    let mut plan = WorkspaceMemberBinPlan::new(&project, &sources);
+    let shims = || {
+        let mut names: Vec<String> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    assert_eq!(plan.link(MissingBinTarget::Skip, |_| false).unwrap(), 1);
+    assert_eq!(shims(), ["tool"]);
+
+    // `tool` renames its command and `late` builds its script; a pass that
+    // picks neither keeps what it read.
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool-renamed":"bin/cli.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(late.join("bin/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    std::fs::set_permissions(
+        late.join("bin/cli.js"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    plan.link(MissingBinTarget::Skip, |_| false).unwrap();
+    assert_eq!(shims(), ["tool"]);
+
+    // Reporting reads `late` again, which lacked its script.
+    plan.link(MissingBinTarget::Warn, |_| false).unwrap();
+    assert_eq!(shims(), ["late", "tool"]);
+
+    // Picking `tool` reads it again: its old shim goes, the renamed one comes.
+    plan.link(MissingBinTarget::Warn, |folder| folder == tool)
+        .unwrap();
+    assert_eq!(shims(), ["late", "tool-renamed"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("app");

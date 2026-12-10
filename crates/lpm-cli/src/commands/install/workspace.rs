@@ -1689,20 +1689,14 @@ impl RecursiveTarget {
 #[derive(Clone)]
 pub(super) struct DeferredMemberBins {
     project_dir: PathBuf,
-    linked: Arc<std::sync::Mutex<Option<Vec<MemberBinFolder>>>>,
-}
-
-/// A linked member's link name and the folder its bins come from.
-struct MemberBinFolder {
-    link_name: String,
-    folder: PathBuf,
+    plan: Arc<std::sync::Mutex<Option<lpm_linker::v2::WorkspaceMemberBinPlan>>>,
 }
 
 impl DeferredMemberBins {
     pub(super) fn new(project_dir: &Path) -> Self {
         Self {
             project_dir: project_dir.to_path_buf(),
-            linked: Arc::default(),
+            plan: Arc::default(),
         }
     }
 
@@ -1711,40 +1705,42 @@ impl DeferredMemberBins {
         if !lpm_workspace::is_same_directory(&self.project_dir, project_dir) {
             return false;
         }
+        let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
+            .iter()
+            .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
+                link_name: &member.link_name,
+                folder: &member.source_dir,
+            })
+            .collect();
         *self
-            .linked
+            .plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
-            linked
-                .iter()
-                .map(|member| MemberBinFolder {
-                    link_name: member.link_name.clone(),
-                    folder: member.source_dir.clone(),
-                })
-                .collect(),
+            lpm_linker::v2::WorkspaceMemberBinPlan::new(project_dir, &sources),
         );
         true
     }
 
     /// Put in place the shims the project's install left, if it linked
     /// members, `missing` deciding whether a bin not built yet is reported.
-    /// The list stays, so a later pass can add the bins built since.
-    pub(super) fn link(&self, missing: lpm_linker::v2::MissingBinTarget) -> Result<(), LpmError> {
-        let linked = self
-            .linked
+    /// A member is read again only when `reread` picks its folder (it has
+    /// finished since), or, when reporting, if it lacked a script before.
+    /// The plan stays, so a later pass can add the bins built since.
+    pub(super) fn link(
+        &self,
+        missing: lpm_linker::v2::MissingBinTarget,
+        reread: impl Fn(&Path) -> bool,
+    ) -> Result<(), LpmError> {
+        let mut plan = self
+            .plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(linked) = linked.as_ref() else {
+        let Some(plan) = plan.as_mut() else {
             return Ok(());
         };
-        let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
-            .iter()
-            .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
-                link_name: &member.link_name,
-                folder: &member.folder,
-            })
-            .collect();
-        link_member_bin_sources(&self.project_dir, &sources, missing)
+        plan.link(missing, reread).map(drop).map_err(|error| {
+            LpmError::Workspace(format!("failed to link workspace member bins: {error}"))
+        })
     }
 }
 
@@ -2034,14 +2030,11 @@ pub(super) fn link_workspace_members(
 /// defers them (see [`DeferredMemberBins`]), the shims whose bins exist go
 /// in place now and the rest once the members have built them.
 fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Result<(), LpmError> {
-    let missing = if recursive_target()
-        .and_then(|target| target.member_bins)
-        .is_some_and(|deferred| deferred.keep(project_dir, linked))
+    if let Some(deferred) = recursive_target().and_then(|target| target.member_bins)
+        && deferred.keep(project_dir, linked)
     {
-        lpm_linker::v2::MissingBinTarget::Skip
-    } else {
-        lpm_linker::v2::MissingBinTarget::Warn
-    };
+        return deferred.link(lpm_linker::v2::MissingBinTarget::Skip, |_| false);
+    }
     let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
         .iter()
         .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
@@ -2049,15 +2042,7 @@ fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Resu
             folder: &member.source_dir,
         })
         .collect();
-    link_member_bin_sources(project_dir, &sources, missing)
-}
-
-fn link_member_bin_sources(
-    project_dir: &Path,
-    sources: &[lpm_linker::v2::WorkspaceMemberBinSource<'_>],
-    missing: lpm_linker::v2::MissingBinTarget,
-) -> Result<(), LpmError> {
-    lpm_linker::v2::link_workspace_member_bins_with(project_dir, sources, missing)
+    lpm_linker::v2::link_workspace_member_bins(project_dir, &sources)
         .map(drop)
         .map_err(|error| {
             LpmError::Workspace(format!("failed to link workspace member bins: {error}"))

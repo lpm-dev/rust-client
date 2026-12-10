@@ -11535,6 +11535,54 @@ fn a_root_in_a_cycle_shims_the_bins_its_cycle_builds_after_deferring_them() {
 }
 
 #[test]
+fn a_root_in_a_long_cycle_reads_a_members_bins_again_only_when_that_member_finishes() {
+    let names: Vec<String> = (0..16).map(|index| format!("m{index:02}")).collect();
+    let dependencies: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| (name.clone(), serde_json::Value::from("workspace:*")))
+        .collect();
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "ws-root",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": dependencies,
+        })
+        .to_string(),
+    );
+    for (index, name) in names.iter().enumerate() {
+        let mut manifest = serde_json::json!({
+            "name": name,
+            "version": "1.0.0",
+            "dependencies": { "ws-root": "workspace:*" },
+            "scripts": { "postinstall": "node -e 0" },
+        });
+        if index == 0 {
+            manifest["bin"] = serde_json::json!({ "bad/name": "cli.js" });
+        }
+        project.write_file(
+            &format!("packages/{name}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+
+    let output = lpm(&project)
+        .env("LPM_STORE_VERSION", "v2")
+        .env("LPM_WORKSPACE_CONCURRENCY", "4")
+        .args(["install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install");
+    assert_install_succeeded(&output, "install the cycle");
+
+    // Once when the root's install reads it, once when `m00` finishes: not
+    // again for each other project of the cycle.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warnings = stderr.matches("workspace member bin \"bad/name\"").count();
+    assert!((1..=2).contains(&warnings), "{warnings} warnings\n{stderr}");
+}
+
+#[test]
 fn a_root_shims_the_bin_a_scripted_project_later_in_its_own_cycle_builds() {
     let project = TempProject::empty(
         r#"{ "name": "ws-root", "version": "1.0.0", "workspaces": ["packages/*"], "dependencies": { "a": "workspace:*" } }"#,

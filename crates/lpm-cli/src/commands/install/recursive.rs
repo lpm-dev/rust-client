@@ -675,6 +675,18 @@ async fn run_selected_workspace_install(
                 replay_package_counts.as_deref(),
             );
             let mut cycles = TargetCycles::new(&targets);
+            // The folders of the targets finished since the deferring root's
+            // last shim pass: that pass reads only their members again.
+            let target_dirs: Vec<PathBuf> = if root_deferring_member_bins.is_some() {
+                targets.iter().map(|target| target.path.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            let mut finished_since_root_shims: Vec<usize> = Vec::new();
+            let finished_since = |finished: &[usize]| {
+                let dirs: Vec<&Path> = finished.iter().map(|&index| target_dirs[index].as_path()).collect();
+                move |folder: &Path| dirs.iter().any(|dir| folder.starts_with(dir))
+            };
             let mut plans: Vec<Option<WorkspaceInstallTarget>> =
                 targets.drain(..).map(Some).collect();
             // `done`: the target's task finished. `finished`: the target is
@@ -809,6 +821,9 @@ async fn run_selected_workspace_install(
                             finished[index] = true;
                             cycles.finish(index);
                             joined_finished = Some(index);
+                            if root_deferring_member_bins.is_some() {
+                                finished_since_root_shims.push(index);
+                            }
                         }
                         completion.merge(result.completion);
                         if let Some(refreshed) = result.refreshed_workspace {
@@ -860,7 +875,9 @@ async fn run_selected_workspace_install(
                     } else {
                         lpm_linker::v2::MissingBinTarget::Warn
                     };
-                    match member_bins.link(missing) {
+                    let linked = member_bins.link(missing, finished_since(&finished_since_root_shims));
+                    finished_since_root_shims.clear();
+                    match linked {
                         Ok(()) => {
                             finished[root] = true;
                             cycles.finish(root);
@@ -885,7 +902,9 @@ async fn run_selected_workspace_install(
                     } else {
                         lpm_linker::v2::MissingBinTarget::Warn
                     };
-                    if let Err(error) = member_bins.link(missing) {
+                    let linked = member_bins.link(missing, finished_since(&finished_since_root_shims));
+                    finished_since_root_shims.clear();
+                    if let Err(error) = linked {
                         first_error = Some(error);
                     }
                 }
@@ -896,7 +915,10 @@ async fn run_selected_workspace_install(
                 && let (Some(root), Some(member_bins)) =
                     (root_deferring_member_bins, &deferred_root_member_bins)
                 && (!finished[root] || relink_root_member_bins)
-                && let Err(error) = member_bins.link(lpm_linker::v2::MissingBinTarget::Warn)
+                && let Err(error) = member_bins.link(
+                    lpm_linker::v2::MissingBinTarget::Warn,
+                    finished_since(&finished_since_root_shims),
+                )
             {
                 first_error = Some(error);
             }

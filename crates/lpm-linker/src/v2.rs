@@ -74,8 +74,9 @@ use crate::{
 
 mod bin_shims;
 pub use bin_shims::{
-    LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinSource,
-    create_lifecycle_bin_links, link_workspace_member_bins, link_workspace_member_bins_with,
+    LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinPlan,
+    WorkspaceMemberBinSource, create_lifecycle_bin_links, link_workspace_member_bins,
+    link_workspace_member_bins_with,
 };
 mod compat_island;
 mod keymap;
