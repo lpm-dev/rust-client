@@ -4687,7 +4687,7 @@ fn link_folders(
     lpm_home: &str,
 ) -> lifecycle_tools::WorkspaceFolders {
     let root = fixture.root.path().canonicalize().unwrap();
-    for dir in [project, tree_root] {
+    for dir in [project, tree_root, lpm_home].into_iter().chain(home) {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     lifecycle_tools::WorkspaceFolders::with_declared_links(
@@ -4779,26 +4779,54 @@ fn a_link_folder_no_project_declares_grants_the_script_nothing_and_says_so() {
 #[cfg(unix)]
 #[test]
 fn a_declared_link_folder_outside_the_project_in_a_protected_place_grants_nothing() {
-    for (folder, project, home, lpm_home) in [
+    const PROTECTED: &str = "outside the project and in a protected place";
+    const HOLDS: &str = "it is, or holds, the project, the home directory or LPM's own directory";
+    for (folder, project, home, lpm_home, reason) in [
         (
             "home/Library/Application Support/App",
             "home/Projects/repo",
             "home",
             "lpm",
+            PROTECTED,
         ),
         (
             "home/AppData/Roaming/App",
             "home/Projects/repo",
             "home",
             "lpm",
+            PROTECTED,
         ),
-        ("home/work/.gnupg", "home/Projects/repo", "home", "lpm"),
-        ("home/.config/tool", "work/proj", "home", "lpm"),
-        ("home/Projects", "home/Projects/repo", "home", "lpm"),
-        ("lpm/tool", "work/proj", "home", "lpm"),
-        ("work/tool", "elsewhere/proj", "work/tool/inner", "lpm"),
-        ("work/tool", "elsewhere/proj", "home", "work/tool/inner"),
-        ("work/secrets/tool", "work/proj", "home", "lpm"),
+        (
+            "home/work/.gnupg",
+            "home/Projects/repo",
+            "home",
+            "lpm",
+            PROTECTED,
+        ),
+        ("home/.config/tool", "work/proj", "home", "lpm", PROTECTED),
+        ("home/Projects", "home/Projects/repo", "home", "lpm", HOLDS),
+        (
+            "lpm/tool",
+            "work/proj",
+            "home",
+            "lpm",
+            "inside LPM's own directory",
+        ),
+        (
+            "work/tool",
+            "elsewhere/proj",
+            "work/tool/inner",
+            "lpm",
+            HOLDS,
+        ),
+        (
+            "work/tool",
+            "elsewhere/proj",
+            "home",
+            "work/tool/inner",
+            HOLDS,
+        ),
+        ("work/secrets/tool", "work/proj", "home", "lpm", PROTECTED),
     ] {
         let fixture = LinkedMemberFixture::with_folder_at(folder, false);
 
@@ -4818,12 +4846,248 @@ fn a_declared_link_folder_outside_the_project_in_a_protected_place_grants_nothin
             "{folder} for {project} with home {home} and LPM home {lpm_home}: {:?}",
             tools.workspace_read_dirs
         );
-        assert_eq!(
-            withheld_reasons(&tools),
-            ["outside the project and in a protected place"],
-            "{folder}"
-        );
+        assert_eq!(withheld_reasons(&tools), [reason], "{folder}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_link_holding_the_project_tree_or_inside_lpm_home_grants_nothing() {
+    const HOLDS: &str = "it is, or holds, the project, the home directory or LPM's own directory";
+    const IN_LPM_HOME: &str = "inside LPM's own directory";
+    for (folder, project, tree_root, home, lpm_home, reason) in [
+        ("proj", "proj", "proj", "home", "lpm", HOLDS),
+        ("ws", "ws/packages/app", "ws", "home", "lpm", HOLDS),
+        ("ws/packages", "ws/packages/app", "ws", "home", "lpm", HOLDS),
+        (
+            "proj/lpm-data",
+            "proj",
+            "proj",
+            "home",
+            "proj/lpm-data",
+            HOLDS,
+        ),
+        (
+            "proj/lpm-data/sub",
+            "proj",
+            "proj",
+            "home",
+            "proj/lpm-data",
+            IN_LPM_HOME,
+        ),
+        (
+            "ws/.lpm-home/security",
+            "ws",
+            "ws",
+            "home",
+            "ws/.lpm-home",
+            IN_LPM_HOME,
+        ),
+        ("ws/vendor", "ws", "ws", "home", "ws/vendor/lpm", HOLDS),
+        ("ws/.home", "ws", "ws", "ws/.home", "lpm", HOLDS),
+        (
+            "ws/.home/.config/tool",
+            "ws",
+            "ws",
+            "ws/.home",
+            "lpm",
+            "outside the project and in a protected place",
+        ),
+    ] {
+        let fixture = LinkedMemberFixture::with_folder_at(folder, false);
+
+        let tools = fixture
+            .prepare(&link_folders(
+                &fixture,
+                &[&fixture.member],
+                project,
+                tree_root,
+                Some(home),
+                lpm_home,
+            ))
+            .expect("the script still runs without the folder");
+
+        assert!(
+            tools.workspace_read_dirs.is_empty(),
+            "{folder} for {project} in {tree_root}, home {home}, LPM home {lpm_home}: {:?}",
+            tools.workspace_read_dirs
+        );
+        assert_eq!(withheld_reasons(&tools), [reason], "{folder}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_without_an_approval_reads_no_linked_folder_inside_the_project_either() {
+    let fixture = LinkedMemberFixture::with_folder_at("ws/vendor/tool", false);
+    let registry_packages = RegistryPackages::default();
+    let scripts = HashMap::new();
+
+    let tools = fixture
+        .prepare_with_scope(
+            &link_folders(
+                &fixture,
+                &[&fixture.member],
+                "ws",
+                "ws",
+                Some("home"),
+                "lpm",
+            ),
+            green_scope(&registry_packages, &scripts),
+        )
+        .unwrap();
+
+    assert!(tools.workspace_read_dirs.is_empty());
+    assert_eq!(
+        withheld_reasons(&tools),
+        ["the script runs without an approval"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_protected_place_is_known_by_what_it_is_not_by_the_name_it_is_given() {
+    let fixture = LinkedMemberFixture::with_folder_at("home/.config/tool", false);
+    let root = fixture.root.path().canonicalize().unwrap();
+    // HOME names the home through a link, as a bind mount names it twice.
+    std::os::unix::fs::symlink(root.join("home"), root.join("alias")).unwrap();
+
+    let tools = fixture
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "work/proj",
+            "work/proj",
+            Some("alias"),
+            "lpm",
+        ))
+        .unwrap();
+
+    assert!(
+        tools.workspace_read_dirs.is_empty(),
+        "{:?}",
+        tools.workspace_read_dirs
+    );
+    assert_eq!(
+        withheld_reasons(&tools),
+        ["outside the project and in a protected place"]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_declared_link_folder_named_through_the_data_volume_is_judged_where_it_lives() {
+    let fixture = LinkedMemberFixture::with_folder_at("home/.config/tool", false);
+    let root = fixture.root.path().canonicalize().unwrap();
+    let through_data_volume =
+        Path::new("/System/Volumes/Data").join(fixture.member.strip_prefix("/").unwrap());
+    assert!(
+        through_data_volume.is_dir(),
+        "{} names the folder too",
+        through_data_volume.display()
+    );
+    let folders = link_folders(
+        &fixture,
+        &[&through_data_volume],
+        "work/proj",
+        "work/proj",
+        Some("home"),
+        "lpm",
+    );
+
+    assert_eq!(
+        folders.link_folder_access(&through_data_volume, true),
+        Err("outside the project and in a protected place")
+    );
+    assert!(root.join("home/.config/tool").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkout_two_levels_into_the_home_reaches_its_siblings_but_not_the_homes_hiding_places() {
+    const PROTECTED: &str = "outside the project and in a protected place";
+    for (folder, tree_root, readable) in [
+        (
+            "home/.t3/worktrees/repo/b/lib",
+            "home/.t3/worktrees/repo/a",
+            Some("home/.t3/worktrees/repo"),
+        ),
+        (
+            "home/Library/Mobile Documents/com~apple~CloudDocs/lib",
+            "home/Library/Mobile Documents/com~apple~CloudDocs/proj",
+            Some("home/Library/Mobile Documents/com~apple~CloudDocs"),
+        ),
+        ("home/.config/gh", "home/.config/x", None),
+        ("home/.t3/userdata", "home/.t3/worktrees/repo/a", None),
+        (
+            "home/Library/Application Support/App",
+            "home/Library/Mobile Documents/com~apple~CloudDocs/proj",
+            None,
+        ),
+    ] {
+        let fixture = LinkedMemberFixture::with_folder_at(folder, false);
+        let root = fixture.root.path().canonicalize().unwrap();
+
+        let tools = fixture
+            .prepare(&link_folders(
+                &fixture,
+                &[&fixture.member],
+                tree_root,
+                tree_root,
+                Some("home"),
+                "lpm",
+            ))
+            .unwrap();
+
+        match readable {
+            Some(names_checked_below) => {
+                assert_eq!(
+                    tools
+                        .workspace_read_dirs
+                        .iter()
+                        .map(|folder| &folder.names_checked_below)
+                        .collect::<Vec<_>>(),
+                    [&root.join(names_checked_below)],
+                    "{folder} from {tree_root}: {:?}",
+                    tools.withheld_links
+                );
+            }
+            None => assert_eq!(withheld_reasons(&tools), [PROTECTED], "{folder}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lpm_home_inside_a_linked_workspace_project_is_kept_from_the_script() {
+    let fixture = LinkedMemberFixture::new(false);
+    let lpm_home = fixture.member.join("lpm-home");
+    std::fs::create_dir_all(&lpm_home).unwrap();
+    let mut projects = HashMap::new();
+    projects.insert(fixture.member.clone(), fixture.member.clone());
+    let root = fixture.root.path().canonicalize().unwrap();
+    let folders = lifecycle_tools::WorkspaceFolders::with_declared_links(
+        projects,
+        HashSet::new(),
+        fixture.member.clone(),
+        fixture.member.clone(),
+        Some(root.join("home")),
+        lpm_home.clone(),
+    );
+
+    let tools = fixture.prepare(&folders).unwrap();
+
+    assert_eq!(
+        tools.workspace_read_dirs.len(),
+        1,
+        "{:?}",
+        tools.workspace_read_dirs
+    );
+    assert!(
+        tools.workspace_read_dirs[0].excluded.contains(&lpm_home),
+        "{:?}",
+        tools.workspace_read_dirs
+    );
 }
 
 #[cfg(unix)]
@@ -4861,6 +5125,10 @@ fn a_declared_link_folder_outside_the_project_needs_a_manifest_a_known_home_and_
     assert!(
         tools.workspace_read_dirs.is_empty(),
         "with no known home, nothing outside is read"
+    );
+    assert_eq!(
+        withheld_reasons(&tools),
+        ["outside the project, and the home directory is unknown"]
     );
 
     let registry_packages = RegistryPackages::default();

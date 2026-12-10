@@ -1434,8 +1434,8 @@ pub fn is_same_directory(a: &Path, b: &Path) -> bool {
 }
 
 /// What tells two names of one directory apart from two directories.
-#[derive(PartialEq, Eq)]
-enum DirectoryIdentity {
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectoryIdentity {
     #[cfg(unix)]
     Inode { device: u64, inode: u64 },
     #[cfg(windows)]
@@ -1446,7 +1446,7 @@ enum DirectoryIdentity {
 /// anything else. On Unix it comes from metadata, which needs no read access
 /// to the directory and opens nothing, so a FIFO there can't block it; on
 /// Windows from a handle opened without access rights.
-fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+pub fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;

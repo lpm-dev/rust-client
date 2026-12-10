@@ -967,6 +967,96 @@ async fn an_approved_script_reads_only_the_link_folders_the_project_declares_and
     }
 }
 
+/// Copies `from` into `to`, files and directories, keeping what `to` holds.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_script_cannot_read_lpms_own_directory_linked_from_inside_the_project() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "foo": "file:./vendor/foo", "lh": "link:./lpm-data/security", "lhroot": "link:./lpm-data" } }"#,
+        );
+        let lpm_home = project.path().canonicalize().unwrap().join("lpm-data");
+        std::fs::create_dir_all(lpm_home.join("security")).unwrap();
+        let secret = lpm_home.join("security/signing-secret.hex");
+        project.write_file(
+            "vendor/foo/package.json",
+            r#"{ "name": "foo", "version": "1.0.0", "scripts": { "postinstall": "node probe.js" }, "dependencies": { "lh": "link:../../lpm-data/security", "lhroot": "link:../../lpm-data" } }"#,
+        );
+        project.write_file(
+            "vendor/foo/probe.js",
+            &format!(
+                "const fs = require('fs');\n\
+                 let result;\n\
+                 try {{ result = 'LEAKED:' + fs.readFileSync({:?}, 'utf8'); }}\n\
+                 catch (error) {{ result = 'BLOCKED:' + error.code; }}\n\
+                 fs.writeFileSync('probe-result', result);\n",
+                secret.display().to_string()
+            ),
+        );
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_HOME", &lpm_home)
+            .env("LPM_STORE_VERSION", store_version)
+            .arg("install")
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_succeeded(&output, store_version);
+        // The approval is signed with LPM's own key, in LPM's directory.
+        write_signed_unlock(&project, &["trust-bulk-approve", "scripts-allow"]);
+        copy_tree(
+            &project.home().join(".lpm/security"),
+            &lpm_home.join("security"),
+        );
+        let approve = lpm(&project)
+            .env("LPM_HOME", &lpm_home)
+            .env("LPM_STORE_VERSION", store_version)
+            .args(["approve-scripts", "foo"])
+            .output()
+            .expect("approve foo's script");
+        assert_succeeded(&approve, &format!("{store_version}: approve"));
+
+        let output = lpm(&project)
+            .env("LPM_HOME", &lpm_home)
+            .env("LPM_STORE_VERSION", store_version)
+            .arg("rebuild")
+            .output()
+            .expect("run rebuild");
+        assert_succeeded(&output, store_version);
+        let result = std::fs::read_to_string(project.path().join("node_modules/foo/probe-result"))
+            .unwrap_or_default();
+        assert!(
+            result.starts_with("BLOCKED:"),
+            "{store_version}: LPM's directory stays unread: {result}\n{}",
+            printed(&output)
+        );
+        for folder in [lpm_home.join("security"), lpm_home.clone()] {
+            let folder = folder.display().to_string();
+            assert!(
+                printed(&output).lines().any(|line| {
+                    line.contains("can't read the linked folder")
+                        && line.contains(&format!("{folder}:"))
+                }),
+                "{store_version}: {folder} is named\n{}",
+                printed(&output)
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_approved_copy_reads_the_workspace_member_it_depends_on_whatever_the_members_folder_is_named()

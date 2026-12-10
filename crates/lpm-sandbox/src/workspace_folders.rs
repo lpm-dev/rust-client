@@ -7,6 +7,7 @@
 use crate::SandboxSpec;
 use crate::secret_paths::SECRET_SUBPATH_DIRS;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -39,17 +40,36 @@ pub(crate) struct WorkspaceFolders {
     /// Every folder withholds those inside it, so a folder granted inside
     /// another withholds what the outer one does.
     pub(crate) excluded: Vec<PathBuf>,
+    /// Each folder's ancestor below which its names are checked, canonical,
+    /// where that isn't the folder itself (see
+    /// [`crate::WorkspaceReadDir::names_checked_below`]): the outermost a
+    /// folder is given.
+    pub(crate) names_checked_below: HashMap<PathBuf, PathBuf>,
 }
 
 impl WorkspaceFolders {
     pub(crate) fn of(spec: &SandboxSpec) -> Self {
+        let mut names_checked_below: HashMap<PathBuf, PathBuf> = HashMap::new();
         let mut folders: Vec<PathBuf> = spec
             .workspace_read_dirs
             .iter()
             .filter_map(|folder| {
                 let dir = std::fs::canonicalize(&folder.dir).ok()?;
-                let names_checked_below = canonical_or_given(&folder.names_checked_below);
-                (!read_root_is_withheld(&dir, &names_checked_below)).then_some(dir)
+                let below = canonical_or_given(&folder.names_checked_below);
+                if read_root_is_withheld(&dir, &below) {
+                    return None;
+                }
+                if below != dir && dir.starts_with(&below) {
+                    names_checked_below
+                        .entry(dir.clone())
+                        .and_modify(|kept| {
+                            if kept.starts_with(&below) {
+                                *kept = below.clone();
+                            }
+                        })
+                        .or_insert(below);
+                }
+                Some(dir)
             })
             .collect();
         // Paths order by component, so a folder sorts before every path
@@ -64,7 +84,11 @@ impl WorkspaceFolders {
             .collect();
         excluded.sort_unstable();
         excluded.dedup();
-        Self { folders, excluded }
+        Self {
+            folders,
+            excluded,
+            names_checked_below,
+        }
     }
 
     /// The excluded projects strictly inside `folder`.

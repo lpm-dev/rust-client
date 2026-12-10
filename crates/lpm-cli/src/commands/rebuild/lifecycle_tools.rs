@@ -126,7 +126,7 @@ pub(super) enum ToolScope<'a> {
 /// directories, each to its canonical package directory (see
 /// [`crate::commands::install::workspace_project_folders`]), and the
 /// `link:` folders the project or a workspace project declares (see
-/// [`Self::may_read_link_folder`]), each found when first asked for.
+/// [`Self::link_folder_access`]), each found when first asked for.
 #[derive(Default)]
 pub(super) struct WorkspaceFolders {
     /// The project whose scripts run, canonical.
@@ -139,17 +139,42 @@ pub(super) struct WorkspaceFolders {
     /// The home directory and LPM's own directory, canonical.
     home: Option<PathBuf>,
     lpm_home: Option<PathBuf>,
+    places: std::sync::OnceLock<ProtectedPlaces>,
     /// The linked folders already reported as withheld in this run.
     reported: std::sync::Mutex<HashSet<PathBuf>>,
+}
+
+/// The places a linked folder may not be or hold, each as the identities
+/// of the directory and its ancestors, nearest first (see
+/// [`identity_chain`]); `None` when unknown or unreadable.
+struct ProtectedPlaces {
+    tree_root: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+    project_dir: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+    home: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+    lpm_home: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+}
+
+/// The identities of the directory `path` and of each of its ancestors,
+/// nearest first, so that a path is judged by where it is, whatever names
+/// it: a link, a bind mount or the macOS data volume. `None` when one
+/// can't be read.
+fn identity_chain(path: &Path) -> Option<Vec<lpm_workspace::DirectoryIdentity>> {
+    path.ancestors()
+        .map(lpm_workspace::directory_identity)
+        .collect()
 }
 
 /// Why a script may not read a linked folder.
 pub(super) type WithheldReason = &'static str;
 
 const NOT_DECLARED: WithheldReason = "not declared by the project";
+const HOLDS_PROTECTED: WithheldReason =
+    "it is, or holds, the project, the home directory or LPM's own directory";
+const IN_LPM_HOME: WithheldReason = "inside LPM's own directory";
+const UNAPPROVED: WithheldReason = "the script runs without an approval";
+const UNCHECKABLE: WithheldReason = "where it lives can't be checked";
 const INSIDE_SECRETS: WithheldReason = "inside the project in a folder that holds secrets";
-const OUTSIDE_UNAPPROVED: WithheldReason =
-    "outside the project, for a script that runs without an approval";
+const HOME_UNKNOWN: WithheldReason = "outside the project, and the home directory is unknown";
 const OUTSIDE_PROTECTED: WithheldReason = "outside the project and in a protected place";
 const OUTSIDE_NO_MANIFEST: WithheldReason = "outside the project and has no package.json";
 
@@ -192,6 +217,7 @@ impl WorkspaceFolders {
             tree_root: std::sync::OnceLock::from(Some(tree_root)),
             home,
             lpm_home: Some(lpm_home),
+            places: std::sync::OnceLock::new(),
             reported: std::sync::Mutex::default(),
         }
     }
@@ -212,83 +238,134 @@ impl WorkspaceFolders {
             .as_deref()
     }
 
+    fn places(&self) -> &ProtectedPlaces {
+        self.places.get_or_init(|| ProtectedPlaces {
+            tree_root: self.tree_root().and_then(identity_chain),
+            project_dir: self.project_dir.as_deref().and_then(identity_chain),
+            home: self.home.as_deref().and_then(identity_chain),
+            lpm_home: self.lpm_home.as_deref().and_then(identity_chain),
+        })
+    }
+
     /// Whether a script may read the canonical `link:` folder `dir`, which
-    /// is no workspace project's, and below which ancestor its path must
-    /// hold no withheld name; or why not.
+    /// is no workspace project's, and below which of its ancestors its path
+    /// must hold no withheld name; or why not.
     ///
     /// The project or a workspace project must declare the link itself: a
-    /// link only a copied folder declares grants nothing. Inside the project
-    /// tree, the folder is judged by its path below the tree's root. Outside
-    /// it, only a script run under an explicit approval (`approved`) may
-    /// read it, and only a package (a folder with a `package.json`) that
-    /// isn't, and isn't inside, a protected place: the home directory, LPM's
-    /// own directory, the project or the tree (or an ancestor of any), a
-    /// dot-directory at any depth below the home, the home's `Library` or
-    /// `AppData`, or a directory the sandbox withholds by name below the
-    /// folder's common ancestor with the tree. Without a known home, nothing
-    /// outside the tree is read.
-    fn link_folder_access(&self, dir: &Path, approved: bool) -> Result<PathBuf, WithheldReason> {
+    /// link only a copied folder declares grants nothing. No folder is, or
+    /// holds, the project tree, the project, the home directory or LPM's
+    /// own directory, or lies in LPM's own directory, and only a script run
+    /// under an explicit approval (`approved`) reads one. Each place is
+    /// judged by directory identity, so no other name of it gets through.
+    ///
+    /// Inside the project tree, the folder is judged by its path below the
+    /// tree's root, and below the home directory when that lies inside the
+    /// tree. Outside it, the folder must be a package (a folder with a
+    /// `package.json`) that isn't in a dot-directory below the home, the
+    /// home's `Library` or `AppData`, or a directory the sandbox withholds
+    /// by name below the folder's common ancestor with the tree; a checkout
+    /// two or more levels into the home reaches its siblings, judged below
+    /// that common ancestor. Without a known home, nothing outside the tree
+    /// is read.
+    pub(super) fn link_folder_access(
+        &self,
+        dir: &Path,
+        approved: bool,
+    ) -> Result<PathBuf, WithheldReason> {
         let declared = self.declared_links.get_or_init(|| {
             self.project_dir
                 .as_deref()
                 .map(crate::commands::install::declared_link_folders)
                 .unwrap_or_default()
+                .iter()
+                .map(|folder| without_data_volume_prefix(folder).into_owned())
+                .collect()
         });
         if !declared.contains(dir) {
             return Err(NOT_DECLARED);
         }
-        let Some(tree_root) = self.tree_root() else {
-            return Err(NOT_DECLARED);
+        let places = self.places();
+        let (Some(tree), Some(chain)) = (places.tree_root.as_deref(), identity_chain(dir)) else {
+            return Err(UNCHECKABLE);
         };
-        if dir.starts_with(tree_root) {
-            return if lpm_sandbox::read_root_is_withheld(dir, tree_root) {
-                Err(INSIDE_SECRETS)
-            } else {
-                Ok(tree_root.to_path_buf())
-            };
-        }
-        if !approved {
-            return Err(OUTSIDE_UNAPPROVED);
-        }
-        let Some(home) = self.home.as_deref() else {
-            return Err(OUTSIDE_PROTECTED);
+        let holds = |place: Option<&Vec<lpm_workspace::DirectoryIdentity>>| {
+            place.is_some_and(|place| place.contains(&chain[0]))
         };
-        let holds_protected = [
-            Some(tree_root),
-            self.project_dir.as_deref(),
-            Some(home),
-            self.lpm_home.as_deref(),
+        if [
+            places.tree_root.as_ref(),
+            places.project_dir.as_ref(),
+            places.home.as_ref(),
+            places.lpm_home.as_ref(),
         ]
         .into_iter()
-        .flatten()
-        .any(|root| root.starts_with(dir));
-        let in_lpm_home = self
-            .lpm_home
-            .as_deref()
-            .is_some_and(|lpm_home| dir.starts_with(lpm_home));
-        let in_home_hiding_place = dir.strip_prefix(home).is_ok_and(|rest| {
-            let first_is_app_data = rest.components().next().is_some_and(|first| {
-                ["Library", "AppData"]
-                    .iter()
-                    .any(|name| first.as_os_str().eq_ignore_ascii_case(name))
-            });
-            first_is_app_data
-                || rest.components().any(|component| {
-                    component.as_os_str().as_encoded_bytes().first() == Some(&b'.')
-                })
-        });
-        let ancestor = common_ancestor(dir, tree_root);
-        if holds_protected
-            || in_lpm_home
-            || in_home_hiding_place
-            || lpm_sandbox::read_root_is_withheld(dir, &ancestor)
+        .any(holds)
         {
+            return Err(HOLDS_PROTECTED);
+        }
+        // `chain[at]` is the identity of `ancestors[at]`.
+        let ancestors: Vec<&Path> = dir.ancestors().collect();
+        let position = |place: Option<&Vec<lpm_workspace::DirectoryIdentity>>| {
+            let place = place?.first()?;
+            chain.iter().position(|identity| identity == place)
+        };
+        if position(places.lpm_home.as_ref()).is_some() {
+            return Err(IN_LPM_HOME);
+        }
+        if !approved {
+            return Err(UNAPPROVED);
+        }
+        let home_at = position(places.home.as_ref());
+        if let Some(tree_at) = position(places.tree_root.as_ref()) {
+            let tree_root = ancestors[tree_at];
+            if lpm_sandbox::read_root_is_withheld(dir, tree_root) {
+                return Err(INSIDE_SECRETS);
+            }
+            // A home inside the tree keeps its hiding places.
+            if let Some(home_at) = home_at.filter(|home_at| *home_at < tree_at)
+                && in_home_hiding_place(dir, ancestors[home_at], true)
+            {
+                return Err(OUTSIDE_PROTECTED);
+            }
+            return Ok(tree_root.to_path_buf());
+        }
+        if places.home.is_none() {
+            return Err(HOME_UNKNOWN);
+        }
+        // The deepest ancestor the folder shares with the tree; the root of
+        // its path when it shares none.
+        let common_at = chain
+            .iter()
+            .position(|identity| tree.contains(identity))
+            .unwrap_or(ancestors.len() - 1);
+        let common = ancestors[common_at];
+        let hidden = home_at.is_some_and(|home_at| {
+            if home_at >= common_at + 2 {
+                in_home_hiding_place(dir, common, false)
+            } else {
+                in_home_hiding_place(dir, ancestors[home_at], true)
+            }
+        });
+        if hidden || lpm_sandbox::read_root_is_withheld(dir, common) {
             return Err(OUTSIDE_PROTECTED);
         }
         if !dir.join("package.json").is_file() {
             return Err(OUTSIDE_NO_MANIFEST);
         }
-        Ok(ancestor)
+        Ok(common.to_path_buf())
+    }
+
+    /// LPM's own directory, spelled below the granted folder `dir`, when it
+    /// lies inside it: a script reads what it needs of LPM's store through
+    /// grants of its own.
+    fn lpm_home_inside(&self, dir: &Path) -> Option<PathBuf> {
+        let lpm_home = self.lpm_home.as_deref()?;
+        let lpm_home_chain = self.places().lpm_home.as_deref()?;
+        let identity = lpm_workspace::directory_identity(dir)?;
+        let at = lpm_home_chain
+            .iter()
+            .position(|ancestor| *ancestor == identity)?;
+        let holder = lpm_home.ancestors().nth(at)?;
+        Some(dir.join(lpm_home.strip_prefix(holder).ok()?))
     }
 
     /// Say once per run that scripts can't read the linked folder `dir`,
@@ -480,7 +557,9 @@ impl LifecycleTools {
                     )
                 };
                 let (provider, provider_meta) = match linked_folder_provider(&slot, &root)? {
-                    LinkedProvider::Folder(folder, meta) => (folder, meta),
+                    LinkedProvider::Folder(folder, meta) => {
+                        (without_data_volume_prefix(&folder).into_owned(), meta)
+                    }
                     // A link to a folder that doesn't exist yet: nothing to
                     // read and no command to run.
                     LinkedProvider::Missing(meta) => {
@@ -629,6 +708,7 @@ impl LifecycleTools {
                             .binary_search_by(|(granted, _)| granted.cmp(nested))
                             .is_err()
                     })
+                    .chain(workspace_folders.lpm_home_inside(dir))
                     .collect(),
                 dir: dir.clone(),
                 names_checked_below: names_checked_below.clone(),
@@ -981,16 +1061,37 @@ fn linked_folder_provider(slot: &Path, links_root: &Path) -> Result<LinkedProvid
     }
 }
 
-/// The deepest directory both `left` and `right` lie in.
-fn common_ancestor(left: &Path, right: &Path) -> PathBuf {
-    let mut ancestor = PathBuf::new();
-    for (left, right) in left.components().zip(right.components()) {
-        if left != right {
-            break;
+/// `path` without the macOS data volume's own prefix when the shorter name
+/// is the same directory, so a grant names a folder as the kernel checks
+/// it.
+fn without_data_volume_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(target_os = "macos")]
+    if let Ok(rest) = path.strip_prefix("/System/Volumes/Data") {
+        let short = Path::new("/").join(rest);
+        if lpm_workspace::is_same_directory(path, &short) {
+            return std::borrow::Cow::Owned(short);
         }
-        ancestor.push(left.as_os_str());
     }
-    ancestor
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Whether `dir` lies in a hiding place of the home: a directory below
+/// `from` whose name starts with a dot, or, when `from` is the home itself
+/// (`from_home`), its `Library` or `AppData`.
+fn in_home_hiding_place(dir: &Path, from: &Path, from_home: bool) -> bool {
+    let Ok(rest) = dir.strip_prefix(from) else {
+        return true;
+    };
+    let first_is_app_data = from_home
+        && rest.components().next().is_some_and(|first| {
+            ["Library", "AppData"]
+                .iter()
+                .any(|name| first.as_os_str().eq_ignore_ascii_case(name))
+        });
+    first_is_app_data
+        || rest
+            .components()
+            .any(|component| component.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
 }
 
 /// The packages a project's install linked into `project_dir/node_modules`,

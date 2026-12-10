@@ -19,7 +19,7 @@ use crate::workspace_folders::{
     BUILD_CACHE_NAMES, GIT_NAME, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
     canonical_or_given, ends_with_components, folded, is_any, is_secret_dir,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -63,7 +63,11 @@ pub(crate) fn workspace_reads(spec: &SandboxSpec) -> WorkspaceReads {
 /// The walk, with `budget` entries for each folder: one large folder
 /// doesn't take the entries of the others.
 fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
-    let WorkspaceFolders { folders, excluded } = WorkspaceFolders::of(spec);
+    let WorkspaceFolders {
+        folders,
+        excluded,
+        names_checked_below,
+    } = WorkspaceFolders::of(spec);
     let mut walk = Walk {
         allowed: spec
             .secret_read_allow
@@ -72,6 +76,7 @@ fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
             .collect(),
         excluded: excluded.into_iter().collect(),
         folders: folders.iter().cloned().collect(),
+        names_checked_below,
         folder_budget: budget,
         budget,
         cut: false,
@@ -124,6 +129,9 @@ struct Walk {
     excluded: HashSet<PathBuf>,
     /// The spec's folders.
     folders: HashSet<PathBuf>,
+    /// Each folder's ancestor below which its names are checked, where that
+    /// isn't the folder itself.
+    names_checked_below: HashMap<PathBuf, PathBuf>,
     /// The entries each folder's walk may visit.
     folder_budget: usize,
     /// The entries left to visit in the folder being walked.
@@ -167,7 +175,15 @@ impl Walk {
     fn readable_in_folder(&mut self, folder: &Path) -> Readable {
         let outer_budget = std::mem::replace(&mut self.budget, self.folder_budget);
         let outer_cut = std::mem::replace(&mut self.cut, false);
-        let readable = self.readable_under(folder, folder, 0, true);
+        // A name is matched with the folder's own path below where its names
+        // are checked: `.config` granted from its parent still withholds
+        // `gcloud` inside it.
+        let names_root = self
+            .names_checked_below
+            .get(folder)
+            .cloned()
+            .unwrap_or_else(|| folder.to_path_buf());
+        let readable = self.readable_under(&names_root, folder, 0, true);
         if self.cut {
             tracing::warn!(
                 "workspace folder {} is too large or too deep to check in full; \
@@ -407,6 +423,7 @@ mod tests {
             allowed: HashSet::new(),
             excluded: HashSet::new(),
             folders: HashSet::new(),
+            names_checked_below: HashMap::new(),
             folder_budget: budget,
             budget,
             cut: false,
@@ -464,6 +481,28 @@ mod tests {
                 "{withheld} is withheld whole: {reads:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_folder_granted_from_its_parent_withholds_secrets_named_from_there() {
+        let (_temp, root) = temp_folder();
+        for file in ["ws/.config/gcloud/creds.json", "ws/.config/other.txt"] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![folder_checked_below(
+            &root.join("ws/.config"),
+            &root.join("ws"),
+        )]);
+
+        assert!(
+            !readable(&reads, &root.join("ws/.config/gcloud/creds.json")),
+            "{reads:?}"
+        );
+        assert!(
+            readable(&reads, &root.join("ws/.config/other.txt")),
+            "{reads:?}"
+        );
     }
 
     #[test]
