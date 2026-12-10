@@ -69,12 +69,14 @@ impl RunAccess {
 
     /// Names `other`'s entries too, each once.
     fn add(&mut self, other: &Self) {
-        fn add<T: Clone + PartialEq>(held: &mut Vec<T>, more: &[T]) {
-            for entry in more {
-                if !held.contains(entry) {
-                    held.push(entry.clone());
-                }
-            }
+        fn add<T: Clone + Eq + std::hash::Hash>(held: &mut Vec<T>, more: &[T]) {
+            let mut named: std::collections::HashSet<&T> = held.iter().collect();
+            let fresh: Vec<T> = more
+                .iter()
+                .filter(|entry| named.insert(*entry))
+                .cloned()
+                .collect();
+            held.extend(fresh);
         }
         add(&mut self.traversed, &other.traversed);
         add(&mut self.links, &other.links);
@@ -84,11 +86,14 @@ impl RunAccess {
 
     /// Stops naming `other`'s entries.
     fn remove(&mut self, other: &Self) {
-        self.traversed
-            .retain(|path| !other.traversed.contains(path));
-        self.links.retain(|path| !other.links.contains(path));
-        self.denied.retain(|path| !other.denied.contains(path));
-        self.jobs.retain(|name| !other.jobs.contains(name));
+        fn remove<T: Eq + std::hash::Hash>(held: &mut Vec<T>, gone: &[T]) {
+            let gone: std::collections::HashSet<&T> = gone.iter().collect();
+            held.retain(|entry| !gone.contains(entry));
+        }
+        remove(&mut self.traversed, &other.traversed);
+        remove(&mut self.links, &other.links);
+        remove(&mut self.denied, &other.denied);
+        remove(&mut self.jobs, &other.jobs);
     }
 }
 
@@ -1810,6 +1815,44 @@ mod tests {
         revoke_stale_grants(&record, std::slice::from_ref(&kept), sid.0).unwrap();
 
         assert_eq!(read_record(&record).run, left);
+    }
+
+    /// `count` links shaped like a store's, one in each package's entry.
+    fn store_links(count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|index| {
+                PathBuf::from(format!(
+                    r"C:\Users\someone\.lpm\store\v2\links\package-{index:05}@1.0.0+0123456789abcdef\node_modules\dependency-{index:05}"
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_record_names_and_forgets_thousands_of_links_in_time_linear_in_their_number() {
+        let access = RunAccess {
+            links: store_links(5_000),
+            ..RunAccess::default()
+        };
+        let mut recorded = RunAccess::default();
+
+        let started = std::time::Instant::now();
+        recorded.add(&access);
+        let added = started.elapsed();
+        let named = recorded.links.len();
+        let started = std::time::Instant::now();
+        recorded.remove(&access);
+        let removed = started.elapsed();
+
+        eprintln!("5,000 links: named in {added:?}, forgotten in {removed:?}");
+        assert_eq!(named, 5_000);
+        assert!(recorded.is_empty());
+        // A few milliseconds when each link is looked up once; seconds when
+        // each is compared with every other.
+        assert!(
+            added + removed < std::time::Duration::from_millis(250),
+            "naming 5,000 links took {added:?}, forgetting them {removed:?}"
+        );
     }
 
     #[test]
