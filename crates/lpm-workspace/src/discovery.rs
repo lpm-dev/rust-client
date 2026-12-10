@@ -1515,6 +1515,10 @@ struct PnpmWorkspaceManifest {
     catalogs: HashMap<String, HashMap<String, String>>,
     #[serde(default, rename = "cleanupUnusedCatalogs")]
     cleanup_unused_catalogs: Option<bool>,
+    #[serde(default, rename = "injectWorkspacePackages")]
+    inject_workspace_packages: Option<bool>,
+    #[serde(default, rename = "syncInjectedDepsAfterScripts")]
+    sync_injected_deps_after_scripts: Option<Vec<String>>,
     #[serde(default)]
     overrides: HashMap<String, serde_yaml::Value>,
 }
@@ -1524,6 +1528,8 @@ struct PnpmWorkspaceConfig {
     packages: Vec<String>,
     catalogs: HashMap<String, HashMap<String, String>>,
     cleanup_unused_catalogs: Option<bool>,
+    inject_workspace_packages: Option<bool>,
+    sync_injected_deps_after_scripts: Option<Vec<String>>,
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
 }
@@ -1553,6 +1559,8 @@ impl PnpmWorkspaceManifest {
             packages: self.packages,
             catalogs,
             cleanup_unused_catalogs: self.cleanup_unused_catalogs,
+            inject_workspace_packages: self.inject_workspace_packages,
+            sync_injected_deps_after_scripts: self.sync_injected_deps_after_scripts,
             overrides,
             unsupported_override_values,
         }
@@ -1605,6 +1613,18 @@ fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWork
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
         if lpm.cleanup_unused_catalogs.is_none() {
             lpm.cleanup_unused_catalogs = Some(cleanup_unused_catalogs);
+        }
+    }
+    if let Some(inject_workspace_packages) = config.inject_workspace_packages {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.inject_workspace_packages.is_none() {
+            lpm.inject_workspace_packages = Some(inject_workspace_packages);
+        }
+    }
+    if let Some(scripts) = &config.sync_injected_deps_after_scripts {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.sync_injected_deps_after_scripts.is_none() {
+            lpm.sync_injected_deps_after_scripts = Some(scripts.clone());
         }
     }
 
@@ -3762,6 +3782,45 @@ cleanupUnusedCatalogs: true
                 .and_then(|lpm| lpm.cleanup_unused_catalogs),
             Some(false),
             "package.json lpm.cleanupUnusedCatalogs should win over pnpm-workspace.yaml"
+        );
+    }
+
+    fn pnpm_workspace_with(root_manifest: &str, yaml: &str) -> Workspace {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(dir.path(), root_manifest);
+        fs::write(dir.path().join("pnpm-workspace.yaml"), yaml).unwrap();
+        let member_dir = dir.path().join("packages/app");
+        fs::create_dir_all(&member_dir).unwrap();
+        create_package_json(&member_dir, r#"{ "name": "app", "version": "1.0.0" }"#);
+        discover_workspace(dir.path())
+            .expect("discovery reads pnpm-workspace.yaml")
+            .expect("workspace is discovered")
+    }
+
+    #[test]
+    fn discover_workspace_reads_the_injection_settings_from_pnpm_workspace_yaml() {
+        let ws = pnpm_workspace_with(
+            r#"{ "name": "root" }"#,
+            "packages:\n  - \"packages/*\"\ninjectWorkspacePackages: true\nsyncInjectedDepsAfterScripts:\n  - build\n",
+        );
+        assert!(ws.root_package.inject_workspace_packages());
+        assert_eq!(
+            ws.root_package.sync_injected_deps_after_scripts(),
+            ["build"]
+        );
+    }
+
+    #[test]
+    fn package_json_injection_settings_override_pnpm_workspace_yaml() {
+        let ws = pnpm_workspace_with(
+            r#"{ "name": "root", "lpm": { "injectWorkspacePackages": false, "syncInjectedDepsAfterScripts": [] } }"#,
+            "packages:\n  - \"packages/*\"\ninjectWorkspacePackages: true\nsyncInjectedDepsAfterScripts:\n  - build\n",
+        );
+        assert!(!ws.root_package.inject_workspace_packages());
+        assert!(
+            ws.root_package
+                .sync_injected_deps_after_scripts()
+                .is_empty()
         );
     }
 

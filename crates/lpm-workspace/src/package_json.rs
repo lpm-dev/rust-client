@@ -40,6 +40,13 @@ pub struct PackageJson {
 
     pub optional_dependencies: HashMap<String, String>,
 
+    /// `dependenciesMeta` — per-dependency install settings, keyed by the
+    /// name the project declares the dependency under. Only `injected` is
+    /// read (see [`WorkspaceInjection`]). Lossy parse, as for
+    /// `peerDependenciesMeta`: an entry of a shape LPM doesn't model is
+    /// dropped.
+    pub dependencies_meta: HashMap<String, DependencyMeta>,
+
     /// npm overrides / yarn resolutions — force specific versions for
     /// direct and transitive dependencies.
     ///
@@ -128,6 +135,39 @@ pub struct PackageJson {
     pub pnpm: Option<PnpmRaw>,
 }
 
+impl PackageJson {
+    /// The specifier an install uses for the dependency the project declares
+    /// as `name`: from `optionalDependencies`, else `dependencies`, else
+    /// `devDependencies`, else `peerDependencies`.
+    pub fn declared_dependency_spec(&self, name: &str) -> Option<&str> {
+        self.optional_dependencies
+            .get(name)
+            .or_else(|| self.dependencies.get(name))
+            .or_else(|| self.dev_dependencies.get(name))
+            .or_else(|| self.peer_dependencies.get(name))
+            .map(String::as_str)
+    }
+
+    /// Whether this workspace root manifest sets `injectWorkspacePackages`
+    /// (see [`WorkspaceInjection`]).
+    #[inline]
+    pub fn inject_workspace_packages(&self) -> bool {
+        self.lpm
+            .as_ref()
+            .and_then(|lpm| lpm.inject_workspace_packages)
+            .unwrap_or(false)
+    }
+
+    /// The scripts this workspace root manifest names in
+    /// `syncInjectedDepsAfterScripts`.
+    pub fn sync_injected_deps_after_scripts(&self) -> &[String] {
+        self.lpm
+            .as_ref()
+            .and_then(|lpm| lpm.sync_injected_deps_after_scripts.as_deref())
+            .unwrap_or_default()
+    }
+}
+
 impl<'de> Deserialize<'de> for PackageJson {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -157,6 +197,7 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         peer_dependencies: lossy_string_map_from_value(obj.get("peerDependencies")),
         peer_dependencies_meta: peer_meta_map_from_value(obj.get("peerDependenciesMeta")),
         optional_dependencies: lossy_string_map_from_value(obj.get("optionalDependencies")),
+        dependencies_meta: dependency_meta_map_from_value(obj.get("dependenciesMeta")),
         overrides,
         resolutions,
         unsupported_override_values,
@@ -299,6 +340,22 @@ fn peer_meta_map_from_value(
         .collect()
 }
 
+fn dependency_meta_map_from_value(
+    value: Option<&serde_json::Value>,
+) -> HashMap<String, DependencyMeta> {
+    let Some(obj) = value.and_then(serde_json::Value::as_object) else {
+        return HashMap::new();
+    };
+
+    obj.iter()
+        .filter_map(|(key, value)| {
+            serde_json::from_value(value.clone())
+                .ok()
+                .map(|meta| (key.clone(), meta))
+        })
+        .collect()
+}
+
 fn bin_config_from_value(value: &serde_json::Value) -> Option<BinConfig> {
     if let Some(path) = value.as_str() {
         return Some(BinConfig::Single(path.to_string()));
@@ -338,6 +395,79 @@ pub struct PeerDependencyMeta {
     /// silent skip rather than a resolution error.
     #[serde(default)]
     pub optional: bool,
+}
+
+/// Per-dependency metadata from `dependenciesMeta`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DependencyMeta {
+    /// `true` installs a workspace dependency as a copy of the member's
+    /// files in the store rather than as a link to its folder.
+    #[serde(default)]
+    pub injected: bool,
+}
+
+/// How a project installs its workspace dependencies: as links to the
+/// members' folders (the default), or as copies of their files in the store
+/// ("injected"), which the project resolves like registry packages, with its
+/// own instances of their peers.
+///
+/// A dependency is injected when the workspace sets
+/// `injectWorkspacePackages: true` (in `pnpm-workspace.yaml`, or as
+/// `lpm.injectWorkspacePackages` in the workspace root's `package.json`,
+/// which wins), or when the project's `dependenciesMeta.<name>.injected` is
+/// `true`. `injected: false` doesn't opt a dependency out of the workspace
+/// setting. A dependency the project declares with `link:` is always a link.
+/// These match pnpm's `injectWorkspacePackages` and
+/// `dependenciesMeta.*.injected`.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceInjection<'a> {
+    inject_all: bool,
+    consumer: &'a PackageJson,
+}
+
+impl<'a> WorkspaceInjection<'a> {
+    /// The injection the project `consumer` gets in the workspace whose root
+    /// manifest, with `pnpm-workspace.yaml` merged in, is `workspace_root`.
+    pub fn new(workspace_root: &PackageJson, consumer: &'a PackageJson) -> Self {
+        Self {
+            inject_all: workspace_root.inject_workspace_packages(),
+            consumer,
+        }
+    }
+
+    /// Whether every workspace dependency, at any depth, is injected.
+    #[inline]
+    pub fn injects_all(&self) -> bool {
+        self.inject_all
+    }
+
+    /// Whether the project injects none of its workspace dependencies.
+    pub fn is_none(&self) -> bool {
+        !self.inject_all
+            && !self
+                .consumer
+                .dependencies_meta
+                .values()
+                .any(|meta| meta.injected)
+    }
+
+    /// Whether the project installs the workspace member it depends on, or
+    /// peers on, under `name` as a copy.
+    pub fn injects(&self, name: &str) -> bool {
+        if self
+            .consumer
+            .declared_dependency_spec(name)
+            .is_some_and(|spec| spec.starts_with("link:"))
+        {
+            return false;
+        }
+        self.inject_all
+            || self
+                .consumer
+                .dependencies_meta
+                .get(name)
+                .is_some_and(|meta| meta.injected)
+    }
 }
 
 /// Untyped capture of the `pnpm` namespace in `package.json`.
@@ -597,6 +727,21 @@ pub struct LpmConfig {
     /// Removes catalog entries no root/member manifest references after install.
     #[serde(default, rename = "cleanupUnusedCatalogs")]
     pub cleanup_unused_catalogs: Option<bool>,
+
+    /// Installs every workspace dependency as a copy of the member's files
+    /// rather than a link to its folder (see [`WorkspaceInjection`]). Read
+    /// from the workspace root's manifest only; wins over
+    /// `injectWorkspacePackages` in `pnpm-workspace.yaml`.
+    #[serde(default, rename = "injectWorkspacePackages")]
+    pub inject_workspace_packages: Option<bool>,
+
+    /// Script names after which `lpm run` refreshes the copies of the
+    /// member it ran in that other projects of the workspace install
+    /// (`injected` dependencies). Read from the workspace root's manifest
+    /// only; wins over `syncInjectedDepsAfterScripts` in
+    /// `pnpm-workspace.yaml`.
+    #[serde(default, rename = "syncInjectedDepsAfterScripts")]
+    pub sync_injected_deps_after_scripts: Option<Vec<String>>,
 }
 
 /// Save policy for dependencies that have a matching default catalog entry.
@@ -1130,6 +1275,119 @@ mod tests {
 
     fn create_package_json(dir: &Path, content: &str) {
         fs::write(dir.join("package.json"), content).unwrap();
+    }
+
+    fn manifest(json: &str) -> PackageJson {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn dependencies_meta_reads_injected_and_drops_entries_of_other_shapes() {
+        let pkg = manifest(
+            r#"{
+                "name": "app",
+                "dependenciesMeta": {
+                    "lib": { "injected": true },
+                    "other": { "injected": false, "node": "x" },
+                    "bad": { "injected": "yes" },
+                    "worse": true
+                }
+            }"#,
+        );
+        assert_eq!(
+            pkg.dependencies_meta.get("lib"),
+            Some(&DependencyMeta { injected: true })
+        );
+        assert_eq!(
+            pkg.dependencies_meta.get("other"),
+            Some(&DependencyMeta { injected: false })
+        );
+        assert!(!pkg.dependencies_meta.contains_key("bad"));
+        assert!(!pkg.dependencies_meta.contains_key("worse"));
+    }
+
+    #[test]
+    fn declared_dependency_spec_prefers_optional_then_regular_then_dev_then_peer() {
+        let pkg = manifest(
+            r#"{
+                "optionalDependencies": { "a": "optional" },
+                "dependencies": { "a": "regular", "b": "regular" },
+                "devDependencies": { "b": "dev", "c": "dev" },
+                "peerDependencies": { "c": "peer", "d": "peer" }
+            }"#,
+        );
+        assert_eq!(pkg.declared_dependency_spec("a"), Some("optional"));
+        assert_eq!(pkg.declared_dependency_spec("b"), Some("regular"));
+        assert_eq!(pkg.declared_dependency_spec("c"), Some("dev"));
+        assert_eq!(pkg.declared_dependency_spec("d"), Some("peer"));
+        assert_eq!(pkg.declared_dependency_spec("e"), None);
+    }
+
+    #[test]
+    fn workspace_injection_injects_only_dependencies_the_project_marks() {
+        let root = manifest(r#"{ "name": "root" }"#);
+        let consumer = manifest(
+            r#"{
+                "dependencies": { "lib": "workspace:*", "core": "workspace:*" },
+                "dependenciesMeta": { "lib": { "injected": true }, "core": { "injected": false } }
+            }"#,
+        );
+        let injection = WorkspaceInjection::new(&root, &consumer);
+        assert!(!injection.is_none());
+        assert!(!injection.injects_all());
+        assert!(injection.injects("lib"));
+        assert!(!injection.injects("core"));
+        assert!(!injection.injects("unlisted"));
+    }
+
+    #[test]
+    fn workspace_injection_is_none_without_settings() {
+        let root = manifest(r#"{ "name": "root" }"#);
+        let consumer = manifest(
+            r#"{ "dependencies": { "lib": "workspace:*" }, "dependenciesMeta": { "lib": { "injected": false } } }"#,
+        );
+        let injection = WorkspaceInjection::new(&root, &consumer);
+        assert!(injection.is_none());
+        assert!(!injection.injects("lib"));
+    }
+
+    #[test]
+    fn inject_workspace_packages_injects_every_dependency_even_one_marked_not_injected() {
+        let root = manifest(r#"{ "name": "root", "lpm": { "injectWorkspacePackages": true } }"#);
+        let consumer = manifest(
+            r#"{
+                "dependencies": { "lib": "workspace:*", "core": "^1.0.0" },
+                "dependenciesMeta": { "core": { "injected": false } }
+            }"#,
+        );
+        let injection = WorkspaceInjection::new(&root, &consumer);
+        assert!(injection.injects_all());
+        assert!(injection.injects("lib"));
+        assert!(injection.injects("core"));
+    }
+
+    #[test]
+    fn workspace_injection_never_injects_a_link_dependency() {
+        let root = manifest(r#"{ "name": "root", "lpm": { "injectWorkspacePackages": true } }"#);
+        let consumer = manifest(
+            r#"{
+                "dependencies": { "lib": "link:../lib" },
+                "dependenciesMeta": { "lib": { "injected": true } }
+            }"#,
+        );
+        assert!(!WorkspaceInjection::new(&root, &consumer).injects("lib"));
+    }
+
+    #[test]
+    fn lpm_config_reads_the_injection_settings() {
+        let pkg = manifest(
+            r#"{ "lpm": { "injectWorkspacePackages": true, "syncInjectedDepsAfterScripts": ["build", "compile"] } }"#,
+        );
+        assert!(pkg.inject_workspace_packages());
+        assert_eq!(pkg.sync_injected_deps_after_scripts(), ["build", "compile"]);
+        let unset = manifest(r#"{ "name": "plain" }"#);
+        assert!(!unset.inject_workspace_packages());
+        assert!(unset.sync_injected_deps_after_scripts().is_empty());
     }
 
     #[test]

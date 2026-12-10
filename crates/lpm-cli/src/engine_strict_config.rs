@@ -71,27 +71,15 @@ pub(crate) fn resolve_for_root_with_global(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lpm_workspace::{LpmConfig, PackageJson, TrustedDependencies};
+    use lpm_workspace::{LpmConfig, PackageJson};
     use std::path::Path;
     use tempfile::tempdir;
 
     fn pkg_with_lpm(engine_strict: Option<bool>) -> PackageJson {
         PackageJson {
             lpm: Some(LpmConfig {
-                strict_deps: None,
-                linker: None,
-                trusted_dependencies: TrustedDependencies::default(),
-                minimum_release_age: None,
-                minimum_release_age_exclude: Vec::new(),
-                minimum_release_age_policy: None,
                 engine_strict,
-                overrides: Default::default(),
-                patched_dependencies: Default::default(),
-                peer_dependency_rules: Default::default(),
-                auto_install_peers: None,
-                strict_peer_dependencies: None,
-                catalog_mode: None,
-                cleanup_unused_catalogs: None,
+                ..LpmConfig::default()
             }),
             ..Default::default()
         }
