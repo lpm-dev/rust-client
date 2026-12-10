@@ -3642,6 +3642,42 @@ fn a_member_bin_plan_reads_a_member_again_only_when_picked_or_when_reporting_a_s
 
 #[cfg(unix)]
 #[test]
+fn a_quiet_member_bin_pass_leaves_a_script_it_cannot_shim_yet_for_the_reporting_pass() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let bin_dir = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tool = member_with_bin(dir.path(), "tool", "tool");
+    // Half written: not executable and no shebang yet.
+    let script = tool.join("bin/cli.js");
+    std::fs::write(&script, "").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &tool,
+    }];
+    let mut plan = WorkspaceMemberBinPlan::new(&project, &sources);
+
+    assert_eq!(plan.link(MissingBinTarget::Skip, |_| false).unwrap(), 0);
+
+    std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        plan.link(MissingBinTarget::Skip, |_| false).unwrap(),
+        0,
+        "a quiet pass doesn't read the member again"
+    );
+    assert_eq!(
+        plan.link(MissingBinTarget::Warn, |_| false).unwrap(),
+        1,
+        "the reporting pass reads what was left out"
+    );
+    assert!(bin_dir.join("tool").symlink_metadata().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_workspace_member_bin_leaves_a_dependencys_shim_and_replaces_only_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("app");

@@ -9180,8 +9180,9 @@ async fn a_frozen_or_offline_install_links_a_member_an_older_lockfile_records_as
             assert_install_succeeded(&output, &context);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.contains("lpm.lock records workspace member @fixture/lib as a copy")
-                    && stderr.contains("run `lpm install` and commit lpm.lock"),
+                stderr.contains(
+                    "lpm.lock records workspace member @fixture/lib as a copy, which this install links to its directory instead; run `lpm install` and commit lpm.lock"
+                ),
                 "{context}: the install says the lockfile is out of date\n{stderr}"
             );
             assert!(lib_is_linked_to_its_directory(&project), "{context}");
@@ -11304,9 +11305,14 @@ async fn a_member_only_the_roots_former_peer_provider_reached_is_not_installed_f
 
 /// Moves every project's `node_modules` (and the given extra folders) out,
 /// so the next install replays the lockfile from scratch.
-fn clear_installs(project: &TempProject, dirs: &[&str]) {
-    for dir in dirs {
-        std::fs::remove_dir_all(project.path().join(dir)).ok();
+fn clear_installs(project: &TempProject, entries: &[&str]) {
+    for entry in entries {
+        let path = project.path().join(entry);
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&path).unwrap(),
+            Ok(_) => std::fs::remove_file(&path).unwrap(),
+            Err(_) => {}
+        }
     }
 }
 
@@ -11535,7 +11541,140 @@ fn a_root_in_a_cycle_shims_the_bins_its_cycle_builds_after_deferring_them() {
 }
 
 #[test]
-fn a_root_in_a_long_cycle_reads_a_members_bins_again_only_when_that_member_finishes() {
+fn a_project_shims_the_bin_a_scripted_project_later_in_its_cycle_builds() {
+    // A scripted root that a member links, and a member linking a later
+    // member of its cycle, each install before the bin exists.
+    for (case, root_extra, members, shim_dir, command) in [
+        (
+            "a scripted root",
+            r#", "dependencies": { "a": "workspace:*" }, "scripts": { "postinstall": "node -e 0" }"#,
+            &[("a", "a-cli", "ws-root")][..],
+            "",
+            "a-cli",
+        ),
+        (
+            "a member",
+            "",
+            &[("a-app", "", "z-tool"), ("z-tool", "z-tool-cli", "a-app")][..],
+            "packages/a-app",
+            "z-tool-cli",
+        ),
+    ] {
+        let project = TempProject::empty(&format!(
+            r#"{{ "name": "ws-root", "version": "1.0.0", "workspaces": ["packages/*"]{root_extra} }}"#
+        ));
+        for (name, bin, linked) in members {
+            let built = if bin.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#", "bin": {{ "{bin}": "bin/cli.js" }}, "scripts": {{ "postinstall": "{DELAYED_BIN}" }}"#
+                )
+            };
+            project.write_file(
+                &format!("packages/{name}/package.json"),
+                &format!(
+                    r#"{{ "name": "{name}", "version": "1.0.0", "dependencies": {{ "{linked}": "workspace:*" }}{built} }}"#
+                ),
+            );
+        }
+        for (step, concurrency, extra) in [
+            ("cold", "4", &[][..]),
+            (
+                "frozen replay one at a time",
+                "1",
+                &["--frozen-lockfile"][..],
+            ),
+        ] {
+            let mut cleared = vec!["node_modules".to_string()];
+            for (name, _, _) in members {
+                cleared.push(format!("packages/{name}/node_modules"));
+                cleared.push(format!("packages/{name}/bin"));
+            }
+            clear_installs(
+                &project,
+                &cleared.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            let context = format!("{case}, {step}");
+            let output = lpm(&project)
+                .env("LPM_STORE_VERSION", "v2")
+                .env("LPM_WORKSPACE_CONCURRENCY", concurrency)
+                .args(["install", "--recursive"])
+                .args(extra)
+                .args(INSTALL_FLAGS)
+                .output()
+                .expect("run install");
+            assert_install_succeeded(&output, &context);
+            assert!(
+                member_bin_shim(&project, shim_dir, command)
+                    .symlink_metadata()
+                    .is_ok(),
+                "{context}: {command} is shimmed in {shim_dir:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains("cannot resolve bin target"),
+                "{context}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hook_of_a_project_linking_a_scripted_root_in_a_cycle_finds_the_bins_its_cycle_built() {
+    // `a` builds its bin while `consumer`, which waits for the root's cycle,
+    // runs it from the root's `.bin`.
+    let project = TempProject::empty(
+        r#"{ "name": "ws-root", "version": "1.0.0", "workspaces": ["packages/*"], "dependencies": { "a": "workspace:*" }, "scripts": { "postinstall": "node -e 0" } }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        &format!(
+            r#"{{ "name": "a", "version": "1.0.0", "bin": {{ "a-cli": "bin/cli.js" }}, "scripts": {{ "postinstall": "{DELAYED_BIN}" }}, "dependencies": {{ "ws-root": "workspace:*" }} }}"#
+        ),
+    );
+    project.write_file(
+        "packages/consumer/package.json",
+        r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "ws-root": "workspace:*" }, "scripts": { "postinstall": "a-cli" } }"#,
+    );
+    for (context, concurrency, extra) in [
+        ("cold", "4", &[][..]),
+        ("frozen replay", "4", &["--frozen-lockfile"][..]),
+        (
+            "frozen replay one at a time",
+            "1",
+            &["--frozen-lockfile"][..],
+        ),
+    ] {
+        clear_installs(
+            &project,
+            &[
+                "node_modules",
+                "packages/a/node_modules",
+                "packages/consumer/node_modules",
+                "packages/a/bin",
+            ],
+        );
+        let output = lpm(&project)
+            .env("LPM_STORE_VERSION", "v2")
+            .env("LPM_WORKSPACE_CONCURRENCY", concurrency)
+            .args(["install", "--recursive"])
+            .args(extra)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+        assert_install_succeeded(&output, context);
+        assert!(
+            member_bin_shim(&project, "", "a-cli")
+                .symlink_metadata()
+                .is_ok(),
+            "{context}: the root shims a-cli"
+        );
+    }
+}
+
+#[test]
+fn a_root_in_a_long_cycle_reports_a_members_invalid_bin_once() {
     let names: Vec<String> = (0..16).map(|index| format!("m{index:02}")).collect();
     let dependencies: serde_json::Map<String, serde_json::Value> = names
         .iter()
@@ -11575,11 +11714,10 @@ fn a_root_in_a_long_cycle_reads_a_members_bins_again_only_when_that_member_finis
         .expect("run install");
     assert_install_succeeded(&output, "install the cycle");
 
-    // Once when the root's install reads it, once when `m00` finishes: not
-    // again for each other project of the cycle.
+    // Passes before the cycle finishes leave it for the last one to report.
     let stderr = String::from_utf8_lossy(&output.stderr);
     let warnings = stderr.matches("workspace member bin \"bad/name\"").count();
-    assert!((1..=2).contains(&warnings), "{warnings} warnings\n{stderr}");
+    assert_eq!(warnings, 1, "{stderr}");
 }
 
 #[test]
@@ -11608,6 +11746,11 @@ fn a_root_shims_the_bin_a_scripted_project_later_in_its_own_cycle_builds() {
             cleared.push("lpm.lock");
         }
         clear_installs(&project, &cleared);
+        assert_eq!(
+            project.path().join("lpm.lock").exists(),
+            !extra.is_empty(),
+            "{context}: a cold install starts without a lockfile"
+        );
         let output = lpm(&project)
             .env("LPM_STORE_VERSION", "v2")
             .env("LPM_WORKSPACE_CONCURRENCY", concurrency)

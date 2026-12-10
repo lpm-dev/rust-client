@@ -675,18 +675,25 @@ async fn run_selected_workspace_install(
                 replay_package_counts.as_deref(),
             );
             let mut cycles = TargetCycles::new(&targets);
-            // The folders of the targets finished since the deferring root's
-            // last shim pass: that pass reads only their members again.
-            let target_dirs: Vec<PathBuf> = if root_deferring_member_bins.is_some() {
-                targets.iter().map(|target| target.path.clone()).collect()
-            } else {
-                Vec::new()
-            };
+            // A target followed in its cycle by a scripted one installs before
+            // that one builds its bins: its shims go in again as each scripted
+            // project of its cycle finishes.
+            let later_scripted = later_scripted_cycle_mates(&targets);
+            let scripted: Vec<bool> = targets
+                .iter()
+                .map(|target| target.lifecycle.has_scripts())
+                .collect();
+            let target_dirs: Vec<PathBuf> =
+                if root_deferring_member_bins.is_some() || later_scripted.contains(&true) {
+                    targets.iter().map(|target| target.path.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+            let mut cycle_shim_plans: Vec<Option<super::workspace::DeferredMemberBins>> =
+                (0..target_count).map(|_| None).collect();
+            // The targets finished since the deferring root's install read its
+            // members: its first shim pass reads only theirs again.
             let mut finished_since_root_shims: Vec<usize> = Vec::new();
-            let finished_since = |finished: &[usize]| {
-                let dirs: Vec<&Path> = finished.iter().map(|&index| target_dirs[index].as_path()).collect();
-                move |folder: &Path| dirs.iter().any(|dir| folder.starts_with(dir))
-            };
             let mut plans: Vec<Option<WorkspaceInstallTarget>> =
                 targets.drain(..).map(Some).collect();
             // `done`: the target's task finished. `finished`: the target is
@@ -705,9 +712,6 @@ async fn run_selected_workspace_install(
                 crate::commands::root_lifecycle::RootProjectLifecycle,
             )> = None;
             let mut deferred_root_member_bins = None::<super::workspace::DeferredMemberBins>;
-            // The deferring root's cycle had projects left when its shims went
-            // in: their bins get linked as each of them finishes.
-            let mut relink_root_member_bins = false;
             let mut first_error: Option<LpmError> = None;
             // A member whose Pool attribution is unconfirmed finished: the
             // workspace commits it with the rest and reports it after.
@@ -773,6 +777,11 @@ async fn run_selected_workspace_install(
                             recursive_target =
                                 recursive_target.deferring_member_bins(member_bins.clone());
                             deferred_root_member_bins = Some(member_bins);
+                        } else if later_scripted[index] {
+                            let member_bins = super::workspace::DeferredMemberBins::new(&plan.path);
+                            recursive_target =
+                                recursive_target.deferring_member_bins(member_bins.clone());
+                            cycle_shim_plans[index] = Some(member_bins);
                         }
                         started_at[index] = Some(Instant::now());
                         spawn_workspace_target_install(
@@ -811,7 +820,10 @@ async fn run_selected_workspace_install(
                 let Some(joined) = in_flight.join_next().await else {
                     break;
                 };
+                // The targets finished in this turn, the joined one and a root
+                // whose deferred shims went in.
                 let mut joined_finished = None;
+                let mut root_settled = None;
                 match joined {
                     (index, Ok(result)) => {
                         done[index] = true;
@@ -869,42 +881,38 @@ async fn run_selected_workspace_install(
                     && !finished[root]
                     && cycles.links_settled(root)
                 {
-                    relink_root_member_bins = cycles.cycle_has_others_unfinished(root);
-                    let missing = if relink_root_member_bins {
-                        lpm_linker::v2::MissingBinTarget::Skip
-                    } else {
-                        lpm_linker::v2::MissingBinTarget::Warn
-                    };
-                    let linked = member_bins.link(missing, finished_since(&finished_since_root_shims));
+                    let cycle_unfinished = cycles.cycle_has_others_unfinished(root);
+                    let linked = member_bins.link(
+                        shim_pass(!cycle_unfinished),
+                        reread_finished(&target_dirs, &finished_since_root_shims),
+                    );
                     finished_since_root_shims.clear();
                     match linked {
                         Ok(()) => {
                             finished[root] = true;
                             cycles.finish(root);
+                            root_settled = Some(root);
+                            if cycle_unfinished {
+                                cycle_shim_plans[root] = Some(member_bins.clone());
+                            }
                         }
                         Err(error) => first_error = Some(error),
                     }
-                } else if first_error.is_none()
-                    && relink_root_member_bins
-                    && let (Some(root), Some(member_bins), Some(index)) = (
-                        root_deferring_member_bins,
-                        &deferred_root_member_bins,
-                        joined_finished,
-                    )
-                    && cycles.same_cycle(index, root)
-                {
-                    // A project of the root's cycle finished after the root's
-                    // shims went in: shim the bins its scripts built before
-                    // the targets waiting on that cycle start.
-                    relink_root_member_bins = cycles.cycle_has_others_unfinished(root);
-                    let missing = if relink_root_member_bins {
-                        lpm_linker::v2::MissingBinTarget::Skip
-                    } else {
-                        lpm_linker::v2::MissingBinTarget::Warn
-                    };
-                    let linked = member_bins.link(missing, finished_since(&finished_since_root_shims));
-                    finished_since_root_shims.clear();
-                    if let Err(error) = linked {
+                }
+                // A project of a cycle finished: the shims of the projects of
+                // that cycle that installed before it built its bins go in
+                // again, before the targets waiting on the cycle start.
+                for index in joined_finished.into_iter().chain(root_settled) {
+                    if first_error.is_none()
+                        && let Err(error) = relink_cycle_shims(
+                            &cycles,
+                            &mut cycle_shim_plans,
+                            &done,
+                            &scripted,
+                            &target_dirs,
+                            index,
+                        )
+                    {
                         first_error = Some(error);
                     }
                 }
@@ -914,10 +922,10 @@ async fn run_selected_workspace_install(
             if first_error.is_none()
                 && let (Some(root), Some(member_bins)) =
                     (root_deferring_member_bins, &deferred_root_member_bins)
-                && (!finished[root] || relink_root_member_bins)
+                && !finished[root]
                 && let Err(error) = member_bins.link(
                     lpm_linker::v2::MissingBinTarget::Warn,
-                    finished_since(&finished_since_root_shims),
+                    reread_finished(&target_dirs, &finished_since_root_shims),
                 )
             {
                 first_error = Some(error);
@@ -1772,6 +1780,80 @@ fn targets_waiting_for_scripts(targets: &[WorkspaceInstallTarget]) -> Vec<bool> 
         .collect()
 }
 
+/// Per target, whether a scripted target comes after it in its cycle.
+fn later_scripted_cycle_mates(targets: &[WorkspaceInstallTarget]) -> Vec<bool> {
+    let mut later = vec![false; targets.len()];
+    let mut scripted_after = false;
+    for index in (0..targets.len()).rev() {
+        if index + 1 == targets.len()
+            || targets[index + 1].cycle_start != targets[index].cycle_start
+        {
+            scripted_after = false;
+        }
+        later[index] = scripted_after;
+        scripted_after |= targets[index].lifecycle.has_scripts();
+    }
+    later
+}
+
+/// How a pass over member bin shims treats a bin not built yet: reported
+/// once nothing that could still build it is left.
+#[inline]
+fn shim_pass(nothing_left_to_build: bool) -> lpm_linker::v2::MissingBinTarget {
+    if nothing_left_to_build {
+        lpm_linker::v2::MissingBinTarget::Warn
+    } else {
+        lpm_linker::v2::MissingBinTarget::Skip
+    }
+}
+
+/// Picks the member folders inside the folders of the `finished` targets.
+fn reread_finished<'a>(
+    target_dirs: &'a [PathBuf],
+    finished: &'a [usize],
+) -> impl Fn(&Path) -> bool + 'a {
+    move |folder| {
+        finished
+            .iter()
+            .any(|&index| folder.starts_with(&target_dirs[index]))
+    }
+}
+
+/// After `finished` finished, the shims of the installed projects of its
+/// cycle that keep theirs for later go in again, reading its members anew:
+/// a scripted project may have built bins, and once the whole cycle has
+/// finished a bin still missing is reported and the plans let go.
+fn relink_cycle_shims(
+    cycles: &TargetCycles,
+    plans: &mut [Option<super::workspace::DeferredMemberBins>],
+    done: &[bool],
+    scripted: &[bool],
+    target_dirs: &[PathBuf],
+    finished: usize,
+) -> Result<(), LpmError> {
+    let cycle_done = cycles.cycle_finished(finished);
+    if !scripted[finished] && !cycle_done {
+        return Ok(());
+    }
+    let missing = shim_pass(cycle_done);
+    let finished_dir = target_dirs.get(finished);
+    for target in cycles.cycle_targets(finished) {
+        if !done[target] {
+            continue;
+        }
+        let Some(plan) = &plans[target] else {
+            continue;
+        };
+        plan.link(missing, |folder| {
+            finished_dir.is_some_and(|dir| folder.starts_with(dir))
+        })?;
+        if cycle_done {
+            plans[target] = None;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the cycle of `targets[index]` holds a scripted target besides it.
 fn cycle_has_other_scripted_target(targets: &[WorkspaceInstallTarget], index: usize) -> bool {
     let cycle_start = targets[index].cycle_start;
@@ -1797,6 +1879,7 @@ struct TargetCycles {
     /// finishes out of order (a replay's shortcut) is counted once the
     /// targets before it have.
     finished_through: Vec<usize>,
+    cycle_start: Vec<usize>,
     cycle_end: Vec<usize>,
 }
 
@@ -1822,6 +1905,7 @@ impl TargetCycles {
             }
             cycle_end[cycle] = index;
         }
+        let cycle_start = finished_through.clone();
         let mut linked_cycles: Vec<Vec<usize>> = vec![Vec::new(); cycle_count];
         for (index, target) in targets.iter().enumerate() {
             linked_cycles[cycle_of[index]].extend(
@@ -1849,6 +1933,7 @@ impl TargetCycles {
             unfinished_targets,
             unsettled_links,
             finished_through,
+            cycle_start,
             cycle_end,
         }
     }
@@ -1866,10 +1951,11 @@ impl TargetCycles {
         self.finished_through[self.cycle_of[target]] >= target
     }
 
-    /// Whether `a` and `b` are in one cycle.
+    /// The targets of `target`'s cycle.
     #[inline]
-    fn same_cycle(&self, a: usize, b: usize) -> bool {
-        self.cycle_of[a] == self.cycle_of[b]
+    fn cycle_targets(&self, target: usize) -> std::ops::RangeInclusive<usize> {
+        let cycle = self.cycle_of[target];
+        self.cycle_start[cycle]..=self.cycle_end[cycle]
     }
 
     /// Whether `target`'s cycle holds an unfinished target besides it.

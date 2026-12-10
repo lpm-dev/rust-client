@@ -415,8 +415,9 @@ pub fn link_workspace_member_bins(
 pub enum MissingBinTarget {
     /// Leave it out and warn.
     Warn,
-    /// Leave it out quietly: a later pass puts it in place once the member
-    /// has built it.
+    /// Leave it out quietly, as any bin that can't be shimmed yet: a later
+    /// pass puts it in place once the member has built it, and reports
+    /// what still can't be.
     Skip,
 }
 
@@ -458,8 +459,8 @@ struct PlannedMemberBins {
     folder: PathBuf,
     /// The member's shims as last read; `None` until read.
     shims: Option<Vec<MemberShimCandidate>>,
-    /// Whether that read left out a bin whose script didn't exist yet.
-    left_out_missing: bool,
+    /// Whether that read left a bin out for a reporting pass.
+    left_out: bool,
 }
 
 impl WorkspaceMemberBinPlan {
@@ -472,7 +473,7 @@ impl WorkspaceMemberBinPlan {
                     link_name: member.link_name.to_string(),
                     folder: member.folder.to_path_buf(),
                     shims: None,
-                    left_out_missing: false,
+                    left_out: false,
                 })
                 .collect(),
         }
@@ -480,8 +481,8 @@ impl WorkspaceMemberBinPlan {
 
     /// [`link_workspace_member_bins_with`] for the plan's members, reading
     /// again those never read, those whose folder `reread` picks, and, when
-    /// `missing` is [`MissingBinTarget::Warn`], those whose last read left
-    /// out a bin not built yet. Precedence among members declaring one
+    /// `missing` is [`MissingBinTarget::Warn`], those whose last read left a
+    /// bin out. Precedence among members declaring one
     /// command is decided over all of them on every pass.
     pub fn link(
         &mut self,
@@ -495,10 +496,10 @@ impl WorkspaceMemberBinPlan {
         for member in &mut self.members {
             let stale = member.shims.is_none()
                 || reread(&member.folder)
-                || (missing == MissingBinTarget::Warn && member.left_out_missing);
+                || (missing == MissingBinTarget::Warn && member.left_out);
             if stale {
                 let mut shims = Vec::new();
-                member.left_out_missing = member_shims(
+                member.left_out = member_shims(
                     &project_node_modules,
                     &bin_dir,
                     &WorkspaceMemberBinSource {
@@ -700,8 +701,10 @@ impl MemberShim {
 }
 
 /// The shims, by their place in `.bin`, for the bins `member` declares.
-/// Returns whether one was left out because its script doesn't exist yet
-/// (with [`MissingBinTarget::Skip`]).
+/// With [`MissingBinTarget::Skip`] nothing is reported: a bin whose script
+/// doesn't exist yet, or that can't be shimmed as it stands (a script may
+/// still be writing it), is left out for a reporting pass to read again.
+/// Returns whether one was.
 fn member_shims(
     project_node_modules: &Path,
     bin_dir: &Path,
@@ -709,34 +712,41 @@ fn member_shims(
     missing: MissingBinTarget,
     shims: &mut Vec<MemberShimCandidate>,
 ) -> bool {
-    let mut left_out_missing = false;
+    let mut left_out = false;
+    let quiet = missing == MissingBinTarget::Skip;
     let Ok(content) = lpm_common::read_file_capped(
         &member.folder.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) else {
-        return left_out_missing;
+        return left_out;
     };
     if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
-        return left_out_missing;
+        return left_out;
     }
     let Ok((name, Some(bin_config))) = lpm_workspace::parse_name_and_bin_field(&content) else {
-        return left_out_missing;
+        return left_out;
     };
     let package_name = name.unwrap_or_else(|| member.link_name.to_string());
     let linked_under_own_name = package_name == member.link_name;
     for (cmd_name, bin_rel_path) in bin_config.entries(&package_name) {
         if let Err(reason) = validate_bin_name(&cmd_name, &package_name) {
-            tracing::warn!("workspace member bin \"{cmd_name}\" from {package_name}: {reason}");
+            if quiet {
+                left_out = true;
+            } else {
+                tracing::warn!("workspace member bin \"{cmd_name}\" from {package_name}: {reason}");
+            }
             continue;
         }
-        if missing == MissingBinTarget::Skip
-            && std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err()
-        {
-            left_out_missing = true;
+        if quiet && std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err() {
+            left_out = true;
             continue;
         }
         if let Err(reason) = validate_bin_target_confined(member.folder, &bin_rel_path) {
-            tracing::warn!("workspace member bin {cmd_name} from {package_name}: {reason}");
+            if quiet {
+                left_out = true;
+            } else {
+                tracing::warn!("workspace member bin {cmd_name} from {package_name}: {reason}");
+            }
             continue;
         }
         // Through the project's link, so the shim follows the member.
@@ -754,7 +764,13 @@ fn member_shims(
                     MemberShim::File(unix_relative_bin_wrapper_content(&relative, &invocation))
                 }
                 Err(error) => {
-                    tracing::warn!("workspace member bin {cmd_name} from {package_name}: {error}");
+                    if quiet {
+                        left_out = true;
+                    } else {
+                        tracing::warn!(
+                            "workspace member bin {cmd_name} from {package_name}: {error}"
+                        );
+                    }
                     continue;
                 }
             };
@@ -775,12 +791,18 @@ fn member_shims(
                     linked_under_own_name,
                 }),
                 Err(reason) => {
-                    tracing::warn!("workspace member bin {cmd_name} from {package_name}: {reason}");
+                    if quiet {
+                        left_out = true;
+                    } else {
+                        tracing::warn!(
+                            "workspace member bin {cmd_name} from {package_name}: {reason}"
+                        );
+                    }
                 }
             }
         }
     }
-    left_out_missing
+    left_out
 }
 
 /// A wrapper that runs `invocation` on the script at `relative`, a path

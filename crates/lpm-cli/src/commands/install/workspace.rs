@@ -329,7 +329,7 @@ pub(super) fn linked_member_dirs_for_packages(
 pub(super) fn report_linked_member_copies(members: &[String], json_output: bool) {
     report_workspace_link_warning(
         format!(
-            "lpm.lock records workspace {} {} as {}, which this install links to {} directories instead; run `lpm install` and commit lpm.lock",
+            "lpm.lock records workspace {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
             if members.len() == 1 {
                 "member"
             } else {
@@ -341,7 +341,11 @@ pub(super) fn report_linked_member_copies(members: &[String], json_output: bool)
             } else {
                 "copies"
             },
-            if members.len() == 1 { "its" } else { "their" },
+            if members.len() == 1 {
+                "its directory"
+            } else {
+                "their directories"
+            },
         ),
         json_output,
     );
