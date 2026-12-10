@@ -499,7 +499,13 @@ impl SecretOverlaySpec {
         if spec.read_project_full {
             return Ok(None);
         }
-        let readable_roots: Vec<&Path> = readable.iter().map(|(root, _)| root.as_path()).collect();
+        // A listing rule shows names, never contents, so the secrets below
+        // one need no mask.
+        let readable_roots: Vec<&Path> = readable
+            .iter()
+            .filter(|(_, access)| *access != crate::landlock_rules::RuleAccess::List)
+            .map(|(root, _)| root.as_path())
+            .collect();
         let paths = enumerate_project_secrets_within_roots(
             &spec.project_dir,
             &spec.secret_read_allow,
@@ -1434,5 +1440,46 @@ mod tests {
 
         let paths = scoped.expect("must not walk unrelated unreadable project subtrees");
         assert_eq!(paths, vec![readable_dir.join("cert.pem")]);
+    }
+
+    /// A workspace root the script may only list holds the project, whose
+    /// secrets it can't read through that rule: no mask, and so no user
+    /// namespace, which a host may not allow, is needed for them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listing_rule_above_a_narrowly_read_project_needs_no_secret_mask() {
+        use crate::landlock_rules::RuleAccess;
+        let workspace = with_project(|root| {
+            fs::create_dir_all(root.join("packages/app")).unwrap();
+            fs::write(root.join("packages/app/.env"), "SECRET=1").unwrap();
+        });
+        let root = workspace.path();
+        let spec = crate::SandboxSpec {
+            package_dir: root.join("store/pkg"),
+            project_dir: root.join("packages/app"),
+            package_name: "pkg".into(),
+            package_version: "1.0.0".into(),
+            store_root: root.join("store"),
+            home_dir: root.join("home"),
+            tmpdir: root.join("tmp"),
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
+            extra_write_dirs: Vec::new(),
+        };
+
+        let listed = vec![(root.to_path_buf(), RuleAccess::List)];
+        assert!(
+            SecretOverlaySpec::build_for_spec(&spec, &listed)
+                .unwrap()
+                .is_none()
+        );
+        let read = vec![(root.to_path_buf(), RuleAccess::Read)];
+        assert!(
+            SecretOverlaySpec::build_for_spec(&spec, &read)
+                .unwrap()
+                .is_some()
+        );
     }
 }

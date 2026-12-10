@@ -723,6 +723,11 @@ fn build_parent_side_ruleset(
         };
         let is_file = !metadata.is_dir();
         let access_bits = rule_access_bits(*access, abi, is_file);
+        // A listing rule on what is a file by now grants nothing, and the
+        // kernel refuses a rule without access.
+        if access_bits.is_empty() {
+            continue;
+        }
         ruleset = ruleset.add_rule(PathBeneath::new(fd, access_bits))?;
     }
     Ok(ruleset)
@@ -1031,6 +1036,33 @@ mod tests {
                         "unexpected build_parent_side_ruleset error for posture {posture:?}: {msg}",
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_listing_rule_on_what_is_now_a_file_is_skipped_rather_than_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("was-a-directory");
+        std::fs::write(&file, "x").unwrap();
+        assert!(rule_access_bits(RuleAccess::List, ABI::V4, true).is_empty());
+        let rules = vec![(file, RuleAccess::List)];
+
+        for posture in [
+            BackendPosture::Strict,
+            BackendPosture::Degraded {
+                detected_kernel: "5.15.0-test".to_string(),
+            },
+        ] {
+            if let Err(error) = build_parent_side_ruleset(&posture, &rules) {
+                // A kernel without Landlock at this ABI fails before any rule.
+                let message = error.to_string();
+                assert!(
+                    message.contains("create")
+                        || message.contains("handle_access")
+                        || message.contains("HandleAccesses"),
+                    "{posture:?}: {message}"
+                );
             }
         }
     }

@@ -178,6 +178,11 @@ mod secret_paths;
     target_os = "windows",
     all(test, not(target_os = "windows"))
 ))]
+mod workspace_folders;
+// The walk that grants a workspace folder's readable paths, for the
+// backends that can't subtract from a grant. Seatbelt denies by the shape
+// of a path instead, so macOS builds it for its tests only.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod workspace_reads;
 
 // Shared project-secret enumerator plus the Linux bind-mount overlay.
@@ -260,11 +265,16 @@ pub struct SandboxSpec {
     /// secret catalog's files and directories at any depth (`.env`,
     /// `.npmrc`, `.ssh`, `*.pem`, …, without regard to case) unless
     /// [`secret_read_allow`](Self::secret_read_allow) names them, not any
-    /// `.git` or project state, not build caches, and not the projects
-    /// nested in it that a folder's [`excluded`](WorkspaceReadDir::excluded)
-    /// names. A folder inside a project the user approved reading in full
-    /// ([`read_project_full`](Self::read_project_full)) is part of that
-    /// project, and that approval covers it.
+    /// `.git` or project state, not build caches (`.turbo`, `.next` and the
+    /// like at any depth; `target`, `coverage`, `.cache` and `.yarn` at the
+    /// folder's top), and not the projects nested in it that any folder's
+    /// [`excluded`](WorkspaceReadDir::excluded) names. Installed packages
+    /// under a folder's `node_modules` are read whole. What the script reads
+    /// for another reason stays readable inside a folder: its own project,
+    /// its package and dependency directories, and a folder granted inside
+    /// another, which is read by its own rules. A project the user approved
+    /// reading in full ([`read_project_full`](Self::read_project_full)) is
+    /// read in full wherever it sits.
     pub workspace_read_dirs: Vec<WorkspaceReadDir>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,

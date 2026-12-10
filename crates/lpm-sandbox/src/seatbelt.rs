@@ -16,6 +16,9 @@
 #![cfg(target_os = "macos")]
 
 use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
+use crate::workspace_folders::{
+    BUILD_CACHE_NAMES, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
+};
 use crate::{SandboxError, SandboxSpec};
 use std::path::{Path, PathBuf};
 
@@ -142,6 +145,8 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("(allow file-read-metadata)\n");
     out.push('\n');
 
+    render_workspace_folders(&mut out, spec);
+
     out.push_str("(allow file-read*\n");
     // Stat-the-root is required by the dyld loader on macOS; without
     // this entry even `/usr/bin/true` fails to launch under a
@@ -152,15 +157,6 @@ pub(crate) fn render_profile_with_toolchain(
         let canonical = canonicalize_or_passthrough(path, "dependency read directory")?;
         let quoted = quoted_path(&canonical, "dependency read directory")?;
         push_subpath_rule(&mut out, &quoted);
-    }
-    // Seatbelt can subtract: each workspace folder is allowed whole, and
-    // what its walk withholds is denied below.
-    // A folder the profile can't quote isn't granted.
-    let workspace_reads = crate::workspace_reads::workspace_reads(spec);
-    for folder in &workspace_reads.folders {
-        if let Ok(quoted) = quoted_path(folder, "workspace read directory") {
-            push_subpath_rule(&mut out, &quoted);
-        }
     }
     if build_cache_isolation {
         let dependency_root = quoted_path(
@@ -236,12 +232,6 @@ pub(crate) fn render_profile_with_toolchain(
     if !spec.read_project_full {
         render_secret_denies(&mut out, &canon_project_dir)?;
     }
-    render_workspace_denies(
-        &mut out,
-        &workspace_reads,
-        spec.read_project_full
-            .then_some(canon_project_dir.as_path()),
-    );
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
     out.push_str("(deny file-read* (regex #\"");
@@ -413,6 +403,178 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
         .to_path_buf()
 }
 
+/// Allows the spec's workspace folders and denies, by the shape of a path,
+/// what each withholds ([`crate::workspace_folders`]): the secret catalog's
+/// names, `.git`, LPM's project state and build caches at the depth each
+/// is withheld at, all without regard to case and outside the installed
+/// packages under `node_modules`, and the nested projects the folders
+/// name. A shape also covers what appears after the profile is made, and
+/// the profile stays the same size however many files a folder holds.
+///
+/// Emitted before every other read allow: SBPL takes the last rule that
+/// matches, so what the script reads for another reason (its own project,
+/// its package, its dependency directories, scratch space, toolchains)
+/// stays readable inside a withheld path. Folders go in levels, by how many
+/// of the folders hold them: a folder granted inside another, such as a
+/// publish directory inside a project the root withholds, is allowed after
+/// the outer one's denials and denied what it withholds itself after
+/// that. Folders of one level never hold one another, so one rule names
+/// them all. A folder, or a nested project it withholds, that the profile
+/// can't quote isn't granted.
+fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
+    struct Folder<'a> {
+        path: &'a Path,
+        quoted: String,
+        excluded: Vec<String>,
+    }
+    let resolved = WorkspaceFolders::of(spec);
+    let mut levels: Vec<Vec<Folder<'_>>> = Vec::new();
+    let mut holders: Vec<&Path> = Vec::new();
+    for folder in &resolved.folders {
+        let Ok(quoted) = quoted_path(folder, "workspace folder") else {
+            continue;
+        };
+        let Ok(excluded) = resolved
+            .excluded_in(folder)
+            .map(|path| quoted_path(path, "workspace project"))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        // The folders come sorted, each directly followed by those inside it.
+        while holders
+            .last()
+            .is_some_and(|holder| !folder.starts_with(holder))
+        {
+            holders.pop();
+        }
+        let level = holders.len();
+        holders.push(folder);
+        if levels.len() <= level {
+            levels.resize_with(level + 1, Vec::new);
+        }
+        levels[level].push(Folder {
+            path: folder,
+            quoted,
+            excluded,
+        });
+    }
+    if levels.is_empty() {
+        return;
+    }
+    let shapes = withheld_shapes();
+    let mut withheld = String::new();
+    let mut installed = String::new();
+    for level in &levels {
+        out.push_str("(allow file-read*\n");
+        for folder in level {
+            push_subpath_rule(out, &folder.quoted);
+        }
+        out.push_str(")\n");
+        withheld.clear();
+        withheld.push_str("^(");
+        for (index, folder) in level.iter().enumerate() {
+            if index > 0 {
+                withheld.push('|');
+            }
+            let path = folder.path.to_str().expect("a quoted path is UTF-8");
+            withheld.push_str(&regex_escape_literal_path(path));
+        }
+        withheld.push_str(")/");
+        installed.clear();
+        installed.push_str(&withheld);
+        installed.push_str("(.*/)?node_modules/");
+        withheld.push('(');
+        withheld.push_str(&shapes);
+        withheld.push_str(")$");
+        out.push_str("(deny file-read*\n  (require-all\n    ");
+        push_regex_filter(out, &withheld);
+        out.push_str("\n    (require-not ");
+        push_regex_filter(out, &installed);
+        out.push_str(")))\n");
+        let mut excluded = level.iter().flat_map(|folder| &folder.excluded).peekable();
+        if excluded.peek().is_some() {
+            out.push_str("(deny file-read*\n");
+            for quoted in excluded {
+                push_subpath_rule(out, quoted);
+            }
+            out.push_str(")\n");
+        }
+    }
+    out.push('\n');
+}
+
+/// Pushes a `regex` filter for `pattern`. An SBPL string holds at most 1023
+/// bytes, so the pattern is put together from shorter strings.
+fn push_regex_filter(out: &mut String, pattern: &str) {
+    const MAX_PIECE: usize = 1000;
+    out.push_str("(regex (string-append \"");
+    let mut length = 0;
+    for character in pattern.chars() {
+        let escaped = matches!(character, '"' | '\\');
+        let width = character.len_utf8() + usize::from(escaped);
+        if length + width > MAX_PIECE {
+            out.push_str("\" \"");
+            length = 0;
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out.push(character);
+        length += width;
+    }
+    out.push_str("\"))");
+}
+
+/// What a workspace folder withholds, as the alternatives of a regex
+/// matched against a path below the folder: the secret catalog's file
+/// names and extensions and its directories (and all inside them) at any
+/// depth, `.git`, LPM's project state and the unambiguous build caches at
+/// any depth, and the other build caches at the folder's top.
+fn withheld_shapes() -> String {
+    let mut shapes = String::with_capacity(2048);
+    shapes.push_str("(.*/)?(");
+    push_folded_alternatives(&mut shapes, SECRET_LITERAL_PATHS);
+    shapes.push_str(")|(.*/)?[^/]+(");
+    push_folded_alternatives(&mut shapes, SECRET_FILE_EXTENSIONS);
+    shapes.push_str(")|(.*/)?(");
+    push_folded_alternatives(
+        &mut shapes,
+        SECRET_SUBPATH_DIRS
+            .iter()
+            .chain(STATE_NAMES)
+            .chain(BUILD_CACHE_NAMES),
+    );
+    shapes.push_str(")(/.*)?|(");
+    push_folded_alternatives(&mut shapes, TOP_LEVEL_BUILD_CACHE_NAMES);
+    shapes.push_str(")(/.*)?");
+    shapes
+}
+
+/// `names` as regex alternatives that match each as a folding volume
+/// resolves it: every ASCII letter in either case, and `k` and `s` also as
+/// the Kelvin sign and the long s, which fold to them.
+fn push_folded_alternatives<'a>(out: &mut String, names: impl IntoIterator<Item = &'a &'a str>) {
+    for (index, name) in names.into_iter().enumerate() {
+        if index > 0 {
+            out.push('|');
+        }
+        for character in name.chars() {
+            match character.to_ascii_lowercase() {
+                'k' => out.push_str("(k|K|\u{212A})"),
+                's' => out.push_str("(s|S|\u{17F})"),
+                letter if letter.is_ascii_lowercase() => {
+                    out.push('[');
+                    out.push(letter);
+                    out.push(letter.to_ascii_uppercase());
+                    out.push(']');
+                }
+                other => push_regex_escaped(out, other),
+            }
+        }
+    }
+}
+
 /// Emit the `(deny file-read* ...)` block for well-known secret
 /// conventions. Driven by the shared catalog in
 /// [`crate::secret_paths`]; all entries are rendered project-rooted
@@ -434,48 +596,6 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
 /// present. A `.env` that the lifecycle script later creates
 /// (writing to a writable parent) and then re-reads is still
 /// denied because the path matches the literal rule.
-/// Deny what the walk of the spec's workspace folders withholds, after
-/// the folders' allows. A path the profile can't quote is denied through the
-/// nearest ancestor it can, so it never stays readable. What lies under a
-/// project the user approved reading in full is the project's, and stays
-/// readable.
-fn render_workspace_denies(
-    out: &mut String,
-    reads: &crate::workspace_reads::WorkspaceReads,
-    fully_read_project: Option<&Path>,
-) {
-    let mut denies = std::collections::BTreeSet::new();
-    for withheld in &reads.withheld {
-        if fully_read_project.is_some_and(|project| withheld.starts_with(project)) {
-            continue;
-        }
-        let mut path = withheld.as_path();
-        loop {
-            if let Ok(quoted) = quoted_path(path, "workspace deny path") {
-                let filter = if path == withheld.as_path() && !path.is_dir() {
-                    "literal"
-                } else {
-                    "subpath"
-                };
-                denies.insert((filter, quoted));
-                break;
-            }
-            match path.parent() {
-                Some(parent) => path = parent,
-                None => break,
-            }
-        }
-    }
-    if denies.is_empty() {
-        return;
-    }
-    out.push_str("(deny file-read*\n");
-    for (filter, quoted) in denies {
-        push_filter_rule(out, filter, &quoted);
-    }
-    out.push_str(")\n");
-}
-
 fn render_secret_denies(out: &mut String, canon_project_dir: &Path) -> Result<(), SandboxError> {
     let project_str =
         canon_project_dir
@@ -593,15 +713,20 @@ fn seatbelt_regex_literal(r: &str) -> String {
 fn regex_escape_literal_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for c in path.chars() {
-        match c {
-            '.' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '*' | '?' | '|' | '^' | '$' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
+        push_regex_escaped(&mut out, c);
     }
     out
+}
+
+#[inline]
+fn push_regex_escaped(out: &mut String, c: char) {
+    if matches!(
+        c,
+        '.' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '*' | '?' | '|' | '^' | '$' | '\\'
+    ) {
+        out.push('\\');
+    }
+    out.push(c);
 }
 
 /// Escape a path into a quoted Seatbelt string literal. Handles
@@ -800,54 +925,156 @@ mod tests {
         }
     }
 
-    fn workspace_denies(profile: &str) -> String {
-        profile
-            .split("(deny file-read*")
-            .skip(1)
-            .collect::<String>()
-    }
-
     #[test]
-    fn a_workspace_folder_is_allowed_with_what_it_withholds_denied() {
+    fn a_workspace_folder_is_allowed_and_denied_what_it_withholds_by_shape() {
         let temp = tempfile::tempdir().unwrap();
         let member = temp.path().canonicalize().unwrap();
-        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
-        std::fs::write(member.join(".env"), "SECRET=1").unwrap();
-        std::fs::create_dir_all(member.join(".git")).unwrap();
+        let billing = member.join("packages/billing");
         let mut spec = spec();
-        spec.read_project_full = true;
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.clone(),
-            excluded: Vec::new(),
+            excluded: vec![billing.clone()],
         }];
 
         let profile = render_profile(&spec, false).unwrap();
 
-        assert!(
-            profile.contains(&format!("(subpath \"{}\")", member.display())),
-            "{profile}"
-        );
-        let denies = workspace_denies(&profile);
-        assert!(
-            denies.contains(&format!("(literal \"{}\")", member.join(".env").display())),
-            "the member's .env stays denied outside the fully read project:\n{profile}"
-        );
-        assert!(
-            denies.contains(&format!("(subpath \"{}\")", member.join(".git").display())),
-            "{profile}"
-        );
+        let allow = profile
+            .find(&format!(
+                "(allow file-read*\n  (subpath \"{}\")",
+                member.display()
+            ))
+            .expect("the folder is allowed");
+        let shapes = profile
+            .find(r"((.*/)?(\\.[eE][nN][vV]|")
+            .expect("the folder's secrets are denied by shape");
+        let outside_packages = profile
+            .find("(require-not (regex (string-append")
+            .expect("installed packages are left to their own grants");
+        let nested = profile
+            .find(&format!(
+                "(deny file-read*\n  (subpath \"{}\")",
+                billing.display()
+            ))
+            .expect("the nested project is denied");
+        assert!(allow < shapes && shapes < outside_packages && outside_packages < nested);
     }
 
     #[test]
-    fn a_workspace_folder_inside_a_fully_read_project_is_read_as_the_project() {
+    fn a_long_regex_is_put_together_from_strings_sbpl_can_hold() {
+        let pattern = format!("^{}\"\\\\.env$", "/folder".repeat(400));
+        let mut out = String::new();
+
+        push_regex_filter(&mut out, &pattern);
+
+        let pieces: Vec<&str> = out
+            .strip_prefix("(regex (string-append \"")
+            .and_then(|rest| rest.strip_suffix("\"))"))
+            .unwrap()
+            .split("\" \"")
+            .collect();
+        assert!(pieces.len() > 2, "{out}");
+        assert!(pieces.iter().all(|piece| piece.len() <= 1000), "{out}");
+        let joined: String = pieces.concat().replace("\\\"", "\"").replace("\\\\", "\\");
+        assert_eq!(joined, pattern);
+    }
+
+    #[test]
+    fn a_fully_read_project_is_allowed_after_the_workspace_denials_it_overrides() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().canonicalize().unwrap();
         let member = project.join("packages/helper");
         std::fs::create_dir_all(&member).unwrap();
-        std::fs::write(member.join(".env"), "SECRET=1").unwrap();
         let mut spec = spec();
-        spec.project_dir = project;
+        spec.project_dir = project.clone();
         spec.read_project_full = true;
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member,
+            excluded: Vec::new(),
+        }];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        let denial = profile.find("(require-all").expect("the member's denials");
+        let project_allow = profile
+            .rfind(&format!("(subpath \"{}\")", project.display()))
+            .expect("the project is allowed");
+        assert!(
+            denial < project_allow,
+            "approving the whole project covers its members:\n{profile}"
+        );
+    }
+
+    #[test]
+    fn folders_inside_folders_are_allowed_after_the_denials_of_the_folders_holding_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let helper = root.join("packages/helper");
+        let dist = helper.join("dist");
+        let other = root.join("packages/other");
+        for dir in [&dist, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut spec = spec();
+        spec.workspace_read_dirs = [
+            (&root, vec![helper.clone()]),
+            (&dist, vec![]),
+            (&other, vec![]),
+        ]
+        .into_iter()
+        .map(|(dir, excluded)| crate::WorkspaceReadDir {
+            dir: dir.clone(),
+            excluded,
+        })
+        .collect();
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        let allow = |dir: &Path| {
+            profile
+                .find(&format!("(subpath \"{}\")", dir.display()))
+                .unwrap()
+        };
+        let helper_denial = allow(&helper);
+        assert!(
+            allow(&root) < helper_denial && helper_denial < allow(&dist),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(allow file-read*\n  (subpath \"{}\")\n  (subpath \"{}\")\n)",
+                dist.display(),
+                other.display()
+            )),
+            "folders that don't hold each other share one level:\n{profile}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_profile_does_not_grow_with_the_files_its_folder_withholds() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path().canonicalize().unwrap();
+        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: Vec::new(),
+        }];
+        let before = render_profile(&spec, false).unwrap();
+
+        for index in 0..500 {
+            std::fs::write(member.join(format!("key-{index:03}.pem")), "k").unwrap();
+            std::fs::create_dir_all(member.join(format!("pkg-{index:03}/.git"))).unwrap();
+        }
+        let after = render_profile(&spec, false).unwrap();
+
+        assert_eq!(before, after, "the denials name shapes, never files");
+    }
+
+    #[test]
+    fn the_workspace_folders_come_before_every_other_read_allow() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path().canonicalize().unwrap();
+        let mut spec = spec();
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.clone(),
             excluded: Vec::new(),
@@ -855,10 +1082,13 @@ mod tests {
 
         let profile = render_profile(&spec, false).unwrap();
 
-        assert!(
-            !workspace_denies(&profile).contains(&member.join(".env").display().to_string()),
-            "approving the whole project covers its members:\n{profile}"
-        );
+        let folder = profile
+            .find(&format!("(subpath \"{}\")", member.display()))
+            .expect("the folder is allowed");
+        let package = profile
+            .find("(subpath \"/lpm-store/prisma@5.22.0\")")
+            .expect("the package is allowed");
+        assert!(folder < package, "{profile}");
     }
 
     #[test]

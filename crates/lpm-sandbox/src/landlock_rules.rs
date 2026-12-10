@@ -89,19 +89,23 @@ pub(crate) fn describe_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
 /// The rules for the spec's workspace folders: the paths of each the
 /// script may read (see [`crate::workspace_reads`]), so Landlock, which
 /// can't subtract from a grant, never grants a withheld file, and listing
-/// for the directories granted entry by entry.
+/// for the directories granted entry by entry. Landlock's listing reaches
+/// every directory below its rule's, so a directory with a withheld
+/// directory anywhere below it can't be listed: that would show the names
+/// inside, such as those under `.git` or in a project the script doesn't
+/// read.
 pub(crate) fn workspace_read_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
     let reads = crate::workspace_reads::workspace_reads(spec);
+    let listable = reads
+        .split_dirs
+        .into_iter()
+        .filter(|split| !split.holds_withheld_dir)
+        .map(|split| (split.path, RuleAccess::List));
     reads
         .readable
-        .iter()
-        .map(|path| (path.clone(), RuleAccess::Read))
-        .chain(
-            reads
-                .split_dirs
-                .iter()
-                .map(|path| (path.clone(), RuleAccess::List)),
-        )
+        .into_iter()
+        .map(|path| (path, RuleAccess::Read))
+        .chain(listable)
         .collect()
 }
 
@@ -263,6 +267,45 @@ mod tests {
                 (member, RuleAccess::List),
             ]
         );
+    }
+
+    /// Landlock's `ReadDir` reaches every directory below the rule's, so a
+    /// list rule above a withheld directory would show the names in it.
+    #[test]
+    fn only_a_split_directory_without_a_withheld_directory_below_it_is_listable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for file in [
+            "index.js",
+            ".git/refs/heads/main",
+            "src/lib.js",
+            "src/.env",
+            "packages/billing/index.js",
+            "packages/app/index.js",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: root.clone(),
+            excluded: vec![root.join("packages/billing")],
+        }];
+
+        let rules = workspace_read_rules(&spec);
+
+        let listed: Vec<_> = rules
+            .iter()
+            .filter(|(_, access)| *access == RuleAccess::List)
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(listed, vec![root.join("src")], "{rules:?}");
+        assert!(contains_rule(
+            &rules,
+            root.join("packages/app").to_str().unwrap(),
+            RuleAccess::Read
+        ));
     }
 
     #[test]

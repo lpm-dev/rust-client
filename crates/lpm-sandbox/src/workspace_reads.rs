@@ -1,129 +1,117 @@
 //! What a lifecycle script may read of the workspace folders its
-//! dependencies link to ([`SandboxSpec::workspace_read_dirs`]): each
-//! folder's own files, never the secret catalog's files and directories at
-//! any depth (matched as a folding filesystem resolves names: without
-//! regard to ASCII case), a `.git`, LPM's own project state, build caches,
-//! or the workspace projects nested inside it that the script doesn't read.
+//! dependencies link to ([`SandboxSpec::workspace_read_dirs`]), for the
+//! backends that can't subtract from a grant (Landlock, the AppContainer
+//! DACLs): each folder's own files, never the secret catalog's files and
+//! directories at any depth (matched as a folding filesystem resolves
+//! names: without regard to ASCII case), what a folder withholds by name
+//! ([`crate::workspace_folders`]), or the workspace projects nested inside
+//! it that the script doesn't read.
 //!
-//! One walk of each folder finds what is withheld. A backend that can
-//! subtract (Seatbelt) grants the folders and denies what is withheld; one
-//! that can't (Landlock, the AppContainer DACLs) grants exactly the readable
-//! paths: a directory holding nothing withheld whole, one that holds
-//! something entry by entry. What the walk can't check (an entry it can't
-//! read, one that vanishes, a tree too deep or too large) is withheld, never
-//! granted, and never fails the run.
+//! Every launch walks its folders afresh: a hook of an earlier script may
+//! have added files since. A directory holding nothing withheld is granted
+//! whole, one that holds something entry by entry. What the walk can't
+//! check (an entry it can't read, one that vanishes, a tree too deep or too
+//! large) is withheld, never granted, and never fails the run.
 
 use crate::SandboxSpec;
 use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
-use std::collections::{HashMap, HashSet};
+use crate::workspace_folders::{
+    BUILD_CACHE_NAMES, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
+    canonical_or_given,
+};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 /// How deep a workspace folder is walked; deeper trees are withheld.
 const MAX_DEPTH: usize = 64;
-/// How many entries the walk of one script's workspace folders visits; what
-/// it hasn't visited when they run out is withheld.
+/// How many entries the walk of one workspace folder visits; what it
+/// hasn't visited when they run out is withheld.
 const MAX_ENTRIES: usize = 200_000;
-
-/// Directories no script needs from a dependency's folder that can hold
-/// trees too large to check: withheld without a walk.
-const BUILD_CACHE_DIRS: &[&str] = &[
-    "target",
-    ".turbo",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".yarn",
-    ".pnpm-store",
-    ".cache",
-    "coverage",
-];
 
 /// What the walk of a spec's workspace folders found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkspaceReads {
-    /// The folders, canonical, that exist.
-    pub(crate) folders: Vec<PathBuf>,
     /// What a backend that can't subtract grants: directories holding
     /// nothing withheld, and the readable entries of directories that do.
     pub(crate) readable: Vec<PathBuf>,
     /// The directories granted entry by entry, which a script may list.
-    pub(crate) split_dirs: Vec<PathBuf>,
-    /// The withheld entries, files and directories.
+    pub(crate) split_dirs: Vec<SplitDir>,
+    /// The withheld entries, files and directories: the outermost of what
+    /// is withheld, not what lies inside them.
     pub(crate) withheld: Vec<PathBuf>,
 }
 
-/// The walk of the spec's workspace folders, done once per set of inputs in
-/// a process: the scripts of one rebuild share their folders.
-pub(crate) fn workspace_reads(spec: &SandboxSpec) -> Arc<WorkspaceReads> {
+/// A directory granted entry by entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SplitDir {
+    pub(crate) path: PathBuf,
+    /// Whether a directory somewhere below it is withheld, or may be: a
+    /// grant to list it that reaches the directories below, as Landlock's
+    /// does, would show the names inside that one.
+    pub(crate) holds_withheld_dir: bool,
+}
+
+/// The walk of the spec's workspace folders.
+pub(crate) fn workspace_reads(spec: &SandboxSpec) -> WorkspaceReads {
     if spec.workspace_read_dirs.is_empty() {
-        return Arc::default();
+        return WorkspaceReads::default();
     }
-    type Key = (Vec<crate::WorkspaceReadDir>, Vec<PathBuf>);
-    static WALKS: std::sync::LazyLock<Mutex<HashMap<Key, Arc<WorkspaceReads>>>> =
-        std::sync::LazyLock::new(Default::default);
-    let key = (
-        spec.workspace_read_dirs.clone(),
-        spec.secret_read_allow.clone(),
-    );
-    if let Some(found) = WALKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        return Arc::clone(found);
-    }
-    let reads = Arc::new(walk_workspace_folders(spec));
-    WALKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, Arc::clone(&reads));
-    reads
+    walk_workspace_folders(spec, MAX_ENTRIES)
 }
 
-fn canonical_or_given(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn walk_workspace_folders(spec: &SandboxSpec) -> WorkspaceReads {
+/// The walk, with `budget` entries for each folder: one large folder
+/// doesn't take the entries of the others.
+fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
+    let WorkspaceFolders { folders, excluded } = WorkspaceFolders::of(spec);
     let mut walk = Walk {
         allowed: spec
             .secret_read_allow
             .iter()
             .map(|path| canonical_or_given(path))
             .collect(),
-        excluded: HashSet::new(),
-        budget: MAX_ENTRIES,
+        excluded: excluded.into_iter().collect(),
+        folders: folders.iter().cloned().collect(),
+        budget,
+        cut: false,
+        entered: Vec::new(),
         reads: WorkspaceReads::default(),
     };
-    for folder in &spec.workspace_read_dirs {
-        // A folder that doesn't resolve isn't granted at all.
-        let Ok(dir) = std::fs::canonicalize(&folder.dir) else {
+    for folder in &folders {
+        // A folder inside one walked before was walked with it, by its own
+        // rules.
+        if walk.entered.contains(folder) {
             continue;
-        };
-        walk.excluded = folder
-            .excluded
-            .iter()
-            .map(|path| canonical_or_given(path))
-            .collect();
-        match walk.readable_under(&dir, Path::new(""), 0) {
-            Readable::Whole => walk.reads.readable.push(dir.clone()),
-            Readable::Parts(parts) => walk.reads.readable.extend(parts),
-            Readable::Withheld => walk.reads.withheld.push(dir.clone()),
         }
-        walk.reads.folders.push(dir);
+        walk.budget = budget;
+        walk.cut = false;
+        match walk.readable_under(folder, folder, 0, true) {
+            Readable::Whole => walk.reads.readable.push(folder.clone()),
+            Readable::Parts { parts, .. } => walk.reads.readable.extend(parts),
+            Readable::Withheld => walk.reads.withheld.push(folder.clone()),
+        }
+        if walk.cut {
+            tracing::warn!(
+                "workspace folder {} is too large or too deep to check in full; \
+                 lifecycle scripts can't read the part left unchecked",
+                folder.display()
+            );
+        }
     }
     let reads = &mut walk.reads;
-    for paths in [
-        &mut reads.folders,
-        &mut reads.readable,
-        &mut reads.split_dirs,
-        &mut reads.withheld,
-    ] {
+    for paths in [&mut reads.readable, &mut reads.withheld] {
         paths.sort_unstable();
         paths.dedup();
     }
+    reads.split_dirs.sort_unstable();
+    reads.split_dirs.dedup_by(|later, kept| {
+        let same = later.path == kept.path;
+        if same {
+            kept.holds_withheld_dir |= later.holds_withheld_dir;
+        }
+        same
+    });
     walk.reads
 }
 
@@ -131,54 +119,98 @@ enum Readable {
     /// Nothing under the directory is withheld.
     Whole,
     /// The directory's readable entries; it holds something withheld.
-    Parts(Vec<PathBuf>),
+    Parts {
+        parts: Vec<PathBuf>,
+        holds_withheld_dir: bool,
+    },
     /// The directory couldn't be checked.
     Withheld,
 }
 
 struct Walk {
     allowed: HashSet<PathBuf>,
+    /// The nested projects every folder withholds.
     excluded: HashSet<PathBuf>,
+    /// The spec's folders.
+    folders: HashSet<PathBuf>,
+    /// The entries left to visit in the folder being walked.
     budget: usize,
+    /// Whether the depth or the budget cut the folder being walked short.
+    cut: bool,
+    /// The spec's folders the walk went into inside the one it walked.
+    entered: Vec<PathBuf>,
     reads: WorkspaceReads,
 }
 
+/// How far the walk's records went when a directory's walk began.
+struct Marks {
+    split_dirs: usize,
+    withheld: usize,
+    entered: usize,
+}
+
 impl Walk {
-    /// What of `dir`, at `relative` below its workspace folder, may be read.
-    fn readable_under(&mut self, dir: &Path, relative: &Path, depth: usize) -> Readable {
+    fn marks(&self) -> Marks {
+        Marks {
+            split_dirs: self.reads.split_dirs.len(),
+            withheld: self.reads.withheld.len(),
+            entered: self.entered.len(),
+        }
+    }
+
+    /// Withholds a directory whose walk got as far as `marks`: what its
+    /// walk recorded inside it is withheld with it.
+    fn withhold_since(&mut self, marks: Marks) -> Readable {
+        self.reads.split_dirs.truncate(marks.split_dirs);
+        self.reads.withheld.truncate(marks.withheld);
+        self.entered.truncate(marks.entered);
+        Readable::Withheld
+    }
+
+    /// What of `dir`, inside the folder `root`, may be read. `at_top` says
+    /// `dir` is one of the spec's folders.
+    fn readable_under(&mut self, root: &Path, dir: &Path, depth: usize, at_top: bool) -> Readable {
         if depth > MAX_DEPTH || self.budget == 0 {
+            self.cut = true;
             return Readable::Withheld;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Readable::Withheld;
         };
+        let marks = self.marks();
         let mut parts = Vec::new();
         let mut withheld = false;
+        let mut withheld_dir = false;
         for entry in entries {
             // An entry the walk can't name, or one it has no budget left to
-            // visit, withholds the whole directory: a backend that grants
-            // the folder and denies what is withheld must deny it too.
+            // visit, withholds the whole directory: nothing tells what it
+            // is.
             let Ok(entry) = entry else {
-                return Readable::Withheld;
+                return self.withhold_since(marks);
             };
             if self.budget == 0 {
-                return Readable::Withheld;
+                self.cut = true;
+                return self.withhold_since(marks);
             }
             self.budget -= 1;
             let path = entry.path();
             let name = entry.file_name();
-            let relative = relative.join(&name);
-            let withhold = |reads: &mut WorkspaceReads, path: PathBuf| reads.withheld.push(path);
-            let Ok(metadata) = entry.metadata() else {
+            let folded_name = folded(&name);
+            if self.excluded.contains(&path)
+                || !name_is_portable(&name)
+                || is_withheld_name(&folded_name, at_top)
+            {
                 withheld = true;
-                withhold(&mut self.reads, path);
-                continue;
-            };
-            if self.excluded.contains(&path) || !name_is_portable(&name) {
-                withheld = true;
-                withhold(&mut self.reads, path);
+                withheld_dir |= !entry.file_type().is_ok_and(|kind| kind.is_file());
+                self.reads.withheld.push(path);
                 continue;
             }
+            let Ok(metadata) = entry.metadata() else {
+                withheld = true;
+                withheld_dir = true;
+                self.reads.withheld.push(path);
+                continue;
+            };
             // A link's target is granted, or not, on its own; inside a
             // directory granted entry by entry it isn't granted at all.
             // Only a name surrogate is a link: any other reparse point is
@@ -187,13 +219,10 @@ impl Walk {
                 continue;
             }
             if metadata.is_dir() {
-                if name_is_any(&name, &[".git"])
-                    || lpm_common::is_project_state_name(&name)
-                    || name_is_any(&name, BUILD_CACHE_DIRS)
-                    || is_secret_dir(&relative)
-                {
+                if is_secret_dir(relative_to(&path, root)) {
                     withheld = true;
-                    withhold(&mut self.reads, path);
+                    withheld_dir = true;
+                    self.reads.withheld.push(path);
                     continue;
                 }
                 // Installed packages, and links to the store and to other
@@ -202,77 +231,114 @@ impl Walk {
                     parts.push(path);
                     continue;
                 }
-                match self.readable_under(&path, &relative, depth + 1) {
-                    Readable::Whole => parts.push(path),
-                    Readable::Parts(inner) => {
+                let folder = self.folders.contains(&path);
+                match self.readable_under(root, &path, depth + 1, folder) {
+                    Readable::Whole => {
+                        if folder {
+                            self.entered.push(path.clone());
+                        }
+                        parts.push(path);
+                    }
+                    Readable::Parts {
+                        parts: inner,
+                        holds_withheld_dir,
+                    } => {
+                        if folder {
+                            self.entered.push(path);
+                        }
                         withheld = true;
+                        withheld_dir |= holds_withheld_dir;
                         parts.extend(inner);
                     }
                     Readable::Withheld => {
                         withheld = true;
-                        withhold(&mut self.reads, path);
+                        withheld_dir = true;
+                        self.reads.withheld.push(path);
                     }
                 }
             } else if metadata.is_file() {
-                if is_secret_file(&name, &relative) && !self.allowed.contains(&path) {
+                if is_secret_file(&folded_name, relative_to(&path, root))
+                    && !self.allowed.contains(&path)
+                {
                     withheld = true;
-                    withhold(&mut self.reads, path);
+                    self.reads.withheld.push(path);
                 } else {
                     parts.push(path);
                 }
             } else {
                 withheld = true;
-                withhold(&mut self.reads, path);
+                self.reads.withheld.push(path);
             }
         }
         if withheld {
-            self.reads.split_dirs.push(dir.to_path_buf());
-            Readable::Parts(parts)
+            self.reads.split_dirs.push(SplitDir {
+                path: dir.to_path_buf(),
+                holds_withheld_dir: withheld_dir,
+            });
+            Readable::Parts {
+                parts,
+                holds_withheld_dir: withheld_dir,
+            }
         } else {
             Readable::Whole
         }
     }
 }
 
-/// Whether `name` can be passed on to every backend as it is: on Windows a
-/// path the helper reads back as text must be valid Unicode.
-fn name_is_portable(name: &OsStr) -> bool {
-    !cfg!(windows) || name.to_str().is_some()
+fn relative_to<'a>(path: &'a Path, root: &Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
 }
 
-/// `name` folded as a filesystem that folds names resolves it.
-fn folded(name: &OsStr) -> std::borrow::Cow<'_, [u8]> {
+/// Whether `name` can be passed on to every backend as it is: the Windows
+/// helper reads its paths back as lines of text, so there a name must be
+/// valid Unicode without a control character.
+fn name_is_portable(name: &OsStr) -> bool {
+    !cfg!(windows)
+        || name
+            .to_str()
+            .is_some_and(|name| !name.chars().any(char::is_control))
+}
+
+/// `name` folded as a filesystem that folds names resolves it, to compare
+/// with `eq_ignore_ascii_case`.
+fn folded(name: &OsStr) -> Cow<'_, [u8]> {
     match name.to_str() {
         Some(text) if !text.is_ascii() => {
-            std::borrow::Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
+            Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
         }
-        _ => std::borrow::Cow::Borrowed(name.as_encoded_bytes()),
+        _ => Cow::Borrowed(name.as_encoded_bytes()),
     }
 }
 
-fn name_is_any(name: &OsStr, names: &[&str]) -> bool {
-    let name = folded(name);
+fn is_any(folded_name: &[u8], names: &[&str]) -> bool {
     names
         .iter()
-        .any(|candidate| name.eq_ignore_ascii_case(candidate.as_bytes()))
+        .any(|candidate| folded_name.eq_ignore_ascii_case(candidate.as_bytes()))
+}
+
+/// Whether a folder withholds an entry named `folded_name` whatever it is:
+/// `at_top` says the entry is in the folder's own directory.
+fn is_withheld_name(folded_name: &[u8], at_top: bool) -> bool {
+    is_any(folded_name, STATE_NAMES)
+        || is_any(folded_name, BUILD_CACHE_NAMES)
+        || (at_top && is_any(folded_name, TOP_LEVEL_BUILD_CACHE_NAMES))
 }
 
 /// Whether `relative`'s last components are those of `suffix`, compared as
 /// a folding filesystem compares names.
 fn ends_with_components(relative: &Path, suffix: &str) -> bool {
-    let wanted: Vec<&str> = suffix.split('/').collect();
-    let components: Vec<&OsStr> = relative
+    let mut names = relative
         .components()
+        .rev()
         .filter_map(|component| match component {
             Component::Normal(name) => Some(name),
             _ => None,
-        })
-        .collect();
-    components.len() >= wanted.len()
-        && components[components.len() - wanted.len()..]
-            .iter()
-            .zip(&wanted)
-            .all(|(name, wanted)| name_is_any(name, &[wanted]))
+        });
+    suffix.rsplit('/').all(|wanted| {
+        names
+            .next()
+            .is_some_and(|name| folded(name).eq_ignore_ascii_case(wanted.as_bytes()))
+    })
 }
 
 fn is_secret_dir(relative: &Path) -> bool {
@@ -281,8 +347,7 @@ fn is_secret_dir(relative: &Path) -> bool {
         .any(|secret| ends_with_components(relative, secret))
 }
 
-fn is_secret_file(name: &OsStr, relative: &Path) -> bool {
-    let folded_name = folded(name);
+fn is_secret_file(folded_name: &[u8], relative: &Path) -> bool {
     SECRET_LITERAL_PATHS.iter().any(|secret| {
         if secret.contains('/') {
             ends_with_components(relative, secret)
@@ -340,7 +405,25 @@ mod tests {
     }
 
     fn walk(folders: Vec<WorkspaceReadDir>) -> WorkspaceReads {
-        walk_workspace_folders(&spec_reading(folders, Vec::new()))
+        workspace_reads(&spec_reading(folders, Vec::new()))
+    }
+
+    /// A walk of one folder with `budget` entries, as the walk of a
+    /// spec's folders starts each.
+    fn walk_with_budget(budget: usize) -> Walk {
+        Walk {
+            allowed: HashSet::new(),
+            excluded: HashSet::new(),
+            folders: HashSet::new(),
+            budget,
+            cut: false,
+            entered: Vec::new(),
+            reads: WorkspaceReads::default(),
+        }
+    }
+
+    fn split_dir<'a>(reads: &'a WorkspaceReads, path: &Path) -> Option<&'a SplitDir> {
+        reads.split_dirs.iter().find(|split| split.path == path)
     }
 
     fn readable(reads: &WorkspaceReads, path: &Path) -> bool {
@@ -358,9 +441,8 @@ mod tests {
 
         let reads = walk(vec![folder(&root)]);
 
-        assert_eq!(reads.readable, vec![root.clone()]);
+        assert_eq!(reads.readable, vec![root]);
         assert!(reads.withheld.is_empty() && reads.split_dirs.is_empty());
-        assert_eq!(reads.folders, vec![root]);
     }
 
     #[test]
@@ -424,8 +506,11 @@ mod tests {
                 "{withheld} is named withheld, so a backend can deny it: {reads:?}"
             );
         }
-        assert!(reads.split_dirs.contains(&root));
-        assert!(reads.split_dirs.contains(&root.join("config")));
+        assert!(split_dir(&reads, &root).is_some_and(|split| split.holds_withheld_dir));
+        assert!(
+            split_dir(&reads, &root.join("config")).is_some_and(|split| !split.holds_withheld_dir),
+            "config holds a withheld file only: {reads:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -493,8 +578,7 @@ mod tests {
         write(&root, ".env");
         write(&root, "index.js");
 
-        let reads =
-            walk_workspace_folders(&spec_reading(vec![folder(&root)], vec![root.join(".env")]));
+        let reads = workspace_reads(&spec_reading(vec![folder(&root)], vec![root.join(".env")]));
 
         assert_eq!(reads.readable, vec![root]);
     }
@@ -550,19 +634,234 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_created_after_an_earlier_walk_of_the_same_folder_is_withheld() {
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        let spec = spec_reading(vec![folder(&root)], Vec::new());
+        assert!(workspace_reads(&spec).withheld.is_empty());
+
+        write(&root, ".env");
+
+        assert!(
+            workspace_reads(&spec).withheld.contains(&root.join(".env")),
+            "a later launch walks the folder again"
+        );
+    }
+
+    #[test]
+    fn source_directories_named_like_build_caches_below_the_top_stay_readable() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            "index.js",
+            "lib/target/node.js",
+            "src/coverage/report.js",
+            "src/.cache/entry.js",
+            "dist/.yarn/plugin.js",
+            "target/debug/huge.bin",
+            "coverage/lcov.info",
+            "src/.next/server.js",
+            "packages/web/.turbo/log",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![folder(&root)]);
+
+        for kept in [
+            "lib/target/node.js",
+            "src/coverage/report.js",
+            "src/.cache/entry.js",
+            "dist/.yarn/plugin.js",
+        ] {
+            assert!(readable(&reads, &root.join(kept)), "{kept}: {reads:?}");
+        }
+        for withheld in [
+            "target/debug/huge.bin",
+            "coverage/lcov.info",
+            "src/.next/server.js",
+            "packages/web/.turbo/log",
+        ] {
+            assert!(
+                !readable(&reads, &root.join(withheld)),
+                "{withheld}: {reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_git_file_of_a_linked_worktree_is_withheld() {
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        fs::write(root.join(".git"), "gitdir: /elsewhere/.git/worktrees/ws\n").unwrap();
+        write(&root, "vendor/lib/.Git");
+
+        let reads = walk(vec![folder(&root)]);
+
+        assert!(!readable(&reads, &root.join(".git")), "{reads:?}");
+        assert!(
+            !readable(&reads, &root.join("vendor/lib/.Git")),
+            "{reads:?}"
+        );
+        assert!(readable(&reads, &root.join("index.js")), "{reads:?}");
+    }
+
+    #[test]
+    fn a_directory_cut_short_by_the_budget_leaves_nothing_of_its_finished_children() {
+        let (_temp, root) = temp_folder();
+        // Three directories of one entry each: whatever order they are
+        // listed in, two finish and the third is the visit the budget lacks.
+        for directory in ["a", "b", "c"] {
+            write(&root, &format!("{directory}/.env"));
+        }
+        let mut walk = walk_with_budget(4);
+
+        let result = walk.readable_under(&root, &root, 0, true);
+
+        assert!(matches!(result, Readable::Withheld));
+        assert!(
+            walk.reads.split_dirs.is_empty() && walk.reads.withheld.is_empty(),
+            "{:?}",
+            walk.reads
+        );
+    }
+
+    #[test]
     fn a_tree_past_the_entry_budget_is_withheld_rather_than_refusing_the_run() {
         let (_temp, root) = temp_folder();
         write(&root, "index.js");
-        let mut walk = Walk {
-            allowed: HashSet::new(),
-            excluded: HashSet::new(),
-            budget: 0,
-            reads: WorkspaceReads::default(),
-        };
+        let mut walk = walk_with_budget(0);
 
         assert!(matches!(
-            walk.readable_under(&root, Path::new(""), 0),
+            walk.readable_under(&root, &root, 0, true),
             Readable::Withheld
         ));
+        assert!(walk.cut, "a cut folder is named in a warning");
+    }
+
+    #[test]
+    fn each_folder_has_a_budget_of_its_own() {
+        let (_temp, root) = temp_folder();
+        for index in 0..6 {
+            write(&root, &format!("large/{index}.js"));
+        }
+        write(&root, "small/index.js");
+        let spec = spec_reading(
+            vec![folder(&root.join("large")), folder(&root.join("small"))],
+            Vec::new(),
+        );
+
+        let reads = walk_workspace_folders(&spec, 4);
+
+        assert!(reads.withheld.contains(&root.join("large")), "{reads:?}");
+        assert_eq!(reads.readable, vec![root.join("small")], "{reads:?}");
+    }
+
+    #[test]
+    fn a_folder_inside_another_is_walked_once_by_its_own_rules() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            "index.js",
+            "lib/target/out.js",
+            "packages/helper/index.js",
+            "packages/helper/target/out.js",
+            "packages/helper/lib/target/node.js",
+        ] {
+            write(&root, file);
+        }
+        let helper = root.join("packages/helper");
+
+        let reads = walk(vec![folder(&root), folder(&helper)]);
+
+        assert!(
+            readable(&reads, &root.join("lib/target/out.js")),
+            "{reads:?}"
+        );
+        assert!(
+            readable(&reads, &helper.join("lib/target/node.js")),
+            "{reads:?}"
+        );
+        assert!(
+            !readable(&reads, &helper.join("target/out.js")),
+            "{reads:?}"
+        );
+        assert_eq!(
+            reads.withheld,
+            vec![helper.join("target")],
+            "the inner folder's walk isn't repeated: {reads:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_inside_a_withheld_project_is_walked_on_its_own() {
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        write(&root, "packages/helper/src/index.ts");
+        write(&root, "packages/helper/dist/index.js");
+        let helper = root.join("packages/helper");
+
+        let reads = walk(vec![
+            WorkspaceReadDir {
+                dir: root,
+                excluded: vec![helper.clone()],
+            },
+            folder(&helper.join("dist")),
+        ]);
+
+        assert!(readable(&reads, &helper.join("dist/index.js")), "{reads:?}");
+        assert!(!readable(&reads, &helper.join("src/index.ts")), "{reads:?}");
+    }
+
+    #[test]
+    fn a_split_directory_says_whether_it_holds_a_withheld_directory_at_any_depth() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            "src/lib.js",
+            "src/deep/inner/.aws/credentials",
+            "src/deep/inner/keep.js",
+            "docs/.env",
+            "docs/guide.md",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![folder(&root)]);
+
+        for holds in ["src", "src/deep", "src/deep/inner"] {
+            assert!(
+                split_dir(&reads, &root.join(holds)).is_some_and(|split| split.holds_withheld_dir),
+                "{holds}: {reads:?}"
+            );
+        }
+        assert!(
+            split_dir(&reads, &root.join("docs")).is_some_and(|split| !split.holds_withheld_dir),
+            "{reads:?}"
+        );
+    }
+
+    #[test]
+    fn a_suffix_matches_the_last_components_in_any_case() {
+        for (relative, suffix, matches) in [
+            ("tools/.config/gcloud", ".config/gcloud", true),
+            ("tools/.Config/GCLOUD", ".config/gcloud", true),
+            ("gcloud", ".config/gcloud", false),
+            ("tools/.config/gcloud/inner", ".config/gcloud", false),
+            ("deploy/.ssh", ".ssh", true),
+            ("deploy/x.ssh", ".ssh", false),
+            ("", ".ssh", false),
+        ] {
+            assert_eq!(
+                ends_with_components(Path::new(relative), suffix),
+                matches,
+                "{relative} ends with {suffix}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_with_a_control_character_is_withheld_on_windows() {
+        assert!(!name_is_portable(OsStr::new("bad\nC:\\Users")));
+        assert!(!name_is_portable(OsStr::new("cr\rname")));
+        assert!(name_is_portable(OsStr::new("index.js")));
     }
 }
