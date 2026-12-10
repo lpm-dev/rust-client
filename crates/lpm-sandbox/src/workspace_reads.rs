@@ -378,6 +378,14 @@ mod tests {
         WorkspaceReadDir {
             dir: dir.to_path_buf(),
             excluded: Vec::new(),
+            names_checked_below: PathBuf::from("/"),
+        }
+    }
+
+    fn folder_checked_below(dir: &Path, names_checked_below: &Path) -> WorkspaceReadDir {
+        WorkspaceReadDir {
+            names_checked_below: names_checked_below.to_path_buf(),
+            ..folder(dir)
         }
     }
 
@@ -456,6 +464,43 @@ mod tests {
                 "{withheld} is withheld whole: {reads:?}"
             );
         }
+    }
+
+    #[test]
+    fn names_above_where_a_folders_path_is_checked_do_not_withhold_it() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            "secrets/ws/packages/lib/index.js",
+            "ws/packages/secrets/index.js",
+            "ws/secrets/tool/index.js",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![
+            folder_checked_below(
+                &root.join("secrets/ws/packages/lib"),
+                &root.join("secrets/ws"),
+            ),
+            folder_checked_below(
+                &root.join("ws/packages/secrets"),
+                &root.join("ws/packages/secrets"),
+            ),
+            folder_checked_below(&root.join("ws/secrets/tool"), &root.join("ws")),
+        ]);
+
+        assert!(
+            readable(&reads, &root.join("secrets/ws/packages/lib/index.js")),
+            "{reads:?}"
+        );
+        assert!(
+            readable(&reads, &root.join("ws/packages/secrets/index.js")),
+            "{reads:?}"
+        );
+        assert!(
+            !readable(&reads, &root.join("ws/secrets/tool/index.js")),
+            "{reads:?}"
+        );
     }
 
     #[test]
@@ -589,6 +634,7 @@ mod tests {
         let reads = walk(vec![WorkspaceReadDir {
             dir: root.clone(),
             excluded: vec![root.join("packages/billing"), root.join("packages/app")],
+            names_checked_below: root.clone(),
         }]);
 
         assert!(reads.readable.contains(&root.join("index.js")));
@@ -854,7 +900,8 @@ mod tests {
 
         let reads = walk(vec![
             WorkspaceReadDir {
-                dir: root,
+                dir: root.clone(),
+                names_checked_below: root,
                 excluded: vec![helper.clone()],
             },
             folder(&helper.join("dist")),

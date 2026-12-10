@@ -261,7 +261,11 @@ pub(super) fn maybe_spawn_fetch(
     let project_dir = project_dir.to_path_buf();
     let task = async move {
         if is_local_source_package(&package) {
-            if package.store_has_source_aware(&store, &project_dir) {
+            if package.store_has_for_install_layout(
+                &store,
+                store_v2_handle.as_deref(),
+                &project_dir,
+            ) {
                 return Ok(FetchOutcome {
                     key,
                     package_display,

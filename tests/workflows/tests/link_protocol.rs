@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Output;
 
 use support::mock_registry::MockRegistry;
-use support::{TempProject, lpm, lpm_with_registry, write_signed_unlock};
+use support::{TempProject, lpm, lpm_with_registry, write_signed_unlock, write_signed_unlock_for};
 
 const INSTALL_FLAGS: &[&str] = &[
     "--no-security-summary",
@@ -780,47 +780,6 @@ async fn approved_packages_build_beside_link_folders_with_scripts_without_manife
     }
 }
 
-/// A `file:` copy `foo` with a postinstall `script`, whose own `file:`
-/// dependency `bar` declares `bar_dependencies`, with the postinstall
-/// approved and the build state recorded by an install under
-/// `store_version`.
-fn approved_copy_reaching(
-    mock_url: &str,
-    store_version: &str,
-    script: &str,
-    bar_dependencies: &str,
-) -> TempProject {
-    let project = TempProject::empty(
-        r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "foo": "file:./vendor/foo" } }"#,
-    );
-    project.write_file(
-        "vendor/foo/package.json",
-        r#"{ "name": "foo", "version": "1.0.0", "scripts": { "postinstall": "node probe.js" }, "dependencies": { "bar": "file:../bar" } }"#,
-    );
-    project.write_file("vendor/foo/probe.js", script);
-    project.write_file(
-        "vendor/bar/package.json",
-        &format!(
-            r#"{{ "name": "bar", "version": "1.0.0", "dependencies": {{ {bar_dependencies} }} }}"#
-        ),
-    );
-    let output = lpm_with_registry(&project, mock_url)
-        .env("LPM_STORE_VERSION", store_version)
-        .arg("install")
-        .args(INSTALL_FLAGS)
-        .output()
-        .expect("run install");
-    assert_succeeded(&output, store_version);
-    write_signed_unlock(&project, &["trust-bulk-approve", "scripts-allow"]);
-    let approve = lpm(&project)
-        .env("LPM_STORE_VERSION", store_version)
-        .args(["approve-scripts", "foo"])
-        .output()
-        .expect("approve foo's script");
-    assert_succeeded(&approve, &format!("{store_version}: approve foo"));
-    project
-}
-
 fn rebuild(project: &TempProject, store_version: &str, args: &[&str]) -> Output {
     lpm(project)
         .env("LPM_STORE_VERSION", store_version)
@@ -832,43 +791,237 @@ fn rebuild(project: &TempProject, store_version: &str, args: &[&str]) -> Output 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_approved_script_cannot_read_a_secret_folder_a_nested_link_reaches() {
+async fn a_direct_link_of_the_same_name_and_version_does_not_shadow_an_approved_copy_in_auto_build()
+{
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
-        let home_probe = TempProject::empty("{}");
-        let aws = home_probe.home().join(".aws");
-        std::fs::create_dir_all(&aws).unwrap();
-        std::fs::write(
-            aws.join("credentials"),
-            "aws_secret_access_key = PROBE-SECRET\n",
-        )
-        .unwrap();
-        let script = format!(
-            "const fs = require('fs');\n\
-             let result;\n\
-             try {{ result = 'LEAKED:' + fs.readFileSync({:?}, 'utf8'); }}\n\
-             catch (error) {{ result = 'BLOCKED:' + error.code; }}\n\
-             fs.writeFileSync('probe-result', result);\n",
-            aws.join("credentials").display().to_string()
+        // A missing link folder links as version 0.0.0.
+        for (linked_folder, version) in [(true, "1.0.0"), (false, "0.0.0")] {
+            let step = format!("{store_version}, link folder present: {linked_folder}");
+            let project = TempProject::empty(
+                r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "tool": "link:./vendor/linked-tool", "wrapper": "file:./vendor/wrapper" } }"#,
+            );
+            project.write_file(
+                "vendor/wrapper/package.json",
+                r#"{ "name": "wrapper", "version": "1.0.0", "dependencies": { "tool": "file:../copied-tool" } }"#,
+            );
+            project.write_file(
+                "vendor/copied-tool/package.json",
+                &format!(
+                    r#"{{ "name": "tool", "version": "{version}", "scripts": {{ "postinstall": "node -e \"require('fs').writeFileSync('built', '')\"" }} }}"#
+                ),
+            );
+            if linked_folder {
+                project.write_file(
+                    "vendor/linked-tool/package.json",
+                    r#"{ "name": "tool", "version": "1.0.0", "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('ran', '')\"" } }"#,
+                );
+            }
+            let output = install(&project, &mock, "", store_version, &[]);
+            assert_succeeded(&output, &step);
+            approve(&project, "", store_version, "tool");
+
+            for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+                let step = format!("{step}, {args:?}");
+                remove_install_state(&project, "");
+                let output = install(&project, &mock, "", store_version, args);
+                assert_succeeded(&output, &step);
+                assert!(
+                    !printed(&output).contains("cannot prove all lifecycle packages are trusted"),
+                    "{step}: the link stands in for no store package\n{}",
+                    printed(&output)
+                );
+                let wrapper = std::fs::canonicalize(project.path().join("node_modules/wrapper"))
+                    .expect("wrapper is installed");
+                assert!(
+                    wrapper.parent().unwrap().join("tool/built").exists(),
+                    "{step}: the approved copy builds\n{}",
+                    printed(&output)
+                );
+                assert!(
+                    !project.path().join("vendor/linked-tool/ran").exists(),
+                    "{step}"
+                );
+            }
+        }
+    }
+}
+
+/// Approves `package`'s script in the project at `dir` under `store_version`.
+fn approve(project: &TempProject, dir: &str, store_version: &str, package: &str) {
+    write_signed_unlock_for(
+        project,
+        &project.path().join(dir),
+        &["trust-bulk-approve", "scripts-allow"],
+    );
+    let output = lpm(project)
+        .current_dir(project.path().join(dir))
+        .env("LPM_STORE_VERSION", store_version)
+        .args(["approve-scripts", package])
+        .output()
+        .expect("approve the script");
+    assert_succeeded(&output, &format!("{store_version}: approve {package}"));
+}
+
+/// Adds `name: spec` to the dependencies of the manifest at `dir`, keeping
+/// the rest of it, the recorded approvals too.
+fn add_dependency(project: &TempProject, dir: &str, name: &str, spec: &str) {
+    let path = project.path().join(dir).join("package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["dependencies"][name] = spec.into();
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_script_reads_only_the_link_folders_the_project_declares_and_names_the_rest() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        // Folders outside the project, in no protected place.
+        let outside = tempfile::Builder::new()
+            .prefix("lpm-links-")
+            .tempdir()
+            .unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        for name in ["shared", "copyonly"] {
+            let folder = outside.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("package.json"),
+                format!(r#"{{ "name": "{name}", "version": "1.0.0" }}"#),
+            )
+            .unwrap();
+            std::fs::write(folder.join("data.txt"), name).unwrap();
+        }
+        let link = |name: &str| format!("link:{}", outside.join(name).display());
+        let project = TempProject::empty(&format!(
+            r#"{{ "name": "consumer", "version": "1.0.0", "dependencies": {{ "foo": "file:./vendor/foo", "shared": "{}" }} }}"#,
+            link("shared")
+        ));
+        project.write_file(
+            "vendor/foo/package.json",
+            &format!(
+                r#"{{ "name": "foo", "version": "1.0.0", "scripts": {{ "postinstall": "node probe.js" }}, "dependencies": {{ "shared": "{}", "copyonly": "{}" }} }}"#,
+                link("shared"),
+                link("copyonly")
+            ),
         );
-        let project = approved_copy_reaching(
-            &mock.url(),
-            store_version,
-            &script,
-            &format!(r#""creds": "link:{}""#, aws.display()),
+        project.write_file(
+            "vendor/foo/probe.js",
+            &format!(
+                "const fs = require('fs');\n\
+                 const out = [];\n\
+                 for (const [name, file] of [['shared', {:?}], ['copyonly', {:?}]]) {{\n\
+                   try {{ out.push(name + '=READ:' + fs.readFileSync(file, 'utf8')); }}\n\
+                   catch (error) {{ out.push(name + '=BLOCKED:' + error.code); }}\n\
+                 }}\n\
+                 fs.writeFileSync('probe-result', out.join('\\n'));\n",
+                outside.join("shared/data.txt").display().to_string(),
+                outside.join("copyonly/data.txt").display().to_string()
+            ),
         );
+        let output = install(&project, &mock, "", store_version, &[]);
+        assert_succeeded(&output, store_version);
+        approve(&project, "", store_version, "foo");
+        let probe = || {
+            std::fs::read_to_string(project.path().join("node_modules/foo/probe-result"))
+                .unwrap_or_default()
+        };
+
         let output = rebuild(&project, store_version, &[]);
         assert_succeeded(&output, store_version);
-        let result = std::fs::read_to_string(project.path().join("node_modules/foo/probe-result"))
-            .unwrap_or_else(|error| {
-                panic!(
-                    "{store_version}: the approved script runs: {error}\n{}",
-                    printed(&output)
-                )
-            });
+        let result = probe();
         assert!(
-            result.starts_with("BLOCKED:"),
-            "{store_version}: a folder only a copied folder links grants the script nothing: {result}"
+            result.contains("shared=READ:shared") && result.contains("copyonly=BLOCKED:"),
+            "{store_version}: the script reads the declared folder only: {result}\n{}",
+            printed(&output)
+        );
+        let copyonly = outside.join("copyonly").display().to_string();
+        assert!(
+            printed(&output).lines().any(|line| {
+                line.contains("can't read the linked folder")
+                    && line.contains(&copyonly)
+                    && line.contains("not declared by the project")
+            }),
+            "{store_version}: the folder withheld is named, with why\n{}",
+            printed(&output)
+        );
+
+        add_dependency(&project, "", "copyonly", &link("copyonly"));
+        let output = install(&project, &mock, "", store_version, &[]);
+        assert_succeeded(&output, &format!("{store_version}: declare copyonly"));
+        let output = rebuild(&project, store_version, &["--force"]);
+        assert_succeeded(&output, &format!("{store_version}: declare copyonly"));
+        let result = probe();
+        assert!(
+            result.contains("copyonly=READ:copyonly"),
+            "{store_version}: once the project declares it, the folder is read: {result}\n{}",
+            printed(&output)
+        );
+        assert!(
+            !printed(&output).contains("can't read the linked folder"),
+            "{store_version}\n{}",
+            printed(&output)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_copy_reads_the_workspace_member_it_depends_on_whatever_the_members_folder_is_named()
+ {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@ws/app", "version": "1.0.0", "dependencies": { "foo": "file:../../vendor/foo" } }"#,
+        );
+        project.write_file(
+            "packages/secrets/package.json",
+            r#"{ "name": "@ws/dep", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file(
+            "packages/secrets/index.js",
+            "module.exports = 'member-code';",
+        );
+        project.write_file(
+            "vendor/foo/package.json",
+            r#"{ "name": "foo", "version": "1.0.0", "scripts": { "postinstall": "node probe.js" }, "dependencies": { "@ws/dep": "workspace:*" } }"#,
+        );
+        project.write_file(
+            "vendor/foo/probe.js",
+            "const fs = require('fs');\n\
+             let result;\n\
+             try { result = 'READ:' + require('@ws/dep'); }\n\
+             catch (error) { result = 'BLOCKED:' + (error.code || error.message); }\n\
+             fs.writeFileSync('probe-result', result);\n",
+        );
+        let output = install(&project, &mock, "packages/app", store_version, &[]);
+        assert_succeeded(&output, store_version);
+        approve(&project, "packages/app", store_version, "foo");
+
+        let output = lpm(&project)
+            .current_dir(project.path().join("packages/app"))
+            .env("LPM_STORE_VERSION", store_version)
+            .arg("rebuild")
+            .output()
+            .expect("run rebuild");
+        assert_succeeded(&output, store_version);
+        let result = std::fs::read_to_string(
+            project
+                .path()
+                .join("packages/app/node_modules/foo/probe-result"),
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            result,
+            "READ:member-code",
+            "{store_version}: a member is read whatever its folder is named\n{}",
+            printed(&output)
         );
     }
 }
@@ -878,8 +1031,10 @@ async fn an_approved_script_cannot_read_a_secret_folder_a_nested_link_reaches() 
 async fn an_approved_copy_whose_link_folder_is_missing_or_has_no_manifest_still_rebuilds() {
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
+        // The project declares the link too, so the script may read the
+        // folder once it is there.
         let project = TempProject::empty(
-            r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "foo": "file:./vendor/foo" } }"#,
+            r#"{ "name": "consumer", "version": "1.0.0", "dependencies": { "foo": "file:./vendor/foo", "gen": "link:./vendor/generated" } }"#,
         );
         project.write_file(
             "vendor/foo/package.json",
@@ -913,6 +1068,11 @@ async fn an_approved_copy_whose_link_folder_is_missing_or_has_no_manifest_still_
             project.path().join("node_modules/foo/built").exists(),
             "{store_version}"
         );
+        assert!(
+            !printed(&output).contains("can't read the linked folder"),
+            "{store_version}: the declared folder is read, and offers no command\n{}",
+            printed(&output)
+        );
     }
 }
 
@@ -936,21 +1096,32 @@ async fn a_link_folder_that_declares_dependencies_without_installing_them_is_nam
             assert_succeeded(&output, &context);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.contains("tool") && stderr.contains("no node_modules"),
+                stderr.contains("'tool'")
+                    && stderr.contains("no node_modules")
+                    && stderr.contains("(helper)"),
                 "{context}: the install says the link's dependencies are its own to install\nstderr: {stderr}"
             );
 
-            project.write_file(
-                "vendor/tool/node_modules/helper/package.json",
-                r#"{ "name": "helper", "version": "1.0.0" }"#,
-            );
-            remove_install_state(&project, "");
-            let output = install(&project, &mock, "", store_version, &["--linker", linker]);
-            assert_succeeded(&output, &context);
-            assert!(
-                !String::from_utf8_lossy(&output.stderr).contains("no node_modules"),
-                "{context}: a link with its own node_modules isn't named"
-            );
+            // Node finds a dependency in the folder's own node_modules or in
+            // one above it, as a hoisted install puts it.
+            for installed_at in ["vendor/tool/node_modules", "vendor/node_modules"] {
+                let step = format!("{context}, helper in {installed_at}");
+                let _ = std::fs::remove_dir_all(project.path().join("vendor/tool/node_modules"));
+                let _ = std::fs::remove_dir_all(project.path().join("vendor/node_modules"));
+                project.write_file(
+                    &format!("{installed_at}/helper/package.json"),
+                    r#"{ "name": "helper", "version": "1.0.0" }"#,
+                );
+                remove_install_state(&project, "");
+                let _ = std::fs::remove_file(project.path().join(lpm_lockfile::LOCKFILE_NAME));
+                let output = install(&project, &mock, "", store_version, &["--linker", linker]);
+                assert_succeeded(&output, &step);
+                assert!(
+                    !String::from_utf8_lossy(&output.stderr).contains("no node_modules"),
+                    "{step}: a link whose dependencies Node finds isn't named\nstderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
     }
 }
@@ -1045,6 +1216,14 @@ async fn a_link_folders_manifest_identity_is_what_its_row_records() {
             "arrived",
             "{store_version}"
         );
+        let output = install(&later, &mock, "", store_version, &[]);
+        assert_succeeded(&output, &format!("{store_version}: relock"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("resolving again to record their manifests"),
+            "{store_version}: the install says why it resolves again\nstderr: {stderr}"
+        );
+        assert_eq!(locked_tool(&later, "").version, "1.0.0", "{store_version}");
     }
 }
 
@@ -1068,6 +1247,102 @@ async fn store_v1_refuses_to_replay_a_link_whose_folder_is_gone() {
                     "{context}, {attempt}: store v1 needs the folder's files\nstderr: {stderr}"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_lockfile_whose_link_row_reaches_a_copy_replays_with_a_repair_hint() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = consumer_of_tool(
+            Consumer::Project,
+            "link:",
+            r#"{ "name": "tool", "version": "1.0.0", "main": "index.js", "dependencies": { "helper": "file:../helper" } }"#,
+            "",
+        );
+        project.write_file(
+            "vendor/helper/package.json",
+            r#"{ "name": "helper", "version": "1.0.0" }"#,
+        );
+        assert_succeeded(
+            &install(&project, &mock, "", store_version, &[]),
+            store_version,
+        );
+        // An LPM CLI that copied `link:` folders recorded the folder's own
+        // dependency as a row the link's row has an edge to.
+        let lockfile_path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let mut lockfile = lpm_lockfile::Lockfile::read_from_file(&lockfile_path).unwrap();
+        let source = "directory+vendor/helper";
+        let helper = lpm_lockfile::LockedPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                "helper",
+                "1.0.0",
+                source,
+                "root/tool/helper",
+            )),
+            name: "helper".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+            manifest_fingerprint: Some(format!("sha256-{}", "0".repeat(64))),
+            ..Default::default()
+        };
+        let slot = format!(
+            "helper@{}",
+            helper.source_kind().unwrap().unwrap().source_id()
+        );
+        let tool = lockfile
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "tool")
+            .unwrap();
+        tool.dependencies.push(slot);
+        tool.dependency_targets
+            .insert("helper".to_string(), helper.instance_id.unwrap());
+        lockfile.add_package(helper);
+        lockfile.write_to_file(&lockfile_path).unwrap();
+
+        for args in [&["--frozen-lockfile"][..], &["--offline"][..]] {
+            let step = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "");
+            let output = install(&project, &mock, "", store_version, args);
+            assert_succeeded(&output, &step);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains("unsafe source")
+                    && stderr.contains("run `lpm install` and commit lpm.lock"),
+                "{step}: the replay links the folder and says how to record it\nstderr: {stderr}"
+            );
+            assert!(
+                tool_is_linked_to_its_folder(&project, Consumer::Project),
+                "{step}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn store_v1_replays_without_an_optional_or_omitted_link_whose_folder_is_gone() {
+    let mock = MockRegistry::start().await;
+    for (field, omit) in [
+        ("optionalDependencies", None),
+        ("optionalDependencies", Some("--omit=optional")),
+        ("devDependencies", Some("--omit=dev")),
+    ] {
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let context = format!("{field}, {omit:?}, {args:?}");
+            let project = TempProject::empty(&format!(
+                r#"{{ "name": "consumer", "version": "1.0.0", "{field}": {{ "later": "link:./vendor/later" }} }}"#
+            ));
+            assert_succeeded(&install(&project, &mock, "", "v2", &[]), &context);
+            remove_install_state(&project, "");
+            let args = args.iter().copied().chain(omit).collect::<Vec<_>>();
+            let output = install(&project, &mock, "", "v1", &args);
+            assert_succeeded(&output, &context);
+            assert!(
+                std::fs::symlink_metadata(project.path().join("node_modules/later")).is_err(),
+                "{context}: a store v1 replay leaves the link out, as its fresh install does"
+            );
         }
     }
 }

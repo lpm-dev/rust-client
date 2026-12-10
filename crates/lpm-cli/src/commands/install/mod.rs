@@ -2343,14 +2343,13 @@ async fn run_with_options_under_store_lock(
             workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
             workspace::WithheldInstallRecord::new(project_dir)
         });
-    if let Some(fast) = lockfile_result.as_ref() {
-        let missing_links = missing_link_folders(&fast.packages, project_dir);
-        if !missing_links.is_empty() {
-            if !requested_v2_mode {
-                return Err(store_v1_missing_link_error(&missing_links));
-            }
-            warn_missing_link_folders(&missing_links, json_output);
-        }
+    if let Some(fast) = lockfile_result.as_ref()
+        && requested_v2_mode
+    {
+        warn_missing_link_folders(
+            &missing_link_folders(&fast.packages, project_dir),
+            json_output,
+        );
     }
     // The fetch semaphore is hoisted out of the fetch loop so the optional
     // speculative dispatcher can share the download pool with the

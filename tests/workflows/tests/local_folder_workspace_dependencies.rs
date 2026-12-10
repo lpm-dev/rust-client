@@ -303,7 +303,10 @@ async fn a_virtual_store_install_over_a_store_v1_lockfile_links_the_member_a_cop
             let output = install(&project, &mock, "packages/app", store_version, args);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                !output.status.success() && stderr.contains("lpm install"),
+                !output.status.success()
+                    && stderr.contains("doesn't link the workspace members the copied folder")
+                    && stderr.contains("as store v1 writes it")
+                    && stderr.contains("lpm install"),
                 "{step}: the lockfile lacks the copy's link to lib, and says how to repair it\nstderr: {stderr}"
             );
         }
@@ -366,19 +369,28 @@ async fn a_copy_reaching_a_member_with_a_local_tarball_dependency_links_the_memb
 }
 
 #[tokio::test]
-async fn strict_peer_replay_accepts_the_member_a_copy_peers_on() {
+async fn strict_peer_replay_accepts_the_member_a_copy_peers_on_through_any_protocol() {
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
-        let project = workspace(
-            MEMBER_EDGES[4],
-            r#"}, "lpm": { "strictPeerDependencies": true"#,
-        );
-        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
-            let step = format!("{store_version}, {args:?}");
-            remove_install_state(&project, "packages/app");
-            let output = install(&project, &mock, "packages/app", store_version, args);
-            assert_succeeded(&output, &step);
-            assert_eq!(copied_text(&project), "copied+lib", "{step}");
+        for spec in [
+            "workspace:^1.0.0",
+            "link:../../../packages/lib",
+            "file:../../../packages/lib",
+        ] {
+            let project = workspace(
+                MemberEdge {
+                    field: "peerDependencies",
+                    spec,
+                },
+                r#"}, "lpm": { "strictPeerDependencies": true"#,
+            );
+            for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+                let step = format!("{store_version}, {spec}, {args:?}");
+                remove_install_state(&project, "packages/app");
+                let output = install(&project, &mock, "packages/app", store_version, args);
+                assert_succeeded(&output, &step);
+                assert_eq!(copied_text(&project), "copied+lib", "{step}");
+            }
         }
     }
 }

@@ -641,17 +641,28 @@ pub(crate) fn workspace_project_folders(project_dir: &Path) -> HashMap<PathBuf, 
 }
 
 /// The canonical folders the project at `project_dir`, and every project of
-/// its workspace, declare as `link:` dependencies, in any dependency map.
+/// its workspace, declare as `link:` dependencies, in any dependency map,
+/// directly or through a catalog.
 pub(crate) fn declared_link_folders(project_dir: &Path) -> HashSet<PathBuf> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten();
     let mut folders = HashSet::new();
     let mut add = |package: &lpm_workspace::PackageJson, dir: &Path| {
-        for spec in package
+        let catalogs = workspace.as_deref().map_or(&package.catalogs, |workspace| {
+            &workspace.root_package.catalogs
+        });
+        for (name, spec) in package
             .dependencies
-            .values()
-            .chain(package.dev_dependencies.values())
-            .chain(package.optional_dependencies.values())
-            .chain(package.peer_dependencies.values())
+            .iter()
+            .chain(&package.dev_dependencies)
+            .chain(&package.optional_dependencies)
+            .chain(&package.peer_dependencies)
         {
+            let spec = lpm_workspace::resolve_catalog_reference(name, spec, catalogs)
+                .ok()
+                .flatten()
+                .unwrap_or(spec);
             if let Some(path) = spec.strip_prefix("link:") {
                 folders.insert(link_folder_path(&dir.join(path)));
             }
@@ -660,11 +671,8 @@ pub(crate) fn declared_link_folders(project_dir: &Path) -> HashSet<PathBuf> {
     if let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) {
         add(&package, project_dir);
     }
-    if let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
-        .ok()
-        .flatten()
-    {
-        for (package, dir) in linkable_workspace_packages(&workspace) {
+    if let Some(workspace) = workspace.as_deref() {
+        for (package, dir) in linkable_workspace_packages(workspace) {
             add(package, dir);
         }
     }

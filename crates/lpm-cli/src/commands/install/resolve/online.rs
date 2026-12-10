@@ -1083,6 +1083,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         },
         &ambient_peer_installs_for_lockfile,
     );
+    if !requested_v2_mode {
+        leave_out_missing_optional_link_folders(&mut packages, project_dir)?;
+    }
     if used_lockfile && store_v2_handle.is_none() {
         let mut replayed = replayed_root_symlink_member_links(
             project_dir,

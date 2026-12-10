@@ -1290,6 +1290,7 @@ mod tests {
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.clone(),
             excluded: vec![billing.clone()],
+            names_checked_below: member.clone(),
         }];
 
         let profile = render_profile(&spec, false).unwrap();
@@ -1454,6 +1455,7 @@ mod tests {
                 .iter()
                 .map(|folder| crate::WorkspaceReadDir {
                     dir: folder.clone(),
+                    names_checked_below: folder.clone(),
                     excluded: Vec::new(),
                 })
                 .collect(),
@@ -1882,6 +1884,7 @@ mod tests {
                 .iter()
                 .map(|folder| crate::WorkspaceReadDir {
                     dir: folder.clone(),
+                    names_checked_below: folder.clone(),
                     excluded: Vec::new(),
                 })
                 .collect(),
@@ -2019,6 +2022,7 @@ mod tests {
         spec.read_project_full = true;
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.clone(),
+            names_checked_below: member.clone(),
             excluded: Vec::new(),
         }];
 
@@ -2055,6 +2059,7 @@ mod tests {
         .into_iter()
         .map(|(dir, excluded)| crate::WorkspaceReadDir {
             dir: dir.clone(),
+            names_checked_below: dir.clone(),
             excluded,
         })
         .collect();
@@ -2086,6 +2091,7 @@ mod tests {
         let mut spec = spec();
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.clone(),
+            names_checked_below: member.clone(),
             excluded: Vec::new(),
         }];
         let before = render_profile(&spec, false).unwrap();
@@ -2106,6 +2112,7 @@ mod tests {
         let mut spec = spec();
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.clone(),
+            names_checked_below: member.clone(),
             excluded: Vec::new(),
         }];
 

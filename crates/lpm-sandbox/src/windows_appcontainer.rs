@@ -2446,6 +2446,7 @@ mod tests {
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.to_path_buf(),
             excluded: Vec::new(),
+            names_checked_below: member.path().to_path_buf(),
         }];
         spec
     }

@@ -2853,15 +2853,25 @@ fn a_copy_without_the_edge_to_a_member_its_manifest_names_is_found() {
     let (project_dir, lib, mut copied) = copied_folder_reaching_a_member("workspace:*");
     let packages = vec![copied.clone()];
     assert_eq!(
-        copies_missing_member_edges(&packages, project_dir.path(), std::slice::from_ref(&lib)),
+        copies_missing_member_edges(
+            &packages,
+            project_dir.path(),
+            std::slice::from_ref(&lib),
+            &HashMap::new()
+        ),
         ["copied"],
         "store v1's lockfile records the copy without the edge"
     );
 
     copied.dependencies = vec![("lib".to_string(), "f-0000000000000000".to_string())];
     assert!(
-        copies_missing_member_edges(&[copied], project_dir.path(), std::slice::from_ref(&lib))
-            .is_empty()
+        copies_missing_member_edges(
+            &[copied],
+            project_dir.path(),
+            std::slice::from_ref(&lib),
+            &HashMap::new()
+        )
+        .is_empty()
     );
 }
 
@@ -4896,4 +4906,61 @@ async fn pre_resolve_local_tarball_streams_into_v2_store_and_reuses_cached_objec
         assert!(integrity.starts_with("sha256-"));
         assert!(store_v2.reusable_object_dir(integrity).unwrap().is_some());
     }
+}
+
+fn linked_with_dependencies(
+    dependencies: &[&str],
+    optional_dependencies: &[&str],
+) -> super::super::source_resolution::LinkedManifestSemantics {
+    super::super::source_resolution::LinkedManifestSemantics {
+        name: "tool".into(),
+        version: "1.0.0".into(),
+        node_engine: None,
+        platform: None,
+        fingerprint: String::new(),
+        dependencies: dependencies.iter().map(|name| name.to_string()).collect(),
+        optional_dependencies: optional_dependencies
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+    }
+}
+
+#[test]
+fn a_link_folders_dependencies_are_found_in_its_own_node_modules_or_one_above_it() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("other/packages/tool");
+    std::fs::create_dir_all(&folder).unwrap();
+    let linked = linked_with_dependencies(&["helper", "@scope/util"], &[]);
+
+    assert_eq!(
+        super::super::source_resolution::dependencies_node_cannot_find(&linked, &folder),
+        ["helper", "@scope/util"]
+    );
+
+    std::fs::create_dir_all(root.path().join("other/node_modules/helper")).unwrap();
+    std::fs::create_dir_all(folder.join("node_modules/@scope/util")).unwrap();
+    assert!(
+        super::super::source_resolution::dependencies_node_cannot_find(&linked, &folder).is_empty(),
+        "one is hoisted above the folder, the other is the folder's own"
+    );
+}
+
+#[test]
+fn a_link_folders_optional_dependency_counts_as_missing_only_without_any_node_modules() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("tool");
+    std::fs::create_dir_all(&folder).unwrap();
+    let linked = linked_with_dependencies(&[], &["fsevents"]);
+
+    assert_eq!(
+        super::super::source_resolution::dependencies_node_cannot_find(&linked, &folder),
+        ["fsevents"]
+    );
+
+    std::fs::create_dir_all(folder.join("node_modules")).unwrap();
+    assert!(
+        super::super::source_resolution::dependencies_node_cannot_find(&linked, &folder).is_empty(),
+        "the folder's own install may leave an optional dependency out"
+    );
 }

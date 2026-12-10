@@ -192,6 +192,22 @@ mod workspace_reads;
 ))]
 pub use workspace_folders::read_root_is_withheld;
 
+/// Whether the folder `dir` is, or lies inside, a directory a workspace
+/// folder walk withholds by name, below `names_checked_below`. A target
+/// without a sandbox walks no workspace folder, so nothing is withheld.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    all(test, not(target_os = "windows"))
+)))]
+pub fn read_root_is_withheld(
+    _dir: &std::path::Path,
+    _names_checked_below: &std::path::Path,
+) -> bool {
+    false
+}
+
 // Shared project-secret enumerator plus the Linux bind-mount overlay.
 // Windows production consumes only `enumerate_project_secrets`; the
 // mount implementation remains Linux-gated inside the module.
@@ -296,6 +312,12 @@ pub struct WorkspaceReadDir {
     /// The workspace projects nested in the folder that the script doesn't
     /// read, absolute.
     pub excluded: Vec<PathBuf>,
+    /// The ancestor of `dir`, absolute, below which no component of `dir`
+    /// may be a name the walk withholds (see [`read_root_is_withheld`]):
+    /// the project tree's root for a folder inside it, the folder's common
+    /// ancestor with the tree for one outside it, and a workspace project's
+    /// own folder, whose name is its package's.
+    pub names_checked_below: PathBuf,
 }
 
 /// Caller-tunable knobs the sandbox factory consumes alongside

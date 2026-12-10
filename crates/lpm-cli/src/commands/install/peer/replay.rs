@@ -283,6 +283,25 @@ fn source_peer_matches(
                 .into_iter()
                 .any(|dir| dir.canonicalize().is_ok_and(|dir| dir == provider)))
         }
+        // A `link:` peer on a workspace member is answered by the member
+        // the installing project's workspace links, which its row records
+        // by its folder; a copy of any other folder is no link.
+        (Specifier::Link { path }, Source::Directory { path: provider }) => {
+            let (Ok(provider), Ok(peer_folder)) = (
+                project_dir.join(provider).canonicalize(),
+                consumer_dir.join(path).canonicalize(),
+            ) else {
+                return Ok(false);
+            };
+            let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+                .map_err(|error| LpmError::Workspace(error.to_string()))?;
+            let members = workspace::workspace_member_index(workspace.as_ref())?;
+            Ok(members.members().iter().any(|member| {
+                let dirs =
+                    [&member.package_dir, &member.source_dir].map(|dir| dir.canonicalize().ok());
+                dirs.contains(&Some(provider.clone())) && dirs.contains(&Some(peer_folder.clone()))
+            }))
+        }
         (Specifier::Git { url, refspec }, Source::Git { url: provider }) => Ok(
             lockfile::locked_github_source_matches_request(&provider, &url, refspec.as_deref()),
         ),
@@ -371,6 +390,60 @@ mod tests {
                 &app
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_link_peer_matches_the_installing_projects_member_and_no_copy_of_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        for (path, manifest) in [
+            ("packages/app", r#"{"name":"app","version":"1.0.0"}"#),
+            ("packages/lib", r#"{"name":"lib","version":"1.0.0"}"#),
+            ("vendor/copied", r#"{"name":"copied","version":"1.0.0"}"#),
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+            std::fs::write(root.join(path).join("package.json"), manifest).unwrap();
+        }
+        let app = root.join("packages/app");
+        let copied = root.join("vendor/copied");
+
+        assert!(
+            source_peer_matches(
+                "link:../../packages/lib",
+                "lib",
+                &copied,
+                "directory+../lib",
+                &app
+            )
+            .unwrap()
+        );
+        assert!(
+            !source_peer_matches(
+                "link:../../vendor/copied",
+                "copied",
+                &copied,
+                "directory+../../vendor/copied",
+                &app
+            )
+            .unwrap(),
+            "a copy of a folder that is no member answers no link"
+        );
+        assert!(
+            !source_peer_matches(
+                "link:../../packages/lib",
+                "lib",
+                &copied,
+                "directory+../app",
+                &app
+            )
+            .unwrap(),
+            "another member answers no link to lib"
         );
     }
 

@@ -123,9 +123,11 @@ pub(super) struct LinkedManifestSemantics {
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
     /// The same fingerprint as [`LocalManifestSemantics::linked_fingerprint`].
     pub(super) fingerprint: String,
-    /// Whether the manifest declares dependencies the folder's own install
-    /// provides.
-    pub(super) declares_dependencies: bool,
+    /// The dependencies the manifest declares, which the folder's own
+    /// install provides, by name.
+    pub(super) dependencies: Vec<String>,
+    /// The optional dependencies it declares, by name.
+    pub(super) optional_dependencies: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,11 +314,12 @@ pub(super) fn read_local_manifest_identity(
 impl LocalManifestIdentity {
     /// What a project that links the folder relies on.
     pub(super) fn linked(&self) -> LinkedManifestSemantics {
-        let declares = |field: &str| {
+        let names = |field: &str| {
             self.pkg_json
                 .get(field)
                 .and_then(serde_json::Value::as_object)
-                .is_some_and(|dependencies| !dependencies.is_empty())
+                .map(|dependencies| dependencies.keys().cloned().collect())
+                .unwrap_or_default()
         };
         LinkedManifestSemantics {
             name: self.name.clone(),
@@ -324,7 +327,8 @@ impl LocalManifestIdentity {
             node_engine: self.node_engine.clone(),
             platform: self.platform(),
             fingerprint: self.linked_fingerprint(),
-            declares_dependencies: declares("dependencies") || declares("optionalDependencies"),
+            dependencies: names("dependencies"),
+            optional_dependencies: names("optionalDependencies"),
         }
     }
 
@@ -983,13 +987,19 @@ pub(super) fn replayed_root_symlink_member_links(
 /// their manifest depends on or peers on: a lockfile written under store v1,
 /// which links such a member at the project's root, records them so. The
 /// virtual store links the member from the copy's own entry, so such a
-/// lockfile can't be replayed there.
+/// lockfile can't be replayed there. `known_specs` holds the dependency
+/// specs of folders already read, by canonical folder.
 pub(super) fn copies_missing_member_edges(
     packages: &[InstallPackage],
     base_dir: &Path,
     workspace_members: &[WorkspaceMemberLink],
+    known_specs: &HashMap<PathBuf, Vec<SourceDep>>,
 ) -> Vec<String> {
-    if workspace_members.is_empty() {
+    if workspace_members.is_empty()
+        || !packages
+            .iter()
+            .any(|package| package.source.starts_with("directory+"))
+    {
         return Vec::new();
     }
     let index = WorkspaceOverlapIndex::new(workspace_members);
@@ -1007,8 +1017,16 @@ pub(super) fn copies_missing_member_edges(
         {
             continue;
         }
-        let Ok(specs) = read_source_dep_specs(&folder) else {
-            continue;
+        let read;
+        let specs = match known_specs.get(&folder) {
+            Some(specs) => specs,
+            None => {
+                let Ok(specs) = read_source_dep_specs(&folder) else {
+                    continue;
+                };
+                read = specs;
+                &read
+            }
         };
         let has_edge = |local_name: &str| {
             package
@@ -1081,6 +1099,42 @@ pub(super) fn store_v1_missing_link_error(missing: &[(String, PathBuf)]) -> LpmE
         lpm_common::sanitize_terminal_inline(name),
         lpm_common::sanitize_terminal_inline(&folder.display().to_string()),
     ))
+}
+
+/// Leave out the optional `link:` packages among `packages`, relative to
+/// `base_dir`, whose folders don't exist, as a store v1 resolve does: its
+/// linkers link a folder's files. A required one is refused.
+pub(super) fn leave_out_missing_optional_link_folders(
+    packages: &mut Vec<InstallPackage>,
+    base_dir: &Path,
+) -> Result<(), LpmError> {
+    let missing = packages
+        .iter()
+        .map(|package| {
+            let path = package
+                .local_folder_source_path()
+                .filter(|_| package.is_link_source())?;
+            match link_target(&base_dir.join(path)) {
+                Ok(LinkFolder::Missing(folder)) => Some(folder),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if missing.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let required = packages
+        .iter()
+        .zip(&missing)
+        .filter(|(package, _)| !package.optional)
+        .filter_map(|(package, folder)| Some((package.name.clone(), folder.clone()?)))
+        .collect::<Vec<_>>();
+    if !required.is_empty() {
+        return Err(store_v1_missing_link_error(&required));
+    }
+    let kept = missing.iter().map(Option::is_none).collect::<Vec<_>>();
+    super::lockfile::retain_packages(packages, &kept);
+    Ok(())
 }
 
 /// Say that the `link:` folders `missing` don't exist yet, once each.
@@ -3582,23 +3636,56 @@ fn link_target_error(
 }
 
 /// Say that the `link:` folder at `folder`, linked under `local_name`,
-/// declares dependencies without a `node_modules` of its own: it runs with
-/// its own, which only its own install provides.
+/// declares dependencies Node can't find from it: it runs with its own,
+/// which only its own install provides.
 fn warn_link_folder_without_its_dependencies(
     local_name: &str,
     linked: &LinkedManifestSemantics,
     folder: &Path,
     json_output: bool,
 ) {
-    if json_output || !linked.declares_dependencies || folder.join("node_modules").is_dir() {
+    if json_output {
+        return;
+    }
+    let missing = dependencies_node_cannot_find(linked, folder);
+    if missing.is_empty() {
         return;
     }
     let local_name = lpm_common::sanitize_terminal_inline(local_name);
     let folder = lpm_common::sanitize_terminal_inline(&folder.display().to_string()).into_owned();
+    let missing = lpm_common::sanitize_terminal_inline(&missing.join(", ")).into_owned();
     output::warn(&format!(
-        "link: dependency '{local_name}' at {folder} declares dependencies but has no node_modules; \
-         a linked folder runs with its own, so run `lpm install` in {folder}",
+        "link: dependency '{local_name}' at {folder} declares dependencies no node_modules at or \
+         above it holds ({missing}); a linked folder runs with its own, so run `lpm install` in {folder}",
     ));
+}
+
+/// The dependencies of the linked folder at `folder` that Node, looking in
+/// the `node_modules` of the folder and each of its ancestors, can't find.
+/// An optional one counts only when no such `node_modules` exists at all,
+/// as the folder's own install may leave it out.
+pub(super) fn dependencies_node_cannot_find<'a>(
+    linked: &'a LinkedManifestSemantics,
+    folder: &Path,
+) -> Vec<&'a str> {
+    let node_modules = folder
+        .ancestors()
+        .map(|dir| dir.join("node_modules"))
+        .filter(|dir| dir.is_dir())
+        .collect::<Vec<_>>();
+    let found = |name: &str| node_modules.iter().any(|dir| dir.join(name).exists());
+    let optional = if node_modules.is_empty() {
+        linked.optional_dependencies.as_slice()
+    } else {
+        &[]
+    };
+    linked
+        .dependencies
+        .iter()
+        .chain(optional)
+        .map(String::as_str)
+        .filter(|name| !found(name))
+        .collect()
 }
 
 fn warn_missing_link_folder(local_name: &str, path: &Path, json_output: bool) {

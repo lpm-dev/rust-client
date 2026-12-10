@@ -4555,6 +4555,14 @@ impl LinkedMemberFixture {
         &self,
         folders: &lifecycle_tools::WorkspaceFolders,
     ) -> Result<lifecycle_tools::LifecycleTools, String> {
+        self.prepare_with_scope(folders, lifecycle_tools::ToolScope::Dependencies)
+    }
+
+    fn prepare_with_scope(
+        &self,
+        folders: &lifecycle_tools::WorkspaceFolders,
+        scope: lifecycle_tools::ToolScope<'_>,
+    ) -> Result<lifecycle_tools::LifecycleTools, String> {
         let scratch = self.root.path().join("scratch");
         let _ = std::fs::create_dir(&scratch);
         lifecycle_tools::LifecycleTools::prepare(
@@ -4562,7 +4570,7 @@ impl LinkedMemberFixture {
             Some(&self.consumer_key.digest_hex()),
             &self.links_root,
             &scratch,
-            lifecycle_tools::ToolScope::Dependencies,
+            scope,
             None,
             folders,
         )
@@ -4583,6 +4591,7 @@ fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it
         vec![lpm_sandbox::WorkspaceReadDir {
             dir: fixture.member.clone(),
             excluded: Vec::new(),
+            names_checked_below: fixture.member.clone(),
         }]
     );
     let read_dirs = tools.sandbox_read_dirs();
@@ -4616,6 +4625,7 @@ fn a_lifecycle_package_reads_a_linked_members_publish_directory_and_what_its_pro
         vec![lpm_sandbox::WorkspaceReadDir {
             dir: fixture.linked_folder.clone(),
             excluded: Vec::new(),
+            names_checked_below: fixture.linked_folder.clone(),
         }]
     );
     let read_dirs = tools.sandbox_read_dirs();
@@ -4664,23 +4674,40 @@ fn a_linked_workspace_root_leaves_out_the_projects_nested_in_it() {
     );
 }
 
-/// Folders for a linked folder outside the workspace that the project
-/// declares as `link:` dependencies (`declared`), with `home` and
-/// `lpm_home` below the fixture's root.
+/// Folders for a fixture whose project is at `project` with the tree root
+/// `tree_root`, declaring the `link:` folders `declared`, with `home` and
+/// `lpm_home`; every path is below the fixture's root.
 #[cfg(unix)]
 fn link_folders(
     fixture: &LinkedMemberFixture,
     declared: &[&Path],
-    home: &str,
+    project: &str,
+    tree_root: &str,
+    home: Option<&str>,
     lpm_home: &str,
 ) -> lifecycle_tools::WorkspaceFolders {
     let root = fixture.root.path().canonicalize().unwrap();
+    for dir in [project, tree_root] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
     lifecycle_tools::WorkspaceFolders::with_declared_links(
         HashMap::new(),
         declared.iter().map(|dir| dir.to_path_buf()).collect(),
-        root.join(home),
+        root.join(project),
+        root.join(tree_root),
+        home.map(|home| root.join(home)),
         root.join(lpm_home),
     )
+}
+
+/// The reasons `tools` withheld linked folders for.
+#[cfg(unix)]
+fn withheld_reasons(tools: &lifecycle_tools::LifecycleTools) -> Vec<&'static str> {
+    tools
+        .withheld_links
+        .iter()
+        .map(|(_, reason)| *reason)
+        .collect()
 }
 
 #[cfg(unix)]
@@ -4689,7 +4716,14 @@ fn a_link_folder_the_project_declares_is_read_with_what_its_own_install_linked()
     let fixture = LinkedMemberFixture::new(false);
 
     let tools = fixture
-        .prepare(&link_folders(&fixture, &[&fixture.member], "home", "lpm"))
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
         .expect("a declared `link:` folder is a dependency the script may read");
 
     assert_eq!(
@@ -4697,6 +4731,7 @@ fn a_link_folder_the_project_declares_is_read_with_what_its_own_install_linked()
         vec![lpm_sandbox::WorkspaceReadDir {
             dir: fixture.member.clone(),
             excluded: Vec::new(),
+            names_checked_below: fixture.root.path().canonicalize().unwrap(),
         }]
     );
     let read_dirs = tools.sandbox_read_dirs();
@@ -4708,15 +4743,23 @@ fn a_link_folder_the_project_declares_is_read_with_what_its_own_install_linked()
         !read_dirs.contains(&fixture.stray),
         "a folder the folder's install didn't link stays unreadable: {read_dirs:?}"
     );
+    assert!(tools.withheld_links.is_empty());
 }
 
 #[cfg(unix)]
 #[test]
-fn a_link_folder_no_project_declares_grants_the_script_nothing() {
+fn a_link_folder_no_project_declares_grants_the_script_nothing_and_says_so() {
     let fixture = LinkedMemberFixture::new(false);
 
     let tools = fixture
-        .prepare(&link_folders(&fixture, &[], "home", "lpm"))
+        .prepare(&link_folders(
+            &fixture,
+            &[],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
         .expect("the script still runs without the folder");
 
     assert!(
@@ -4730,31 +4773,188 @@ fn a_link_folder_no_project_declares_grants_the_script_nothing() {
         tools.bins.is_empty(),
         "an unreadable folder offers no command"
     );
+    assert_eq!(withheld_reasons(&tools), ["not declared by the project"]);
 }
 
 #[cfg(unix)]
 #[test]
-fn a_declared_link_folder_holding_or_inside_protected_directories_grants_nothing() {
-    for (folder, home, lpm_home) in [
-        ("home/.config/tool", "home", "lpm"),
-        ("home/.aws", "home", "lpm"),
-        ("lpm/tool", "home", "lpm"),
-        ("work/tool", "work/tool/inner", "lpm"),
-        ("work/tool", "home", "work/tool/inner"),
-        ("work/secrets/tool", "home", "lpm"),
+fn a_declared_link_folder_outside_the_project_in_a_protected_place_grants_nothing() {
+    for (folder, project, home, lpm_home) in [
+        (
+            "home/Library/Application Support/App",
+            "home/Projects/repo",
+            "home",
+            "lpm",
+        ),
+        (
+            "home/AppData/Roaming/App",
+            "home/Projects/repo",
+            "home",
+            "lpm",
+        ),
+        ("home/work/.gnupg", "home/Projects/repo", "home", "lpm"),
+        ("home/.config/tool", "work/proj", "home", "lpm"),
+        ("home/Projects", "home/Projects/repo", "home", "lpm"),
+        ("lpm/tool", "work/proj", "home", "lpm"),
+        ("work/tool", "elsewhere/proj", "work/tool/inner", "lpm"),
+        ("work/tool", "elsewhere/proj", "home", "work/tool/inner"),
+        ("work/secrets/tool", "work/proj", "home", "lpm"),
     ] {
         let fixture = LinkedMemberFixture::with_folder_at(folder, false);
 
         let tools = fixture
-            .prepare(&link_folders(&fixture, &[&fixture.member], home, lpm_home))
+            .prepare(&link_folders(
+                &fixture,
+                &[&fixture.member],
+                project,
+                project,
+                Some(home),
+                lpm_home,
+            ))
             .expect("the script still runs without the folder");
 
         assert!(
             tools.workspace_read_dirs.is_empty(),
-            "{folder} with home {home} and LPM home {lpm_home}: {:?}",
+            "{folder} for {project} with home {home} and LPM home {lpm_home}: {:?}",
             tools.workspace_read_dirs
         );
+        assert_eq!(
+            withheld_reasons(&tools),
+            ["outside the project and in a protected place"],
+            "{folder}"
+        );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_link_folder_outside_the_project_needs_a_manifest_a_known_home_and_an_approval() {
+    let fixture = LinkedMemberFixture::with_folder_at("work/tool", false);
+    std::fs::remove_file(fixture.member.join("package.json")).unwrap();
+    let tools = fixture
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
+        .unwrap();
+    assert!(tools.workspace_read_dirs.is_empty());
+    assert_eq!(
+        withheld_reasons(&tools),
+        ["outside the project and has no package.json"]
+    );
+
+    let fixture = LinkedMemberFixture::with_folder_at("work/tool", false);
+    let tools = fixture
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "proj",
+            "proj",
+            None,
+            "lpm",
+        ))
+        .unwrap();
+    assert!(
+        tools.workspace_read_dirs.is_empty(),
+        "with no known home, nothing outside is read"
+    );
+
+    let registry_packages = RegistryPackages::default();
+    let scripts = HashMap::new();
+    let tools = fixture
+        .prepare_with_scope(
+            &link_folders(
+                &fixture,
+                &[&fixture.member],
+                "proj",
+                "proj",
+                Some("home"),
+                "lpm",
+            ),
+            green_scope(&registry_packages, &scripts),
+        )
+        .unwrap();
+    assert!(
+        tools.workspace_read_dirs.is_empty(),
+        "a script that runs on its green tier reads no link outside the project"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_link_folder_inside_the_project_is_judged_by_its_path_below_the_tree_root() {
+    for (folder, tree_root, readable) in [
+        (
+            "home/.t3/worktrees/proj/vendor/tool",
+            "home/.t3/worktrees/proj",
+            true,
+        ),
+        ("secrets/ws/vendor/tool", "secrets/ws", true),
+        ("ws/vendor/manifestless", "ws", true),
+        ("ws/secrets/tool", "ws", false),
+        ("ws/vendor/.git/tool", "ws", false),
+    ] {
+        let fixture = LinkedMemberFixture::with_folder_at(folder, false);
+        if folder.ends_with("manifestless") {
+            std::fs::remove_file(fixture.member.join("package.json")).unwrap();
+        }
+
+        let tools = fixture
+            .prepare(&link_folders(
+                &fixture,
+                &[&fixture.member],
+                tree_root,
+                tree_root,
+                Some("home"),
+                "lpm",
+            ))
+            .unwrap();
+
+        assert_eq!(
+            tools.workspace_read_dirs.len(),
+            usize::from(readable),
+            "{folder} below {tree_root}: {:?}",
+            tools.workspace_read_dirs
+        );
+        if readable {
+            let root = fixture.root.path().canonicalize().unwrap();
+            assert_eq!(
+                tools.workspace_read_dirs[0].names_checked_below,
+                root.join(tree_root)
+            );
+        } else {
+            assert_eq!(
+                withheld_reasons(&tools),
+                ["inside the project in a folder that holds secrets"],
+                "{folder}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_member_is_read_whatever_its_own_folder_is_named() {
+    let fixture = LinkedMemberFixture::with_folder_at("ws/packages/secrets", false);
+    let mut folders = HashMap::new();
+    folders.insert(fixture.member.clone(), fixture.member.clone());
+
+    let tools = fixture
+        .prepare(&lifecycle_tools::WorkspaceFolders::from_folders(folders))
+        .unwrap();
+
+    assert_eq!(
+        tools.workspace_read_dirs,
+        vec![lpm_sandbox::WorkspaceReadDir {
+            dir: fixture.member.clone(),
+            excluded: Vec::new(),
+            names_checked_below: fixture.member,
+        }]
+    );
 }
 
 #[cfg(unix)]
@@ -4764,21 +4964,39 @@ fn a_dependency_on_a_link_folder_that_does_not_exist_yet_has_nothing_to_read() {
     std::fs::remove_dir_all(&fixture.member).unwrap();
 
     let tools = fixture
-        .prepare(&link_folders(&fixture, &[&fixture.member], "home", "lpm"))
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
         .expect("a link to a folder that doesn't exist yet is no failure");
 
     assert!(tools.workspace_read_dirs.is_empty());
     assert!(tools.bins.is_empty());
+    assert!(
+        tools.withheld_links.is_empty(),
+        "nothing is there to withhold"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn a_direct_link_folder_without_a_manifest_offers_no_command() {
-    let fixture = LinkedMemberFixture::new(false);
+    let fixture = LinkedMemberFixture::with_folder_at("proj/vendor/generated", false);
     std::fs::remove_file(fixture.member.join("package.json")).unwrap();
 
     let tools = fixture
-        .prepare(&link_folders(&fixture, &[&fixture.member], "home", "lpm"))
+        .prepare(&link_folders(
+            &fixture,
+            &[&fixture.member],
+            "proj",
+            "proj",
+            Some("home"),
+            "lpm",
+        ))
         .expect("a folder without a manifest is no failure");
 
     assert!(tools.bins.is_empty());

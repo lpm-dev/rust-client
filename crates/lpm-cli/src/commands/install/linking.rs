@@ -360,6 +360,15 @@ pub(super) fn build_materialized_baseline_index(
     let mut ordered: Vec<(bool, String, String, PathBuf, PathBuf, String)> =
         Vec::with_capacity(materialized.len());
     for entry in materialized {
+        // A linked folder (a `link:` folder or a linked workspace member)
+        // is a link to the folder, not a store package with a baseline, as
+        // `V2BaselineIndex::for_project` finds too; indexed, it would stand
+        // in for a store package of the same name and version.
+        let is_real_directory = std::fs::symlink_metadata(&entry.destination)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+        if !is_real_directory {
+            continue;
+        }
         let matched_pkg = entry
             .instance_id
             .as_ref()

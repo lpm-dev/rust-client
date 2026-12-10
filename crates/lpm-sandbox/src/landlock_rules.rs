@@ -255,6 +255,7 @@ mod tests {
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.to_path_buf(),
             excluded: Vec::new(),
+            names_checked_below: member.to_path_buf(),
         }];
 
         let rules = workspace_read_rules(&spec);
@@ -290,6 +291,7 @@ mod tests {
         let mut spec = spec();
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: root.clone(),
+            names_checked_below: root.clone(),
             excluded: vec![root.join("packages/billing")],
         }];
 
@@ -330,6 +332,7 @@ mod tests {
         }
         let folder = |dir: &str| crate::WorkspaceReadDir {
             dir: root.join(dir),
+            names_checked_below: root.join(dir),
             excluded: Vec::new(),
         };
         let mut spec = spec();

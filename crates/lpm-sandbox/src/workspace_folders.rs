@@ -46,8 +46,11 @@ impl WorkspaceFolders {
         let mut folders: Vec<PathBuf> = spec
             .workspace_read_dirs
             .iter()
-            .filter_map(|folder| std::fs::canonicalize(&folder.dir).ok())
-            .filter(|dir| !read_root_is_withheld(dir))
+            .filter_map(|folder| {
+                let dir = std::fs::canonicalize(&folder.dir).ok()?;
+                let names_checked_below = canonical_or_given(&folder.names_checked_below);
+                (!read_root_is_withheld(&dir, &names_checked_below)).then_some(dir)
+            })
             .collect();
         // Paths order by component, so a folder sorts before every path
         // inside it, and those follow it directly.
@@ -79,12 +82,16 @@ pub(crate) fn canonical_or_given(path: &Path) -> PathBuf {
 }
 
 /// Whether the canonical folder `dir` is, or lies inside, a directory a
-/// folder withholds by name: one of the secret catalog's, a `.git`, or
-/// LPM's project state. A folder withholds names only below itself, so a
-/// folder granted whole must not be one.
-pub fn read_root_is_withheld(dir: &Path) -> bool {
-    let mut relative = PathBuf::with_capacity(dir.as_os_str().len());
-    for component in dir.components() {
+/// folder withholds by name (one of the secret catalog's, a `.git`, or
+/// LPM's project state) below its ancestor `names_checked_below`. A folder
+/// withholds names only below itself, so a folder granted whole must not be
+/// one; names above where its tree starts are where the tree lives, not
+/// what it holds. A folder `names_checked_below` isn't an ancestor of has
+/// its whole path checked.
+pub fn read_root_is_withheld(dir: &Path, names_checked_below: &Path) -> bool {
+    let below = dir.strip_prefix(names_checked_below).unwrap_or(dir);
+    let mut relative = PathBuf::with_capacity(below.as_os_str().len());
+    for component in below.components() {
         let Component::Normal(name) = component else {
             continue;
         };
@@ -167,6 +174,7 @@ mod tests {
         }
         let folder = |dir: &str, excluded: &[&str]| WorkspaceReadDir {
             dir: root.join(dir),
+            names_checked_below: root.join(dir),
             excluded: excluded.iter().map(|path| root.join(path)).collect(),
         };
 

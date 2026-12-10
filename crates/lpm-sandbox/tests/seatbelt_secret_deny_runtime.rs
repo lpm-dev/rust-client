@@ -299,6 +299,7 @@ fn workspace_folder(dir: &Path, excluded: &[&Path]) -> lpm_sandbox::WorkspaceRea
     lpm_sandbox::WorkspaceReadDir {
         dir: dir.to_path_buf(),
         excluded: excluded.iter().map(|path| path.to_path_buf()).collect(),
+        names_checked_below: dir.to_path_buf(),
     }
 }
 

@@ -1682,3 +1682,54 @@ fn linked_copy_warnings_name_one_directory_or_several_and_where_to_install() {
         messages[1].contains("`link:` dependency later from before its folder held a package.json")
     );
 }
+
+#[test]
+fn a_link_folder_a_project_declares_through_a_catalog_is_declared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"],
+            "catalogs":{"default":{"tool":"link:../../vendor/tool"},
+                        "named":{"gen":"link:../../vendor/gen"}}}"#,
+    )
+    .unwrap();
+    let member_dir = root.join("packages/app");
+    std::fs::create_dir_all(&member_dir).unwrap();
+    std::fs::write(
+        member_dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0",
+            "dependencies":{"tool":"catalog:"},"devDependencies":{"gen":"catalog:named"}}"#,
+    )
+    .unwrap();
+    for folder in ["vendor/tool", "vendor/gen"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+
+    let declared = declared_link_folders(&member_dir);
+
+    assert_eq!(
+        declared,
+        HashSet::from([root.join("vendor/tool"), root.join("vendor/gen")])
+    );
+}
+
+#[test]
+fn a_link_folder_a_lone_project_declares_through_its_own_catalog_is_declared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = root.join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"tool":"catalog:"},
+            "catalogs":{"default":{"tool":"link:../vendor/tool"}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("vendor/tool")).unwrap();
+
+    assert_eq!(
+        declared_link_folders(&project),
+        HashSet::from([root.join("vendor/tool")])
+    );
+}
