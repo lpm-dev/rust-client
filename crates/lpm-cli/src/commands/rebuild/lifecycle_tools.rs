@@ -201,7 +201,7 @@ impl WorkspaceFolders {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn with_declared_links(
         folders: HashMap<PathBuf, PathBuf>,
         declared_links: HashSet<PathBuf>,

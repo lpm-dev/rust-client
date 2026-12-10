@@ -9,7 +9,9 @@ use std::path::Path;
 use std::process::Output;
 
 use support::mock_registry::MockRegistry;
-use support::{TempProject, lpm, lpm_with_registry, write_signed_unlock, write_signed_unlock_for};
+use support::{TempProject, lpm, lpm_with_registry};
+#[cfg(unix)]
+use support::{write_signed_unlock, write_signed_unlock_for};
 
 const INSTALL_FLAGS: &[&str] = &[
     "--no-security-summary",
@@ -780,6 +782,7 @@ async fn approved_packages_build_beside_link_folders_with_scripts_without_manife
     }
 }
 
+#[cfg(unix)]
 fn rebuild(project: &TempProject, store_version: &str, args: &[&str]) -> Output {
     lpm(project)
         .env("LPM_STORE_VERSION", store_version)
@@ -848,6 +851,7 @@ async fn a_direct_link_of_the_same_name_and_version_does_not_shadow_an_approved_
 }
 
 /// Approves `package`'s script in the project at `dir` under `store_version`.
+#[cfg(unix)]
 fn approve(project: &TempProject, dir: &str, store_version: &str, package: &str) {
     write_signed_unlock_for(
         project,
@@ -865,6 +869,7 @@ fn approve(project: &TempProject, dir: &str, store_version: &str, package: &str)
 
 /// Adds `name: spec` to the dependencies of the manifest at `dir`, keeping
 /// the rest of it, the recorded approvals too.
+#[cfg(unix)]
 fn add_dependency(project: &TempProject, dir: &str, name: &str, spec: &str) {
     let path = project.path().join(dir).join("package.json");
     let mut manifest: serde_json::Value =
@@ -1014,6 +1019,7 @@ async fn rebuild_names_the_linked_folders_scripts_cannot_read_only_when_they_run
 }
 
 /// Copies `from` into `to`, files and directories, keeping what `to` holds.
+#[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
