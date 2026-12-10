@@ -15,6 +15,9 @@ use super::integrity::{
 };
 use super::tree_hash::{is_object_metadata_sidecar_file_name, is_object_metadata_sidecar_name};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod confined;
+
 const LOCAL_SOURCE_FINGERPRINT_FILENAME: &str = "local-source-fingerprint-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,14 +79,29 @@ pub fn local_source_fingerprint(source_root: &Path) -> Option<String> {
         .map(|fingerprint| fingerprint.0)
 }
 
+// The representation a fingerprint describes is part of it: a copy made
+// before links out of the folder were kept as links must not pass for one
+// made after, so its fingerprint (in a store object or an install record)
+// never matches a current one.
 #[cfg(unix)]
 pub(crate) fn compute_local_source_fingerprint(
     source_root: &Path,
 ) -> Result<Option<LocalSourceFingerprint>, LpmError> {
+    use std::os::unix::fs::MetadataExt;
+
     let mut hasher = Sha256::new();
-    hash_local_source_metadata(source_root, &mut hasher, 0)?;
+    hasher.update(b"lpm-local-source-unix-v2\0");
+    let root = std::fs::metadata(source_root).map_err(|error| {
+        LpmError::Store(format!(
+            "failed to inspect local source {}: {error}",
+            source_root.display()
+        ))
+    })?;
+    hasher.update(root.dev().to_le_bytes());
+    hasher.update(root.ino().to_le_bytes());
+    hash_local_source_metadata(source_root, source_root, &mut hasher, 0)?;
     Ok(Some(LocalSourceFingerprint(format!(
-        "sha256-{}",
+        "unix-v2-sha256-{}",
         hex::encode(hasher.finalize())
     ))))
 }
@@ -93,12 +111,12 @@ pub(crate) fn compute_local_source_fingerprint(
     source_root: &Path,
 ) -> Result<Option<LocalSourceFingerprint>, LpmError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"lpm-local-source-win-v2\0");
-    if !hash_local_source_metadata_windows(source_root, &mut hasher, 0)? {
+    hasher.update(b"lpm-local-source-win-v3\0");
+    if !hash_local_source_metadata_windows(source_root, source_root, &mut hasher, 0)? {
         return Ok(None);
     }
     Ok(Some(LocalSourceFingerprint(format!(
-        "sha256-{}",
+        "windows-v3-sha256-{}",
         hex::encode(hasher.finalize())
     ))))
 }
@@ -116,6 +134,7 @@ pub(crate) fn compute_local_source_fingerprint(
 
 #[cfg(windows)]
 fn hash_local_source_metadata_windows(
+    source_root: &Path,
     source_dir: &Path,
     hasher: &mut Sha256,
     depth: usize,
@@ -152,7 +171,16 @@ fn hash_local_source_metadata_windows(
         // cloud/ProjFS reparse-point directories as directories, not links).
         if file_type.is_dir() {
             hasher.update(*b"d");
-            if !hash_local_source_metadata_windows(&source_path, hasher, depth + 1)? {
+            // A directory moved away and back keeps its files' identities but
+            // not its own change time.
+            if !hash_windows_path_identity(hasher, &source_path, &entry.metadata, false)
+                || !hash_local_source_metadata_windows(
+                    source_root,
+                    &source_path,
+                    hasher,
+                    depth + 1,
+                )?
+            {
                 return Ok(false);
             }
             hasher.update(*b"E");
@@ -166,29 +194,29 @@ fn hash_local_source_metadata_windows(
             if !hash_windows_path_identity(hasher, &source_path, &entry.metadata, false) {
                 return Ok(false);
             }
-            let resolved = source_path
-                .canonicalize()
-                .unwrap_or_else(|_| source_path.clone());
-            match std::fs::metadata(&resolved) {
-                Ok(metadata) if metadata.is_file() => {
+            let wide = |path: &Path| -> Vec<u8> {
+                path.as_os_str()
+                    .encode_wide()
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            };
+            match local_source_symlink(source_root, &source_path)? {
+                LocalSourceSymlink::File(target) => {
+                    let Ok(metadata) = std::fs::metadata(&target) else {
+                        return Ok(false);
+                    };
                     hasher.update(*b"f");
-                    if !hash_windows_path_identity(hasher, &resolved, &metadata, true) {
+                    if !hash_windows_path_identity(hasher, &target, &metadata, true) {
                         return Ok(false);
                     }
                 }
-                _ => {
+                LocalSourceSymlink::Dir { relative, .. } => {
+                    hasher.update(*b"r");
+                    hash_length_prefixed(hasher, &wide(&relative));
+                }
+                LocalSourceSymlink::Link(target) => {
                     hasher.update(*b"l");
-                    let target: Vec<u8> = resolved
-                        .as_os_str()
-                        .encode_wide()
-                        .flat_map(u16::to_le_bytes)
-                        .collect();
-                    hasher.update(
-                        u64::try_from(target.len())
-                            .unwrap_or(u64::MAX)
-                            .to_le_bytes(),
-                    );
-                    hasher.update(&target);
+                    hash_length_prefixed(hasher, &wide(&target));
                 }
             }
         } else {
@@ -272,8 +300,15 @@ fn hash_windows_path_identity(
     true
 }
 
+#[cfg(any(unix, windows))]
+fn hash_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(bytes);
+}
+
 #[cfg(unix)]
 fn hash_local_source_metadata(
+    source_root: &Path,
     source_dir: &Path,
     hasher: &mut Sha256,
     depth: usize,
@@ -304,7 +339,10 @@ fn hash_local_source_metadata(
         let file_type = entry.metadata.file_type();
         if file_type.is_dir() {
             hasher.update(*b"d");
-            hash_local_source_metadata(&source_path, hasher, depth + 1)?;
+            // A directory moved away and back keeps its files' identities but
+            // not its own change time.
+            hash_unix_file_metadata(hasher, &entry.metadata);
+            hash_local_source_metadata(source_root, &source_path, hasher, depth + 1)?;
             hasher.update(*b"E");
         } else if file_type.is_file() {
             hasher.update(*b"f");
@@ -312,23 +350,26 @@ fn hash_local_source_metadata(
         } else if file_type.is_symlink() {
             hasher.update(*b"l");
             hash_unix_file_metadata(hasher, &entry.metadata);
-            let resolved = source_path
-                .canonicalize()
-                .unwrap_or_else(|_| source_path.clone());
-            match std::fs::metadata(&resolved) {
-                Ok(metadata) if metadata.is_file() => {
-                    hasher.update(*b"f");
-                    hash_unix_file_metadata(hasher, &metadata);
+            // Hashed as a copy holds the link, so nothing outside the folder
+            // is ever inspected.
+            match local_source_symlink(source_root, &source_path)? {
+                LocalSourceSymlink::File(target) => match std::fs::metadata(&target) {
+                    Ok(metadata) => {
+                        hasher.update(*b"f");
+                        hash_unix_file_metadata(hasher, &metadata);
+                    }
+                    Err(_) => {
+                        hasher.update(*b"l");
+                        hash_length_prefixed(hasher, target.as_os_str().as_bytes());
+                    }
+                },
+                LocalSourceSymlink::Dir { relative, .. } => {
+                    hasher.update(*b"r");
+                    hash_length_prefixed(hasher, relative.as_os_str().as_bytes());
                 }
-                _ => {
+                LocalSourceSymlink::Link(target) => {
                     hasher.update(*b"l");
-                    let target = resolved.as_os_str().as_bytes();
-                    hasher.update(
-                        u64::try_from(target.len())
-                            .unwrap_or(u64::MAX)
-                            .to_le_bytes(),
-                    );
-                    hasher.update(target);
+                    hash_length_prefixed(hasher, target.as_os_str().as_bytes());
                 }
             }
         } else {
@@ -493,8 +534,16 @@ const MAX_LOCAL_SOURCE_OBJECT_DEPTH: usize = 256;
 /// copy must never take from the folder (nor write through, if it is a link).
 #[inline]
 fn is_excluded_local_source_entry_at(depth: usize, name: &OsStr) -> bool {
-    is_excluded_local_source_entry(name)
-        || (depth == 0 && is_object_metadata_sidecar_file_name(name))
+    is_excluded_local_source_entry(name) || (depth == 0 && names_object_metadata(name))
+}
+
+/// Whether `name` is one the store uses for an object's metadata, compared
+/// without case: on a volume that ignores case (macOS and Windows by
+/// default) `.Integrity` in the folder is the object's `.integrity`.
+fn names_object_metadata(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        is_object_metadata_sidecar_file_name(OsStr::new(&name.to_ascii_lowercase()))
+    })
 }
 
 #[inline]
@@ -639,7 +688,15 @@ fn symlink_snapshot_entry_matches(
     object_path: &Path,
     object_metadata: &std::fs::Metadata,
 ) -> Result<bool, LpmError> {
-    match local_source_symlink(source_root, source_path) {
+    let recorded_link = || {
+        std::fs::read_link(object_path).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to inspect local-source snapshot symlink {}: {error}",
+                object_path.display()
+            ))
+        })
+    };
+    match local_source_symlink(source_root, source_path)? {
         LocalSourceSymlink::File(target) => {
             if !object_metadata.file_type().is_file() {
                 return Ok(false);
@@ -649,15 +706,17 @@ fn symlink_snapshot_entry_matches(
             };
             regular_files_match(&target, &source_metadata, object_path, object_metadata)
         }
+        LocalSourceSymlink::Dir { relative, target } => {
+            if !object_metadata.file_type().is_symlink() {
+                return Ok(false);
+            }
+            let recorded = recorded_link()?;
+            // Windows without the right to create symbolic links keeps the
+            // directory link absolute (see `stage_local_source_dir_link`).
+            Ok(recorded == relative || (cfg!(windows) && recorded == target))
+        }
         LocalSourceSymlink::Link(target) if object_metadata.file_type().is_symlink() => {
-            std::fs::read_link(object_path)
-                .map(|recorded| recorded == target)
-                .map_err(|error| {
-                    LpmError::Store(format!(
-                        "failed to inspect local-source snapshot symlink {}: {error}",
-                        object_path.display()
-                    ))
-                })
+            Ok(recorded_link()? == target)
         }
         LocalSourceSymlink::Link(_) => Ok(false),
     }
@@ -668,46 +727,83 @@ enum LocalSourceSymlink {
     /// A link to a file inside the folder: the copy holds the file itself,
     /// so Node keeps the module's real path inside the copy.
     File(PathBuf),
+    /// A link to a directory the copy holds: the copy links to its own copy
+    /// of that directory, by `relative` from the link's directory (`target`
+    /// is the folder's directory it names).
+    Dir { relative: PathBuf, target: PathBuf },
     /// Any other link: the copy holds a link to the same place. A link out
     /// of the folder is never read through, so the copy takes nothing from
-    /// outside the folder; a dangling one keeps its own target rather than
-    /// pointing back at the folder's link.
+    /// outside the folder; a dangling one keeps the path the folder's link
+    /// names, from that link's directory.
     Link(PathBuf),
 }
 
-fn local_source_symlink(source_root: &Path, link: &Path) -> LocalSourceSymlink {
-    match link.canonicalize() {
-        Ok(target) if target.starts_with(source_root) && target.is_file() => {
-            LocalSourceSymlink::File(target)
-        }
-        Ok(target) => LocalSourceSymlink::Link(target),
-        Err(_) => {
-            let raw = std::fs::read_link(link).unwrap_or_default();
-            let target = if raw.is_absolute() {
-                raw
-            } else {
-                link.parent()
-                    .map_or_else(|| raw.clone(), |parent| lexically_joined(parent, &raw))
-            };
-            LocalSourceSymlink::Link(target)
-        }
+fn local_source_symlink(source_root: &Path, link: &Path) -> Result<LocalSourceSymlink, LpmError> {
+    let raw = std::fs::read_link(link).map_err(|error| {
+        LpmError::Store(format!(
+            "failed to read local source link {}: {error}",
+            link.display()
+        ))
+    })?;
+    Ok(classify_local_source_symlink(source_root, link, raw))
+}
+
+/// How a copy holds the link at `link` in the folder at `source_root` (a
+/// canonical path, as `link`'s directory is), which points to `raw`.
+fn classify_local_source_symlink(
+    source_root: &Path,
+    link: &Path,
+    raw: PathBuf,
+) -> LocalSourceSymlink {
+    let Ok(target) = link.canonicalize() else {
+        // Dangling. Joined without folding `..`: past a directory link,
+        // `link/../x` is not `x` beside the link.
+        let target = match link.parent() {
+            Some(parent) if raw.is_relative() => parent.join(raw),
+            _ => raw,
+        };
+        return LocalSourceSymlink::Link(target);
+    };
+    let Ok(inside) = target.strip_prefix(source_root) else {
+        return LocalSourceSymlink::Link(target);
+    };
+    if target.is_file() {
+        return LocalSourceSymlink::File(target);
+    }
+    let copied = inside
+        .components()
+        .enumerate()
+        .all(|(depth, component)| match component {
+            std::path::Component::Normal(name) => !is_excluded_local_source_entry_at(depth, name),
+            _ => false,
+        });
+    match link.parent() {
+        Some(parent) if copied && target.is_dir() => LocalSourceSymlink::Dir {
+            relative: relative_path(parent, &target),
+            target,
+        },
+        _ => LocalSourceSymlink::Link(target),
     }
 }
 
-/// `base` joined with `relative`, `..` and `.` components folded away
-/// without touching the file system (the path need not exist).
-fn lexically_joined(base: &Path, relative: &Path) -> PathBuf {
-    let mut joined = base.to_path_buf();
-    for component in relative.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                joined.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => joined.push(other),
-        }
+/// The path from the directory `from` to `to`, both absolute and free of
+/// links, `.` and `..`.
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let shared = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative: PathBuf =
+        std::iter::repeat_n(std::path::Component::ParentDir, from.len() - shared)
+            .chain(to[shared..].iter().copied())
+            .collect();
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
     }
-    joined
+    relative
 }
 
 fn regular_files_match(
@@ -832,7 +928,7 @@ pub(crate) fn populate_local_source_object_into(
     sri: &str,
     security_analysis_policy: SecurityAnalysisPolicy,
 ) -> Result<(), LpmError> {
-    walk_local_source_object(source_root, source_root, tmp_dir, 0)?;
+    walk_local_source_object(source_root, tmp_dir)?;
     if security_analysis_policy.is_enabled() {
         let analysis = lpm_security::behavioral::analyze_package(tmp_dir);
         if let Err(e) = lpm_security::behavioral::write_cached_analysis_atomic(tmp_dir, &analysis) {
@@ -852,87 +948,337 @@ pub(crate) fn populate_local_source_object_into(
     Ok(())
 }
 
-fn walk_local_source_object(
+fn check_local_source_walk_depth(depth: usize, dir: &Path) -> Result<(), LpmError> {
+    if depth > MAX_LOCAL_SOURCE_OBJECT_DEPTH {
+        return Err(LpmError::Store(format!(
+            "virtual-store local-source object exceeds maximum walk depth ({MAX_LOCAL_SOURCE_OBJECT_DEPTH}) at {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_local_source_object_dir(dir: &Path) -> Result<(), LpmError> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        LpmError::Store(format!(
+            "failed to create virtual-store local-source object dir at {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
+fn changed_while_copied(path: &Path, error: &std::io::Error) -> LpmError {
+    LpmError::Store(format!(
+        "failed to read {} from a local folder being copied (did it change meanwhile?): {error}",
+        path.display()
+    ))
+}
+
+fn stage_local_source_link(target: &Path, link: &Path) -> Result<(), LpmError> {
+    create_fs_symlink(target, link).map_err(|e| {
+        LpmError::Store(format!(
+            "failed to stage virtual-store local-source symlink {} → {}: {e}",
+            link.display(),
+            target.display()
+        ))
+    })
+}
+
+/// Stages the copy's link to its own copy of the folder's directory
+/// `target`, by `relative`.
+fn stage_local_source_dir_link(
+    relative: &Path,
+    target: &Path,
+    link: &Path,
+) -> Result<(), LpmError> {
+    #[cfg(windows)]
+    {
+        // A junction (what Windows falls back to without the right to create
+        // symbolic links) can't be relative; the copy then links to the
+        // folder's directory, as copies did before.
+        if std::os::windows::fs::symlink_dir(relative, link).is_ok() {
+            return Ok(());
+        }
+        stage_local_source_link(target, link)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        stage_local_source_link(relative, link)
+    }
+}
+
+/// Copies the folder at `source_root` into `dst` through directory
+/// descriptors (see [`confined`]): nothing a concurrent process swaps in for
+/// a link while the copy runs is read through.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn walk_local_source_object(source_root: &Path, dst: &Path) -> Result<(), LpmError> {
+    let root = confined::Dir::open(source_root)
+        .map_err(|error| changed_while_copied(source_root, &error))?;
+    walk_confined_dir(source_root, &root, &root, source_root, dst, 0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn walk_confined_dir(
+    source_root: &Path,
+    root: &confined::Dir,
+    dir: &confined::Dir,
+    dir_path: &Path,
+    dst: &Path,
+    depth: usize,
+) -> Result<(), LpmError> {
+    use confined::Kind;
+
+    check_local_source_walk_depth(depth, dir_path)?;
+    create_local_source_object_dir(dst)?;
+    let entries = dir
+        .entries()
+        .map_err(|error| changed_while_copied(dir_path, &error))?;
+    for entry in entries {
+        if is_excluded_local_source_entry_at(depth, &entry.name) {
+            continue;
+        }
+        let entry_src = dir_path.join(&entry.name);
+        let entry_dst = dst.join(&entry.name);
+        #[cfg(test)]
+        walk_hook::fire(walk_hook::Event::BeforeOpening, &entry_src);
+        match entry.kind {
+            Kind::Dir => {
+                let child = dir
+                    .open_dir(&entry)
+                    .map_err(|error| changed_while_copied(&entry_src, &error))?;
+                walk_confined_dir(source_root, root, &child, &entry_src, &entry_dst, depth + 1)?;
+            }
+            Kind::File => {
+                let (mut file, metadata) = dir
+                    .open_file(&entry)
+                    .map_err(|error| changed_while_copied(&entry_src, &error))?;
+                copy_local_source_file(&mut file, &metadata, &entry_src, &entry_dst)?;
+            }
+            Kind::Symlink => {
+                let raw = dir
+                    .read_link(&entry.name)
+                    .map_err(|error| changed_while_copied(&entry_src, &error))?;
+                match classify_local_source_symlink(source_root, &entry_src, raw) {
+                    LocalSourceSymlink::File(target) => {
+                        let inside = target.strip_prefix(source_root).map_err(|_| {
+                            LpmError::Store(format!(
+                                "local source link {} left the folder",
+                                entry_src.display()
+                            ))
+                        })?;
+                        let (mut file, metadata) = root
+                            .open_file_beneath(inside)
+                            .map_err(|error| changed_while_copied(&target, &error))?;
+                        copy_local_source_file(&mut file, &metadata, &target, &entry_dst)?;
+                    }
+                    LocalSourceSymlink::Dir { relative, target } => {
+                        stage_local_source_dir_link(&relative, &target, &entry_dst)?;
+                    }
+                    LocalSourceSymlink::Link(target) => {
+                        stage_local_source_link(&target, &entry_dst)?;
+                    }
+                }
+            }
+            Kind::Other => {}
+        }
+        #[cfg(test)]
+        walk_hook::fire(walk_hook::Event::AfterCopying, &entry_src);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_local_source_file(
+    file: &mut std::fs::File,
+    metadata: &std::fs::Metadata,
+    src: &Path,
+    dst: &Path,
+) -> Result<(), LpmError> {
+    confined::copy_open_file(file, metadata, dst).map_err(|error| {
+        LpmError::Store(format!(
+            "failed to copy virtual-store local-source file {} → {}: {error}",
+            src.display(),
+            dst.display()
+        ))
+    })
+}
+
+/// Copies the folder at `source_root` into `dst` by path. Each file and
+/// directory is opened without following a link and checked to be what the
+/// listing saw; a directory's listing itself still goes by path.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn walk_local_source_object(source_root: &Path, dst: &Path) -> Result<(), LpmError> {
+    walk_local_source_dir_by_path(source_root, source_root, dst, 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn walk_local_source_dir_by_path(
     source_root: &Path,
     src: &Path,
     dst: &Path,
     depth: usize,
 ) -> Result<(), LpmError> {
-    if depth > MAX_LOCAL_SOURCE_OBJECT_DEPTH {
-        return Err(LpmError::Store(format!(
-            "virtual-store local-source object exceeds maximum walk depth ({MAX_LOCAL_SOURCE_OBJECT_DEPTH}) at {}",
-            src.display()
-        )));
-    }
-    std::fs::create_dir_all(dst).map_err(|e| {
-        LpmError::Store(format!(
-            "failed to create virtual-store local-source object dir at {}: {e}",
-            dst.display()
-        ))
+    check_local_source_walk_depth(depth, src)?;
+    create_local_source_object_dir(dst)?;
+    let entries = read_snapshot_entries(src, |_, name| {
+        is_excluded_local_source_entry_at(depth, name)
     })?;
-
-    for entry in std::fs::read_dir(src).map_err(|e| {
-        LpmError::Store(format!(
-            "failed to read local source directory {}: {e}",
-            src.display()
-        ))
-    })? {
-        let entry = entry
-            .map_err(|e| LpmError::Store(format!("failed to enumerate local source entry: {e}")))?;
-        let name = entry.file_name();
-        if is_excluded_local_source_entry_at(depth, &name) {
-            continue;
-        }
-
-        let entry_src = entry.path();
-        let entry_dst = dst.join(&name);
-        let metadata = std::fs::symlink_metadata(&entry_src).map_err(|e| {
-            LpmError::Store(format!(
-                "failed to stat local source entry {}: {e}",
-                entry_src.display()
-            ))
-        })?;
-        let ft = metadata.file_type();
+    for entry in entries {
+        let entry_src = src.join(&entry.name);
+        let entry_dst = dst.join(&entry.name);
+        #[cfg(test)]
+        walk_hook::fire(walk_hook::Event::BeforeOpening, &entry_src);
+        let ft = entry.metadata.file_type();
         if ft.is_dir() {
-            walk_local_source_object(source_root, &entry_src, &entry_dst, depth + 1)?;
+            by_path::expect_directory(&entry_src)
+                .map_err(|error| changed_while_copied(&entry_src, &error))?;
+            walk_local_source_dir_by_path(source_root, &entry_src, &entry_dst, depth + 1)?;
         } else if ft.is_file() {
-            materialize_local_source_file(&entry_src, &entry_dst)?;
+            by_path::copy_file(&entry_src, &entry_dst)?;
         } else if ft.is_symlink() {
-            match local_source_symlink(source_root, &entry_src) {
-                LocalSourceSymlink::File(target) => {
-                    materialize_local_source_file(&target, &entry_dst)?;
+            match local_source_symlink(source_root, &entry_src)? {
+                LocalSourceSymlink::File(target) => by_path::copy_file(&target, &entry_dst)?,
+                LocalSourceSymlink::Dir { relative, target } => {
+                    stage_local_source_dir_link(&relative, &target, &entry_dst)?;
                 }
-                LocalSourceSymlink::Link(target) => {
-                    create_fs_symlink(&target, &entry_dst).map_err(|e| {
-                        LpmError::Store(format!(
-                            "failed to stage virtual-store local-source symlink {} → {}: {e}",
-                            entry_dst.display(),
-                            target.display()
-                        ))
-                    })?;
-                }
+                LocalSourceSymlink::Link(target) => stage_local_source_link(&target, &entry_dst)?,
             }
         }
+        #[cfg(test)]
+        walk_hook::fire(walk_hook::Event::AfterCopying, &entry_src);
     }
-
     Ok(())
 }
 
-fn materialize_local_source_file(src: &Path, dst: &Path) -> Result<(), LpmError> {
-    #[cfg(target_os = "linux")]
-    {
-        super::fs_util::linux_copy::copy_file(src, dst)
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod by_path {
+    use std::path::Path;
+
+    use lpm_common::LpmError;
+
+    /// Fails unless `path` is a directory itself, not a link or junction.
+    pub(super) fn expect_directory(path: &Path) -> std::io::Result<()> {
+        let metadata = open_no_follow(path, true)?.metadata()?;
+        if metadata.is_dir() && !is_reparse_point(&metadata) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("not a directory"))
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::fs::copy(src, dst).map_err(|copy_err| {
+
+    /// Copies the regular file at `src` (not a link) to a new file at `dst`.
+    pub(super) fn copy_file(src: &Path, dst: &Path) -> Result<(), LpmError> {
+        let failed = |error: std::io::Error| {
             LpmError::Store(format!(
-                "failed to copy virtual-store local-source file {} → {}: {copy_err}",
+                "failed to copy virtual-store local-source file {} → {}: {error}",
                 src.display(),
                 dst.display()
             ))
-        })?;
+        };
+        let mut source = open_no_follow(src, false).map_err(failed)?;
+        let metadata = source.metadata().map_err(failed)?;
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            return Err(failed(std::io::Error::other(
+                "not a regular file (did it change meanwhile?)",
+            )));
+        }
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(failed)?;
+        let copied = std::io::copy(&mut source, &mut copy)
+            .and_then(|_| copy.set_permissions(metadata.permissions()));
+        if let Err(error) = copied {
+            drop(copy);
+            let _ = std::fs::remove_file(dst);
+            return Err(failed(error));
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn open_no_follow(path: &Path, directory: bool) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if directory {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    }
+
+    #[cfg(not(windows))]
+    fn open_no_follow(path: &Path, _directory: bool) -> std::io::Result<std::fs::File> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(std::io::Error::other("a link"));
+        }
+        std::fs::File::open(path)
+    }
+
+    #[cfg(windows)]
+    fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    #[cfg(not(windows))]
+    fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+        false
+    }
+}
+
+/// A step a test runs while a copy walks a folder, to change the folder at
+/// the moments a concurrent process could.
+#[cfg(test)]
+pub(crate) mod walk_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Event {
+        /// The walk knows the entry's kind and is about to open it.
+        BeforeOpening,
+        /// The walk copied the entry.
+        AfterCopying,
+    }
+
+    type Hook = Box<dyn FnMut(Event, &Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` on this thread's copy walks until the guard drops.
+    pub(crate) fn set(hook: impl FnMut(Event, &Path) + 'static) -> Guard {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn fire(event: Event, path: &Path) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(event, path);
+            }
+        });
     }
 }
 
@@ -992,6 +1338,52 @@ mod tests {
         std::fs::write(dir.path().join(".lpm/install-hash"), "").unwrap();
         std::fs::write(dir.path().join("lpm.lock"), "").unwrap();
         assert_eq!(local_source_fingerprint(dir.path()), Some(initial));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_source_fingerprint_ignores_edits_to_a_file_outside_the_folder_behind_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "one").unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("ext.txt")).unwrap();
+        let before = local_source_fingerprint(&folder).unwrap();
+        std::fs::write(&outside, "edited outside the folder").unwrap();
+        assert_eq!(
+            local_source_fingerprint(&folder),
+            Some(before),
+            "a copy keeps that link as a link, so the file behind it isn't part of the copy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_source_fingerprint_changes_when_a_directory_is_moved_out_and_back() {
+        let dir = folder_with_files();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        let before = local_source_fingerprint(dir.path()).unwrap();
+        std::fs::rename(dir.path().join("lib"), dir.path().join("node_modules/lib")).unwrap();
+        std::fs::rename(dir.path().join("node_modules/lib"), dir.path().join("lib")).unwrap();
+        assert_ne!(
+            local_source_fingerprint(dir.path()),
+            Some(before),
+            "a directory swapped away while a copy reads it and put back must not look unchanged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_read_fails_instead_of_linking_to_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // Listed as a link, gone by the time it is read.
+        let removed = dir.path().join("removed-link");
+        assert!(
+            super::local_source_symlink(dir.path(), &removed).is_err(),
+            "an unreadable link isn't copied as a link to its folder"
+        );
     }
 
     #[test]
