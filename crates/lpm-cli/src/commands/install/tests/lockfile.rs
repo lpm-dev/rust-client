@@ -4186,7 +4186,9 @@ fn replay_accepts_a_link_row_by_its_linked_identity_and_a_folder_that_does_not_e
         r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "dep": "^1.0.0" } }"#,
     )
     .expect("write tool manifest");
-    let linked = read_linked_manifest_semantics(&tool).unwrap().unwrap();
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
     let full = read_local_manifest_semantics(&tool).unwrap();
     let deps = HashMap::from([
         ("tool".to_string(), "link:./vendor/tool".to_string()),
@@ -4255,7 +4257,9 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
         r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "dep": "^1.0.0" } }"#,
     )
     .expect("write tool manifest");
-    let linked = read_linked_manifest_semantics(&tool).unwrap().unwrap();
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
     let full = read_local_manifest_semantics(&tool).unwrap();
     let no_members = HashSet::new();
 
@@ -4263,7 +4267,12 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
         "tool",
         Some(linked.fingerprint.clone()),
     )];
-    let copies = leave_linked_members_bare(&mut current, directory.path(), &no_members);
+    let copies = leave_linked_members_bare(
+        &mut current,
+        directory.path(),
+        &no_members,
+        &mut LinkedManifestCache::default(),
+    );
     assert!(copies.is_empty(), "{copies:?}");
 
     let mut dep = fake_pkg("dep", "1.0.0", false);
@@ -4279,8 +4288,18 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
         .dependency_targets
         .insert("dep".to_string(), dep.instance_id.unwrap());
     let mut older = vec![with_edges, dep];
-    let copies = leave_linked_members_bare(&mut older, directory.path(), &no_members);
+    let copies = leave_linked_members_bare(
+        &mut older,
+        directory.path(),
+        &no_members,
+        &mut LinkedManifestCache::default(),
+    );
     assert_eq!(copies.links, ["tool"]);
+    assert_eq!(
+        copies.links_with_dependencies,
+        [("tool".to_string(), tool.canonicalize().unwrap())],
+        "the row held the folder's dependencies"
+    );
     assert!(copies.members.is_empty());
     assert_eq!(
         older.len(),
@@ -4294,10 +4313,163 @@ fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
     );
 
     let mut full_without_edges = vec![link_install_package_for("tool", Some(full.fingerprint))];
-    let copies = leave_linked_members_bare(&mut full_without_edges, directory.path(), &no_members);
+    let copies = leave_linked_members_bare(
+        &mut full_without_edges,
+        directory.path(),
+        &no_members,
+        &mut LinkedManifestCache::default(),
+    );
     assert_eq!(
         copies.links,
         ["tool"],
         "a row recording the folder's dependencies is a copy's, edges or not"
+    );
+    assert!(copies.links_with_dependencies.is_empty());
+}
+
+#[test]
+fn replay_rejects_local_folders_reachable_only_through_a_link_or_of_the_other_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tool");
+    let secret = dir.path().join("secret");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","dependencies":{"secret":"file:../secret"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        secret.join("package.json"),
+        r#"{"name":"secret","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let deps = HashMap::from([("tool".to_string(), "link:./tool".to_string())]);
+    let mut secret_row = locked_directory_package("secret", "1.0.0", "secret");
+    secret_row.manifest_fingerprint =
+        Some(read_local_manifest_semantics(&secret).unwrap().fingerprint);
+    let mut tool_as_copy = locked_directory_package("tool", "1.0.0", "tool");
+    tool_as_copy.manifest_fingerprint =
+        Some(read_local_manifest_semantics(&tool).unwrap().fingerprint);
+
+    assert!(
+        !online_local_source_is_allowed(&secret_row, dir.path(), &deps, None),
+        "a link folder's own dependencies authorize no row"
+    );
+    assert!(
+        !online_local_source_is_allowed(&tool_as_copy, dir.path(), &deps, None),
+        "a declared link authorizes no copy of its folder"
+    );
+    let copy_deps = HashMap::from([("tool".to_string(), "file:./tool".to_string())]);
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !online_local_source_is_allowed(
+            &locked_link_package("tool", "1.0.0", "tool", Some(linked.fingerprint)),
+            dir.path(),
+            &copy_deps,
+            None
+        ),
+        "a declared copy authorizes no link to its folder"
+    );
+}
+
+#[test]
+fn replay_requires_the_unnamed_fingerprint_of_a_link_folder_without_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("vendor/tool")).unwrap();
+    let deps = HashMap::from([("tool".to_string(), "link:./vendor/tool".to_string())]);
+    let allowed = |package: &lpm_lockfile::LockedPackage| {
+        online_local_source_is_allowed(package, dir.path(), &deps, None)
+    };
+
+    assert!(allowed(&locked_link_package(
+        "tool",
+        UNNAMED_LINK_VERSION,
+        "vendor/tool",
+        Some(unnamed_link_fingerprint())
+    )));
+    assert!(
+        !allowed(&locked_link_package(
+            "real-tool",
+            "2.0.0",
+            "vendor/tool",
+            Some("sha256-0000000000000000000000000000000000000000000000000000000000000000".into())
+        )),
+        "a folder whose manifest went away is no longer what its row records"
+    );
+    assert!(
+        !allowed(&locked_link_package(
+            "tool",
+            UNNAMED_LINK_VERSION,
+            "vendor/tool",
+            None
+        )),
+        "a row without a fingerprint never replays"
+    );
+}
+
+#[test]
+fn bare_link_rows_with_nothing_to_strip_leave_the_graph_and_report_nothing() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
+    let stray = fake_pkg("unreached", "1.0.0", false);
+    let mut packages = vec![
+        link_install_package_for("tool", Some(linked.fingerprint)),
+        stray,
+    ];
+
+    let copies = leave_linked_members_bare(
+        &mut packages,
+        directory.path(),
+        &HashSet::new(),
+        &mut LinkedManifestCache::default(),
+    );
+
+    assert!(copies.is_empty(), "{copies:?}");
+    assert_eq!(
+        packages.len(),
+        2,
+        "with no edge stripped and no member row, no package is dropped"
+    );
+}
+
+#[test]
+fn a_link_locked_before_its_folder_had_a_manifest_is_reported_and_kept() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let mut packages = vec![link_install_package_for(
+        "tool",
+        Some(unnamed_link_fingerprint()),
+    )];
+
+    let copies = leave_linked_members_bare(
+        &mut packages,
+        directory.path(),
+        &HashSet::new(),
+        &mut LinkedManifestCache::default(),
+    );
+
+    assert_eq!(copies.links_locked_without_manifest, ["tool"]);
+    assert!(copies.links.is_empty());
+    assert_eq!(
+        packages[0].manifest_fingerprint.as_deref(),
+        Some(unnamed_link_fingerprint().as_str())
     );
 }

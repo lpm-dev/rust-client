@@ -474,8 +474,10 @@ impl InstallPackage {
                 let abs = project_dir.join(&path);
                 abs.is_dir() && abs.join("package.json").is_file()
             }
-            // A `link:` folder is linked as it is, even before it exists.
-            Ok(lpm_lockfile::Source::Link { .. }) => true,
+            // Store v1 links a `link:` folder's files, so it needs the folder;
+            // the virtual store links the folder itself, even before it
+            // exists (see `store_has_for_install_layout`).
+            Ok(lpm_lockfile::Source::Link { path }) => project_dir.join(&path).is_dir(),
             // A registry coordinate names no bytes: a different registry route
             // or a republished version can put another archive under it.
             Ok(lpm_lockfile::Source::Registry { .. }) => {
@@ -495,8 +497,8 @@ impl InstallPackage {
     ) -> bool {
         if let Some(v2_store) = store_v2 {
             match self.source_kind() {
-                Ok(lpm_lockfile::Source::Directory { .. })
-                | Ok(lpm_lockfile::Source::Link { .. }) => {
+                Ok(lpm_lockfile::Source::Link { .. }) => return true,
+                Ok(lpm_lockfile::Source::Directory { .. }) => {
                     return self.store_has_source_aware(store, project_dir);
                 }
                 _ => {
@@ -588,8 +590,10 @@ impl InstallPackage {
                 } else {
                     abs.canonicalize().ok()?
                 };
-                if let Ok(project_canonical) =
-                    crate::workspace_discovery_cache::canonicalize_cached(project_dir)
+                // A `link:` folder outside the project is the usual case.
+                if !self.is_link_source()
+                    && let Ok(project_canonical) =
+                        crate::workspace_discovery_cache::canonicalize_cached(project_dir)
                     && !canonical.starts_with(&project_canonical)
                     && !is_declared_workspace_package_source(
                         project_dir,
@@ -786,15 +790,25 @@ impl InstallPackage {
 /// existing parent joined with the rest of `path`.
 pub(super) fn link_folder_path(path: &Path) -> PathBuf {
     for ancestor in path.ancestors() {
-        let Ok(canonical) = ancestor.canonicalize() else {
+        let Ok(mut canonical) = ancestor.canonicalize() else {
             continue;
         };
-        return match path.strip_prefix(ancestor) {
-            Ok(rest) if !rest.as_os_str().is_empty() => {
-                lpm_common::lexically_clean(&canonical.join(rest))
+        // Pushed one component at a time: a Windows canonical path is a
+        // verbatim one, which takes a `/` in a joined rest as part of a name.
+        if let Ok(rest) = path.strip_prefix(ancestor) {
+            for component in lpm_common::lexically_clean(rest).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        canonical.pop();
+                    }
+                    std::path::Component::Normal(segment) => canonical.push(segment),
+                    std::path::Component::CurDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {}
+                }
             }
-            _ => canonical,
-        };
+        }
+        return canonical;
     }
     lpm_common::lexically_clean(path)
 }

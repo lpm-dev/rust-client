@@ -5,7 +5,10 @@
 //! `workspace_reads` grants.
 
 use crate::SandboxSpec;
-use std::path::{Path, PathBuf};
+use crate::secret_paths::SECRET_SUBPATH_DIRS;
+use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 /// Git's own name: a directory, or the file of a linked worktree or a
 /// submodule.
@@ -44,6 +47,7 @@ impl WorkspaceFolders {
             .workspace_read_dirs
             .iter()
             .filter_map(|folder| std::fs::canonicalize(&folder.dir).ok())
+            .filter(|dir| !read_root_is_withheld(dir))
             .collect();
         // Paths order by component, so a folder sorts before every path
         // inside it, and those follow it directly.
@@ -72,6 +76,64 @@ impl WorkspaceFolders {
 
 pub(crate) fn canonical_or_given(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether the canonical folder `dir` is, or lies inside, a directory a
+/// folder withholds by name: one of the secret catalog's, a `.git`, or
+/// LPM's project state. A folder withholds names only below itself, so a
+/// folder granted whole must not be one.
+pub fn read_root_is_withheld(dir: &Path) -> bool {
+    let mut relative = PathBuf::with_capacity(dir.as_os_str().len());
+    for component in dir.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        relative.push(name);
+        if is_any(&folded(name), STATE_NAMES) || is_secret_dir(&relative) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `name` folded as a filesystem that folds names resolves it, to compare
+/// with `eq_ignore_ascii_case`.
+pub(crate) fn folded(name: &OsStr) -> Cow<'_, [u8]> {
+    match name.to_str() {
+        Some(text) if !text.is_ascii() => {
+            Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
+        }
+        _ => Cow::Borrowed(name.as_encoded_bytes()),
+    }
+}
+
+pub(crate) fn is_any(folded_name: &[u8], names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|candidate| folded_name.eq_ignore_ascii_case(candidate.as_bytes()))
+}
+
+/// Whether `relative`'s last components are those of `suffix`, compared as
+/// a folding filesystem compares names.
+pub(crate) fn ends_with_components(relative: &Path, suffix: &str) -> bool {
+    let mut names = relative
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        });
+    suffix.rsplit('/').all(|wanted| {
+        names
+            .next()
+            .is_some_and(|name| folded(name).eq_ignore_ascii_case(wanted.as_bytes()))
+    })
+}
+
+pub(crate) fn is_secret_dir(relative: &Path) -> bool {
+    SECRET_SUBPATH_DIRS
+        .iter()
+        .any(|secret| ends_with_components(relative, secret))
 }
 
 #[cfg(test)]

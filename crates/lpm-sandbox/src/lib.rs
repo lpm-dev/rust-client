@@ -184,6 +184,13 @@ mod workspace_folders;
 // of a path instead, so macOS builds it for its tests only.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod workspace_reads;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    all(test, not(target_os = "windows"))
+))]
+pub use workspace_folders::read_root_is_withheld;
 
 // Shared project-secret enumerator plus the Linux bind-mount overlay.
 // Windows production consumes only `enumerate_project_secrets`; the

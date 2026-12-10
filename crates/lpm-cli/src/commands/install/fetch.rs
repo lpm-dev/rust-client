@@ -3113,15 +3113,10 @@ fn verify_local_packages_match_resolution(
         ))
     };
     for package in packages {
+        // Nothing is materialized from a `link:` folder's files: the folder
+        // is linked itself.
         let source_path = match package.source_kind() {
             Ok(lpm_lockfile::Source::Directory { path }) => path,
-            Ok(lpm_lockfile::Source::Link { path }) => {
-                if !link_folder_still_matches(&link_folder_path(&project_dir.join(path)), package)?
-                {
-                    return Err(changed(package));
-                }
-                continue;
-            }
             Ok(_) | Err(_) => continue,
         };
         let expected = package.manifest_fingerprint.as_deref().ok_or_else(|| {
@@ -3142,13 +3137,7 @@ fn verify_local_packages_match_resolution(
                     ),
                 ))
             })?;
-        let current = read_local_manifest_semantics(&canonical)?;
-        // A linked member's row carries its linked fingerprint (see
-        // `leave_linked_members_bare`), domain-separated from a copy's.
-        if current.name != package.name
-            || current.version != package.version
-            || (current.fingerprint != expected && current.linked_fingerprint != expected)
-        {
+        if !local_folder_manifest_matches(&canonical, &package.name, &package.version, expected)? {
             return Err(changed(package));
         }
     }

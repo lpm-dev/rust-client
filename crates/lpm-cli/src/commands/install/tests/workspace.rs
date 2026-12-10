@@ -1657,3 +1657,28 @@ fn under_the_virtual_store_only_a_member_the_graph_roots_at_the_project_is_linke
     assert_eq!(linked.len(), 1);
     assert_eq!(linked[0].link_name, "lib");
 }
+
+#[test]
+fn linked_copy_warnings_name_one_directory_or_several_and_where_to_install() {
+    let one = LinkedFolderCopies {
+        links: vec!["tool".to_string()],
+        links_with_dependencies: vec![("tool".to_string(), PathBuf::from("/work/vendor/tool"))],
+        ..LinkedFolderCopies::default()
+    };
+    let messages = linked_folder_copy_messages(&one);
+    assert!(messages[0].contains("as a copy, which this install links to its directory instead"));
+    assert!(messages[1].contains("run `lpm install` in /work/vendor/tool"));
+
+    let several = LinkedFolderCopies {
+        members: vec!["a".to_string(), "b".to_string()],
+        links_locked_without_manifest: vec!["later".to_string()],
+        ..LinkedFolderCopies::default()
+    };
+    let messages = linked_folder_copy_messages(&several);
+    assert!(
+        messages[0].contains("as copies, which this install links to their directories instead")
+    );
+    assert!(
+        messages[1].contains("`link:` dependency later from before its folder held a package.json")
+    );
+}

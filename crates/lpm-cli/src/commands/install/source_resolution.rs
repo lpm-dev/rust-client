@@ -97,7 +97,8 @@ pub(super) enum WorkspaceTransitiveMode {
     /// doesn't exist yet is linked too.
     LinkedMember,
     /// The walk of workspace members the virtual store copies: a member
-    /// they reach is copied too.
+    /// they reach is copied too when the install copies it, and linked
+    /// otherwise.
     SourceGraph,
 }
 
@@ -122,6 +123,9 @@ pub(super) struct LinkedManifestSemantics {
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
     /// The same fingerprint as [`LocalManifestSemantics::linked_fingerprint`].
     pub(super) fingerprint: String,
+    /// Whether the manifest declares dependencies the folder's own install
+    /// provides.
+    pub(super) declares_dependencies: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,10 +167,12 @@ fn normalize_local_platform_values(mut values: Vec<String>) -> Vec<String> {
 
 /// The parsed manifest of a local folder and the identity fields both
 /// fingerprints cover.
-struct LocalManifestIdentity {
+/// A local folder's manifest, read and parsed once: what both fingerprints
+/// cover, and the document its dependencies are read from.
+pub(super) struct LocalManifestIdentity {
     pkg_json: serde_json::Value,
-    name: String,
-    version: String,
+    pub(super) name: String,
+    pub(super) version: String,
     node_engine: Option<String>,
     os: Vec<String>,
     cpu: Vec<String>,
@@ -216,9 +222,13 @@ fn local_manifest_label(source_dir: &Path) -> String {
     format!("local source at {}", source_dir.display())
 }
 
+/// Parse the manifest text of the folder at `source_dir`; a manifest without
+/// a `name` takes `fallback_name`, the name a `link:` dependency links the
+/// folder under, as pnpm names it, and is an error without one.
 fn parse_local_manifest_identity(
     source_dir: &Path,
     pkg_json_str: &str,
+    fallback_name: Option<&str>,
 ) -> Result<LocalManifestIdentity, LpmError> {
     let source_label = local_manifest_label(source_dir);
     let pkg_json: serde_json::Value =
@@ -231,11 +241,15 @@ fn parse_local_manifest_identity(
                 "invalid package.json fields in {source_label}: {error}"
             ))
         })?;
-    let name = manifest.name.clone().ok_or_else(|| {
-        LpmError::DependencySource(format!(
-            "{source_label} has no `name` field in package.json"
-        ))
-    })?;
+    let name = manifest
+        .name
+        .clone()
+        .or_else(|| fallback_name.map(str::to_string))
+        .ok_or_else(|| {
+            LpmError::DependencySource(format!(
+                "{source_label} has no `name` field in package.json"
+            ))
+        })?;
     let version = manifest
         .version
         .clone()
@@ -271,119 +285,215 @@ fn read_local_manifest_text(source_dir: &Path) -> Result<String, lpm_common::Bou
     )
 }
 
+fn manifest_read_error(source_dir: &Path, error: &lpm_common::BoundedReadError) -> LpmError {
+    LpmError::Io(std::io::Error::new(
+        error.kind(),
+        format!(
+            "failed to read package.json from {}: {error}",
+            local_manifest_label(source_dir)
+        ),
+    ))
+}
+
+/// The manifest of the folder at `source_dir`, read once; `None` when the
+/// folder holds no `package.json`. `fallback_name` names a manifest without
+/// a `name` (see [`parse_local_manifest_identity`]).
+pub(super) fn read_local_manifest_identity(
+    source_dir: &Path,
+    fallback_name: Option<&str>,
+) -> Result<Option<LocalManifestIdentity>, LpmError> {
+    match read_local_manifest_text(source_dir) {
+        Ok(text) => parse_local_manifest_identity(source_dir, &text, fallback_name).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(manifest_read_error(source_dir, &error)),
+    }
+}
+
+impl LocalManifestIdentity {
+    /// What a project that links the folder relies on.
+    pub(super) fn linked(&self) -> LinkedManifestSemantics {
+        let declares = |field: &str| {
+            self.pkg_json
+                .get(field)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|dependencies| !dependencies.is_empty())
+        };
+        LinkedManifestSemantics {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            node_engine: self.node_engine.clone(),
+            platform: self.platform(),
+            fingerprint: self.linked_fingerprint(),
+            declares_dependencies: declares("dependencies") || declares("optionalDependencies"),
+        }
+    }
+
+    /// The folder's full semantics, its dependencies read from the manifest
+    /// of the folder at `source_dir`.
+    pub(super) fn semantics(self, source_dir: &Path) -> Result<LocalManifestSemantics, LpmError> {
+        use sha2::Digest;
+
+        let mut dependency_specs = source_dep_specs_from_value(source_dir, &self.pkg_json)?;
+        dependency_specs.sort_unstable_by(|left, right| {
+            left.local_name
+                .cmp(&right.local_name)
+                .then_with(|| left.raw_spec.cmp(&right.raw_spec))
+                .then_with(|| (left.kind as u8).cmp(&(right.kind as u8)))
+                .then_with(|| (left.role as u8).cmp(&(right.role as u8)))
+                .then_with(|| left.optional.cmp(&right.optional))
+                .then_with(|| left.auto_install.cmp(&right.auto_install))
+        });
+        let linked_fingerprint = self.linked_fingerprint();
+
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"lpm-local-manifest-fingerprint-v1\0");
+        self.hash(&mut hasher);
+        hasher.update((dependency_specs.len() as u64).to_le_bytes());
+        for dependency in dependency_specs {
+            hash_local_manifest_field(&mut hasher, dependency.local_name.as_bytes());
+            hash_local_manifest_field(&mut hasher, dependency.raw_spec.as_bytes());
+            hasher.update([match dependency.kind {
+                DepKind::Registry => 0,
+                DepKind::Workspace => 1,
+                DepKind::FileDir => 2,
+                DepKind::Link => 3,
+                DepKind::Git => 4,
+            }]);
+            hasher.update([match dependency.role {
+                SourceDepRole::Dependency => 0,
+                SourceDepRole::Peer => 1,
+            }]);
+            hasher.update([u8::from(dependency.optional)]);
+            hasher.update([u8::from(dependency.auto_install)]);
+        }
+        let fingerprint = format!("sha256-{}", hex::encode(hasher.finalize()));
+
+        Ok(LocalManifestSemantics {
+            platform: self.platform(),
+            name: self.name,
+            version: self.version,
+            node_engine: self.node_engine,
+            fingerprint,
+            linked_fingerprint,
+        })
+    }
+}
+
 pub(super) fn read_local_manifest_semantics(
     source_dir: &Path,
 ) -> Result<LocalManifestSemantics, LpmError> {
-    use sha2::Digest;
-
-    let pkg_json_str = read_local_manifest_text(source_dir).map_err(|error| {
-        LpmError::Io(std::io::Error::new(
-            error.kind(),
-            format!(
-                "failed to read package.json from {}: {error}",
-                local_manifest_label(source_dir)
-            ),
-        ))
-    })?;
-    let identity = parse_local_manifest_identity(source_dir, &pkg_json_str)?;
-
-    let mut dependency_specs = source_dep_specs_from_value(source_dir, &identity.pkg_json)?;
-    dependency_specs.sort_unstable_by(|left, right| {
-        left.local_name
-            .cmp(&right.local_name)
-            .then_with(|| left.raw_spec.cmp(&right.raw_spec))
-            .then_with(|| (left.kind as u8).cmp(&(right.kind as u8)))
-            .then_with(|| (left.role as u8).cmp(&(right.role as u8)))
-            .then_with(|| left.optional.cmp(&right.optional))
-            .then_with(|| left.auto_install.cmp(&right.auto_install))
-    });
-    let linked_fingerprint = identity.linked_fingerprint();
-
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"lpm-local-manifest-fingerprint-v1\0");
-    identity.hash(&mut hasher);
-    hasher.update((dependency_specs.len() as u64).to_le_bytes());
-    for dependency in dependency_specs {
-        hash_local_manifest_field(&mut hasher, dependency.local_name.as_bytes());
-        hash_local_manifest_field(&mut hasher, dependency.raw_spec.as_bytes());
-        hasher.update([match dependency.kind {
-            DepKind::Registry => 0,
-            DepKind::Workspace => 1,
-            DepKind::FileDir => 2,
-            DepKind::Link => 3,
-            DepKind::Git => 4,
-        }]);
-        hasher.update([match dependency.role {
-            SourceDepRole::Dependency => 0,
-            SourceDepRole::Peer => 1,
-        }]);
-        hasher.update([u8::from(dependency.optional)]);
-        hasher.update([u8::from(dependency.auto_install)]);
-    }
-    let fingerprint = format!("sha256-{}", hex::encode(hasher.finalize()));
-
-    Ok(LocalManifestSemantics {
-        platform: identity.platform(),
-        name: identity.name,
-        version: identity.version,
-        node_engine: identity.node_engine,
-        fingerprint,
-        linked_fingerprint,
-    })
+    let pkg_json_str = read_local_manifest_text(source_dir)
+        .map_err(|error| manifest_read_error(source_dir, &error))?;
+    parse_local_manifest_identity(source_dir, &pkg_json_str, None)?.semantics(source_dir)
 }
 
-/// The manifest of the `link:` folder at `source_dir`, read without its
-/// dependencies; `None` when the folder, or its `package.json`, doesn't
-/// exist (yet): such a folder is linked as it is, as pnpm links it.
+/// The manifest of the linked folder at `source_dir`, read without its
+/// dependencies; `None` when the folder holds no `package.json`: such a
+/// folder is linked as it is, as pnpm links it. `fallback_name` names a
+/// manifest without a `name`.
 pub(super) fn read_linked_manifest_semantics(
     source_dir: &Path,
+    fallback_name: &str,
 ) -> Result<Option<LinkedManifestSemantics>, LpmError> {
-    let pkg_json_str = match read_local_manifest_text(source_dir) {
-        Ok(text) => text,
-        Err(error) if local_manifest_is_absent(&error) => return Ok(None),
-        Err(error) => {
-            return Err(LpmError::Io(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "failed to read package.json from {}: {error}",
-                    local_manifest_label(source_dir)
-                ),
-            )));
-        }
-    };
-    let identity = parse_local_manifest_identity(source_dir, &pkg_json_str)?;
-    Ok(Some(LinkedManifestSemantics {
-        fingerprint: identity.linked_fingerprint(),
-        platform: identity.platform(),
-        name: identity.name,
-        version: identity.version,
-        node_engine: identity.node_engine,
-    }))
+    Ok(
+        read_local_manifest_identity(source_dir, Some(fallback_name))?
+            .map(|identity| identity.linked()),
+    )
 }
 
-/// Whether the `link:` folder at `folder` is still the folder `package`
-/// records: the same identity and linked fingerprint, or no `package.json`
-/// at all, as a folder linked before it exists has.
+/// Whether the folder at `source_dir` still has the manifest a local
+/// package `name@version` recorded with `expected`: a linked member's row
+/// records its linked fingerprint, compared without reading the member's
+/// dependencies, which its own install resolves; a copy's records its full
+/// one. The two are domain-separated, so a row matches only the kind it was
+/// recorded with.
+pub(super) fn local_folder_manifest_matches(
+    source_dir: &Path,
+    name: &str,
+    version: &str,
+    expected: &str,
+) -> Result<bool, LpmError> {
+    let identity = match read_local_manifest_identity(source_dir, None)? {
+        Some(identity) => identity,
+        None => return read_local_manifest_semantics(source_dir).map(|_| false),
+    };
+    if identity.name != name || identity.version != version {
+        return Ok(false);
+    }
+    if identity.linked_fingerprint() == expected {
+        return Ok(true);
+    }
+    Ok(identity.semantics(source_dir)?.fingerprint == expected)
+}
+
+/// What a `link:` dependency's path names.
+pub(super) enum LinkFolder {
+    /// An existing folder, canonical.
+    Folder(PathBuf),
+    /// Nothing yet: where the folder will be (see [`link_folder_path`]).
+    Missing(PathBuf),
+}
+
+impl LinkFolder {
+    /// The folder, or where it will be.
+    #[inline]
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) | Self::Missing(path) => path,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_path(self) -> PathBuf {
+        match self {
+            Self::Folder(path) | Self::Missing(path) => path,
+        }
+    }
+}
+
+/// The [`LinkFolder`] of the `link:` path `path`: an error for an existing
+/// path that isn't a folder, or one that can't be read (a path through a
+/// file, a symlink loop).
+pub(super) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => path.canonicalize().map(LinkFolder::Folder),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a directory",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(LinkFolder::Missing(link_folder_path(path)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the `link:` path `path` still names what `package` records of
+/// it: a folder that doesn't exist (yet) is linked as it is; one without a
+/// `package.json` records the unnamed fingerprint; one with a manifest
+/// records its identity and linked fingerprint, or the unnamed fingerprint
+/// of a row locked before the manifest existed, which a replay reports.
 pub(super) fn link_folder_still_matches(
-    folder: &Path,
+    path: &Path,
     package: &InstallPackage,
 ) -> Result<bool, LpmError> {
-    Ok(match read_linked_manifest_semantics(folder)? {
-        None => true,
-        Some(linked) => {
-            linked.name == package.name
-                && linked.version == package.version
-                && package.manifest_fingerprint.as_deref() == Some(linked.fingerprint.as_str())
-        }
-    })
-}
-
-/// Whether reading a folder's `package.json` failed because the folder or
-/// the manifest isn't there.
-fn local_manifest_is_absent(error: &lpm_common::BoundedReadError) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    let recorded = package.manifest_fingerprint.as_deref();
+    let unnamed = unnamed_link_fingerprint();
+    let folder = match link_target(path) {
+        Ok(LinkFolder::Folder(folder)) => folder,
+        Ok(LinkFolder::Missing(_)) => return Ok(recorded.is_some()),
+        Err(_) => return Ok(false),
+    };
+    Ok(
+        match read_linked_manifest_semantics(&folder, &package.name)? {
+            None => recorded == Some(unnamed.as_str()),
+            Some(linked) => {
+                recorded == Some(unnamed.as_str())
+                    || (linked.name == package.name
+                        && linked.version == package.version
+                        && recorded == Some(linked.fingerprint.as_str()))
+            }
+        },
     )
 }
 
@@ -840,6 +950,7 @@ pub(super) fn replayed_root_symlink_member_links(
     project_dir: &Path,
     packages: &[InstallPackage],
     workspace_members: &[WorkspaceMemberLink],
+    auto_install_peers: bool,
 ) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
     if workspace_members.is_empty() {
         return Ok(Vec::new());
@@ -861,9 +972,122 @@ pub(super) fn replayed_root_symlink_member_links(
         workspace_members,
         true,
         WorkspaceTransitiveMode::RootSymlinkOnly,
-        true,
+        auto_install_peers,
     )?;
     Ok(expansion.additional_workspace_links)
+}
+
+/// The copied folders among the replayed graph `packages` (`directory+`
+/// rows of folders that are no workspace member), relative to `base_dir`,
+/// whose rows lack the edge to a workspace member of `workspace_members`
+/// their manifest depends on or peers on: a lockfile written under store v1,
+/// which links such a member at the project's root, records them so. The
+/// virtual store links the member from the copy's own entry, so such a
+/// lockfile can't be replayed there.
+pub(super) fn copies_missing_member_edges(
+    packages: &[InstallPackage],
+    base_dir: &Path,
+    workspace_members: &[WorkspaceMemberLink],
+) -> Vec<String> {
+    if workspace_members.is_empty() {
+        return Vec::new();
+    }
+    let index = WorkspaceOverlapIndex::new(workspace_members);
+    let mut copies = Vec::new();
+    for package in packages {
+        let Some(path) = package.source.strip_prefix("directory+") else {
+            continue;
+        };
+        let Ok(folder) = base_dir.join(path).canonicalize() else {
+            continue;
+        };
+        if index
+            .by_canonical_path
+            .contains_key(&canonical_workspace_path_key(&folder))
+        {
+            continue;
+        }
+        let Ok(specs) = read_source_dep_specs(&folder) else {
+            continue;
+        };
+        let has_edge = |local_name: &str| {
+            package
+                .dependencies
+                .iter()
+                .any(|(name, _)| name == local_name)
+                || package
+                    .peers
+                    .iter()
+                    .any(|peer| peer.local_name == local_name)
+        };
+        let needs_member = |spec: &SourceDep| match spec.kind {
+            DepKind::Workspace => index.get_by_name(&spec.local_name).is_some_and(|member| {
+                lpm_workspace::validate_workspace_protocol_version(
+                    &spec.local_name,
+                    &spec.raw_spec,
+                    &member.version,
+                )
+                .is_ok()
+            }),
+            DepKind::FileDir | DepKind::Link => spec
+                .raw_spec
+                .strip_prefix("file:")
+                .or_else(|| spec.raw_spec.strip_prefix("link:"))
+                .and_then(|path| folder.join(path).canonicalize().ok())
+                .is_some_and(|target| {
+                    index
+                        .by_canonical_path
+                        .contains_key(&canonical_workspace_path_key(&target))
+                }),
+            DepKind::Registry | DepKind::Git => false,
+        };
+        if specs
+            .iter()
+            .any(|spec| needs_member(spec) && !has_edge(&spec.local_name))
+        {
+            copies.push(package.name.clone());
+        }
+    }
+    copies.sort_unstable();
+    copies.dedup();
+    copies
+}
+
+/// The `link:` packages among `packages`, relative to `base_dir`, whose
+/// folders don't exist (yet), by name, each with where its folder will be.
+pub(super) fn missing_link_folders(
+    packages: &[InstallPackage],
+    base_dir: &Path,
+) -> Vec<(String, PathBuf)> {
+    packages
+        .iter()
+        .filter(|package| package.is_link_source())
+        .filter_map(|package| {
+            let path = package.local_folder_source_path()?;
+            match link_target(&base_dir.join(path)) {
+                Ok(LinkFolder::Missing(folder)) => Some((package.name.clone(), folder)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The error store v1 gives a replay whose `link:` folders `missing` don't
+/// exist: its linkers link a folder's files.
+pub(super) fn store_v1_missing_link_error(missing: &[(String, PathBuf)]) -> LpmError {
+    let (name, folder) = &missing[0];
+    LpmError::DependencySource(format!(
+        "store v1 links a folder's files, so it can't link `link:` dependency '{}' before its folder {} exists; create the folder, or install with the default store",
+        lpm_common::sanitize_terminal_inline(name),
+        lpm_common::sanitize_terminal_inline(&folder.display().to_string()),
+    ))
+}
+
+/// Say that the `link:` folders `missing` don't exist yet, once each.
+pub(super) fn warn_missing_link_folders(missing: &[(String, PathBuf)], json_output: bool) {
+    for (name, folder) in missing {
+        warn_missing_link_folder(name, folder, json_output);
+    }
 }
 
 /// The workspace members `members` link at `project_dir`'s root, as bare
@@ -2108,22 +2332,37 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     // its own `node_modules`, so its manifest is read only for its identity.
     for (local_name, raw_path) in link_specs {
         let abs_path = project_dir.join(&raw_path);
-        let realpath = match abs_path.canonicalize() {
-            Ok(realpath) => Some(realpath),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && store_v2.is_some() => None,
-            Err(e) => {
+        let realpath = match link_target(&abs_path) {
+            Ok(LinkFolder::Folder(realpath)) => Some(realpath),
+            Ok(LinkFolder::Missing(path)) if store_v2.is_some() => {
+                warn_missing_link_folder(&local_name, &path, json_output);
+                None
+            }
+            Ok(LinkFolder::Missing(_)) => {
                 return Err(LpmError::PackageJson(format!(
-                    "dep '{local_name}' link: dep at {} could not be canonicalized: {e}",
+                    "dep '{local_name}' uses link: specifier '{raw_path}' but {} does not exist; \
+                     store v1 links a folder's files, so the folder must exist",
                     abs_path.display()
                 )));
             }
+            Err(error) => {
+                return Err(link_target_error(&local_name, &raw_path, &abs_path, &error));
+            }
         };
         let linked = match &realpath {
-            Some(realpath) => read_linked_manifest_semantics(realpath)?,
-            None => {
-                warn_missing_link_folder(&local_name, &link_folder_path(&abs_path), json_output);
-                None
+            Some(realpath) => {
+                let linked = read_linked_manifest_semantics(realpath, &local_name)?;
+                if let Some(linked) = &linked {
+                    warn_link_folder_without_its_dependencies(
+                        &local_name,
+                        linked,
+                        realpath,
+                        json_output,
+                    );
+                }
+                linked
             }
+            None => None,
         };
 
         let overlap = match (workspace_overlap_index.as_ref(), &realpath, &linked) {
@@ -3258,23 +3497,6 @@ pub(super) fn maybe_warn_pkg_node_modules(
     ));
 }
 
-/// The manifest of a folder a walk reaches: a copied folder's, with its
-/// dependencies, or a `link:` folder's, without them (`None` while it holds
-/// no `package.json`).
-enum FolderManifest {
-    Copy(LocalManifestSemantics),
-    Link(Option<LinkedManifestSemantics>),
-}
-
-impl FolderManifest {
-    fn version(&self) -> Option<&str> {
-        match self {
-            Self::Copy(semantics) => Some(&semantics.version),
-            Self::Link(linked) => linked.as_ref().map(|linked| linked.version.as_str()),
-        }
-    }
-}
-
 /// The version of a `link:` folder that holds no `package.json` (yet): the
 /// folder is named by the dependency that links it, as pnpm names it.
 pub(super) const UNNAMED_LINK_VERSION: &str = "0.0.0";
@@ -3346,6 +3568,39 @@ fn link_install_package(
     }
 }
 
+fn link_target_error(
+    local_name: &str,
+    raw_path: &str,
+    abs_path: &Path,
+    error: &std::io::Error,
+) -> LpmError {
+    LpmError::DependencySource(format!(
+        "dep '{local_name}' uses link: specifier '{raw_path}', but {} is no directory ({error}); \
+         link: requires a directory",
+        abs_path.display()
+    ))
+}
+
+/// Say that the `link:` folder at `folder`, linked under `local_name`,
+/// declares dependencies without a `node_modules` of its own: it runs with
+/// its own, which only its own install provides.
+fn warn_link_folder_without_its_dependencies(
+    local_name: &str,
+    linked: &LinkedManifestSemantics,
+    folder: &Path,
+    json_output: bool,
+) {
+    if json_output || !linked.declares_dependencies || folder.join("node_modules").is_dir() {
+        return;
+    }
+    let local_name = lpm_common::sanitize_terminal_inline(local_name);
+    let folder = lpm_common::sanitize_terminal_inline(&folder.display().to_string()).into_owned();
+    output::warn(&format!(
+        "link: dependency '{local_name}' at {folder} declares dependencies but has no node_modules; \
+         a linked folder runs with its own, so run `lpm install` in {folder}",
+    ));
+}
+
 fn warn_missing_link_folder(local_name: &str, path: &Path, json_output: bool) {
     if json_output {
         return;
@@ -3382,13 +3637,14 @@ fn link_reached_workspace_member(
         spec.target_source = Some(existing_source.clone());
         return Ok(());
     }
-    let linked = read_linked_manifest_semantics(member.resolution_dir())?.ok_or_else(|| {
-        LpmError::Workspace(format!(
-            "workspace member {} has no package.json at {}",
-            member.name,
-            member.resolution_dir().display()
-        ))
-    })?;
+    let linked = read_linked_manifest_semantics(member.resolution_dir(), &member.name)?
+        .ok_or_else(|| {
+            LpmError::Workspace(format!(
+                "workspace member {} has no package.json at {}",
+                member.name,
+                member.resolution_dir().display()
+            ))
+        })?;
     let source = workspace_member_source(project_dir, member.resolution_dir());
     visited.directories.insert(realpath, source.clone());
     spec.target_source = Some(source.clone());
@@ -3461,6 +3717,23 @@ fn promote_workspace_member_source_graph(
             }
         }
         return Ok(());
+    }
+    // A member an injected copy reaches that the install doesn't copy is
+    // linked, and its own install resolves its dependencies.
+    if matches!(workspace_transitives, WorkspaceTransitiveMode::SourceGraph)
+        && root_link_name.is_none()
+        && !super::workspace::member_copy_folders(project_dir)
+            .all
+            .contains(&realpath)
+    {
+        return link_reached_workspace_member(
+            project_dir,
+            spec,
+            matched_member,
+            install_pkgs_out,
+            visited,
+            inherited_optional || spec.optional,
+        );
     }
     visited
         .directories
@@ -3701,45 +3974,62 @@ fn recurse_local_source_deps_with_index(
                     continue;
                 };
                 let abs = source_dir.join(path_str);
-                let realpath = match abs.canonicalize() {
-                    Ok(p) => p,
-                    Err(_) if link && workspace_transitives.links_missing_folders() => {
-                        let path = link_folder_path(&abs);
-                        if let Some(existing_source) = visited.links.get(&path) {
-                            spec.target_source = Some(existing_source.clone());
+                let realpath = if link {
+                    match link_target(&abs) {
+                        Ok(LinkFolder::Folder(realpath)) => realpath,
+                        Ok(LinkFolder::Missing(path))
+                            if workspace_transitives.links_missing_folders() =>
+                        {
+                            if let Some(existing_source) = visited.links.get(&path) {
+                                spec.target_source = Some(existing_source.clone());
+                                continue;
+                            }
+                            warn_missing_link_folder(&spec.local_name, &path, json_output);
+                            let source_string = format!(
+                                "link+{}",
+                                project_relative_source_path_with_root(project_realpath, &path)
+                            );
+                            spec.target_source = Some(source_string.clone());
+                            visited.links.insert(path, source_string.clone());
+                            install_pkgs_out.push(link_install_package(
+                                &spec.local_name,
+                                source_string,
+                                None,
+                                Some(Vec::new()),
+                                inherited_optional || spec.optional,
+                            ));
                             continue;
                         }
-                        warn_missing_link_folder(&spec.local_name, &path, json_output);
-                        let source_string = format!(
-                            "link+{}",
-                            project_relative_source_path_with_root(project_realpath, &path)
-                        );
-                        spec.target_source = Some(source_string.clone());
-                        visited.links.insert(path, source_string.clone());
-                        install_pkgs_out.push(link_install_package(
-                            &spec.local_name,
-                            source_string,
-                            None,
-                            Some(Vec::new()),
-                            inherited_optional || spec.optional,
-                        ));
-                        continue;
+                        Ok(LinkFolder::Missing(_)) => continue,
+                        Err(error) => {
+                            return Err(link_target_error(
+                                &spec.local_name,
+                                path_str,
+                                &abs,
+                                &error,
+                            ));
+                        }
                     }
-                    Err(_) => continue,
+                } else {
+                    match abs.canonicalize() {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    }
                 };
                 if let Some(existing_source) = visited.of_kind(link).get(&realpath) {
                     spec.target_source = Some(existing_source.clone());
                     continue;
                 }
-                let manifest = if link {
-                    FolderManifest::Link(read_linked_manifest_semantics(&realpath)?)
-                } else {
-                    FolderManifest::Copy(read_local_manifest_semantics(&realpath)?)
-                };
-                let overlap = match manifest.version() {
-                    Some(version) => workspace_index.detect_overlap(
+                // Identity first: a folder that is a workspace member is
+                // linked, and its dependencies are its own install's.
+                let identity = read_local_manifest_identity(
+                    &realpath,
+                    link.then_some(spec.local_name.as_str()),
+                )?;
+                let overlap = match identity.as_ref() {
+                    Some(identity) => workspace_index.detect_overlap(
                         &realpath,
-                        version,
+                        &identity.version,
                         &spec.local_name,
                         &spec.raw_spec,
                     )?,
@@ -3818,23 +4108,33 @@ fn recurse_local_source_deps_with_index(
                 }
                 let source_path =
                     project_relative_source_path_with_root(project_realpath, &realpath);
-                let semantics = match manifest {
+                if link {
                     // The folder's own dependencies come from its own
                     // `node_modules`: nothing in it is walked.
-                    FolderManifest::Link(linked) => {
-                        let source_string = format!("link+{source_path}");
-                        spec.target_source = Some(source_string.clone());
-                        visited.links.insert(realpath, source_string.clone());
-                        install_pkgs_out.push(link_install_package(
+                    let linked = identity.map(|identity| identity.linked());
+                    if let Some(linked) = &linked {
+                        warn_link_folder_without_its_dependencies(
                             &spec.local_name,
-                            source_string,
                             linked,
-                            Some(Vec::new()),
-                            inherited_optional || spec.optional,
-                        ));
-                        continue;
+                            &realpath,
+                            json_output,
+                        );
                     }
-                    FolderManifest::Copy(semantics) => semantics,
+                    let source_string = format!("link+{source_path}");
+                    spec.target_source = Some(source_string.clone());
+                    visited.links.insert(realpath, source_string.clone());
+                    install_pkgs_out.push(link_install_package(
+                        &spec.local_name,
+                        source_string,
+                        linked,
+                        Some(Vec::new()),
+                        inherited_optional || spec.optional,
+                    ));
+                    continue;
+                }
+                let semantics = match identity {
+                    Some(identity) => identity.semantics(&realpath)?,
+                    None => read_local_manifest_semantics(&realpath)?,
                 };
                 maybe_warn_pkg_node_modules(
                     &realpath,

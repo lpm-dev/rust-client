@@ -598,7 +598,7 @@ fn store_path_or_err_reports_a_vanished_directory_source_as_a_dependency_source_
 }
 
 #[test]
-fn a_missing_link_folder_is_linked_where_it_will_be_and_counts_as_present() {
+fn a_missing_link_folder_is_linked_where_it_will_be_and_present_only_under_the_virtual_store() {
     let dir = tempfile::tempdir().unwrap();
     let store = PackageStore::at(dir.path());
     let project = dir.path().join("project");
@@ -610,9 +610,40 @@ fn a_missing_link_folder_is_linked_where_it_will_be_and_counts_as_present() {
         .expect("a `link:` folder is linked before it exists");
 
     assert_eq!(path, dir.path().canonicalize().unwrap().join("vendor/tool"));
-    assert!(pkg.store_has_source_aware(&store, &project));
+    let virtual_store = lpm_store::v2::Store::at(dir.path().join("store"));
+    assert!(pkg.store_has_for_install_layout(&store, Some(&virtual_store), &project));
     assert!(
-        !local_folder_package("directory+../vendor/tool").store_has_source_aware(&store, &project)
+        !pkg.store_has_for_install_layout(&store, None, &project),
+        "store v1 links the folder's files"
+    );
+    assert!(
+        !local_folder_package("directory+../vendor/tool").store_has_for_install_layout(
+            &store,
+            Some(&virtual_store),
+            &project
+        )
+    );
+}
+
+#[test]
+fn link_folder_path_joins_a_missing_rest_component_by_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = dir.path().canonicalize().unwrap();
+
+    let resolved = link_folder_path(&dir.path().join("gone/./deeper/../leaf"));
+
+    assert_eq!(resolved, canonical.join("gone").join("leaf"));
+    assert!(
+        resolved.components().all(|component| match component {
+            std::path::Component::Normal(name) => !name.to_string_lossy().contains('/'),
+            _ => true,
+        }),
+        "no component keeps a separator inside its name: {}",
+        resolved.display()
+    );
+    assert_eq!(
+        read_linked_manifest_semantics(&resolved, "leaf").unwrap(),
+        None
     );
 }
 

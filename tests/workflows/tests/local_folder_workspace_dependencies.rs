@@ -9,7 +9,7 @@ use std::process::Output;
 
 use support::TempProject;
 use support::lpm_with_registry;
-use support::mock_registry::MockRegistry;
+use support::mock_registry::{MockRegistry, make_tarball_from_pkg_json};
 
 const INSTALL_FLAGS: &[&str] = &[
     "--no-security-summary",
@@ -218,6 +218,11 @@ async fn a_member_reached_through_a_copy_is_the_instance_the_project_links() {
     let mock = MockRegistry::start().await;
     for store_version in ["v2", "v3"] {
         let project = workspace(MEMBER_EDGES[0], r#", "@fixture/lib": "workspace:*""#);
+        // An object, which only one loaded module can be.
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = { tag: 'lib' };\n",
+        );
         let output = install(&project, &mock, "packages/app", store_version, &[]);
         assert_succeeded(&output, store_version);
         assert_eq!(
@@ -232,9 +237,11 @@ async fn a_member_reached_through_a_copy_is_the_instance_the_project_links() {
     }
 }
 
-#[tokio::test]
-async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_projects_link() {
-    let mock = MockRegistry::start().await;
+/// A workspace whose app declares the folder `packages/app/copied` in
+/// `field` through `file:`; the folder depends on the member lib through
+/// `workspace:*`. Under store v1 the copy's files are symlinked from where
+/// they live, inside the app, so the app's own link to lib serves them.
+fn workspace_with_a_copy_inside_the_app(field: &str) -> TempProject {
     let project = TempProject::empty(
         r#"{ "name": "copy-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
     );
@@ -245,7 +252,9 @@ async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_project
     project.write_file("packages/lib/index.js", "module.exports = 'lib';\n");
     project.write_file(
         "packages/app/package.json",
-        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "copied": "file:./copied" } }"#,
+        &format!(
+            r#"{{ "name": "@fixture/app", "version": "1.0.0", "{field}": {{ "copied": "file:./copied" }} }}"#
+        ),
     );
     project.write_file(
         "packages/app/copied/package.json",
@@ -255,6 +264,13 @@ async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_project
         "packages/app/copied/index.js",
         "exports.text = 'copied+' + require('@fixture/lib');\n",
     );
+    project
+}
+
+#[tokio::test]
+async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_projects_link() {
+    let mock = MockRegistry::start().await;
+    let project = workspace_with_a_copy_inside_the_app("dependencies");
     let output = install(&project, &mock, "packages/app", "v1", &[]);
     assert_succeeded(&output, "v1");
     assert_eq!(copied_text(&project), "copied+lib");
@@ -265,5 +281,156 @@ async fn a_folder_copy_under_store_v1_still_finds_the_member_through_the_project
         let output = install(&project, &mock, "packages/app", "v1", args);
         assert_succeeded(&output, &step);
         assert_eq!(copied_text(&project), "copied+lib", "{step}");
+    }
+}
+
+#[tokio::test]
+async fn a_virtual_store_install_over_a_store_v1_lockfile_links_the_member_a_copy_needs() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with_a_copy_inside_the_app("dependencies");
+        assert_succeeded(&install(&project, &mock, "packages/app", "v1", &[]), "v1");
+        remove_install_state(&project, "packages/app");
+        let output = install(&project, &mock, "packages/app", store_version, &[]);
+        assert_succeeded(&output, store_version);
+        assert_eq!(copied_text(&project), "copied+lib", "{store_version}");
+
+        for args in [&["--frozen-lockfile"][..], &["--offline"][..]] {
+            let step = format!("{store_version}, {args:?}");
+            let project = workspace_with_a_copy_inside_the_app("dependencies");
+            assert_succeeded(&install(&project, &mock, "packages/app", "v1", &[]), "v1");
+            remove_install_state(&project, "packages/app");
+            let output = install(&project, &mock, "packages/app", store_version, args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains("lpm install"),
+                "{step}: the lockfile lacks the copy's link to lib, and says how to repair it\nstderr: {stderr}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_store_v1_replay_leaves_out_the_member_only_an_omitted_copy_needs() {
+    let mock = MockRegistry::start().await;
+    for args in [
+        &["--omit=dev"][..],
+        &["--frozen-lockfile", "--omit=dev"][..],
+        &["--offline", "--omit=dev"][..],
+    ] {
+        let project = workspace_with_a_copy_inside_the_app("devDependencies");
+        assert_succeeded(&install(&project, &mock, "packages/app", "v1", &[]), "v1");
+        remove_install_state(&project, "packages/app");
+        let output = install(&project, &mock, "packages/app", "v1", args);
+        assert_succeeded(&output, &format!("{args:?}"));
+        assert!(
+            project
+                .path()
+                .join("packages/app/node_modules/@fixture/lib")
+                .symlink_metadata()
+                .is_err(),
+            "{args:?}: the omitted dev copy's member isn't linked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_copy_reaching_a_member_with_a_local_tarball_dependency_links_the_member() {
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "packed-dep", "version": "1.0.0", "main": "packed.js" }),
+        &[("packed.js", b"module.exports = 'tarball';\n")],
+    );
+    for store_version in ["v2", "v3"] {
+        for edge in &MEMBER_EDGES[..3] {
+            let context = format!("{store_version}, {edge:?}");
+            let project = workspace(*edge, "");
+            project.write_file(
+                "packages/lib/package.json",
+                r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "dependencies": { "packed-dep": "file:./packed-dep.tgz" } }"#,
+            );
+            std::fs::write(project.path().join("packages/lib/packed-dep.tgz"), &tarball).unwrap();
+            project.write_file(
+                "packages/lib/index.js",
+                "module.exports = require('packed-dep');\n",
+            );
+            for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+                let step = format!("{context}, {args:?}");
+                remove_install_state(&project, "packages/app");
+                let output = install(&project, &mock, "packages/app", store_version, args);
+                assert_succeeded(&output, &step);
+                assert_eq!(copied_text(&project), "copied+tarball", "{step}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_peer_replay_accepts_the_member_a_copy_peers_on() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v2", "v3"] {
+        let project = workspace(
+            MEMBER_EDGES[4],
+            r#"}, "lpm": { "strictPeerDependencies": true"#,
+        );
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let step = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "packages/app");
+            let output = install(&project, &mock, "packages/app", store_version, args);
+            assert_succeeded(&output, &step);
+            assert_eq!(copied_text(&project), "copied+lib", "{step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_injected_member_links_the_member_it_reaches_without_walking_into_it() {
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "packed-dep", "version": "1.0.0", "main": "packed.js" }),
+        &[("packed.js", b"module.exports = 'tarball';\n")],
+    );
+    for store_version in ["v2", "v3"] {
+        let project = TempProject::empty(
+            r#"{ "name": "inject-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        // lib's local tarball is no spec app's graph can hold: only lib's own
+        // install, which a link leaves to lib, reads it.
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "dependencies": { "packed-dep": "file:./packed-dep.tgz" } }"#,
+        );
+        std::fs::write(project.path().join("packages/lib/packed-dep.tgz"), &tarball).unwrap();
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = require('packed-dep');\n",
+        );
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/lib": "workspace:*" } }"#,
+        );
+        project.write_file(
+            "packages/core/index.js",
+            "module.exports = 'core+' + require('@fixture/lib');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/core": "workspace:*" }, "dependenciesMeta": { "@fixture/core": { "injected": true } } }"#,
+        );
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let step = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "packages/app");
+            let output = install(&project, &mock, "packages/app", store_version, args);
+            assert_succeeded(&output, &step);
+            assert_eq!(
+                node_eval(
+                    &project,
+                    "packages/app",
+                    "process.stdout.write(require('@fixture/core'))"
+                ),
+                "core+tarball",
+                "{step}"
+            );
+        }
     }
 }

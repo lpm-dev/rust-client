@@ -640,6 +640,37 @@ pub(crate) fn workspace_project_folders(project_dir: &Path) -> HashMap<PathBuf, 
     folders
 }
 
+/// The canonical folders the project at `project_dir`, and every project of
+/// its workspace, declare as `link:` dependencies, in any dependency map.
+pub(crate) fn declared_link_folders(project_dir: &Path) -> HashSet<PathBuf> {
+    let mut folders = HashSet::new();
+    let mut add = |package: &lpm_workspace::PackageJson, dir: &Path| {
+        for spec in package
+            .dependencies
+            .values()
+            .chain(package.dev_dependencies.values())
+            .chain(package.optional_dependencies.values())
+            .chain(package.peer_dependencies.values())
+        {
+            if let Some(path) = spec.strip_prefix("link:") {
+                folders.insert(link_folder_path(&dir.join(path)));
+            }
+        }
+    };
+    if let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) {
+        add(&package, project_dir);
+    }
+    if let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+    {
+        for (package, dir) in linkable_workspace_packages(&workspace) {
+            add(package, dir);
+        }
+    }
+    folders
+}
+
 /// The canonical directories, package and publish, of the workspace members
 /// the install of the project at `project_dir` links to their directories:
 /// every member but the ones it copies (see [`member_copy_folders`]). The
@@ -686,8 +717,17 @@ pub(super) fn linked_member_dirs_for_packages(
 }
 
 /// Report that `lpm.lock` records the local folders `copies` as copies,
-/// which an install that replays it links to their directories instead.
+/// which an install that replays it links to their directories instead, or
+/// records links from before their folders held a `package.json`.
 pub(super) fn report_linked_member_copies(copies: &LinkedFolderCopies, json_output: bool) {
+    for message in linked_folder_copy_messages(copies) {
+        report_workspace_link_warning(message, json_output);
+    }
+}
+
+/// The warnings [`report_linked_member_copies`] gives for `copies`.
+pub(super) fn linked_folder_copy_messages(copies: &LinkedFolderCopies) -> Vec<String> {
+    let mut messages = Vec::new();
     for (names, kind) in [
         (&copies.members, ("workspace member", "workspace members")),
         (
@@ -699,17 +739,35 @@ pub(super) fn report_linked_member_copies(copies: &LinkedFolderCopies, json_outp
             continue;
         }
         let one = names.len() == 1;
-        report_workspace_link_warning(
-            format!(
-                "lpm.lock records {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
-                if one { kind.0 } else { kind.1 },
-                names.join(", "),
-                if one { "a copy" } else { "copies" },
-                if one { "its directory" } else { "their directories" },
-            ),
-            json_output,
-        );
+        messages.push(format!(
+            "lpm.lock records {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
+            if one { kind.0 } else { kind.1 },
+            names.join(", "),
+            if one { "a copy" } else { "copies" },
+            if one { "its directory" } else { "their directories" },
+        ));
     }
+    for (name, folder) in &copies.links_with_dependencies {
+        messages.push(format!(
+            "`link:` dependency {name} now runs with its folder's own dependencies: run `lpm install` in {} if its node_modules doesn't hold them",
+            lpm_common::sanitize_terminal_inline(&folder.display().to_string()),
+        ));
+    }
+    let unnamed = &copies.links_locked_without_manifest;
+    if !unnamed.is_empty() {
+        let one = unnamed.len() == 1;
+        messages.push(format!(
+            "lpm.lock records {} {} from before {} held a package.json; run `lpm install` and commit lpm.lock",
+            if one {
+                "`link:` dependency"
+            } else {
+                "`link:` dependencies"
+            },
+            unnamed.join(", "),
+            if one { "its folder" } else { "their folders" },
+        ));
+    }
+    messages
 }
 
 /// The versions of the workspace members the project declares and links,

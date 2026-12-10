@@ -1996,7 +1996,7 @@ fn the_virtual_stores_walk_links_a_member_a_copied_folder_reaches_without_walkin
         };
         assert_eq!(member.source, lib_source, "{edge}");
         assert!(!member.is_direct && member.root_link_names.as_deref() == Some(&[][..]));
-        let linked = read_linked_manifest_semantics(&lib.source_dir)
+        let linked = read_linked_manifest_semantics(&lib.source_dir, "lib")
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2730,7 +2730,7 @@ async fn pre_resolve_reads_a_link_folder_for_its_identity_and_leaves_its_depende
         (package.name.as_str(), package.version.as_str()),
         ("tool", "1.2.3")
     );
-    let linked = read_linked_manifest_semantics(&tool)
+    let linked = read_linked_manifest_semantics(&tool, "tool")
         .unwrap()
         .expect("the folder has a manifest");
     assert_eq!(
@@ -2743,16 +2743,24 @@ async fn pre_resolve_reads_a_link_folder_for_its_identity_and_leaves_its_depende
 fn a_linked_manifest_carries_the_linked_fingerprint_and_is_absent_without_package_json() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("tool");
-    assert_eq!(read_linked_manifest_semantics(&folder).unwrap(), None);
+    assert_eq!(
+        read_linked_manifest_semantics(&folder, "tool").unwrap(),
+        None
+    );
     std::fs::create_dir_all(&folder).unwrap();
-    assert_eq!(read_linked_manifest_semantics(&folder).unwrap(), None);
+    assert_eq!(
+        read_linked_manifest_semantics(&folder, "tool").unwrap(),
+        None
+    );
 
     std::fs::write(
         folder.join("package.json"),
         br#"{ "name": "tool", "version": "1.0.0", "bin": { "tool": "cli.js" }, "dependencies": { "dep": "^1.0.0" } }"#,
     )
     .unwrap();
-    let linked = read_linked_manifest_semantics(&folder).unwrap().unwrap();
+    let linked = read_linked_manifest_semantics(&folder, "tool")
+        .unwrap()
+        .unwrap();
     let full = read_local_manifest_semantics(&folder).unwrap();
     assert_eq!(linked.fingerprint, full.linked_fingerprint);
     assert_ne!(linked.fingerprint, full.fingerprint);
@@ -2760,8 +2768,100 @@ fn a_linked_manifest_carries_the_linked_fingerprint_and_is_absent_without_packag
 
     std::fs::write(folder.join("package.json"), b"{ not json").unwrap();
     assert!(
-        read_linked_manifest_semantics(&folder).is_err(),
+        read_linked_manifest_semantics(&folder, "tool").is_err(),
         "a broken manifest is an error, not an absent one"
+    );
+}
+
+#[tokio::test]
+async fn pre_resolve_links_a_link_folder_with_a_nameless_manifest_under_its_dependency_name() {
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let client = Arc::new(RegistryClient::new());
+    let project_dir = tempfile::tempdir().unwrap();
+    let assets = project_dir.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("package.json"), br#"{ "private": true }"#).unwrap();
+
+    let mut deps = HashMap::from([("assets".to_string(), "link:./assets".to_string())]);
+    let result = pre_resolve_non_registry_deps(
+        &client,
+        &store,
+        project_dir.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+    )
+    .await
+    .expect("a manifest without a name links under the dependency's name");
+
+    let [package] = result.install_pkgs.as_slice() else {
+        panic!("one package: {:?}", result.install_pkgs);
+    };
+    assert_eq!(package.name, "assets");
+    assert_eq!(package.version, UNNAMED_LINK_VERSION);
+    let linked = read_linked_manifest_semantics(&assets, "assets")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        package.manifest_fingerprint.as_deref(),
+        Some(linked.fingerprint.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_copied_folders_link_to_a_regular_file_or_through_one_fails_the_walk() {
+    for target in ["../plain.txt", "../plain.txt/inside"] {
+        let store_root = tempfile::tempdir().unwrap();
+        let store = PackageStore::at(store_root.path());
+        let client = Arc::new(RegistryClient::new());
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::write(project_dir.path().join("plain.txt"), b"not a folder").unwrap();
+        let copied = project_dir.path().join("copied");
+        std::fs::create_dir_all(&copied).unwrap();
+        std::fs::write(
+            copied.join("package.json"),
+            format!(
+                r#"{{"name":"copied","version":"1.0.0","dependencies":{{"bad":"link:{target}"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut deps = HashMap::from([("copied".to_string(), "file:./copied".to_string())]);
+        let error = pre_resolve_non_registry_deps(
+            &client,
+            &store,
+            project_dir.path(),
+            &mut deps,
+            true,
+            false,
+            &[],
+        )
+        .await
+        .expect_err("a link to something other than a folder");
+
+        assert!(
+            error.to_string().contains("link: requires a directory"),
+            "{target}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_copy_without_the_edge_to_a_member_its_manifest_names_is_found() {
+    let (project_dir, lib, mut copied) = copied_folder_reaching_a_member("workspace:*");
+    let packages = vec![copied.clone()];
+    assert_eq!(
+        copies_missing_member_edges(&packages, project_dir.path(), std::slice::from_ref(&lib)),
+        ["copied"],
+        "store v1's lockfile records the copy without the edge"
+    );
+
+    copied.dependencies = vec![("lib".to_string(), "f-0000000000000000".to_string())];
+    assert!(
+        copies_missing_member_edges(&[copied], project_dir.path(), std::slice::from_ref(&lib))
+            .is_empty()
     );
 }
 

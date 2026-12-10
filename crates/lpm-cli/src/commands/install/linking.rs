@@ -949,10 +949,8 @@ pub(super) async fn run_link_and_finish(
 
     // capture the install-time blocked set into
     // build-state.json. Same wiring as the online path — see comment there.
-    let installed_with_integrity: Vec<(String, String, Option<String>)> = packages
-        .iter()
-        .map(|p| (p.name.clone(), p.version.clone(), p.integrity.clone()))
-        .collect();
+    let installed_with_integrity =
+        super::lifecycle::script_owner_coordinates(project_dir, &packages);
     let registry_packages = super::lifecycle::registry_packages(&packages);
     // Parse the project
     // capability request + user bound so the offline / lockfile-

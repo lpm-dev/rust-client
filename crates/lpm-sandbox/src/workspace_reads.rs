@@ -14,15 +14,14 @@
 //! large) is withheld, never granted, and never fails the run.
 
 use crate::SandboxSpec;
-use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
+use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS};
 use crate::workspace_folders::{
     BUILD_CACHE_NAMES, GIT_NAME, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
-    canonical_or_given,
+    canonical_or_given, ends_with_components, folded, is_any, is_secret_dir,
 };
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// How deep a workspace folder is walked; deeper trees are withheld.
 const MAX_DEPTH: usize = 64;
@@ -324,52 +323,12 @@ fn name_is_portable(name: &OsStr) -> bool {
             .is_some_and(|name| !name.chars().any(char::is_control))
 }
 
-/// `name` folded as a filesystem that folds names resolves it, to compare
-/// with `eq_ignore_ascii_case`.
-fn folded(name: &OsStr) -> Cow<'_, [u8]> {
-    match name.to_str() {
-        Some(text) if !text.is_ascii() => {
-            Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
-        }
-        _ => Cow::Borrowed(name.as_encoded_bytes()),
-    }
-}
-
-fn is_any(folded_name: &[u8], names: &[&str]) -> bool {
-    names
-        .iter()
-        .any(|candidate| folded_name.eq_ignore_ascii_case(candidate.as_bytes()))
-}
-
 /// Whether a folder withholds an entry named `folded_name` whatever it is:
 /// `at_top` says the entry is in the folder's own directory.
 fn is_withheld_name(folded_name: &[u8], at_top: bool) -> bool {
     is_any(folded_name, STATE_NAMES)
         || is_any(folded_name, BUILD_CACHE_NAMES)
         || (at_top && is_any(folded_name, TOP_LEVEL_BUILD_CACHE_NAMES))
-}
-
-/// Whether `relative`'s last components are those of `suffix`, compared as
-/// a folding filesystem compares names.
-fn ends_with_components(relative: &Path, suffix: &str) -> bool {
-    let mut names = relative
-        .components()
-        .rev()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        });
-    suffix.rsplit('/').all(|wanted| {
-        names
-            .next()
-            .is_some_and(|name| folded(name).eq_ignore_ascii_case(wanted.as_bytes()))
-    })
-}
-
-fn is_secret_dir(relative: &Path) -> bool {
-    SECRET_SUBPATH_DIRS
-        .iter()
-        .any(|secret| ends_with_components(relative, secret))
 }
 
 fn is_secret_file(folded_name: &[u8], relative: &Path) -> bool {
@@ -457,6 +416,46 @@ mod tests {
             .readable
             .iter()
             .any(|granted| path.starts_with(granted))
+    }
+
+    #[test]
+    fn a_folder_that_is_or_lies_in_a_withheld_directory_is_not_granted_at_all() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            ".aws/credentials",
+            "work/secrets/tool/token.js",
+            "repo/.git/hooks/run.js",
+            "home/.config/gcloud/credentials.db",
+            "plain/index.js",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(
+            [
+                ".aws",
+                "work/secrets/tool",
+                "repo/.git/hooks",
+                "home/.config/gcloud",
+                "plain",
+            ]
+            .into_iter()
+            .map(|dir| folder(&root.join(dir)))
+            .collect(),
+        );
+
+        assert_eq!(reads.readable, vec![root.join("plain")]);
+        for withheld in [
+            ".aws",
+            "work/secrets/tool",
+            "repo/.git/hooks",
+            "home/.config/gcloud",
+        ] {
+            assert!(
+                !readable(&reads, &root.join(withheld).join("x")),
+                "{withheld} is withheld whole: {reads:?}"
+            );
+        }
     }
 
     #[test]
