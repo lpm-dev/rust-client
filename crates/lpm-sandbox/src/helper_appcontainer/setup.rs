@@ -983,6 +983,7 @@ impl GrantTree {
                 handle,
                 identity,
                 directory: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+                link: false,
             },
             path: path.to_path_buf(),
         })
@@ -1004,6 +1005,7 @@ impl GrantTree {
             handle,
             identity,
             directory: true,
+            link: false,
         };
         Ok(Self {
             root: base.below(relative, path)?,
@@ -1491,6 +1493,7 @@ fn open_link_parent(parent: &Path) -> Result<walk::Target, AppContainerError> {
         handle,
         identity,
         directory: true,
+        link: false,
     })
 }
 
@@ -2613,6 +2616,65 @@ mod tests {
             !link_grants(&link, sid.raw(), LINK_ACCESS),
             "removing the tool's access takes it off the link too"
         );
+    }
+
+    /// Makes the link `path` itself one the test process can read but not
+    /// change while it runs `without_privileges`, as
+    /// `lock_directory_for_test` does a directory.
+    fn lock_link_for_test(path: &Path) {
+        let user = current_user_sid().unwrap();
+        let icacls = |args: &[&str]| {
+            let output = std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(args)
+                .arg("/L")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        icacls(&["/inheritance:d"]);
+        icacls(&[
+            "/remove:g",
+            "*S-1-5-32-544",
+            "*S-1-5-18",
+            &format!("*{user}"),
+        ]);
+        icacls(&["/grant", &format!("*{user}:(RX)"), "*S-1-3-4:(RX)"]);
+    }
+
+    #[test]
+    fn a_tool_walk_that_cannot_change_a_link_inside_says_so() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tool");
+        let outside = temporary.path().join("outside");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = root.join("node_modules").join("inner");
+        super::super::tests::make_junction(&link, &outside);
+        let entry = grant_for(
+            &root,
+            Permission::ToolReadExecute,
+            &current_user_sid().unwrap(),
+        )
+        .unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, target) = pin_grant(&entry).unwrap();
+        walk::children(
+            &target,
+            &entry.path,
+            sid.raw(),
+            Some((TOOL_ACCESS, entry.permission.inheritance())),
+        )
+        .unwrap();
+        lock_link_for_test(&link);
+
+        let removed = without_privileges(|| walk::children(&target, &entry.path, sid.raw(), None));
+
+        assert!(
+            matches!(removed, Err(AppContainerError::WriteDacl { .. })),
+            "a removal that leaves the tool's entry on a link mustn't report success: {removed:?}"
+        );
+        assert!(link_grants(&link, sid.raw(), LINK_ACCESS));
     }
 
     #[test]

@@ -20,6 +20,16 @@ pub(super) struct Target {
     pub(super) handle: HandleGuard,
     pub(super) identity: Identity,
     pub(super) directory: bool,
+    /// Whether the entry is a link, opened as the link itself.
+    pub(super) link: bool,
+}
+
+/// What an opened name must be.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Plain,
+    Link,
+    Either,
 }
 
 impl Target {
@@ -47,7 +57,7 @@ impl Target {
         }
         // The object manager uses \??\ for the Win32 extended-path prefix.
         name[1] = b'?' as u16;
-        Self::open_name(ptr::null_mut(), name, path, write, pin, write, false)
+        Self::open_name(ptr::null_mut(), name, path, write, pin, write, Kind::Plain)
     }
 
     /// Opens `relative`, a path of plain names below this directory, by a
@@ -64,7 +74,7 @@ impl Target {
             true,
             false,
             false,
-            false,
+            Kind::Plain,
         )
     }
 
@@ -83,7 +93,7 @@ impl Target {
             true,
             false,
             false,
-            true,
+            Kind::Link,
         )
     }
 
@@ -136,14 +146,13 @@ impl Target {
         }
     }
 
-    /// Opens the entry `name` of this directory; it must be a link when
-    /// `link`, and no link otherwise.
+    /// Opens the entry `name` of this directory, a link as the link itself,
+    /// and says in [`Target::link`] which it is.
     fn child(
         &self,
         name: &OsStr,
         path: &Path,
         single_link: bool,
-        link: bool,
     ) -> Result<Self, AppContainerError> {
         let mut components = Path::new(name).components();
         if !matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -158,13 +167,12 @@ impl Target {
             true,
             true,
             single_link,
-            link,
+            Kind::Either,
         )
     }
 
     /// Opens `name` below `parent` without following a reparse point in
-    /// any component; the entry must be a link when `link`, and no link
-    /// otherwise.
+    /// any component; the entry must be what `kind` says.
     fn open_name(
         parent: HANDLE,
         mut name: Vec<u16>,
@@ -172,7 +180,7 @@ impl Target {
         write: bool,
         pin: bool,
         single_link: bool,
-        link: bool,
+        kind: Kind,
     ) -> Result<Self, AppContainerError> {
         let length = name
             .len()
@@ -241,13 +249,14 @@ impl Target {
         if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
             return Err(last_error("inspect a sandbox setup target"));
         }
-        match (opened_link(raw, info.dwFileAttributes), link) {
-            (true, false) => {
+        let link = opened_link(raw, info.dwFileAttributes);
+        match (link, kind) {
+            (true, Kind::Plain) => {
                 return Err(AppContainerError::ReparsePointRoot {
                     path: path.to_path_buf(),
                 });
             }
-            (false, true) => {
+            (false, Kind::Link) => {
                 return Err(AppContainerError::NotALink {
                     path: path.to_path_buf(),
                 });
@@ -255,7 +264,7 @@ impl Target {
             _ => {}
         }
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        if single_link && !directory && info.nNumberOfLinks > 1 {
+        if single_link && !link && !directory && info.nNumberOfLinks > 1 {
             return Err(failure(format!(
                 "{} has multiple hard links; approve a tool copy without hard links",
                 path.display()
@@ -268,6 +277,7 @@ impl Target {
                 index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
             },
             directory,
+            link,
         })
     }
 }
@@ -409,33 +419,27 @@ pub(super) fn children_saving(
         let child_path = directory.join(&name);
         // A file with names outside the tree is never granted, but removing
         // a grant can't widen access, so a removal passes it.
-        let child = match target.child(&name, &child_path, value.is_some(), false) {
+        let child = match target.child(&name, &child_path, value.is_some()) {
             Ok(child) => child,
-            // A link gets what resolving it takes, on the link itself, and
-            // the walk doesn't follow it. One that changed since it was
-            // listed is passed.
-            Err(AppContainerError::ReparsePointRoot { .. }) => {
-                let Ok(link) = target.child(&name, &child_path, false, true) else {
-                    continue;
-                };
-                match (value, journal.as_deref_mut()) {
-                    (None, Some(journal)) => {
-                        remove_pinned_ace_saving(&link.handle, &child_path, sid, journal)?;
-                    }
-                    (None, None) => update_pinned_ace(&link.handle, &child_path, sid, None)?,
-                    (Some(_), _) => {
-                        update_pinned_ace(&link.handle, &child_path, sid, Some((LINK_ACCESS, 0)))?
-                    }
-                }
-                continue;
-            }
+            // Gone since it was listed: it holds nothing to change.
+            Err(error) if identity::left_the_tree(&error) => continue,
             Err(error) => return Err(error),
         };
-        match (value, journal.as_deref_mut()) {
+        // A link gets what resolving it takes, on the link itself, and the
+        // walk doesn't follow it.
+        let grant = if child.link {
+            value.map(|_| (LINK_ACCESS, 0))
+        } else {
+            value
+        };
+        match (grant, journal.as_deref_mut()) {
             (None, Some(journal)) => {
                 remove_pinned_ace_saving(&child.handle, &child_path, sid, journal)?;
             }
-            _ => update_pinned_ace(&child.handle, &child_path, sid, value)?,
+            _ => update_pinned_ace(&child.handle, &child_path, sid, grant)?,
+        }
+        if child.link {
+            continue;
         }
         if child.directory {
             stack.push(Frame {
