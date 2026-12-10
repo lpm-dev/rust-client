@@ -513,28 +513,43 @@ const REGEX_PATH_BUDGET: usize = 8 * 1024;
 /// whole.
 const FACTORED_DEPTH: usize = 5;
 
-/// `paths`, sorted by bytes, cut into runs whose factored form fits in
-/// [`REGEX_PATH_BUDGET`]; a path longer than that alone makes a run.
+/// `paths`, sorted by bytes, cut into runs whose factored form
+/// ([`push_factored_paths`]) fits in [`REGEX_PATH_BUDGET`]; a path longer
+/// than that alone makes a run. Each run is as long as fits: its end is
+/// found by doubling, then halving, the paths it takes, each try measured
+/// as it would be written ([`factored_len`]), so the work is the total
+/// length of the paths times a logarithm of their count.
 fn regex_path_chunks<'p, 'a>(paths: &'p [&'a str]) -> Vec<&'p [&'a str]> {
+    let fits = |run: &[&str]| run.len() == 1 || factored_len(run) <= REGEX_PATH_BUDGET;
     let mut chunks = Vec::new();
     let mut start = 0;
-    let mut size = 0;
-    for (index, path) in paths.iter().enumerate() {
-        let shared = match index.checked_sub(1) {
-            Some(previous) if previous >= start => shared_prefix_len(paths[previous], path),
-            _ => 0,
-        };
-        let added = path.len() - shared + 2;
-        if index > start && size + added > REGEX_PATH_BUDGET {
-            chunks.push(&paths[start..index]);
-            start = index;
-            size = path.len() + 2;
-        } else {
-            size += added;
+    while start < paths.len() {
+        // `paths[start..fitting]` fits; `paths[start..too_many]` doesn't.
+        let mut fitting = start + 1;
+        let mut too_many = None;
+        let mut step = 1;
+        while fitting < paths.len() {
+            let end = (fitting + step).min(paths.len());
+            if fits(&paths[start..end]) {
+                fitting = end;
+                step *= 2;
+            } else {
+                too_many = Some(end);
+                break;
+            }
         }
-    }
-    if start < paths.len() {
-        chunks.push(&paths[start..]);
+        if let Some(mut too_many) = too_many {
+            while too_many - fitting > 1 {
+                let middle = fitting + (too_many - fitting) / 2;
+                if fits(&paths[start..middle]) {
+                    fitting = middle;
+                } else {
+                    too_many = middle;
+                }
+            }
+        }
+        chunks.push(&paths[start..fitting]);
+        start = fitting;
     }
     chunks
 }
@@ -556,24 +571,42 @@ fn shared_prefix_len(a: &str, b: &str) -> usize {
 /// them and nothing else, a prefix several share spelled once, its groups
 /// nested at most [`FACTORED_DEPTH`] deep.
 fn push_factored_paths(out: &mut String, paths: &[&str]) {
-    push_factored_paths_within(out, paths, FACTORED_DEPTH);
+    push_factored_paths_within(out, paths, 0, FACTORED_DEPTH);
 }
 
-fn push_factored_paths_within(out: &mut String, paths: &[&str], depth: usize) {
-    let Some((first, others)) = paths.split_first() else {
+/// The length [`push_factored_paths`] writes for `paths`.
+fn factored_len(paths: &[&str]) -> usize {
+    factored_len_within(paths, 0, FACTORED_DEPTH)
+}
+
+/// The paths the regex for `paths`, all alike up to `offset`, factors at
+/// this level: the end of the prefix they share past `offset`, whether one
+/// of them ends there, and the others. Of distinct sorted paths at most one
+/// ends there, and it sorts first; the prefix all share is the one the
+/// first and last share.
+fn factoring_step<'p, 'a>(
+    paths: &'p [&'a str],
+    offset: usize,
+) -> Option<(usize, bool, &'p [&'a str])> {
+    let (first, last) = (paths.first()?, paths.last()?);
+    let shared = offset + shared_prefix_len(&first[offset..], &last[offset..]);
+    let ends_here = first.len() == shared;
+    Some((shared, ends_here, &paths[usize::from(ends_here)..]))
+}
+
+/// `rests`, alike up to `shared`, in runs that go on alike past it.
+fn branches<'p, 'a>(
+    rests: &'p [&'a str],
+    shared: usize,
+) -> std::slice::ChunkBy<'p, &'a str, impl FnMut(&&'a str, &&'a str) -> bool> {
+    rests.chunk_by(move |a, b| a[shared..].chars().next() == b[shared..].chars().next())
+}
+
+fn push_factored_paths_within(out: &mut String, paths: &[&str], offset: usize, depth: usize) {
+    let Some((shared, ends_here, rests)) = factoring_step(paths, offset) else {
         return;
     };
-    let shared = others.iter().fold(first.len(), |length, path| {
-        shared_prefix_len(&first[..length], path)
-    });
-    push_regex_escaped_str(out, &first[..shared]);
-    // Of distinct paths at most one ends here, and it sorts first.
-    let ends_here = first.len() == shared;
-    let rests: Vec<&str> = paths
-        .iter()
-        .skip(usize::from(ends_here))
-        .map(|path| &path[shared..])
-        .collect();
+    push_regex_escaped_str(out, &paths[0][offset..shared]);
     if rests.is_empty() {
         return;
     }
@@ -583,20 +616,14 @@ fn push_factored_paths_within(out: &mut String, paths: &[&str], depth: usize) {
             if index > 0 {
                 out.push('|');
             }
-            push_regex_escaped_str(out, rest);
+            push_regex_escaped_str(out, &rest[shared..]);
         }
     } else {
-        let mut start = 0;
-        for index in 1..=rests.len() {
-            let next_branch =
-                index == rests.len() || rests[index].chars().next() != rests[start].chars().next();
-            if next_branch {
-                if start > 0 {
-                    out.push('|');
-                }
-                push_factored_paths_within(out, &rests[start..index], depth - 1);
-                start = index;
+        for (index, branch) in branches(rests, shared).enumerate() {
+            if index > 0 {
+                out.push('|');
             }
+            push_factored_paths_within(out, branch, shared, depth - 1);
         }
     }
     out.push(')');
@@ -605,10 +632,41 @@ fn push_factored_paths_within(out: &mut String, paths: &[&str], depth: usize) {
     }
 }
 
+fn factored_len_within(paths: &[&str], offset: usize, depth: usize) -> usize {
+    let Some((shared, ends_here, rests)) = factoring_step(paths, offset) else {
+        return 0;
+    };
+    let mut length = regex_escaped_len(&paths[0][offset..shared]);
+    if rests.is_empty() {
+        return length;
+    }
+    length += 2 + usize::from(ends_here);
+    if depth <= 1 {
+        length += rests.len() - 1;
+        length += rests
+            .iter()
+            .map(|rest| regex_escaped_len(&rest[shared..]))
+            .sum::<usize>();
+    } else {
+        for (index, branch) in branches(rests, shared).enumerate() {
+            length += usize::from(index > 0) + factored_len_within(branch, shared, depth - 1);
+        }
+    }
+    length
+}
+
 fn push_regex_escaped_str(out: &mut String, text: &str) {
     for character in text.chars() {
         push_regex_escaped(out, character);
     }
+}
+
+fn regex_escaped_len(text: &str) -> usize {
+    text.len()
+        + text
+            .chars()
+            .filter(|character| is_regex_meta(*character))
+            .count()
 }
 
 /// Pushes a `regex` filter for `pattern`. An SBPL string holds at most 1023
@@ -855,13 +913,18 @@ fn regex_escape_literal_path(path: &str) -> String {
 
 #[inline]
 fn push_regex_escaped(out: &mut String, c: char) {
-    if matches!(
-        c,
-        '.' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '*' | '?' | '|' | '^' | '$' | '\\'
-    ) {
+    if is_regex_meta(c) {
         out.push('\\');
     }
     out.push(c);
+}
+
+#[inline]
+fn is_regex_meta(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '*' | '?' | '|' | '^' | '$' | '\\'
+    )
 }
 
 /// Escape a path into a quoted Seatbelt string literal. Handles
@@ -1214,6 +1277,186 @@ mod tests {
         (output.status.code().unwrap_or(-1), output.stdout)
     }
 
+    /// A sandbox reading `folders`, and the directories it lives on.
+    struct FolderSandbox {
+        sandbox: Box<dyn crate::Sandbox>,
+        _project: tempfile::TempDir,
+        _scratch: tempfile::TempDir,
+    }
+
+    fn reading_folders(folders: &[PathBuf]) -> FolderSandbox {
+        let project = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let home = dirs::home_dir().unwrap();
+        let spec = SandboxSpec {
+            package_dir: home.join(".lpm/store/testpkg@0.1.0"),
+            project_dir: project.path().to_path_buf(),
+            package_name: "testpkg".into(),
+            package_version: "0.1.0".into(),
+            store_root: home.join(".lpm/store"),
+            home_dir: home,
+            tmpdir: scratch.path().to_path_buf(),
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: folders
+                .iter()
+                .map(|folder| crate::WorkspaceReadDir {
+                    dir: folder.clone(),
+                    excluded: Vec::new(),
+                })
+                .collect(),
+            extra_write_dirs: Vec::new(),
+        };
+        let sandbox = crate::new_for_platform_with_options(
+            spec,
+            crate::SandboxMode::Enforce,
+            crate::SandboxOptions::default(),
+        )
+        .unwrap();
+        FolderSandbox {
+            sandbox,
+            _project: project,
+            _scratch: scratch,
+        }
+    }
+
+    /// Makes `folders`, gives the last a module and a secret, and checks a
+    /// sandbox reading them all reads the module and not the secret: its
+    /// profile applies.
+    fn assert_the_last_folder_is_read_without_its_secret(folders: &[PathBuf]) {
+        for folder in folders {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let last = folders.last().unwrap();
+        std::fs::write(last.join("index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(last.join(".env"), "SECRET=1\n").unwrap();
+        let reading = reading_folders(folders);
+
+        let (code, stdout) = cat_in(&*reading.sandbox, &last.join("index.js"));
+        assert_eq!(code, 0, "{}", last.display());
+        assert_eq!(stdout, b"module.exports = 1;\n");
+        let (code, stdout) = cat_in(&*reading.sandbox, &last.join(".env"));
+        assert_ne!(code, 0, "{}: its secret stays denied", last.display());
+        assert!(stdout.is_empty());
+    }
+
+    #[test]
+    fn folders_of_hyphenated_names_branching_eight_deep_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let packages = workspace.path().canonicalize().unwrap().join("packages");
+        let mut folders = Vec::new();
+        let mut stem = String::from("app");
+        for _ in 0..8 {
+            folders.push(packages.join(format!("{stem}-a")));
+            stem.push_str("-b");
+            folders.push(packages.join(&stem));
+        }
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    #[test]
+    fn twelve_folders_each_in_a_directory_below_the_last_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut directory = workspace.path().canonicalize().unwrap().join("nested");
+        let mut folders = Vec::new();
+        for _ in 0..12 {
+            folders.push(directory.join("leaf"));
+            directory.push("sub");
+        }
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    #[test]
+    fn sixty_four_folders_named_as_starts_of_one_another_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folders: Vec<PathBuf> = (1..=64)
+            .map(|length| root.join(format!("p{}", "a".repeat(length))))
+            .collect();
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    /// Paths that branch more times than the factoring nests, then share a
+    /// long stem, each spell the stem whole past the last group.
+    fn long_stems_past_the_factoring_depth(root: &str, count: usize) -> Vec<String> {
+        let stem = "long.stem".repeat(22);
+        let shallow = ["a", "ba", "bba"];
+        let deep = ["bbba", "bbbba", "bbbbba", "bbbbbb"];
+        shallow
+            .iter()
+            .map(|branch| format!("{root}/p-{branch}/{stem}/000"))
+            .chain((0..count).map(|index| {
+                let branch = deep[index % deep.len()];
+                format!("{root}/p-{branch}/{stem}/{index:04}")
+            }))
+            .collect()
+    }
+
+    #[test]
+    fn the_measured_length_of_factored_paths_is_the_length_written() {
+        let stems = long_stems_past_the_factoring_depth("/Users/some one/w.s", 40);
+        let chain: Vec<String> = (1..=40)
+            .map(|length| format!("/ws/packages/member-{}", "x".repeat(length)))
+            .collect();
+        let mixed: Vec<String> = [
+            "/ws/ui",
+            "/ws/ui-kit",
+            "/ws/a.b(c)",
+            "/ws/\u{fc}n\u{ef}",
+            "/ws/\u{fc}x",
+            "/other/tree",
+        ]
+        .map(String::from)
+        .to_vec();
+        for names in [stems, chain, mixed] {
+            let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+            paths.sort_unstable();
+            for end in 1..=paths.len() {
+                let mut factored = String::new();
+                push_factored_paths(&mut factored, &paths[..end]);
+                assert_eq!(factored_len(&paths[..end]), factored.len(), "{factored}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_run_of_workspace_rules_fits_the_budget_as_it_is_written() {
+        let names = long_stems_past_the_factoring_depth("/Users/someone/work/ws", 1_000);
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+
+        let chunks = regex_path_chunks(&paths);
+
+        assert_eq!(chunks.concat(), paths);
+        for chunk in &chunks {
+            let mut factored = String::new();
+            push_factored_paths(&mut factored, chunk);
+            assert!(
+                chunk.len() == 1 || factored.len() <= REGEX_PATH_BUDGET,
+                "a run of {} paths writes {} bytes",
+                chunk.len(),
+                factored.len()
+            );
+        }
+    }
+
+    #[test]
+    fn long_stems_past_the_factoring_depth_make_a_profile_that_applies_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folders: Vec<PathBuf> =
+            long_stems_past_the_factoring_depth(root.to_str().unwrap(), 300)
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
     /// A workspace whose folders a script reads by the thousand gets a
     /// profile of several rules that the system applies: the folders at the
     /// ends of each rule, and the first and last, are read and their
@@ -1297,7 +1540,9 @@ mod tests {
     #[test]
     fn workspace_rules_are_cut_into_runs_the_kernel_takes_covering_every_path() {
         let names: Vec<String> = (0..3_000)
-            .map(|index| format!("/Users/someone/work/monorepo/packages/member-{index:05}"))
+            .map(|index| {
+                format!("/Users/someone/work/monorepo/packages/{index:05}-member-with-a-long-name")
+            })
             .collect();
         let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
         paths.sort_unstable();
@@ -1309,11 +1554,7 @@ mod tests {
         for chunk in &chunks {
             let mut factored = String::new();
             push_factored_paths(&mut factored, chunk);
-            assert!(
-                factored.len() <= 2 * REGEX_PATH_BUDGET,
-                "{}",
-                factored.len()
-            );
+            assert!(factored.len() <= REGEX_PATH_BUDGET, "{}", factored.len());
         }
         let long = "/l".repeat(REGEX_PATH_BUDGET);
         assert_eq!(
