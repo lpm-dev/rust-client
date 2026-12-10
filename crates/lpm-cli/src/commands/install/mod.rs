@@ -55,6 +55,7 @@ mod skills;
 pub(crate) mod socket_firewall;
 pub(crate) use skills::{FetchedPackageSkills, fetch_published_skills};
 mod source_resolution;
+pub(crate) use source_resolution::{LinkFolder, link_target};
 mod state;
 mod strict_deps;
 mod swift;

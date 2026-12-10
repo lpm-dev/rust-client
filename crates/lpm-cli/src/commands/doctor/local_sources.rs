@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::commands::install::{LinkFolder, link_target};
 use crate::doctor_catalog;
 
 use super::check::Check;
@@ -17,8 +18,8 @@ use super::check::Check;
 /// - **Warn** instead for a missing `link:` folder, which the virtual
 ///   store links before it exists (a **Fail** under store v1).
 /// - **Fail** for `file:` directory targets without `package.json`.
-/// - **Fail** for `link:` targets that resolve to a regular file
-///   (link: requires a directory).
+/// - **Fail** for `link:` targets that resolve to a regular file, or
+///   whose path goes through one (link: requires a directory).
 /// - **Fail** for exotic file types (devices, sockets) — same as
 ///   the manifest-boundary error in `pre_resolve_non_registry_deps`.
 ///
@@ -110,38 +111,62 @@ fn check_local_source_paths_for_store(
                         ),
                     ));
                 }
-                Err(e) if expected_dir && e.kind() == std::io::ErrorKind::NotFound => {
-                    if virtual_store {
-                        checks.push(Check::warn(
+                // Judged as install judges a `link:` it can't stat: a folder
+                // yet to come, or a path through a file, which Unix reports as
+                // not a directory and Windows as not found.
+                Err(error)
+                    if expected_dir
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                {
+                    checks.push(match link_target(&abs) {
+                        Ok(LinkFolder::Folder(_)) => Check::pass(
+                            &doctor_catalog::LOCAL_SOURCE_DIR_OK,
+                            &format!("`{name}`: {kind_label}{path_str} (directory)"),
+                        ),
+                        Ok(LinkFolder::Missing(_)) if virtual_store => Check::warn(
                             &doctor_catalog::LOCAL_SOURCE_LINK_MISSING,
                             &format!(
                                 "`{name}`: {kind_label}{path_str} does not exist yet; install \
                                  links it anyway and it resolves once the folder is there",
                             ),
-                        ));
-                    } else {
-                        checks.push(Check::fail(
+                        ),
+                        Ok(LinkFolder::Missing(_)) => Check::fail(
                             &doctor_catalog::LOCAL_SOURCE_LINK_MISSING,
                             &format!(
                                 "`{name}`: {kind_label}{path_str} does not exist; store v1 \
                                  can't link a missing folder — install will error",
                             ),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    checks.push(Check::fail(
-                        &doctor_catalog::LOCAL_SOURCE_UNREADABLE,
-                        &format!(
-                            "`{name}`: {kind_label}{path_str} is unreadable: {e}. Check the \
-                             path in package.json",
                         ),
-                    ));
+                        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                            Check::fail(
+                                &doctor_catalog::LOCAL_SOURCE_LINK_TO_FILE,
+                                &format!(
+                                    "`{name}`: {kind_label}{path_str} goes through a regular \
+                                     file, so no folder can be there; link: requires a \
+                                     directory — install will error",
+                                ),
+                            )
+                        }
+                        Err(error) => unreadable(name, kind_label, path_str, &error),
+                    });
                 }
+                Err(error) => checks.push(unreadable(name, kind_label, path_str, &error)),
             }
         }
     }
     checks
+}
+
+fn unreadable(name: &str, kind_label: &str, path_str: &str, error: &std::io::Error) -> Check {
+    Check::fail(
+        &doctor_catalog::LOCAL_SOURCE_UNREADABLE,
+        &format!(
+            "`{name}`: {kind_label}{path_str} is unreadable: {error}. Check the path in package.json"
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -292,6 +317,36 @@ mod tests {
             ],
             "store v1 links a folder's files, so it needs the folder"
         );
+    }
+
+    #[test]
+    fn a_link_through_a_regular_file_fails_as_a_link_to_a_file_under_every_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plain.txt"), b"a file").unwrap();
+        write_pkg_json(
+            dir.path(),
+            r#"{"name":"app","dependencies":{"bad":"link:./plain.txt/inside"}}"#,
+        );
+        let package = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+
+        for virtual_store in [true, false] {
+            let checks =
+                super::check_local_source_paths_for_store(dir.path(), &package, virtual_store);
+            assert_eq!(checks.len(), 1, "virtual store {virtual_store}");
+            let check = &checks[0];
+            assert_eq!(
+                (check.code(), check.severity),
+                ("local_source_link_to_file", Severity::Fail),
+                "virtual store {virtual_store}: {}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains("through a regular file")
+                    && check.detail.contains("link: requires a directory"),
+                "{}",
+                check.detail
+            );
+        }
     }
 
     #[test]

@@ -439,7 +439,7 @@ pub(super) fn local_folder_manifest_matches(
 }
 
 /// What a `link:` dependency's path names.
-pub(super) enum LinkFolder {
+pub(crate) enum LinkFolder {
     /// An existing folder, canonical.
     Folder(PathBuf),
     /// Nothing yet: where the folder will be (see [`link_folder_path`]).
@@ -466,7 +466,7 @@ impl LinkFolder {
 /// The [`LinkFolder`] of the `link:` path `path`: an error for an existing
 /// path that isn't a folder, or one that can't be read (a path through a
 /// file, a symlink loop).
-pub(super) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
+pub(crate) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => path.canonicalize().map(LinkFolder::Folder),
         Ok(metadata) if metadata.is_file() => Err(std::io::Error::new(

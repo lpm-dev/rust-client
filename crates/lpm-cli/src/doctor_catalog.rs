@@ -894,7 +894,7 @@ pub static LOCAL_SOURCE_LINK_TO_FILE: CheckEntry = CheckEntry {
     category: Category::ProjectState,
     tier: Tier::Fast,
     description: "A `link:` dependency points at a regular file rather than a directory.",
-    when_fires: "`link:` resolved to a non-directory target.",
+    when_fires: "`link:` resolved to a non-directory target, or to a path through a regular file.",
     remediation: "`link:` must reference a project directory; switch to `file:` for tarballs.",
     possible_severities: &[Severity::Fail],
     auto_fix: None,

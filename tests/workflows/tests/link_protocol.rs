@@ -1298,6 +1298,48 @@ async fn a_direct_link_to_or_through_a_regular_file_needs_a_directory_in_every_s
 }
 
 #[tokio::test]
+async fn doctor_reports_a_link_through_a_regular_file_as_the_link_to_a_file_install_refuses() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        let project = TempProject::empty(r#"{ "name": "root", "version": "1.0.0" }"#);
+        project.write_file("plain.txt", "not a folder\n");
+        project.write_file(
+            "app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "bad": "link:../plain.txt/inside" } }"#,
+        );
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("app"))
+            .args(["doctor", "--json"])
+            .output()
+            .expect("run doctor");
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "{store_version}: doctor --json is no JSON ({error})\nstdout: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
+        let local_sources = json["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .filter(|check| {
+                check["code"]
+                    .as_str()
+                    .is_some_and(|code| code.starts_with("local_source_"))
+            })
+            .map(|check| check["code"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            local_sources,
+            ["local_source_link_to_file"],
+            "{store_version}: {json:#}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_nested_link_to_a_regular_file_fails_the_install_before_writing_a_lockfile() {
     let mock = MockRegistry::start().await;
     for store_version in ["v1", "v2", "v3"] {
