@@ -474,10 +474,29 @@ pub(super) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
             "not a directory",
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(LinkFolder::Missing(link_folder_path(path)))
+            missing_link_folder(link_folder_path(path))
         }
         Err(error) => Err(error),
     }
+}
+
+/// The [`LinkFolder`] of a `link:` path the file system doesn't find, at
+/// `folder` (see [`link_folder_path`]): a folder yet to come, unless the
+/// deepest part of it that exists is a file, which Windows reports as a
+/// path not found and no folder can ever be below.
+pub(super) fn missing_link_folder(folder: PathBuf) -> std::io::Result<LinkFolder> {
+    let through_a_file = folder
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| std::fs::metadata(ancestor).ok())
+        .is_some_and(|metadata| !metadata.is_dir());
+    if through_a_file {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "a path through a file",
+        ));
+    }
+    Ok(LinkFolder::Missing(folder))
 }
 
 /// Whether the `link:` path `path` still names what `package` records of

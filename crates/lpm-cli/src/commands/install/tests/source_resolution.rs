@@ -2895,6 +2895,31 @@ async fn a_copied_folders_link_to_a_regular_file_or_through_one_fails_the_walk()
 }
 
 #[test]
+fn a_link_path_through_a_regular_file_is_no_folder_to_come() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    std::fs::write(root.join("plain.txt"), b"not a folder").unwrap();
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+
+    for through_a_file in [root.join("plain.txt/inside"), root.join("plain.txt/a/b")] {
+        let error = super::super::source_resolution::missing_link_folder(through_a_file.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{} is no folder to come", through_a_file.display()));
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    }
+    for to_come in [root.join("dir/later"), root.join("later/deeper")] {
+        assert!(
+            matches!(
+                super::super::source_resolution::missing_link_folder(to_come.clone()),
+                Ok(super::super::source_resolution::LinkFolder::Missing(ref folder)) if *folder == to_come
+            ),
+            "{} is a folder to come",
+            to_come.display()
+        );
+    }
+}
+
+#[test]
 fn a_copy_without_the_edge_to_a_member_its_manifest_names_is_found() {
     let (project_dir, lib, mut copied) = copied_folder_reaching_a_member("workspace:*");
     let packages = vec![copied.clone()];

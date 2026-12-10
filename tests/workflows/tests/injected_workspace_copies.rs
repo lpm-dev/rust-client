@@ -1836,7 +1836,9 @@ async fn an_injected_member_a_copied_folder_reaches_too_installs_all_its_own_dep
             assert_eq!(through_copy, "leaf+dep", "{context}: {seen}");
             assert_eq!(same, true, "{context}: one copy serves both: {seen}");
             assert!(
-                !Path::new(place.as_str().unwrap()).starts_with(member_dir(&project, "core")),
+                !std::fs::canonicalize(place.as_str().unwrap())
+                    .unwrap()
+                    .starts_with(member_dir(&project, "core")),
                 "{context}: core is a copy: {seen}"
             );
         }

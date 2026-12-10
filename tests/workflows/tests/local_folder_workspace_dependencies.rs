@@ -236,7 +236,8 @@ async fn a_member_reached_through_a_copy_is_the_instance_the_project_links() {
 const LIB_SAYING_WHERE: &str =
     "module.exports = { where: __dirname, toString() { return 'lib'; } };\n";
 
-/// Whether app and the folder it copies load one lib, and where it lives.
+/// Whether app and the folder it copies load one lib, and where it lives,
+/// canonical, as the test's own paths are named.
 fn lib_seen_from_app_and_copy(project: &TempProject) -> (bool, std::path::PathBuf) {
     let seen = node_eval(
         project,
@@ -246,7 +247,7 @@ fn lib_seen_from_app_and_copy(project: &TempProject) -> (bool, std::path::PathBu
     );
     let (same, from_app, from_copy): (bool, String, String) = serde_json::from_str(&seen).unwrap();
     assert_eq!(from_app, from_copy, "{seen}");
-    (same, std::path::PathBuf::from(from_app))
+    (same, std::fs::canonicalize(from_app).unwrap())
 }
 
 /// A workspace whose app declares the folder `packages/app/copied` in

@@ -1385,7 +1385,8 @@ async fn store_v1_refuses_to_replay_a_link_whose_folder_is_gone() {
                 let output = install(&project, &mock, "", "v1", args);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(
-                    !output.status.success() && stderr.contains("vendor/tool"),
+                    !output.status.success()
+                        && (stderr.contains("vendor/tool") || stderr.contains(r"vendor\tool")),
                     "{context}, {attempt}: store v1 needs the folder's files\nstderr: {stderr}"
                 );
             }
