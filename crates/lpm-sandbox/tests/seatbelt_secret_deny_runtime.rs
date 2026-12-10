@@ -867,3 +867,42 @@ fn seatbelt_reads_a_thousand_sibling_workspace_folders_at_runtime() {
     assert_ne!(code, 0, "the folder's secret stays denied");
     assert!(stdout.is_empty());
 }
+
+/// Folders named as starts of one another's names (`member-x`,
+/// `member-xx`, …) get a profile the system applies.
+#[test]
+fn seatbelt_reads_folders_named_as_starts_of_each_others_names_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let folders: Vec<_> = (1..=32)
+        .map(|length| {
+            workspace
+                .path()
+                .join(format!("member-{}", "x".repeat(length)))
+        })
+        .collect();
+    for folder in &folders {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let last = folders.last().unwrap();
+    std::fs::write(last.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(last.join(".env"), "SECRET=1\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            folders
+                .iter()
+                .map(|folder| workspace_folder(folder, &[]))
+                .collect(),
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &last.join("index.js"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"module.exports = 1;\n");
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &last.join(".env"));
+    assert_ne!(code, 0, "the folder's secret stays denied");
+    assert!(stdout.is_empty());
+}

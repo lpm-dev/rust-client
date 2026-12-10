@@ -498,14 +498,22 @@ fn spelled_path(path: &Path) -> Option<&str> {
         .filter(|text| scheme_quote_strict(text, "workspace path").is_ok())
 }
 
-/// About how many bytes of paths, in their shared-prefix form, one regex of
-/// the workspace rules holds. The kernel refuses a single regex a few times
-/// larger, and a profile of regexes about this size holds the most folders
-/// before it is too large to apply: some 8,500 of a monorepo's usual names,
-/// or 1,200 long paths that share nothing.
+/// About how many bytes of paths, in their factored form
+/// ([`push_factored_paths`]), one regex of the workspace rules holds. The
+/// kernel refuses a single regex a few times larger, and a profile of
+/// regexes about this size holds the most folders before it is too large to
+/// apply: some 8,500 of a monorepo's usual names, or 1,200 long paths that
+/// share nothing.
 const REGEX_PATH_BUDGET: usize = 8 * 1024;
 
-/// `paths`, sorted by bytes, cut into runs whose shared-prefix form fits in
+/// How deep [`push_factored_paths`] nests its groups. The kernel's regex
+/// compiler crashes once alternatives nest about ten groups deep, as
+/// factoring names that start one another (`member-x`, `member-xx`, …)
+/// would make them; below this depth the rest of each name is spelled
+/// whole.
+const FACTORED_DEPTH: usize = 5;
+
+/// `paths`, sorted by bytes, cut into runs whose factored form fits in
 /// [`REGEX_PATH_BUDGET`]; a path longer than that alone makes a run.
 fn regex_path_chunks<'p, 'a>(paths: &'p [&'a str]) -> Vec<&'p [&'a str]> {
     let mut chunks = Vec::new();
@@ -545,17 +553,20 @@ fn shared_prefix_len(a: &str, b: &str) -> usize {
 }
 
 /// `paths`, sorted by bytes and distinct, as a regex that matches each of
-/// them and nothing else, a prefix several share spelled once.
+/// them and nothing else, a prefix several share spelled once, its groups
+/// nested at most [`FACTORED_DEPTH`] deep.
 fn push_factored_paths(out: &mut String, paths: &[&str]) {
+    push_factored_paths_within(out, paths, FACTORED_DEPTH);
+}
+
+fn push_factored_paths_within(out: &mut String, paths: &[&str], depth: usize) {
     let Some((first, others)) = paths.split_first() else {
         return;
     };
     let shared = others.iter().fold(first.len(), |length, path| {
         shared_prefix_len(&first[..length], path)
     });
-    for character in first[..shared].chars() {
-        push_regex_escaped(out, character);
-    }
+    push_regex_escaped_str(out, &first[..shared]);
     // Of distinct paths at most one ends here, and it sorts first.
     let ends_here = first.len() == shared;
     let rests: Vec<&str> = paths
@@ -567,21 +578,36 @@ fn push_factored_paths(out: &mut String, paths: &[&str]) {
         return;
     }
     out.push('(');
-    let mut start = 0;
-    for index in 1..=rests.len() {
-        let next_branch =
-            index == rests.len() || rests[index].chars().next() != rests[start].chars().next();
-        if next_branch {
-            if start > 0 {
+    if depth <= 1 {
+        for (index, rest) in rests.iter().enumerate() {
+            if index > 0 {
                 out.push('|');
             }
-            push_factored_paths(out, &rests[start..index]);
-            start = index;
+            push_regex_escaped_str(out, rest);
+        }
+    } else {
+        let mut start = 0;
+        for index in 1..=rests.len() {
+            let next_branch =
+                index == rests.len() || rests[index].chars().next() != rests[start].chars().next();
+            if next_branch {
+                if start > 0 {
+                    out.push('|');
+                }
+                push_factored_paths_within(out, &rests[start..index], depth - 1);
+                start = index;
+            }
         }
     }
     out.push(')');
     if ends_here {
         out.push('?');
+    }
+}
+
+fn push_regex_escaped_str(out: &mut String, text: &str) {
+    for character in text.chars() {
+        push_regex_escaped(out, character);
     }
 }
 
@@ -1129,6 +1155,49 @@ mod tests {
             assert!(!matcher.is_match(other), "{other} in {factored}");
         }
         assert!(factored.starts_with("^(/(other/tree|ws/("), "{factored}");
+    }
+
+    /// The kernel's regex compiler crashes once groups nest about ten deep,
+    /// as factoring names that start one another would make them.
+    #[test]
+    fn factored_paths_nest_no_deeper_than_the_kernel_compiles() {
+        let names: Vec<String> = (1..=32)
+            .map(|length| format!("/ws/packages/member-{}", "x".repeat(length)))
+            .chain([
+                "/ws/apps/web".to_owned(),
+                "/ws/apps/web-admin/inner".to_owned(),
+            ])
+            .collect();
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        let mut factored = String::new();
+
+        push_factored_paths(&mut factored, &paths);
+
+        let deepest = factored
+            .chars()
+            .scan(0_usize, |depth, character| {
+                match character {
+                    '(' => *depth += 1,
+                    ')' => *depth -= 1,
+                    _ => {}
+                }
+                Some(*depth)
+            })
+            .max();
+        assert_eq!(deepest, Some(FACTORED_DEPTH), "{factored}");
+        let matcher = regex::Regex::new(&format!("^({factored})(/.*)?$")).unwrap();
+        for path in &paths {
+            assert!(matcher.is_match(path), "{path} in {factored}");
+        }
+        for other in [
+            "/ws/packages/member-",
+            "/ws/packages/member-y",
+            &format!("/ws/packages/member-{}", "x".repeat(33)),
+            "/ws/apps/web-admin",
+        ] {
+            assert!(!matcher.is_match(other), "{other} in {factored}");
+        }
     }
 
     #[test]
