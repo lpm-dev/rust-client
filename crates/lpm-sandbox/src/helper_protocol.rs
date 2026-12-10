@@ -40,8 +40,8 @@ use std::path::PathBuf;
 /// Bumping this constant requires coordinated work on both the
 /// parent serializer ([`crate`]-side `AppContainerSandbox::spawn`)
 /// and the helper-side parser; during development the only
-/// valid value is `3`.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// valid value is `4` (`--readable-dirs-file` arrived in 4).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The only argument with which `lpm-sandbox-helper.exe` prints
 /// [`HELPER_RELEASE`] and exits. A helper from before it knew this flag
@@ -172,6 +172,11 @@ pub struct HelperArgs {
     /// couldn't be constructed correctly. Surface the error
     /// instead of silently downgrading containment.
     pub readable_dirs: Vec<PathBuf>,
+    /// The file `--readable-dirs-file` named, whose paths are in
+    /// [`readable_dirs`](Self::readable_dirs): the helper removes it once
+    /// read. The parent writes it for path lists too long for a command
+    /// line, such as a workspace folder granted entry by entry.
+    pub readable_dirs_file: Option<PathBuf>,
     /// Directories to grant Read+Execute on with **best-effort**
     /// semantics: a root-level grant failure is logged at WARN but
     /// the spawn proceeds. Used for PATH-derived tool dirs (e.g.
@@ -330,6 +335,16 @@ pub enum ParseError {
         /// The path it was given.
         value: String,
     },
+    /// The file of paths a flag named can't be read.
+    #[error("helper flag `{flag}` names {file}, which can't be read: {reason}")]
+    UnreadablePathList {
+        /// The flag.
+        flag: String,
+        /// The file it named.
+        file: String,
+        /// Why it can't be read.
+        reason: String,
+    },
 }
 
 /// Parse `argv[1..]` into a [`HelperArgs`].
@@ -354,6 +369,7 @@ pub enum ParseError {
 /// | `--take-back-run` | (flag) | optional cleanup run: no stdio flags, `--` or program |
 /// | `--sweep-record` | absolute path | optional, once |
 /// | `--readable-dir` | absolute path | zero+ (strict — root-grant failure is fatal) |
+/// | `--readable-dirs-file` | absolute path of a file of absolute paths, one per line, each read like `--readable-dir` | optional, once |
 /// | `--readable-dir-best-effort` | absolute path | zero+ (root-grant failure logs WARN + continues) |
 /// | `--writable-dir` | absolute path | zero+ |
 /// | `--secret-read-deny` | absolute path | zero+ |
@@ -386,6 +402,7 @@ where
     let mut job: Option<String> = None;
     let mut sweep_record: Option<PathBuf> = None;
     let mut readable_dirs: Vec<PathBuf> = Vec::new();
+    let mut readable_dirs_file: Option<PathBuf> = None;
     let mut best_effort_readable_dirs: Vec<PathBuf> = Vec::new();
     let mut writable_dirs: Vec<PathBuf> = Vec::new();
     let mut secret_read_denied_paths: Vec<PathBuf> = Vec::new();
@@ -480,6 +497,11 @@ where
             }
             "--readable-dir" => {
                 readable_dirs.push(absolute_value(&mut it, "--readable-dir")?);
+            }
+            "--readable-dirs-file" => {
+                let file = absolute_value(&mut it, "--readable-dirs-file")?;
+                readable_dirs.extend(read_path_list(&file, "--readable-dirs-file")?);
+                readable_dirs_file = Some(file);
             }
             "--readable-dir-best-effort" => {
                 best_effort_readable_dirs
@@ -604,6 +626,7 @@ where
         job,
         sweep_record,
         readable_dirs,
+        readable_dirs_file,
         best_effort_readable_dirs,
         writable_dirs,
         secret_read_denied_paths,
@@ -617,6 +640,30 @@ where
         program,
         program_args,
     })
+}
+
+/// The paths, one per line, in the file `flag` named; each must be
+/// absolute, as `--readable-dir`'s value must.
+fn read_path_list(file: &std::path::Path, flag: &str) -> Result<Vec<PathBuf>, ParseError> {
+    let text = std::fs::read_to_string(file).map_err(|error| ParseError::UnreadablePathList {
+        flag: flag.to_string(),
+        file: file.display().to_string(),
+        reason: error.to_string(),
+    })?;
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let path = OsString::from(line);
+            if is_windows_absolute(&path) {
+                Ok(PathBuf::from(path))
+            } else {
+                Err(ParseError::NotAbsolute {
+                    flag: flag.to_string(),
+                    value: line.to_string(),
+                })
+            }
+        })
+        .collect()
 }
 
 fn next_value<I>(it: &mut I, flag: &str) -> Result<OsString, ParseError>
@@ -711,6 +758,14 @@ pub fn split_env_entry(entry: &std::ffi::OsStr) -> Option<(OsString, OsString)> 
 mod tests {
     use super::*;
 
+    /// [`PROTOCOL_VERSION`] as an argv value.
+    const VERSION: &str = "4";
+
+    #[test]
+    fn the_tests_send_the_current_protocol_version() {
+        assert_eq!(VERSION, PROTOCOL_VERSION.to_string());
+    }
+
     fn make_argv(parts: &[&str]) -> Vec<OsString> {
         parts.iter().map(|s| OsString::from(*s)).collect()
     }
@@ -718,7 +773,7 @@ mod tests {
     fn minimal_required_flags() -> Vec<&'static str> {
         vec![
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild",
             "--stdio-stdin",
@@ -736,7 +791,7 @@ mod tests {
     fn parse_argv_accepts_a_revoke_only_run_without_stdio_or_program() {
         let parsed = parse_argv(make_argv(&[
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--grant-record",
@@ -756,7 +811,7 @@ mod tests {
     fn parse_argv_refuses_a_revoke_only_run_without_a_record_or_with_a_program() {
         let base = [
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--revoke-only",
@@ -782,7 +837,7 @@ mod tests {
     fn parse_argv_accepts_a_take_back_run_as_it_does_a_revoke_only_one() {
         let base = [
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--take-back-run",
@@ -823,7 +878,7 @@ mod tests {
     fn parse_argv_takes_a_job_for_a_run_and_for_a_take_back_of_one() {
         let identity = [
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--grant-record",
@@ -862,7 +917,7 @@ mod tests {
 
     const IDENTITY: [&str; 6] = [
         "--protocol-version",
-        "3",
+        VERSION,
         "--appcontainer-name",
         "LpmSandboxLifecycleChild-0123",
         "--grant-record",
@@ -1286,7 +1341,7 @@ mod tests {
         // Drop --stdio-stderr + its value; keep stdin + stdout.
         let parts: Vec<&str> = vec![
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild",
             "--stdio-stdin",
@@ -1304,7 +1359,7 @@ mod tests {
     fn parse_argv_requires_appcontainer_name() {
         let parts: Vec<&str> = vec![
             "--protocol-version",
-            "3",
+            VERSION,
             "--stdio-stdin",
             "null",
             "--stdio-stdout",
@@ -1347,5 +1402,38 @@ mod tests {
         for mode in [StdioMode::Inherit, StdioMode::Null, StdioMode::Piped] {
             assert_eq!(StdioMode::parse(mode.as_str()), Some(mode));
         }
+    }
+
+    #[test]
+    fn a_readable_dirs_file_adds_its_paths_to_the_readable_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("reads.txt");
+        std::fs::write(
+            &list,
+            "C:\\ws\\packages\\helper\\index.js\nC:\\ws\\packages\\helper\\src\n",
+        )
+        .unwrap();
+
+        let parsed = read_path_list(&list, "--readable-dirs-file").unwrap();
+
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("C:\\ws\\packages\\helper\\index.js"),
+                PathBuf::from("C:\\ws\\packages\\helper\\src"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_readable_dirs_file_with_a_relative_path_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("reads.txt");
+        std::fs::write(&list, "packages\\helper\n").unwrap();
+
+        assert!(matches!(
+            read_path_list(&list, "--readable-dirs-file"),
+            Err(ParseError::NotAbsolute { .. })
+        ));
     }
 }

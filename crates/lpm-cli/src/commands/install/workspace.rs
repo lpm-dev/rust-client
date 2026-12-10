@@ -299,8 +299,8 @@ pub(super) fn project_linked_member_dirs(project_dir: &Path) -> Arc<HashSet<Path
         return Arc::clone(&NO_LINKED_MEMBER_DIRS);
     };
     crate::workspace_discovery_cache::linked_member_dirs(&workspace, || {
-        all_workspace_members(Some(&workspace))
-            .map(|members| linked_member_dirs(&members, &HashSet::new()))
+        workspace_member_index(Some(&workspace))
+            .map(|members| linked_member_dirs(members.members(), &HashSet::new()))
             .unwrap_or_default()
     })
 }
@@ -1663,13 +1663,88 @@ pub(super) struct RecursiveTarget {
     /// Set by a target whose install record is withheld (see
     /// [`WithheldInstallRecord`]).
     install_records_withheld: Arc<std::sync::atomic::AtomicBool>,
+    /// Where the target's install leaves its member bin shims for the
+    /// recursive install to put in place later.
+    member_bins: Option<DeferredMemberBins>,
 }
 
 impl RecursiveTarget {
     pub(super) fn new(install_records_withheld: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             install_records_withheld,
+            member_bins: None,
         }
+    }
+
+    /// The target leaves its member bin shims to `member_bins`.
+    pub(super) fn deferring_member_bins(mut self, member_bins: DeferredMemberBins) -> Self {
+        self.member_bins = Some(member_bins);
+        self
+    }
+}
+
+/// The member bin shims a project's install leaves for later, when the
+/// members it links may still be building their bins: the members its last
+/// linking pass linked.
+#[derive(Clone)]
+pub(super) struct DeferredMemberBins {
+    project_dir: PathBuf,
+    linked: Arc<std::sync::Mutex<Option<Vec<MemberBinFolder>>>>,
+}
+
+/// A linked member's link name and the folder its bins come from.
+struct MemberBinFolder {
+    link_name: String,
+    folder: PathBuf,
+}
+
+impl DeferredMemberBins {
+    pub(super) fn new(project_dir: &Path) -> Self {
+        Self {
+            project_dir: project_dir.to_path_buf(),
+            linked: Arc::default(),
+        }
+    }
+
+    /// Keep `linked` for later, when this is the project's install.
+    fn keep(&self, project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> bool {
+        if !lpm_workspace::is_same_directory(&self.project_dir, project_dir) {
+            return false;
+        }
+        *self
+            .linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+            linked
+                .iter()
+                .map(|member| MemberBinFolder {
+                    link_name: member.link_name.clone(),
+                    folder: member.source_dir.clone(),
+                })
+                .collect(),
+        );
+        true
+    }
+
+    /// Put in place the shims the project's install left, if it linked
+    /// members.
+    pub(super) fn link(&self) -> Result<(), LpmError> {
+        let Some(linked) = self
+            .linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(());
+        };
+        let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
+            .iter()
+            .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
+                link_name: &member.link_name,
+                folder: &member.folder,
+            })
+            .collect();
+        link_member_bin_sources(&self.project_dir, &sources)
     }
 }
 
@@ -1955,8 +2030,15 @@ pub(super) fn link_workspace_members(
 }
 
 /// Put the `.bin` shims of the members `linked` in place, and take away
-/// those of members the project no longer links.
+/// those of members the project no longer links; or leave them to the
+/// recursive install, when it defers them (see [`DeferredMemberBins`]).
 fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Result<(), LpmError> {
+    if recursive_target()
+        .and_then(|target| target.member_bins)
+        .is_some_and(|deferred| deferred.keep(project_dir, linked))
+    {
+        return Ok(());
+    }
     let sources: Vec<lpm_linker::v2::WorkspaceMemberBinSource<'_>> = linked
         .iter()
         .map(|member| lpm_linker::v2::WorkspaceMemberBinSource {
@@ -1964,7 +2046,14 @@ fn link_member_bins(project_dir: &Path, linked: &[&WorkspaceMemberLink]) -> Resu
             folder: &member.source_dir,
         })
         .collect();
-    lpm_linker::v2::link_workspace_member_bins(project_dir, &sources)
+    link_member_bin_sources(project_dir, &sources)
+}
+
+fn link_member_bin_sources(
+    project_dir: &Path,
+    sources: &[lpm_linker::v2::WorkspaceMemberBinSource<'_>],
+) -> Result<(), LpmError> {
+    lpm_linker::v2::link_workspace_member_bins(project_dir, sources)
         .map(drop)
         .map_err(|error| {
             LpmError::Workspace(format!("failed to link workspace member bins: {error}"))

@@ -258,11 +258,13 @@ pub struct SandboxSpec {
     /// members, or the root), which hold the user's files rather than store
     /// content. The script reads each folder's own files only: not the
     /// secret catalog's files and directories at any depth (`.env`,
-    /// `.npmrc`, `.ssh`, `*.pem`, …) unless
+    /// `.npmrc`, `.ssh`, `*.pem`, …, without regard to case) unless
     /// [`secret_read_allow`](Self::secret_read_allow) names them, not any
-    /// `.git`, and not the projects nested in it that a folder's
-    /// [`excluded`](WorkspaceReadDir::excluded) names, whatever
-    /// [`read_project_full`](Self::read_project_full) says.
+    /// `.git` or project state, not build caches, and not the projects
+    /// nested in it that a folder's [`excluded`](WorkspaceReadDir::excluded)
+    /// names. A folder inside a project the user approved reading in full
+    /// ([`read_project_full`](Self::read_project_full)) is part of that
+    /// project, and that approval covers it.
     pub workspace_read_dirs: Vec<WorkspaceReadDir>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,
@@ -270,7 +272,7 @@ pub struct SandboxSpec {
 
 /// A workspace folder a lifecycle script reads (see
 /// [`SandboxSpec::workspace_read_dirs`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceReadDir {
     /// The folder, absolute.
     pub dir: PathBuf,
@@ -1355,8 +1357,16 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             return Err(SandboxError::InvalidSpec { reason });
         }
     }
+    let canonical_home = std::fs::canonicalize(&spec.home_dir).ok();
     for folder in &spec.workspace_read_dirs {
-        if spec.home_dir.starts_with(&folder.dir) {
+        let canonical_folder = std::fs::canonicalize(&folder.dir).ok();
+        let homes = std::iter::once(&spec.home_dir).chain(canonical_home.as_ref());
+        let holds_home = homes.into_iter().any(|home| {
+            std::iter::once(&folder.dir)
+                .chain(canonical_folder.as_ref())
+                .any(|dir| home.starts_with(dir))
+        });
+        if holds_home {
             return Err(SandboxError::InvalidSpec {
                 reason: format!(
                     "workspace folder {} holds the home directory; a lifecycle script can't be given it",

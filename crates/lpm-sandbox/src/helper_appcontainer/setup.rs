@@ -1373,21 +1373,31 @@ pub(super) fn prepare<'a>(
         temporary: Vec::new(),
         invocation,
     };
-    let roots: Vec<PathBuf> = args
+    // A granted file needs its directories stat-able as much as a granted
+    // directory does: a workspace folder granted entry by entry holds
+    // files whose parent isn't granted itself.
+    let granted: Vec<(PathBuf, bool)> = args
         .readable_dirs
         .iter()
         .chain(&args.writable_dirs)
         .chain(&args.best_effort_readable_dirs)
-        .filter(|path| {
-            std::fs::symlink_metadata(path)
-                .is_ok_and(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
+        .filter_map(|path| {
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            if is_reparse_point(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                return None;
+            }
+            Some((path.canonicalize().ok()?, metadata.is_dir()))
         })
-        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let roots: Vec<&PathBuf> = granted
+        .iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(path, _)| path)
         .collect();
     let mut ancestors = std::collections::BTreeSet::new();
-    for root in &roots {
+    for (path, _) in &granted {
         ancestors.extend(
-            root.ancestors()
+            path.ancestors()
                 .skip(1)
                 .filter(|ancestor| !roots.iter().any(|root| ancestor.starts_with(root)))
                 .map(Path::to_path_buf),

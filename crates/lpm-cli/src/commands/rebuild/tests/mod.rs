@@ -4651,7 +4651,11 @@ fn a_linked_workspace_root_leaves_out_the_projects_nested_in_it() {
         .iter()
         .find(|folder| folder.dir == root)
         .expect("the root the member links is read");
-    assert_eq!(root_grant.excluded, vec![fixture.member, other]);
+    assert_eq!(
+        root_grant.excluded,
+        vec![other],
+        "the member is granted as its own folder, the other project is withheld"
+    );
 }
 
 #[cfg(unix)]

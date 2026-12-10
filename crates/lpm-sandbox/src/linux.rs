@@ -418,7 +418,7 @@ impl Sandbox for LandlockSandbox {
             &self.spec,
             self.build_cache_isolation,
         );
-        rules.extend(crate::landlock_rules::workspace_read_rules(&self.spec)?);
+        rules.extend(crate::landlock_rules::workspace_read_rules(&self.spec));
         crate::mount_aliases::refuse_state_aliases(&self.spec, &rules)?;
 
         let mut command = Command::new(&cmd.program);
@@ -737,6 +737,7 @@ fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<Acc
     match access {
         RuleAccess::Read => valid & AccessFs::from_read(abi),
         RuleAccess::ReadWrite => valid,
+        RuleAccess::List => valid & AccessFs::ReadDir,
     }
 }
 

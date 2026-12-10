@@ -63,7 +63,7 @@ pub(super) struct LockfileValidationState {
     pub(super) overrides_match_lockfile: Option<bool>,
 }
 
-fn peer_rules_fingerprint(pkg: &lpm_workspace::PackageJson) -> Option<String> {
+pub(super) fn peer_rules_fingerprint(pkg: &lpm_workspace::PackageJson) -> Option<String> {
     let rules = pkg.lpm.as_ref().map(|lpm| &lpm.peer_dependency_rules)?;
     if rules == &lpm_workspace::PeerDependencyRules::default() {
         return None;

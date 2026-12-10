@@ -269,11 +269,17 @@ impl<'w> WorkspaceLinkGraph<'w> {
         if union.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             return found;
         }
+        let global_auto_install_peers = || {
+            crate::commands::config::GlobalConfig::load_checked()
+                .ok()
+                .and_then(|config| config.get_bool("auto-install-peers"))
+        };
         if !union.has_workspace_projections() {
             if union.packages.iter().any(|row| local_folder(row).is_some()) {
                 let reached = self.reached_projects(
                     ROOT,
                     union.importers.get("."),
+                    global_auto_install_peers(),
                     &union.root_resolutions,
                     union.packages.iter(),
                 );
@@ -292,6 +298,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
         if folder_rows.is_empty() {
             return found;
         }
+        let global_auto_install_peers = global_auto_install_peers();
         let project_by_importer: HashMap<String, usize> = (0..self.len())
             .filter_map(|id| {
                 let importer =
@@ -313,6 +320,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             let reached = self.reached_projects(
                 id,
                 Some(snapshot),
+                global_auto_install_peers,
                 &snapshot.root_resolutions,
                 snapshot
                     .locked_packages
@@ -329,16 +337,17 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// The projects whose folders the rows of `id`'s importer name, reached
     /// from the root resolutions of the dependencies its manifest still
     /// declares as `recorded` records them and its install keeps, through
-    /// dependencies the install keeps. An optional peer never reaches its
-    /// provider, as the install keeps it only when something else does. None
-    /// when the overrides or resolutions the importer was resolved with have
-    /// changed, and no `catalog:` dependency counts once the catalogs have:
-    /// those can move a dependency off what the rows record. A folder row
-    /// counts only while its project still has the recorded version.
+    /// the dependencies and peers the install keeps. None when the overrides,
+    /// resolutions, peer rules or peer auto-install setting the importer was
+    /// resolved with have changed, and no `catalog:` dependency counts once
+    /// the catalogs have: those can move a dependency off what the rows
+    /// record. A folder row counts only while its project still has the
+    /// recorded name and version.
     fn reached_projects<'l>(
         &self,
         id: usize,
         recorded: Option<&'l lpm_lockfile::ImporterSnapshot>,
+        global_auto_install_peers: Option<bool>,
         root_resolutions: &lpm_lockfile::RootResolutions,
         rows: impl Iterator<Item = &'l lpm_lockfile::LockedPackage>,
     ) -> Vec<usize> {
@@ -348,9 +357,18 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 let Some(current) = self.resolution_settings(id) else {
                     return Vec::new();
                 };
+                let auto_install_peers = package
+                    .lpm
+                    .as_ref()
+                    .and_then(|lpm| lpm.auto_install_peers)
+                    .or(global_auto_install_peers)
+                    .unwrap_or(true);
                 if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
                     || !same_entries(&recorded.overrides, &current.overrides)
                     || !same_entries(&recorded.resolutions, &current.resolutions)
+                    || recorded.auto_install_peers != Some(auto_install_peers)
+                    || recorded.peer_dependency_rules_fingerprint
+                        != super::validation::peer_rules_fingerprint(package)
                 {
                     return Vec::new();
                 }
@@ -368,15 +386,10 @@ impl<'w> WorkspaceLinkGraph<'w> {
             rows.filter_map(|row| Some((row.instance_id?, row)))
                 .collect();
         let omit = self.omit_policy;
-        let optional_peer = |name: &str| {
-            package
-                .peer_dependencies_meta
-                .get(name)
-                .is_some_and(|meta| meta.optional)
-        };
         // One spec per name, as the install takes it: an optional
-        // dependency's, then a dependency's, then a dev dependency's, then a
-        // required own peer's.
+        // dependency's, then a dependency's, then a dev dependency's. Own
+        // peers are no roots: a registry one is never installed for itself,
+        // and a member one is a declared link.
         let current_spec = |name: &str| -> Option<&str> {
             if let Some(spec) = package.optional_dependencies.get(name) {
                 return (!omit.optional).then_some(spec.as_str());
@@ -384,13 +397,10 @@ impl<'w> WorkspaceLinkGraph<'w> {
             if let Some(spec) = package.dependencies.get(name) {
                 return Some(spec);
             }
-            if let Some(spec) = package.dev_dependencies.get(name) {
-                return (!omit.dev).then_some(spec.as_str());
-            }
             package
-                .peer_dependencies
+                .dev_dependencies
                 .get(name)
-                .filter(|_| !optional_peer(name))
+                .filter(|_| !omit.dev)
                 .map(String::as_str)
         };
         let recorded_spec = |recorded: &'l lpm_lockfile::ImporterSnapshot, name: &str| {
@@ -399,7 +409,6 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 .get(name)
                 .or_else(|| recorded.dependencies.get(name))
                 .or_else(|| recorded.dev_dependencies.get(name))
-                .or_else(|| recorded.peer_dependencies.get(name))
                 .map(String::as_str)
         };
         let kept = |name: &str| {
@@ -424,6 +433,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             }
             if let Some(folder) = local_folder(row)
                 && let Some(project) = self.project_of(&canonicalize(&self.paths[id].join(folder)))
+                && self.package(project).name.as_deref() == Some(row.name.as_str())
                 && self.package(project).version.as_deref().unwrap_or("0.0.0") == row.version
             {
                 reached.push(project);
@@ -435,13 +445,17 @@ impl<'w> WorkspaceLinkGraph<'w> {
                     !(omit.optional && row.optional_dependencies.binary_search(local).is_ok())
                 })
                 .map(|(_, target)| target);
+            // The install keeps an optional peer's provider unless it omits
+            // optional dependencies.
             let peers = row
                 .peer_targets
                 .iter()
                 .filter(|(local, _)| {
-                    !row.peer_edges
-                        .iter()
-                        .any(|edge| edge.optional && edge.local_name == **local)
+                    !(omit.optional
+                        && row
+                            .peer_edges
+                            .iter()
+                            .any(|edge| edge.optional && edge.local_name == **local))
                 })
                 .map(|(_, target)| target);
             for target in dependencies.chain(peers) {
@@ -457,17 +471,12 @@ impl<'w> WorkspaceLinkGraph<'w> {
 
     /// The catalogs, overrides and resolutions the install of `id` resolves
     /// its dependencies with now, as its importer snapshot records them;
-    /// `None` when they don't resolve, which the install itself reports.
+    /// `None` when the overrides don't resolve, which the install itself
+    /// reports.
     fn resolution_settings(&self, id: usize) -> Option<ResolutionSettings<'w>> {
-        let package = self.package(id);
-        let mut deps = super::manifest::manifest_install_deps(package);
-        let mut catalog_resolutions = lpm_workspace::resolve_catalog_protocol(
-            &mut deps,
-            &self.workspace.root_package.catalogs,
-        )
-        .ok()?;
+        let mut catalog_resolutions = Vec::new();
         let state = super::prepare_override_resolution_state(super::OverrideResolutionInput {
-            package,
+            package: self.package(id),
             workspace_root: Some(&self.workspace.root_package),
             catalog_resolutions: &mut catalog_resolutions,
         })

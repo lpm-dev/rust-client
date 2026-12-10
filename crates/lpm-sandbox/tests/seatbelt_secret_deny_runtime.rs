@@ -56,6 +56,14 @@ fn cat_through_sandbox(project_dir: &Path, path_to_cat: &Path) -> (i32, Vec<u8>,
 }
 
 fn cat_through_sandbox_with(spec: SandboxSpec, path_to_cat: &Path) -> (i32, Vec<u8>, Vec<u8>) {
+    run_through_sandbox_with(spec, "/bin/cat", path_to_cat)
+}
+
+fn run_through_sandbox_with(
+    spec: SandboxSpec,
+    program: &str,
+    argument: &Path,
+) -> (i32, Vec<u8>, Vec<u8>) {
     let options = SandboxOptions {
         allow_degraded: false,
         deny_outbound_network: false,
@@ -65,13 +73,13 @@ fn cat_through_sandbox_with(spec: SandboxSpec, path_to_cat: &Path) -> (i32, Vec<
     let sandbox = new_for_platform_with_options(spec, SandboxMode::Enforce, options)
         .expect("sandbox construction");
 
-    let mut cmd = SandboxedCommand::new("/bin/cat");
-    cmd.args.push(path_to_cat.into());
+    let mut cmd = SandboxedCommand::new(program);
+    cmd.args.push(argument.into());
     cmd.stdout = SandboxStdio::Piped;
     cmd.stderr = SandboxStdio::Piped;
 
-    let child = sandbox.spawn(cmd).expect("sandbox-exec spawn for /bin/cat");
-    let output = child.wait_with_output().expect("collect /bin/cat output");
+    let child = sandbox.spawn(cmd).expect("sandbox-exec spawn");
+    let output = child.wait_with_output().expect("collect output");
 
     (
         output.status.code().unwrap_or(-1),
@@ -358,4 +366,75 @@ fn seatbelt_denies_the_projects_nested_in_a_workspace_folder_at_runtime() {
         assert_ne!(code, 0, "{} must stay unreadable", withheld.display());
         assert!(stdout.is_empty(), "{} leaked bytes", withheld.display());
     }
+}
+
+/// A secret named in another case is still denied, through either spelling,
+/// and the member's root can be listed.
+#[test]
+fn seatbelt_denies_a_case_variant_secret_and_lists_the_member_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    std::fs::write(member.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(member.join(".ENV"), "API_KEY=actually-secret\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    for spelling in [".ENV", ".env"] {
+        let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &member.join(spelling));
+        assert_ne!(code, 0, "{spelling}: a case variant of .env must be denied");
+        assert!(stdout.is_empty(), "{spelling}: no bytes leak");
+    }
+    let (code, stdout, stderr) = run_through_sandbox_with(spec(), "/bin/ls", member);
+    assert_eq!(code, 0, "listing: {:?}", String::from_utf8_lossy(&stderr));
+    assert!(String::from_utf8_lossy(&stdout).contains("index.js"));
+}
+
+/// A secret beside thousands of files keeps the profile small: the folder is
+/// allowed and only the secret denied.
+#[test]
+fn seatbelt_reads_a_member_with_thousands_of_files_beside_a_secret_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    std::fs::create_dir_all(member.join("fixtures")).unwrap();
+    for index in 0..5_000 {
+        std::fs::write(
+            member.join(format!("fixtures/case-{index:05}.json")),
+            "{}\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        member.join("fixtures/server.pem"),
+        "-----BEGIN PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) =
+        cat_through_sandbox_with(spec(), &member.join("fixtures/case-04999.json"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"{}\n");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the profile stays small: {:?}",
+        started.elapsed()
+    );
+    let (code, _, _) = cat_through_sandbox_with(spec(), &member.join("fixtures/server.pem"));
+    assert_ne!(code, 0, "the key stays denied");
 }

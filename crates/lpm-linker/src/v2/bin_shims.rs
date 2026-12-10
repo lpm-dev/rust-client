@@ -368,7 +368,7 @@ const WORKSPACE_MEMBER_BINS_RECORD: &str = ".workspace-member-bins";
 ///
 /// A command a dependency's shim already holds keeps it; of two members
 /// declaring one command, the one linked under its own name wins, then the
-/// first. The shims this writes are recorded with their exact form, so a
+/// one whose link name sorts first. The shims this writes are recorded with their exact form, so a
 /// later install replaces or removes only a shim that is still its own: a
 /// shim another writer put in the same place since stays, unless it is a
 /// link to nothing. Nothing is read or written through a `node_modules/.bin`

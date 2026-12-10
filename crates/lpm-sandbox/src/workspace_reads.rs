@@ -1,112 +1,199 @@
 //! What a lifecycle script may read of the workspace folders its
 //! dependencies link to ([`SandboxSpec::workspace_read_dirs`]): each
-//! folder's own files, without the secret catalog's files and directories
-//! at any depth, any `.git`, or the workspace projects nested inside it
-//! that the script doesn't read. Every backend grants exactly these paths,
-//! so none needs to subtract from a broader grant: a directory holding
-//! nothing withheld is granted whole, one that holds something is granted
-//! entry by entry.
+//! folder's own files, never the secret catalog's files and directories at
+//! any depth (matched as a folding filesystem resolves names: without
+//! regard to ASCII case), a `.git`, LPM's own project state, build caches,
+//! or the workspace projects nested inside it that the script doesn't read.
+//!
+//! One walk of each folder finds what is withheld. A backend that can
+//! subtract (Seatbelt) grants the folders and denies what is withheld; one
+//! that can't (Landlock, the AppContainer DACLs) grants exactly the readable
+//! paths: a directory holding nothing withheld whole, one that holds
+//! something entry by entry. What the walk can't check (an entry it can't
+//! read, one that vanishes, a tree too deep or too large) is withheld, never
+//! granted, and never fails the run.
 
+use crate::SandboxSpec;
 use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
-use crate::{SandboxError, SandboxSpec};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-/// How deep a workspace folder is walked.
+/// How deep a workspace folder is walked; deeper trees are withheld.
 const MAX_DEPTH: usize = 64;
-/// How many entries the walk of one script's workspace folders visits.
+/// How many entries the walk of one script's workspace folders visits; what
+/// it hasn't visited when they run out is withheld.
 const MAX_ENTRIES: usize = 200_000;
 
-/// The paths of the spec's workspace folders the script may read. A folder
-/// too deep or too large to check refuses the run rather than granting what
-/// it couldn't check.
-pub(crate) fn readable_workspace_paths(spec: &SandboxSpec) -> Result<Vec<PathBuf>, SandboxError> {
-    let mut paths = Vec::new();
+/// Directories no script needs from a dependency's folder that can hold
+/// trees too large to check: withheld without a walk.
+const BUILD_CACHE_DIRS: &[&str] = &[
+    "target",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".yarn",
+    ".pnpm-store",
+    ".cache",
+    "coverage",
+];
+
+/// What the walk of a spec's workspace folders found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceReads {
+    /// The folders, canonical, that exist.
+    pub(crate) folders: Vec<PathBuf>,
+    /// What a backend that can't subtract grants: directories holding
+    /// nothing withheld, and the readable entries of directories that do.
+    pub(crate) readable: Vec<PathBuf>,
+    /// The directories granted entry by entry, which a script may list.
+    pub(crate) split_dirs: Vec<PathBuf>,
+    /// The withheld entries, files and directories.
+    pub(crate) withheld: Vec<PathBuf>,
+}
+
+/// The walk of the spec's workspace folders, done once per set of inputs in
+/// a process: the scripts of one rebuild share their folders.
+pub(crate) fn workspace_reads(spec: &SandboxSpec) -> Arc<WorkspaceReads> {
     if spec.workspace_read_dirs.is_empty() {
-        return Ok(paths);
+        return Arc::default();
     }
-    let allowed: HashSet<&Path> = spec
-        .secret_read_allow
-        .iter()
-        .map(PathBuf::as_path)
-        .collect();
+    type Key = (Vec<crate::WorkspaceReadDir>, Vec<PathBuf>);
+    static WALKS: std::sync::LazyLock<Mutex<HashMap<Key, Arc<WorkspaceReads>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = (
+        spec.workspace_read_dirs.clone(),
+        spec.secret_read_allow.clone(),
+    );
+    if let Some(found) = WALKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Arc::clone(found);
+    }
+    let reads = Arc::new(walk_workspace_folders(spec));
+    WALKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, Arc::clone(&reads));
+    reads
+}
+
+fn canonical_or_given(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn walk_workspace_folders(spec: &SandboxSpec) -> WorkspaceReads {
     let mut walk = Walk {
-        allowed,
+        allowed: spec
+            .secret_read_allow
+            .iter()
+            .map(|path| canonical_or_given(path))
+            .collect(),
         excluded: HashSet::new(),
         budget: MAX_ENTRIES,
+        reads: WorkspaceReads::default(),
     };
     for folder in &spec.workspace_read_dirs {
-        walk.excluded = folder.excluded.iter().map(PathBuf::as_path).collect();
-        match walk.readable_under(&folder.dir, Path::new(""), 0)? {
-            Readable::Whole => paths.push(folder.dir.clone()),
-            Readable::Parts(parts) => paths.extend(parts),
+        // A folder that doesn't resolve isn't granted at all.
+        let Ok(dir) = std::fs::canonicalize(&folder.dir) else {
+            continue;
+        };
+        walk.excluded = folder
+            .excluded
+            .iter()
+            .map(|path| canonical_or_given(path))
+            .collect();
+        match walk.readable_under(&dir, Path::new(""), 0) {
+            Readable::Whole => walk.reads.readable.push(dir.clone()),
+            Readable::Parts(parts) => walk.reads.readable.extend(parts),
+            Readable::Withheld => walk.reads.withheld.push(dir.clone()),
         }
+        walk.reads.folders.push(dir);
     }
-    paths.sort_unstable();
-    paths.dedup();
-    Ok(paths)
+    let reads = &mut walk.reads;
+    for paths in [
+        &mut reads.folders,
+        &mut reads.readable,
+        &mut reads.split_dirs,
+        &mut reads.withheld,
+    ] {
+        paths.sort_unstable();
+        paths.dedup();
+    }
+    walk.reads
 }
 
 enum Readable {
     /// Nothing under the directory is withheld.
     Whole,
-    /// The directory's readable entries.
+    /// The directory's readable entries; it holds something withheld.
     Parts(Vec<PathBuf>),
+    /// The directory couldn't be checked.
+    Withheld,
 }
 
-struct Walk<'a> {
-    allowed: HashSet<&'a Path>,
-    excluded: HashSet<&'a Path>,
+struct Walk {
+    allowed: HashSet<PathBuf>,
+    excluded: HashSet<PathBuf>,
     budget: usize,
+    reads: WorkspaceReads,
 }
 
-impl Walk<'_> {
+impl Walk {
     /// What of `dir`, at `relative` below its workspace folder, may be read.
-    fn readable_under(
-        &mut self,
-        dir: &Path,
-        relative: &Path,
-        depth: usize,
-    ) -> Result<Readable, SandboxError> {
-        if depth > MAX_DEPTH {
-            return Err(too_large(
-                dir,
-                "is nested too deeply to check for secret files",
-            ));
+    fn readable_under(&mut self, dir: &Path, relative: &Path, depth: usize) -> Readable {
+        if depth > MAX_DEPTH || self.budget == 0 {
+            return Readable::Withheld;
         }
-        let entries = std::fs::read_dir(dir).map_err(|error| SandboxError::InvalidSpec {
-            reason: format!("cannot read workspace folder {}: {error}", dir.display()),
-        })?;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Readable::Withheld;
+        };
         let mut parts = Vec::new();
         let mut withheld = false;
         for entry in entries {
-            let entry = entry.map_err(|error| SandboxError::InvalidSpec {
-                reason: format!("cannot read workspace folder {}: {error}", dir.display()),
-            })?;
-            self.budget = self.budget.checked_sub(1).ok_or_else(|| {
-                too_large(dir, "holds too many entries to check for secret files")
-            })?;
+            // An entry the walk can't name, or one it has no budget left to
+            // visit, withholds the whole directory: a backend that grants
+            // the folder and denies what is withheld must deny it too.
+            let Ok(entry) = entry else {
+                return Readable::Withheld;
+            };
+            if self.budget == 0 {
+                return Readable::Withheld;
+            }
+            self.budget -= 1;
             let path = entry.path();
             let name = entry.file_name();
             let relative = relative.join(&name);
-            let metadata = entry
-                .metadata()
-                .map_err(|error| SandboxError::InvalidSpec {
-                    reason: format!("cannot inspect {}: {error}", path.display()),
-                })?;
-            if self.excluded.contains(path.as_path()) {
+            let withhold = |reads: &mut WorkspaceReads, path: PathBuf| reads.withheld.push(path);
+            let Ok(metadata) = entry.metadata() else {
                 withheld = true;
+                withhold(&mut self.reads, path);
+                continue;
+            };
+            if self.excluded.contains(&path) || !name_is_portable(&name) {
+                withheld = true;
+                withhold(&mut self.reads, path);
                 continue;
             }
             // A link's target is granted, or not, on its own; inside a
             // directory granted entry by entry it isn't granted at all.
-            if lpm_common::is_symlink_or_junction(&metadata) {
+            // Only a name surrogate is a link: any other reparse point is
+            // the entry itself.
+            if metadata.file_type().is_symlink() {
                 continue;
             }
             if metadata.is_dir() {
-                if name == ".git" || is_secret_dir(&relative) {
+                if name_is_any(&name, &[".git"])
+                    || lpm_common::is_project_state_name(&name)
+                    || name_is_any(&name, BUILD_CACHE_DIRS)
+                    || is_secret_dir(&relative)
+                {
                     withheld = true;
+                    withhold(&mut self.reads, path);
                     continue;
                 }
                 // Installed packages, and links to the store and to other
@@ -115,59 +202,98 @@ impl Walk<'_> {
                     parts.push(path);
                     continue;
                 }
-                match self.readable_under(&path, &relative, depth + 1)? {
+                match self.readable_under(&path, &relative, depth + 1) {
                     Readable::Whole => parts.push(path),
                     Readable::Parts(inner) => {
                         withheld = true;
                         parts.extend(inner);
                     }
+                    Readable::Withheld => {
+                        withheld = true;
+                        withhold(&mut self.reads, path);
+                    }
                 }
             } else if metadata.is_file() {
-                if is_secret_file(&name, &relative) && !self.allowed.contains(path.as_path()) {
+                if is_secret_file(&name, &relative) && !self.allowed.contains(&path) {
                     withheld = true;
+                    withhold(&mut self.reads, path);
                 } else {
                     parts.push(path);
                 }
             } else {
                 withheld = true;
+                withhold(&mut self.reads, path);
             }
         }
-        Ok(if withheld {
+        if withheld {
+            self.reads.split_dirs.push(dir.to_path_buf());
             Readable::Parts(parts)
         } else {
             Readable::Whole
-        })
+        }
     }
+}
+
+/// Whether `name` can be passed on to every backend as it is: on Windows a
+/// path the helper reads back as text must be valid Unicode.
+fn name_is_portable(name: &OsStr) -> bool {
+    !cfg!(windows) || name.to_str().is_some()
+}
+
+/// `name` folded as a filesystem that folds names resolves it.
+fn folded(name: &OsStr) -> std::borrow::Cow<'_, [u8]> {
+    match name.to_str() {
+        Some(text) if !text.is_ascii() => {
+            std::borrow::Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
+        }
+        _ => std::borrow::Cow::Borrowed(name.as_encoded_bytes()),
+    }
+}
+
+fn name_is_any(name: &OsStr, names: &[&str]) -> bool {
+    let name = folded(name);
+    names
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate.as_bytes()))
+}
+
+/// Whether `relative`'s last components are those of `suffix`, compared as
+/// a folding filesystem compares names.
+fn ends_with_components(relative: &Path, suffix: &str) -> bool {
+    let wanted: Vec<&str> = suffix.split('/').collect();
+    let components: Vec<&OsStr> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    components.len() >= wanted.len()
+        && components[components.len() - wanted.len()..]
+            .iter()
+            .zip(&wanted)
+            .all(|(name, wanted)| name_is_any(name, &[wanted]))
 }
 
 fn is_secret_dir(relative: &Path) -> bool {
     SECRET_SUBPATH_DIRS
         .iter()
-        .any(|secret| relative.ends_with(secret))
+        .any(|secret| ends_with_components(relative, secret))
 }
 
 fn is_secret_file(name: &OsStr, relative: &Path) -> bool {
-    let Some(name_str) = name.to_str() else {
-        return false;
-    };
+    let folded_name = folded(name);
     SECRET_LITERAL_PATHS.iter().any(|secret| {
         if secret.contains('/') {
-            relative.ends_with(secret)
+            ends_with_components(relative, secret)
         } else {
-            name_str == *secret
+            folded_name.eq_ignore_ascii_case(secret.as_bytes())
         }
-    }) || SECRET_FILE_EXTENSIONS
-        .iter()
-        .any(|extension| name_str.len() > extension.len() && name_str.ends_with(extension))
-}
-
-fn too_large(dir: &Path, problem: &str) -> SandboxError {
-    SandboxError::InvalidSpec {
-        reason: format!(
-            "workspace folder {} {problem}; the lifecycle script can't be given it",
-            dir.display()
-        ),
-    }
+    }) || SECRET_FILE_EXTENSIONS.iter().any(|extension| {
+        let extension = extension.as_bytes();
+        folded_name.len() > extension.len()
+            && folded_name[folded_name.len() - extension.len()..].eq_ignore_ascii_case(extension)
+    })
 }
 
 #[cfg(test)]
@@ -206,22 +332,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_folder_without_withheld_files_is_read_whole() {
+    /// A fresh folder, canonical, as the walk reports paths.
+    fn temp_folder() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        write(temp.path(), "index.js");
-        write(temp.path(), "src/lib.js");
+        let root = temp.path().canonicalize().unwrap();
+        (temp, root)
+    }
 
-        let paths =
-            readable_workspace_paths(&spec_reading(vec![folder(temp.path())], vec![])).unwrap();
+    fn walk(folders: Vec<WorkspaceReadDir>) -> WorkspaceReads {
+        walk_workspace_folders(&spec_reading(folders, Vec::new()))
+    }
 
-        assert_eq!(paths, vec![temp.path().to_path_buf()]);
+    fn readable(reads: &WorkspaceReads, path: &Path) -> bool {
+        reads
+            .readable
+            .iter()
+            .any(|granted| path.starts_with(granted))
     }
 
     #[test]
-    fn secret_files_at_any_depth_git_and_secret_dirs_are_withheld() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+    fn a_folder_without_withheld_files_is_read_whole() {
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        write(&root, "src/lib.js");
+
+        let reads = walk(vec![folder(&root)]);
+
+        assert_eq!(reads.readable, vec![root.clone()]);
+        assert!(reads.withheld.is_empty() && reads.split_dirs.is_empty());
+        assert_eq!(reads.folders, vec![root]);
+    }
+
+    #[test]
+    fn secret_files_at_any_depth_git_state_caches_and_secret_dirs_are_withheld() {
+        let (_temp, root) = temp_folder();
         for file in [
             "index.js",
             ".env",
@@ -233,21 +377,18 @@ mod tests {
             "nested/a/b/c/d/e/keep.js",
             ".git/config",
             ".git/objects/ab/cdef",
+            ".lpm/env-sync.json",
+            "target/debug/huge.bin",
             "tools/.config/gcloud/credentials.db",
             "tools/.aws/credentials",
             "tools/build.js",
             "secrets/token",
         ] {
-            write(root, file);
+            write(&root, file);
         }
 
-        let paths = readable_workspace_paths(&spec_reading(vec![folder(root)], vec![])).unwrap();
+        let reads = walk(vec![folder(&root)]);
 
-        let readable = |relative: &str| {
-            paths
-                .iter()
-                .any(|path| root.join(relative).starts_with(path))
-        };
         for kept in [
             "index.js",
             "config/app.json",
@@ -255,7 +396,10 @@ mod tests {
             "nested/a/b/c/d/e/keep.js",
             "tools/build.js",
         ] {
-            assert!(readable(kept), "{kept} stays readable: {paths:?}");
+            assert!(
+                readable(&reads, &root.join(kept)),
+                "{kept} stays readable: {reads:?}"
+            );
         }
         for withheld in [
             ".env",
@@ -264,84 +408,161 @@ mod tests {
             "nested/a/b/c/d/e/.npmrc",
             ".git/config",
             ".git/objects/ab/cdef",
+            ".lpm/env-sync.json",
+            "target/debug/huge.bin",
             "tools/.config/gcloud/credentials.db",
             "tools/.aws/credentials",
             "secrets/token",
         ] {
-            assert!(!readable(withheld), "{withheld} is withheld: {paths:?}");
+            let path = root.join(withheld);
+            assert!(
+                !readable(&reads, &path),
+                "{withheld} isn't granted: {reads:?}"
+            );
+            assert!(
+                reads.withheld.iter().any(|entry| path.starts_with(entry)),
+                "{withheld} is named withheld, so a backend can deny it: {reads:?}"
+            );
         }
+        assert!(reads.split_dirs.contains(&root));
+        assert!(reads.split_dirs.contains(&root.join("config")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_secret_file_whose_name_is_not_utf8_is_withheld() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        let secret = root.join(std::ffi::OsStr::from_bytes(b"cert\xff.pem"));
+        fs::write(&secret, "x").unwrap();
+
+        let reads = walk(vec![folder(&root)]);
+
+        assert!(!readable(&reads, &secret));
+        assert!(readable(&reads, &root.join("index.js")));
+    }
+
+    #[test]
+    fn secret_names_match_without_regard_to_case() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            "index.js",
+            ".ENV",
+            ".Npmrc",
+            "deploy/server.PEM",
+            "Secrets/token",
+            ".GIT/config",
+            ".LPM/backup/state.json",
+            "tools/.Config/GCloud/credentials.db",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![folder(&root)]);
+
+        assert_eq!(reads.readable, vec![root.join("index.js")], "{reads:?}");
     }
 
     #[test]
     fn nested_projects_the_script_does_not_read_are_withheld() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        write(root, "index.js");
-        write(root, "packages/billing/index.js");
-        write(root, "packages/app/private.js");
-        write(root, "packages/helper/index.js");
-        let spec = spec_reading(
-            vec![WorkspaceReadDir {
-                dir: root.to_path_buf(),
-                excluded: vec![root.join("packages/billing"), root.join("packages/app")],
-            }],
-            vec![],
-        );
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        write(&root, "packages/billing/index.js");
+        write(&root, "packages/app/private.js");
+        write(&root, "packages/helper/index.js");
 
-        let paths = readable_workspace_paths(&spec).unwrap();
+        let reads = walk(vec![WorkspaceReadDir {
+            dir: root.clone(),
+            excluded: vec![root.join("packages/billing"), root.join("packages/app")],
+        }]);
 
-        assert!(paths.contains(&root.join("index.js")));
-        assert!(paths.contains(&root.join("packages/helper")));
+        assert!(reads.readable.contains(&root.join("index.js")));
+        assert!(reads.readable.contains(&root.join("packages/helper")));
         assert!(
-            !paths
-                .iter()
-                .any(|path| path.starts_with(root.join("packages/billing"))
-                    || path.starts_with(root.join("packages/app"))
-                    || *path == root.join("packages")
-                    || *path == root.to_path_buf()),
-            "{paths:?}"
+            !readable(&reads, &root.join("packages/billing/index.js"))
+                && !readable(&reads, &root.join("packages/app/private.js")),
+            "{reads:?}"
         );
+        assert!(reads.withheld.contains(&root.join("packages/billing")));
     }
 
     #[test]
     fn an_approved_secret_file_stays_readable() {
-        let temp = tempfile::tempdir().unwrap();
-        write(temp.path(), ".env");
-        write(temp.path(), "index.js");
+        let (_temp, root) = temp_folder();
+        write(&root, ".env");
+        write(&root, "index.js");
 
-        let paths = readable_workspace_paths(&spec_reading(
-            vec![folder(temp.path())],
-            vec![temp.path().join(".env")],
-        ))
-        .unwrap();
+        let reads =
+            walk_workspace_folders(&spec_reading(vec![folder(&root)], vec![root.join(".env")]));
 
-        assert_eq!(paths, vec![temp.path().to_path_buf()]);
+        assert_eq!(reads.readable, vec![root]);
     }
 
     #[cfg(unix)]
     #[test]
     fn links_inside_a_split_directory_are_not_granted() {
-        let temp = tempfile::tempdir().unwrap();
+        let (_temp, root) = temp_folder();
         let outside = tempfile::tempdir().unwrap();
-        write(temp.path(), ".env");
-        write(temp.path(), "index.js");
-        std::os::unix::fs::symlink(outside.path(), temp.path().join("elsewhere")).unwrap();
+        write(&root, ".env");
+        write(&root, "index.js");
+        std::os::unix::fs::symlink(outside.path(), root.join("elsewhere")).unwrap();
 
-        let paths =
-            readable_workspace_paths(&spec_reading(vec![folder(temp.path())], vec![])).unwrap();
+        let reads = walk(vec![folder(&root)]);
 
-        assert_eq!(paths, vec![temp.path().join("index.js")]);
+        assert_eq!(reads.readable, vec![root.join("index.js")]);
     }
 
     #[test]
     fn installed_packages_are_granted_without_a_walk() {
-        let temp = tempfile::tempdir().unwrap();
-        write(temp.path(), ".env");
-        write(temp.path(), "node_modules/dep/.npmrc");
+        let (_temp, root) = temp_folder();
+        write(&root, ".env");
+        write(&root, "node_modules/dep/.npmrc");
 
-        let paths =
-            readable_workspace_paths(&spec_reading(vec![folder(temp.path())], vec![])).unwrap();
+        let reads = walk(vec![folder(&root)]);
 
-        assert_eq!(paths, vec![temp.path().join("node_modules")]);
+        assert_eq!(reads.readable, vec![root.join("node_modules")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_the_walk_cannot_read_is_withheld_and_the_rest_granted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        write(&root, "data/pg/base");
+        fs::set_permissions(root.join("data/pg"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let reads = walk(vec![folder(&root)]);
+        fs::set_permissions(root.join("data/pg"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(reads.readable.contains(&root.join("index.js")), "{reads:?}");
+        assert!(reads.withheld.contains(&root.join("data/pg")), "{reads:?}");
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_grants_nothing() {
+        let (_temp, root) = temp_folder();
+
+        let reads = walk(vec![folder(&root.join("gone"))]);
+
+        assert_eq!(reads, WorkspaceReads::default());
+    }
+
+    #[test]
+    fn a_tree_past_the_entry_budget_is_withheld_rather_than_refusing_the_run() {
+        let (_temp, root) = temp_folder();
+        write(&root, "index.js");
+        let mut walk = Walk {
+            allowed: HashSet::new(),
+            excluded: HashSet::new(),
+            budget: 0,
+            reads: WorkspaceReads::default(),
+        };
+
+        assert!(matches!(
+            walk.readable_under(&root, Path::new(""), 0),
+            Readable::Withheld
+        ));
     }
 }

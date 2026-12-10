@@ -153,10 +153,14 @@ pub(crate) fn render_profile_with_toolchain(
         let quoted = quoted_path(&canonical, "dependency read directory")?;
         push_subpath_rule(&mut out, &quoted);
     }
-    for path in crate::workspace_reads::readable_workspace_paths(spec)? {
-        let canonical = canonicalize_or_passthrough(&path, "workspace read path")?;
-        let quoted = quoted_path(&canonical, "workspace read path")?;
-        push_subpath_rule(&mut out, &quoted);
+    // Seatbelt can subtract: each workspace folder is allowed whole, and
+    // what its walk withholds is denied below.
+    // A folder the profile can't quote isn't granted.
+    let workspace_reads = crate::workspace_reads::workspace_reads(spec);
+    for folder in &workspace_reads.folders {
+        if let Ok(quoted) = quoted_path(folder, "workspace read directory") {
+            push_subpath_rule(&mut out, &quoted);
+        }
     }
     if build_cache_isolation {
         let dependency_root = quoted_path(
@@ -232,6 +236,12 @@ pub(crate) fn render_profile_with_toolchain(
     if !spec.read_project_full {
         render_secret_denies(&mut out, &canon_project_dir)?;
     }
+    render_workspace_denies(
+        &mut out,
+        &workspace_reads,
+        spec.read_project_full
+            .then_some(canon_project_dir.as_path()),
+    );
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
     out.push_str("(deny file-read* (regex #\"");
@@ -424,6 +434,48 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
 /// present. A `.env` that the lifecycle script later creates
 /// (writing to a writable parent) and then re-reads is still
 /// denied because the path matches the literal rule.
+/// Deny what the walk of the spec's workspace folders withholds, after
+/// the folders' allows. A path the profile can't quote is denied through the
+/// nearest ancestor it can, so it never stays readable. What lies under a
+/// project the user approved reading in full is the project's, and stays
+/// readable.
+fn render_workspace_denies(
+    out: &mut String,
+    reads: &crate::workspace_reads::WorkspaceReads,
+    fully_read_project: Option<&Path>,
+) {
+    let mut denies = std::collections::BTreeSet::new();
+    for withheld in &reads.withheld {
+        if fully_read_project.is_some_and(|project| withheld.starts_with(project)) {
+            continue;
+        }
+        let mut path = withheld.as_path();
+        loop {
+            if let Ok(quoted) = quoted_path(path, "workspace deny path") {
+                let filter = if path == withheld.as_path() && !path.is_dir() {
+                    "literal"
+                } else {
+                    "subpath"
+                };
+                denies.insert((filter, quoted));
+                break;
+            }
+            match path.parent() {
+                Some(parent) => path = parent,
+                None => break,
+            }
+        }
+    }
+    if denies.is_empty() {
+        return;
+    }
+    out.push_str("(deny file-read*\n");
+    for (filter, quoted) in denies {
+        push_filter_rule(out, filter, &quoted);
+    }
+    out.push_str(")\n");
+}
+
 fn render_secret_denies(out: &mut String, canon_project_dir: &Path) -> Result<(), SandboxError> {
     let project_str =
         canon_project_dir
@@ -748,12 +800,20 @@ mod tests {
         }
     }
 
+    fn workspace_denies(profile: &str) -> String {
+        profile
+            .split("(deny file-read*")
+            .skip(1)
+            .collect::<String>()
+    }
+
     #[test]
-    fn a_workspace_folder_is_read_by_its_entries_without_its_secret_files() {
+    fn a_workspace_folder_is_allowed_with_what_it_withholds_denied() {
         let temp = tempfile::tempdir().unwrap();
         let member = temp.path().canonicalize().unwrap();
         std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
         std::fs::write(member.join(".env"), "SECRET=1").unwrap();
+        std::fs::create_dir_all(member.join(".git")).unwrap();
         let mut spec = spec();
         spec.read_project_full = true;
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
@@ -763,15 +823,41 @@ mod tests {
 
         let profile = render_profile(&spec, false).unwrap();
 
-        let index = format!("(subpath \"{}\")", member.join("index.js").display());
-        assert!(profile.contains(&index), "{profile}");
         assert!(
-            !profile.contains(&format!("(subpath \"{}\")", member.display())),
-            "the folder isn't granted whole while it holds a secret file:\n{profile}"
+            profile.contains(&format!("(subpath \"{}\")", member.display())),
+            "{profile}"
+        );
+        let denies = workspace_denies(&profile);
+        assert!(
+            denies.contains(&format!("(literal \"{}\")", member.join(".env").display())),
+            "the member's .env stays denied outside the fully read project:\n{profile}"
         );
         assert!(
-            !profile.contains(&member.join(".env").display().to_string()),
+            denies.contains(&format!("(subpath \"{}\")", member.join(".git").display())),
             "{profile}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_folder_inside_a_fully_read_project_is_read_as_the_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let member = project.join("packages/helper");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join(".env"), "SECRET=1").unwrap();
+        let mut spec = spec();
+        spec.project_dir = project;
+        spec.read_project_full = true;
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: Vec::new(),
+        }];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(
+            !workspace_denies(&profile).contains(&member.join(".env").display().to_string()),
+            "approving the whole project covers its members:\n{profile}"
         );
     }
 

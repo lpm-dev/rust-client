@@ -30,6 +30,10 @@ pub(crate) enum RuleAccess {
     /// Full access: read + create + remove + write. The full
     /// `AccessFs::from_all(abi)` set for the negotiated ABI.
     ReadWrite,
+    /// Listing only: `ReadDir`, for a directory whose entries are granted
+    /// one by one. Landlock applies it to every directory below, which
+    /// shows names, never contents.
+    List,
 }
 
 /// Read-only system paths every reasonable Linux lifecycle script
@@ -82,16 +86,23 @@ pub(crate) fn describe_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
     describe_rules_with_isolation(spec, false)
 }
 
-/// The read rules for the spec's workspace folders: the paths of each the
+/// The rules for the spec's workspace folders: the paths of each the
 /// script may read (see [`crate::workspace_reads`]), so Landlock, which
-/// can't subtract from a grant, never grants a withheld file.
-pub(crate) fn workspace_read_rules(
-    spec: &SandboxSpec,
-) -> Result<Vec<(PathBuf, RuleAccess)>, crate::SandboxError> {
-    Ok(crate::workspace_reads::readable_workspace_paths(spec)?
-        .into_iter()
-        .map(|path| (path, RuleAccess::Read))
-        .collect())
+/// can't subtract from a grant, never grants a withheld file, and listing
+/// for the directories granted entry by entry.
+pub(crate) fn workspace_read_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
+    let reads = crate::workspace_reads::workspace_reads(spec);
+    reads
+        .readable
+        .iter()
+        .map(|path| (path.clone(), RuleAccess::Read))
+        .chain(
+            reads
+                .split_dirs
+                .iter()
+                .map(|path| (path.clone(), RuleAccess::List)),
+        )
+        .collect()
 }
 
 pub(crate) fn describe_rules_with_isolation(
@@ -242,9 +253,16 @@ mod tests {
             excluded: Vec::new(),
         }];
 
-        let rules = workspace_read_rules(&spec).unwrap();
+        let rules = workspace_read_rules(&spec);
 
-        assert_eq!(rules, vec![(member.join("index.js"), RuleAccess::Read)]);
+        let member = member.canonicalize().unwrap();
+        assert_eq!(
+            rules,
+            vec![
+                (member.join("index.js"), RuleAccess::Read),
+                (member, RuleAccess::List),
+            ]
+        );
     }
 
     #[test]

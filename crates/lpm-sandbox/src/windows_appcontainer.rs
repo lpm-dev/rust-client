@@ -671,8 +671,15 @@ impl AppContainerSandbox {
 
         // Broad-read grants (the cross-platform "reads broad"
         // contract). The helper applies DACL R+X ACEs on these.
-        for dir in readable_allow_set(&self.spec)? {
+        for dir in readable_allow_set(&self.spec) {
             helper_cmd.arg("--readable-dir").arg(dir);
+        }
+        // A workspace folder granted entry by entry can name more paths
+        // than a command line holds, so they go through a file.
+        let workspace = crate::workspace_reads::workspace_reads(&self.spec);
+        if !workspace.readable.is_empty() {
+            let list = write_readable_list(&self.spec.tmpdir, &workspace.readable)?;
+            helper_cmd.arg("--readable-dirs-file").arg(list);
         }
         // Tool-dir grants derived
         // from the lifecycle child's PATH, derived at spawn time.
@@ -884,14 +891,54 @@ fn stdio_for_argv(s: SandboxStdio) -> StdioMode {
 /// The writable directories in the project ([`writable_allow_set`]) are
 /// granted after these; DACLs are additive, so an overlap keeps write
 /// access.
-pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Result<Vec<PathBuf>, SandboxError> {
+pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(2);
     out.extend(crate::project_reads::allowed_project_reads(spec));
     out.extend(spec.dependency_read_dirs.iter().cloned());
-    out.extend(crate::workspace_reads::readable_workspace_paths(spec)?);
     let nvm = spec.home_dir.join(".nvm").join("versions");
     out.push(nvm);
-    Ok(out)
+    out
+}
+
+/// Write `paths`, one per line, to a new file in `scratch` for the
+/// helper's `--readable-dirs-file`, which removes it once read. A path that
+/// isn't valid Unicode can't be written as text and is left out, so it
+/// isn't granted.
+fn write_readable_list(scratch: &Path, paths: &[PathBuf]) -> Result<PathBuf, SandboxError> {
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut text = String::new();
+    for path in paths {
+        if let Some(path) = path.to_str() {
+            text.push_str(path);
+            text.push('\n');
+        }
+    }
+    let unable = |error: std::io::Error| SandboxError::InvalidSpec {
+        reason: format!(
+            "cannot write the workspace read list in {}: {error}",
+            scratch.display()
+        ),
+    };
+    loop {
+        let file = scratch.join(format!(
+            "lpm-workspace-reads-{}-{}.txt",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+        {
+            Ok(mut handle) => {
+                handle.write_all(text.as_bytes()).map_err(unable)?;
+                return Ok(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(unable(error)),
+        }
+    }
 }
 
 /// The directories the lifecycle child may write, in a fixed order: the
@@ -2200,8 +2247,9 @@ mod tests {
     }
 
     #[test]
-    fn readable_set_grants_a_workspace_folders_entries_without_its_secret_files() {
+    fn the_workspace_read_list_names_a_folders_entries_without_its_secret_files() {
         let member = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
         std::fs::write(member.path().join(".env"), "SECRET=1").unwrap();
         let mut spec = make_spec();
@@ -2209,21 +2257,19 @@ mod tests {
             dir: member.path().to_path_buf(),
             excluded: Vec::new(),
         }];
+        let reads = crate::workspace_reads::workspace_reads(&spec);
 
-        let set = readable_allow_set(&spec).unwrap();
+        let list = write_readable_list(scratch.path(), &reads.readable).unwrap();
 
-        assert!(set.contains(&member.path().join("index.js")), "{set:?}");
-        assert!(
-            !set.iter()
-                .any(|path| path == member.path() || *path == member.path().join(".env")),
-            "{set:?}"
-        );
+        let text = std::fs::read_to_string(list).unwrap();
+        let member = member.path().canonicalize().unwrap();
+        assert_eq!(text, format!("{}\n", member.join("index.js").display()));
     }
 
     #[test]
     fn narrow_readable_set_excludes_project_root_but_keeps_toolchains() {
         let spec = make_spec();
-        let set = readable_allow_set(&spec).unwrap();
+        let set = readable_allow_set(&spec);
         assert!(
             !set.iter().any(|p| p == &spec.project_dir),
             "narrow reads must exclude the project root; got: {set:?}",

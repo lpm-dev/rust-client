@@ -89,7 +89,12 @@ mod windows_main {
             std::process::exit(0);
         }
         let args = match parse_argv(argv) {
-            Ok(args) => args,
+            Ok(args) => {
+                if let Some(file) = &args.readable_dirs_file {
+                    let _ = std::fs::remove_file(file);
+                }
+                args
+            }
             Err(e) => {
                 say_why(format_args!("argv parse failed: {e}"));
                 // ProtocolVersionMismatch is its own exit code so

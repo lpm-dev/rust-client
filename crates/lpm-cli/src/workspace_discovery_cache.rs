@@ -82,31 +82,44 @@ impl WorkspaceFreshnessCache {
         T: Send + Sync + 'static,
     {
         let type_id = std::any::TypeId::of::<T>();
-        {
+        let stored = |state: &CanonicalPathState| {
+            state
+                .memos
+                .iter()
+                .find(|(weak, kind, _)| {
+                    *kind == type_id && weak.upgrade().is_some_and(|ws| Arc::ptr_eq(&ws, workspace))
+                })
+                .and_then(|(_, _, memo)| Arc::clone(memo).downcast::<T>().ok())
+        };
+        let generation = {
             let mut state = self
                 .canonical_paths
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.memos.retain(|(weak, _, _)| weak.strong_count() > 0);
-            let found = state.memos.iter().find(|(weak, kind, _)| {
-                *kind == type_id && weak.upgrade().is_some_and(|ws| Arc::ptr_eq(&ws, workspace))
-            });
-            if let Some(value) =
-                found.and_then(|(_, _, memo)| Arc::clone(memo).downcast::<T>().ok())
-            {
+            if let Some(value) = stored(&state) {
                 return Ok(value);
             }
-        }
+            state.generation
+        };
         let value = Arc::new(build()?);
-        self.canonical_paths
+        let mut state = self
+            .canonical_paths
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .memos
-            .push((
-                Arc::downgrade(workspace),
-                type_id,
-                Arc::clone(&value) as Memo,
-            ));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A value built across an invalidation may describe the files as they
+        // were before it; it serves this caller only.
+        if state.generation != generation {
+            return Ok(value);
+        }
+        if let Some(existing) = stored(&state) {
+            return Ok(existing);
+        }
+        state.memos.push((
+            Arc::downgrade(workspace),
+            type_id,
+            Arc::clone(&value) as Memo,
+        ));
         Ok(value)
     }
 
@@ -612,6 +625,49 @@ mod tests {
             assert!(!Arc::ptr_eq(&first, &second));
         })
         .await;
+    }
+
+    fn empty_workspace(root: &Path) -> Arc<Workspace> {
+        Arc::new(Workspace {
+            root: root.to_path_buf(),
+            root_package: lpm_workspace::PackageJson::default(),
+            members: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_memo_built_across_an_invalidation_is_not_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = empty_workspace(directory.path());
+        let cache = WorkspaceFreshnessCache::default();
+
+        let stale = cache
+            .memoized(&workspace, || {
+                cache.invalidate();
+                Ok::<_, ()>(1_u32)
+            })
+            .unwrap();
+        let fresh = cache.memoized(&workspace, || Ok::<_, ()>(2_u32)).unwrap();
+
+        assert_eq!((*stale, *fresh), (1, 2));
+    }
+
+    #[test]
+    fn a_memo_stored_while_another_was_built_is_the_one_returned() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = empty_workspace(directory.path());
+        let cache = WorkspaceFreshnessCache::default();
+
+        let built = cache
+            .memoized(&workspace, || {
+                cache.memoized(&workspace, || Ok::<_, ()>(1_u32)).unwrap();
+                Ok::<_, ()>(2_u32)
+            })
+            .unwrap();
+        let later = cache.memoized(&workspace, || Ok::<_, ()>(3_u32)).unwrap();
+
+        assert_eq!((*built, *later), (1, 1));
+        assert_eq!(cache.canonical_paths.lock().unwrap().memos.len(), 1);
     }
 
     #[tokio::test]

@@ -163,7 +163,7 @@ impl WorkspaceFolders {
         self.folders().get(dir)
     }
 
-    /// The package directories of the projects nested in `folder`.
+    /// The package directories of the projects nested in `folder`, sorted.
     fn nested_in(&self, folder: &Path) -> Vec<PathBuf> {
         let mut nested: Vec<PathBuf> = self
             .folders()
@@ -414,11 +414,17 @@ impl LifecycleTools {
         tools.read_dirs.dedup();
         granted_folders.sort_unstable();
         granted_folders.dedup();
+        // A project nested in a granted folder is withheld from it unless
+        // it is granted itself, as its own folder with its own walk.
         tools.workspace_read_dirs = granted_folders
-            .into_iter()
+            .iter()
             .map(|dir| lpm_sandbox::WorkspaceReadDir {
-                excluded: workspace_folders.nested_in(&dir),
-                dir,
+                excluded: workspace_folders
+                    .nested_in(dir)
+                    .into_iter()
+                    .filter(|nested| granted_folders.binary_search(nested).is_err())
+                    .collect(),
+                dir: dir.clone(),
             })
             .collect();
         tools.graph_identities.sort_unstable();
