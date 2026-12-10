@@ -585,6 +585,7 @@ impl LifecycleTools {
                     )
                 };
                 let mut entry_link = None;
+                let mut slot_is_link = true;
                 let (provider, provider_meta) = match linked_folder_provider(&slot, &root)? {
                     LinkedProvider::Folder(folder, meta, link) => {
                         entry_link = Some(link);
@@ -599,14 +600,18 @@ impl LifecycleTools {
                         tools.record_identity(&slot, &meta);
                         continue;
                     }
-                    LinkedProvider::Stored => {
+                    LinkedProvider::Stored { link, entry } => {
+                        slot_is_link = link;
                         let provider = slot.canonicalize().map_err(|error| {
                             format!(
                                 "cannot resolve lifecycle dependency {}: {error}",
                                 edge.local
                             )
                         })?;
-                        let provider_meta = read_graph(&provider, &root)?;
+                        let provider_meta = match entry {
+                            Some((entry, meta)) if entry == provider => meta,
+                            _ => read_graph(&provider, &root)?,
+                        };
                         (provider, provider_meta)
                     }
                 };
@@ -630,7 +635,7 @@ impl LifecycleTools {
                 if !unreadable_link {
                     // A dependency named like its package is linked inside
                     // the package's own folder, whose grant reaches its links.
-                    if edge.local != metadata.name && is_link(&slot) {
+                    if edge.local != metadata.name && slot_is_link {
                         tools.dependency_links.push(slot.clone());
                     }
                     tools.dependency_links.extend(entry_link);
@@ -1081,8 +1086,13 @@ fn graph_node_modules(directory: &Path) -> Result<&Path, String> {
 
 /// Where a dependency `slot` leads.
 enum LinkedProvider {
-    /// To a package stored in the virtual store.
-    Stored,
+    /// To a package stored in the virtual store. `link` says whether the
+    /// slot is a link, and `entry` is the store entry the link leads to,
+    /// with its metadata, when the lookup read it.
+    Stored {
+        link: bool,
+        entry: Option<(PathBuf, LinkMeta)>,
+    },
     /// Through a linked store entry to this folder, with the entry's
     /// metadata and its link.
     Folder(PathBuf, LinkMeta, PathBuf),
@@ -1095,30 +1105,34 @@ enum LinkedProvider {
 /// package stored in the virtual store. The slot is read one link at a
 /// time, so the only link followed out of the store is the entry's own.
 fn linked_folder_provider(slot: &Path, links_root: &Path) -> Result<LinkedProvider, String> {
+    let stored = |entry| LinkedProvider::Stored { link: true, entry };
     let Ok(target) = std::fs::read_link(slot) else {
-        return Ok(LinkedProvider::Stored);
+        return Ok(LinkedProvider::Stored {
+            link: false,
+            entry: None,
+        });
     };
     let target = if target.is_absolute() {
         target
     } else {
         match slot.parent() {
             Some(parent) => parent.join(target),
-            None => return Ok(LinkedProvider::Stored),
+            None => return Ok(stored(None)),
         }
     };
     let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) else {
-        return Ok(LinkedProvider::Stored);
+        return Ok(stored(None));
     };
     let Ok(link_holder) = parent.canonicalize() else {
-        return Ok(LinkedProvider::Stored);
+        return Ok(stored(None));
     };
     let entry_package_dir = link_holder.join(leaf);
     if !entry_package_dir.starts_with(links_root) {
-        return Ok(LinkedProvider::Stored);
+        return Ok(stored(None));
     }
     let meta = read_graph(&entry_package_dir, links_root)?;
     if !meta.linked_directory {
-        return Ok(LinkedProvider::Stored);
+        return Ok(stored(Some((entry_package_dir, meta))));
     }
     let is_link = std::fs::symlink_metadata(&entry_package_dir)
         .is_ok_and(|metadata| lpm_common::is_symlink_or_junction(&metadata));
@@ -1206,11 +1220,6 @@ fn installed_dependencies(project_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     }
     dirs.retain(|(_, dir)| dir.is_dir());
     dirs
-}
-
-fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|metadata| lpm_common::is_symlink_or_junction(&metadata))
 }
 
 fn read_graph(directory: &Path, links_root: &Path) -> Result<LinkMeta, String> {
