@@ -106,6 +106,23 @@ pub fn load_sandbox_write_dirs(
     user_allowlist: &[PathBuf],
     home_dir: Option<&Path>,
 ) -> Result<Vec<PathBuf>, SandboxError> {
+    load_sandbox_write_dirs_beside(
+        package_json,
+        project_dir,
+        user_allowlist,
+        home_dir,
+        lpm_common::LpmRoot::from_env().ok().as_ref(),
+    )
+}
+
+/// [`load_sandbox_write_dirs`] with `lpm_root` as LPM's own directory.
+fn load_sandbox_write_dirs_beside(
+    package_json: &Path,
+    project_dir: &Path,
+    user_allowlist: &[PathBuf],
+    home_dir: Option<&Path>,
+    lpm_root: Option<&lpm_common::LpmRoot>,
+) -> Result<Vec<PathBuf>, SandboxError> {
     let raw = match lpm_common::read_text_file_capped(
         package_json,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -162,7 +179,6 @@ pub fn load_sandbox_write_dirs(
         })?
         .map(|root| root.effective);
 
-    let lpm_root = lpm_common::LpmRoot::from_env().ok();
     let mut resolved = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let s = item.as_str().ok_or_else(|| SandboxError::InvalidSpec {
@@ -214,10 +230,13 @@ pub fn load_sandbox_write_dirs(
         if is_inside_project_state(&lexical_candidate, &project_root) {
             return Err(project_state_write_dir_error(package_json, i, s));
         }
-        if let Some(root) = &lpm_root
-            && is_inside_lpm_root(&lexical_candidate, root)
-        {
-            return Err(lpm_root_write_dir_error(package_json, i, s, root));
+        if let Some(root) = lpm_root {
+            if is_inside_lpm_root(&lexical_candidate, root) {
+                return Err(lpm_root_write_dir_error(package_json, i, s, root));
+            }
+            if holds_lpm_root(&lexical_candidate, root) {
+                return Err(lpm_root_holding_write_dir_error(package_json, i, s, root));
+            }
         }
 
         let (authorized_root, suffix, root_kind) = if was_relative {
@@ -260,10 +279,13 @@ pub fn load_sandbox_write_dirs(
         if is_inside_project_state(&effective, &project_root) {
             return Err(project_state_write_dir_error(package_json, i, s));
         }
-        if let Some(root) = &lpm_root
-            && is_inside_lpm_root(&effective, root)
-        {
-            return Err(lpm_root_write_dir_error(package_json, i, s, root));
+        if let Some(root) = lpm_root {
+            if is_inside_lpm_root(&effective, root) {
+                return Err(lpm_root_write_dir_error(package_json, i, s, root));
+            }
+            if holds_lpm_root(&effective, root) {
+                return Err(lpm_root_holding_write_dir_error(package_json, i, s, root));
+            }
         }
 
         resolved.push(effective);
@@ -524,6 +546,29 @@ fn is_inside_project_state(path: &Path, project_root: &AuthorizedRoot) -> bool {
 /// Whether `path` is the LPM home, `$LPM_HOME` or `~/.lpm`, or inside it.
 fn is_inside_lpm_root(path: &Path, root: &lpm_common::LpmRoot) -> bool {
     path.starts_with(root.root()) || path.starts_with(root.identity())
+}
+
+/// Whether `path` holds the LPM home: a script that may write it may
+/// rewrite LPM's store, config, login and approvals inside it.
+fn holds_lpm_root(path: &Path, root: &lpm_common::LpmRoot) -> bool {
+    root.root().starts_with(path) || root.identity().starts_with(path)
+}
+
+fn lpm_root_holding_write_dir_error(
+    package_json: &Path,
+    index: usize,
+    authored: &str,
+    root: &lpm_common::LpmRoot,
+) -> SandboxError {
+    SandboxError::InvalidSpec {
+        reason: format!(
+            "{pj}: `lpm.scripts.sandboxWriteDirs[{index}]` = {authored:?} holds the LPM home \
+             {home}, which holds LPM's own state (config, store, login, approvals). Name a \
+             folder beside it, or move LPM_HOME out of it.",
+            pj = package_json.display(),
+            home = root.root().display(),
+        ),
+    }
 }
 
 fn lpm_root_write_dir_error(
@@ -1446,6 +1491,20 @@ mod tests {
             &tmp.path().join("lpm-home-sibling"),
             &root
         ));
+    }
+
+    #[test]
+    fn sandbox_write_dirs_rejects_a_folder_that_holds_the_lpm_home() {
+        let e = fixture(r#"{"lpm":{"scripts":{"sandboxWriteDirs":["build"]}}}"#);
+        let lpm_home = e.project.join("build").join("lpm-home");
+        fs::create_dir_all(&lpm_home).unwrap();
+        let root = lpm_common::LpmRoot::from_dir(&lpm_home);
+
+        let error =
+            load_sandbox_write_dirs_beside(&e.package_json, &e.project, &[], None, Some(&root))
+                .expect_err("a script that may write the folder may rewrite the store in it");
+
+        assert!(error.to_string().contains("holds the LPM home"), "{error}");
     }
 
     #[test]
