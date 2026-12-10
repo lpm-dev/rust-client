@@ -1147,6 +1147,7 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
         read_project_full: false,
         secret_read_allow: Vec::new(),
         dependency_read_dirs: Vec::new(),
+        dependency_links: Vec::new(),
         workspace_read_dirs: Vec::new(),
         extra_write_dirs: Vec::new(),
     };

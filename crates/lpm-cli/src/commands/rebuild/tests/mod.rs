@@ -4435,6 +4435,36 @@ fn stored_entry(
     (key, package_dir)
 }
 
+/// A linked store entry for `name` in the store at `store_dir`, whose link
+/// leads to `directory`.
+fn linked_entry(
+    store_dir: &Path,
+    name: &str,
+    directory: &Path,
+) -> std::sync::Arc<lpm_store::v2::GraphKey> {
+    let key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
+        &lpm_store::v2::GraphKeyInputs::new(
+            name,
+            "1.0.0",
+            lpm_store::v2::PlatformTuple::current(),
+            lpm_store::v2::LinkerModeTag::Isolated,
+        ),
+    ));
+    lpm_store::v2::Store::at(store_dir.to_path_buf())
+        .populate_linked_directory_entry(lpm_store::v2::LinkedDirectoryEntryRequest {
+            graph_key: std::sync::Arc::clone(&key),
+            source_sri: lpm_store::compute_sri_hash(format!("linked {name}").as_bytes()),
+            directory: directory.to_path_buf(),
+            platform: std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
+                os: "darwin".into(),
+                cpu: "arm64".into(),
+                libc: None,
+            }),
+        })
+        .unwrap();
+    key
+}
+
 /// A registry `consumer` in a store whose dependency `helper` is a linked
 /// entry for the workspace member at `ws/packages/helper` (its publish
 /// directory `dist` when `publish_dir`), whose own install linked `leaf`
@@ -4450,6 +4480,9 @@ struct LinkedMemberFixture {
     linked_folder: PathBuf,
     leaf_dir: PathBuf,
     stray: PathBuf,
+    /// The workspace member `helper2`, canonical, when the member's install
+    /// linked it through its linked store entry.
+    sibling: Option<PathBuf>,
 }
 
 impl LinkedMemberFixture {
@@ -4460,16 +4493,61 @@ impl LinkedMemberFixture {
     /// A consumer whose dependency `helper` is a linked entry to the folder
     /// at `relative` below the fixture's root.
     fn with_folder_at(relative: &str, publish_dir: bool) -> Self {
-        Self::build(relative, publish_dir, false)
+        Self::build(relative, publish_dir, None)
     }
 
     /// A consumer that depends on the stored `leaf` itself too, beside its
     /// linked `helper`.
     fn with_stored_leaf() -> Self {
-        Self::build("ws/packages/helper", false, true)
+        Self::build("ws/packages/helper", false, Some("leaf"))
     }
 
-    fn build(relative: &str, publish_dir: bool, consumer_needs_leaf: bool) -> Self {
+    /// A consumer that depends on the stored `leaf` under its own name,
+    /// `consumer`, which links it inside the consumer's own folder.
+    fn with_leaf_named_like_the_consumer() -> Self {
+        Self::build("ws/packages/helper", false, Some("consumer"))
+    }
+
+    /// A consumer whose linked member `helper` loads the member `helper2`,
+    /// which the member's own install linked through `helper2`'s linked
+    /// store entry.
+    fn with_linked_sibling() -> Self {
+        let mut fixture = Self::new(false);
+        let sibling = fixture.root.path().join("ws/packages/helper2");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(
+            sibling.join("package.json"),
+            r#"{"name":"helper2","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let sibling = sibling.canonicalize().unwrap();
+        let key = linked_entry(&fixture.root.path().join("store"), "helper2", &sibling);
+        lpm_common::create_dir_symlink_or_junction(
+            &fixture
+                .links_root
+                .join(key.dir_name())
+                .join("node_modules/helper2"),
+            &fixture.member.join("node_modules/helper2"),
+        )
+        .unwrap();
+        fixture.sibling = Some(sibling);
+        fixture
+    }
+
+    /// `helper2`'s linked store entry, by its link, canonical.
+    fn sibling_entry_link(&self) -> PathBuf {
+        let through = std::fs::read_link(self.member.join("node_modules/helper2")).unwrap();
+        through
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join("helper2")
+    }
+
+    /// `leaf_as` names the consumer's dependency on the stored `leaf`, when
+    /// it has one.
+    fn build(relative: &str, publish_dir: bool, leaf_as: Option<&str>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let store = lpm_store::v2::Store::at(root.path().join("store"));
         let links_root = store.paths().links_root();
@@ -4503,26 +4581,7 @@ impl LinkedMemberFixture {
         } else {
             member.clone()
         };
-        let helper_key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
-            &lpm_store::v2::GraphKeyInputs::new(
-                "helper",
-                "1.0.0",
-                lpm_store::v2::PlatformTuple::current(),
-                lpm_store::v2::LinkerModeTag::Isolated,
-            ),
-        ));
-        store
-            .populate_linked_directory_entry(lpm_store::v2::LinkedDirectoryEntryRequest {
-                graph_key: std::sync::Arc::clone(&helper_key),
-                source_sri: lpm_store::compute_sri_hash(b"linked helper"),
-                directory: linked_folder.clone(),
-                platform: std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
-                    os: "darwin".into(),
-                    cpu: "arm64".into(),
-                    libc: None,
-                }),
-            })
-            .unwrap();
+        let helper_key = linked_entry(&root.path().join("store"), "helper", &linked_folder);
 
         let mut consumer_deps = vec![lpm_store::v2::link_meta::LinkMetaDep {
             local: "helper".into(),
@@ -4530,9 +4589,9 @@ impl LinkedMemberFixture {
             target_name: "helper".into(),
             target_version: "1.0.0".into(),
         }];
-        if consumer_needs_leaf {
+        if let Some(local) = leaf_as {
             consumer_deps.push(lpm_store::v2::link_meta::LinkMetaDep {
-                local: "leaf".into(),
+                local: local.into(),
                 target_graph_key: leaf_key.digest_hex(),
                 target_name: "leaf".into(),
                 target_version: "1.0.0".into(),
@@ -4548,12 +4607,18 @@ impl LinkedMemberFixture {
             &consumer_links.join("helper"),
         )
         .unwrap();
-        if consumer_needs_leaf {
-            lpm_common::create_dir_symlink_or_junction(
+        match leaf_as {
+            Some("leaf") => lpm_common::create_dir_symlink_or_junction(
                 Path::new(&format!("../../{}/node_modules/leaf", leaf_key.dir_name())),
                 &consumer_links.join("leaf"),
             )
-            .unwrap();
+            .unwrap(),
+            Some(local) => {
+                let own = consumer_dir.join("node_modules");
+                std::fs::create_dir_all(&own).unwrap();
+                lpm_common::create_dir_symlink_or_junction(&leaf_dir, &own.join(local)).unwrap();
+            }
+            None => {}
         }
         let leaf_dir = leaf_dir.canonicalize().unwrap();
         let stray = stray.canonicalize().unwrap();
@@ -4566,6 +4631,7 @@ impl LinkedMemberFixture {
             linked_folder,
             leaf_dir,
             stray,
+            sibling: None,
         }
     }
 
@@ -4573,6 +4639,9 @@ impl LinkedMemberFixture {
         let mut folders = HashMap::new();
         folders.insert(self.member.clone(), self.member.clone());
         folders.insert(self.linked_folder.clone(), self.member.clone());
+        if let Some(sibling) = &self.sibling {
+            folders.insert(sibling.clone(), sibling.clone());
+        }
         lifecycle_tools::WorkspaceFolders::from_folders(folders)
     }
 
@@ -4637,31 +4706,92 @@ fn a_lifecycle_package_depending_on_a_linked_member_reads_the_member_and_what_it
     );
 }
 
-/// The store directory holding the link of the linked entry the fixture's
-/// consumer reaches its helper through.
-fn linked_entry_holder(fixture: &LinkedMemberFixture) -> PathBuf {
+/// The store directory holding the fixture's consumer's own dependency
+/// links.
+fn consumer_links(fixture: &LinkedMemberFixture) -> PathBuf {
+    fixture
+        .consumer_dir
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+}
+
+/// The link of the linked store entry the fixture's consumer reaches its
+/// helper through.
+fn linked_entry_link(fixture: &LinkedMemberFixture) -> PathBuf {
     let slot = fixture.consumer_dir.parent().unwrap().join("helper");
     let entry_link = slot
         .parent()
         .unwrap()
         .join(std::fs::read_link(&slot).unwrap());
-    entry_link.parent().unwrap().canonicalize().unwrap()
+    entry_link
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("helper")
 }
 
 #[test]
-fn a_script_may_pass_through_the_store_entry_of_a_linked_folder_it_reads_but_not_of_one_withheld() {
-    let fixture = LinkedMemberFixture::new(false);
-    let holder = linked_entry_holder(&fixture);
+fn a_script_resolves_the_links_to_the_stored_and_linked_dependencies_it_reads() {
+    let fixture = LinkedMemberFixture::with_stored_leaf();
 
-    let read = fixture.prepare(&fixture.workspace_folders()).unwrap();
-    let read_dirs = read.sandbox_read_dirs();
-    assert!(read_dirs.contains(&holder), "{read_dirs:?}");
+    let links = fixture
+        .prepare(&fixture.workspace_folders())
+        .unwrap()
+        .dependency_links;
+
+    for link in [
+        consumer_links(&fixture).join("helper"),
+        consumer_links(&fixture).join("leaf"),
+        linked_entry_link(&fixture),
+    ] {
+        assert!(
+            links.contains(&link),
+            "Node takes each dependency's real path through {}: {links:?}",
+            link.display()
+        );
+    }
+}
+
+#[test]
+fn a_dependency_named_like_its_package_is_resolved_through_the_package_s_own_folder() {
+    let fixture = LinkedMemberFixture::with_leaf_named_like_the_consumer();
+    let own = fixture.consumer_dir.canonicalize().unwrap();
+
+    let tools = fixture.prepare(&fixture.workspace_folders()).unwrap();
+
+    let read_dirs = tools.sandbox_read_dirs();
+    assert!(read_dirs.contains(&fixture.leaf_dir), "{read_dirs:?}");
     assert!(
-        !read_dirs.iter().any(|dir| dir.starts_with(&fixture.member)),
-        "the folder itself is read as a workspace folder, not a dependency: {read_dirs:?}"
+        !read_dirs
+            .iter()
+            .any(|dir| dir.starts_with(&own) && *dir != own),
+        "nothing the package's scripts can change is read as a folder of its own: {read_dirs:?}"
     );
+    assert!(
+        !tools
+            .dependency_links
+            .iter()
+            .any(|link| link.starts_with(&own)),
+        "a link inside the package's own folder is the folder's to grant: {:?}",
+        tools.dependency_links
+    );
+    assert!(
+        tools
+            .dependency_links
+            .contains(&consumer_links(&fixture).join("helper")),
+        "{:?}",
+        tools.dependency_links
+    );
+}
 
-    let withheld = fixture
+#[test]
+fn a_link_only_to_a_withheld_folder_adds_nothing_to_resolve() {
+    let fixture = LinkedMemberFixture::with_stored_leaf();
+
+    let tools = fixture
         .prepare(&link_folders(
             &fixture,
             &[],
@@ -4671,26 +4801,55 @@ fn a_script_may_pass_through_the_store_entry_of_a_linked_folder_it_reads_but_not
             "lpm",
         ))
         .unwrap();
+
+    assert_eq!(
+        tools.dependency_links,
+        [consumer_links(&fixture).join("leaf")],
+        "only the stored dependency's link: the withheld folder's link and its store entry's stay closed"
+    );
     assert!(
-        !withheld.sandbox_read_dirs().contains(&holder),
+        !tools
+            .sandbox_read_dirs()
+            .iter()
+            .any(|dir| dir.starts_with(&fixture.member)),
         "{:?}",
-        withheld.sandbox_read_dirs()
+        tools.sandbox_read_dirs()
     );
 }
 
-/// The store directory holding the fixture's consumer's own dependency
-/// links.
-fn consumer_link_holder(fixture: &LinkedMemberFixture) -> PathBuf {
-    fixture
-        .consumer_dir
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap()
+#[test]
+fn a_script_resolves_the_store_entry_a_linked_member_reaches_another_member_through() {
+    let fixture = LinkedMemberFixture::with_linked_sibling();
+    let entry_link = fixture.sibling_entry_link();
+
+    let read = fixture.prepare(&fixture.workspace_folders()).unwrap();
+    let mut no_sibling = HashMap::new();
+    no_sibling.insert(fixture.member.clone(), fixture.member.clone());
+    let unread = fixture
+        .prepare(&lifecycle_tools::WorkspaceFolders::from_folders(no_sibling))
+        .unwrap();
+
+    assert!(
+        read.workspace_read_dirs
+            .iter()
+            .any(|folder| Some(&folder.dir) == fixture.sibling.as_ref()),
+        "{:?}",
+        read.workspace_read_dirs
+    );
+    assert!(
+        read.dependency_links.contains(&entry_link),
+        "Node takes helper2's real path through its store entry's link: {:?}",
+        read.dependency_links
+    );
+    assert!(
+        !unread.dependency_links.contains(&entry_link),
+        "{:?}",
+        unread.dependency_links
+    );
 }
 
 #[test]
-fn a_script_may_stat_the_links_to_the_stored_and_linked_dependencies_it_reads() {
+fn a_script_reads_no_store_directory_just_to_reach_the_links_in_it() {
     let fixture = LinkedMemberFixture::with_stored_leaf();
 
     let read_dirs = fixture
@@ -4698,45 +4857,17 @@ fn a_script_may_stat_the_links_to_the_stored_and_linked_dependencies_it_reads() 
         .unwrap()
         .sandbox_read_dirs();
 
-    assert!(
-        read_dirs.contains(&consumer_link_holder(&fixture)),
-        "Node stats each dependency link before it reads through it: {read_dirs:?}"
-    );
     assert!(read_dirs.contains(&fixture.leaf_dir), "{read_dirs:?}");
-    assert!(
-        read_dirs.contains(&linked_entry_holder(&fixture)),
-        "{read_dirs:?}"
-    );
-}
-
-#[test]
-fn a_link_only_to_a_withheld_folder_opens_no_store_directory_on_the_way() {
-    let fixture = LinkedMemberFixture::new(false);
-
-    let read_dirs = fixture
-        .prepare(&link_folders(
-            &fixture,
-            &[],
-            "proj",
-            "proj",
-            Some("home"),
-            "lpm",
-        ))
-        .unwrap()
-        .sandbox_read_dirs();
-
-    assert!(
-        !read_dirs.contains(&consumer_link_holder(&fixture)),
-        "{read_dirs:?}"
-    );
-    assert!(
-        !read_dirs.contains(&linked_entry_holder(&fixture)),
-        "{read_dirs:?}"
-    );
-    assert!(
-        !read_dirs.iter().any(|dir| dir.starts_with(&fixture.member)),
-        "{read_dirs:?}"
-    );
+    for holder in [
+        consumer_links(&fixture),
+        linked_entry_link(&fixture).parent().unwrap().to_path_buf(),
+    ] {
+        assert!(
+            !read_dirs.contains(&holder),
+            "{} holds links and the package's own folder: {read_dirs:?}",
+            holder.display()
+        );
+    }
 }
 
 #[cfg(unix)]

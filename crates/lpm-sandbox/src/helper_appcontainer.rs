@@ -743,7 +743,7 @@ pub fn run_appcontainer_spawn(args: HelperArgs) -> Result<i32, AppContainerError
     // secret that doesn't exist yet is named too: one that appears while
     // the trees are granted is still denied.
     refuse_secrets_that_cannot_be_denied(&args.secret_read_denied_paths)?;
-    let mut prepared_access = setup::prepare(&args, &sid, |traversed| {
+    let mut prepared_access = setup::prepare(&args, &sid, |traversed, links| {
         let Some(record) = &args.grant_record else {
             return Ok(());
         };
@@ -751,6 +751,7 @@ pub fn run_appcontainer_spawn(args: HelperArgs) -> Result<i32, AppContainerError
             record,
             &identity::RunAccess {
                 traversed: traversed.to_vec(),
+                links: links.to_vec(),
                 denied: args.secret_read_denied_paths.clone(),
                 // A Job the caller holds keeps the script running after
                 // this helper is stopped, so whoever takes this run's
@@ -952,8 +953,10 @@ pub fn run_appcontainer_spawn(args: HelperArgs) -> Result<i32, AppContainerError
     for denial in secret_denials.iter_mut().rev() {
         denial.remove()?;
     }
+    let (traversed, links) = prepared_access.release();
     let taken_back = identity::RunAccess {
-        traversed: prepared_access.release(),
+        traversed,
+        links,
         denied: args.secret_read_denied_paths.clone(),
         jobs: args.job.iter().cloned().collect(),
     };

@@ -1348,6 +1348,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1553,6 +1554,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: folders
                 .iter()
                 .map(|folder| crate::WorkspaceReadDir {
@@ -1982,6 +1984,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: folders
                 .iter()
                 .map(|folder| crate::WorkspaceReadDir {

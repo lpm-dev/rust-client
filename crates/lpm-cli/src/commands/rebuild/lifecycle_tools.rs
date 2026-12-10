@@ -433,14 +433,13 @@ pub(super) struct LifecycleTools {
     /// The linked folders the package's dependencies lead to that the script
     /// may not read, each with why.
     pub(super) withheld_links: Vec<(PathBuf, WithheldReason)>,
-    /// The store directories holding the links a script passes through to
-    /// the dependencies it reads: each reading package's own dependency
-    /// links, and the link of a read linked folder's store entry. Node
-    /// stats a link before it reads through it, and the Windows sandbox
-    /// lets a script stat an entry only in a directory it may read. A
-    /// link is never followed by a grant, so this grants nothing of what
-    /// it leads to.
-    pub(super) link_holders: Vec<PathBuf>,
+    /// The links the script resolves on its way to the dependencies it may
+    /// read: each one's link in its dependent's store entry, and the link
+    /// of a read linked folder's store entry, including one a linked
+    /// folder's own install reaches another through. Node takes the real
+    /// path of every module it loads, which reads each link on the way. A
+    /// link to a folder the script may not read adds nothing.
+    pub(super) dependency_links: Vec<PathBuf>,
 }
 
 /// npm's own `node-gyp` as a script gets it: a command in a directory of
@@ -485,7 +484,7 @@ impl LifecycleTools {
             project_bins: matches!(scope, ToolScope::Dependencies),
             node_gyp: None,
             withheld_links: Vec::new(),
-            link_holders: Vec::new(),
+            dependency_links: Vec::new(),
         };
         // An approved script may start `node-gyp` from anywhere in what it
         // runs. A script that runs on its green tier starts only the tools
@@ -515,6 +514,9 @@ impl LifecycleTools {
         // Each granted folder with the ancestor below which its path holds
         // no withheld name.
         let mut granted_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Each linked folder a read linked folder's install reaches through
+        // a linked store entry, with the entry's link.
+        let mut entries_between_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
         let approved = matches!(scope, ToolScope::Dependencies);
         if let ToolScope::GreenTools {
             registry_packages,
@@ -565,10 +567,10 @@ impl LifecycleTools {
                         edge.local
                     )
                 };
-                let mut link_holder = None;
+                let mut entry_link = None;
                 let (provider, provider_meta) = match linked_folder_provider(&slot, &root)? {
-                    LinkedProvider::Folder(folder, meta, holder) => {
-                        link_holder = Some(holder);
+                    LinkedProvider::Folder(folder, meta, link) => {
+                        entry_link = Some(link);
                         (without_data_volume_prefix(&folder).into_owned(), meta)
                     }
                     // A link to a folder that doesn't exist yet: nothing to
@@ -609,14 +611,14 @@ impl LifecycleTools {
                         }
                     }
                 });
-                if matches!(linked_project, Some(Some(_))) {
-                    tools.link_holders.extend(link_holder);
-                }
                 let unreadable_link = matches!(linked_project, Some(None));
                 if !unreadable_link {
-                    tools
-                        .link_holders
-                        .extend(slot.parent().map(Path::to_path_buf));
+                    // A dependency named like its package is linked inside
+                    // the package's own folder, whose grant reaches its links.
+                    if edge.local != metadata.name && is_link(&slot) {
+                        tools.dependency_links.push(slot.clone());
+                    }
+                    tools.dependency_links.extend(entry_link);
                 }
                 if directory == package_dir
                     && !unreadable_link
@@ -667,7 +669,13 @@ impl LifecycleTools {
                     if folder != project {
                         tools.read_dirs.push(project.join("node_modules"));
                     }
-                    for dependency in installed_dependency_dirs(&project) {
+                    for (installed, dependency) in installed_dependencies(&project) {
+                        if let Ok(LinkedProvider::Folder(folder, _, link)) =
+                            linked_folder_provider(&installed, &root)
+                        {
+                            entries_between_folders
+                                .push((without_data_volume_prefix(&folder).into_owned(), link));
+                        }
                         if !visited.insert(dependency.clone()) {
                             continue;
                         }
@@ -711,6 +719,20 @@ impl LifecycleTools {
         tools.read_dirs.dedup();
         granted_folders.sort_unstable();
         granted_folders.dedup_by(|left, right| left.0 == right.0);
+        tools
+            .dependency_links
+            .extend(
+                entries_between_folders
+                    .into_iter()
+                    .filter_map(|(folder, link)| {
+                        granted_folders
+                            .binary_search_by(|(granted, _)| granted.cmp(&folder))
+                            .is_ok()
+                            .then_some(link)
+                    }),
+            );
+        tools.dependency_links.sort_unstable();
+        tools.dependency_links.dedup();
         tools.withheld_links.sort_unstable();
         tools.withheld_links.dedup();
         // A project nested in a granted folder is withheld from it unless
@@ -805,13 +827,7 @@ impl LifecycleTools {
     /// given.
     pub(super) fn sandbox_read_dirs(&self) -> Vec<PathBuf> {
         let offered = self.node_gyp.iter().flat_map(|offered| &offered.read_dirs);
-        let mut dirs: Vec<PathBuf> = self
-            .read_dirs
-            .iter()
-            .chain(offered)
-            .chain(&self.link_holders)
-            .cloned()
-            .collect();
+        let mut dirs: Vec<PathBuf> = self.read_dirs.iter().chain(offered).cloned().collect();
         dirs.sort_unstable();
         dirs.dedup();
         dirs
@@ -1035,7 +1051,7 @@ enum LinkedProvider {
     /// To a package stored in the virtual store.
     Stored,
     /// Through a linked store entry to this folder, with the entry's
-    /// metadata and the store directory that holds the entry's link.
+    /// metadata and its link.
     Folder(PathBuf, LinkMeta, PathBuf),
     /// Through a linked store entry to a folder that doesn't exist yet.
     Missing(LinkMeta),
@@ -1077,7 +1093,7 @@ fn linked_folder_provider(slot: &Path, links_root: &Path) -> Result<LinkedProvid
         return Err("a linked folder's store entry holds files instead of a link".into());
     }
     match entry_package_dir.canonicalize() {
-        Ok(folder) => Ok(LinkedProvider::Folder(folder, meta, link_holder)),
+        Ok(folder) => Ok(LinkedProvider::Folder(folder, meta, entry_package_dir)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(LinkedProvider::Missing(meta))
         }
@@ -1121,12 +1137,16 @@ fn in_home_hiding_place(dir: &Path, from: &Path, from_home: bool) -> bool {
             .any(|component| component.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
 }
 
-/// The packages a project's install linked into `project_dir/node_modules`,
-/// by their real directories.
-fn installed_dependency_dirs(project_dir: &Path) -> Vec<PathBuf> {
+/// The packages a project's install linked into `project_dir/node_modules`:
+/// each one's entry there, with its real directory.
+fn installed_dependencies(project_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     let node_modules = project_dir.join("node_modules");
     let Ok(entries) = std::fs::read_dir(&node_modules) else {
         return Vec::new();
+    };
+    let with_real_dir = |path: PathBuf| {
+        let dir = path.canonicalize().ok()?;
+        Some((path, dir))
     };
     let mut dirs = Vec::new();
     for entry in entries.flatten() {
@@ -1145,14 +1165,19 @@ fn installed_dependency_dirs(project_dir: &Path) -> Vec<PathBuf> {
             dirs.extend(
                 scoped
                     .flatten()
-                    .filter_map(|entry| entry.path().canonicalize().ok()),
+                    .filter_map(|entry| with_real_dir(entry.path())),
             );
-        } else if let Ok(dir) = path.canonicalize() {
-            dirs.push(dir);
+        } else {
+            dirs.extend(with_real_dir(path));
         }
     }
-    dirs.retain(|dir| dir.is_dir());
+    dirs.retain(|(_, dir)| dir.is_dir());
     dirs
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| lpm_common::is_symlink_or_junction(&metadata))
 }
 
 fn read_graph(directory: &Path, links_root: &Path) -> Result<LinkMeta, String> {

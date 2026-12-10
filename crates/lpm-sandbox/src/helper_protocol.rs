@@ -40,8 +40,8 @@ use std::path::PathBuf;
 /// Bumping this constant requires coordinated work on both the
 /// parent serializer ([`crate`]-side `AppContainerSandbox::spawn`)
 /// and the helper-side parser; during development the only
-/// valid value is `5` (`--listable-dirs-file` arrived in 5).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// valid value is `6` (`--readable-links-file` arrived in 6).
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The only argument with which `lpm-sandbox-helper.exe` prints
 /// [`HELPER_RELEASE`] and exits. A helper from before it knew this flag
@@ -178,6 +178,12 @@ pub struct HelperArgs {
     /// one stays closed, and comes off when the run ends, as the run's way
     /// through the directories above its trees does.
     pub listable_dirs: Vec<PathBuf>,
+    /// Links the AppContainer SID may resolve for the run
+    /// (`--readable-links-file`): stat each link itself and read where it
+    /// leads, as Node does for every module it loads, and nothing of what
+    /// it leads to. The access comes off when the run ends, as the run's
+    /// way through the directories above its trees does.
+    pub readable_links: Vec<PathBuf>,
     /// Directories to grant Read+Execute on with **best-effort**
     /// semantics: a root-level grant failure is logged at WARN but
     /// the spawn proceeds. Used for PATH-derived tool dirs (e.g.
@@ -376,6 +382,7 @@ pub enum ParseError {
 /// | `--readable-dir` | absolute path | zero+ (strict — root-grant failure is fatal) |
 /// | `--readable-dirs-file` | absolute path of a file of absolute paths, one per line, each read like `--readable-dir` | optional, once |
 /// | `--listable-dirs-file` | absolute path of a file of absolute directory paths, one per line, each listable for the run | optional, once |
+/// | `--readable-links-file` | absolute path of a file of absolute link paths, one per line, each resolvable for the run | optional, once |
 /// | `--readable-dir-best-effort` | absolute path | zero+ (root-grant failure logs WARN + continues) |
 /// | `--writable-dir` | absolute path | zero+ |
 /// | `--secret-read-deny` | absolute path | zero+ |
@@ -411,6 +418,7 @@ where
     let mut sweep_record: Option<PathBuf> = None;
     let mut readable_dirs: Vec<PathBuf> = Vec::new();
     let mut listable_dirs: Vec<PathBuf> = Vec::new();
+    let mut readable_links: Vec<PathBuf> = Vec::new();
     let mut seen_path_lists: Vec<&'static str> = Vec::new();
     let mut best_effort_readable_dirs: Vec<PathBuf> = Vec::new();
     let mut writable_dirs: Vec<PathBuf> = Vec::new();
@@ -518,6 +526,13 @@ where
                 listable_dirs.extend(path_list_value(
                     &mut it,
                     LISTABLE_DIRS_FILE,
+                    &mut seen_path_lists,
+                )?);
+            }
+            READABLE_LINKS_FILE => {
+                readable_links.extend(path_list_value(
+                    &mut it,
+                    READABLE_LINKS_FILE,
                     &mut seen_path_lists,
                 )?);
             }
@@ -645,6 +660,7 @@ where
         sweep_record,
         readable_dirs,
         listable_dirs,
+        readable_links,
         best_effort_readable_dirs,
         writable_dirs,
         secret_read_denied_paths,
@@ -662,6 +678,7 @@ where
 
 const READABLE_DIRS_FILE: &str = "--readable-dirs-file";
 const LISTABLE_DIRS_FILE: &str = "--listable-dirs-file";
+const READABLE_LINKS_FILE: &str = "--readable-links-file";
 
 /// The files of paths `argv`, the helper's arguments, names before its
 /// `--`: those the parent wrote for this run alone, which the helper
@@ -673,7 +690,9 @@ pub fn path_list_files(argv: &[OsString]) -> Vec<PathBuf> {
         if argument == "--" {
             break;
         }
-        if (argument == READABLE_DIRS_FILE || argument == LISTABLE_DIRS_FILE)
+        if [READABLE_DIRS_FILE, LISTABLE_DIRS_FILE, READABLE_LINKS_FILE]
+            .iter()
+            .any(|flag| argument == *flag)
             && let Some(file) = arguments.next()
             && is_windows_absolute(file)
         {
@@ -818,7 +837,7 @@ mod tests {
     use super::*;
 
     /// [`PROTOCOL_VERSION`] as an argv value.
-    const VERSION: &str = "5";
+    const VERSION: &str = "6";
 
     #[test]
     fn the_tests_send_the_current_protocol_version() {
@@ -1525,6 +1544,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_argv_gives_the_links_a_readable_links_file_names_to_resolve_and_no_more() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("links.txt");
+        std::fs::write(
+            &list,
+            "C:\\store\\a\\node_modules\\b\nC:\\store\\a\\node_modules\\@s\\c\n",
+        )
+        .unwrap();
+        let list = absolute_argument(&list);
+
+        let parsed = parse_argv(argv_with(&["--readable-links-file", &list])).unwrap();
+
+        assert_eq!(
+            parsed.readable_links,
+            vec![
+                PathBuf::from("C:\\store\\a\\node_modules\\b"),
+                PathBuf::from("C:\\store\\a\\node_modules\\@s\\c"),
+            ]
+        );
+        assert!(parsed.readable_dirs.is_empty() && parsed.listable_dirs.is_empty());
+    }
+
+    #[test]
     fn parse_argv_refuses_a_second_file_of_paths_for_one_flag() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.txt");
@@ -1533,7 +1575,11 @@ mod tests {
         std::fs::write(&second, "C:\\ws\\b\n").unwrap();
         let (first, second) = (absolute_argument(&first), absolute_argument(&second));
 
-        for flag in ["--readable-dirs-file", "--listable-dirs-file"] {
+        for flag in [
+            "--readable-dirs-file",
+            "--listable-dirs-file",
+            "--readable-links-file",
+        ] {
             assert_eq!(
                 parse_argv(argv_with(&[flag, &first, flag, &second])),
                 Err(ParseError::RepeatedFlag(flag.to_string())),
@@ -1550,6 +1596,8 @@ mod tests {
             "C:\\lpm\\sandbox\\reads.txt",
             "--listable-dirs-file",
             "C:\\lpm\\sandbox\\lists.txt",
+            "--readable-links-file",
+            "C:\\lpm\\sandbox\\links.txt",
             "--readable-dirs-file",
             "relative.txt",
             "--",
@@ -1564,6 +1612,7 @@ mod tests {
             vec![
                 PathBuf::from("C:\\lpm\\sandbox\\reads.txt"),
                 PathBuf::from("C:\\lpm\\sandbox\\lists.txt"),
+                PathBuf::from("C:\\lpm\\sandbox\\links.txt"),
             ]
         );
     }

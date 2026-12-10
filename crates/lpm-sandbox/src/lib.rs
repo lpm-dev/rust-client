@@ -282,6 +282,14 @@ pub struct SandboxSpec {
     /// Validated installed dependency directories and lifecycle tool shims.
     /// Internal callers supply these read-only roots after resolving the package graph.
     pub dependency_read_dirs: Vec<PathBuf>,
+    /// The links a script resolves on its way to the dependencies it reads,
+    /// absolute: each dependency's link in its dependent's store entry, and
+    /// the link of a linked folder's store entry. Node takes the real path
+    /// of every module it loads, which stats each link and reads where it
+    /// leads. The Windows backend lets the script do that on these links
+    /// and on nothing they lead to. Seatbelt lets a script stat anything
+    /// and Landlock doesn't govern it, so the other backends ignore them.
+    pub dependency_links: Vec<PathBuf>,
     /// Workspace folders the script's dependencies link to (workspace
     /// members, or the root), which hold the user's files rather than store
     /// content. The script reads each folder's own files only: not the
@@ -1418,15 +1426,21 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
         .workspace_read_dirs
         .iter()
         .flat_map(|folder| std::iter::once(&folder.dir).chain(&folder.excluded));
-    for path in spec.dependency_read_dirs.iter().chain(workspace_paths) {
+    for path in spec
+        .dependency_read_dirs
+        .iter()
+        .chain(&spec.dependency_links)
+        .chain(workspace_paths)
+    {
         if !path.is_absolute()
             || path
                 .components()
                 .any(|component| matches!(component, std::path::Component::ParentDir))
         {
             return Err(SandboxError::InvalidSpec {
-                reason: "dependency read directories must be absolute without parent traversal"
-                    .into(),
+                reason:
+                    "dependency read directories and links must be absolute without parent traversal"
+                        .into(),
             });
         }
     }
@@ -1547,6 +1561,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1798,6 +1813,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![],
         };
@@ -1821,6 +1837,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![],
         };
@@ -1843,6 +1860,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1931,6 +1949,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1995,6 +2014,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![extra_a.clone(), extra_b.clone()],
         };
@@ -2143,6 +2163,29 @@ mod tests {
             validate_spec(&s),
             Err(SandboxError::InvalidSpec { reason }) if reason.contains("extra_write_dirs[0]")
         ));
+    }
+
+    #[test]
+    fn validate_spec_rejects_a_dependency_link_that_is_relative_or_climbs_out() {
+        let absolute = sample_spec().store_root.join("links");
+        for link in [
+            PathBuf::from("links/dependency"),
+            absolute.join("..").join("dependency"),
+        ] {
+            let mut s = sample_spec();
+            s.dependency_links.push(link.clone());
+            assert!(
+                matches!(
+                    validate_spec(&s),
+                    Err(SandboxError::InvalidSpec { reason }) if reason.contains("absolute without parent traversal")
+                ),
+                "{}",
+                link.display()
+            );
+        }
+        let mut s = sample_spec();
+        s.dependency_links.push(absolute.join("dependency"));
+        assert!(validate_spec(&s).is_ok());
     }
 
     #[test]

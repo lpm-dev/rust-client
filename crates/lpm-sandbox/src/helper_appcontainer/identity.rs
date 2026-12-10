@@ -46,6 +46,9 @@ pub(super) struct RunAccess {
     /// Directories the identity may pass through to reach its trees.
     #[serde(default)]
     pub(super) traversed: Vec<PathBuf>,
+    /// Links the identity may resolve on its way to what it reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) links: Vec<PathBuf>,
     /// Secrets the identity is denied reading.
     #[serde(default)]
     pub(super) denied: Vec<PathBuf>,
@@ -58,7 +61,10 @@ pub(super) struct RunAccess {
 
 impl RunAccess {
     fn is_empty(&self) -> bool {
-        self.traversed.is_empty() && self.denied.is_empty() && self.jobs.is_empty()
+        self.traversed.is_empty()
+            && self.links.is_empty()
+            && self.denied.is_empty()
+            && self.jobs.is_empty()
     }
 
     /// Names `other`'s entries too, each once.
@@ -71,6 +77,7 @@ impl RunAccess {
             }
         }
         add(&mut self.traversed, &other.traversed);
+        add(&mut self.links, &other.links);
         add(&mut self.denied, &other.denied);
         add(&mut self.jobs, &other.jobs);
     }
@@ -79,6 +86,7 @@ impl RunAccess {
     fn remove(&mut self, other: &Self) {
         self.traversed
             .retain(|path| !other.traversed.contains(path));
+        self.links.retain(|path| !other.links.contains(path));
         self.denied.retain(|path| !other.denied.contains(path));
         self.jobs.retain(|name| !other.jobs.contains(name));
     }
@@ -529,9 +537,9 @@ fn end_what_stopped_runs_left_running(
     Ok(held)
 }
 
-/// Removes the identity's traversal of each directory `access` names and
-/// its read denial on each secret. An entry that is gone, or became a
-/// link, holds neither. Says what it couldn't take back, and the first
+/// Removes the identity's traversal of each directory `access` names, its
+/// access to each link, and its read denial on each secret. An entry that
+/// is gone, or became a link or stopped being one, holds none of it. Says what it couldn't take back, and the first
 /// reason. `held_jobs` are those of `access` that something still holds.
 fn take_back(
     access: &RunAccess,
@@ -561,6 +569,13 @@ fn take_back(
             Ok(_) => {}
             Err(error) if left_the_tree(&error) => {}
             Err(error) => keep(&mut left.traversed, path, error),
+        }
+    }
+    for path in &access.links {
+        match setup::remove_allowed_link_aces_where(path, granted) {
+            Ok(_) => {}
+            Err(error) if left_the_tree(&error) => {}
+            Err(error) => keep(&mut left.links, path, error),
         }
     }
     for path in &access.denied {
@@ -1255,7 +1270,7 @@ mod tests {
         std::fs::create_dir(&beside).unwrap();
         let mut passable = false;
         let stopped_above = without_privileges(|| {
-            setup::prepare(&reading(&beside), &sid, |_| {
+            setup::prepare(&reading(&beside), &sid, |_, _| {
                 passable = true;
                 Err(AppContainerError::Setup {
                     reason: "ended before anything is set".into(),
@@ -1271,7 +1286,7 @@ mod tests {
         let mut recorded = false;
 
         let stopped = without_privileges(|| {
-            setup::prepare(&reading(&project), &sid, |_| {
+            setup::prepare(&reading(&project), &sid, |_, _| {
                 recorded = true;
                 Ok(())
             })
@@ -1531,6 +1546,7 @@ mod tests {
         let trees = vec![PathBuf::from(r"C:\one"), PathBuf::from(r"C:\two")];
         let run = RunAccess {
             traversed: vec![PathBuf::from(r"C:\")],
+            links: vec![PathBuf::from(r"C:\store\one\node_modules\dependency")],
             denied: vec![PathBuf::from(r"C:\one\.env")],
             jobs: vec![r"Global\LpmSandboxRun-1".to_owned()],
         };
@@ -1594,6 +1610,7 @@ mod tests {
     fn stopped_run(record: &Path, passed: &Path, secret: &Path, sid: PSID) -> RunAccess {
         let access = RunAccess {
             traversed: vec![passed.to_path_buf()],
+            links: Vec::new(),
             denied: vec![secret.to_path_buf()],
             jobs: Vec::new(),
         };
@@ -1624,6 +1641,33 @@ mod tests {
         assert!(read.run.is_empty());
         assert_eq!(read.trees, [tree], "the identity's trees stay recorded");
         delete_profile(&name);
+    }
+
+    #[test]
+    fn the_next_run_takes_back_the_links_a_stopped_run_resolved() {
+        let name = unique_name("LpmIdentityStoppedLinks");
+        let sid = derive_appcontainer_sid(&name).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (_, link) = tree_with_a_link(root.path(), "entry");
+        let record = root.path().join("grants.json");
+        record_run_access(
+            &record,
+            &RunAccess {
+                links: vec![link.clone()],
+                ..RunAccess::default()
+            },
+        )
+        .unwrap();
+        setup::resolve_link(&link, sid.0).unwrap();
+        assert!(setup::link_grants(&link, sid.0, setup::LINK_ACCESS));
+
+        take_back_run_access(&record, sid.0).unwrap();
+
+        assert!(
+            !setup::link_grants(&link, sid.0, setup::LINK_ACCESS),
+            "a stopped run's access to a link comes off before the next run starts"
+        );
+        assert!(read_record(&record).run.is_empty());
     }
 
     #[test]
@@ -1757,6 +1801,7 @@ mod tests {
         record_grants(&record, &[kept.clone(), dropped]).unwrap();
         let left = RunAccess {
             traversed: vec![root.path().to_path_buf()],
+            links: Vec::new(),
             denied: vec![root.path().join(".env")],
             jobs: Vec::new(),
         };
@@ -1773,11 +1818,13 @@ mod tests {
         let record = directory.path().join("grants.json");
         let kept = RunAccess {
             traversed: vec![PathBuf::from(r"C:\kept")],
+            links: Vec::new(),
             denied: Vec::new(),
             jobs: Vec::new(),
         };
         let ended = RunAccess {
             traversed: vec![PathBuf::from(r"C:\Users")],
+            links: Vec::new(),
             denied: vec![PathBuf::from(r"C:\Users\me\.env")],
             jobs: Vec::new(),
         };
@@ -1802,6 +1849,7 @@ mod tests {
             &record,
             &RunAccess {
                 traversed: vec![root.path().join("removed")],
+                links: Vec::new(),
                 denied: vec![root.path().join("removed").join(".env")],
                 jobs: Vec::new(),
             },

@@ -1403,13 +1403,51 @@ pub(super) struct PreparedAccess<'a> {
     pub(super) capabilities: Vec<CapabilitySid>,
     pub(super) configured_tools: HashSet<PathBuf>,
     temporary: Vec<PathBuf>,
+    /// The links the run's identity may resolve until the run ends.
+    links: Vec<PathBuf>,
     invocation: &'a SidGuard,
 }
 
-impl PreparedAccess<'_> {
-    /// Takes back the traversal this run set on directories outside its
-    /// trees, and says which it took back. One it couldn't is logged.
-    pub(super) fn release(&mut self) -> Vec<PathBuf> {
+impl<'a> PreparedAccess<'a> {
+    fn new(invocation: &'a SidGuard) -> Self {
+        Self {
+            capabilities: Vec::new(),
+            configured_tools: HashSet::new(),
+            temporary: Vec::new(),
+            links: Vec::new(),
+            invocation,
+        }
+    }
+
+    /// Lets the run's identity resolve each of `links` until the run ends
+    /// (see [`resolve_link`]).
+    fn resolve_links(&mut self, links: &[PathBuf]) -> Result<(), AppContainerError> {
+        for link in links {
+            resolve_link(link, self.invocation.0)?;
+            self.links.push(link.clone());
+        }
+        Ok(())
+    }
+
+    /// Takes back what this run set outside its trees, and says what it
+    /// took back: the directories it passed through, then the links it
+    /// resolved. What it couldn't take back is logged.
+    pub(super) fn release(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let sid = self.invocation.0;
+        let mut released_links = Vec::with_capacity(self.links.len());
+        for link in std::mem::take(&mut self.links).into_iter().rev() {
+            // SAFETY: both SIDs are valid for the comparison.
+            match remove_allowed_link_aces_where(&link, |ace| unsafe { EqualSid(ace, sid) != 0 }) {
+                Ok(_) => released_links.push(link),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "lpm_sandbox::helper_appcontainer",
+                        "couldn't take back this run's access to the link {}: {error}",
+                        link.display(),
+                    );
+                }
+            }
+        }
         let mut released = Vec::with_capacity(self.temporary.len());
         for path in std::mem::take(&mut self.temporary).into_iter().rev() {
             match update_ace(&path, self.invocation.0, None) {
@@ -1423,7 +1461,143 @@ impl PreparedAccess<'_> {
                 }
             }
         }
-        released
+        (released, released_links)
+    }
+}
+
+/// Gives `sid` [`LINK_ACCESS`] on `link` itself, and nothing on what it
+/// leads to. The link is opened from its parent by a lookup that passes
+/// through no reparse point, and refused unless it is a link.
+pub(super) fn resolve_link(link: &Path, sid: PSID) -> Result<(), AppContainerError> {
+    let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+        return Err(failure(format!("{} is no link", link.display())));
+    };
+    let (handle, identity) = open_permissions(parent, false)?;
+    let parent = walk::Target {
+        handle,
+        identity,
+        directory: true,
+    };
+    let opened = parent.link_below(Path::new(name), link)?;
+    update_pinned_ace(&opened.handle, link, sid, Some((LINK_ACCESS, 0)))
+}
+
+/// What a run lets its identity reach outside its trees for as long as it
+/// lasts.
+struct RunWay {
+    /// The directories it passes through, or lists, outermost first.
+    traversed: Vec<PathBuf>,
+    /// Those of `traversed` it lists.
+    listable: std::collections::BTreeSet<PathBuf>,
+    /// The links it resolves.
+    links: Vec<PathBuf>,
+}
+
+impl RunWay {
+    /// The way `args`'s run takes, for `user_sid`. A directory the sandbox
+    /// setup lets every run pass through isn't on it; its capability goes
+    /// into `capabilities` instead.
+    fn of(
+        args: &HelperArgs,
+        user_sid: &str,
+        capabilities: &mut Vec<CapabilitySid>,
+    ) -> Result<Self, AppContainerError> {
+        // A granted file needs its directories stat-able as much as a
+        // granted directory does: a workspace folder granted entry by entry
+        // holds files whose parent isn't granted itself.
+        let granted: Vec<(PathBuf, bool)> = args
+            .readable_dirs
+            .iter()
+            .chain(&args.writable_dirs)
+            .chain(&args.best_effort_readable_dirs)
+            .filter_map(|path| {
+                let metadata = std::fs::symlink_metadata(path).ok()?;
+                if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                    return None;
+                }
+                Some((path.canonicalize().ok()?, metadata.is_dir()))
+            })
+            .collect();
+        let roots: Vec<&PathBuf> = granted
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(path, _)| path)
+            .collect();
+        let outside_trees = |path: &Path| !roots.iter().any(|root| path.starts_with(root));
+        // A directory inside a granted tree can list itself already.
+        let listable: std::collections::BTreeSet<PathBuf> = args
+            .listable_dirs
+            .iter()
+            .filter_map(|path| {
+                let metadata = std::fs::symlink_metadata(path).ok()?;
+                if is_link(&metadata) || !metadata.is_dir() {
+                    return None;
+                }
+                path.canonicalize().ok()
+            })
+            .filter(|path| outside_trees(path))
+            .collect();
+        // A link inside a granted tree is the tree's to grant, and one that
+        // is gone needs nothing. The link itself is never made canonical:
+        // that would follow it.
+        let mut links = std::collections::BTreeSet::new();
+        for link in &args.readable_links {
+            match std::fs::symlink_metadata(link) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(AppContainerError::InspectDaclPath {
+                        path: link.clone(),
+                        source,
+                    });
+                }
+            }
+            let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+                continue;
+            };
+            let Ok(parent) = parent.canonicalize() else {
+                continue;
+            };
+            let link = parent.join(name);
+            if outside_trees(&link) {
+                links.insert(link);
+            }
+        }
+        let links: Vec<PathBuf> = links.into_iter().collect();
+        let mut ancestors = std::collections::BTreeSet::new();
+        for path in granted
+            .iter()
+            .map(|(path, _)| path)
+            .chain(&listable)
+            .chain(&links)
+        {
+            ancestors.extend(
+                path.ancestors()
+                    .skip(1)
+                    .filter(|ancestor| outside_trees(ancestor))
+                    .map(Path::to_path_buf),
+            );
+        }
+        let mut traversed = Vec::new();
+        for path in ancestors {
+            if listable.contains(&path) {
+                continue;
+            }
+            let entry = grant_for(&path, Permission::Metadata, user_sid)?;
+            if entry.configured {
+                capabilities.push(capability_sid(&entry.capability_name)?);
+            } else if !packages_can_traverse(&path)? {
+                traversed.push(path);
+            }
+        }
+        // The listing is the run's own, whatever passing through the
+        // directory takes, and comes off with the run's other access.
+        traversed.extend(listable.iter().cloned());
+        Ok(Self {
+            traversed,
+            listable,
+            links,
+        })
     }
 }
 
@@ -1434,89 +1608,29 @@ impl Drop for PreparedAccess<'_> {
 }
 
 /// Works out what a run's AppContainer needs beyond its trees and sets it.
-/// `before_traversal` gets the directories outside those trees the run is
-/// about to let its identity pass through, before any is changed.
+/// `before_run_access` gets the directories outside those trees the run is
+/// about to let its identity pass through, and the links it is about to
+/// let it resolve, before any is changed.
 pub(super) fn prepare<'a>(
     args: &HelperArgs,
     invocation: &'a SidGuard,
-    before_traversal: impl FnOnce(&[PathBuf]) -> Result<(), AppContainerError>,
+    before_run_access: impl FnOnce(&[PathBuf], &[PathBuf]) -> Result<(), AppContainerError>,
 ) -> Result<PreparedAccess<'a>, AppContainerError> {
     let user_sid = current_user_sid()?;
-    let mut access = PreparedAccess {
-        capabilities: Vec::new(),
-        configured_tools: HashSet::new(),
-        temporary: Vec::new(),
-        invocation,
-    };
-    // A granted file needs its directories stat-able as much as a granted
-    // directory does: a workspace folder granted entry by entry holds
-    // files whose parent isn't granted itself.
-    let granted: Vec<(PathBuf, bool)> = args
-        .readable_dirs
-        .iter()
-        .chain(&args.writable_dirs)
-        .chain(&args.best_effort_readable_dirs)
-        .filter_map(|path| {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
-                return None;
-            }
-            Some((path.canonicalize().ok()?, metadata.is_dir()))
-        })
-        .collect();
-    let roots: Vec<&PathBuf> = granted
-        .iter()
-        .filter(|(_, is_dir)| *is_dir)
-        .map(|(path, _)| path)
-        .collect();
-    let outside_trees = |path: &Path| !roots.iter().any(|root| path.starts_with(root));
-    // A directory inside a granted tree can list itself already.
-    let listable: std::collections::BTreeSet<PathBuf> = args
-        .listable_dirs
-        .iter()
-        .filter_map(|path| {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            if is_link(&metadata) || !metadata.is_dir() {
-                return None;
-            }
-            path.canonicalize().ok()
-        })
-        .filter(|path| outside_trees(path))
-        .collect();
-    let mut ancestors = std::collections::BTreeSet::new();
-    for path in granted.iter().map(|(path, _)| path).chain(&listable) {
-        ancestors.extend(
-            path.ancestors()
-                .skip(1)
-                .filter(|ancestor| outside_trees(ancestor))
-                .map(Path::to_path_buf),
-        );
-    }
-    let mut traversed = Vec::new();
-    for path in ancestors {
-        if listable.contains(&path) {
-            continue;
-        }
-        let entry = grant_for(&path, Permission::Metadata, &user_sid)?;
-        if entry.configured {
-            access
-                .capabilities
-                .push(capability_sid(&entry.capability_name)?);
-        } else if !packages_can_traverse(&path)? {
-            traversed.push(path);
-        }
-    }
-    // The listing is the run's own, whatever passing through the
-    // directory takes, and comes off with the run's other access.
-    traversed.extend(listable.iter().cloned());
+    let mut access = PreparedAccess::new(invocation);
+    let way = RunWay::of(args, &user_sid, &mut access.capabilities)?;
     // A directory this user can't change stops the run before anything
     // is recorded or set, so the record names exactly what is then set.
-    if let Some(path) = traversed.iter().find(|path| !can_change_permissions(path)) {
+    if let Some(path) = way
+        .traversed
+        .iter()
+        .find(|path| !can_change_permissions(path))
+    {
         return Err(AppContainerError::SetupRequired { path: path.clone() });
     }
-    before_traversal(&traversed)?;
-    for path in traversed {
-        let access_mask = if listable.contains(&path) {
+    before_run_access(&way.traversed, &way.links)?;
+    for path in way.traversed {
+        let access_mask = if way.listable.contains(&path) {
             LIST_ACCESS
         } else {
             METADATA_ACCESS
@@ -1525,6 +1639,7 @@ pub(super) fn prepare<'a>(
             .map_err(|_| AppContainerError::SetupRequired { path: path.clone() })?;
         access.temporary.push(path);
     }
+    access.resolve_links(&way.links)?;
     let protected_paths: Vec<_> = args
         .secret_read_denied_paths
         .iter()
@@ -1623,6 +1738,135 @@ mod tests {
         assert_eq!(
             old_control & SE_DACL_PROTECTED,
             new_control & SE_DACL_PROTECTED
+        );
+    }
+
+    /// A store entry's dependency link `entry\node_modules\@scope\dependency`
+    /// below `root`, and the folder beside the entry it leads to.
+    fn store_link(root: &Path) -> (PathBuf, PathBuf) {
+        let target = root.join("dependency");
+        let scope = root.join("entry").join("node_modules").join("@scope");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(target.join("index.js"), "module.exports = 1;").unwrap();
+        let link = scope.join("dependency");
+        super::super::tests::make_junction(&link, &target);
+        (link, target)
+    }
+
+    #[test]
+    fn a_listed_link_is_resolvable_for_the_run_and_what_it_leads_to_gets_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, target) = store_link(root.path());
+        let target_before = (aces(&target), aces(&target.join("index.js")));
+        let sid = derive_appcontainer_sid("LpmRunLinkTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+
+        access.resolve_links(std::slice::from_ref(&link)).unwrap();
+
+        assert!(
+            link_grants(&link, sid.0, LINK_ACCESS),
+            "Node stats a link and reads where it leads before it reads through it"
+        );
+        assert_eq!(
+            (aces(&target), aces(&target.join("index.js"))),
+            target_before,
+            "the grant stops at the link"
+        );
+    }
+
+    #[test]
+    fn a_listed_path_that_is_not_a_link_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let plain = link.with_file_name("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let before = aces(&plain);
+        let sid = derive_appcontainer_sid("LpmRunNoLinkTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+
+        let refused = access.resolve_links(std::slice::from_ref(&plain));
+
+        assert!(
+            matches!(&refused, Err(AppContainerError::Setup { reason }) if reason.contains("no longer a link")),
+            "{refused:?}"
+        );
+        assert_eq!(aces(&plain), before);
+        assert_eq!(access.release(), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_run_that_ends_takes_its_access_off_the_links_it_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let sid = derive_appcontainer_sid("LpmRunLinkEndTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+        resolve_link(&link, sid.0).unwrap();
+        access.links.push(link.clone());
+        assert!(link_grants(&link, sid.0, LINK_ACCESS));
+
+        let (_, released) = access.release();
+
+        assert!(
+            !link_grants(&link, sid.0, LINK_ACCESS),
+            "the run's access to the link comes off when it ends"
+        );
+        assert_eq!(released, [link]);
+    }
+
+    #[test]
+    fn a_run_passes_through_the_directories_above_a_listed_link_that_no_tree_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, target) = store_link(root.path());
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(tree.join("node_modules")).unwrap();
+        let inside = tree.join("node_modules").join("dependency");
+        super::super::tests::make_junction(&inside, &target);
+        let mut args = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version",
+                &crate::helper_protocol::PROTOCOL_VERSION.to_string(),
+                "--appcontainer-name",
+                "LpmRunWayTest",
+                "--stdio-stdin",
+                "null",
+                "--stdio-stdout",
+                "null",
+                "--stdio-stderr",
+                "null",
+                "--readable-dir",
+                tree.to_str().unwrap(),
+                "--",
+                "cmd.exe",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        args.readable_links = vec![link.clone(), inside, root.path().join("gone")];
+
+        let way = RunWay::of(&args, &current_user_sid().unwrap(), &mut Vec::new()).unwrap();
+
+        let scope = link.parent().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            way.links,
+            [scope.join("dependency")],
+            "a link inside a tree is the tree's to grant, and one that is gone needs nothing"
+        );
+        let node_modules = scope.parent().unwrap();
+        for directory in [&scope, node_modules, node_modules.parent().unwrap()] {
+            assert!(
+                way.traversed.iter().any(|traversed| traversed == directory),
+                "{} is on the way to the link: {:?}",
+                directory.display(),
+                way.traversed
+            );
+        }
+        assert!(
+            !way.traversed
+                .contains(&tree.canonicalize().unwrap().join("node_modules")),
+            "{:?}",
+            way.traversed
         );
     }
 

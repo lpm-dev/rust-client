@@ -72,6 +72,7 @@ impl PreparedPackageScripts {
             read_project_full,
             secret_read_allow: extra_secret_read_allow.to_vec(),
             dependency_read_dirs: tools.sandbox_read_dirs(),
+            dependency_links: tools.dependency_links.clone(),
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
@@ -433,6 +434,7 @@ pub(super) fn spawn_lifecycle_child(
         read_project_full,
         secret_read_allow: extra_secret_read_allow.to_vec(),
         dependency_read_dirs: dependency_read_dirs.to_vec(),
+        dependency_links: Vec::new(),
         workspace_read_dirs: Vec::new(),
         extra_write_dirs: extra_write_dirs.to_vec(),
     };
