@@ -659,6 +659,7 @@ impl AppContainerSandbox {
                     &records,
                     &self.spec,
                     &crate::workspace_reads::workspace_reads(&self.spec),
+                    &secret_read_denied_paths,
                     &mut helper_cmd,
                 )?;
                 Some(StartedRun {
@@ -724,8 +725,12 @@ impl AppContainerSandbox {
         for dir in writable_allow_set(&self.spec) {
             helper_cmd.arg("--writable-dir").arg(dir);
         }
-        for path in secret_read_denied_paths {
-            helper_cmd.arg("--secret-read-deny").arg(path);
+        // Without the records there is nowhere to write a list no script
+        // can change, and a denial is never left out.
+        if started.is_none() {
+            for path in secret_read_denied_paths {
+                helper_cmd.arg("--secret-read-deny").arg(path);
+            }
         }
 
         if let Some(dir) = &cmd.current_dir {
@@ -916,8 +921,10 @@ pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
 /// The files that pass a run's dependency and workspace reads to its
 /// helper ([`crate::workspace_reads`]): the paths it grants, which can be
 /// more than a command line holds, the directories granted entry by entry,
-/// which it lets the script list, and the links it lets the script resolve.
-/// They are written in the directory of the identity records, which no
+/// which it lets the script list, the links it lets the script resolve, and
+/// the project's secrets it denies the script reading. They hold paths and
+/// never a secret's contents. They are written in the directory of the
+/// identity records, which no
 /// sandboxed child can write: a child that could change a file before the
 /// helper, which runs with the user's token, reads it would grant itself
 /// whatever it named there. The helper removes them once read; these remove
@@ -928,13 +935,14 @@ struct PathLists {
 }
 
 impl PathLists {
-    /// Writes the files for `spec`'s dependency reads and links and its
-    /// workspace reads `reads` in `records`, and names them on `helper`,
-    /// the helper's command.
+    /// Writes the files for `spec`'s dependency reads and links, its
+    /// workspace reads `reads` and the project's `secrets` in `records`,
+    /// and names them on `helper`, the helper's command.
     fn write(
         records: &Path,
         spec: &SandboxSpec,
         reads: &crate::workspace_reads::WorkspaceReads,
+        secrets: &[PathBuf],
         helper: &mut Command,
     ) -> Result<Self, SandboxError> {
         let readable: Vec<&Path> = spec
@@ -949,8 +957,9 @@ impl PathLists {
             .map(|split| split.path.as_path())
             .collect();
         let links: Vec<&Path> = spec.dependency_links.iter().map(PathBuf::as_path).collect();
+        let denied: Vec<&Path> = secrets.iter().map(PathBuf::as_path).collect();
         let mut lists = Self::default();
-        if readable.is_empty() && listable.is_empty() && links.is_empty() {
+        if readable.is_empty() && listable.is_empty() && links.is_empty() && denied.is_empty() {
             return Ok(lists);
         }
         std::fs::create_dir_all(records).map_err(|error| SandboxError::InvalidSpec {
@@ -965,6 +974,7 @@ impl PathLists {
             ("--readable-dirs-file", readable),
             ("--listable-dirs-file", listable),
             ("--readable-links-file", links),
+            ("--secret-read-deny-file", denied),
         ] {
             if !paths.is_empty() {
                 lists.add(records, flag, paths.into_iter(), helper)?;
@@ -2521,7 +2531,7 @@ mod tests {
         let reads = crate::workspace_reads::workspace_reads(&spec);
         let mut helper = Command::new("helper.exe");
 
-        let lists = PathLists::write(records.path(), &spec, &reads, &mut helper).unwrap();
+        let lists = PathLists::write(records.path(), &spec, &reads, &[], &mut helper).unwrap();
 
         let member = member.path().canonicalize().unwrap();
         let readable = flag_value(&helper, "--readable-dirs-file").unwrap();
@@ -2712,6 +2722,67 @@ mod tests {
         assert_eq!(listed("--readable-dirs-file"), read_dirs);
         assert_eq!(listed("--readable-links-file"), links);
         drop(started);
+    }
+
+    #[test]
+    fn a_run_whose_secret_files_overflow_a_command_line_still_starts_its_helper_and_denies_each() {
+        let project = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        let mut secrets = Vec::new();
+        for index in 0..300 {
+            let folder = project.path().join(format!(
+                "{}-{index:03}",
+                "a-package-folder-with-a-long-name".repeat(3)
+            ));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("key.pem"), "PRIVATE").unwrap();
+            secrets.push(folder.join("key.pem"));
+        }
+        let inline: usize = secrets
+            .iter()
+            .map(|path| path.as_os_str().len() + "--secret-read-deny ".len())
+            .sum();
+        assert!(inline > 32_767, "{inline} characters fit on a command line");
+        let sandbox = AppContainerSandbox {
+            spec: SandboxSpec {
+                project_dir: project.path().to_path_buf(),
+                ..make_spec()
+            },
+            mode: SandboxMode::Enforce,
+            posture: BackendPosture::Default,
+            // Any program shows whether Windows starts one with this
+            // command line.
+            helper_path: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\whoami.exe"),
+        };
+        let script = SandboxedCommand::new("cmd.exe");
+
+        let (mut helper, started) = sandbox
+            .helper_command(&script, Some(records.path().to_path_buf()))
+            .unwrap();
+        let spawned = helper
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let (unrecorded, _) = sandbox.helper_command(&script, None).unwrap();
+
+        assert!(spawned.is_ok(), "{spawned:?}");
+        spawned.unwrap().wait().unwrap();
+        let denied = read_list(
+            &flag_value(&helper, "--secret-read-deny-file").expect("a list of the secrets"),
+        );
+        assert_eq!(denied.len(), 300, "{denied:?}");
+        assert!(denied.iter().all(|path| path.ends_with("key.pem")));
+        drop(started);
+        assert_eq!(
+            unrecorded
+                .get_args()
+                .filter(|arg| *arg == "--secret-read-deny")
+                .count(),
+            300,
+            "without the records a run still denies each secret, on the command line"
+        );
     }
 
     #[test]

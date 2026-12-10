@@ -40,7 +40,8 @@ use std::path::PathBuf;
 /// Bumping this constant requires coordinated work on both the
 /// parent serializer ([`crate`]-side `AppContainerSandbox::spawn`)
 /// and the helper-side parser; during development the only
-/// valid value is `7` (files of paths became UTF-16 in 7).
+/// valid value is `7` (files of paths became UTF-16, and
+/// `--secret-read-deny-file` arrived, in 7).
 pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The only argument with which `lpm-sandbox-helper.exe` prints
@@ -386,6 +387,7 @@ pub enum ParseError {
 /// | `--readable-dir-best-effort` | absolute path | zero+ (root-grant failure logs WARN + continues) |
 /// | `--writable-dir` | absolute path | zero+ |
 /// | `--secret-read-deny` | absolute path | zero+ |
+/// | `--secret-read-deny-file` | absolute path of a file of absolute paths ([`read_path_list`]), each denied like `--secret-read-deny` | optional, once |
 /// | `--working-dir` | absolute path | optional, once |
 /// | `--env-clear` | (flag) | optional |
 /// | `--env` | `KEY=VALUE` string | zero+ |
@@ -546,6 +548,13 @@ where
             "--secret-read-deny" => {
                 secret_read_denied_paths.push(absolute_value(&mut it, "--secret-read-deny")?);
             }
+            SECRET_READ_DENY_FILE => {
+                secret_read_denied_paths.extend(path_list_value(
+                    &mut it,
+                    SECRET_READ_DENY_FILE,
+                    &mut seen_path_lists,
+                )?);
+            }
             "--working-dir" => {
                 let raw = next_value(&mut it, "--working-dir")?;
                 working_dir = Some(PathBuf::from(raw));
@@ -679,6 +688,7 @@ where
 const READABLE_DIRS_FILE: &str = "--readable-dirs-file";
 const LISTABLE_DIRS_FILE: &str = "--listable-dirs-file";
 const READABLE_LINKS_FILE: &str = "--readable-links-file";
+const SECRET_READ_DENY_FILE: &str = "--secret-read-deny-file";
 
 /// The files of paths `argv`, the helper's arguments, names before its
 /// `--`: those the parent wrote for this run alone, which the helper
@@ -690,9 +700,14 @@ pub fn path_list_files(argv: &[OsString]) -> Vec<PathBuf> {
         if argument == "--" {
             break;
         }
-        if [READABLE_DIRS_FILE, LISTABLE_DIRS_FILE, READABLE_LINKS_FILE]
-            .iter()
-            .any(|flag| argument == *flag)
+        if [
+            READABLE_DIRS_FILE,
+            LISTABLE_DIRS_FILE,
+            READABLE_LINKS_FILE,
+            SECRET_READ_DENY_FILE,
+        ]
+        .iter()
+        .any(|flag| argument == *flag)
             && let Some(file) = arguments.next()
             && is_windows_absolute(file)
         {
@@ -1624,6 +1639,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_argv_denies_the_secrets_a_secret_read_deny_file_names_after_the_inline_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("secrets.txt");
+        write_list(&list, &["C:\\project\\a\\key.pem", "C:\\project\\.npmrc"]);
+        let list = absolute_argument(&list);
+
+        let parsed = parse_argv(argv_with(&[
+            "--secret-read-deny",
+            "C:\\project\\.env",
+            "--secret-read-deny-file",
+            &list,
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            parsed.secret_read_denied_paths,
+            vec![
+                PathBuf::from("C:\\project\\.env"),
+                PathBuf::from("C:\\project\\a\\key.pem"),
+                PathBuf::from("C:\\project\\.npmrc"),
+            ]
+        );
+        assert!(parsed.readable_dirs.is_empty());
+    }
+
+    #[test]
     fn parse_argv_refuses_a_second_file_of_paths_for_one_flag() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.txt");
@@ -1636,6 +1677,7 @@ mod tests {
             "--readable-dirs-file",
             "--listable-dirs-file",
             "--readable-links-file",
+            "--secret-read-deny-file",
         ] {
             assert_eq!(
                 parse_argv(argv_with(&[flag, &first, flag, &second])),
@@ -1655,6 +1697,8 @@ mod tests {
             "C:\\lpm\\sandbox\\lists.txt",
             "--readable-links-file",
             "C:\\lpm\\sandbox\\links.txt",
+            "--secret-read-deny-file",
+            "C:\\lpm\\sandbox\\secrets.txt",
             "--readable-dirs-file",
             "relative.txt",
             "--",
@@ -1670,6 +1714,7 @@ mod tests {
                 PathBuf::from("C:\\lpm\\sandbox\\reads.txt"),
                 PathBuf::from("C:\\lpm\\sandbox\\lists.txt"),
                 PathBuf::from("C:\\lpm\\sandbox\\links.txt"),
+                PathBuf::from("C:\\lpm\\sandbox\\secrets.txt"),
             ]
         );
     }
