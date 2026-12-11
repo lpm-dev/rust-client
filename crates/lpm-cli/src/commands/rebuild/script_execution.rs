@@ -269,7 +269,13 @@ impl PreparedPackageScripts {
                 tools.sandbox_read_dirs()
             },
             dependency_links: tools.dependency_links.clone(),
-            dependency_package_roots: store_package_roots(),
+            // A cached build's output may come only from what its key
+            // covers, so what it reads is never widened.
+            dependency_package_roots: if sandbox_options.build_cache_isolation {
+                Vec::new()
+            } else {
+                store_package_roots()
+            },
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),
@@ -614,12 +620,17 @@ pub(super) fn host_path(path: &OsStr, project_dir: &Path) -> OsString {
     }
 }
 
-/// The store folders that hold installed packages, resolved, which a
+/// The store folders that hold installed packages, resolved, which a macOS
 /// sandbox may grant whole when it can't list a script's every dependency
 /// ([`lpm_sandbox::SandboxSpec::dependency_package_roots`]). Taken from the
 /// LPM home, not a spec's `store_root`, which a publish script runs with a
-/// store of its own.
+/// store of its own. Each must be the store's own `links` folder, never a
+/// link to one, so a stale link can't widen a grant to wherever it leads.
+/// Other backends never widen, so they get none.
 fn store_package_roots() -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
     let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
         return Vec::new();
     };
@@ -628,7 +639,13 @@ fn store_package_roots() -> Vec<PathBuf> {
         lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&lpm_root).links_root(),
     ]
     .into_iter()
+    .filter(|links| {
+        links.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata)
+        })
+    })
     .filter_map(|links| links.canonicalize().ok())
+    .filter(|links| links.file_name().is_some_and(|name| name == "links"))
     .collect()
 }
 

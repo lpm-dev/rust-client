@@ -1,16 +1,17 @@
 //! Backend runtime gate: under the macOS Seatbelt sandbox, a lifecycle
 //! script reads the dependency folders its spec grants, however many there
 //! are, and no other package of the store while the profile can list them.
-//! Runs the real `sandbox-exec`, whose profile compiler refuses a read
-//! filter past 64 KB, so a profile string that looks right isn't enough.
-//! macOS-only: Landlock and AppContainer grants have no such limit.
+//! Runs the real `sandbox-exec`, which refuses one `subpath` filter past
+//! 64 KB and a whole profile past its compiled limit, so a profile string
+//! that looks right isn't enough. macOS-only: Landlock and AppContainer
+//! grants have no such limit.
 
 #![cfg(target_os = "macos")]
 
 mod common;
 
-use common::{SandboxFixture, run_script, sandbox_supported};
-use lpm_sandbox::{SandboxMode, new_for_platform};
+use common::{SandboxFixture, sandbox_supported};
+use lpm_sandbox::{SandboxMode, SandboxStdio, SandboxedCommand, new_for_platform};
 use std::path::{Path, PathBuf};
 
 /// `count` store packages, each in its own link entry the way the v2 store
@@ -30,14 +31,29 @@ fn store_packages(store_root: &Path, count: usize) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a script in the fixture's sandbox reads `file`. The path goes to
+/// `cat` as it is, and a refused profile fails the test rather than reading
+/// as a denied file.
 fn reads(fixture: &SandboxFixture, file: &Path) -> bool {
-    let sandbox = new_for_platform(fixture.spec.clone(), SandboxMode::Enforce).unwrap();
-    run_script(
-        sandbox.as_ref(),
-        &fixture.pkg_dir,
-        &format!("cat '{}' > /dev/null", file.display()),
-    )
-    .success()
+    let sandbox =
+        new_for_platform(fixture.spec.clone(), SandboxMode::Enforce).expect("the profile renders");
+    let mut cat = SandboxedCommand::new("/bin/cat")
+        .arg(file)
+        .current_dir(&fixture.pkg_dir)
+        .envs_cleared([("PATH", "/usr/bin:/bin")]);
+    cat.stdout = SandboxStdio::Null;
+    cat.stderr = SandboxStdio::Piped;
+    let ran = sandbox
+        .spawn(cat)
+        .expect("spawn under sandbox")
+        .wait_with_output()
+        .expect("wait for sandboxed cat");
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        !stderr.contains("sandbox-exec"),
+        "the kernel refused the profile: {stderr}"
+    );
+    ran.status.success()
 }
 
 /// A fixture whose script scratch space is its own, so no `/tmp` grant can

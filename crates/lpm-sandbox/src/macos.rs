@@ -35,6 +35,100 @@ use crate::{Sandbox, SandboxError, SandboxMode, SandboxOptions, SandboxSpec, San
 /// Naming the wrapper by bare name would let a package supply the "sandbox".
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
+/// Profiles longer than this are tried with the kernel before use. Below it
+/// the regex rules that make a profile long compile with room to spare.
+const PROFILE_TRIED_ABOVE: usize = 128 * 1024;
+
+/// The Enforce profile for `spec`. One long enough to approach what the
+/// kernel takes is tried first, and while the kernel finds it too large,
+/// one more dependency package root is granted whole (the one whose
+/// folders take the most rules); a profile that stays too large with every
+/// root granted is refused, naming why.
+fn enforce_profile(
+    spec: &SandboxSpec,
+    deny_outbound_network: bool,
+    build_cache_isolation: bool,
+    apple_developer: Option<seatbelt::AppleDeveloper<'_>>,
+) -> Result<String, SandboxError> {
+    let mut widening = seatbelt::DependencyWidening::Estimated;
+    loop {
+        let (profile, reads) = seatbelt::render_profile_widening(
+            spec,
+            deny_outbound_network,
+            build_cache_isolation,
+            apple_developer,
+            widening,
+        )?;
+        if profile.len() <= PROFILE_TRIED_ABOVE {
+            return Ok(profile);
+        }
+        // As a spawn runs it ([`SeatbeltSandbox::profile_with_mark`]).
+        let mut spawned = String::with_capacity(
+            profile.len() + 256 + seatbelt::BUNDLED_XPC_SERVICE_REFUSAL.len(),
+        );
+        spawned.push_str(&profile);
+        crate::seatbelt_tree::ProfileMark::new().append_rules(&mut spawned);
+        spawned.push_str(seatbelt::BUNDLED_XPC_SERVICE_REFUSAL);
+        match kernel_takes_profile(&spawned) {
+            ProfileTrial::Taken | ProfileTrial::Unknown => return Ok(profile),
+            ProfileTrial::TooLarge(_) if reads.widened < reads.widenable => {
+                widening = seatbelt::DependencyWidening::Roots(reads.widened + 1);
+            }
+            ProfileTrial::TooLarge(reason) => {
+                return Err(SandboxError::ProfileRenderFailed {
+                    reason: format!(
+                        "the macOS sandbox profile for {}@{} is more than the kernel takes \
+                         ({reason}): its {} dependency folders and {} workspace folders \
+                         don't fit, even with every store package root granted whole",
+                        spec.package_name,
+                        spec.package_version,
+                        spec.dependency_read_dirs.len(),
+                        spec.workspace_read_dirs.len()
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// What the kernel made of a profile tried with `sandbox-exec`.
+enum ProfileTrial {
+    Taken,
+    /// Refused for its size, with the kernel's reason.
+    TooLarge(String),
+    /// Couldn't tell; the spawn that uses the profile reports any failure.
+    Unknown,
+}
+
+/// Tries `profile` by running `/usr/bin/true` under it.
+fn kernel_takes_profile(profile: &str) -> ProfileTrial {
+    let tried = std::process::Command::new(SANDBOX_EXEC)
+        .args(["-p", profile, "/usr/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    let Ok(tried) = tried else {
+        return ProfileTrial::Unknown;
+    };
+    if tried.status.success() {
+        return ProfileTrial::Taken;
+    }
+    let stderr = String::from_utf8_lossy(&tried.stderr);
+    match stderr
+        .lines()
+        .find(|line| line.contains("profile too large") || line.contains("exceeds maximum"))
+    {
+        Some(reason) => ProfileTrial::TooLarge(
+            reason
+                .trim_start_matches("sandbox-exec:")
+                .trim()
+                .to_string(),
+        ),
+        None => ProfileTrial::Unknown,
+    }
+}
+
 pub(crate) struct SeatbeltSandbox {
     profile: String,
     mode: SandboxMode,
@@ -62,7 +156,7 @@ impl SeatbeltSandbox {
                     build_tools: options.apple_build_tools,
                 });
         let profile = match mode {
-            SandboxMode::Enforce => seatbelt::render_profile_with_toolchain(
+            SandboxMode::Enforce => enforce_profile(
                 &spec,
                 deny_outbound_network,
                 options.build_cache_isolation,
@@ -196,7 +290,7 @@ impl Sandbox for SeatbeltSandbox {
 mod tests {
     use super::*;
     use crate::{SandboxMode, SandboxStdio, new_for_platform};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     // Per-test tempdir holder. Fields are never read directly; the
     // struct exists so `Drop` cleans up after each test.
@@ -236,6 +330,125 @@ mod tests {
             extra_write_dirs: Vec::new(),
         };
         RealisticSpec { spec, _tmp: tmp }
+    }
+
+    /// `count` v2 store package paths under `links`, which need not exist.
+    fn store_packages(links: &Path, count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|index| {
+                links
+                    .join(format!("pkg-{index:05}@1.0.{index}+{index:016x}"))
+                    .join("node_modules")
+                    .join(format!("pkg-{index:05}"))
+            })
+            .collect()
+    }
+
+    /// The fewest store packages under `links` whose rules pass `bytes`.
+    fn store_packages_past(links: &Path, bytes: usize) -> usize {
+        let fits = |count: usize| {
+            let paths = store_packages(links, count);
+            let mut texts: Vec<&str> = paths.iter().map(|path| path.to_str().unwrap()).collect();
+            texts.sort_unstable();
+            seatbelt::dependency_regex_bytes(&texts) <= bytes
+        };
+        let (mut low, mut high) = (1, 20_000);
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if fits(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        high
+    }
+
+    #[test]
+    fn a_profile_the_kernel_finds_too_large_grants_a_package_root_until_it_is_taken() {
+        let mut realistic = realistic_spec();
+        let links = realistic.spec.store_root.join("v2/links");
+        // More than the kernel takes, though short of what the estimate
+        // widens for.
+        let count = store_packages_past(&links, 290 * 1024);
+        realistic.spec.dependency_package_roots = vec![links.clone()];
+        realistic.spec.dependency_read_dirs = store_packages(&links, count);
+
+        let estimated =
+            seatbelt::render_profile_with_toolchain(&realistic.spec, false, false, None).unwrap();
+        let sandbox = SeatbeltSandbox::new(
+            realistic.spec,
+            SandboxMode::Enforce,
+            SandboxOptions::default(),
+        )
+        .unwrap();
+
+        let root_grant = format!("(subpath \"{}\")", links.display());
+        assert!(
+            !estimated.contains(&root_grant),
+            "the estimate lists them all"
+        );
+        assert!(
+            matches!(kernel_takes_profile(&estimated), ProfileTrial::TooLarge(_)),
+            "a profile listing {count} packages is more than the kernel takes"
+        );
+        assert!(sandbox.profile.contains(&root_grant));
+        assert!(matches!(
+            kernel_takes_profile(&sandbox.profile),
+            ProfileTrial::Taken
+        ));
+    }
+
+    #[test]
+    fn a_profile_the_kernel_takes_keeps_every_dependency_folder_exact() {
+        let mut realistic = realistic_spec();
+        let links = realistic.spec.store_root.join("v2/links");
+        let count = store_packages_past(&links, 150 * 1024);
+        realistic.spec.dependency_package_roots = vec![links.clone()];
+        realistic.spec.dependency_read_dirs = store_packages(&links, count);
+
+        let sandbox = SeatbeltSandbox::new(
+            realistic.spec,
+            SandboxMode::Enforce,
+            SandboxOptions::default(),
+        )
+        .unwrap();
+
+        assert!(
+            sandbox.profile.len() > PROFILE_TRIED_ABOVE,
+            "the profile is tried"
+        );
+        assert!(
+            !sandbox
+                .profile
+                .contains(&format!("(subpath \"{}\")", links.display()))
+        );
+        assert!(matches!(
+            kernel_takes_profile(&sandbox.profile),
+            ProfileTrial::Taken
+        ));
+    }
+
+    #[test]
+    fn a_profile_the_kernel_refuses_with_no_root_to_grant_fails_naming_why() {
+        let mut realistic = realistic_spec();
+        let links = realistic.spec.store_root.join("v2/links");
+        realistic.spec.dependency_read_dirs = store_packages(&links, 7_000);
+
+        let refused = SeatbeltSandbox::new(
+            realistic.spec,
+            SandboxMode::Enforce,
+            SandboxOptions::default(),
+        );
+
+        match refused {
+            Err(SandboxError::ProfileRenderFailed { reason }) => assert!(
+                reason.contains("more than the kernel takes") && reason.contains("7000"),
+                "{reason}"
+            ),
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("a profile the kernel can't take must be refused"),
+        }
     }
 
     #[test]

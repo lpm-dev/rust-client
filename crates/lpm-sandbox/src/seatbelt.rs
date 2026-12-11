@@ -64,6 +64,47 @@ pub(crate) fn render_profile_with_toolchain(
     build_cache_isolation: bool,
     apple_developer: Option<AppleDeveloper<'_>>,
 ) -> Result<String, SandboxError> {
+    render_profile_widening(
+        spec,
+        deny_outbound_network,
+        build_cache_isolation,
+        apple_developer,
+        DependencyWidening::Estimated,
+    )
+    .map(|(profile, _)| profile)
+}
+
+/// How many of the spec's dependency package roots
+/// ([`SandboxSpec::dependency_package_roots`]) a profile grants whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DependencyWidening {
+    /// Only as many as the dependency rules need to stay within
+    /// [`READ_RULES_LIMIT`], past which the kernel takes no profile. The
+    /// macOS backend then tries the profile, and grants one root more while
+    /// the kernel finds it too large.
+    Estimated,
+    /// The given number, those that hold the most rule bytes first.
+    Roots(usize),
+}
+
+/// How a profile granted its dependency folders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DependencyReads {
+    /// Package roots granted whole.
+    pub(crate) widened: usize,
+    /// Package roots that hold dependency folders, which could be.
+    pub(crate) widenable: usize,
+}
+
+/// [`render_profile_with_toolchain`], granting dependency package roots
+/// whole as `widening` says.
+pub(crate) fn render_profile_widening(
+    spec: &SandboxSpec,
+    deny_outbound_network: bool,
+    build_cache_isolation: bool,
+    apple_developer: Option<AppleDeveloper<'_>>,
+    widening: DependencyWidening,
+) -> Result<(String, DependencyReads), SandboxError> {
     let developer_dir = apple_developer
         .map(|apple| {
             let dir = if apple.dir == Path::new(COMMAND_LINE_TOOLS) {
@@ -163,7 +204,7 @@ pub(crate) fn render_profile_with_toolchain(
                 .iter()
                 .map(|path| path.as_os_str().len())
                 .sum::<usize>()
-                .min(READ_RULES_BUDGET),
+                .min(READ_RULES_LIMIT),
     );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
@@ -184,10 +225,11 @@ pub(crate) fn render_profile_with_toolchain(
     out.push('\n');
 
     let workspace_regex_bytes = render_workspace_folders(&mut out, spec);
-    render_dependency_reads(
+    let dependency_reads = render_dependency_reads(
         &mut out,
         spec,
-        READ_RULES_BUDGET.saturating_sub(workspace_regex_bytes),
+        READ_RULES_LIMIT.saturating_sub(workspace_regex_bytes),
+        widening,
     )?;
 
     out.push_str("(allow file-read*\n");
@@ -472,7 +514,7 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("(allow iokit-open)\n");
     out.push_str(BUNDLED_XPC_SERVICE_REFUSAL);
 
-    Ok(out)
+    Ok((out, dependency_reads))
 }
 
 /// The Xcode bundle a developer directory belongs to, when it is Xcode's
@@ -796,7 +838,7 @@ fn push_filter_rule(out: &mut String, filter: &str, quoted: &str) {
 /// several, their shared prefixes spelled once; the rules of a level are
 /// cut to a size the kernel takes ([`REGEX_PATH_BUDGET`]). A folder, or a
 /// nested project it withholds, that the profile can't spell isn't granted.
-/// Returns the bytes of the regexes it wrote ([`READ_RULES_BUDGET`]).
+/// Returns the bytes of the regexes it wrote ([`READ_RULES_LIMIT`]).
 fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) -> usize {
     let resolved = WorkspaceFolders::of(spec);
     let mut levels: Vec<(Vec<&str>, Vec<&str>, Vec<String>)> = Vec::new();
@@ -954,34 +996,37 @@ fn spanning_withheld_rule(text: &str, folder: &Path, names_checked_below: &Path)
 }
 
 /// How many bytes of regex the workspace and dependency read rules of one
-/// profile may hold. Each regex rule, cut to [`REGEX_PATH_BUDGET`], compiles
-/// as an object of its own, so none comes near the kernel's 64 KB limit on
-/// one (a `subpath` rule apiece shares one, which some 1,500 store packages
-/// fill). What bounds a profile of them is its whole compiled size: the
-/// kernel refuses one as too large past about 250 KB of these regexes, some
-/// 4,500 store package paths, as measured with `sandbox-exec`. This leaves
-/// a fifth of that to the profile's other rules.
-const READ_RULES_BUDGET: usize = 200 * 1024;
+/// profile may hold before the kernel refuses it whatever else it holds.
+/// Each regex rule, cut to [`REGEX_PATH_BUDGET`], compiles as an object of
+/// its own, so none comes near the kernel's 64 KB limit on one (a
+/// `subpath` rule apiece shares one, which some 1,500 store packages fill).
+/// What bounds a profile of them is its whole compiled size: measured with
+/// `sandbox-exec`, 4,500 store package paths (about 250 KB of these
+/// regexes) still apply and 5,000 are refused as too large. The other rules
+/// of a profile take some of that room too, so a profile near this is
+/// tried before use ([`crate::macos`]).
+const READ_RULES_LIMIT: usize = 300 * 1024;
 
 /// The bytes a dependency rule adds around its factored paths
 /// ([`push_dependency_patterns`]).
 const DEPENDENCY_PATTERN_FRAME: usize = "^()(/.*)?$".len();
 
-/// Allows the spec's dependency folders. While their regexes fit in `budget`
-/// ([`READ_RULES_BUDGET`] less what the workspace rules took), each folder is
-/// granted exactly, by regex rules that spell the prefixes they share once
-/// and compile in time linear in their length (a `subpath` rule apiece
-/// compiles in quadratic time). Past that the kernel would refuse the
-/// profile, so the folders inside a store package root the spec names
+/// Allows the spec's dependency folders, each exactly by regex rules that
+/// spell the prefixes they share once and compile in time linear in their
+/// length (a `subpath` rule apiece compiles in quadratic time), except those
+/// inside the package roots `widening` grants whole: past what one profile
+/// holds, the folders inside a store package root the spec names
 /// ([`SandboxSpec::dependency_package_roots`]) are granted by that root,
-/// which the log says, and the others stay exact.
+/// which the log says. Nothing else is ever widened. `budget` is
+/// [`READ_RULES_LIMIT`] less what the workspace rules took.
 fn render_dependency_reads(
     out: &mut String,
     spec: &SandboxSpec,
     budget: usize,
-) -> Result<(), SandboxError> {
+    widening: DependencyWidening,
+) -> Result<DependencyReads, SandboxError> {
     if spec.dependency_read_dirs.is_empty() {
-        return Ok(());
+        return Ok(DependencyReads::default());
     }
     let canonical = spec
         .dependency_read_dirs
@@ -1004,7 +1049,7 @@ fn render_dependency_reads(
         match text.trim_end_matches('/') {
             "" => {
                 out.push_str("(allow file-read* (subpath \"/\"))\n");
-                return Ok(());
+                return Ok(DependencyReads::default());
             }
             folder => paths.push(folder),
         }
@@ -1012,28 +1057,58 @@ fn render_dependency_reads(
     // Sorted by bytes, the paths that share a prefix are neighbours.
     paths.sort_unstable();
     paths.dedup();
-    if let Some(chunks) = regex_path_chunks_within(&paths, budget) {
-        push_dependency_patterns(out, &chunks);
-        return Ok(());
-    }
 
     let roots = spec
         .dependency_package_roots
         .iter()
         .map(|root| canonicalize_or_passthrough(root, "dependency package root"))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut held = vec![0_usize; roots.len()];
-    let mut exact = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut held: Vec<Vec<&str>> = vec![Vec::new(); roots.len()];
+    let mut elsewhere = Vec::new();
+    for &path in &paths {
+        // A folder that is a root itself is granted exactly, as it is.
         match roots
             .iter()
-            .position(|root| Path::new(path).starts_with(root))
+            .position(|root| Path::new(path).starts_with(root) && Path::new(path) != root)
         {
-            Some(index) => held[index] += 1,
-            None => exact.push(path),
+            Some(index) => held[index].push(path),
+            None => elsewhere.push(path),
         }
     }
-    for (root, held) in roots.iter().zip(held).filter(|(_, held)| *held > 0) {
+    // The roots that hold folders, those whose rules take the most first.
+    let mut ranked: Vec<(usize, usize)> = held
+        .iter()
+        .enumerate()
+        .filter(|(_, held)| !held.is_empty())
+        .map(|(index, held)| (index, dependency_regex_bytes(held)))
+        .collect();
+    ranked.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let widenable = ranked.len();
+    let widened = match widening {
+        DependencyWidening::Roots(count) => count.min(widenable),
+        DependencyWidening::Estimated => {
+            let total: usize = dependency_regex_bytes(&paths);
+            let mut freed = 0;
+            let mut count = 0;
+            while total - freed > budget && count < widenable {
+                freed += ranked[count].1;
+                count += 1;
+            }
+            count
+        }
+    };
+    if widened == 0 {
+        push_dependency_patterns(out, &regex_path_chunks(&paths));
+        return Ok(DependencyReads { widened, widenable });
+    }
+
+    let mut exact = elsewhere;
+    for &(index, _) in &ranked[widened..] {
+        exact.extend_from_slice(&held[index]);
+    }
+    exact.sort_unstable();
+    for &(index, _) in &ranked[..widened] {
+        let root = &roots[index];
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
@@ -1044,40 +1119,26 @@ fn render_dependency_reads(
         }
         tracing::info!(
             "{}@{}: its dependency folders are more than a macOS sandbox profile can \
-             list, so its scripts may read every package in {} ({held} of them its own)",
+             list, so its scripts may read every package in {} ({} of them its own)",
             spec.package_name,
             spec.package_version,
-            root.display()
+            root.display(),
+            held[index].len()
         );
         out.push_str("(allow file-read*\n");
         push_subpath_rule(out, &quoted_path(root, "dependency package root")?);
         out.push_str(")\n");
     }
     push_dependency_patterns(out, &regex_path_chunks(&exact));
-    Ok(())
+    Ok(DependencyReads { widened, widenable })
 }
 
-/// `paths` cut as [`regex_path_chunks`] cuts them, while their dependency
-/// rules ([`push_dependency_patterns`]) stay within `budget` bytes of regex;
-/// `None` as soon as they don't, without cutting the rest.
-fn regex_path_chunks_within<'p, 'a>(
-    paths: &'p [&'a str],
-    budget: usize,
-) -> Option<Vec<&'p [&'a str]>> {
-    let mut chunks = Vec::new();
-    let mut regex_bytes = 0;
-    let mut start = 0;
-    while start < paths.len() {
-        let end = regex_path_chunk_end(paths, start);
-        let chunk = &paths[start..end];
-        regex_bytes += factored_len(chunk) + DEPENDENCY_PATTERN_FRAME;
-        if regex_bytes > budget {
-            return None;
-        }
-        chunks.push(chunk);
-        start = end;
-    }
-    Some(chunks)
+/// The regex bytes [`push_dependency_patterns`] writes for `paths`, sorted.
+pub(crate) fn dependency_regex_bytes(paths: &[&str]) -> usize {
+    regex_path_chunks(paths)
+        .iter()
+        .map(|chunk| factored_len(chunk) + DEPENDENCY_PATTERN_FRAME)
+        .sum()
 }
 
 /// One `(allow file-read* (regex …))` rule per chunk, matching each path of
@@ -1971,62 +2032,52 @@ mod tests {
         assert!(!profile.contains("(subpath \"/lpm-store/v2/links/pkg-"));
     }
 
-    /// The regex bytes [`render_dependency_reads`] counts for `paths`.
-    fn dependency_regex_bytes(paths: &[PathBuf]) -> usize {
-        let mut texts: Vec<&str> = paths.iter().map(|path| path.to_str().unwrap()).collect();
-        texts.sort_unstable();
-        regex_path_chunks(&texts)
-            .iter()
-            .map(|chunk| factored_len(chunk) + DEPENDENCY_PATTERN_FRAME)
-            .sum()
-    }
-
     fn widens(profile: &str) -> bool {
         profile.contains("(subpath \"/lpm-store/v2/links\")")
     }
 
-    #[test]
-    fn a_profile_lists_dependency_folders_exactly_up_to_its_budget_and_compiles_there() {
-        let mut low = 1;
-        let mut high = 20_000;
+    /// The fewest of [`store_packages`] whose rules pass `limit` bytes.
+    pub(crate) fn store_packages_past(limit: usize) -> usize {
+        let fits = |count: usize| {
+            let paths = store_packages(count);
+            let mut texts: Vec<&str> = paths.iter().map(|path| path.to_str().unwrap()).collect();
+            texts.sort_unstable();
+            dependency_regex_bytes(&texts) <= limit
+        };
+        let (mut low, mut high) = (1, 20_000);
         while high - low > 1 {
             let middle = (low + high) / 2;
-            if dependency_regex_bytes(&store_packages(middle)) <= READ_RULES_BUDGET {
+            if fits(middle) {
                 low = middle;
             } else {
                 high = middle;
             }
         }
-        let mut spec = spec();
-        spec.dependency_package_roots = vec![PathBuf::from("/lpm-store/v2/links")];
-
-        spec.dependency_read_dirs = store_packages(low);
-        let at_budget = render_profile(&spec, false).unwrap();
-        spec.dependency_read_dirs = store_packages(high);
-        let past_budget = render_profile(&spec, false).unwrap();
-
-        assert!(low > 3_000, "{low} store packages fit");
-        assert!(
-            !widens(&at_budget),
-            "{low} store packages are listed exactly"
-        );
-        assert!(widens(&past_budget));
-        #[cfg(target_os = "macos")]
-        for profile in [&at_budget, &past_budget] {
-            let compiled = std::process::Command::new("/usr/bin/sandbox-exec")
-                .args(["-p", profile, "/usr/bin/true"])
-                .output()
-                .unwrap();
-            assert!(
-                compiled.status.success(),
-                "the kernel takes the profile: {}",
-                String::from_utf8_lossy(&compiled.stderr)
-            );
-        }
+        high
     }
 
     #[test]
-    fn past_the_budget_only_the_package_roots_holding_dependencies_are_granted() {
+    fn an_estimate_widens_only_past_what_no_profile_holds() {
+        let past = store_packages_past(READ_RULES_LIMIT);
+        let mut spec = spec();
+        spec.dependency_package_roots = vec![PathBuf::from("/lpm-store/v2/links")];
+
+        spec.dependency_read_dirs = store_packages(past - 1);
+        let within = render_profile(&spec, false).unwrap();
+        spec.dependency_read_dirs = store_packages(past);
+        let beyond = render_profile(&spec, false).unwrap();
+
+        assert!(past > 4_000, "{past} store packages pass the limit");
+        assert!(
+            !widens(&within),
+            "{} store packages are listed exactly",
+            past - 1
+        );
+        assert!(widens(&beyond));
+    }
+
+    #[test]
+    fn past_the_limit_only_the_package_roots_it_needs_are_granted() {
         let mut spec = spec();
         spec.dependency_package_roots = vec![
             PathBuf::from("/lpm-store/v2/links"),
@@ -2043,7 +2094,11 @@ mod tests {
         let profile = render_profile(&spec, false).unwrap();
 
         assert!(widens(&profile));
-        assert!(profile.contains("(subpath \"/lpm-store/v3/links\")"));
+        assert!(
+            !profile.contains("(subpath \"/lpm-store/v3/links\")"),
+            "a root whose folders fit once the larger one is granted stays exact"
+        );
+        assert!(profile.contains("late@1"));
         assert!(
             !profile.contains("/lpm-store/v9/links"),
             "a root holding none stays out"
@@ -2058,8 +2113,35 @@ mod tests {
         );
         assert!(
             !profile.contains("pkg-00001"),
-            "no package of a root is listed"
+            "no package of a granted root is listed"
         );
+    }
+
+    #[test]
+    fn a_root_granted_one_at_a_time_takes_the_one_holding_the_most_rules_first() {
+        let mut spec = spec();
+        spec.dependency_package_roots = vec![
+            PathBuf::from("/lpm-store/v3/links"),
+            PathBuf::from("/lpm-store/v2/links"),
+        ];
+        spec.dependency_read_dirs = store_packages(50);
+        spec.dependency_read_dirs.push(PathBuf::from(
+            "/lpm-store/v3/links/late@1.0.0+00000000000000aa/node_modules/late",
+        ));
+
+        let (profile, reads) =
+            render_profile_widening(&spec, false, false, None, DependencyWidening::Roots(1))
+                .unwrap();
+
+        assert_eq!(
+            reads,
+            DependencyReads {
+                widened: 1,
+                widenable: 2
+            }
+        );
+        assert!(widens(&profile));
+        assert!(!profile.contains("(subpath \"/lpm-store/v3/links\")"));
     }
 
     #[test]
