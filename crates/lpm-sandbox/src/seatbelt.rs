@@ -137,7 +137,12 @@ pub(crate) fn render_profile_with_toolchain(
         0
     };
     let mut out = String::with_capacity(
-        6144 + network_services + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
+        6144 + APP_CONTROL_REFUSAL.len()
+            + CODE_LAUNCHING_SERVICE_REFUSAL.len()
+            + BUNDLED_XPC_SERVICE_REFUSAL.len()
+            + network_services
+            + 128 * extras.len()
+            + 128 * spec.unix_socket_connect_allow.len(),
     );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
@@ -352,7 +357,10 @@ pub(crate) fn render_profile_with_toolchain(
     // through mach-lookup (which we still need to allow for libSystem),
     // `security` is the Keychain CLI, `sudo`/`su` are explicit privilege
     // boundary crossers, `open` launches GUI apps with the user's full
-    // session, and `codesign` is a write-capable signing oracle. None
+    // session, `codesign` is a write-capable signing oracle, `installer` and
+    // `installer-core` have a daemon install a package and run its scripts,
+    // `pluginkit` records extensions for the system to run, and `shortcuts`
+    // runs the user's shortcuts outside the sandbox. None
     // of these are legitimate post-install needs; package authors
     // wanting GUI automation should not be reaching for `osascript`
     // from a lifecycle script.
@@ -363,6 +371,10 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("  (literal \"/usr/bin/su\")\n");
     out.push_str("  (literal \"/usr/bin/open\")\n");
     out.push_str("  (literal \"/usr/bin/codesign\")\n");
+    out.push_str("  (literal \"/usr/sbin/installer\")\n");
+    out.push_str("  (literal \"/usr/libexec/installer-core\")\n");
+    out.push_str("  (literal \"/usr/bin/pluginkit\")\n");
+    out.push_str("  (literal \"/usr/bin/shortcuts\")\n");
     out.push_str("  (subpath \"/Applications\")\n");
     out.push_str(")\n");
     if let Some(path) = &developer_dir {
@@ -384,9 +396,8 @@ pub(crate) fn render_profile_with_toolchain(
     // during locale init and similar); without it even /usr/bin/true
     // fails to load on recent macOS releases.
     out.push_str("(allow mach-lookup)\n");
-    // App launches and Apple Events have their own Seatbelt checks
-    // (`lsopen`, `appleevent-send`), which `(deny default)` refuses, but
-    // the pasteboard is only a Mach service. Without this a script could
+    out.push_str(APP_CONTROL_REFUSAL);
+    // The pasteboard is only a Mach service. Without this a script could
     // read a password just copied, or swap the command the user is about
     // to paste into a shell.
     out.push_str("(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n");
@@ -409,11 +420,13 @@ pub(crate) fn render_profile_with_toolchain(
     );
     out.push_str("\")\n");
     out.push_str(")\n");
+    out.push_str(CODE_LAUNCHING_SERVICE_REFUSAL);
     if deny_outbound_network {
         out.push_str(NETWORK_SERVICE_REFUSAL);
     }
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow iokit-open)\n");
+    out.push_str(BUNDLED_XPC_SERVICE_REFUSAL);
 
     Ok(out)
 }
@@ -520,32 +533,97 @@ fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
 const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
 const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
 
-/// Declares the Mach services strict mode refuses, by global name and by
-/// bundled XPC service name prefix, with the rule that refuses them and the
-/// rule log-only reports them with instead, from one list.
+/// Declares the Mach services strict mode refuses, with the rule that
+/// refuses them and the rule log-only reports them with instead, from one
+/// list of names.
 macro_rules! strict_network_services {
-    (
-        names: [$($name:literal),+ $(,)?],
-        xpc_service_prefixes: [$($prefix:literal),+ $(,)?] $(,)?
-    ) => {
+    ($($name:literal),+ $(,)?) => {
         #[cfg(test)]
         pub(crate) const STRICT_NETWORK_SERVICES: &[&str] = &[$($name),+];
-        #[cfg(test)]
-        pub(crate) const STRICT_NETWORK_XPC_SERVICE_PREFIXES: &[&str] = &[$($prefix),+];
-        const NETWORK_SERVICE_REFUSAL: &str = concat!(
-            "(deny mach-lookup\n",
-            $("  (global-name \"", $name, "\")\n",)+
-            $("  (xpc-service-name-prefix \"", $prefix, "\")\n",)+
-            ")\n"
-        );
+        const NETWORK_SERVICE_REFUSAL: &str =
+            concat!("(deny mach-lookup\n", $("  (global-name \"", $name, "\")\n",)+ ")\n");
         const NETWORK_SERVICE_REPORT: &str = concat!(
             "(allow (with report) mach-lookup\n",
             $("  (global-name \"", $name, "\")\n",)+
-            $("  (xpc-service-name-prefix \"", $prefix, "\")\n",)+
             ")\n"
         );
     };
 }
+
+/// Every posture refuses opening an app through LaunchServices, sending
+/// Apple Events and posting synthetic input events. `(deny default)` refuses
+/// them already; naming them keeps them refused in log-only, where an app a
+/// package ships, opened or driven that way, would run outside the sandbox
+/// with the user's full authority and reach what log-only still protects,
+/// and typed input could drive the user's terminal.
+const APP_CONTROL_REFUSAL: &str = "(deny lsopen)\n(deny appleevent-send)\n(deny hid-control)\n";
+
+/// Every posture refuses the services that run, install or record code for
+/// their caller, outside its sandbox. None is needed for install-time work,
+/// and log-only keeps the refusal, like the Keychain's. Looking apps up in
+/// LaunchServices (`com.apple.lsd.mapdb`) still works.
+const CODE_LAUNCHING_SERVICE_REFUSAL: &str = concat!(
+    "(deny mach-lookup\n",
+    // Background and login items, which launchd starts at once and at every
+    // login:
+    "  (global-name \"com.apple.backgroundtaskmanagement\")\n",
+    "  (global-name \"com.apple.backgroundtaskmanagement.agent\")\n",
+    "  (global-name \"com.apple.backgroundtaskmanagement.registrar\")\n",
+    "  (global-name \"com.apple.backgroundtaskmanagement.sfl\")\n",
+    "  (global-name \"com.apple.backgroundtaskmanagementagent\")\n",
+    "  (global-name \"com.apple.backgroundtaskmanagementd\")\n",
+    "  (global-name \"com.apple.coreservices.sharedfilelistd\")\n",
+    "  (global-name \"com.apple.coreservices.sharedfilelistd.xpc\")\n",
+    "  (global-name \"com.apple.xpc.loginitemregisterd\")\n",
+    "  (global-name \"com.apple.xpc.smd\")\n",
+    // LaunchServices, which opens apps and records the files and URLs an app
+    // claims, so that opening one later runs it. `(deny lsopen)` is what
+    // refuses an open; these refuse the services an open or a record goes
+    // through, CoreServicesUIAgent's included:
+    "  (global-name \"com.apple.coreservices.launchservicesd\")\n",
+    "  (global-name \"com.apple.coreservices.quarantine-resolver\")\n",
+    "  (global-name \"com.apple.lsd.modifydb\")\n",
+    "  (global-name \"com.apple.lsd.open\")\n",
+    "  (global-name \"com.apple.lsd.openurl\")\n",
+    // PlugInKit, which records a plug-in or app extension with LaunchServices
+    // through its own access, for the system to run later:
+    "  (global-name \"com.apple.pluginkit.pkd\")\n",
+    // Shortcuts, which runs the user's shortcuts in its own processes:
+    "  (global-name \"com.apple.shortcuts\")\n",
+    "  (global-name \"com.apple.shortcuts.systemshortcutservice.runner\")\n",
+    "  (global-name \"com.apple.siri.VoiceShortcuts.xpc\")\n",
+    "  (global-name \"com.apple.siriactionsd\")\n",
+    "  (global-name \"com.apple.siriactionsd.xpc\")\n",
+    // The installer daemons, which run a package's scripts and write its
+    // payload as root:
+    "  (global-name \"com.apple.installd\")\n",
+    "  (global-name \"com.apple.installd.user\")\n",
+    "  (global-name \"com.apple.package-script-service\")\n",
+    "  (global-name \"com.apple.system_installd\")\n",
+    // Xcode's device and simulator services, which run programs on paired
+    // devices and in simulators, whose processes run on this Mac:
+    "  (global-name \"com.apple.CoreDevice.CoreDeviceService\")\n",
+    "  (global-name \"com.apple.CoreDevice.remotepairingd\")\n",
+    "  (global-name \"com.apple.CoreSimulator.CoreSimulatorService\")\n",
+    ")\n"
+);
+
+/// Every posture refuses XPC services bundled in an app or framework.
+/// launchd starts such a service as its own job, outside the script's
+/// sandbox: a package that ships an app with its own service would run code
+/// with the user's full authority, and system frameworks' services make
+/// requests for any caller without App Sandbox entitlements. Log-only keeps
+/// the refusal, like the Keychain's, since an escaped service could reach
+/// what log-only still protects.
+///
+/// No service can be allowed back by name, Apple's included: a bundle names
+/// its own services, so a package's app can bundle one under that name, and
+/// launchd starts the app's copy for it. A rule allowing a global name
+/// allows an XPC service of that name too, so this refusal is the profile's
+/// last Mach rule: log-only's reports of the network services and the
+/// per-spawn mark both allow global names.
+pub(crate) const BUNDLED_XPC_SERVICE_REFUSAL: &str =
+    "(deny mach-lookup (xpc-service-name-prefix \"\"))\n";
 
 // System services reach the network for a client from their own process,
 // outside its sandbox, so strict mode's network refusal has to name them.
@@ -553,48 +631,44 @@ macro_rules! strict_network_services {
 // network access: `(system-network)` in system.sb and `(network-client)` in
 // appsandbox-common.sb, and Kerberos's credential manager, which
 // application.sb grants on the same terms. The rest fetch for a client
-// although Apple doesn't gate them that way. Every XPC service bundled in a
-// framework or app is refused too: no global name covers them, hundreds ship
-// with macOS, and some make requests for any caller without App Sandbox
-// entitlements (timestamping, ACME, printing, WebKit). Without these, a
-// strict script can't evaluate certificate trust, query directory nodes or
-// use a framework's XPC service; parsing certificates and resolving users and
-// groups still work. AVFoundation and launchd job submission refuse a
-// sandboxed client on their own.
+// although Apple doesn't gate them that way. Bundled XPC services are refused
+// in every posture (BUNDLED_XPC_SERVICE_REFUSAL). Without these, a strict
+// script can't evaluate certificate trust or query directory nodes; parsing
+// certificates and resolving users and groups still work. AVFoundation and
+// launchd's own job submission refuse a sandboxed client; the services that
+// submit jobs for a client are refused in every posture
+// (CODE_LAUNCHING_SERVICE_REFUSAL).
 strict_network_services!(
-    names: [
-        "com.apple.AppSSO.service-xpc",
-        "com.apple.SystemConfiguration.PPPController",
-        "com.apple.SystemConfiguration.SCNetworkReachability",
-        "com.apple.cfnetwork.cfnetworkagent",
-        "com.apple.dnssd.service",
-        "com.apple.nehelper",
-        "com.apple.nesessionmanager",
-        "com.apple.networkd",
-        "com.apple.networkscored",
-        "com.apple.symptomsd",
-        "com.apple.usymptomsd",
-        // `(network-client)` adds:
-        "com.apple.NetworkDiagnostic.agent",
-        "com.apple.WebKit.PluginAgent",
-        "com.apple.airportd",
-        "com.apple.cfnetwork.AuthBrokerAgent",
-        "com.apple.corewlan-xpc",
-        "com.apple.nesessionmanager.content-filter",
-        "com.apple.networkserviceproxy.fetch-token",
-        "com.apple.nsurlsessiond",
-        // application.sb grants this one only with a network entitlement:
-        "org.h5l.kcm",
-        // Background transfers, directory nodes such as LDAP, certificate issuer
-        // and revocation fetches, map searches and Safe Browsing lookups:
-        "com.apple.nsurlsessiond-launchondemand",
-        "com.apple.system.opendirectoryd.api",
-        "com.apple.trustd",
-        "com.apple.trustd.agent",
-        "com.apple.geod",
-        "com.apple.Safari.SafeBrowsing.Service",
-    ],
-    xpc_service_prefixes: [""],
+    "com.apple.AppSSO.service-xpc",
+    "com.apple.SystemConfiguration.PPPController",
+    "com.apple.SystemConfiguration.SCNetworkReachability",
+    "com.apple.cfnetwork.cfnetworkagent",
+    "com.apple.dnssd.service",
+    "com.apple.nehelper",
+    "com.apple.nesessionmanager",
+    "com.apple.networkd",
+    "com.apple.networkscored",
+    "com.apple.symptomsd",
+    "com.apple.usymptomsd",
+    // `(network-client)` adds:
+    "com.apple.NetworkDiagnostic.agent",
+    "com.apple.WebKit.PluginAgent",
+    "com.apple.airportd",
+    "com.apple.cfnetwork.AuthBrokerAgent",
+    "com.apple.corewlan-xpc",
+    "com.apple.nesessionmanager.content-filter",
+    "com.apple.networkserviceproxy.fetch-token",
+    "com.apple.nsurlsessiond",
+    // application.sb grants this one only with a network entitlement:
+    "org.h5l.kcm",
+    // Background transfers, directory nodes such as LDAP, certificate issuer
+    // and revocation fetches, map searches and Safe Browsing lookups:
+    "com.apple.nsurlsessiond-launchondemand",
+    "com.apple.system.opendirectoryd.api",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.geod",
+    "com.apple.Safari.SafeBrowsing.Service",
 );
 
 /// The system services a script reaches over a Unix socket: name
@@ -3221,19 +3295,126 @@ mod tests {
         );
     }
 
+    /// Every rendered profile, by posture and strictness, for checks that
+    /// hold in all of them.
+    fn every_rendered_profile() -> Vec<(String, String)> {
+        let toolchain = Path::new("/Library/Developer/CommandLineTools");
+        let xcode = Path::new("/Applications/Selected Xcode.app/Contents/Developer");
+        let mut profiles = Vec::with_capacity(10);
+        for strict in [false, true] {
+            for (label, p) in [
+                ("enforce", render_profile(&spec(), strict).unwrap()),
+                (
+                    "build-cache isolation",
+                    render_profile_with_isolation(&spec(), strict, true).unwrap(),
+                ),
+                (
+                    "Apple toolchain",
+                    render_profile_with_toolchain(&spec(), strict, false, Some(toolchain)).unwrap(),
+                ),
+                (
+                    "publish with Xcode",
+                    render_profile_with_toolchain(&spec(), strict, true, Some(xcode)).unwrap(),
+                ),
+                ("log-only", render_logonly_profile(&spec(), strict).unwrap()),
+            ] {
+                profiles.push((format!("{label} strict={strict}"), p));
+            }
+        }
+        profiles
+    }
+
+    /// The rules after `profile`'s last bundled-service refusal that could
+    /// allow a Mach lookup, written back as SBPL, or `None` when the profile
+    /// has no refusal.
+    fn mach_allows_after_the_refusal(profile: &str) -> Option<Vec<String>> {
+        let forms = read_forms(profile);
+        let refusal = forms.iter().rposition(|form| {
+            render(form) == "(deny mach-lookup (xpc-service-name-prefix \"\"))"
+        })?;
+        Some(
+            forms[refusal + 1..]
+                .iter()
+                .filter(|form| {
+                    let Form::List(items) = form else {
+                        return false;
+                    };
+                    matches!(items.first(), Some(Form::Symbol(action)) if action == "allow")
+                        && items[1..].iter().any(|item| {
+                            matches!(item, Form::Symbol(operation)
+                                if operation.starts_with("mach") || operation == "default")
+                        })
+                })
+                .map(render)
+                .collect(),
+        )
+    }
+
     #[test]
-    fn strict_mode_refuses_every_bundled_xpc_service() {
-        assert_eq!(STRICT_NETWORK_XPC_SERVICE_PREFIXES, [""]);
-        let p = render_profile(&spec(), true).unwrap();
-        let allow = p
-            .find("(allow mach-lookup)\n")
-            .expect("Mach lookups are allowed");
-        let refusal = p
-            .find("  (xpc-service-name-prefix \"\")\n")
-            .expect("strict mode refuses bundled XPC services");
-        assert!(refusal > allow, "{p}");
-        let default = render_profile(&spec(), false).unwrap();
-        assert!(!default.contains("xpc-service-name-prefix"), "{default}");
+    fn every_posture_ends_its_mach_rules_with_the_bundled_service_refusal() {
+        assert_eq!(
+            mach_allows_after_the_refusal(
+                "(deny mach-lookup (xpc-service-name-prefix \"\"))\n\
+                 (allow (with report) mach-lookup (global-name \"x\"))\n"
+            ),
+            Some(vec![
+                "(allow (with report) mach-lookup (global-name \"x\"))".to_owned()
+            ]),
+            "the check misses a later allow"
+        );
+        for (label, p) in every_rendered_profile() {
+            assert_eq!(
+                read_forms(&p).last().map(render).as_deref(),
+                Some("(deny mach-lookup (xpc-service-name-prefix \"\"))"),
+                "{label} doesn't end with the bundled-service refusal: {p}"
+            );
+            let later = mach_allows_after_the_refusal(&p)
+                .unwrap_or_else(|| panic!("{label} lets scripts start bundled XPC services: {p}"));
+            assert!(
+                later.is_empty(),
+                "{label} allows global names after refusing bundled XPC services, which \
+                 allows a script's own service of that name: {later:?}"
+            );
+        }
+    }
+
+    /// Whether `form` is an `allow` rule with an XPC service filter anywhere
+    /// in it.
+    fn allows_an_xpc_service(form: &Form) -> bool {
+        fn names_an_xpc_service(form: &Form) -> bool {
+            let Form::List(items) = form else {
+                return false;
+            };
+            matches!(items.first(), Some(Form::Symbol(kind)) if kind.starts_with("xpc-service-name"))
+                || items.iter().any(names_an_xpc_service)
+        }
+        matches!(form, Form::List(items)
+            if matches!(items.first(), Some(Form::Symbol(action)) if action == "allow")
+                && items.iter().any(names_an_xpc_service))
+    }
+
+    #[test]
+    fn no_profile_allows_an_xpc_service_back_by_name() {
+        assert!(
+            read_forms(
+                "(allow mach-lookup\n  (xpc-service-name \"com.apple.MTLCompilerService\"))"
+            )
+            .iter()
+            .any(allows_an_xpc_service),
+            "the check misses a carve-out"
+        );
+        for (label, p) in every_rendered_profile() {
+            let carve_outs: Vec<String> = read_forms(&p)
+                .iter()
+                .filter(|form| allows_an_xpc_service(form))
+                .map(render)
+                .collect();
+            assert!(
+                carve_outs.is_empty(),
+                "{label} allows XPC services back, which a package's own app can bundle \
+                 under the same names: {carve_outs:?}"
+            );
+        }
     }
 
     /// The services strict mode refuses although Apple's profiles don't gate
@@ -3705,6 +3886,10 @@ mod tests {
             "/usr/bin/su",
             "/usr/bin/open",
             "/usr/bin/codesign",
+            "/usr/sbin/installer",
+            "/usr/libexec/installer-core",
+            "/usr/bin/pluginkit",
+            "/usr/bin/shortcuts",
             "/Applications",
         ] {
             assert!(

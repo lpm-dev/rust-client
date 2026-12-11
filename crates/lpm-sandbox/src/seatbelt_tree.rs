@@ -47,8 +47,9 @@ impl ProfileMark {
         }
     }
 
-    /// Appends the rules that make a profile carry this mark. They go last,
-    /// so no broader rule earlier in the profile can override them.
+    /// Appends the rules that make a profile carry this mark. Only the
+    /// bundled-service refusal follows them, so no broader rule earlier in
+    /// the profile can override them.
     pub(crate) fn append_rules(&self, profile: &mut String) {
         for (action, name) in [("allow", &self.allowed), ("deny", &self.denied)] {
             profile.push('(');
