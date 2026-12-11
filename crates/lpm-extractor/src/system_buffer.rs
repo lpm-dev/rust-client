@@ -10,9 +10,10 @@ use std::ptr::NonNull;
 /// those multi-megabyte blocks keep hundreds of MiB committed after they are
 /// freed during a cold install, and the system allocators keep freed large
 /// blocks resident in caches of their own (macOS's large-block cache, glibc's
-/// heap once its mmap threshold has risen). On Unix, blocks of 256 KiB and up
-/// are therefore mapped straight from the OS and unmapped when freed; smaller
-/// ones come from the system allocator.
+/// heap once its mmap threshold has risen). On Unix, blocks of `MAP_THRESHOLD`
+/// and up (128 KiB on macOS, 256 KiB elsewhere) are therefore mapped straight
+/// from the OS and unmapped when freed; smaller ones come from the system
+/// allocator.
 pub(crate) struct SystemBuffer {
     ptr: NonNull<u8>,
     len: usize,
@@ -143,8 +144,22 @@ thread_local! {
     static FAIL_NEXT_REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(any(unix, windows))]
+/// macOS malloc keeps the pages of every freed block, so there buffers are
+/// mapped from the size `lpm-rs`'s own allocator starts mapping at.
+#[cfg(target_os = "macos")]
+const MAP_THRESHOLD: usize = 128 * 1024;
+
+#[cfg(all(any(unix, windows), not(target_os = "macos")))]
 const MAP_THRESHOLD: usize = 256 * 1024;
+
+/// The descriptor of an anonymous mapping: on macOS it carries
+/// `VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_2)`, so `vmmap` lists
+/// extraction buffers apart from other mappings.
+#[cfg(target_os = "macos")]
+const ANONYMOUS_MAPPING_FD: libc::c_int = (241_u32 << 24) as libc::c_int;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const ANONYMOUS_MAPPING_FD: libc::c_int = -1;
 
 #[cfg(unix)]
 fn page_size() -> usize {
@@ -213,7 +228,7 @@ fn allocate(size: usize, zeroed: bool) -> (NonNull<u8>, usize) {
                 capacity,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
+                ANONYMOUS_MAPPING_FD,
                 0,
             )
         };

@@ -10,6 +10,11 @@
 //! mapped on its own goes back to the system the moment it's freed. Small
 //! blocks stay with malloc, where packing them is worth far more than the
 //! system call each mapping costs.
+//!
+//! A mapped block costs about 35–45 µs per MiB to allocate, touch and free,
+//! against malloc reusing pages it holds: fine for packument bodies and
+//! tarball buffers, not for a buffer of 128 KiB or more allocated afresh in
+//! a hot loop.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -19,12 +24,26 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// fewer blocks than 64 KiB for the same saving.
 pub(crate) const MAPPED_BLOCK_MIN_BYTES: usize = 128 * 1024;
 
+/// The smallest page size macOS uses. A mapping satisfies any alignment up
+/// to it, so checking a block's alignment needn't read `vm_page_size`.
+const SMALLEST_PAGE_SIZE: usize = 4096;
+
 /// `VM_MEMORY_APPLICATION_SPECIFIC_1` from `<mach/vm_statistics.h>`.
 const VM_MEMORY_APPLICATION_SPECIFIC_1: u32 = 240;
 
 /// Marks the mapped blocks so `vmmap` lists them apart from other mappings
-/// (`VM_MAKE_TAG`, passed as the descriptor of an anonymous mapping).
+/// (`VM_MAKE_TAG`, passed as the descriptor of an anonymous mapping and in
+/// the flags of `vm_allocate`).
 const MAPPED_BLOCK_TAG: libc::c_int = (VM_MEMORY_APPLICATION_SPECIFIC_1 << 24) as libc::c_int;
+
+/// `VM_FLAGS_FIXED` from `<mach/vm_statistics.h>`: allocate exactly at the
+/// given address, failing if anything is mapped there.
+const VM_FLAGS_FIXED: libc::c_int = 0;
+
+unsafe extern "C" {
+    /// The task port `mach_task_self()` returns.
+    static mach_task_self_: libc::mach_port_t;
+}
 
 pub(crate) struct SystemWithMappedLargeBlocks;
 
@@ -37,7 +56,7 @@ fn page_size() -> usize {
 
 #[inline]
 fn is_mapped(size: usize, align: usize) -> bool {
-    size >= MAPPED_BLOCK_MIN_BYTES && align <= page_size()
+    size >= MAPPED_BLOCK_MIN_BYTES && (align <= SMALLEST_PAGE_SIZE || align <= page_size())
 }
 
 /// The length of the mapping that holds a block of `size` bytes. A `Layout`'s
@@ -48,14 +67,14 @@ fn mapping_len(size: usize) -> usize {
     (size + page - 1) & !(page - 1)
 }
 
-/// `len` bytes of fresh, zeroed anonymous pages: at `hint` when that range is
-/// free, anywhere otherwise, and null when the system has no room.
-unsafe fn map_pages(hint: *mut u8, len: usize) -> *mut u8 {
-    // SAFETY: an anonymous private mapping without `MAP_FIXED` never replaces
-    // an existing mapping; `hint` only says where to look first.
+/// `len` bytes of fresh, zeroed anonymous pages, or null when the system has
+/// no room.
+unsafe fn map_pages(len: usize) -> *mut u8 {
+    // SAFETY: an anonymous private mapping at an address the system picks
+    // never replaces an existing mapping.
     let pages = unsafe {
         libc::mmap(
-            hint.cast(),
+            std::ptr::null_mut(),
             len,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -70,46 +89,84 @@ unsafe fn map_pages(hint: *mut u8, len: usize) -> *mut u8 {
     }
 }
 
+/// Maps `len` bytes of fresh pages exactly at `start`; false when any of that
+/// range is already mapped, which it then leaves alone.
+unsafe fn map_pages_at(start: *mut u8, len: usize) -> bool {
+    let mut address = start as libc::vm_address_t;
+    // SAFETY: a fixed allocation without `VM_FLAGS_OVERWRITE` fails rather
+    // than replace anything mapped in the range.
+    let status = unsafe {
+        libc::vm_allocate(
+            mach_task_self_,
+            &raw mut address,
+            len as libc::vm_size_t,
+            VM_FLAGS_FIXED | MAPPED_BLOCK_TAG,
+        )
+    };
+    status == libc::KERN_SUCCESS
+}
+
 unsafe fn unmap_pages(start: *mut u8, len: usize) {
     // SAFETY: the callers pass a page-aligned range this allocator mapped and
-    // nothing else uses. Unmapping a range we own only fails for arguments
-    // we never pass, and a failure would leave the pages mapped, not freed
-    // twice.
-    unsafe {
-        libc::munmap(start.cast(), len);
+    // nothing else uses.
+    let status = unsafe { libc::munmap(start.cast(), len) };
+    if cfg!(debug_assertions) && status != 0 {
+        // A panic mustn't unwind out of the global allocator, and formatting
+        // one would allocate inside it.
+        const FAILED: &[u8] = b"lpm: unmapping a mapped block failed\n";
+        // SAFETY: writes a static buffer to stderr.
+        unsafe { libc::write(libc::STDERR_FILENO, FAILED.as_ptr().cast(), FAILED.len()) };
+        std::process::abort();
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn map_block(size: usize) -> *mut u8 {
+    // SAFETY: fresh pages for a block no one else holds.
+    unsafe { map_pages(mapping_len(size)) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn unmap_block(ptr: *mut u8, size: usize) {
+    // SAFETY: a block of this size came from `map_block` with this length,
+    // or kept it through `realloc`.
+    unsafe { unmap_pages(ptr, mapping_len(size)) }
+}
+
+// The entry points stay out of line: inlined into every allocation and drop
+// site, the size check grew the binary by about 1 MB, for no measurable gain.
 unsafe impl GlobalAlloc for SystemWithMappedLargeBlocks {
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout.size(), layout.align()) {
-            // SAFETY: a null hint maps wherever the system finds room.
-            unsafe { map_pages(std::ptr::null_mut(), mapping_len(layout.size())) }
+            // SAFETY: `map_block` returns fresh pages or null.
+            unsafe { map_block(layout.size()) }
         } else {
             // SAFETY: forwarded with the caller's guarantees.
             unsafe { System.alloc(layout) }
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout.size(), layout.align()) {
             // SAFETY: fresh anonymous pages are zeroed, and left unwritten
             // they cost nothing until touched.
-            unsafe { map_pages(std::ptr::null_mut(), mapping_len(layout.size())) }
+            unsafe { map_block(layout.size()) }
         } else {
             // SAFETY: forwarded with the caller's guarantees.
             unsafe { System.alloc_zeroed(layout) }
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if is_mapped(layout.size(), layout.align()) {
-            // SAFETY: a block of this layout came from `map_pages` with this
-            // length, or kept it through `realloc`.
-            unsafe { unmap_pages(ptr, mapping_len(layout.size())) }
+            // SAFETY: `is_mapped` is a function of the layout, which is the
+            // one the block was mapped or last resized with.
+            unsafe { unmap_block(ptr, layout.size()) }
         } else {
             // SAFETY: a block of this layout came from the system allocator.
             unsafe { System.dealloc(ptr, layout) }
@@ -145,7 +202,10 @@ unsafe impl GlobalAlloc for SystemWithMappedLargeBlocks {
 
 /// Resizes a mapped block in place when its pages allow it: a shrink unmaps
 /// the pages it no longer needs, and a growth maps the pages right after it
-/// when they are free. Otherwise the block moves to a new mapping.
+/// when they are free. Otherwise the block moves to a new mapping, and on
+/// failure stays where it was.
+#[cold]
+#[inline(never)]
 unsafe fn resize_mapped(ptr: *mut u8, old_size: usize, new_size: usize) -> *mut u8 {
     let old_len = mapping_len(old_size);
     let new_len = mapping_len(new_size);
@@ -155,24 +215,17 @@ unsafe fn resize_mapped(ptr: *mut u8, old_size: usize, new_size: usize) -> *mut 
     if new_len < old_len {
         // SAFETY: the tail pages belong to this block and hold nothing the
         // smaller block keeps.
-        unsafe { unmap_pages(ptr.add(new_len), old_len - new_len) };
+        unsafe { unmap_pages(ptr.wrapping_add(new_len), old_len - new_len) };
         return ptr;
     }
-    // SAFETY: `ptr + old_len` is the end of this block's mapping.
-    let tail = unsafe { ptr.add(old_len) };
-    // SAFETY: asks for the pages right after the block without replacing
-    // anything mapped there.
-    let grown = unsafe { map_pages(tail, new_len - old_len) };
-    if grown == tail {
+    // SAFETY: the range right after this block's mapping, taken only if free.
+    if unsafe { map_pages_at(ptr.wrapping_add(old_len), new_len - old_len) } {
         return ptr;
     }
-    if !grown.is_null() {
-        // SAFETY: the system placed the pages elsewhere; they are ours to drop.
-        unsafe { unmap_pages(grown, new_len - old_len) };
-    }
-    // SAFETY: a fresh mapping for the whole block, then the old one goes.
+    // SAFETY: a fresh mapping for the whole block; the old one goes only once
+    // its bytes are copied.
     unsafe {
-        let moved = map_pages(std::ptr::null_mut(), new_len);
+        let moved = map_pages(new_len);
         if !moved.is_null() {
             std::ptr::copy_nonoverlapping(ptr, moved, old_size);
             unmap_pages(ptr, old_len);
@@ -184,6 +237,35 @@ unsafe fn resize_mapped(ptr: *mut u8, old_size: usize, new_size: usize) -> *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Set in the child process a footprint test re-runs itself in.
+    const ALONE_IN_PROCESS: &str = "LPM_ALLOCATOR_TEST_ALONE_IN_PROCESS";
+
+    /// Runs the calling test again, alone, in a fresh process, so the
+    /// footprint it measures can't move with other tests' allocations.
+    /// Returns true in that child, where the test does its work.
+    fn alone_in_process(test: &str) -> bool {
+        if std::env::var_os(ALONE_IN_PROCESS).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("macos_allocator::tests::{test}"),
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(ALONE_IN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test} failed alone in its own process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
 
     fn footprint_bytes() -> u64 {
         let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
@@ -219,17 +301,41 @@ mod tests {
 
     #[test]
     fn freed_large_blocks_leave_the_process_footprint() {
+        if !alone_in_process("freed_large_blocks_leave_the_process_footprint") {
+            return;
+        }
         const BLOCKS: usize = 16;
         const BLOCK_BYTES: usize = 4 * 1024 * 1024;
         let blocks: Vec<Vec<u8>> = (0..BLOCKS).map(|_| vec![0xA5; BLOCK_BYTES]).collect();
+        std::hint::black_box(&blocks);
         let held = footprint_bytes();
         drop(blocks);
         let released = held.saturating_sub(footprint_bytes());
         let freed = (BLOCKS * BLOCK_BYTES) as u64;
         assert!(
-            released >= freed / 2,
+            released >= freed * 9 / 10,
             "freeing {freed} bytes of large blocks released only {released} bytes of footprint"
         );
+    }
+
+    #[test]
+    fn shrinking_a_large_block_returns_the_pages_it_no_longer_needs() {
+        if !alone_in_process("shrinking_a_large_block_returns_the_pages_it_no_longer_needs") {
+            return;
+        }
+        const HELD_BYTES: usize = 64 * 1024 * 1024;
+        const KEPT_BYTES: usize = 1024 * 1024;
+        let mut bytes = vec![7_u8; HELD_BYTES];
+        std::hint::black_box(&bytes);
+        let held = footprint_bytes();
+        bytes.truncate(KEPT_BYTES);
+        bytes.shrink_to_fit();
+        let released = held.saturating_sub(footprint_bytes());
+        assert!(
+            released >= ((HELD_BYTES - KEPT_BYTES) * 9 / 10) as u64,
+            "shrinking a {HELD_BYTES}-byte block to {KEPT_BYTES} released only {released} bytes"
+        );
+        assert!(bytes.iter().all(|byte| *byte == 7));
     }
 
     #[test]
@@ -281,19 +387,65 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_a_large_block_returns_the_pages_it_no_longer_needs() {
-        const HELD_BYTES: usize = 64 * 1024 * 1024;
-        const KEPT_BYTES: usize = 1024 * 1024;
-        let mut bytes = vec![7_u8; HELD_BYTES];
-        let held = footprint_bytes();
-        bytes.truncate(KEPT_BYTES);
-        bytes.shrink_to_fit();
-        let released = held.saturating_sub(footprint_bytes());
-        assert!(
-            released >= (HELD_BYTES / 2) as u64,
-            "shrinking a {HELD_BYTES}-byte block to {KEPT_BYTES} released only {released} bytes"
-        );
-        assert!(bytes.iter().all(|byte| *byte == 7));
+    fn a_growing_block_moves_when_the_pages_after_it_are_taken() {
+        let allocator = SystemWithMappedLargeBlocks;
+        let page = page_size();
+        let layout = Layout::from_size_align(MAPPED_BLOCK_MIN_BYTES, 1).unwrap();
+        // SAFETY: allocated, resized and freed with matching layouts; the
+        // blocker is mapped and unmapped here.
+        unsafe {
+            // A block whose next page this test can take, so the growth below
+            // must move it.
+            let mut passed_over = Vec::new();
+            let (block, tail) = loop {
+                let block = allocator.alloc(layout);
+                assert!(!block.is_null());
+                let tail = block.wrapping_add(mapping_len(layout.size()));
+                if map_pages_at(tail, page) {
+                    break (block, tail);
+                }
+                passed_over.push(block);
+                assert!(
+                    passed_over.len() < 64,
+                    "never found a block with a free page after it"
+                );
+            };
+            for other in passed_over {
+                allocator.dealloc(other, layout);
+            }
+            std::ptr::copy_nonoverlapping(patterned(layout.size()).as_ptr(), block, layout.size());
+
+            let grown = allocator.realloc(block, layout, layout.size() + 3 * page);
+            assert!(!grown.is_null());
+            assert_ne!(grown, block, "grew over a page someone else mapped");
+            unmap_pages(tail, page);
+            assert_patterned(std::slice::from_raw_parts(grown, layout.size()));
+            allocator.dealloc(
+                grown,
+                Layout::from_size_align(layout.size() + 3 * page, 1).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn resizing_within_the_same_pages_keeps_the_block_in_place() {
+        let allocator = SystemWithMappedLargeBlocks;
+        let layout = Layout::from_size_align(MAPPED_BLOCK_MIN_BYTES + 1, 1).unwrap();
+        // SAFETY: allocated, resized and freed with matching layouts.
+        unsafe {
+            let block = allocator.alloc(layout);
+            assert!(!block.is_null());
+            block.write_bytes(9, layout.size());
+            let same_pages = mapping_len(layout.size()) - 1;
+            let resized = allocator.realloc(block, layout, same_pages);
+            assert_eq!(resized, block);
+            assert!(
+                std::slice::from_raw_parts(resized, layout.size())
+                    .iter()
+                    .all(|byte| *byte == 9)
+            );
+            allocator.dealloc(resized, Layout::from_size_align(same_pages, 1).unwrap());
+        }
     }
 
     #[test]
@@ -304,18 +456,28 @@ mod tests {
     }
 
     #[test]
-    fn over_aligned_large_blocks_stay_with_malloc() {
+    fn over_aligned_large_blocks_stay_with_malloc_through_a_resize() {
         let align = page_size() * 4;
         let layout = Layout::from_size_align(MAPPED_BLOCK_MIN_BYTES * 2, align).unwrap();
         let allocator = SystemWithMappedLargeBlocks;
-        // SAFETY: allocated and freed with the same layout.
+        // SAFETY: allocated, resized and freed with matching layouts.
         unsafe {
             let block = allocator.alloc(layout);
             assert!(!block.is_null());
             assert_eq!(block as usize % align, 0);
             assert!(from_malloc(block), "an over-aligned block was mapped");
             block.write_bytes(3, layout.size());
-            allocator.dealloc(block, layout);
+            let grown_size = layout.size() * 2;
+            let grown = allocator.realloc(block, layout, grown_size);
+            assert!(!grown.is_null());
+            assert_eq!(grown as usize % align, 0);
+            assert!(from_malloc(grown), "resizing mapped an over-aligned block");
+            assert!(
+                std::slice::from_raw_parts(grown, layout.size())
+                    .iter()
+                    .all(|byte| *byte == 3)
+            );
+            allocator.dealloc(grown, Layout::from_size_align(grown_size, align).unwrap());
         }
     }
 }
