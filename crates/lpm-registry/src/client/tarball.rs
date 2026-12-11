@@ -41,7 +41,7 @@ fn try_reserve_in_memory_tarball(bytes: u64) -> Option<tokio::sync::OwnedSemapho
 /// Attempts, including the first, that one tarball download gets when its
 /// body fails mid-stream. Failures before the response headers arrive are
 /// retried separately by the transport.
-pub const TARBALL_BODY_ATTEMPTS: u32 = 3;
+pub const TARBALL_BODY_ATTEMPTS: u32 = super::transport::BODY_READ_ATTEMPTS;
 
 /// A failed tarball body read, split by whether requesting the tarball again
 /// can succeed.
@@ -104,10 +104,7 @@ impl TarballBodyRetry {
         if self.failures >= TARBALL_BODY_ATTEMPTS {
             return Err(error);
         }
-        let delay = super::transport::backoff_override().unwrap_or(match self.failures {
-            1 => Duration::from_millis(250),
-            _ => Duration::from_secs(1),
-        });
+        let delay = super::transport::body_retry_delay(self.failures);
         tracing::debug!(
             failures = self.failures,
             delay_ms = delay.as_millis() as u64,

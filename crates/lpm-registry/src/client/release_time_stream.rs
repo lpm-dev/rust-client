@@ -1325,55 +1325,86 @@ impl ReleaseTimeStreamParser {
     }
 }
 
-pub(super) async fn parse_streaming_release_time_metadata_with_timing(
-    mut response: reqwest::Response,
+pub(super) async fn parse_streaming_release_time_metadata_with_timing<'c>(
+    response: impl Into<super::MetadataResponse<'c>>,
     cap: usize,
     context: &str,
 ) -> Result<(ReleaseTimeMetadata, MetadataBodyTimings), LpmError> {
+    let (mut response, mut retry) = response.into().into_parts();
+    let body_start = std::time::Instant::now();
+    loop {
+        let error = match stream_release_time_metadata(response, cap, context).await {
+            Ok((metadata, body_bytes, parse_ns)) => {
+                let timings = MetadataBodyTimings {
+                    body_read_ms: body_start.elapsed().as_millis(),
+                    json_parse_ms: parse_ns / 1_000_000,
+                    body_bytes,
+                    cap_exceeded: false,
+                };
+                return Ok((metadata, timings));
+            }
+            Err(ReleaseTimeStreamFailure::Answer(error)) => return Err(error),
+            Err(ReleaseTimeStreamFailure::BodyBrokeOff(error)) => error,
+        };
+        response = match retry.after_broken_body(&error).await? {
+            Some(response) => response,
+            None => return Err(error),
+        };
+    }
+}
+
+enum ReleaseTimeStreamFailure {
+    /// The connection failed while the body was streaming.
+    BodyBrokeOff(LpmError),
+    /// The answer itself can't be used.
+    Answer(LpmError),
+}
+
+/// Streams one answer's body through a fresh parser. Returns the metadata,
+/// the body's size and the time spent parsing, in nanoseconds.
+async fn stream_release_time_metadata(
+    mut response: reqwest::Response,
+    cap: usize,
+    context: &str,
+) -> Result<(ReleaseTimeMetadata, u64, u128), ReleaseTimeStreamFailure> {
     if let Some(declared) = response.content_length()
         && declared > cap as u64
     {
-        return Err(LpmError::Registry(format!(
-            "{context}: response body declared {declared} bytes exceeds {cap}-byte cap"
+        return Err(ReleaseTimeStreamFailure::Answer(LpmError::Registry(
+            format!("{context}: response body declared {declared} bytes exceeds {cap}-byte cap"),
         )));
     }
-
-    let body_start = std::time::Instant::now();
     let mut parser = ReleaseTimeStreamParser::new();
     let mut total_bytes: u64 = 0;
     let mut parse_ns: u128 = 0;
-
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| LpmError::Network(format!("{context}: failed reading body: {error}")))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        ReleaseTimeStreamFailure::BodyBrokeOff(LpmError::Network(format!(
+            "{context}: failed reading body: {error}"
+        )))
+    })? {
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
         if total_bytes > cap as u64 {
-            return Err(LpmError::Registry(format!(
-                "{context}: response body exceeded {cap}-byte cap"
+            return Err(ReleaseTimeStreamFailure::Answer(LpmError::Registry(
+                format!("{context}: response body exceeded {cap}-byte cap"),
             )));
         }
         let parse_start = std::time::Instant::now();
         parser.feed(&chunk).map_err(|error| {
-            LpmError::Registry(format!("{context}: failed to parse JSON: {error}"))
+            ReleaseTimeStreamFailure::Answer(LpmError::Registry(format!(
+                "{context}: failed to parse JSON: {error}"
+            )))
         })?;
         parse_ns = parse_ns.saturating_add(parse_start.elapsed().as_nanos());
     }
 
     let finish_start = std::time::Instant::now();
-    let metadata = parser
-        .finish()
-        .map_err(|error| LpmError::Registry(format!("{context}: failed to parse JSON: {error}")))?;
+    let metadata = parser.finish().map_err(|error| {
+        ReleaseTimeStreamFailure::Answer(LpmError::Registry(format!(
+            "{context}: failed to parse JSON: {error}"
+        )))
+    })?;
     parse_ns = parse_ns.saturating_add(finish_start.elapsed().as_nanos());
-
-    let timings = MetadataBodyTimings {
-        body_read_ms: body_start.elapsed().as_millis(),
-        json_parse_ms: parse_ns / 1_000_000,
-        body_bytes: total_bytes,
-        cap_exceeded: false,
-    };
-    Ok((metadata, timings))
+    Ok((metadata, total_bytes, parse_ns))
 }
 
 #[cfg(test)]
