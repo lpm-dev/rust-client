@@ -531,14 +531,15 @@ struct SupplementalLease {
 /// it takes free ones up to its weight, gives them all back whenever an
 /// ordinary extract waits, takes them again once none does, and drops them
 /// for good when the lease ends.
-async fn await_v2_streaming_extract_task<T>(
-    mut task: tokio::task::JoinHandle<T>,
+async fn await_v2_streaming_extract_task<T, E>(
+    task: impl std::future::Future<Output = Result<T, E>>,
     supplemental_permit: Option<LeasedExtractPermit>,
     limiter: FetchExtractLimiter,
     missing_supplemental: usize,
     lease_started_at: std::time::Instant,
     lease: std::time::Duration,
-) -> (Result<T, tokio::task::JoinError>, SupplementalLease) {
+) -> (Result<T, E>, SupplementalLease) {
+    tokio::pin!(task);
     let mut outcome = SupplementalLease::default();
     let initial = supplemental_permit
         .as_ref()
@@ -572,8 +573,8 @@ async fn await_v2_streaming_extract_task<T>(
         }
     };
 
-    enum Step<T> {
-        Finished(Result<T, tokio::task::JoinError>),
+    enum Step<T, E> {
+        Finished(Result<T, E>),
         Yielded,
         LeaseOver,
     }
@@ -3185,6 +3186,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_streamed_speculative_extract_runs_while_the_blocking_pool_is_full() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let extracted = runtime.block_on(async {
+            // The pool's only thread waits for the extraction to finish.
+            let (holder_started_tx, holder_started_rx) = tokio::sync::oneshot::channel();
+            let (extracted_tx, extracted_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _ = holder_started_tx.send(());
+                extracted_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+            });
+            holder_started_rx.await.unwrap();
+            let key_guard = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+            let extracted = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run_streaming_speculative_extract(key_guard, None, move || {
+                    let _ = extracted_tx.send(());
+                    Ok::<_, LpmError>(5)
+                }),
+            )
+            .await;
+            assert!(holder.await.unwrap());
+            extracted
+        });
+        runtime.shutdown_background();
+        assert!(
+            matches!(extracted, Ok(Ok(5))),
+            "the streamed extraction waited for the full blocking pool"
+        );
+    }
+
+    #[test]
     fn a_targets_fetch_tasks_cover_every_download_and_extraction_slot_and_each_reserved_stream() {
         assert_eq!(authoritative_fetch_task_limit(24, Some(4)), 52);
         assert_eq!(authoritative_fetch_task_limit(48, None), 96);
@@ -3376,7 +3415,7 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(run_speculative_blocking_extract(
+        let task = tokio::spawn(run_streaming_speculative_extract(
             key_guard,
             Some(permit),
             move || {
@@ -5243,8 +5282,9 @@ pub(super) async fn speculative_download_and_store(
         let expected_integrity = integrity.map(str::to_string);
         let stream_file =
             v2.supports_streamed_object_ingest() && speculative_file_needs_streaming(unpacked_size);
-        let (stage, integrity_ms) =
-            run_speculative_blocking_extract(key_guard, extract_permit, move || match downloaded {
+        let (stage, integrity_ms) = run_blocking_extract(extract_permit, move || {
+            let _key_guard = key_guard;
+            match downloaded {
                 lpm_registry::AdaptiveDownloadedTarball::InMemory(buffered) => v2_clone
                     .extract_object_from_bytes_with_fresh_integrity_timed(
                         &buffered.bytes,
@@ -5272,8 +5312,9 @@ pub(super) async fn speculative_download_and_store(
                         )
                         .map(|(_, _, stage, integrity_ms)| (stage, integrity_ms))
                 }
-            })
-            .await?;
+            }
+        })
+        .await?;
         return Ok((
             SpeculativeFetchOutcome::Stored,
             TaskTimings::from_stage(
@@ -5312,7 +5353,7 @@ pub(super) async fn speculative_download_and_store(
     let pipeline_start = std::time::Instant::now();
     #[cfg(test)]
     let worker_gate = coord.v1_stream_gate.clone();
-    let stage = run_speculative_blocking_extract(key_guard, extract_permit, move || {
+    let stage = run_streaming_speculative_extract(key_guard, extract_permit, move || {
         let sync_reader = SyncIoBridge::new(async_reader);
         let reader = StreamBodyPermitReader::new(sync_reader, permit, download_elapsed_for_reader);
         #[cfg(test)]
@@ -5346,7 +5387,11 @@ fn speculative_file_needs_streaming(unpacked_size: Option<std::num::NonZeroU64>)
     unpacked_size.is_some_and(|size| size.get() >= SPECULATIVE_FILE_STREAMING_MIN_BYTES)
 }
 
-async fn run_speculative_blocking_extract<T, F>(
+/// Runs a speculative extraction that reads its download as the bytes
+/// arrive. It waits on the network, so it gets a thread of its own: on the
+/// capped blocking pool, streams waiting for a thread would hold their
+/// responses open unread and stall the connection the reading ones share.
+async fn run_streaming_speculative_extract<T, F>(
     key_guard: tokio::sync::OwnedMutexGuard<()>,
     extract_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     extract: F,
@@ -5355,11 +5400,25 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, LpmError> + Send + 'static,
 {
-    run_blocking_extract(extract_permit, move || {
-        let _key_guard = key_guard;
-        extract()
-    })
-    .await
+    let span = tracing::trace_span!(target: "lpm_install_timeline", "file_extract");
+    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+    let worker_span = span.clone();
+    let result = lpm_common::own_thread::run_on_own_thread(
+        "lpm-stream-extract",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            let _entered = worker_span.enter();
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let _extract_permit = extract_permit;
+            let _key_guard = key_guard;
+            let result = extract();
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            result
+        },
+    )
+    .await;
+    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+    result.map_err(|error| LpmError::Internal(format!("file extraction task: {error}")))?
 }
 
 async fn run_blocking_extract<T, F>(
@@ -6338,24 +6397,31 @@ async fn extract_v2_registry_response(
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
     let worker_span = tracing::Span::current();
     tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-    let joined = tokio::task::spawn_blocking(move || {
-        let _entered = worker_span.enter();
-        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-        let _extract_permit = base_permit;
-        let sync_reader = SyncIoBridge::new(async_reader);
-        let reader = StreamBodyPermitReader::new(sync_reader, permit, download_elapsed_for_reader);
-        // The streamed package is the install's largest, so it gets the
-        // parallel file writers whatever its size.
-        let result = store_v2.extract_object_from_pipelined_stream(
-            reader,
-            expected_integrity.as_deref(),
-            lpm_registry::MAX_COMPRESSED_TARBALL_SIZE,
-            || cancel_decoder_input.cancel(),
-        );
-        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
-        let retained_key_guard = if result.is_err() { key_guard } else { None };
-        (result, retained_key_guard)
-    });
+    // The reader waits on the network as the bytes arrive, so it gets a
+    // thread of its own rather than a capped blocking-pool thread.
+    let joined = lpm_common::own_thread::run_on_own_thread(
+        "lpm-stream-extract",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            let _entered = worker_span.enter();
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let _extract_permit = base_permit;
+            let sync_reader = SyncIoBridge::new(async_reader);
+            let reader =
+                StreamBodyPermitReader::new(sync_reader, permit, download_elapsed_for_reader);
+            // The streamed package is the install's largest, so it gets the
+            // parallel file writers whatever its size.
+            let result = store_v2.extract_object_from_pipelined_stream(
+                reader,
+                expected_integrity.as_deref(),
+                lpm_registry::MAX_COMPRESSED_TARBALL_SIZE,
+                || cancel_decoder_input.cancel(),
+            );
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            let retained_key_guard = if result.is_err() { key_guard } else { None };
+            (result, retained_key_guard)
+        },
+    );
     let (joined, supplemental) = await_v2_streaming_extract_task(
         joined,
         supplemental_permit.take(),
@@ -6369,7 +6435,7 @@ async fn extract_v2_registry_response(
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::TRACE, success = joined.is_ok());
     let joined = joined.map_err(|error| {
         fatal(LpmError::Internal(format!(
-            "streaming object extract task panicked: {error}"
+            "streaming object extract task: {error}"
         )))
     });
     let _ = cancellation_guard.disarm();

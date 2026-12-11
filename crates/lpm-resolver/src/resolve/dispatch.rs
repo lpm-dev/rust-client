@@ -266,10 +266,10 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
     let mut rejection: Option<ResolveError> = None;
     let mut attempt = 0usize;
 
-    // Accumulate pubgrub wall-clock across split-retry passes. The
-    // `spawn_blocking` hosting `pubgrub::resolve()` is the innermost
-    // correct boundary; anything outside (queueing, Tokio task
-    // switching) is background noise that shouldn't be lumped in.
+    // Accumulate pubgrub wall-clock across split-retry passes. The thread
+    // hosting `pubgrub::resolve()` is the innermost correct boundary;
+    // anything outside (thread start, Tokio task switching) is background
+    // noise that shouldn't be lumped in.
     let mut pubgrub_ms_total: u128 = 0;
 
     let final_result = loop {
@@ -297,41 +297,47 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
         let include_optional_dependencies_for_pass = include_optional_dependencies;
 
         let pass_start = std::time::Instant::now();
-        let result: PubGrubResult = tokio::task::spawn_blocking(move || {
-            let provider = if split_packages_for_pass.is_empty() {
-                LpmDependencyProvider::new_with_root_dependencies(
-                    client_for_pass,
-                    rt_for_pass,
-                    root_dependencies_for_pass,
+        // PubGrub blocks on metadata fetches that need blocking-pool threads
+        // of their own (DNS, cache reads, large parses), so it can't hold one.
+        let result: PubGrubResult = lpm_common::own_thread::run_on_own_thread(
+            "lpm-pubgrub",
+            Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+            move || {
+                let provider = if split_packages_for_pass.is_empty() {
+                    LpmDependencyProvider::new_with_root_dependencies(
+                        client_for_pass,
+                        rt_for_pass,
+                        root_dependencies_for_pass,
+                    )
+                } else {
+                    LpmDependencyProvider::new_with_root_dependencies_and_splits(
+                        client_for_pass,
+                        rt_for_pass,
+                        root_dependencies_for_pass,
+                        split_packages_for_pass,
+                    )
+                }
+                .with_overrides(overrides_for_pass)
+                .with_shared_cache(
+                    shared_cache_for_pass,
+                    notify_map_for_pass,
+                    walker_done_for_pass,
+                    fetch_wait_timeout,
                 )
-            } else {
-                LpmDependencyProvider::new_with_root_dependencies_and_splits(
-                    client_for_pass,
-                    rt_for_pass,
-                    root_dependencies_for_pass,
-                    split_packages_for_pass,
-                )
-            }
-            .with_overrides(overrides_for_pass)
-            .with_shared_cache(
-                shared_cache_for_pass,
-                notify_map_for_pass,
-                walker_done_for_pass,
-                fetch_wait_timeout,
-            )
-            .with_route_table(route_table_for_pass)
-            .with_streaming_metrics(metrics_for_pass)
-            .with_include_optional_dependencies(include_optional_dependencies_for_pass)
-            .with_unusable_versions(unusable_versions_for_pass)
-            .with_policy(policy_for_pass);
+                .with_route_table(route_table_for_pass)
+                .with_streaming_metrics(metrics_for_pass)
+                .with_include_optional_dependencies(include_optional_dependencies_for_pass)
+                .with_unusable_versions(unusable_versions_for_pass)
+                .with_policy(policy_for_pass);
 
-            match pubgrub::resolve(&provider, ResolverPackage::Root, NpmVersion::new(0, 0, 0)) {
-                Ok(solution) => Ok((solution, provider)),
-                Err(e) => Err(Box::new((e, provider))),
-            }
-        })
+                match pubgrub::resolve(&provider, ResolverPackage::Root, NpmVersion::new(0, 0, 0)) {
+                    Ok(solution) => Ok((solution, provider)),
+                    Err(e) => Err(Box::new((e, provider))),
+                }
+            },
+        )
         .await
-        .map_err(|e| ResolveError::Internal(format!("resolver task panicked: {e}")))?;
+        .map_err(|e| ResolveError::Internal(format!("resolver task: {e}")))?;
         // Accumulate this pass's pubgrub wall-clock. Split-retry
         // passes each add to the total, matching how `metadata_rpc_ms`
         // accumulates at the registry layer.

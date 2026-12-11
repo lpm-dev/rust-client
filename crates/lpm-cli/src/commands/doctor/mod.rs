@@ -335,12 +335,20 @@ async fn run_inner(
     let lint_task = installed_plugins.as_ref().map(|plugins| {
         let project = project_dir.to_path_buf();
         let plugins = std::sync::Arc::clone(plugins);
-        tokio::task::spawn_blocking(move || run_lint_check(&project, &plugins))
+        lpm_common::own_thread::run_on_own_thread(
+            "lpm-doctor-lint",
+            Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+            move || run_lint_check(&project, &plugins),
+        )
     });
     let fmt_task = installed_plugins.as_ref().map(|plugins| {
         let project = project_dir.to_path_buf();
         let plugins = std::sync::Arc::clone(plugins);
-        tokio::task::spawn_blocking(move || run_fmt_check(&project, &plugins))
+        lpm_common::own_thread::run_on_own_thread(
+            "lpm-doctor-fmt",
+            Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+            move || run_fmt_check(&project, &plugins),
+        )
     });
     let plugin_task = installed_plugins.as_ref().map(|plugins| {
         let plugins = std::sync::Arc::clone(plugins);

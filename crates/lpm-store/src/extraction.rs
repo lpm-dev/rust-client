@@ -399,9 +399,11 @@ impl PackageStore {
     ///
     /// The caller pipes a tarball byte stream into `reader` (typically a
     /// [`tokio::io::SyncIoBridge`] over a [`tokio_util::io::StreamReader`]
-    /// built from `reqwest::Response::bytes_stream()`). This method runs
-    /// synchronously inside a `spawn_blocking` task because gzip decode +
-    /// `tar::Archive` are sync and CPU-bound.
+    /// built from `reqwest::Response::bytes_stream()`). This method is
+    /// synchronous, since gzip decode + `tar::Archive` are, so callers run it
+    /// off the async workers: a reader over a live response blocks until its
+    /// bytes arrive and gets a thread of its own, a buffered body the
+    /// blocking pool.
     ///
     /// ## Pipeline
     /// ```text

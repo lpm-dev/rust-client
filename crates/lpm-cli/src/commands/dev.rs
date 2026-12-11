@@ -2423,41 +2423,46 @@ pub async fn run(
     let script_stop_requested = Arc::new(AtomicBool::new(false));
     let script_stop_for_runner = Arc::clone(&script_stop_requested);
     let script_tunnel_shutdown_slot = Arc::clone(&single_tunnel_shutdown_slot);
-    let mut script_handle = tokio::task::spawn_blocking(move || {
-        lpm_runner::script::run_dev_script_with_envs_and_config(
-            &script_project_dir,
-            &script_args,
-            script_env_mode.as_deref(),
-            &script_env,
-            &script_runtime_hint,
-            script_config.as_deref(),
-            lpm_runner::script::DevScriptEndpointOptions {
-                requested_port: child_requested_port,
-                discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
-                stop_requested: script_stop_for_runner,
-                on_endpoint: Box::new(move |result| {
-                    let _ = endpoint_tx.send(result);
-                }),
-                on_shutdown_started: Some(Box::new(move || {
-                    let boundary = script_tunnel_shutdown_slot
-                        .lock()
-                        .map_err(|_| {
-                            LpmError::Tunnel(
-                                "single-service tunnel shutdown state is poisoned".into(),
-                            )
-                        })?
-                        .clone();
-                    boundary.map_or(Ok(()), |boundary| boundary.request_and_wait())
-                })),
-            },
-        )
-    });
+    let script_handle = lpm_common::own_thread::run_on_own_thread(
+        "lpm-dev-script",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            lpm_runner::script::run_dev_script_with_envs_and_config(
+                &script_project_dir,
+                &script_args,
+                script_env_mode.as_deref(),
+                &script_env,
+                &script_runtime_hint,
+                script_config.as_deref(),
+                lpm_runner::script::DevScriptEndpointOptions {
+                    requested_port: child_requested_port,
+                    discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
+                    stop_requested: script_stop_for_runner,
+                    on_endpoint: Box::new(move |result| {
+                        let _ = endpoint_tx.send(result);
+                    }),
+                    on_shutdown_started: Some(Box::new(move || {
+                        let boundary = script_tunnel_shutdown_slot
+                            .lock()
+                            .map_err(|_| {
+                                LpmError::Tunnel(
+                                    "single-service tunnel shutdown state is poisoned".into(),
+                                )
+                            })?
+                            .clone();
+                        boundary.map_or(Ok(()), |boundary| boundary.request_and_wait())
+                    })),
+                },
+            )
+        },
+    );
+    tokio::pin!(script_handle);
 
     let endpoint_result = tokio::select! {
         endpoint = endpoint_rx => endpoint.ok(),
         script_result = &mut script_handle => {
             let script_result = script_result
-                .map_err(|error| LpmError::Internal(format!("dev script task panicked: {error}")))?;
+                .map_err(|error| LpmError::Internal(format!("dev script task: {error}")))?;
             if script_result.is_ok() {
                 print_startup_banner(&startup, project_dir);
             }
@@ -2622,7 +2627,7 @@ pub async fn run(
             tokio::select! {
                 script_join = &mut script_handle => {
                     let script_result = script_join.map_err(|error| {
-                        LpmError::Internal(format!("dev script task panicked: {error}"))
+                        LpmError::Internal(format!("dev script task: {error}"))
                     })?;
                     let (tunnel_result, tunnel_task_left) = shutdown_spawned_tunnel(
                         Some(active_tunnel_handle),
@@ -2641,15 +2646,15 @@ pub async fn run(
                     };
                     script_stop_requested.store(true, Ordering::Release);
                     let script_result = script_handle.await.map_err(|error| {
-                        LpmError::Internal(format!("dev script task panicked: {error}"))
+                        LpmError::Internal(format!("dev script task: {error}"))
                     })?;
                     (script_result, tunnel_result, TunnelTaskLeft(None))
                 }
             }
         } else {
-            let script_result = script_handle.await.map_err(|error| {
-                LpmError::Internal(format!("dev script task panicked: {error}"))
-            })?;
+            let script_result = script_handle
+                .await
+                .map_err(|error| LpmError::Internal(format!("dev script task: {error}")))?;
             (script_result, Ok(()), TunnelTaskLeft(None))
         };
     drop(frontends);

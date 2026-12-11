@@ -616,8 +616,8 @@ impl RegistryClient {
     /// for the caller to drain via `.bytes_stream()`. No temp file spool,
     /// no in-memory buffering: the caller pipes response bytes directly
     /// into a hashing extractor writing into the store's staging directory,
-    /// all on a `spawn_blocking` worker via `tokio_util::io::StreamReader`
-    /// + `tokio::io::SyncIoBridge`.
+    /// on a thread of its own via `tokio_util::io::StreamReader` +
+    /// `tokio::io::SyncIoBridge`.
     ///
     /// Validation performed before returning:
     /// - URL scheme (HTTPS or localhost)

@@ -2239,6 +2239,146 @@ async fn speculative_v2_download_extracts_object() {
     assert_eq!(semaphore.available_permits(), 1);
 }
 
+#[test]
+fn a_downloaded_speculative_extract_takes_its_turn_on_the_blocking_pool() {
+    let held = speculative_extract_with_the_blocking_pool_held(SpeculativeBody::Downloaded);
+    assert!(
+        !held.finished_while_pool_held,
+        "a whole download's extraction started a thread of its own instead of waiting for the pool"
+    );
+}
+
+#[test]
+fn a_streamed_virtual_store_extract_runs_while_the_blocking_pool_is_full() {
+    let held = speculative_extract_with_the_blocking_pool_held(SpeculativeBody::Streamed);
+    assert!(
+        held.finished_while_pool_held,
+        "the streamed extraction waited for a blocking-pool thread while its response stayed unread"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum SpeculativeBody {
+    Downloaded,
+    Streamed,
+}
+
+struct HeldPoolSpeculation {
+    finished_while_pool_held: bool,
+}
+
+/// Runs one speculative virtual-store fetch while the blocking pool's only
+/// thread is held, reports whether it finished meanwhile, then lets the
+/// pool go and checks the object landed either way.
+fn speculative_extract_with_the_blocking_pool_held(body: SpeculativeBody) -> HeldPoolSpeculation {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let finished_while_pool_held = runtime.block_on(async move {
+        let tarball = build_test_tarball();
+        let integrity = Integrity::from_bytes(HashAlgorithm::Sha512, &tarball).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                tarball.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&tarball).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let store = PackageStore::at(root.path());
+        let store_v2 = lpm_store::v2::Store::at(root.path().join("objects-store"));
+        let inspect_store = store_v2.clone();
+        let client =
+            Arc::new(RegistryClient::new().with_npm_registry_url(format!("http://{address}")));
+        let route = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let downloads = Arc::new(Semaphore::new(1));
+        let limiter = Some(fetch_extract_limiter_with_semaphore(
+            Arc::new(Semaphore::new(4)),
+            4,
+        ));
+        let coord = Arc::new(FetchCoordinator::default());
+
+        let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let pool_holder = tokio::task::spawn_blocking(move || {
+            let _ = holding_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        holding_rx.await.unwrap();
+
+        let expected = integrity.clone();
+        let mut fetch = tokio::spawn(async move {
+            let lane = V2StreamingLane::default();
+            let (unpacked_size, offered_lane) = match body {
+                SpeculativeBody::Downloaded => (None, None),
+                SpeculativeBody::Streamed => (
+                    std::num::NonZeroU64::new(LARGE_V2_STREAMING_OBJECT_BYTES),
+                    Some(&lane),
+                ),
+            };
+            speculative_download_and_store(
+                &client,
+                &route,
+                &store,
+                Some(&store_v2),
+                &downloads,
+                None,
+                &coord,
+                "test-tarball-pkg",
+                "1.0.0",
+                &format!("http://{address}/pkg.tgz"),
+                Some(&expected),
+                unpacked_size,
+                offered_lane,
+                &limiter,
+                ManagedInstallAccounting,
+            )
+            .await
+        });
+        let finished_while_pool_held =
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut fetch)
+                .await
+                .is_ok();
+        release_tx.send(()).unwrap();
+        pool_holder.await.unwrap();
+        if !finished_while_pool_held {
+            let (outcome, _) = tokio::time::timeout(std::time::Duration::from_secs(10), fetch)
+                .await
+                .expect("the extraction finished once the pool was free")
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome, SpeculativeFetchOutcome::Stored);
+        }
+        server.await.unwrap();
+        assert!(
+            inspect_store
+                .reusable_object_dir(&integrity)
+                .unwrap()
+                .is_some(),
+            "the speculative fetch must store the object"
+        );
+        drop(root);
+        finished_while_pool_held
+    });
+    runtime.shutdown_background();
+    HeldPoolSpeculation {
+        finished_while_pool_held,
+    }
+}
+
 #[tokio::test]
 async fn large_speculation_starts_extraction_before_the_response_body_finishes() {
     assert_large_speculation_streams(SpeculationStreamMode::Enabled, false).await;

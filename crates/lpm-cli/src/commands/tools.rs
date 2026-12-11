@@ -331,22 +331,24 @@ async fn run_single_runner(
     let outcome = match preparation {
         Ok(runtime_hint) => {
             let worker_signals = Arc::clone(&signals);
-            tokio::task::spawn_blocking(move || {
-                execute_runner(
-                    &project_dir,
-                    &boundary,
-                    &runner,
-                    &args,
-                    stdio,
-                    &runtime_hint,
-                    &worker_signals,
-                    tool.env_stage(),
-                )
-            })
+            lpm_common::own_thread::run_on_own_thread(
+                "lpm-tool",
+                Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+                move || {
+                    execute_runner(
+                        &project_dir,
+                        &boundary,
+                        &runner,
+                        &args,
+                        stdio,
+                        &runtime_hint,
+                        &worker_signals,
+                        tool.env_stage(),
+                    )
+                },
+            )
             .await
-            .map_err(|error| {
-                LpmError::Internal(format!("{} runner task panicked: {error}", tool.label()))
-            })?
+            .map_err(|error| LpmError::Internal(format!("{} runner task: {error}", tool.label())))?
         }
         Err(error) => Err(error),
     };
@@ -1283,24 +1285,28 @@ async fn run_runner_member(
         ));
     };
     let member_dir = member_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || match (task.runner, task.runtime_hint) {
-        (Ok(runner), Ok(runtime_hint)) => execute_runner(
-            &member_dir,
-            &task.boundary,
-            &runner,
-            &args,
-            stdio,
-            &runtime_hint,
-            &task.signals,
-            task.stage,
-        )
-        .unwrap_or_else(runner_error),
-        (Err(failure), _) | (_, Err(failure)) => failure.outcome(),
-    })
+    lpm_common::own_thread::run_on_own_thread(
+        "lpm-tool",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || match (task.runner, task.runtime_hint) {
+            (Ok(runner), Ok(runtime_hint)) => execute_runner(
+                &member_dir,
+                &task.boundary,
+                &runner,
+                &args,
+                stdio,
+                &runtime_hint,
+                &task.signals,
+                task.stage,
+            )
+            .unwrap_or_else(runner_error),
+            (Err(failure), _) | (_, Err(failure)) => failure.outcome(),
+        },
+    )
     .await
     .unwrap_or_else(|error| {
         ToolOutcome::failed(&LpmError::Internal(format!(
-            "workspace runner task panicked: {error}"
+            "workspace runner task: {error}"
         )))
     })
 }
