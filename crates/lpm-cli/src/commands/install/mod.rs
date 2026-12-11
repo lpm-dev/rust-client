@@ -24,6 +24,7 @@ use std::time::Instant;
 use tokio::sync::Semaphore;
 
 mod accounting;
+mod bounded_tasks;
 mod catalog;
 mod concurrency;
 mod diff_util;
@@ -2359,9 +2360,20 @@ async fn run_with_options_under_store_lock(
     // saturate the network for no wall-clock win. One pool,
     // used first by speculation, then drained by real fetch.
     let workspace_materialization = workspace_materialization::current();
-    let fetch_semaphore = workspace_materialization.as_ref().map_or_else(
-        || Arc::new(Semaphore::new(max_concurrent_downloads())),
-        |coordinator| coordinator.fetch_semaphore(),
+    let (fetch_semaphore, download_concurrency) = workspace_materialization.as_ref().map_or_else(
+        || {
+            let download_concurrency = max_concurrent_downloads();
+            (
+                Arc::new(Semaphore::new(download_concurrency)),
+                download_concurrency,
+            )
+        },
+        |coordinator| {
+            (
+                coordinator.fetch_semaphore(),
+                coordinator.download_concurrency(),
+            )
+        },
     );
     let v2_streaming_lane = workspace_materialization.as_ref().map_or_else(
         || Arc::new(V2StreamingLane::default()),
@@ -2886,6 +2898,7 @@ async fn run_with_options_under_store_lock(
         store: store.clone(),
         store_v2_handle: store_v2_handle.clone(),
         fetch_semaphore,
+        download_concurrency,
         fetch_extract_limiter,
         v2_streaming_lane,
         fetch_coord,

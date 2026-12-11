@@ -58,7 +58,7 @@ async fn assert_cancelled_blocking_route_retains_extraction_capacity(url_route: 
                 &client,
                 &RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
                 &store,
-                None,
+                StreamTarget::V1,
                 &package,
                 0,
                 ArtifactSelection::LockfileReplay,
@@ -66,7 +66,6 @@ async fn assert_cancelled_blocking_route_retains_extraction_capacity(url_route: 
                 install_pkg_acquire_permit(),
                 &limiter,
                 ManagedInstallAccounting,
-                V2StreamingEligibility::Disabled,
                 None,
             )
             .await
@@ -1354,7 +1353,10 @@ async fn selected_v2_registry_download_waits_for_extraction_capacity_and_then_st
             &client,
             &route_table,
             &store,
-            Some(&store_v2),
+            StreamTarget::Virtual {
+                store: &store_v2,
+                lane: &V2StreamingLane::default(),
+            },
             &package,
             0,
             ArtifactSelection::LockfileReplay,
@@ -1362,7 +1364,6 @@ async fn selected_v2_registry_download_waits_for_extraction_capacity_and_then_st
             download_permit,
             &limiter,
             ManagedInstallAccounting,
-            V2StreamingEligibility::CriticalCandidate(&V2StreamingLane::default()),
             None,
         )
         .await
@@ -1382,6 +1383,76 @@ async fn selected_v2_registry_download_waits_for_extraction_capacity_and_then_st
         .expect("registry fetch must finish after extraction unblocks");
     assert!(timings.pipeline_wall_recorded);
     assert_eq!(download_semaphore.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_whole_download_keeps_its_package_key_locked_until_the_fetch_returns() {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let body = build_test_tarball();
+    let integrity = Integrity::from_bytes(HashAlgorithm::Sha512, &body).to_string();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/test-tarball-pkg/-/test-tarball-pkg-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body)
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store_root = tempfile::tempdir().unwrap();
+    let v2_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let store_v2 = lpm_store::v2::Store::at(v2_root.path());
+    let client = Arc::new(RegistryClient::new().with_npm_registry_url(server.uri()));
+    let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+    let mut package = fake_pkg("test-tarball-pkg", "1.0.0", true);
+    package.source = format!("registry+{}", server.uri());
+    package.integrity = Some(integrity);
+    package.tarball_url = Some(format!(
+        "{}/test-tarball-pkg/-/test-tarball-pkg-1.0.0.tgz",
+        server.uri()
+    ));
+    let gate_stats = Arc::new(GateStats::default());
+    let key = Arc::new(tokio::sync::Mutex::new(()));
+    let key_guard = Arc::clone(&key).lock_owned().await;
+
+    // A virtual-store fetch that isn't a streaming candidate downloads whole.
+    let fetch = fetch_and_store_registry(
+        true,
+        &client,
+        &route_table,
+        &store,
+        Some(&store_v2),
+        &package,
+        0,
+        ArtifactSelection::LockfileReplay,
+        &gate_stats,
+        install_pkg_acquire_permit(),
+        &None,
+        ManagedInstallAccounting,
+        V2StreamingEligibility::Disabled,
+        Some(key_guard),
+    );
+    let probe = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        key.try_lock().is_err()
+    };
+    let (fetched, locked_mid_fetch) = tokio::join!(fetch, probe);
+
+    fetched.expect("the fetch must succeed");
+    assert!(
+        locked_mid_fetch,
+        "the package's key was free while its tarball was still downloading"
+    );
+    assert!(
+        key.try_lock().is_ok(),
+        "the package's key stayed locked after the fetch returned"
+    );
 }
 
 #[tokio::test]
@@ -1421,7 +1492,8 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
     ));
     let lane = V2StreamingLane::default();
 
-    let (_, disabled_timings, _, _) = fetch_and_store_streaming(
+    let (_, disabled_timings, _, _) = fetch_and_store_registry(
+        true,
         &client,
         &route_table,
         &store,
@@ -1444,7 +1516,10 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         &client,
         &route_table,
         &store,
-        Some(&store_v2),
+        StreamTarget::Virtual {
+            store: &store_v2,
+            lane: &lane,
+        },
         &package,
         0,
         ArtifactSelection::LockfileReplay,
@@ -1452,7 +1527,6 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         install_pkg_acquire_permit(),
         &limiter,
         ManagedInstallAccounting,
-        V2StreamingEligibility::CriticalCandidate(&lane),
         None,
     )
     .await
@@ -1464,7 +1538,10 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         &client,
         &route_table,
         &store,
-        Some(&store_v2),
+        StreamTarget::Virtual {
+            store: &store_v2,
+            lane: &lane,
+        },
         &package,
         0,
         ArtifactSelection::LockfileReplay,
@@ -1472,7 +1549,6 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         install_pkg_acquire_permit(),
         &limiter,
         ManagedInstallAccounting,
-        V2StreamingEligibility::CriticalCandidate(&lane),
         None,
     );
     let (_, loser_timings, _, _) = tokio::time::timeout(std::time::Duration::from_secs(2), loser)
@@ -1486,7 +1562,10 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         &client,
         &route_table,
         &store,
-        Some(&store_v2),
+        StreamTarget::Virtual {
+            store: &store_v2,
+            lane: &lane,
+        },
         &package,
         0,
         ArtifactSelection::LockfileReplay,
@@ -1494,7 +1573,6 @@ async fn v2_streaming_lane_is_fail_closed_and_losers_release_extraction_capacity
         install_pkg_acquire_permit(),
         &limiter,
         ManagedInstallAccounting,
-        V2StreamingEligibility::CriticalCandidate(&lane),
         None,
     )
     .await
@@ -1536,7 +1614,9 @@ async fn v3_registry_fetch_uses_file_spool_when_offered_the_v2_streaming_lane() 
     package.integrity = Some(integrity);
     package.tarball_url = Some(url);
 
-    let (_, timings, _, fresh_object) = fetch_and_store_streaming(
+    let lane = V2StreamingLane::default();
+    let (_, timings, _, fresh_object) = fetch_and_store_registry(
+        true,
         &client,
         &route_table,
         &store,
@@ -1548,7 +1628,7 @@ async fn v3_registry_fetch_uses_file_spool_when_offered_the_v2_streaming_lane() 
         install_pkg_acquire_permit(),
         &None,
         ManagedInstallAccounting,
-        V2StreamingEligibility::CriticalCandidate(&V2StreamingLane::default()),
+        V2StreamingEligibility::CriticalCandidate(&lane),
         None,
     )
     .await
@@ -1623,7 +1703,10 @@ async fn cancelling_weighted_stream_before_lease_expiry_releases_all_capacity_af
             &client,
             &route_table,
             &store,
-            Some(&store_v2),
+            StreamTarget::Virtual {
+                store: &store_v2,
+                lane: &lane,
+            },
             &package,
             0,
             ArtifactSelection::LockfileReplay,
@@ -1631,7 +1714,6 @@ async fn cancelling_weighted_stream_before_lease_expiry_releases_all_capacity_af
             download_permit,
             &limiter,
             ManagedInstallAccounting,
-            V2StreamingEligibility::CriticalCandidate(&lane),
             Some(package_guard),
         )
         .await
@@ -1707,7 +1789,10 @@ async fn streamed_integrity_failure_releases_all_weighted_capacity_and_staging()
         &client,
         &route_table,
         &store,
-        Some(&store_v2),
+        StreamTarget::Virtual {
+            store: &store_v2,
+            lane: &lane,
+        },
         &package,
         0,
         ArtifactSelection::LockfileReplay,
@@ -1715,7 +1800,6 @@ async fn streamed_integrity_failure_releases_all_weighted_capacity_and_staging()
         install_pkg_acquire_permit(),
         &limiter,
         ManagedInstallAccounting,
-        V2StreamingEligibility::CriticalCandidate(&lane),
         None,
     )
     .await
@@ -1790,7 +1874,10 @@ async fn cancelling_weighted_stream_after_lease_expiry_releases_base_capacity_af
             &client,
             &route_table,
             &store,
-            Some(&store_v2),
+            StreamTarget::Virtual {
+                store: &store_v2,
+                lane: &lane,
+            },
             &package,
             0,
             ArtifactSelection::LockfileReplay,
@@ -1798,7 +1885,6 @@ async fn cancelling_weighted_stream_after_lease_expiry_releases_base_capacity_af
             install_pkg_acquire_permit(),
             &limiter,
             ManagedInstallAccounting,
-            V2StreamingEligibility::CriticalCandidate(&lane),
             Some(package_guard),
         )
         .await
@@ -1884,7 +1970,10 @@ async fn v2_streaming_candidate_does_not_reserve_extraction_capacity_during_head
             &client,
             &route_table,
             &store,
-            Some(&store_v2),
+            StreamTarget::Virtual {
+                store: &store_v2,
+                lane: &lane,
+            },
             &package,
             0,
             ArtifactSelection::LockfileReplay,
@@ -1892,7 +1981,6 @@ async fn v2_streaming_candidate_does_not_reserve_extraction_capacity_during_head
             install_pkg_acquire_permit(),
             &limiter,
             ManagedInstallAccounting,
-            V2StreamingEligibility::CriticalCandidate(&lane),
             None,
         )
         .await
@@ -2790,7 +2878,8 @@ async fn fetch_from_interrupted_server(
         ),
     };
 
-    let result = fetch_and_store_streaming(
+    let result = fetch_and_store_registry(
+        true,
         &client,
         &route_table,
         &store,

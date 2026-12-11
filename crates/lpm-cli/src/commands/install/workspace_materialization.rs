@@ -369,6 +369,7 @@ type SharedBlockedSetMeta = Option<Arc<lpm_registry::types::BlockedSetPackageMet
 pub(crate) struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
     fetch_semaphore: Arc<Semaphore>,
+    download_concurrency: usize,
     fetch_extract_limiter: super::FetchExtractLimiter,
     v2_streaming_lane: Arc<super::V2StreamingLane>,
     limit_v1_extraction: bool,
@@ -408,9 +409,11 @@ impl WorkspaceMaterializationCoordinator {
         let limit_v1_extraction = super::configured_fetch_extract_permits_from_env(false).is_some();
         let fetch_extract_limiter = super::configured_fetch_extract_permits_from_env(true)
             .map(super::fetch_extract_limiter_with_permits);
+        let download_concurrency = super::max_concurrent_downloads();
         Self {
             unshared_local_source_roots: unshared_local_source_roots.into_boxed_slice(),
-            fetch_semaphore: Arc::new(Semaphore::new(super::max_concurrent_downloads())),
+            fetch_semaphore: Arc::new(Semaphore::new(download_concurrency)),
+            download_concurrency,
             fetch_extract_limiter,
             v2_streaming_lane: Arc::new(super::V2StreamingLane::default()),
             limit_v1_extraction,
@@ -536,6 +539,11 @@ impl WorkspaceMaterializationCoordinator {
 
     pub(super) fn fetch_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.fetch_semaphore)
+    }
+
+    /// How many downloads `fetch_semaphore` lets run at once.
+    pub(super) fn download_concurrency(&self) -> usize {
+        self.download_concurrency
     }
 
     pub(super) fn fetch_extract_limiter(
@@ -1321,6 +1329,7 @@ mod tests {
         let coordinator = WorkspaceMaterializationCoordinator::new(Vec::new());
 
         assert_eq!(coordinator.fetch_semaphore.available_permits(), 7);
+        assert_eq!(coordinator.download_concurrency(), 7);
         assert_eq!(
             coordinator
                 .fetch_extract_limiter(true)

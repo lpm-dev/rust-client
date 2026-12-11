@@ -739,3 +739,93 @@ async fn post_policy_foreground_fetches_retain_install_timeline_ancestry() {
 async fn experimental_fetches_retain_install_timeline_ancestry() {
     assert_install_fetch_ancestry("experimental").await;
 }
+
+#[tokio::test]
+async fn a_lockfile_replay_keeps_no_more_fetch_tasks_alive_than_its_download_and_extraction_slots()
+{
+    const PACKAGES: usize = 12;
+    // One download slot and one extraction slot: twice the downloads plus
+    // the extractions.
+    const TASK_LIMIT: usize = 3;
+    let registry = MockRegistry::start().await;
+    let mut dependencies = serde_json::Map::new();
+    for index in 0..PACKAGES {
+        let name = format!("bounded-fetch-{index}");
+        let tarball = make_tarball(&name, "1.0.0");
+        registry.with_package(&name, "1.0.0", &tarball).await;
+        dependencies.insert(name, serde_json::json!("1.0.0"));
+    }
+    let manifest = serde_json::json!({
+        "name": "bounded-fetch",
+        "version": "1.0.0",
+        "private": true,
+        "dependencies": dependencies,
+    });
+    let project = TempProject::empty(&manifest.to_string());
+    let first = lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    // An empty store and no node_modules: the replay fetches every package,
+    // all of them in the fetch phase.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.home().join(".lpm").join("store")).unwrap();
+
+    let directory = project.path().join("timeline");
+    let replay = lpm_with_registry(&project, &registry.url())
+        .env("LPM_INSTALL_TIMELINE_DIR", &directory)
+        .env("LPM_CONCURRENT_DOWNLOADS", "1")
+        .env("LPM_FETCH_EXTRACT_PERMITS", "1")
+        .env("LPM_FETCH_OVERLAP", "0")
+        // Link tasks a fetch task starts would keep its span open after the
+        // task itself has finished.
+        .env("LPM_SERIAL_LINK", "1")
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+
+    let mut files = artifacts(&directory);
+    assert_eq!(files.len(), 1);
+    let serde_json::Value::Array(records) = files.remove(0)["records"].take() else {
+        panic!("the timeline artifact lists its records");
+    };
+    let mut alive = std::collections::HashSet::new();
+    let mut most_alive = 0;
+    let mut started = 0;
+    for record in &records {
+        match record["kind"].as_str() {
+            Some("span_open") if record["name"] == "authoritative_fetch_task" => {
+                alive.insert(record["id"].as_u64().unwrap());
+                started += 1;
+                most_alive = most_alive.max(alive.len());
+            }
+            Some("span_close") => {
+                alive.remove(&record["id"].as_u64().unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        started, PACKAGES,
+        "every package goes through the fetch phase"
+    );
+    assert!(
+        most_alive <= TASK_LIMIT,
+        "{most_alive} fetch tasks were alive at once; the limit is {TASK_LIMIT}"
+    );
+}
