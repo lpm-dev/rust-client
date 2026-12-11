@@ -178,6 +178,37 @@ const BUILD_ENTRY_LOCKS_DIR: &str = "build-entry-locks";
 const STREAM_STAGING_PREFIX: &str = ".stream.tmp.";
 const STREAM_STAGING_LOCKS_DIR: &str = "stream-staging-locks";
 const STREAM_STAGING_CLEANUP_LOCK: &str = "cleanup.lock";
+const STREAM_STAGING_LOCK_SUFFIX: &str = ".lock";
+
+fn is_stream_staging_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with(STREAM_STAGING_PREFIX))
+        && crate::v2::fs_util::is_staging_dir_name(name)
+}
+
+fn stream_staging_lock_path(locks_root: &Path, dir_name: &std::ffi::OsStr) -> PathBuf {
+    let mut name = dir_name.to_os_string();
+    name.push(STREAM_STAGING_LOCK_SUFFIX);
+    locks_root.join(name)
+}
+
+/// Takes the lock of a streamed-object staging directory if nobody holds it.
+/// A lock path that can't be opened safely, such as a link, leaves its
+/// directory in place.
+fn try_lock_stream_staging(
+    lock_path: &Path,
+) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, LpmError> {
+    match lpm_common::open_lock_file_nofollow(lock_path) {
+        Ok(lock_file) => lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file),
+        Err(error) => {
+            tracing::debug!(
+                "left streamed-object staging in place, its lock {} is unusable: {error}",
+                lock_path.display()
+            );
+            Ok(None)
+        }
+    }
+}
 
 /// Schema tag folded into [`compat_island_key`] so a change to the island's
 /// on-disk layout invalidates every cached island instead of silently
@@ -661,6 +692,30 @@ pub struct Store {
     object_publish_barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
     #[cfg(test)]
     copies_link_entries_early_on_any_volume: bool,
+    #[cfg(test)]
+    stream_staging_hooks: StreamStagingHooks,
+}
+
+/// Points inside streamed-object staging where a test runs code standing in
+/// for another process on the same store.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct StreamStagingHooks {
+    /// Runs once a new staging directory exists.
+    made: Option<StreamStagingHook>,
+    /// Runs for each staging directory a sweep finds, before it checks the
+    /// directory's lock.
+    found: Option<StreamStagingHook>,
+}
+
+#[cfg(test)]
+type StreamStagingHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+impl std::fmt::Debug for StreamStagingHooks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StreamStagingHooks")
+    }
 }
 
 impl Store {
@@ -809,6 +864,8 @@ impl Store {
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            stream_staging_hooks: StreamStagingHooks::default(),
         }
     }
 
@@ -855,6 +912,8 @@ impl Store {
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            stream_staging_hooks: StreamStagingHooks::default(),
         }
     }
 
@@ -897,6 +956,8 @@ impl Store {
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            stream_staging_hooks: StreamStagingHooks::default(),
         }
     }
 
@@ -932,6 +993,8 @@ impl Store {
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            stream_staging_hooks: StreamStagingHooks::default(),
         }
     }
 
@@ -945,6 +1008,12 @@ impl Store {
     #[cfg(all(test, unix))]
     fn with_link_preclones_on_any_volume(mut self) -> Self {
         self.copies_link_entries_early_on_any_volume = true;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_stream_staging_hooks(mut self, hooks: StreamStagingHooks) -> Self {
+        self.stream_staging_hooks = hooks;
         self
     }
 
@@ -1694,6 +1763,12 @@ impl Store {
     }
 
     fn create_object_staging_dir(&self, anchor: &Path) -> Result<PathBuf, LpmError> {
+        let tmp_dir = tmp_sibling(anchor);
+        self.make_object_staging_dir(anchor, &tmp_dir)?;
+        Ok(tmp_dir)
+    }
+
+    fn make_object_staging_dir(&self, anchor: &Path, tmp_dir: &Path) -> Result<(), LpmError> {
         if let Some(parent) = anchor.parent() {
             ensure_store_tier_dir_locked_once(parent).map_err(|error| {
                 LpmError::Store(format!(
@@ -1701,9 +1776,8 @@ impl Store {
                 ))
             })?;
         }
-        let tmp_dir = tmp_sibling(anchor);
-        match create_tmp_dir_locked(&tmp_dir) {
-            Ok(()) => Ok(tmp_dir),
+        match create_tmp_dir_locked(tmp_dir) {
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(parent) = anchor.parent() {
                     invalidate_hardened_store_tier(parent);
@@ -1713,12 +1787,11 @@ impl Store {
                         ))
                     })?;
                 }
-                create_tmp_dir_locked(&tmp_dir).map_err(|err| {
+                create_tmp_dir_locked(tmp_dir).map_err(|err| {
                     LpmError::Store(format!(
                         "failed to create virtual-store tmp staging dir: {err}"
                     ))
-                })?;
-                Ok(tmp_dir)
+                })
             }
             Err(error) => Err(LpmError::Store(format!(
                 "failed to create virtual-store tmp staging dir: {error}"
@@ -1739,83 +1812,115 @@ impl Store {
                 "failed to create streamed-object staging locks dir: {error}"
             ))
         })?;
+        // The directory and its lock are made under the cleanup lock, so a
+        // sweep never finds a staging directory before its lock is held.
+        let _cleanup_lock = lpm_common::acquire_single_file_exclusive_lock(
+            locks_root.join(STREAM_STAGING_CLEANUP_LOCK),
+        )?;
         if !self
             .stream_staging_swept
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            let _cleanup_lock = lpm_common::acquire_single_file_exclusive_lock(
-                locks_root.join(STREAM_STAGING_CLEANUP_LOCK),
-            )?;
-
-            for entry in std::fs::read_dir(&objects_root).map_err(|error| {
-                LpmError::Store(format!(
-                    "failed to scan streamed-object staging dirs: {error}"
-                ))
-            })? {
-                let entry = entry.map_err(|error| {
-                    LpmError::Store(format!(
-                        "failed to inspect streamed-object staging dir: {error}"
-                    ))
-                })?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !name.starts_with(STREAM_STAGING_PREFIX)
-                    || !entry
-                        .file_type()
-                        .map_err(|error| {
-                            LpmError::Store(format!(
-                                "failed to inspect streamed-object staging type: {error}"
-                            ))
-                        })?
-                        .is_dir()
-                {
-                    continue;
-                }
-                let lock_path = locks_root.join(format!("{name}.lock"));
-                let lock_file = match lpm_common::open_lock_file_nofollow(&lock_path) {
-                    Ok(lock_file) => lock_file,
-                    Err(error) => {
-                        tracing::debug!(
-                            "left streamed-object staging {name} in place, its lock is unusable: {error}"
-                        );
-                        continue;
-                    }
-                };
-                let Some(lock) =
-                    lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)?
-                else {
-                    continue;
-                };
-                std::fs::remove_dir_all(entry.path()).map_err(|error| {
-                    LpmError::Store(format!(
-                        "failed to remove stale streamed-object staging dir: {error}"
-                    ))
-                })?;
-                drop(lock);
-                let _ = std::fs::remove_file(lock_path);
-            }
+            self.sweep_abandoned_stream_staging(&objects_root, &locks_root)?;
         }
 
         let staging_anchor = objects_root.join(".stream");
-        let path = self.create_object_staging_dir(&staging_anchor)?;
-        let name = path.file_name().ok_or_else(|| {
-            LpmError::Store("streamed-object staging path has no file name".into())
-        })?;
-        let lock_path = locks_root.join(format!("{}.lock", name.to_string_lossy()));
-        let lock = match lpm_common::acquire_single_file_exclusive_lock(&lock_path) {
-            Ok(lock) => lock,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&path);
-                return Err(error);
-            }
-        };
-        Ok(StreamStagingGuard {
+        let path = tmp_sibling(&staging_anchor);
+        let lock_path = stream_staging_lock_path(&locks_root, path.file_name().unwrap_or_default());
+        let lock = lpm_common::acquire_single_file_exclusive_lock(&lock_path)?;
+        let staging = StreamStagingGuard {
             path,
             lock_path,
             lock: Some(lock),
-        })
+        };
+        self.make_object_staging_dir(&staging_anchor, &staging.path)?;
+        #[cfg(test)]
+        if let Some(made) = &self.stream_staging_hooks.made {
+            made(&staging.path);
+        }
+        Ok(staging)
+    }
+
+    /// Under the stream cleanup lock: removes the staging directories that
+    /// processes which ended without cleaning up left, and lock files whose
+    /// directory is gone. A directory whose lock is held is kept.
+    fn sweep_abandoned_stream_staging(
+        &self,
+        objects_root: &Path,
+        locks_root: &Path,
+    ) -> Result<(), LpmError> {
+        for entry in std::fs::read_dir(objects_root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to scan streamed-object staging dirs: {error}"
+            ))
+        })? {
+            let entry = entry.map_err(|error| {
+                LpmError::Store(format!(
+                    "failed to inspect streamed-object staging dir: {error}"
+                ))
+            })?;
+            let name = entry.file_name();
+            if !is_stream_staging_dir_name(&name)
+                || !entry
+                    .file_type()
+                    .map_err(|error| {
+                        LpmError::Store(format!(
+                            "failed to inspect streamed-object staging type: {error}"
+                        ))
+                    })?
+                    .is_dir()
+            {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(found) = &self.stream_staging_hooks.found {
+                found(&entry.path());
+            }
+            let lock_path = stream_staging_lock_path(locks_root, &name);
+            let Some(lock) = try_lock_stream_staging(&lock_path)? else {
+                continue;
+            };
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => {}
+                // Its owner finished between the scan and the lock.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(LpmError::Store(format!(
+                        "failed to remove stale streamed-object staging dir: {error}"
+                    )));
+                }
+            }
+            drop(lock);
+            let _ = std::fs::remove_file(lock_path);
+        }
+
+        for entry in std::fs::read_dir(locks_root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to scan streamed-object staging locks: {error}"
+            ))
+        })? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(dir_name) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(STREAM_STAGING_LOCK_SUFFIX))
+                .filter(|dir_name| is_stream_staging_dir_name(std::ffi::OsStr::new(dir_name)))
+            else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_file())
+                || std::fs::symlink_metadata(objects_root.join(dir_name)).is_ok()
+            {
+                continue;
+            }
+            if let Some(lock) = try_lock_stream_staging(&entry.path())? {
+                drop(lock);
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
     }
 
     #[tracing::instrument(

@@ -3420,6 +3420,96 @@ fn streamed_object_cleanup_preserves_a_locked_live_staging_dir() {
 }
 
 #[test]
+fn a_sweep_never_removes_a_staging_dir_another_store_is_still_making() {
+    let dir = tempfile::tempdir().unwrap();
+    let arrived = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let (hook_arrived, hook_resume) = (Arc::clone(&arrived), Arc::clone(&resume));
+    let making = Store::at(dir.path()).with_stream_staging_hooks(StreamStagingHooks {
+        made: Some(Arc::new(move |_: &Path| {
+            hook_arrived.wait();
+            hook_resume.wait();
+        })),
+        ..StreamStagingHooks::default()
+    });
+    let maker = std::thread::spawn(move || making.create_stream_object_staging_dir());
+    arrived.wait();
+
+    let sweeping = Store::at(dir.path());
+    let sweeper = std::thread::spawn(move || {
+        sweeping
+            .create_stream_object_staging_dir()
+            .map(|staging| staging.path.clone())
+    });
+    let sweep_deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while !sweeper.is_finished() && std::time::Instant::now() < sweep_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    resume.wait();
+
+    let made = maker.join().unwrap().unwrap();
+    let swept = sweeper.join().unwrap().unwrap();
+    assert!(
+        made.path.is_dir(),
+        "another store's sweep removed a staging dir that was still being made"
+    );
+    assert_ne!(made.path, swept);
+}
+
+#[test]
+fn a_sweep_passes_over_a_staging_dir_its_owner_removed_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_stream_staging_hooks(StreamStagingHooks {
+        found: Some(Arc::new(|found: &Path| {
+            std::fs::remove_dir_all(found).unwrap();
+        })),
+        ..StreamStagingHooks::default()
+    });
+    let finished = store
+        .paths()
+        .objects_root()
+        .join(".stream.tmp.0000000000000003");
+    std::fs::create_dir_all(&finished).unwrap();
+
+    let staging = store.create_stream_object_staging_dir();
+
+    assert!(
+        staging.is_ok(),
+        "a staging dir that is gone by the time the sweep removes it is already clean: {:?}",
+        staging.err()
+    );
+}
+
+#[test]
+fn a_stream_staging_sweep_removes_stray_locks_but_keeps_held_and_foreign_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = Store::at(dir.path())
+        .create_stream_object_staging_dir()
+        .unwrap();
+    std::fs::remove_dir_all(&live.path).unwrap();
+    let locks_root = dir.path().join(STREAM_STAGING_LOCKS_DIR);
+    let stray = locks_root.join(".stream.tmp.00000000000000a4.lock");
+    std::fs::write(&stray, b"").unwrap();
+    let foreign = locks_root.join("notes.lock");
+    std::fs::write(&foreign, b"").unwrap();
+
+    let _sweeping = Store::at(dir.path())
+        .create_stream_object_staging_dir()
+        .unwrap();
+
+    assert!(!stray.exists(), "a lock whose directory is gone is removed");
+    assert!(
+        live.lock_path.exists(),
+        "a lock its owner still holds is kept, even once its directory is gone"
+    );
+    assert!(
+        foreign.exists(),
+        "a file the store didn't make is left alone"
+    );
+    assert!(locks_root.join(STREAM_STAGING_CLEANUP_LOCK).exists());
+}
+
+#[test]
 fn only_v2_store_supports_streamed_object_ingest() {
     let dir = tempfile::tempdir().unwrap();
 
