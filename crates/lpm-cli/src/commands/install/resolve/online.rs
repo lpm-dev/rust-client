@@ -112,6 +112,15 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseResult {
     pub(in crate::commands::install) deferred_engine_check: Option<DeferredEngineCheck>,
 }
 
+/// A resolution and the workspace union release it keeps alive. Fields drop
+/// in declaration order, so on every path the result, and with it this
+/// importer's hold on the union's metadata, goes before the release whose
+/// last drop trims the allocator.
+struct HeldResolution {
+    result: lpm_resolver::ResolveResult,
+    _union_release: Option<Arc<workspace_resolution::UnionMetadataRelease>>,
+}
+
 pub(in crate::commands::install) async fn run_online_resolution_phase(
     input: OnlineResolutionPhaseInput<'_>,
 ) -> Result<OnlineResolutionPhaseResult, LpmError> {
@@ -717,15 +726,21 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 },
                             )
                             .await?;
-                            let mut union_release = None;
+                            let union_release;
                             let res = match union_result {
-                        workspace_resolution::WorkspaceUnionResolution::Projected(projection) => {
-                            drop(selected_package_tx);
-                            union_release = projection.release;
-                            Ok(*projection.result)
-                        }
-                        workspace_resolution::WorkspaceUnionResolution::Isolated(union_timing) => {
-                            lpm_resolver::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+                                workspace_resolution::WorkspaceUnionResolution::Projected(
+                                    projection,
+                                ) => {
+                                    drop(selected_package_tx);
+                                    union_release = projection.release;
+                                    Ok(*projection.result)
+                                }
+                                workspace_resolution::WorkspaceUnionResolution::Isolated {
+                                    timing: union_timing,
+                                    release,
+                                } => {
+                                    union_release = release;
+                                    lpm_resolver::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
                             arc_client.clone(),
                             resolver_root_dependencies.clone(),
                             override_set.clone(),
@@ -751,8 +766,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             result
                         })
                         .map_err(crate::resolver_error::resolver_error_to_lpm)
-                        }
-                    };
+                                }
+                            };
 
                             if let Some((dispatcher_handle, dispatcher_counters)) =
                                 spawned_speculation
@@ -912,7 +927,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         };
                         initial_batch_ms = initial_batch_ms_measured;
 
-                        let resolve_result = resolve_res?;
+                        let held_resolution = HeldResolution {
+                            result: resolve_res?,
+                            _union_release: union_release,
+                        };
+                        let resolve_result = &held_resolution.result;
                         let ms = resolve_start.elapsed().as_millis();
 
                         let peer_rules_cfg = pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules);
@@ -963,10 +982,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             &resolve_result.cache,
                         );
                         let latest = build_latest_versions(&resolve_result.cache);
-                        // The last importer to let go of a workspace union's
-                        // metadata trims the allocator, so the metadata goes first.
-                        drop(resolve_result);
-                        drop(union_release);
+                        drop(held_resolution);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
                         apply_post_resolve_directory_link_fixup(
                             &mut packages,
