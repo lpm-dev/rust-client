@@ -1645,6 +1645,16 @@ fn scheme_quote_strict(s: &str, field: &str) -> Result<String, SandboxError> {
     Ok(out)
 }
 
+/// [`render_logonly_profile_with_toolchain`] with no build-cache isolation
+/// or Apple developer directory.
+#[cfg(test)]
+pub(crate) fn render_logonly_profile(
+    spec: &SandboxSpec,
+    deny_outbound_network: bool,
+) -> Result<String, SandboxError> {
+    render_logonly_profile_with_toolchain(spec, deny_outbound_network, false, None)
+}
+
 /// Render the LogOnly-mode Seatbelt profile for the given
 /// [`SandboxSpec`]. Permissive fallback + silent Enforce overrides.
 ///
@@ -1656,7 +1666,7 @@ fn scheme_quote_strict(s: &str, field: &str) -> Result<String, SandboxError> {
 /// operations they cover, the LATER rule wins — those are silent
 /// allows, identical to Enforce mode. Operations NOT covered by the
 /// Enforce rules fall through to the opening `(allow (with report)
-/// default)` and get logged via `sandboxd` while still being
+/// default)` and are reported to the unified log while still being
 /// permitted.
 ///
 /// This is the pattern Apple's own internal profiles
@@ -1667,27 +1677,20 @@ fn scheme_quote_strict(s: &str, field: &str) -> Result<String, SandboxError> {
 /// # User-facing contract
 ///
 /// A clean run under `--sandbox-log` is NOT a safety signal. Every
-/// access that would have been denied in [`render_profile`] is
+/// access that would have been denied in [`render_profile_with_toolchain`] is
 /// merely logged here — the script runs with full host access for
 /// any path outside the Enforce allow list. The CLI surface
 /// (banner + help text) makes this explicit.
 ///
 /// # Viewing the logs
 ///
-/// Reports flow through the unified log. Users run
-/// `log show --last 5m --predicate 'senderImagePath CONTAINS "Sandbox"' | grep -w <pid>`
-/// to see what would-have-been-denied operations fired.
-#[cfg(test)]
-pub(crate) fn render_logonly_profile(
-    spec: &SandboxSpec,
-    deny_outbound_network: bool,
-) -> Result<String, SandboxError> {
-    render_logonly_profile_with_toolchain(spec, deny_outbound_network, false, None)
-}
-
-/// The log-only profile, with the build-cache isolation and Apple developer
-/// directory the enforced profile would have, so diagnostic runs build as
-/// enforced ones do.
+/// Reports reach the unified log as they happen, but macOS may not keep
+/// them, so `log show` can come back empty. Users watch them with
+/// [`crate::MACOS_SANDBOX_REPORT_STREAM`], from an administrator account,
+/// while the scripts run.
+///
+/// It takes the build-cache isolation and Apple developer directory the
+/// enforced profile would have, so diagnostic runs build as enforced ones do.
 pub(crate) fn render_logonly_profile_with_toolchain(
     spec: &SandboxSpec,
     deny_outbound_network: bool,

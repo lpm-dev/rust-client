@@ -892,15 +892,17 @@ pub(crate) struct RebuildArgs {
     pub(crate) paranoid: bool,
 
     /// Run lifecycle scripts in diagnostic
-    /// mode — rule triggers are logged via `sandboxd` but not
+    /// mode — rule triggers are reported to the unified log but not
     /// enforced. **Not a safety signal.** A clean run under
     /// `--sandbox-log` does NOT indicate the script would pass
     /// under the full sandbox; it only means the logged
-    /// accesses were visible for review. View reported accesses
-    /// via `log show --last 5m --predicate 'senderImagePath
-    /// CONTAINS "Sandbox"'` and filter by the script's PID.
+    /// accesses were visible for review. To see the reported
+    /// accesses, start `/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS "Sandbox"'`
+    /// in another terminal, from an administrator account, before
+    /// the run; each line reads `Sandbox: <process>(<pid>)`. Recent
+    /// macOS versions don't keep them for `log show`.
     ///
-    /// macOS only in: implemented via Seatbelt's
+    /// macOS only: implemented via Seatbelt's
     /// `(allow (with report) default)` fallback. Linux landlock
     /// has no native observe-only primitive, so `--sandbox-log`
     /// on Linux errors at sandbox init with a remediation

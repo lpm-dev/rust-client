@@ -14,9 +14,9 @@
 //!   `(allow (with report) default)`, then layers the Enforce allow
 //!   list after it — under SBPL last-match-wins, Enforce-covered
 //!   operations are silent allows and everything else falls through
-//!   to the permissive+report fallback. Reports flow through
-//!   `sandboxd` and are viewable via `log show --predicate
-//!   'senderImagePath CONTAINS "Sandbox"'`. This is Apple's own
+//!   to the permissive+report fallback. Reports reach the unified
+//!   log as they happen; see [`crate::MACOS_SANDBOX_REPORT_STREAM`].
+//!   This is Apple's own
 //!   internal observe-only idiom; the `(deny default)` + `(with
 //!   report)` combination was empirically unavailable (`sandbox-exec:
 //!   report modifier does not apply to deny action`).
@@ -1263,12 +1263,9 @@ mod tests {
         // Core LogOnly contract: a write into a path outside the
         // Enforce allow list SUCCEEDS (permissive fallback via
         // `(allow (with report) default)`) rather than being blocked.
-        // The denials-in-Enforce are visible via `log show` but
-        // asserting log-subsystem content cross-machine is flaky; the
-        // "didn't block" half is the sufficient contract assertion.
-        // Users still see the `--sandbox-log` banner warning that a
-        // clean run is NOT a safety signal (build.rs enforces that
-        // message).
+        // The reports reach the unified log, but asserting log content
+        // across machines is flaky; the "didn't block" half is the
+        // sufficient contract assertion.
         let td = tempfile::tempdir().unwrap();
         let pkg_dir = td.path().join("store").join("pkg@1.0.0");
         std::fs::create_dir_all(&pkg_dir).unwrap();

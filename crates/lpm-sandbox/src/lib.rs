@@ -222,6 +222,47 @@ mod linux_secret_overlay;
 mod windows_command_line;
 
 pub mod config;
+
+/// The command that shows, as they happen, the accesses a log-only
+/// (`--sandbox-log`) run reports on macOS, started in another terminal
+/// before the run: recent macOS versions don't keep these reports for
+/// `log show`. macOS lets only administrator accounts stream the log; a
+/// standard account's runs show in an administrator's stream. It names
+/// `/usr/bin/log` because zsh, the default shell, has a `log` builtin of its
+/// own.
+pub const MACOS_SANDBOX_REPORT_STREAM: &str =
+    "/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS \"Sandbox\"'";
+
+#[cfg(test)]
+mod report_stream_tests {
+    use super::MACOS_SANDBOX_REPORT_STREAM;
+
+    #[test]
+    fn the_report_command_streams_the_sandbox_reports_with_macoss_log_tool() {
+        assert_eq!(
+            MACOS_SANDBOX_REPORT_STREAM,
+            r#"/usr/bin/log stream --style compact --predicate 'senderImagePath CONTAINS "Sandbox"'"#
+        );
+    }
+
+    /// Users paste the command into zsh, the default shell, or sh: it must
+    /// parse in both as one command with a single-quoted predicate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_report_command_parses_in_zsh_and_sh() {
+        for shell in ["/bin/zsh", "/bin/sh"] {
+            let parsed = std::process::Command::new(shell)
+                .args(["-n", "-c", MACOS_SANDBOX_REPORT_STREAM])
+                .output()
+                .unwrap();
+            assert!(
+                parsed.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&parsed.stderr)
+            );
+        }
+    }
+}
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
 
 /// Inputs the sandbox backend needs to render its containment profile
