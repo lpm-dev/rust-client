@@ -179,3 +179,86 @@ async fn pubgrub_workspace_installs_finish_with_two_blocking_threads_and_four_ta
         );
     }
 }
+
+#[tokio::test]
+async fn recursive_installs_and_frozen_replays_finish_with_a_single_blocking_thread() {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(
+        &mock,
+        &[
+            ("shared-one", "1.0.0"),
+            ("shared-two", "1.2.0"),
+            ("core-only", "3.0.0"),
+            ("web-only", "2.0.0"),
+            ("api-only", "1.1.0"),
+            ("api-extra", "4.0.0"),
+        ],
+    )
+    .await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "single-blocking-thread-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    let members: [(&str, &[&str]); 3] = [
+        ("core", &["shared-one", "core-only"]),
+        ("web", &["shared-one", "shared-two", "web-only"]),
+        ("api", &["shared-two", "api-only", "api-extra"]),
+    ];
+    for (member, dependencies) in members {
+        let dependencies = dependencies
+            .iter()
+            .map(|name| format!(r#""{name}": "*""#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{"name": "@fixture/{member}", "version": "1.0.0", "private": true, "dependencies": {{ {dependencies} }}}}"#
+            ),
+        );
+    }
+    let install = |args: &[&str]| {
+        lpm_with_registry(&project, &mock.url())
+            .env("LPM_MAX_BLOCKING_THREADS", "1")
+            .timeout(Duration::from_secs(120))
+            .args(args)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install against the mock registry")
+    };
+    let assert_members_installed = |context: &str| {
+        for (member, dependencies) in members {
+            let node_modules = project
+                .path()
+                .join("packages")
+                .join(member)
+                .join("node_modules");
+            for dependency in dependencies {
+                assert!(
+                    node_modules.join(dependency).join("package.json").is_file(),
+                    "{context}: {member} is missing {dependency}"
+                );
+            }
+        }
+    };
+
+    let first = install(&["install", "--recursive"]);
+    assert_install_succeeded(&first, "a recursive install with one blocking thread");
+    assert_members_installed("recursive install");
+    for (member, _) in members {
+        let member_dir = project.path().join("packages").join(member);
+        std::fs::remove_dir_all(member_dir.join("node_modules")).unwrap();
+        std::fs::remove_dir_all(member_dir.join(".lpm")).unwrap();
+    }
+
+    let replay = install(&["install", "--recursive", "--frozen-lockfile"]);
+    assert_install_succeeded(
+        &replay,
+        "a frozen recursive replay with one blocking thread",
+    );
+    assert_members_installed("frozen recursive replay");
+}

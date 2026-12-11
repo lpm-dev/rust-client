@@ -111,12 +111,16 @@ pub fn default_max_concurrent_downloads_for_os(memory_limit: Option<u64>, is_mac
 }
 
 /// Default Tokio `max_blocking_threads` cap when `LPM_MAX_BLOCKING_THREADS` is unset.
+///
+/// The floor of 16 lets file I/O, DNS lookups and metadata parses run side
+/// by side on two- and four-core machines, where `cpus * 2 + 4` alone would
+/// queue them; at 1 GiB or less, fewer thread stacks matter more.
 pub fn default_max_blocking_threads(cpus: usize, memory_limit: Option<u64>) -> usize {
-    let base = cpus.saturating_mul(2).saturating_add(4).clamp(6, 32);
+    let wanted = cpus.saturating_mul(2).saturating_add(4);
     if memory_limit.is_some_and(|bytes| bytes <= GIB) {
-        base.min(12)
+        wanted.clamp(8, 12)
     } else {
-        base
+        wanted.clamp(16, 32)
     }
 }
 
@@ -788,7 +792,8 @@ mod tests {
         );
         assert_eq!(default_max_concurrent_downloads(Some(512 * MIB)), 8);
         assert_eq!(default_max_concurrent_downloads(Some(GIB)), 12);
-        assert_eq!(default_max_blocking_threads(1, Some(512 * MIB)), 6);
+        assert_eq!(default_max_blocking_threads(1, Some(512 * MIB)), 8);
+        assert_eq!(default_max_blocking_threads(3, Some(GIB)), 10);
         assert_eq!(default_max_blocking_threads(8, Some(GIB)), 12);
         assert_eq!(default_tree_walk_helper_cap(1), 0);
 
@@ -799,6 +804,9 @@ mod tests {
         );
         assert_eq!(large_metadata_parse_permits(4, Some(4 * GIB)), 2);
         assert_eq!(large_metadata_parse_permits(2, Some(4 * GIB)), 2);
+        assert_eq!(default_max_blocking_threads(2, Some(4 * GIB)), 16);
+        assert_eq!(default_max_blocking_threads(4, None), 16);
+        assert_eq!(default_max_blocking_threads(8, Some(4 * GIB)), 20);
 
         // Large host (16 vCPU, 32 GiB)
         assert_eq!(extract_memory_budget_bytes(Some(32 * GIB)), GIB);

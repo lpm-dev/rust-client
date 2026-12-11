@@ -131,11 +131,11 @@ pub(super) fn run_async_main() -> Result<()> {
             if let Some(workers) = workers {
                 runtime_builder.worker_threads(workers);
             }
-            if let Some(max_blocking_threads) = resolve_max_blocking_threads(
+            runtime_builder.max_blocking_threads(resolve_max_blocking_threads(
                 std::env::var("LPM_MAX_BLOCKING_THREADS").ok().as_deref(),
-            ) {
-                runtime_builder.max_blocking_threads(max_blocking_threads);
-            }
+                cpus,
+                lpm_common::resources::effective_memory_limit_bytes(),
+            ));
             let runtime = runtime_builder
                 .build()
                 .expect("failed to create tokio runtime");
@@ -158,10 +158,21 @@ fn shut_down(runtime: tokio::runtime::Runtime) {
     lpm_common::own_thread::wait_for_running_work();
 }
 
-fn resolve_max_blocking_threads(env_override: Option<&str>) -> Option<usize> {
+/// Bursts of blocking work, such as metadata cache reads and large parses
+/// during resolution, otherwise grow tokio's pool toward its default of 512
+/// threads, each keeping its stack and kernel pages until it has idled for
+/// ten seconds.
+fn resolve_max_blocking_threads(
+    env_override: Option<&str>,
+    cpus: usize,
+    memory_limit: Option<u64>,
+) -> usize {
     env_override
         .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
-        .map(std::num::NonZeroUsize::get)
+        .map_or_else(
+            || lpm_common::resources::default_max_blocking_threads(cpus, memory_limit),
+            std::num::NonZeroUsize::get,
+        )
 }
 
 /// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
@@ -737,13 +748,21 @@ mod tests {
     }
 
     #[test]
-    fn blocking_thread_pool_leaves_tokio_default_unless_env_overridden() {
-        assert_eq!(super::resolve_max_blocking_threads(None), None);
-        assert_eq!(super::resolve_max_blocking_threads(Some("24")), Some(24));
-        assert_eq!(super::resolve_max_blocking_threads(Some("0")), None);
+    fn blocking_thread_pool_is_capped_by_cpus_and_memory_unless_env_overridden() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(super::resolve_max_blocking_threads(None, 18, None), 32);
+        assert_eq!(super::resolve_max_blocking_threads(None, 4, None), 16);
+        assert_eq!(super::resolve_max_blocking_threads(None, 10, None), 24);
+        assert_eq!(super::resolve_max_blocking_threads(None, 8, Some(GIB)), 12);
         assert_eq!(
-            super::resolve_max_blocking_threads(Some("not-a-number")),
-            None
+            super::resolve_max_blocking_threads(Some("24"), 18, None),
+            24
+        );
+        assert_eq!(super::resolve_max_blocking_threads(Some("1"), 18, None), 1);
+        assert_eq!(super::resolve_max_blocking_threads(Some("0"), 18, None), 32);
+        assert_eq!(
+            super::resolve_max_blocking_threads(Some("not-a-number"), 4, None),
+            16
         );
     }
 }
