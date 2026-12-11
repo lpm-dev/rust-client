@@ -127,6 +127,39 @@ fn try_reserve_multiplexed_bytes(
     }
 }
 
+/// Reads a metadata body into `body`. A body that breaks off is requested
+/// again while the answer's [`MetadataBodyRetry`] allows; otherwise the read
+/// ends with the body's own failure.
+async fn read_metadata_body(
+    response: MetadataResponse<'_>,
+    cap: usize,
+    body: &mut Vec<u8>,
+) -> (
+    Result<(), lpm_http::ResponseBodyError>,
+    Option<LargeMetadataMemoryGuard>,
+) {
+    let (mut response, mut retry) = response.into_parts();
+    loop {
+        let (read, guard) = read_metadata_body_with_budget(
+            response,
+            cap,
+            body,
+            large_metadata_parse_limiter(),
+            metadata_body_memory_budget(),
+        )
+        .await;
+        let Err(lpm_http::ResponseBodyError::Read(error)) = &read else {
+            return (read, guard);
+        };
+        drop(guard);
+        let Some(next) = retry.after_broken_body(error).await else {
+            return (read, None);
+        };
+        body.clear();
+        response = next;
+    }
+}
+
 async fn read_metadata_body_with_budget(
     response: reqwest::Response,
     cap: usize,
@@ -358,19 +391,12 @@ pub(super) fn capped_body_error(context: &str, error: &lpm_http::ResponseBodyErr
 ///
 /// Small responses parse inline; larger metadata buffers are parsed on
 /// Tokio's blocking pool so packuments do not monopolize async workers.
-pub(super) async fn parse_capped_metadata<T: serde::de::DeserializeOwned + Send + 'static>(
-    response: reqwest::Response,
+pub(super) async fn parse_capped_metadata<'c, T: serde::de::DeserializeOwned + Send + 'static>(
+    response: impl Into<MetadataResponse<'c>>,
     context: &str,
 ) -> Result<T, LpmError> {
     let mut buf = Vec::new();
-    let (read, guard) = read_metadata_body_with_budget(
-        response,
-        MAX_METADATA_BYTES,
-        &mut buf,
-        large_metadata_parse_limiter(),
-        metadata_body_memory_budget(),
-    )
-    .await;
+    let (read, guard) = read_metadata_body(response.into(), MAX_METADATA_BYTES, &mut buf).await;
     read.map_err(|error| capped_body_error(context, &error))?;
     if buf.len() < BLOCKING_METADATA_PARSE_THRESHOLD {
         return parse_metadata_buffer(&buf, context);
@@ -412,18 +438,20 @@ pub(super) struct ApiBodyTimings {
 }
 
 pub(super) async fn parse_capped_metadata_with_timing<
+    'c,
     T: serde::de::DeserializeOwned + Send + 'static,
 >(
-    response: reqwest::Response,
+    response: impl Into<MetadataResponse<'c>>,
     context: &str,
 ) -> Result<(T, MetadataBodyTimings), LpmError> {
     parse_capped_metadata_with_timing_limit(response, MAX_METADATA_BYTES, context).await
 }
 
 pub(super) async fn parse_capped_metadata_with_timing_limit<
+    'c,
     T: serde::de::DeserializeOwned + Send + 'static,
 >(
-    response: reqwest::Response,
+    response: impl Into<MetadataResponse<'c>>,
     cap: usize,
     context: &str,
 ) -> Result<(T, MetadataBodyTimings), LpmError> {
@@ -433,8 +461,8 @@ pub(super) async fn parse_capped_metadata_with_timing_limit<
     .await
 }
 
-pub(super) async fn parse_capped_metadata_with_timing_using<T, F>(
-    response: reqwest::Response,
+pub(super) async fn parse_capped_metadata_with_timing_using<'c, T, F>(
+    response: impl Into<MetadataResponse<'c>>,
     cap: usize,
     context: &str,
     parse: F,
@@ -447,8 +475,8 @@ where
     result.map(|parsed| (parsed, timings))
 }
 
-pub(super) async fn parse_capped_metadata_attempt<T, F>(
-    response: reqwest::Response,
+pub(super) async fn parse_capped_metadata_attempt<'c, T, F>(
+    response: impl Into<MetadataResponse<'c>>,
     cap: usize,
     context: &str,
     parse: F,
@@ -469,8 +497,8 @@ where
     name = "metadata_body",
     skip_all
 )]
-pub(super) async fn parse_capped_metadata_owned_attempt<T, F>(
-    response: reqwest::Response,
+pub(super) async fn parse_capped_metadata_owned_attempt<'c, T, F>(
+    response: impl Into<MetadataResponse<'c>>,
     cap: usize,
     context: &str,
     parse: F,
@@ -481,14 +509,7 @@ where
 {
     let body_start = std::time::Instant::now();
     let mut buf = Vec::new();
-    let (read, guard) = read_metadata_body_with_budget(
-        response,
-        cap,
-        &mut buf,
-        large_metadata_parse_limiter(),
-        metadata_body_memory_budget(),
-    )
-    .await;
+    let (read, guard) = read_metadata_body(response.into(), cap, &mut buf).await;
     tracing::event!(name: "body_end", target: "lpm_install_timeline", tracing::Level::TRACE, bytes = buf.len() as u64, success = read.is_ok());
     let mut timings = MetadataBodyTimings {
         body_read_ms: body_start.elapsed().as_millis(),

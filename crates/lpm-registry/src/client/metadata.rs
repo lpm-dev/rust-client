@@ -972,9 +972,24 @@ impl RegistryClient {
     pub(super) async fn send_package_metadata_request(
         &self,
         request_builder: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, LpmError> {
+    ) -> Result<MetadataResponse<'_>, LpmError> {
         self.send_package_metadata_request_with_npmrc_auth(request_builder, None)
             .await
+    }
+
+    async fn send_policy_metadata_request_on_lane(
+        &self,
+        request_builder: reqwest::RequestBuilder,
+        lane: usize,
+    ) -> Result<MetadataResponse<'_>, LpmError> {
+        let request = request_builder
+            .build()
+            .map_err(|error| LpmError::Network(format!("failed to build request: {error}")))?;
+        let replay = MetadataReplay::of(self, &request, MetadataRoute::PolicyLane(lane));
+        let response = self
+            .send_built_policy_metadata_request_on_lane(request, lane)
+            .await?;
+        Ok(MetadataResponse::new(response, replay))
     }
 
     #[tracing::instrument(
@@ -983,14 +998,11 @@ impl RegistryClient {
         name = "metadata_request",
         skip_all
     )]
-    async fn send_policy_metadata_request_on_lane(
+    pub(super) async fn send_built_policy_metadata_request_on_lane(
         &self,
-        request_builder: reqwest::RequestBuilder,
+        request: reqwest::Request,
         lane: usize,
     ) -> Result<reqwest::Response, LpmError> {
-        let request = request_builder
-            .build()
-            .map_err(|error| LpmError::Network(format!("failed to build request: {error}")))?;
         let provider = super::http::PolicyMetadataClientProvider {
             http: self.http.as_ref(),
             lane,
@@ -1009,20 +1021,41 @@ impl RegistryClient {
         Ok(response)
     }
 
+    pub(super) async fn send_package_metadata_request_with_npmrc_auth<'c>(
+        &'c self,
+        request_builder: reqwest::RequestBuilder,
+        auth: Option<&'c crate::npmrc::RegistryAuth>,
+    ) -> Result<MetadataResponse<'c>, LpmError> {
+        let request = request_builder
+            .build()
+            .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
+        self.send_metadata_request_with_npmrc_auth(request, auth)
+            .await
+    }
+
+    pub(super) async fn send_metadata_request_with_npmrc_auth<'c>(
+        &'c self,
+        request: reqwest::Request,
+        auth: Option<&'c crate::npmrc::RegistryAuth>,
+    ) -> Result<MetadataResponse<'c>, LpmError> {
+        let replay = MetadataReplay::of(self, &request, MetadataRoute::Package { auth });
+        let response = self
+            .send_built_package_metadata_request(request, auth)
+            .await?;
+        Ok(MetadataResponse::new(response, replay))
+    }
+
     #[tracing::instrument(
         target = "lpm_install_timeline",
         level = "trace",
         name = "metadata_request",
         skip_all
     )]
-    pub(super) async fn send_package_metadata_request_with_npmrc_auth(
+    pub(super) async fn send_built_package_metadata_request(
         &self,
-        request_builder: reqwest::RequestBuilder,
+        request: reqwest::Request,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<reqwest::Response, LpmError> {
-        let request = request_builder
-            .build()
-            .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
         let attempted_worker_http3 = request.version() == reqwest::Version::HTTP_3;
         let fallback_request = Self::worker_metadata_http3_fallback_request(&request)?;
         let client_override = if attempted_worker_http3 {
@@ -1060,7 +1093,7 @@ impl RegistryClient {
         namespace: &str,
         name: &str,
         use_validator: bool,
-    ) -> Result<(reqwest::Response, String, Option<CacheValidator>), LpmError> {
+    ) -> Result<(MetadataResponse<'_>, String, Option<CacheValidator>), LpmError> {
         self.execute_with_recovery(AuthPosture::PackageRead, || async {
             let bearer = self.current_bearer(AuthPosture::AuthRequired)?;
             let cache_key = self.metadata_cache_key_for_origin(
@@ -1734,7 +1767,7 @@ impl RegistryClient {
             }
             let req = self.apply_worker_metadata_http_version(req, &url);
             let response = self.send_package_metadata_request(req).await?;
-            Ok((response, cache_principal))
+            Ok((response.into_response(), cache_principal))
         })
         .await
     }
@@ -4130,7 +4163,7 @@ impl RegistryClient {
         // Range requests (`206 Partial Content`, un-encoded) and places `"time"`
         // near the end of multi-MB packuments, turning ~1.1 s gzip transfers
         // into ~35 ms tail reads. Any mismatch or non-206 falls back cleanly.
-        let mut full_response_override: Option<reqwest::Response> = None;
+        let mut full_response_override: Option<MetadataResponse<'_>> = None;
         if let Some(strategy) = suffix_strategy
             && let Some((first_range_bytes, wider_range_bytes)) = strategy.range_bytes()
         {
@@ -4203,7 +4236,7 @@ impl RegistryClient {
                             if expected_len <= body_cap as u64 {
                                 let body_start = std::time::Instant::now();
                                 if let Ok(suffix_bytes) = super::body::read_capped_body(
-                                    resp,
+                                    resp.into_response(),
                                     body_cap,
                                     &format!("get_npm_release_times_suffix {name}"),
                                 )
@@ -4560,13 +4593,10 @@ impl RegistryClient {
             cache_validator.as_ref(),
         )?;
         let mut response = match self
-            .send_request_with_retry_and_npmrc_auth(request, None, auth)
+            .send_metadata_request_with_npmrc_auth(request, auth)
             .await
         {
-            Ok(response) => {
-                crate::timing::record_metadata_http_version(response.version());
-                response
-            }
+            Ok(response) => response,
             Err(err) => return finish!(Err(err)),
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -4596,13 +4626,10 @@ impl RegistryClient {
             let request =
                 Self::build_direct_get_request(&destination, "application/json", auth, None)?;
             response = match self
-                .send_request_with_retry_and_npmrc_auth(request, None, auth)
+                .send_metadata_request_with_npmrc_auth(request, auth)
                 .await
             {
-                Ok(response) => {
-                    crate::timing::record_metadata_http_version(response.version());
-                    response
-                }
+                Ok(response) => response,
                 Err(err) => return finish!(Err(err)),
             };
         }
@@ -5320,11 +5347,10 @@ impl RegistryClient {
 
         let http_start = std::time::Instant::now();
         let mut response = match self
-            .send_request_with_retry_and_npmrc_auth(request, None, auth)
+            .send_metadata_request_with_npmrc_auth(request, auth)
             .await
         {
             Ok(r) => {
-                crate::timing::record_metadata_http_version(r.version());
                 timings.http_ms = http_start.elapsed().as_millis();
                 r
             }
@@ -5364,11 +5390,10 @@ impl RegistryClient {
             )?;
             let retry_http_start = std::time::Instant::now();
             response = match self
-                .send_request_with_retry_and_npmrc_auth(request, None, auth)
+                .send_metadata_request_with_npmrc_auth(request, auth)
                 .await
             {
                 Ok(r) => {
-                    crate::timing::record_metadata_http_version(r.version());
                     timings.http_ms = timings
                         .http_ms
                         .saturating_add(retry_http_start.elapsed().as_millis());
@@ -5463,13 +5488,10 @@ impl RegistryClient {
             cache_validator.as_ref(),
         )?;
         let mut response = match self
-            .send_request_with_retry_and_npmrc_auth(request, None, auth)
+            .send_metadata_request_with_npmrc_auth(request, auth)
             .await
         {
-            Ok(r) => {
-                crate::timing::record_metadata_http_version(r.version());
-                r
-            }
+            Ok(r) => r,
             Err(e) => return finish!(Err(e)),
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -5488,13 +5510,10 @@ impl RegistryClient {
             let request =
                 Self::build_direct_get_request(&destination, "application/json", auth, None)?;
             response = match self
-                .send_request_with_retry_and_npmrc_auth(request, None, auth)
+                .send_metadata_request_with_npmrc_auth(request, auth)
                 .await
             {
-                Ok(r) => {
-                    crate::timing::record_metadata_http_version(r.version());
-                    r
-                }
+                Ok(r) => r,
                 Err(e) => return finish!(Err(e)),
             };
         }

@@ -37,6 +37,7 @@ mod install_accounting;
 mod manifest;
 mod mcp;
 mod metadata;
+mod metadata_response;
 mod projection;
 mod public_npm;
 mod release_time_stream;
@@ -107,6 +108,7 @@ use self::cache::{CachedResolution, MetadataCacheDirective};
 use self::http::{CONNECT_TIMEOUT, READ_TIMEOUT, build_per_origin_http_client};
 #[cfg(test)]
 use self::http::{HttpClientSet, request_lane_count};
+use self::metadata_response::{MetadataReplay, MetadataResponse, MetadataRoute};
 use self::projection::{ProjectionFacts, ProjectionSource};
 #[cfg(test)]
 use self::state::CacheContent;

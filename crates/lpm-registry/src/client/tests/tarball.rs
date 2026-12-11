@@ -967,54 +967,19 @@ const TRUNCATED_CONTENT_LENGTH_BODY: &[u8] =
 const COMPLETE_BODY: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhelloworld";
 
-/// Serves one scripted raw HTTP response per connection, in order, then stops
-/// accepting. Returns the server address and the number of requests served.
-async fn scripted_raw_http_server(
-    responses: Vec<&'static [u8]>,
-) -> (
-    std::net::SocketAddr,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    use std::sync::atomic::Ordering;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let served_by_server = std::sync::Arc::clone(&served);
-    let server = tokio::spawn(async move {
-        for response in responses {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-            }
-            served_by_server.fetch_add(1, Ordering::SeqCst);
-            socket.get_mut().write_all(response).await.unwrap();
-            let _ = socket.get_mut().shutdown().await;
-        }
-    });
-    (address, served, server)
-}
-
 #[tokio::test]
 async fn download_to_file_retries_a_body_interrupted_mid_stream() {
     for interrupted in [MALFORMED_CHUNKED_BODY, TRUNCATED_CONTENT_LENGTH_BODY] {
-        let (address, served, server) =
-            scripted_raw_http_server(vec![interrupted, COMPLETE_BODY]).await;
+        let mut server =
+            ScriptedHttpServer::start(vec![interrupted.to_vec(), COMPLETE_BODY.to_vec()]).await;
 
         let downloaded = RegistryClient::new()
-            .download_tarball_to_file(&format!("http://{address}/tarball/flaky.tgz"))
+            .download_tarball_to_file(&format!("{}/tarball/flaky.tgz", server.url()))
             .await
             .expect("a body interrupted mid-stream must be downloaded again");
-        server.await.unwrap();
+        server.finish().await;
 
-        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(server.served(), 2);
         assert_eq!(
             std::fs::read(downloaded.file.path()).unwrap(),
             b"helloworld"
@@ -1026,16 +991,13 @@ async fn download_to_file_retries_a_body_interrupted_mid_stream() {
 #[tokio::test]
 async fn download_to_file_gives_up_after_three_interrupted_bodies() {
     for interrupted in [MALFORMED_CHUNKED_BODY, TRUNCATED_CONTENT_LENGTH_BODY] {
-        let (address, served, server) =
-            scripted_raw_http_server(vec![interrupted, interrupted, interrupted]).await;
+        let server = ScriptedHttpServer::start(vec![interrupted.to_vec(); 3]).await;
 
         let error = RegistryClient::new()
-            .download_tarball_to_file(&format!("http://{address}/tarball/broken.tgz"))
+            .download_tarball_to_file(&format!("{}/tarball/broken.tgz", server.url()))
             .await
             .expect_err("a body that keeps failing must eventually fail the download");
-        server.abort();
-
-        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(server.served(), 3);
         let message = error.to_string();
         assert!(
             message.contains("failed to read tarball chunk"),
@@ -1046,16 +1008,19 @@ async fn download_to_file_gives_up_after_three_interrupted_bodies() {
 
 #[tokio::test]
 async fn buffered_download_retries_a_body_interrupted_mid_stream() {
-    let (address, served, server) =
-        scripted_raw_http_server(vec![TRUNCATED_CONTENT_LENGTH_BODY, COMPLETE_BODY]).await;
+    let mut server = ScriptedHttpServer::start(vec![
+        TRUNCATED_CONTENT_LENGTH_BODY.to_vec(),
+        COMPLETE_BODY.to_vec(),
+    ])
+    .await;
 
     let bytes = RegistryClient::new()
-        .download_tarball(&format!("http://{address}/tarball/flaky.tgz"))
+        .download_tarball(&format!("{}/tarball/flaky.tgz", server.url()))
         .await
         .expect("a buffered body interrupted mid-stream must be downloaded again");
-    server.await.unwrap();
+    server.finish().await;
 
-    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(server.served(), 2);
     assert_eq!(bytes, b"helloworld");
 }
 

@@ -82,6 +82,7 @@ mod http_tls;
 mod install_accounting;
 mod mcp;
 mod metadata;
+mod metadata_body_retry;
 mod policy_transport;
 mod projection;
 mod retry_error_body;
@@ -90,6 +91,71 @@ mod tls_client_builder;
 mod tls_failure;
 mod transport;
 mod url_gate;
+
+/// Answers one scripted raw HTTP response per connection, in order, then
+/// stops accepting. Records each request's head, so a test can see what a
+/// retried request carried.
+struct ScriptedHttpServer {
+    address: std::net::SocketAddr,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedHttpServer {
+    async fn start(responses: Vec<Vec<u8>>) -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            for response in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut head = String::new();
+                loop {
+                    let read = socket.read_line(&mut head).await.unwrap();
+                    if read == 0 || head.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                recorded.lock().unwrap().push(head);
+                socket.get_mut().write_all(&response).await.unwrap();
+                let _ = socket.get_mut().shutdown().await;
+            }
+        });
+        Self {
+            address,
+            requests,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    fn served(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    /// The head of the `index`th request, lowercased.
+    fn request(&self, index: usize) -> String {
+        self.requests.lock().unwrap()[index].to_ascii_lowercase()
+    }
+
+    /// Waits until every scripted response has been served.
+    async fn finish(&mut self) {
+        (&mut self.task).await.unwrap();
+    }
+}
+
+impl Drop for ScriptedHttpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 #[derive(Clone)]
 struct AuthorizationRecorder {

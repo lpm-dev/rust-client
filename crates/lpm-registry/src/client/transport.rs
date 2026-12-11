@@ -1712,6 +1712,20 @@ pub(super) fn answer_fails_its_connection(status: u16) -> bool {
     status == 408 || (500..=599).contains(&status)
 }
 
+/// Reads, including the first, that one answer gets when its body breaks off
+/// mid-stream. Failures before the response headers arrive are retried
+/// separately, per request.
+pub(super) const BODY_READ_ATTEMPTS: u32 = 3;
+
+/// The wait before requesting an answer again after its body broke off for
+/// the `failures`th time.
+pub(super) fn body_retry_delay(failures: u32) -> Duration {
+    backoff_override().unwrap_or(match failures {
+        1 => Duration::from_millis(250),
+        _ => Duration::from_secs(1),
+    })
+}
+
 pub(super) fn backoff_delay(attempt: u32) -> Duration {
     if let Some(d) = backoff_override() {
         return d;
