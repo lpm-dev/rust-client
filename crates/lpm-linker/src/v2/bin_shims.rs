@@ -404,11 +404,7 @@ const UNBUILT_MEMBER_BINS_RECORD: &str = ".workspace-member-bins-unbuilt";
 /// one, so an install that is otherwise up to date links the project's
 /// member bins again.
 pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
-    let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + 48);
-    path.push(project_dir);
-    path.push("node_modules");
-    path.push(".lpm");
-    path.push(UNBUILT_MEMBER_BINS_RECORD);
+    let mut path = unbuilt_member_bins_record_path(project_dir);
     let Some(content) = read_unbuilt_member_bins_record(&mut path) else {
         return true;
     };
@@ -420,13 +416,17 @@ pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
         .lines()
         .filter(|line| is_recorded_script_path(line))
         .all(|line| {
-            // One name at a time, so Windows separators reach a verbatim path.
             script.clone_from(&node_modules);
-            for name in line.split('/') {
-                script.push(name);
-            }
+            script.push(line);
             std::fs::metadata(&script).is_err()
         })
+}
+
+/// Whether a project's last linking left a member bin out, which a caller
+/// that remembers projects as up to date notes beside them, to check
+/// [`workspace_member_bins_ready`] only for those. One `lstat`.
+pub fn workspace_member_bins_recorded(project_dir: &Path) -> bool {
+    std::fs::symlink_metadata(unbuilt_member_bins_record_path(project_dir)).is_ok()
 }
 
 /// Links a project's member bins again from its record of those left out,
@@ -443,11 +443,7 @@ pub fn relink_workspace_member_bins_from_record(
     if workspace_member_bins_ready(project_dir) {
         return Ok(0);
     }
-    let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + 48);
-    path.push(project_dir);
-    path.push("node_modules");
-    path.push(".lpm");
-    path.push(UNBUILT_MEMBER_BINS_RECORD);
+    let mut path = unbuilt_member_bins_record_path(project_dir);
     let Some(content) = read_unbuilt_member_bins_record(&mut path) else {
         return Ok(0);
     };
@@ -470,6 +466,18 @@ pub fn relink_workspace_member_bins_from_record(
     link_workspace_member_bins_with(project_dir, &sources, missing)
 }
 
+/// Where a project's record of left-out member bins is, in a path with room
+/// for nothing more.
+fn unbuilt_member_bins_record_path(project_dir: &Path) -> PathBuf {
+    const SUFFIX: usize = "/node_modules/.lpm/".len() + UNBUILT_MEMBER_BINS_RECORD.len();
+    let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + SUFFIX);
+    path.push(project_dir);
+    path.push("node_modules");
+    path.push(".lpm");
+    path.push(UNBUILT_MEMBER_BINS_RECORD);
+    path
+}
+
 /// The record at `path`, read without following a link or blocking on a
 /// special file, and only from a real state directory. `None` when there is
 /// none, which a project without left-out bins pays one failed open for.
@@ -479,13 +487,21 @@ fn read_unbuilt_member_bins_record(path: &mut PathBuf) -> Option<String> {
 
     let file = lpm_common::open_nofollow(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+    if !metadata.is_file()
+        || lpm_common::is_symlink_or_junction(&metadata)
+        || metadata.len() > lpm_common::STATE_FILE_SIZE_CAP_BYTES
+    {
         return None;
     }
+    // Only the project's own state counts, so neither its `node_modules`
+    // nor its `.lpm` may lead elsewhere.
     path.pop();
     let state_dir_is_real = is_real_dir(path).unwrap_or(false);
+    path.pop();
+    let node_modules_is_real = is_real_dir(path).unwrap_or(false);
+    path.push(".lpm");
     path.push(UNBUILT_MEMBER_BINS_RECORD);
-    if !state_dir_is_real {
+    if !state_dir_is_real || !node_modules_is_real {
         return None;
     }
     let mut content = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
@@ -943,7 +959,7 @@ fn member_shims(
             if let Some(manifest) = recorded_script_path(member.link_name, "package.json") {
                 unbuilt.push(manifest);
             }
-            return left_out;
+            return quiet;
         }
         Err(_) => return left_out,
     };

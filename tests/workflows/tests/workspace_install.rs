@@ -10930,6 +10930,70 @@ async fn a_member_bin_built_after_an_install_is_shimmed_by_the_next_install() {
 }
 
 #[tokio::test]
+async fn a_bin_a_member_only_install_left_out_reaches_the_workspace_roots_fast_lane() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{ "name": "late-bin-member", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "tool",
+                r#"{ "name": "tool", "version": "1.0.0", "bin": { "tool-cli": "dist/cli.js" } }"#,
+                "",
+            ),
+            (
+                "app",
+                r#"{ "name": "app", "version": "1.0.0", "dependencies": { "tool": "workspace:*" } }"#,
+                "",
+            ),
+        ],
+    );
+    let script = project.path().join("packages/tool/dist/cli.js");
+    let build = || {
+        project.write_file("packages/tool/dist/cli.js", "#!/usr/bin/env node\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    let bare_install = |dir: &str, args: &[&str]| {
+        lpm(&project)
+            .env("LPM_REGISTRY_URL", mock.url())
+            .env("LPM_STORE_VERSION", "v2")
+            .current_dir(project.path().join(dir))
+            .arg("install")
+            .args(args)
+            .output()
+            .expect("run install")
+    };
+    build();
+    assert_install_succeeded(&install_with(&project, &mock, "", "v2", &[]), "first");
+    assert_install_succeeded(&bare_install("", &[]), "the root's fast lane is recorded");
+    let shim = member_bin_shim(&project, "packages/app", "tool-cli");
+    assert!(shim.symlink_metadata().is_ok());
+
+    // The member's own install links it again and leaves the bin out, then
+    // the tool builds it.
+    std::fs::remove_file(&script).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/app/node_modules")).unwrap();
+    assert_install_succeeded(
+        &bare_install("packages/app", &[]),
+        "the member, with the bin unbuilt",
+    );
+    assert!(shim.symlink_metadata().is_err());
+    build();
+
+    assert_install_succeeded(&bare_install("", &[]), "the root, after the build");
+    assert!(
+        shim.symlink_metadata().is_ok(),
+        "the root's install shims the bin the member's install left out"
+    );
+}
+
+#[tokio::test]
 async fn a_member_linked_to_a_publish_directory_built_after_an_install_gets_its_bin_shim() {
     let mock = MockRegistry::start().await;
     for dir in ["packages/app", ""] {

@@ -3654,6 +3654,62 @@ fn a_member_whose_linked_folder_has_no_manifest_yet_is_ready_once_it_has_one() {
     );
 }
 
+#[test]
+fn a_reporting_pass_reads_again_a_member_whose_linked_folder_had_no_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir_all(&node_modules).unwrap();
+    let dist = dir.path().join("packages/tool/dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    crate::link_workspace_member(&node_modules, "tool", &dist).unwrap();
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &dist,
+    }];
+    let mut plan = WorkspaceMemberBinPlan::new(&project, &sources);
+    assert_eq!(plan.link(MissingBinTarget::Skip, |_| false).unwrap(), 0);
+
+    // Another project's script builds the folder before the reporting pass.
+    std::fs::write(
+        dist.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"cli.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dist.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dist.join("cli.js"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    assert_eq!(
+        plan.link(MissingBinTarget::Warn, |_| false).unwrap(),
+        1,
+        "the reporting pass reads the member it left out again"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn member_bin_readiness_reads_no_record_through_a_linked_node_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join(".lpm")).unwrap();
+    std::fs::create_dir_all(elsewhere.join("built")).unwrap();
+    std::fs::write(
+        elsewhere.join(".lpm/.workspace-member-bins-unbuilt"),
+        "built\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project.join("node_modules")).unwrap();
+
+    assert!(workspace_member_bins_ready(&project));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_member_bin_that_links_to_a_script_not_built_yet_waits_for_the_script() {

@@ -614,7 +614,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 1;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 2;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -700,6 +700,10 @@ pub(crate) struct WorkspaceSyncNoopTarget {
     pkg_stamp: FileStamp,
     has_node_modules: bool,
     pub(crate) no_dependencies: bool,
+    /// The target's last linking left a member bin out, so a member may
+    /// have built one since.
+    #[serde(default)]
+    unbuilt_member_bins: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1002,6 +1006,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     .ok_or_else(|| format!("pkg stamp missing for {}", pkg_path.display()))?,
                 has_node_modules: input.path.join("node_modules").is_dir(),
                 no_dependencies: input.no_dependencies,
+                unbuilt_member_bins: lpm_linker::v2::workspace_member_bins_recorded(input.path),
             });
         }
 
@@ -1149,7 +1154,8 @@ pub(crate) fn try_workspace_up_to_date(
             || crate::install_recovery::pending(&target_dir)
             || target_dir.join("Package.swift").exists()
             || (target.has_node_modules && !target_dir.join("node_modules").is_dir())
-            || !lpm_linker::v2::workspace_member_bins_ready(&target_dir)
+            || (target.unbuilt_member_bins
+                && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {
             return Ok(None);
         }

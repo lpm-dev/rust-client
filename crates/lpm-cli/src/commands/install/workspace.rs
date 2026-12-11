@@ -2560,6 +2560,14 @@ pub(super) fn link_workspace_members(
         links.linked += 1;
     }
     link_member_bins(project_dir, &linked)?;
+    // A recursive install records which targets left bins out as it finishes;
+    // any other install that leaves one out makes that record stale.
+    if !in_recursive_install()
+        && let Some(workspace) = &workspace
+        && lpm_linker::v2::workspace_member_bins_recorded(project_dir)
+    {
+        super::sync_noop::remove_workspace_sync_noop_state(&workspace.root);
+    }
     Ok(links)
 }
 
