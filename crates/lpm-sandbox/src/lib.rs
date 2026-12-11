@@ -324,6 +324,11 @@ pub struct SandboxSpec {
     /// Validated installed dependency directories and lifecycle tool shims.
     /// Internal callers supply these read-only roots after resolving the package graph.
     pub dependency_read_dirs: Vec<PathBuf>,
+    /// The store folders that hold installed packages, one entry per package
+    /// (`<store>/v2/links`, `<store>/v3/links`), resolved. When a backend
+    /// can't list every dependency folder, it may grant the ones of these
+    /// that hold dependency folders instead; nothing else is ever widened.
+    pub dependency_package_roots: Vec<PathBuf>,
     /// The links a script resolves on its way to the dependencies it reads,
     /// absolute: each dependency's link in its dependent's store entry, and
     /// the link of a linked folder's store entry. Node takes the real path
@@ -1639,6 +1644,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -1893,6 +1899,7 @@ mod tests {
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -1919,6 +1926,7 @@ mod tests {
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -1944,6 +1952,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -2035,6 +2044,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -2102,6 +2112,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),

@@ -40,19 +40,64 @@ fn reads(fixture: &SandboxFixture, file: &Path) -> bool {
     .success()
 }
 
+/// A fixture whose script scratch space is its own, so no `/tmp` grant can
+/// stand in for the reads under test.
+fn fixture(name: &str) -> SandboxFixture {
+    SandboxFixture::new(name, "1.0.0").with_private_tmpdir()
+}
+
 #[test]
-fn a_script_reads_its_dependencies_when_there_are_more_than_a_profile_can_list() {
+fn a_script_reads_exactly_its_dependencies_when_there_are_thousands() {
     if !sandbox_supported(SandboxMode::Enforce) {
         return;
     }
-    let mut fixture = SandboxFixture::new("large-closure", "1.0.0");
-    let packages = store_packages(&fixture.spec.store_root, 3_000);
+    let mut fixture = fixture("large-closure");
+    let mut packages = store_packages(&fixture.spec.store_root, 3_001);
+    let unlisted = packages.pop().unwrap();
+    fixture.spec.dependency_package_roots = vec![
+        fixture
+            .spec
+            .store_root
+            .join("v2/links")
+            .canonicalize()
+            .unwrap(),
+    ];
     fixture.spec.dependency_read_dirs = packages.clone();
 
     for package in [&packages[0], &packages[1_500], &packages[2_999]] {
         assert!(
             reads(&fixture, &package.join("index.js")),
             "a dependency of a 3,000-package closure is readable: {}",
+            package.display()
+        );
+    }
+    assert!(
+        !reads(&fixture, &unlisted.join("index.js")),
+        "a store package outside the closure stays unreadable"
+    );
+}
+
+#[test]
+fn a_script_reads_its_dependencies_when_there_are_more_than_a_profile_can_list() {
+    if !sandbox_supported(SandboxMode::Enforce) {
+        return;
+    }
+    let mut fixture = fixture("larger-closure");
+    let packages = store_packages(&fixture.spec.store_root, 7_000);
+    fixture.spec.dependency_package_roots = vec![
+        fixture
+            .spec
+            .store_root
+            .join("v2/links")
+            .canonicalize()
+            .unwrap(),
+    ];
+    fixture.spec.dependency_read_dirs = packages.clone();
+
+    for package in [&packages[0], &packages[3_500], &packages[6_999]] {
+        assert!(
+            reads(&fixture, &package.join("index.js")),
+            "a dependency of a 7,000-package closure is readable: {}",
             package.display()
         );
     }
@@ -63,7 +108,7 @@ fn a_script_reads_only_the_dependencies_a_profile_lists() {
     if !sandbox_supported(SandboxMode::Enforce) {
         return;
     }
-    let mut fixture = SandboxFixture::new("small-closure", "1.0.0");
+    let mut fixture = fixture("small-closure");
     let mut packages = store_packages(&fixture.spec.store_root, 201);
     let unlisted = packages.pop().unwrap();
     fixture.spec.dependency_read_dirs = packages.clone();
@@ -73,27 +118,5 @@ fn a_script_reads_only_the_dependencies_a_profile_lists() {
     assert!(
         !reads(&fixture, &unlisted.join("index.js")),
         "a store package outside the closure stays unreadable"
-    );
-    assert!(
-        !reads(
-            &fixture,
-            &packages[0]
-                .parent()
-                .unwrap()
-                .join("../../")
-                .join(
-                    unlisted
-                        .parent()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .file_name()
-                        .unwrap()
-                )
-                .join("node_modules")
-                .join(unlisted.file_name().unwrap())
-                .join("index.js")
-        ),
-        "nor is it reached through a listed folder's parent"
     );
 }

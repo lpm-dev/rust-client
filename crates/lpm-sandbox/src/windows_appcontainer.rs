@@ -1820,6 +1820,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -2638,6 +2639,7 @@ mod tests {
                 project_dir: project.path().to_path_buf(),
                 dependency_read_dirs: vec![dependency.clone()],
                 dependency_links: vec![PathBuf::from(r"C:\store\links\pkg@1\node_modules\dep")],
+                dependency_package_roots: Vec::new(),
                 ..workspace_spec(member.path())
             },
             mode: SandboxMode::Enforce,
@@ -2700,6 +2702,7 @@ mod tests {
                 project_dir: project.path().to_path_buf(),
                 dependency_read_dirs: read_dirs.clone(),
                 dependency_links: links.clone(),
+                dependency_package_roots: Vec::new(),
                 ..make_spec()
             },
             mode: SandboxMode::Enforce,

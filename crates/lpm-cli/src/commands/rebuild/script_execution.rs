@@ -269,6 +269,7 @@ impl PreparedPackageScripts {
                 tools.sandbox_read_dirs()
             },
             dependency_links: tools.dependency_links.clone(),
+            dependency_package_roots: store_package_roots(),
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),
@@ -613,6 +614,24 @@ pub(super) fn host_path(path: &OsStr, project_dir: &Path) -> OsString {
     }
 }
 
+/// The store folders that hold installed packages, resolved, which a
+/// sandbox may grant whole when it can't list a script's every dependency
+/// ([`lpm_sandbox::SandboxSpec::dependency_package_roots`]). Taken from the
+/// LPM home, not a spec's `store_root`, which a publish script runs with a
+/// store of its own.
+fn store_package_roots() -> Vec<PathBuf> {
+    let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
+        return Vec::new();
+    };
+    [
+        lpm_store::v2::StoreV2Paths::from_lpm_root(&lpm_root).links_root(),
+        lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&lpm_root).links_root(),
+    ]
+    .into_iter()
+    .filter_map(|links| links.canonicalize().ok())
+    .collect()
+}
+
 /// — resolve the live per-package directory where lifecycle
 /// scripts should `current_dir` to.
 ///
@@ -685,6 +704,7 @@ pub(super) fn spawn_lifecycle_child(
         secret_read_allow: extra_secret_read_allow.to_vec(),
         dependency_read_dirs: reads.dependency_dirs.clone(),
         dependency_links: Vec::new(),
+        dependency_package_roots: store_package_roots(),
         workspace_read_dirs: Vec::new(),
         source_read_dirs: reads.source_dirs.clone(),
         // Only the publish lifecycle spawns here, with the network denied,
