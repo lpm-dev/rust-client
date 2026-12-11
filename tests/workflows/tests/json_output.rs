@@ -535,6 +535,57 @@ fn run_failing_task_json_reports_failure() {
     assert!(json["failed"].as_u64().unwrap() >= 1);
 }
 
+#[test]
+fn run_json_reports_the_injected_copies_a_listed_script_refreshed_and_skipped() {
+    let project = TempProject::empty(
+        r#"{ "name": "sync-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "lpm": { "syncInjectedDepsAfterScripts": ["build"] } }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "scripts": { "build": "node -e \"require('fs').writeFileSync('index.js', 'module.exports = 2;')\"" } }"#,
+    );
+    project.write_file("packages/lib/index.js", "module.exports = 1;\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{ "name": "@fixture/web", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*" } }"#,
+    );
+    let unreachable = "http://127.0.0.1:1";
+    let installed = lpm_with_registry(&project, unreachable)
+        .env("LPM_STORE_VERSION", "v2")
+        .args([
+            "install",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run install");
+    assert!(installed.status.success(), "{installed:?}");
+    // web asks for a copy its lockfile doesn't hold yet.
+    project.write_file(
+        "packages/web/package.json",
+        r#"{ "name": "@fixture/web", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true } } }"#,
+    );
+
+    let output = lpm_with_registry(&project, unreachable)
+        .env("LPM_STORE_VERSION", "v2")
+        .current_dir(project.path().join("packages/lib"))
+        .args(["run", "build", "--json"])
+        .output()
+        .expect("run lpm run --json");
+    assert!(output.status.success(), "{output:?}");
+    let mut json = parse_json_output(&output.stdout);
+    json["duration_ms"] = 0.into();
+    for task in json["tasks"].as_array_mut().unwrap() {
+        task["duration_ms"] = 0.into();
+    }
+    insta::assert_json_snapshot!("run_json_injected_copies", json);
+}
+
 // ─── Error JSON output ──────────────────────────────────────────
 
 #[tokio::test]

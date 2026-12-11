@@ -49,7 +49,28 @@ impl StoreVersion {
     ///
     /// Trimmed and lowercased for ergonomics.
     pub fn from_env() -> Self {
+        if let Some(replayed) = replayed_store_version() {
+            return replayed;
+        }
         Self::parse(std::env::var(Self::ENV_VAR).ok().as_deref())
+    }
+
+    /// Makes [`Self::from_env`] answer `self` for the whole process until
+    /// the guard drops, for a replay of an earlier install of one project
+    /// with the generation that install used. Only a command that installs
+    /// nothing else while the replay runs may use it (a refresh of injected
+    /// copies after `lpm run`): every reader in the process sees it.
+    pub fn replay_in_process(self) -> StoreVersionReplay {
+        let previous = REPLAYED_STORE_VERSION.swap(self.code(), Ordering::AcqRel);
+        StoreVersionReplay { previous }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+            Self::V3 => 3,
+        }
     }
 
     /// Pure parser for the env-var value. Extracted from
@@ -83,6 +104,35 @@ impl StoreVersion {
     /// Whether this version uses the graph-keyed virtual-store pipeline.
     pub fn uses_virtual_store(self) -> bool {
         matches!(self, Self::V2 | Self::V3)
+    }
+}
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// The generation a replay set (see [`StoreVersion::replay_in_process`]),
+/// `0` when none is set.
+static REPLAYED_STORE_VERSION: AtomicU8 = AtomicU8::new(0);
+
+fn replayed_store_version() -> Option<StoreVersion> {
+    match REPLAYED_STORE_VERSION.load(Ordering::Acquire) {
+        1 => Some(StoreVersion::V1),
+        2 => Some(StoreVersion::V2),
+        3 => Some(StoreVersion::V3),
+        _ => None,
+    }
+}
+
+/// Ends a replay's store generation (see
+/// [`StoreVersion::replay_in_process`]) when dropped, restoring the one
+/// before it.
+#[must_use = "the replayed generation ends when this is dropped"]
+pub struct StoreVersionReplay {
+    previous: u8,
+}
+
+impl Drop for StoreVersionReplay {
+    fn drop(&mut self) {
+        REPLAYED_STORE_VERSION.store(self.previous, Ordering::Release);
     }
 }
 

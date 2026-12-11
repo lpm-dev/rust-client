@@ -7190,12 +7190,20 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 13 } else { 12 };
+        let expected_lines = if cfg!(any(unix, windows)) { 15 } else { 14 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + optional t:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + optional t: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
+        );
+        assert_eq!(
+            &lines[expected_lines - 2..],
+            [
+                format!("v:{}", lpm_store::StoreVersion::from_env()).as_str(),
+                "o:{}"
+            ],
+            "the record ends with the store generation and the install's own options, none here"
         );
         if cfg!(any(unix, windows)) {
             assert!(
@@ -7252,6 +7260,19 @@ mod tests {
             hash.as_deref(),
             Some(lines[0]),
             "needs_install must return the same hash that's on disk"
+        );
+
+        // A record written before records held the store generation and the
+        // install's options reads as up to date all the same.
+        let older: String = on_disk
+            .lines()
+            .filter(|line| !line.starts_with("v:") && !line.starts_with("o:"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(p.join(".lpm").join("install-hash"), older).unwrap();
+        assert!(
+            !needs_install(p).0,
+            "a record without the store generation and options lines isn't stale for that"
         );
     }
 

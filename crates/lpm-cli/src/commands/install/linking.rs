@@ -96,14 +96,17 @@ pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
 
 /// Refreshes the store object of every target linked from a copy of a local
 /// folder from the folder's files as they are now, sharing each population
-/// with the other targets of a recursive install. Returns how many
-/// populations this install performed.
+/// with the other targets of a recursive install. A refresh of injected
+/// copies makes only its member's copies again and links every other copy
+/// as the store holds it. Returns how many populations this install
+/// performed.
 pub(super) async fn populate_local_folder_objects(
     project_dir: &Path,
     link_targets: &[LinkTarget],
     store_v2: &Arc<lpm_store::v2::Store>,
 ) -> Result<u64, LpmError> {
     let coordinator = super::workspace_materialization::current();
+    let refresh = super::replay::refresh_replay();
     let mut performed = 0u64;
     for target in link_targets.iter().filter(|target| {
         matches!(
@@ -112,7 +115,27 @@ pub(super) async fn populate_local_folder_objects(
         )
     }) {
         let sri = local_source_sri_for_target(target);
-        let population = if let Some(coordinator) = coordinator.as_ref() {
+        let held = match refresh.as_ref() {
+            Some(refresh)
+                if !refresh.copies_again(
+                    &crate::workspace_discovery_cache::canonicalize_or_original(&target.store_path),
+                ) =>
+            {
+                let store = Arc::clone(store_v2);
+                let sri = sri.clone();
+                tokio::task::spawn_blocking(move || store.existing_local_source_object(&sri))
+                    .await
+                    .map_err(|error| {
+                        LpmError::Internal(format!(
+                            "virtual-store local-source task panicked: {error}"
+                        ))
+                    })??
+            }
+            _ => None,
+        };
+        let population = if let Some(held) = held {
+            held
+        } else if let Some(coordinator) = coordinator.as_ref() {
             let population = coordinator
                 .populate_local_source(target.store_path.clone(), sri, Arc::clone(store_v2))
                 .await?;

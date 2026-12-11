@@ -303,7 +303,9 @@ pub fn run_watch(
     parallel: bool,
     continue_on_error: bool,
     stream: bool,
+    client: std::sync::Arc<lpm_registry::RegistryClient>,
 ) -> Result<(), LpmError> {
+    let runtime = tokio::runtime::Handle::current();
     let script = script_name.to_string();
     let filter = match lpm_runner::lpm_json::read_lpm_json_detailed(project_dir) {
         Ok(config) => {
@@ -360,12 +362,13 @@ pub fn run_watch(
                     config,
                 )?;
                 cycle_filter.replace(task_watch_filter(&dir, &plan)?);
-                super::execute_single_package_task_plan(
+                let report = super::execute_single_package_task_plan(
                     &dir,
                     &plan,
                     &args,
                     mode.as_deref(),
                     super::TaskExecutionOptions {
+                        defer_json_report: false,
                         parallel,
                         continue_on_error,
                         stream,
@@ -374,8 +377,27 @@ pub fn run_watch(
                     },
                     &bin_hint,
                     None,
-                )?
-                .into_result()
+                )?;
+                // A listed task that succeeded refreshes the copies, though a
+                // later one failed, as a run does; a failed refresh is printed
+                // when the cycle fails anyway.
+                let refreshed = super::sync_injected::refresh_member_after_blocking(
+                    &runtime,
+                    &dir,
+                    &report.succeeded_tasks(),
+                    &client,
+                    false,
+                    false,
+                )
+                .into_result();
+                match (report.outcome(), refreshed) {
+                    (Ok(()), refreshed) => refreshed.map(drop),
+                    (Err(task_error), Err(refresh_error)) => {
+                        crate::cli::render_lpm_error(&refresh_error);
+                        Err(task_error)
+                    }
+                    (Err(task_error), Ok(_)) => Err(task_error),
+                }
             });
             match result {
                 Ok(()) => install_ui::done_line(crate::install_ui::terminal_line!(

@@ -50,6 +50,28 @@ impl TaskRunReport {
         self.results.iter().all(|result| result.success)
     }
 
+    /// The tasks that succeeded.
+    pub(super) fn succeeded_tasks(&self) -> Vec<String> {
+        self.results
+            .iter()
+            .filter(|result| result.success)
+            .map(|result| result.name.clone())
+            .collect()
+    }
+
+    /// The run's JSON report, `injected_copies` added when a refresh ran.
+    pub(super) fn print_json_summary(
+        &self,
+        elapsed: std::time::Duration,
+        injected_copies: &super::sync_injected::RefreshReport,
+    ) {
+        let mut json = json_summary(&self.results, elapsed);
+        if !injected_copies.is_empty() {
+            json["injected_copies"] = injected_copies.to_json();
+        }
+        println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    }
+
     pub(super) fn task_states(&self) -> HashMap<String, bool> {
         self.results
             .iter()
@@ -64,7 +86,8 @@ impl TaskRunReport {
         self.cache_identities.get(task_name)
     }
 
-    pub(super) fn into_single_result(self) -> Result<(), LpmError> {
+    /// The outcome of a run of one task: its own failure's exit code.
+    pub(super) fn single_outcome(&self) -> Result<(), LpmError> {
         if let Some(result) = self.results.iter().find(|r| !r.success && !r.skipped) {
             Err(LpmError::ExitCode(result.exit_code.unwrap_or(1)))
         } else {
@@ -72,7 +95,7 @@ impl TaskRunReport {
         }
     }
 
-    pub(super) fn into_result(self) -> Result<(), LpmError> {
+    pub(super) fn outcome(&self) -> Result<(), LpmError> {
         let failure_count = self
             .results
             .iter()
@@ -250,6 +273,13 @@ pub(super) fn format_duration(d: std::time::Duration) -> String {
 
 /// Print a JSON summary of task results.
 pub(super) fn print_json_summary(results: &[TaskResult], elapsed: std::time::Duration) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json_summary(results, elapsed)).unwrap()
+    );
+}
+
+fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_json::Value {
     let tasks: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {
@@ -275,7 +305,7 @@ pub(super) fn print_json_summary(results: &[TaskResult], elapsed: std::time::Dur
     let skipped = results.iter().filter(|r| r.skipped).count();
     let cached = results.iter().filter(|r| r.cached).count();
 
-    let json = serde_json::json!({
+    serde_json::json!({
         "success": failed == 0,
         "tasks": tasks,
         "total": results.len(),
@@ -284,8 +314,7 @@ pub(super) fn print_json_summary(results: &[TaskResult], elapsed: std::time::Dur
         "skipped": skipped,
         "cached": cached,
         "duration_ms": elapsed.as_millis() as u64,
-    });
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    })
 }
 
 pub(super) fn task_failure(error: &LpmError) -> (Option<i32>, Option<String>) {
@@ -317,6 +346,14 @@ impl TaskOutputPolicy {
             report_json: json,
         }
     }
+    /// [`Self::standalone`] whose JSON report the caller prints.
+    pub(super) fn standalone_unreported(json: bool) -> Self {
+        Self {
+            reserve_stdout: json,
+            report_json: false,
+        }
+    }
+
     pub(super) fn nested(json: bool) -> Self {
         Self {
             reserve_stdout: json,

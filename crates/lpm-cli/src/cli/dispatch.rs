@@ -1183,7 +1183,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 auto_build: auto_build || cfg.get_bool("autoBuild").unwrap_or(false),
             };
 
-            if packages.is_empty() {
+            let installed = if packages.is_empty() {
                 let manifest_declares_workspaces = match lpm_workspace::read_package_json(
                     &cwd.join("package.json"),
                 )
@@ -1457,7 +1457,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     )
                     .await
                 }
-            }
+            };
+            installed?;
+            // Refreshes listed scripts run inside the install left to it.
+            commands::run::refresh_left_by_installs(&client, &cwd, cli.json).await
         }.await,
         Commands::Uninstall(args) => {
             let lifecycle_args::UninstallArgs {
@@ -2445,7 +2448,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     });
                 }
                 let bin_hint = commands::run::prepare_runtime(&cwd, cli.json).await?;
-                commands::run::run_watch(&cwd, &scripts[0], &args, env.as_deref(), bin_hint, parallel, continue_on_error, stream)
+                commands::run::run_watch(&cwd, &scripts[0], &args, env.as_deref(), bin_hint, parallel, continue_on_error, stream, std::sync::Arc::new(client.clone_with_config()))
             } else if workspace_mode {
                 // Workspace mode: run scripts across packages with task graph
                 commands::run::run_workspace(
@@ -2467,6 +2470,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     stream,
                     cli.json,
                     client.session().cloned(),
+                    &client,
                 )
                 .await
             } else {
@@ -2482,6 +2486,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     no_cache,
                     cli.json,
                     client.session().cloned(),
+                    &client,
                 )
                 .await
             }
@@ -3144,7 +3149,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
             };
 
-            if recursive_install {
+            let installed = if recursive_install {
                 Box::pin(commands::install::run_recursive_workspace_install(
                     &client,
                     &cwd,
@@ -3231,7 +3236,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     Ok(completion)
                 })
                 .await
-            }
+            };
+            installed?;
+            // Refreshes listed scripts run inside the install left to it.
+            commands::run::refresh_left_by_installs(&client, &cwd, cli.json).await
         }.await,
         Commands::Dev(args) => {
             let build_args::DevArgs {
@@ -3645,6 +3653,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 &args,
                 cli.json,
                 client.session().cloned(),
+                &client,
             )
             .await
         }

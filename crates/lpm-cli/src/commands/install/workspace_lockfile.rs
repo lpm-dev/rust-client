@@ -1096,6 +1096,17 @@ tokio::task_local! {
     static ACTIVE_TARGET: WorkspaceLockfileTarget;
     static ACTIVE_TRANSACTION: WorkspaceLockfileTransaction;
     static ACTIVE_PROJECT_INSTALL_ROOT: PathBuf;
+    static NEVER_WAIT_FOR_INSTALL_LOCK: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Runs the install `future` so it never waits for another install to
+/// release the project: when one holds it, the install fails at once and
+/// `held` is set.
+pub(crate) async fn without_waiting_for_install_lock<F: Future>(
+    held: Arc<std::sync::atomic::AtomicBool>,
+    future: F,
+) -> F::Output {
+    NEVER_WAIT_FOR_INSTALL_LOCK.scope(held, future).await
 }
 
 /// The root of the workspace whose lockfile this install runs under, a
@@ -1197,6 +1208,21 @@ where
             crate::install_recovery::scope(&canonical_root, project_directory, future).await
         },
     ));
+    if let Ok(held) = NEVER_WAIT_FOR_INSTALL_LOCK.try_with(Arc::clone) {
+        return lpm_common::try_with_project_exclusive_lock_async(
+            lock_directory,
+            lpm_common::ProjectLockKind::Install,
+            transaction,
+        )
+        .await?
+        .ok_or_else(|| {
+            held.store(true, std::sync::atomic::Ordering::Release);
+            LpmError::Workspace(format!(
+                "another install holds {}",
+                canonical_root.display()
+            ))
+        });
+    }
     lpm_common::with_project_exclusive_lock_async(
         lock_directory,
         lpm_common::ProjectLockKind::Install,

@@ -3380,6 +3380,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::Plugin(message)
         | LpmError::Engine(message)
         | LpmError::Workspace(message)
+        | LpmError::InjectedCopyRefresh(message)
         | LpmError::Global(message)
         | LpmError::Patch(message)
         | LpmError::Dev(message)

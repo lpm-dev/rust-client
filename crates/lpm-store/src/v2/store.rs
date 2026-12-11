@@ -62,7 +62,8 @@ use super::integrity::{
 use super::local_source::{
     LocalSourceFingerprint, compute_local_source_fingerprint, local_source_snapshot_matches,
     populate_local_source_object_into, replace_local_source_object,
-    stored_local_source_fingerprint_matches, write_local_source_fingerprint,
+    stored_local_source_fingerprint, stored_local_source_fingerprint_matches,
+    write_local_source_fingerprint,
 };
 use super::tree_hash::{
     ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema, TreeIntegrities,
@@ -3645,6 +3646,55 @@ impl Store {
                 source_dir.display()
             ))
         })?;
+        self.refresh_local_source_object(&canonical_source, sri)
+    }
+
+    /// The store's copy of a local folder (identified by `sri`) as it
+    /// stands, without comparing it with the folder: `None` when the store
+    /// holds no usable copy. Its fingerprint is that of the files it was
+    /// made from.
+    pub fn existing_local_source_object(
+        &self,
+        sri: &str,
+    ) -> Result<Option<LocalSourcePopulation>, LpmError> {
+        let object_dir = self.paths.object_dir(sri)?;
+        let populate_lock = local_source_populate_lock(&object_dir);
+        let _populate_guard = populate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !has_local_source_sentinel(&object_dir)
+            || object_integrity_or_remove(
+                &object_dir,
+                "before reusing a local-source snapshot as it stands",
+                sri,
+                ObjectIntegrityPolicy::Tree,
+            )?
+            .is_none()
+            || matches!(
+                self.finish_file_cas_source(
+                    &object_dir,
+                    sri,
+                    true,
+                    None,
+                    ObjectIntegrityPolicy::Tree,
+                )?,
+                FileCasSourceFinish::Unusable
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(LocalSourcePopulation {
+            fingerprint: stored_local_source_fingerprint(&object_dir),
+            object_dir,
+        }))
+    }
+
+    fn refresh_local_source_object(
+        &self,
+        canonical_source: &Path,
+        sri: &str,
+    ) -> Result<LocalSourcePopulation, LpmError> {
+        let canonical_source = canonical_source.to_path_buf();
         let object_dir = self.paths.object_dir(sri)?;
 
         // Concurrent installs in one process (recursive workspace

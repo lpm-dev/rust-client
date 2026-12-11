@@ -2850,6 +2850,16 @@ fn write_install_hash_with_metadata(
         content.push_str(libc_answers_key);
         content.push('\n');
     }
+    // What a replay of this install (a refresh of its injected copies) must
+    // repeat: the store generation and the command's own options.
+    content.push_str("v:");
+    content.push_str(&lpm_store::StoreVersion::from_env().to_string());
+    content.push('\n');
+    if let Some(options) = crate::commands::install::running_install_options() {
+        content.push_str("o:");
+        content.push_str(&options);
+        content.push('\n');
+    }
     write_state_file_owner_only(&hash_dir.join("install-hash"), content.as_bytes())?;
 
     // Manage the "needs-slow-path" sentinel.
@@ -4053,7 +4063,12 @@ mod tests {
             lines.next(),
             Some(format!("w:{WORKSPACE_LINK_LAYOUT}").as_str())
         );
-        assert_eq!(lines.next(), None);
+        assert_eq!(
+            lines.next(),
+            Some(format!("v:{}", lpm_store::StoreVersion::from_env()).as_str()),
+            "the store generation a replay repeats"
+        );
+        assert_eq!(lines.next(), None, "outside an install, no command options");
     }
 
     /// A project linked before `.cmd` shims named their targets from

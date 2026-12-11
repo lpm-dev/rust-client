@@ -8,6 +8,8 @@ mod runtime;
 mod sequential;
 mod single;
 pub(crate) use single::run_with_reserved_stdout;
+mod sync_injected;
+pub(crate) use sync_injected::refresh_left_by_installs;
 mod task;
 mod workspace;
 
@@ -67,6 +69,10 @@ pub fn try_run_multi_sync(
     if !no_cache && crate::commands::remote_cache::remote_cache_requested(plan.config.as_ref()) {
         return Ok(None);
     }
+    // Refreshing injected copies installs, which runs async.
+    if sync_injected::may_follow(project_dir, &plan.task_names()) {
+        return Ok(None);
+    }
     // Authorize the project folder before probing project-local `node_modules/.bin/node`.
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
@@ -86,7 +92,8 @@ pub fn try_run_multi_sync(
         &bin_hint,
         None,
         &plan,
-    )?;
+    )
+    .finish()?;
     Ok(Some(()))
 }
 
@@ -102,6 +109,7 @@ pub async fn run_multi(
     no_cache: bool,
     json_output: bool,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    client: &lpm_registry::RegistryClient,
 ) -> Result<(), LpmError> {
     if scripts.is_empty() {
         return list_scripts(project_dir, json_output);
@@ -110,7 +118,7 @@ pub async fn run_multi(
     reject_direct_hidden_scripts(scripts)?;
 
     let plan = prepare_single_package_task_plan(project_dir, scripts)?;
-    run_single_package_plan_sync(
+    let run = run_single_package_plan_sync(
         project_dir,
         scripts,
         extra_args,
@@ -123,7 +131,41 @@ pub async fn run_multi(
         &bin_hint,
         session,
         &plan,
-    )
+    );
+    match sync_injected::refresh_after(project_dir, &run.succeeded, client, json_output).await {
+        Ok(injected_copies) => run.finish_with(&injected_copies),
+        // The failed refresh is the command's one outcome.
+        Err(refresh_error) if run.result.is_ok() => Err(refresh_error),
+        Err(refresh_error) => {
+            crate::cli::render_lpm_error(&refresh_error);
+            run.finish()
+        }
+    }
+}
+
+/// What a run of a project's task plan did: the tasks that succeeded, the
+/// run's outcome, and with `--json` its report, which the caller prints
+/// once nothing after the run can fail the command.
+struct PlanRun {
+    succeeded: Vec<String>,
+    result: Result<(), LpmError>,
+    json_report: Option<(format::TaskRunReport, std::time::Duration)>,
+}
+
+impl PlanRun {
+    /// The run's outcome, its JSON report printed.
+    fn finish(self) -> Result<(), LpmError> {
+        self.finish_with(&sync_injected::RefreshReport::default())
+    }
+
+    /// [`Self::finish`], the report holding the copies a refresh after the
+    /// run refreshed and left.
+    fn finish_with(self, injected_copies: &sync_injected::RefreshReport) -> Result<(), LpmError> {
+        if let Some((report, elapsed)) = &self.json_report {
+            report.print_json_summary(*elapsed, injected_copies);
+        }
+        self.result
+    }
 }
 
 /// Bare `lpm run`: the names `lpm run <name>` accepts. The terminal shows
@@ -176,7 +218,7 @@ fn run_single_package_plan_sync(
     bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     session: Option<Arc<lpm_auth::SessionManager>>,
     plan: &SinglePackageTaskPlan,
-) -> Result<(), LpmError> {
+) -> PlanRun {
     let tasks = plan.tasks();
     let levels = &plan.levels;
 
@@ -191,7 +233,7 @@ fn run_single_package_plan_sync(
             .is_some()
     });
     if total_tasks == 1 && scripts.len() == 1 && !json_output && !stream && !has_lpm_task_command {
-        return single::run_with_loaded_context(
+        let result = single::run_with_loaded_context(
             project_dir,
             &scripts[0],
             extra_args,
@@ -203,14 +245,25 @@ fn run_single_package_plan_sync(
             plan.config.as_ref(),
             plan.package.as_ref(),
         );
+        return PlanRun {
+            succeeded: if result.is_ok() {
+                vec![scripts[0].clone()]
+            } else {
+                Vec::new()
+            },
+            result,
+            json_report: None,
+        };
     }
 
-    let report = execute_single_package_task_plan(
+    let started = std::time::Instant::now();
+    let report = match execute_single_package_task_plan(
         project_dir,
         plan,
         extra_args,
         env_mode,
         TaskExecutionOptions {
+            defer_json_report: json_output,
             parallel,
             continue_on_error,
             stream,
@@ -219,11 +272,26 @@ fn run_single_package_plan_sync(
         },
         bin_hint,
         session,
-    )?;
-    if total_tasks == 1 && scripts.len() == 1 {
-        report.into_single_result()
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            return PlanRun {
+                succeeded: Vec::new(),
+                result: Err(error),
+                json_report: None,
+            };
+        }
+    };
+    let succeeded = report.succeeded_tasks();
+    let result = if total_tasks == 1 && scripts.len() == 1 {
+        report.single_outcome()
     } else {
-        report.into_result()
+        report.outcome()
+    };
+    PlanRun {
+        succeeded,
+        result,
+        json_report: json_output.then(|| (report, started.elapsed())),
     }
 }
 
@@ -235,6 +303,11 @@ struct SinglePackageTaskPlan {
 }
 
 impl SinglePackageTaskPlan {
+    /// Every task the plan runs.
+    fn task_names(&self) -> Vec<&str> {
+        self.levels.iter().flatten().map(String::as_str).collect()
+    }
+
     fn tasks(&self) -> &HashMap<String, lpm_runner::lpm_json::TaskConfig> {
         static EMPTY: std::sync::OnceLock<HashMap<String, lpm_runner::lpm_json::TaskConfig>> =
             std::sync::OnceLock::new();
@@ -342,6 +415,8 @@ fn prepare_single_package_task_plan_with_loaded(
 
 #[derive(Clone, Copy)]
 struct TaskExecutionOptions {
+    /// With `json_output`, leave the JSON report for the caller to print.
+    defer_json_report: bool,
     parallel: bool,
     continue_on_error: bool,
     stream: bool,
@@ -359,6 +434,7 @@ fn execute_single_package_task_plan(
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> Result<format::TaskRunReport, LpmError> {
     let TaskExecutionOptions {
+        defer_json_report,
         parallel,
         continue_on_error,
         stream,
@@ -380,6 +456,11 @@ fn execute_single_package_task_plan(
         None
     } else {
         cache::WorkspaceCacheContract::for_cached_project_run(project_dir, &mut no_cache)
+    };
+    let output_policy = if defer_json_report {
+        format::TaskOutputPolicy::standalone_unreported(json_output)
+    } else {
+        format::TaskOutputPolicy::standalone(json_output)
     };
     let report = if parallel || stream {
         let serial_levels;
@@ -407,7 +488,7 @@ fn execute_single_package_task_plan(
             no_cache,
             tasks,
             lpm_config,
-            format::TaskOutputPolicy::standalone(json_output),
+            output_policy,
             bin_hint,
             pkg_scripts,
             &initially_failed_tasks,
@@ -427,7 +508,7 @@ fn execute_single_package_task_plan(
             no_cache,
             tasks,
             lpm_config,
-            format::TaskOutputPolicy::standalone(json_output),
+            output_policy,
             bin_hint,
             pkg_scripts,
             &initially_failed_tasks,
@@ -481,6 +562,9 @@ pub fn try_run_external_shortcut_sync(
         };
         let scripts = std::slice::from_ref(command_name);
         let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)?;
+        if sync_injected::may_follow(project_dir, &plan.task_names()) {
+            return Ok(None);
+        }
         run_single_package_plan_sync(
             project_dir,
             scripts,
@@ -494,7 +578,8 @@ pub fn try_run_external_shortcut_sync(
             &bin_hint,
             None,
             &plan,
-        )?;
+        )
+        .finish()?;
         return Ok(Some(()));
     }
 
@@ -533,6 +618,7 @@ pub async fn run_external_shortcut(
     args: &[String],
     json_output: bool,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    client: &lpm_registry::RegistryClient,
 ) -> Result<(), LpmError> {
     let Some(command_name) = args.first() else {
         return Ok(());
@@ -552,6 +638,7 @@ pub async fn run_external_shortcut(
             false,
             json_output,
             session,
+            client,
         )
         .await;
     }

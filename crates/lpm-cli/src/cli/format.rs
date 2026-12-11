@@ -763,6 +763,12 @@ pub(crate) fn render_slim_clap_error(error: &clap::Error, help_hint: Option<&str
     }
 }
 
+/// Prints `error` as a failed command would, for a command that reports
+/// it and goes on.
+pub(crate) fn render_lpm_error(error: &lpm_common::LpmError) {
+    render_slim_error(error, None);
+}
+
 fn render_slim_error(error: &lpm_common::LpmError, usage_hint: Option<&str>) {
     for line in terminal_error_lines(error, usage_hint) {
         match line {
@@ -1222,6 +1228,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         }
         lpm_common::LpmError::Workspace(reason) => {
             diagnostic_lines("Workspace error", Some(reason), error)
+        }
+        lpm_common::LpmError::InjectedCopyRefresh(reason) => {
+            diagnostic_lines("Injected copy refresh failed", Some(reason), error)
         }
         lpm_common::LpmError::Global(reason) => {
             diagnostic_lines("Global package error", Some(reason), error)

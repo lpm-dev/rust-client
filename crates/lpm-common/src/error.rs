@@ -923,6 +923,13 @@ pub enum LpmError {
     )]
     Workspace(String),
 
+    /// A script `syncInjectedDepsAfterScripts` lists succeeded, but the
+    /// copies of its member another project installs couldn't be refreshed.
+    /// The message names the project and how to copy the member again.
+    #[error("injected copy refresh failed: {0}")]
+    #[diagnostic(code(lpm::injected_copy_refresh))]
+    InjectedCopyRefresh(String),
+
     /// A global package couldn't be installed, linked, updated or removed.
     #[error("global package error: {0}")]
     #[diagnostic(code(lpm::global))]
@@ -1736,6 +1743,7 @@ impl LpmError {
             LpmError::Plugin(_) => "plugin",
             LpmError::Engine(_) => "engine",
             LpmError::Workspace(_) => "workspace",
+            LpmError::InjectedCopyRefresh(_) => "injected_copy_refresh",
             LpmError::Global(_) => "global",
             LpmError::Patch(_) => "patch",
             LpmError::Dev(_) => "dev",
@@ -2174,6 +2182,7 @@ mod tests {
             LpmError::Plugin("x".into()),
             LpmError::Engine("x".into()),
             LpmError::Workspace("x".into()),
+            LpmError::InjectedCopyRefresh("x".into()),
             LpmError::CatalogEntryInvalidRecursiveDefinition {
                 dependency: "react".into(),
                 catalog: "default".into(),
@@ -2515,6 +2524,10 @@ mod tests {
         assert_eq!(LpmError::Plugin("x".into()).error_code(), "plugin");
         assert_eq!(LpmError::Engine("x".into()).error_code(), "engine");
         assert_eq!(LpmError::Workspace("x".into()).error_code(), "workspace");
+        assert_eq!(
+            LpmError::InjectedCopyRefresh("x".into()).error_code(),
+            "injected_copy_refresh"
+        );
         assert_eq!(
             LpmError::CatalogEntryInvalidRecursiveDefinition {
                 dependency: "react".into(),
