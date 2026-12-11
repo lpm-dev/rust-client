@@ -2666,9 +2666,6 @@ mod tests {
     /// from before automatic inheritance as automatic inheritance would
     /// have made it, this shows it as it is.
     pub(super) fn stored_dacl(path: &Path) -> String {
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-        };
         use windows_sys::Win32::Security::GetKernelObjectSecurity;
         use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
         let handle = open_as_itself(path, READ_CONTROL);
@@ -2695,11 +2692,22 @@ mod tests {
             )
         };
         assert_ne!(read, 0, "read the DACL of {}", path.display());
+        dacl_sddl(descriptor.as_mut_ptr().cast(), path)
+    }
+
+    /// The DACL of `descriptor`, `path`'s, as Windows writes it in SDDL.
+    fn dacl_sddl(
+        descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+        path: &Path,
+    ) -> String {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
         let mut text = ptr::null_mut();
-        // SAFETY: the buffer holds the self-relative descriptor just read.
+        // SAFETY: the descriptor is live for the synchronous conversion.
         let converted = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor.as_mut_ptr().cast(),
+                descriptor,
                 SDDL_REVISION_1,
                 DACL_SECURITY_INFORMATION,
                 &mut text,
@@ -2756,6 +2764,10 @@ mod tests {
             };
             assert_ne!(made, 0, "{sddl}");
             let _descriptor = LocalAllocGuard(descriptor);
+            // Windows writes some SIDs by name, the built-in administrator
+            // as `LA` for one, so what is stored is compared with how it
+            // writes this descriptor.
+            let expected = dacl_sddl(descriptor, path);
             let handle = open_as_itself(path, READ_CONTROL | WRITE_DAC);
             // SAFETY: the handle is open for WRITE_DAC and the descriptor is
             // live; it asks for no automatic inheritance, so it is stored as it is.
@@ -2763,7 +2775,7 @@ mod tests {
                 SetKernelObjectSecurity(handle.as_raw(), DACL_SECURITY_INFORMATION, descriptor)
             };
             assert_ne!(written, 0, "store the DACL of {}", path.display());
-            assert_eq!(stored_dacl(path), sddl, "{}", path.display());
+            assert_eq!(stored_dacl(path), expected, "{}", path.display());
         }
     }
 
