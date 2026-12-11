@@ -3586,8 +3586,8 @@ fn member_bins_are_ready_until_a_member_builds_a_script_its_shims_left_out() {
     assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 0);
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
-        "late/bin/cli.js\n",
-        "the script not built yet is recorded through the project's link"
+        "late/bin/cli.js\n\tlate\n",
+        "the script not built yet is recorded through the project's link, then the members"
     );
     assert!(workspace_member_bins_ready(&project));
 
@@ -3624,7 +3624,11 @@ fn a_member_whose_linked_folder_has_no_manifest_yet_is_ready_once_it_has_one() {
 
     assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 0);
     assert!(workspace_member_bins_ready(&project));
-    assert!(workspace_member_bins_left_out(&project));
+    assert!(
+        node_modules
+            .join(".lpm/.workspace-member-bins-unbuilt")
+            .exists()
+    );
 
     std::fs::write(
         dist.join("package.json"),
@@ -3643,7 +3647,11 @@ fn a_member_whose_linked_folder_has_no_manifest_yet_is_ready_once_it_has_one() {
         "the built folder's manifest calls for linking again"
     );
     assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
-    assert!(!workspace_member_bins_left_out(&project));
+    assert!(
+        !node_modules
+            .join(".lpm/.workspace-member-bins-unbuilt")
+            .exists()
+    );
 }
 
 #[cfg(unix)]
@@ -3671,7 +3679,7 @@ fn a_member_bin_that_links_to_a_script_not_built_yet_waits_for_the_script() {
     assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 0);
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
-        "tool/bin/tool\n",
+        "tool/bin/tool\n\ttool\n",
         "a script two bins share is recorded once"
     );
     let recorded = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&record).unwrap());
@@ -3700,7 +3708,82 @@ fn member_bin_readiness_reads_no_record_through_a_linked_state_directory() {
     std::os::unix::fs::symlink(&elsewhere, project.join("node_modules/.lpm")).unwrap();
 
     assert!(workspace_member_bins_ready(&project));
-    assert!(!workspace_member_bins_left_out(&project));
+    assert_eq!(
+        relink_workspace_member_bins_from_record(&project, MissingBinTarget::Warn).unwrap(),
+        0,
+        "nothing is linked from a record read through a linked state directory"
+    );
+}
+
+#[test]
+fn a_projects_member_bins_are_linked_again_from_its_record_once_a_member_builds_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir_all(&node_modules).unwrap();
+    let mut members = Vec::new();
+    for (name, built) in [("@acme/built", true), ("late", false)] {
+        let folder = dir.path().join("packages").join(name.replace('/', "-"));
+        std::fs::create_dir_all(folder.join("bin")).unwrap();
+        let command = name.rsplit('/').next().unwrap();
+        std::fs::write(
+            folder.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0","bin":{{"{command}":"bin/cli.js"}}}}"#),
+        )
+        .unwrap();
+        if built {
+            write_executable_script(&folder.join("bin/cli.js"));
+        }
+        if name.starts_with('@') {
+            std::fs::create_dir_all(node_modules.join("@acme")).unwrap();
+        }
+        crate::link_workspace_member(&node_modules, name, &folder).unwrap();
+        members.push((name, folder));
+    }
+    let sources: Vec<WorkspaceMemberBinSource<'_>> = members
+        .iter()
+        .map(|(name, folder)| WorkspaceMemberBinSource {
+            link_name: name,
+            folder,
+        })
+        .collect();
+    let shim = |command: &str| {
+        let name = if cfg!(windows) {
+            format!("{command}.cmd")
+        } else {
+            command.to_string()
+        };
+        node_modules
+            .join(".bin")
+            .join(name)
+            .symlink_metadata()
+            .is_ok()
+    };
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
+    assert_eq!(
+        relink_workspace_member_bins_from_record(&project, MissingBinTarget::Warn).unwrap(),
+        0,
+        "nothing to do while the left-out script isn't built"
+    );
+
+    write_executable_script(&members[1].1.join("bin/cli.js"));
+
+    assert_eq!(
+        relink_workspace_member_bins_from_record(&project, MissingBinTarget::Warn).unwrap(),
+        2
+    );
+    assert!(shim("late"), "the bin built since is shimmed");
+    assert!(shim("built"), "the member shims already there stay");
+    assert!(workspace_member_bins_ready(&project));
+}
+
+fn write_executable_script(path: &Path) {
+    std::fs::write(path, "#!/usr/bin/env node\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 #[test]

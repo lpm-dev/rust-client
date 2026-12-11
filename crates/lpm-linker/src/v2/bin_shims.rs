@@ -392,8 +392,11 @@ const WORKSPACE_MEMBER_BINS_RECORD: &str = ".workspace-member-bins";
 /// The record, beside [`WORKSPACE_MEMBER_BINS_RECORD`], of the member bins
 /// left out because the member hadn't built their scripts yet: one script
 /// per line, as a path from `node_modules` through the project's link to the
-/// member. Present only while there are some, so a project without any pays
-/// one failed open to check (see [`workspace_member_bins_ready`]).
+/// member, then each member the project links, by that link, after a tab,
+/// so their shims can be linked again from the record alone
+/// ([`relink_workspace_member_bins_from_record`]). Present only while some
+/// bin is left out, so a project without any pays one failed open to check
+/// (see [`workspace_member_bins_ready`]).
 const UNBUILT_MEMBER_BINS_RECORD: &str = ".workspace-member-bins-unbuilt";
 
 /// Whether the member bins a project's last linking left out because their
@@ -426,15 +429,45 @@ pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
         })
 }
 
-/// Whether a project's last linking left a member bin out because its
-/// script wasn't built yet.
-pub fn workspace_member_bins_left_out(project_dir: &Path) -> bool {
+/// Links a project's member bins again from its record of those left out,
+/// when a member has built one since ([`workspace_member_bins_ready`]): for
+/// an install that left the project as it was, such as a recursive
+/// install's root, whose shims wait for the scripted members it links, when
+/// nothing else about it changed. The members are those the record names,
+/// each read through the project's link. Returns the member shims in place;
+/// `0` when there is nothing to do.
+pub fn relink_workspace_member_bins_from_record(
+    project_dir: &Path,
+    missing: MissingBinTarget,
+) -> Result<usize, LpmError> {
+    if workspace_member_bins_ready(project_dir) {
+        return Ok(0);
+    }
     let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + 48);
     path.push(project_dir);
     path.push("node_modules");
     path.push(".lpm");
     path.push(UNBUILT_MEMBER_BINS_RECORD);
-    read_unbuilt_member_bins_record(&mut path).is_some()
+    let Some(content) = read_unbuilt_member_bins_record(&mut path) else {
+        return Ok(0);
+    };
+    path.pop();
+    path.pop();
+    let node_modules = path;
+    let members: Vec<(&str, PathBuf)> = content
+        .lines()
+        .filter_map(|line| line.strip_prefix('\t'))
+        .filter(|link_name| crate::validation::is_safe_node_modules_entry_name(link_name))
+        .filter_map(|link_name| {
+            let folder = node_modules.join(link_name).canonicalize().ok()?;
+            Some((link_name, folder))
+        })
+        .collect();
+    let sources: Vec<WorkspaceMemberBinSource<'_>> = members
+        .iter()
+        .map(|(link_name, folder)| WorkspaceMemberBinSource { link_name, folder })
+        .collect();
+    link_workspace_member_bins_with(project_dir, &sources, missing)
 }
 
 /// The record at `path`, read without following a link or blocking on a
@@ -485,11 +518,12 @@ fn recorded_script_path(link_name: &str, bin_rel_path: &str) -> Option<String> {
     is_recorded_script_path(&script).then_some(script)
 }
 
-/// Whether `line` is a script path the record could hold: relative, and
-/// never leaving `node_modules`.
+/// Whether `line` is a script path the record could hold: relative, never
+/// leaving `node_modules`, and no member line.
 fn is_recorded_script_path(line: &str) -> bool {
     let path = Path::new(line);
     !line.is_empty()
+        && !line.contains(['\t', '\n'])
         && path.is_relative()
         && path
             .components()
@@ -550,7 +584,8 @@ pub fn link_workspace_member_bins_with(
             &mut unbuilt,
         );
     }
-    write_member_shims(&project_node_modules, desired, &unbuilt)
+    let linked: Vec<&str> = members.iter().map(|member| member.link_name).collect();
+    write_member_shims(&project_node_modules, desired, &unbuilt, &linked)
 }
 
 /// The member shims a project's linked workspace members call for, kept
@@ -633,23 +668,30 @@ impl WorkspaceMemberBinPlan {
             desired.extend(member.shims.iter().flatten().cloned());
             unbuilt.extend(member.unbuilt.iter().cloned());
         }
-        write_member_shims(&project_node_modules, desired, &unbuilt)
+        let linked: Vec<&str> = self
+            .members
+            .iter()
+            .map(|member| member.link_name.as_str())
+            .collect();
+        write_member_shims(&project_node_modules, desired, &unbuilt, &linked)
     }
 }
 
 /// Put `desired` in `project_node_modules/.bin`, one shim per command, and
 /// remove the shims an earlier pass recorded that it no longer holds.
-/// Records the `unbuilt` scripts of the bins left out for now.
+/// Records the `unbuilt` scripts of the bins left out for now, with the
+/// members the project links (`linked`).
 fn write_member_shims(
     project_node_modules: &Path,
     desired: Vec<MemberShimCandidate>,
     unbuilt: &[String],
+    linked: &[&str],
 ) -> Result<usize, LpmError> {
     let bin_dir = project_node_modules.join(".bin");
     let state_dir = project_node_modules.join(".lpm");
     let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
     let state_dir_is_real = is_real_dir(&state_dir)?;
-    record_unbuilt_member_bins(&state_dir, state_dir_is_real, unbuilt)?;
+    record_unbuilt_member_bins(&state_dir, state_dir_is_real, unbuilt, linked)?;
     let previous = if state_dir_is_real {
         read_member_bins_record(&record_path)
     } else {
@@ -721,6 +763,7 @@ fn record_unbuilt_member_bins(
     state_dir: &Path,
     state_dir_is_real: bool,
     unbuilt: &[String],
+    linked: &[&str],
 ) -> Result<(), LpmError> {
     let record_path = state_dir.join(UNBUILT_MEMBER_BINS_RECORD);
     if unbuilt.is_empty() {
@@ -733,9 +776,27 @@ fn record_unbuilt_member_bins(
     let mut scripts: Vec<&str> = unbuilt.iter().map(String::as_str).collect();
     scripts.sort_unstable();
     scripts.dedup();
-    let mut content = String::with_capacity(scripts.iter().map(|script| script.len() + 1).sum());
+    let mut members: Vec<&str> = linked
+        .iter()
+        .copied()
+        .filter(|link_name| !link_name.contains(['\t', '\n']))
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    let mut content = String::with_capacity(
+        scripts
+            .iter()
+            .chain(&members)
+            .map(|line| line.len() + 2)
+            .sum(),
+    );
     for script in scripts {
         content.push_str(script);
+        content.push('\n');
+    }
+    for link_name in members {
+        content.push('\t');
+        content.push_str(link_name);
         content.push('\n');
     }
     if state_dir_is_real

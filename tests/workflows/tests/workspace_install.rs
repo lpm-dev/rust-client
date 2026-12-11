@@ -11012,6 +11012,17 @@ async fn a_root_shims_the_bin_a_member_builds_in_an_install_the_root_is_up_to_da
     );
     let shim = member_bin_shim(&project, "", "tool-cli");
     assert!(shim.symlink_metadata().is_err());
+    let warm = install_with(&project, &mock, "", "v2", &["--recursive"]);
+    assert_install_succeeded(&warm, "again, with nothing built");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert!(
+        !said.contains("workspace member bin tool-cli"),
+        "an install that changes nothing links the root's members no more: {said}"
+    );
 
     // The tool installs again and builds its bin; nothing the root records
     // changed.

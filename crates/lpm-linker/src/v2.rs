@@ -76,7 +76,8 @@ mod bin_shims;
 pub use bin_shims::{
     LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinPlan,
     WorkspaceMemberBinSource, create_lifecycle_bin_links, link_workspace_member_bins,
-    link_workspace_member_bins_with, workspace_member_bins_left_out, workspace_member_bins_ready,
+    link_workspace_member_bins_with, relink_workspace_member_bins_from_record,
+    workspace_member_bins_ready,
 };
 mod compat_island;
 mod keymap;

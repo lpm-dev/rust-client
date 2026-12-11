@@ -2241,7 +2241,10 @@ impl DeferredMemberBins {
     /// members, `missing` deciding whether a bin not built yet is reported.
     /// A member is read again only when `reread` picks its folder (it has
     /// finished since), or, when reporting, if it lacked a script before.
-    /// The plan stays, so a later pass can add the bins built since.
+    /// The plan stays, so a later pass can add the bins built since. A
+    /// project whose install found it up to date linked nothing; its shims
+    /// go in again from its record of the bins it left out, once a member
+    /// has built one of them.
     pub(super) fn link(
         &self,
         missing: lpm_linker::v2::MissingBinTarget,
@@ -2251,10 +2254,13 @@ impl DeferredMemberBins {
             .plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(plan) = plan.as_mut() else {
-            return Ok(());
+        let linked = match plan.as_mut() {
+            Some(plan) => plan.link(missing, reread),
+            None => {
+                lpm_linker::v2::relink_workspace_member_bins_from_record(&self.project_dir, missing)
+            }
         };
-        plan.link(missing, reread).map(drop).map_err(|error| {
+        linked.map(drop).map_err(|error| {
             LpmError::Workspace(format!("failed to link workspace member bins: {error}"))
         })
     }
@@ -2446,19 +2452,6 @@ pub(super) async fn as_recursive_target<F: std::future::Future>(
 
 fn recursive_target() -> Option<RecursiveTarget> {
     RECURSIVE_TARGET.try_with(RecursiveTarget::clone).ok()
-}
-
-/// Whether this install leaves `project_dir`'s member bin shims to a later
-/// pass of the recursive install, which only an install that links the
-/// project's members prepares.
-pub(super) fn defers_member_bins(project_dir: &Path) -> bool {
-    RECURSIVE_TARGET
-        .try_with(|target| {
-            target.member_bins.as_ref().is_some_and(|deferred| {
-                lpm_workspace::is_same_directory(&deferred.project_dir, project_dir)
-            })
-        })
-        .unwrap_or(false)
 }
 
 /// Whether this install runs as a target of a recursive install.
