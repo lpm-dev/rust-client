@@ -1118,42 +1118,26 @@ async fn fetch_selected_package(
             .await
             .map_err(|_| LpmError::Internal("fetch overlap semaphore closed".into()))?;
         let queue_wait_ms = queue_start.elapsed().as_millis();
-        let fetched = if streaming_fetch {
-            fetch_and_store_streaming(
-                &client,
-                &route_table,
-                &store,
-                store_v2_handle.as_deref(),
-                &package,
-                queue_wait_ms,
-                artifact_selection,
-                &gate_stats,
-                permit,
-                &fetch_extract_limiter,
-                install_accounting,
-                streaming_lane.as_deref().map_or(
-                    V2StreamingEligibility::Disabled,
-                    V2StreamingEligibility::CriticalCandidate,
-                ),
-                None,
-            )
-            .await
-        } else {
-            fetch_and_store_legacy(
-                &client,
-                &route_table,
-                &store,
-                store_v2_handle.as_deref(),
-                &package,
-                queue_wait_ms,
-                artifact_selection,
-                &gate_stats,
-                permit,
-                &fetch_extract_limiter,
-                install_accounting,
-            )
-            .await
-        };
+        let fetched = fetch_and_store_registry(
+            streaming_fetch,
+            &client,
+            &route_table,
+            &store,
+            store_v2_handle.as_deref(),
+            &package,
+            queue_wait_ms,
+            artifact_selection,
+            &gate_stats,
+            permit,
+            &fetch_extract_limiter,
+            install_accounting,
+            streaming_lane.as_deref().map_or(
+                V2StreamingEligibility::Disabled,
+                V2StreamingEligibility::CriticalCandidate,
+            ),
+            None,
+        )
+        .await;
         let (computed_sri, timings, final_url, _) =
             fetched.map_err(|error| package_fetch_error(error, &package))?;
 

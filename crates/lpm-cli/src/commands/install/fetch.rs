@@ -193,6 +193,50 @@ pub(super) enum V2StreamingEligibility<'a> {
     CriticalCandidate(&'a V2StreamingLane),
 }
 
+/// How many of a target's fetch tasks may be alive at once: every download
+/// slot busy with one more task queued behind it, and every extraction slot
+/// busy, without a task per package waiting in memory.
+fn authoritative_fetch_task_limit(
+    download_concurrency: usize,
+    extract_permits: Option<usize>,
+) -> usize {
+    download_concurrency
+        .saturating_mul(2)
+        .saturating_add(extract_permits.unwrap_or(0))
+        .max(DEFAULT_V2_STREAMING_CONCURRENCY)
+}
+
+/// Where a streamed registry fetch puts its tarball's bytes.
+#[derive(Clone, Copy)]
+pub(super) enum StreamTarget<'a> {
+    /// The v1 store, the explicit rollback path.
+    V1,
+    /// The virtual store's objects, through a streaming candidate's lane.
+    Virtual {
+        store: &'a lpm_store::v2::Store,
+        lane: &'a V2StreamingLane,
+    },
+}
+
+/// Where a registry fetch streams its tarball (`fetch_and_store_streaming`),
+/// or `None` when it downloads it whole first (`fetch_and_store_legacy`):
+/// always into the v1 store, and into the virtual store only for a streaming
+/// candidate the store can take a stream for.
+fn stream_target<'a>(
+    store_v2: Option<&'a lpm_store::v2::Store>,
+    eligibility: V2StreamingEligibility<'a>,
+) -> Option<StreamTarget<'a>> {
+    match (store_v2, eligibility) {
+        (None, _) => Some(StreamTarget::V1),
+        (Some(store), V2StreamingEligibility::CriticalCandidate(lane))
+            if store.supports_streamed_object_ingest() =>
+        {
+            Some(StreamTarget::Virtual { store, lane })
+        }
+        (Some(_), _) => None,
+    }
+}
+
 const ENV_FETCH_EXTRACT_PERMITS: &str = "LPM_FETCH_EXTRACT_PERMITS";
 const ENV_EXPERIMENTAL_RESOLVER: &str = "LPM_EXPERIMENTAL_INSTALLER_SPIKE";
 const ENV_V2_STREAMING_EXTRACT_WEIGHT: &str = "LPM_V2_STREAMING_EXTRACT_WEIGHT";
@@ -270,15 +314,6 @@ pub(super) const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 24;
 /// to `DEFAULT_MAX_CONCURRENT_DOWNLOADS` AFTER emitting a stderr warning so
 /// users notice their override silently didn't apply. Unset → default,
 /// silently.
-/// How many of a target's fetch tasks may be alive at once: enough to keep
-/// every download slot busy while finished downloads wait to extract, without
-/// a task per package waiting in memory.
-fn authoritative_fetch_task_limit(download_concurrency: usize) -> usize {
-    download_concurrency
-        .saturating_mul(2)
-        .max(DEFAULT_V2_STREAMING_CONCURRENCY)
-}
-
 pub(super) fn max_concurrent_downloads() -> usize {
     let default_downloads = lpm_common::resources::default_max_concurrent_downloads(
         lpm_common::resources::effective_memory_limit_bytes(),
@@ -2566,7 +2601,12 @@ pub(super) async fn run_online_fetch_phase(
         // dispatches (pre-resolve) and real fetches (post-resolve) draw
         // from the same 24-permit pool.
         let semaphore = fetch_semaphore.clone();
-        let task_limit = authoritative_fetch_task_limit(download_concurrency);
+        let task_limit = authoritative_fetch_task_limit(
+            download_concurrency,
+            fetch_extract_limiter
+                .as_deref()
+                .map(|capacity| capacity.permits),
+        );
         // Reserved streaming candidates lead `to_download`, so they all start
         // in the first fill: no running task waits on a key that a task not
         // yet started holds.
@@ -2849,8 +2889,9 @@ pub(super) async fn run_online_fetch_phase(
                         &fetch_extract_limiter_c,
                     ))
                     .await
-                } else if streaming_fetch {
-                    Box::pin(fetch_and_store_streaming(
+                } else {
+                    fetch_and_store_registry(
+                        streaming_fetch,
                         &client,
                         &route_table_c,
                         &store_ref,
@@ -2868,22 +2909,7 @@ pub(super) async fn run_online_fetch_phase(
                             V2StreamingEligibility::Disabled
                         },
                         key_guard.take(),
-                    ))
-                    .await
-                } else {
-                    Box::pin(fetch_and_store_legacy(
-                        &client,
-                        &route_table_c,
-                        &store_ref,
-                        store_v2_arg,
-                        &p,
-                        queue_wait_ms,
-                        ArtifactSelection::from_used_lockfile(used_lockfile),
-                        &gate_stats_c,
-                        permit,
-                        &fetch_extract_limiter_c,
-                        install_accounting,
-                    ))
+                    )
                     .await
                 };
                 let (computed_sri, task_timings, final_url, fresh_object) =
@@ -3159,12 +3185,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_targets_fetch_tasks_keep_two_per_download_slot_and_admit_every_reserved_stream() {
-        assert_eq!(authoritative_fetch_task_limit(24), 48);
-        assert_eq!(authoritative_fetch_task_limit(48), 96);
+    fn a_targets_fetch_tasks_cover_every_download_and_extraction_slot_and_each_reserved_stream() {
+        assert_eq!(authoritative_fetch_task_limit(24, Some(4)), 52);
+        assert_eq!(authoritative_fetch_task_limit(48, None), 96);
+        assert_eq!(
+            authoritative_fetch_task_limit(1, Some(4)),
+            6,
+            "one download slot still leaves every extraction slot a task"
+        );
         for downloads in 1..=4 {
-            assert!(authoritative_fetch_task_limit(downloads) >= DEFAULT_V2_STREAMING_CONCURRENCY);
+            assert!(
+                authoritative_fetch_task_limit(downloads, None) >= DEFAULT_V2_STREAMING_CONCURRENCY
+            );
         }
+    }
+
+    #[test]
+    fn only_v1_fetches_and_ingestible_virtual_store_candidates_stream() {
+        let root = tempfile::tempdir().unwrap();
+        let store_v2 = lpm_store::v2::Store::at(root.path().join("v2"));
+        assert!(
+            store_v2.supports_streamed_object_ingest(),
+            "a plain virtual store takes streams"
+        );
+        let lane = V2StreamingLane::default();
+
+        assert!(matches!(
+            stream_target(None, V2StreamingEligibility::Disabled),
+            Some(StreamTarget::V1)
+        ));
+        assert!(stream_target(Some(&store_v2), V2StreamingEligibility::Disabled).is_none());
+        assert!(matches!(
+            stream_target(
+                Some(&store_v2),
+                V2StreamingEligibility::CriticalCandidate(&lane)
+            ),
+            Some(StreamTarget::Virtual { store, lane: picked })
+                if std::ptr::eq(store, &store_v2) && std::ptr::eq(picked, &lane)
+        ));
     }
 
     #[test]
@@ -6347,27 +6405,22 @@ async fn extract_v2_registry_response(
     Ok((computed_sri, timings, object))
 }
 
-/// Streaming fetch path. V1 can consume a buffered response body; one bounded
-/// V2 critical candidate flows directly from reqwest into the object extractor
-/// through `StreamReader` + `SyncIoBridge`. Other V2 fetches use the file spool.
-///
-/// Download, decode, extraction, and hashing overlap in this path. Timings
-/// expose the whole pipeline and response-body consumption wall times without
-/// adding either overlapping measurement to the per-task stage sum.
-#[allow(clippy::too_many_arguments)] // design-level: install-fetch orchestration takes the full surface
+/// Fetches a registry package along the path that suits it: streamed when
+/// [`stream_target`] finds a target, downloaded whole otherwise. Each path is
+/// boxed, so a task that is still waiting for its turn to fetch doesn't
+/// carry a fetch's whole state. `key_guard` is held until the fetch is done.
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "trace",
     name = "tarball_fetch",
     skip_all
 )]
-pub(super) async fn fetch_and_store_streaming(
+pub(super) async fn fetch_and_store_registry(
+    streaming_fetch: bool,
     client: &Arc<RegistryClient>,
     route_table: &RouteTable,
     store: &PackageStore,
-    // — when `Some`, the selected store version is v2.
-    // Bytes flow into `objects/<sri>/` instead of v1's
-    // `<name>@<version>/`. None means the explicit v1 rollback path.
     store_v2: Option<&lpm_store::v2::Store>,
     p: &InstallPackage,
     queue_wait_ms: u128,
@@ -6387,31 +6440,71 @@ pub(super) async fn fetch_and_store_streaming(
     ),
     LpmError,
 > {
-    let v2_streaming_lane = match (store_v2, v2_streaming_eligibility) {
-        (Some(store_v2), V2StreamingEligibility::CriticalCandidate(lane))
-            if store_v2.supports_streamed_object_ingest() =>
-        {
-            Some(lane)
-        }
-        (Some(store_v2), _) => {
-            return Box::pin(fetch_and_store_legacy(
-                client,
-                route_table,
-                store,
-                Some(store_v2),
-                p,
-                queue_wait_ms,
-                artifact_selection,
-                gate_stats,
-                permit,
-                fetch_extract_limiter,
-                install_accounting,
-            ))
-            .await;
-        }
-        (None, _) => None,
-    };
+    if streaming_fetch && let Some(target) = stream_target(store_v2, v2_streaming_eligibility) {
+        return Box::pin(fetch_and_store_streaming(
+            client,
+            route_table,
+            store,
+            target,
+            p,
+            queue_wait_ms,
+            artifact_selection,
+            gate_stats,
+            permit,
+            fetch_extract_limiter,
+            install_accounting,
+            key_guard,
+        ))
+        .await;
+    }
+    let fetched = Box::pin(fetch_and_store_legacy(
+        client,
+        route_table,
+        store,
+        store_v2,
+        p,
+        queue_wait_ms,
+        artifact_selection,
+        gate_stats,
+        permit,
+        fetch_extract_limiter,
+        install_accounting,
+    ))
+    .await;
+    drop(key_guard);
+    fetched
+}
 
+/// Streaming fetch path. V1 can consume a buffered response body; one bounded
+/// V2 critical candidate flows directly from reqwest into the object extractor
+/// through `StreamReader` + `SyncIoBridge`. Other V2 fetches use the file spool.
+///
+/// Download, decode, extraction, and hashing overlap in this path. Timings
+/// expose the whole pipeline and response-body consumption wall times without
+/// adding either overlapping measurement to the per-task stage sum.
+#[allow(clippy::too_many_arguments)] // design-level: install-fetch orchestration takes the full surface
+pub(super) async fn fetch_and_store_streaming(
+    client: &Arc<RegistryClient>,
+    route_table: &RouteTable,
+    store: &PackageStore,
+    target: StreamTarget<'_>,
+    p: &InstallPackage,
+    queue_wait_ms: u128,
+    artifact_selection: ArtifactSelection,
+    gate_stats: &Arc<GateStats>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    fetch_extract_limiter: &FetchExtractLimiter,
+    install_accounting: ManagedInstallAccounting,
+    key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<
+    (
+        String,
+        TaskTimings,
+        String,
+        Option<lpm_store::v2::ExtractedObject>,
+    ),
+    LpmError,
+> {
     use std::sync::atomic::Ordering;
 
     // URL resolution — times this into `url_lookup_ms` and
@@ -6546,9 +6639,11 @@ pub(super) async fn fetch_and_store_streaming(
         artifact_selection,
     };
 
-    if let Some(store_v2) = store_v2 {
-        let lane = v2_streaming_lane
-            .expect("V2 streamed-object ingest requires an explicit critical lane");
+    if let StreamTarget::Virtual {
+        store: store_v2,
+        lane,
+    } = target
+    {
         let Some(streaming_slot) = lane.try_claim() else {
             return spool_open_registry_response_and_store(
                 &request,
