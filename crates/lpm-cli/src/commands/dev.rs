@@ -2423,35 +2423,40 @@ pub async fn run(
     let script_stop_requested = Arc::new(AtomicBool::new(false));
     let script_stop_for_runner = Arc::clone(&script_stop_requested);
     let script_tunnel_shutdown_slot = Arc::clone(&single_tunnel_shutdown_slot);
-    let mut script_handle = tokio::task::spawn_blocking(move || {
-        lpm_runner::script::run_dev_script_with_envs_and_config(
-            &script_project_dir,
-            &script_args,
-            script_env_mode.as_deref(),
-            &script_env,
-            &script_runtime_hint,
-            script_config.as_deref(),
-            lpm_runner::script::DevScriptEndpointOptions {
-                requested_port: child_requested_port,
-                discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
-                stop_requested: script_stop_for_runner,
-                on_endpoint: Box::new(move |result| {
-                    let _ = endpoint_tx.send(result);
-                }),
-                on_shutdown_started: Some(Box::new(move || {
-                    let boundary = script_tunnel_shutdown_slot
-                        .lock()
-                        .map_err(|_| {
-                            LpmError::Tunnel(
-                                "single-service tunnel shutdown state is poisoned".into(),
-                            )
-                        })?
-                        .clone();
-                    boundary.map_or(Ok(()), |boundary| boundary.request_and_wait())
-                })),
-            },
-        )
-    });
+    let script_handle = lpm_common::own_thread::run_on_own_thread(
+        "lpm-dev-script",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            lpm_runner::script::run_dev_script_with_envs_and_config(
+                &script_project_dir,
+                &script_args,
+                script_env_mode.as_deref(),
+                &script_env,
+                &script_runtime_hint,
+                script_config.as_deref(),
+                lpm_runner::script::DevScriptEndpointOptions {
+                    requested_port: child_requested_port,
+                    discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
+                    stop_requested: script_stop_for_runner,
+                    on_endpoint: Box::new(move |result| {
+                        let _ = endpoint_tx.send(result);
+                    }),
+                    on_shutdown_started: Some(Box::new(move || {
+                        let boundary = script_tunnel_shutdown_slot
+                            .lock()
+                            .map_err(|_| {
+                                LpmError::Tunnel(
+                                    "single-service tunnel shutdown state is poisoned".into(),
+                                )
+                            })?
+                            .clone();
+                        boundary.map_or(Ok(()), |boundary| boundary.request_and_wait())
+                    })),
+                },
+            )
+        },
+    );
+    tokio::pin!(script_handle);
 
     let endpoint_result = tokio::select! {
         endpoint = endpoint_rx => endpoint.ok(),

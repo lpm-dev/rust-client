@@ -112,13 +112,7 @@ pub(super) fn run_async_main() -> Result<()> {
         SyncDispatch::ContinueAsync(cli) => *cli,
     };
 
-    // Standalone and recursive installs poll large futures on different threads.
-    // Debug frames are unoptimized and need 64 MiB; release frames are smaller
-    // so 32 MiB retains deep-workspace recursion headroom over the 16 MiB baseline.
-    #[cfg(debug_assertions)]
-    const ASYNC_STACK_BYTES: usize = 64 * 1024 * 1024;
-    #[cfg(not(debug_assertions))]
-    const ASYNC_STACK_BYTES: usize = 32 * 1024 * 1024;
+    const ASYNC_STACK_BYTES: usize = lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES;
 
     let cpus = lpm_common::resources::effective_cpu_count();
     let workers = runtime_worker_threads(

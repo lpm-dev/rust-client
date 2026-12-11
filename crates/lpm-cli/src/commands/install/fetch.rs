@@ -3185,6 +3185,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_streamed_speculative_extract_runs_while_the_blocking_pool_is_full() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let extracted = runtime.block_on(async {
+            // The pool's only thread waits for the extraction to finish.
+            let (holder_started_tx, holder_started_rx) = tokio::sync::oneshot::channel();
+            let (extracted_tx, extracted_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _ = holder_started_tx.send(());
+                extracted_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+            });
+            holder_started_rx.await.unwrap();
+            let key_guard = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+            let extracted = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run_speculative_blocking_extract(key_guard, None, move || {
+                    let _ = extracted_tx.send(());
+                    Ok::<_, LpmError>(5)
+                }),
+            )
+            .await;
+            assert!(holder.await.unwrap());
+            extracted
+        });
+        runtime.shutdown_background();
+        assert!(
+            matches!(extracted, Ok(Ok(5))),
+            "the streamed extraction waited for the full blocking pool"
+        );
+    }
+
+    #[test]
     fn a_targets_fetch_tasks_cover_every_download_and_extraction_slot_and_each_reserved_stream() {
         assert_eq!(authoritative_fetch_task_limit(24, Some(4)), 52);
         assert_eq!(authoritative_fetch_task_limit(48, None), 96);
@@ -5346,6 +5384,10 @@ fn speculative_file_needs_streaming(unpacked_size: Option<std::num::NonZeroU64>)
     unpacked_size.is_some_and(|size| size.get() >= SPECULATIVE_FILE_STREAMING_MIN_BYTES)
 }
 
+/// Runs a speculative extraction that reads its download as the bytes
+/// arrive. It waits on the network, so it gets a thread of its own: on the
+/// capped blocking pool, streams waiting for a thread would hold their
+/// responses open unread and stall the connection the reading ones share.
 async fn run_speculative_blocking_extract<T, F>(
     key_guard: tokio::sync::OwnedMutexGuard<()>,
     extract_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -5355,11 +5397,25 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, LpmError> + Send + 'static,
 {
-    run_blocking_extract(extract_permit, move || {
-        let _key_guard = key_guard;
-        extract()
-    })
-    .await
+    let span = tracing::trace_span!(target: "lpm_install_timeline", "file_extract");
+    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+    let worker_span = span.clone();
+    let result = lpm_common::own_thread::run_on_own_thread(
+        "lpm-stream-extract",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            let _entered = worker_span.enter();
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let _key_guard = key_guard;
+            let _extract_permit = extract_permit;
+            let result = extract();
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            result
+        },
+    )
+    .await;
+    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+    result.map_err(|error| LpmError::Internal(format!("file extraction task: {error}")))?
 }
 
 async fn run_blocking_extract<T, F>(

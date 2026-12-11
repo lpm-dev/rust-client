@@ -929,16 +929,18 @@ fn try_acquire(rw: &mut fd_lock::RwLock<std::fs::File>, mode: LockMode) -> Resul
 }
 
 thread_local! {
-    /// Set on a blocking-pool thread while an async lock wrapper waits there:
-    /// it reads `true` once the wrapper's caller has gone away.
+    /// Set on the thread an async lock wrapper waits on: it reads `true` once
+    /// the wrapper's caller has gone away.
     static LOCK_WAIT_ABANDONED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// A lock wait run on the blocking pool for an async wrapper, which stops
-/// once the wrapper's future is dropped. Without that, the wait polls on
-/// until the other holder lets go, and dropping the runtime waits for it.
-async fn acquire_on_blocking_pool<H: Send + 'static>(
+/// A lock wait for an async wrapper, run on a thread of its own: another
+/// process can hold the lock for as long as it likes, and waits held on the
+/// blocking pool could take every thread the holders in this process need to
+/// finish. The wait stops once the wrapper's future is dropped; without that
+/// it polls on until the other holder lets go.
+async fn acquire_on_own_thread<H: Send + 'static>(
     join_context: &'static str,
     acquire: impl FnOnce() -> Result<H, LpmError> + Send + 'static,
 ) -> Result<H, LpmError> {
@@ -957,7 +959,7 @@ async fn acquire_on_blocking_pool<H: Send + 'static>(
 
     let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _abandon_on_drop = AbandonOnDrop(std::sync::Arc::clone(&abandoned));
-    tokio::task::spawn_blocking(move || {
+    crate::own_thread::run_on_own_thread("lpm-lock-wait", None, move || {
         LOCK_WAIT_ABANDONED.with(|slot| *slot.borrow_mut() = Some(abandoned));
         let _scope = WaitScope;
         acquire()
@@ -1382,8 +1384,8 @@ pub fn with_project_exclusive_lock<R>(
 }
 
 /// Async variant of [`with_shared_lock`]. The lock acquisition runs on
-/// a `tokio::task::spawn_blocking` worker so a contended lock doesn't
-/// block the tokio reactor. The acquired handle is held across `body`'s
+/// a thread of its own so a contended lock blocks neither the tokio reactor
+/// nor a blocking-pool thread. The acquired handle is held across `body`'s
 /// `.await` points and released when the future returns.
 ///
 /// `body` is taken as a future directly (typically an `async {}` block
@@ -1403,7 +1405,7 @@ pub async fn with_shared_lock_async<R>(
         return body.await;
     }
     let acquire_path = lock_path.clone();
-    let _h = acquire_on_blocking_pool("lock task join", move || {
+    let _h = acquire_on_own_thread("lock task join", move || {
         acquire_shared_with_hint(&acquire_path, default_wait_hint)
     })
     .await?;
@@ -1420,7 +1422,7 @@ pub async fn with_project_shared_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = acquire_on_blocking_pool("project lock task join", move || {
+    let _handle = acquire_on_own_thread("project lock task join", move || {
         acquire_shared_from_source(&source, default_wait_hint)
     })
     .await?;
@@ -1875,8 +1877,8 @@ fn try_acquire_exclusive_from_source(
 }
 
 /// Async variant of [`with_exclusive_lock`]. The lock acquisition runs on
-/// a `tokio::task::spawn_blocking` worker so a contended lock doesn't
-/// block the tokio reactor. The acquired handle is held across `body`'s
+/// a thread of its own so a contended lock blocks neither the tokio reactor
+/// nor a blocking-pool thread. The acquired handle is held across `body`'s
 /// `.await` points and released when the future returns.
 ///
 /// Mirrors [`with_shared_lock_async`]'s shape — `body` is a future taken
@@ -1893,7 +1895,7 @@ pub async fn with_exclusive_lock_async<R>(
     lock_path: PathBuf,
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
-    let _h = acquire_on_blocking_pool("lock task join", move || {
+    let _h = acquire_on_own_thread("lock task join", move || {
         acquire_exclusive_with_hint(&lock_path, default_wait_hint)
     })
     .await?;
@@ -1908,7 +1910,7 @@ pub async fn with_project_exclusive_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = acquire_on_blocking_pool("project lock task join", move || {
+    let _handle = acquire_on_own_thread("project lock task join", move || {
         acquire_exclusive_from_source(&source, default_wait_hint)
     })
     .await?;
@@ -1923,7 +1925,7 @@ pub async fn try_with_project_exclusive_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<Option<R>, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let handle = acquire_on_blocking_pool("project lock task join", move || {
+    let handle = acquire_on_own_thread("project lock task join", move || {
         try_acquire_exclusive_from_source(&source)
     })
     .await?;
@@ -2251,6 +2253,51 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn an_async_lock_wait_leaves_the_blocking_pool_to_the_work_that_lets_the_lock_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("store.lock");
+        // Another holder keeps the lock until the pool's only thread runs the
+        // task that tells it to let go.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let holder_path = lock_path.clone();
+        let holder = std::thread::spawn(move || {
+            with_exclusive_lock(&holder_path, || {
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(20));
+                Ok::<_, LpmError>(())
+            })
+        });
+        held_rx.recv().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (released, acquired) = runtime.block_on(async {
+            let waiter = tokio::spawn(with_shared_lock_async(lock_path.clone(), async {
+                Ok::<_, LpmError>(())
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let released = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || release_tx.send(()).is_ok()),
+            )
+            .await;
+            let acquired = tokio::time::timeout(std::time::Duration::from_secs(10), waiter).await;
+            (released, acquired)
+        });
+        runtime.shutdown_background();
+        holder.join().unwrap().unwrap();
+        assert!(
+            matches!(released, Ok(Ok(true))),
+            "the lock wait held the blocking pool's only thread"
+        );
+        assert!(matches!(acquired, Ok(Ok(Ok(())))), "{acquired:?}");
+    }
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         test_env_lock()

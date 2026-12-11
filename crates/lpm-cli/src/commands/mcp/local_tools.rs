@@ -513,27 +513,31 @@ async fn run(
         })
     };
     let worker_stop = Arc::clone(&stop);
-    let outcome = tokio::task::spawn_blocking(move || {
-        let mut timed_out = false;
-        let mut session = CaptureSession::default();
-        let output = session.capture_output_with_spawn_and_grace(
-            &mut command,
-            OUTPUT_LIMIT,
-            |_| {
-                if worker_stop.load(Ordering::Acquire) {
-                    return Some(STOP_SIGNAL);
-                }
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    return Some(STOP_SIGNAL);
-                }
-                None
-            },
-            spawn,
-            STOP_GRACE,
-        );
-        (output, timed_out)
-    })
+    let outcome = lpm_common::own_thread::run_on_own_thread(
+        "lpm-mcp-tool",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            let mut timed_out = false;
+            let mut session = CaptureSession::default();
+            let output = session.capture_output_with_spawn_and_grace(
+                &mut command,
+                OUTPUT_LIMIT,
+                |_| {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return Some(STOP_SIGNAL);
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        return Some(STOP_SIGNAL);
+                    }
+                    None
+                },
+                spawn,
+                STOP_GRACE,
+            );
+            (output, timed_out)
+        },
+    )
     .await;
     watcher.abort();
     // Read before the guard drops, since dropping it stops a command too.

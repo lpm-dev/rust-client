@@ -26,6 +26,7 @@ pub mod mounts;
 pub mod names;
 pub mod node_builtins;
 pub mod npmrc;
+pub mod own_thread;
 #[cfg(windows)]
 pub mod owner_only;
 pub mod package_instance;
