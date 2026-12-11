@@ -5898,6 +5898,82 @@ async fn an_optional_workspace_peer_with_mismatched_engines_is_left_out_of_a_con
 }
 
 #[tokio::test]
+async fn an_optional_workspace_peer_a_consumer_also_declares_optional_is_left_out_with_omit_optional()
+ {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        for (dir, args) in [("packages/app", &[][..]), ("", &["--recursive"][..])] {
+            let project = TempProject::empty(
+                r#"{
+  "name": "optional-peer-declared-optional",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+            );
+            write_members(
+                &project,
+                &[
+                    (
+                        "native",
+                        r#"{ "name": "@fixture/native", "version": "1.0.0", "engines": { "node": ">=999.0.0" } }"#,
+                        "module.exports = 'native';\n",
+                    ),
+                    (
+                        "lib",
+                        r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/native": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/native": { "optional": true } }
+}"#,
+                        "let native;\ntry { native = require('@fixture/native'); } catch (error) { native = 'none'; }\nmodule.exports = 'lib+' + native;\n",
+                    ),
+                    (
+                        "app",
+                        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" },
+  "optionalDependencies": { "@fixture/native": "workspace:*" }
+}"#,
+                        "",
+                    ),
+                ],
+            );
+            for step in ["cold", "warm", "frozen", "offline"] {
+                let mut command = lpm_with_registry(&project, &mock.url());
+                support::configure_fake_node(&mut command, &project, "20.0.0");
+                command
+                    .env("LPM_STORE_VERSION", store_version)
+                    .current_dir(project.path().join(dir))
+                    .arg("install")
+                    .args(INSTALL_FLAGS)
+                    .args(args)
+                    .args(["--omit", "optional"]);
+                match step {
+                    "frozen" => {
+                        command.arg("--frozen-lockfile");
+                    }
+                    "offline" => {
+                        command.arg("--offline");
+                    }
+                    _ => {}
+                }
+                let output = command.output().expect("run install");
+                let context = format!("{store_version}, {dir:?} {args:?}, {step} install");
+                assert_install_succeeded(&output, &context);
+                assert_eq!(
+                    node_require(&project, "packages/app", "@fixture/lib"),
+                    "lib+none",
+                    "{context}: the omitted optional peer isn't installed for the consumer",
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_offline_install_leaving_out_optional_dependencies_keeps_a_members_workspace_peer() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(
@@ -7416,7 +7492,7 @@ fn install_with(
 #[tokio::test]
 async fn an_own_workspace_peer_finds_its_own_registry_dependencies() {
     let mock = MockRegistry::start().await;
-    for store_version in ["v2", "v3"] {
+    for store_version in ["v1", "v2", "v3"] {
         for linker in ["hoisted", "isolated"] {
             for (dir, recursive) in [("packages/app", false), ("", true)] {
                 let project = own_peer_with_registry_dependencies(&mock).await;
