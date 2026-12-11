@@ -57,13 +57,52 @@ pub(super) async fn serve(
         recovering: Arc::new(AtomicBool::new(false)),
         shutdown,
     };
+    let (_, stdout) = rmcp::transport::stdio_pipes();
     let running = server
-        .serve(rmcp::transport::stdio_pipes())
+        .serve((stdin_on_own_thread()?, stdout))
         .await
         .map_err(startup_failure)?;
     running.waiting().await.map_err(service_task_failed)?;
     let _ = retired.await;
     Ok(())
+}
+
+const STDIN_READ_BYTES: usize = 64 * 1024;
+const STDIN_CHUNKS_IN_FLIGHT: usize = 4;
+
+/// Standard input, read on a thread of its own.
+///
+/// rmcp reads stdin on tokio's blocking pool unless both streams are Linux
+/// FIFOs, and editors that launch servers through Node pass sockets. A read
+/// waiting for the editor's next message holds its pool thread until the
+/// editor writes, so with the pool capped it can leave no thread to write the
+/// reply the editor is waiting for. The process doesn't wait for this thread
+/// at exit: it can sit in a read until the editor closes stdin.
+fn stdin_on_own_thread() -> std::io::Result<impl tokio::io::AsyncRead + Send + Unpin + 'static> {
+    let (chunks_tx, mut chunks_rx) = tokio::sync::mpsc::channel::<
+        std::io::Result<std::io::Cursor<Vec<u8>>>,
+    >(STDIN_CHUNKS_IN_FLIGHT);
+    std::thread::Builder::new()
+        .name("lpm-mcp-stdin".to_owned())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buffer = vec![0_u8; STDIN_READ_BYTES];
+            loop {
+                let chunk = match std::io::Read::read(&mut stdin, &mut buffer) {
+                    Ok(0) => return,
+                    Ok(read) => Ok(std::io::Cursor::new(buffer[..read].to_vec())),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => Err(error),
+                };
+                let failed = chunk.is_err();
+                if chunks_tx.blocking_send(chunk).is_err() || failed {
+                    return;
+                }
+            }
+        })?;
+    Ok(tokio_util::io::StreamReader::new(futures::stream::poll_fn(
+        move |cx| chunks_rx.poll_recv(cx),
+    )))
 }
 
 /// Why the stdio server couldn't start. A handshake the client got wrong is

@@ -348,9 +348,7 @@ async fn run_single_runner(
                 },
             )
             .await
-            .map_err(|error| {
-                LpmError::Internal(format!("{} runner task panicked: {error}", tool.label()))
-            })?
+            .map_err(|error| LpmError::Internal(format!("{} runner task: {error}", tool.label())))?
         }
         Err(error) => Err(error),
     };
@@ -1308,7 +1306,7 @@ async fn run_runner_member(
     .await
     .unwrap_or_else(|error| {
         ToolOutcome::failed(&LpmError::Internal(format!(
-            "workspace runner task panicked: {error}"
+            "workspace runner task: {error}"
         )))
     })
 }

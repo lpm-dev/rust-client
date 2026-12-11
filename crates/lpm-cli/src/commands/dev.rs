@@ -2462,7 +2462,7 @@ pub async fn run(
         endpoint = endpoint_rx => endpoint.ok(),
         script_result = &mut script_handle => {
             let script_result = script_result
-                .map_err(|error| LpmError::Internal(format!("dev script task panicked: {error}")))?;
+                .map_err(|error| LpmError::Internal(format!("dev script task: {error}")))?;
             if script_result.is_ok() {
                 print_startup_banner(&startup, project_dir);
             }
@@ -2627,7 +2627,7 @@ pub async fn run(
             tokio::select! {
                 script_join = &mut script_handle => {
                     let script_result = script_join.map_err(|error| {
-                        LpmError::Internal(format!("dev script task panicked: {error}"))
+                        LpmError::Internal(format!("dev script task: {error}"))
                     })?;
                     let (tunnel_result, tunnel_task_left) = shutdown_spawned_tunnel(
                         Some(active_tunnel_handle),
@@ -2646,15 +2646,15 @@ pub async fn run(
                     };
                     script_stop_requested.store(true, Ordering::Release);
                     let script_result = script_handle.await.map_err(|error| {
-                        LpmError::Internal(format!("dev script task panicked: {error}"))
+                        LpmError::Internal(format!("dev script task: {error}"))
                     })?;
                     (script_result, tunnel_result, TunnelTaskLeft(None))
                 }
             }
         } else {
-            let script_result = script_handle.await.map_err(|error| {
-                LpmError::Internal(format!("dev script task panicked: {error}"))
-            })?;
+            let script_result = script_handle
+                .await
+                .map_err(|error| LpmError::Internal(format!("dev script task: {error}")))?;
             (script_result, Ok(()), TunnelTaskLeft(None))
         };
     drop(frontends);

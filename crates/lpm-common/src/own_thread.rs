@@ -8,6 +8,7 @@
 //! is waiting on.
 
 use std::future::Future;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The stack each thread of lpm's tokio runtime gets, blocking-pool threads
 /// included, and so the stack for work moved off that pool. Installs poll
@@ -39,12 +40,55 @@ impl std::fmt::Display for OwnThreadError {
 
 impl std::error::Error for OwnThreadError {}
 
+static RUNNING_WORK: Mutex<usize> = Mutex::new(0);
+static RUNNING_WORK_FINISHED: Condvar = Condvar::new();
+
+/// Counts one piece of work as running for as long as it lives.
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        *running_work() += 1;
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = running_work();
+        *running -= 1;
+        if *running == 0 {
+            RUNNING_WORK_FINISHED.notify_all();
+        }
+    }
+}
+
+fn running_work() -> MutexGuard<'static, usize> {
+    RUNNING_WORK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Blocks until all work started by [`run_on_own_thread`] has finished,
+/// including work whose future was dropped.
+///
+/// Dropping a tokio runtime waits for its blocking-pool tasks in the same
+/// way. Call this after the runtime is gone, so work such as stopping a
+/// cancelled child process finishes before the process exits.
+pub fn wait_for_running_work() {
+    let mut running = running_work();
+    while *running > 0 {
+        running = RUNNING_WORK_FINISHED
+            .wait(running)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 /// Starts `work` at once on a new thread named `name`, with `stack_size`
 /// bytes of stack when given, and returns a future of its result.
 ///
 /// The thread enters the caller's tokio runtime, when there is one, so the
 /// work can use `Handle::current()` and block on async work. Dropping the
-/// future leaves the work running to completion.
+/// future leaves the work running to completion, and
+/// [`wait_for_running_work`] waits for it.
 pub fn run_on_own_thread<T, W>(
     name: &str,
     stack_size: Option<usize>,
@@ -60,7 +104,9 @@ where
     if let Some(stack_size) = stack_size {
         builder = builder.stack_size(stack_size);
     }
+    let running = Running::start();
     let spawned = builder.spawn(move || {
+        let _running = running;
         let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
             .map_err(|payload| panic_message(payload.as_ref()));
@@ -105,9 +151,12 @@ mod tests {
             .unwrap();
         let outcome = runtime.block_on(async {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
             let pool_holder = tokio::task::spawn_blocking(move || {
+                let _ = holding_tx.send(());
                 done_rx.recv_timeout(Duration::from_secs(10)).is_ok()
             });
+            holding_rx.await.unwrap();
             let work = run_on_own_thread("own-thread-test", None, move || {
                 let _ = done_tx.send(());
                 7
@@ -164,6 +213,25 @@ mod tests {
             .await
             .expect("the work stopped when its future was dropped")
             .unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn waiting_for_running_work_outlasts_work_whose_future_was_dropped() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        drop(run_on_own_thread("own-thread-test", None, {
+            let finished = Arc::clone(&finished);
+            move || {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                finished.store(true, Ordering::SeqCst);
+            }
+        }));
+        started_rx.recv().unwrap();
+
+        wait_for_running_work();
+
         assert!(finished.load(Ordering::SeqCst));
     }
 }

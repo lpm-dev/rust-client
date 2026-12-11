@@ -32,7 +32,7 @@ pub(in crate::commands) async fn run(
         },
     )
     .await
-    .unwrap_or_else(|error| runner_error(LpmError::Internal(format!("tool task failed: {error}"))))
+    .unwrap_or_else(|error| runner_error(LpmError::Internal(format!("tool task: {error}"))))
 }
 
 pub(in crate::commands) fn write_json(

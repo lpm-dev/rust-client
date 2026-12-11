@@ -405,23 +405,29 @@ where
     F: FnOnce(&crate::swift_manifest::ProcessCancellation) -> Result<T, LpmError> + Send + 'static,
 {
     let cancel = crate::swift_manifest::ProcessCancellation::new();
-    // Create `FinishOnDrop` BEFORE `spawn_blocking` and move it into the
-    // closure so even an unrun dropped closure signals completion.
+    // Create `FinishOnDrop` before starting the thread and move it into the
+    // closure, so a closure that never runs still signals completion. The
+    // Swift and Xcode resolves it runs can take minutes, so they get a
+    // thread of their own rather than a capped blocking-pool thread.
     let finish = FinishOnDrop(std::sync::Arc::clone(&cancel));
     let mut cancel_guard = CancelOnDrop {
         cancel: std::sync::Arc::clone(&cancel),
         armed: true,
     };
     let label = task_label.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        let _finish = finish;
-        if !cancel.try_start() {
-            return Err(LpmError::Internal(format!("{label} was cancelled")));
-        }
-        work(&cancel)
-    })
+    let result = lpm_common::own_thread::run_on_own_thread(
+        "lpm-swift",
+        Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+        move || {
+            let _finish = finish;
+            if !cancel.try_start() {
+                return Err(LpmError::Internal(format!("{label} was cancelled")));
+            }
+            work(&cancel)
+        },
+    )
     .await
-    .map_err(|error| LpmError::Internal(format!("{task_label} task failed: {error}")))?;
+    .map_err(|error| LpmError::Internal(format!("{task_label} task: {error}")))?;
     cancel_guard.armed = false;
     result
 }
@@ -1150,7 +1156,7 @@ exit 0
     }
 
     #[test]
-    fn dropping_queued_swift_resolve_does_not_block_when_blocking_pool_is_saturated() {
+    fn a_cancelable_swift_task_runs_and_drops_while_the_blocking_pool_is_saturated() {
         use std::sync::{Arc, Barrier};
         use std::time::Duration;
 
@@ -1159,7 +1165,6 @@ exit 0
             .max_blocking_threads(1)
             .build()
             .unwrap();
-
         let started = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         let s2 = Arc::clone(&started);
@@ -1170,26 +1175,35 @@ exit 0
         });
         started.wait();
 
-        let dir = tempfile::tempdir().unwrap();
-        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
-        let path = dir.path().to_path_buf();
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
         let dropper = std::thread::spawn(move || {
-            rt.block_on(async move {
-                let mut fut = Box::pin(run_swift_resolve_blocking(&path, false));
-                // Poll once so `spawn_blocking` queues the closure behind `blocker`.
-                let _ = tokio::time::timeout(Duration::from_millis(30), &mut fut).await;
-                drop(fut);
+            let ran = rt.block_on(async move {
+                let (running_tx, running_rx) = tokio::sync::oneshot::channel();
+                let mut task = Box::pin(run_cancelable_blocking("test task", move |cancel| {
+                    let _ = running_tx.send(());
+                    let _cancelled = cancel.wait_cancelled_for(Duration::from_secs(30));
+                    Ok(())
+                }));
+                let ran = tokio::select! {
+                    running = tokio::time::timeout(Duration::from_secs(5), running_rx) => {
+                        running.is_ok()
+                    }
+                    result = &mut task => panic!("the task ended before its worker ran: {result:?}"),
+                };
+                drop(task);
+                ran
             });
-            let _ = dropped_tx.send(());
+            let _ = outcome_tx.send(ran);
             drop(blocker);
         });
 
-        let finished_in_time = dropped_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let outcome = outcome_rx.recv_timeout(Duration::from_secs(10));
         release.wait();
         let _ = dropper.join();
-        assert!(
-            finished_in_time,
-            "dropping a queued swift resolve future must not deadlock when the blocking pool is saturated"
+        assert_eq!(
+            outcome,
+            Ok(true),
+            "a Swift task must run, and its future drop, without a blocking-pool thread"
         );
     }
 

@@ -129,7 +129,7 @@ pub use paths::{
     INSTALL_READY_MARKER, LpmRoot, OpenRealDir, ProjectLockDirectory, ProjectLockKind,
     SharedLockHandle, SingleFileExclusiveLockHandle, SingleFileSharedLockHandle,
     acquire_exclusive_lock, acquire_single_file_exclusive_lock,
-    acquire_single_file_exclusive_lock_from_file,
+    acquire_single_file_exclusive_lock_async, acquire_single_file_exclusive_lock_from_file,
     acquire_single_file_exclusive_lock_from_file_within, acquire_single_file_shared_lock,
     acquire_single_file_shared_lock_from_file, as_extended_path, check_install_path_budget,
     is_local_fs, open_lock_file_nofollow, parent_install_lock_environment, project_install_lock,

@@ -266,10 +266,10 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
     let mut rejection: Option<ResolveError> = None;
     let mut attempt = 0usize;
 
-    // Accumulate pubgrub wall-clock across split-retry passes. The
-    // `spawn_blocking` hosting `pubgrub::resolve()` is the innermost
-    // correct boundary; anything outside (queueing, Tokio task
-    // switching) is background noise that shouldn't be lumped in.
+    // Accumulate pubgrub wall-clock across split-retry passes. The thread
+    // hosting `pubgrub::resolve()` is the innermost correct boundary;
+    // anything outside (thread start, Tokio task switching) is background
+    // noise that shouldn't be lumped in.
     let mut pubgrub_ms_total: u128 = 0;
 
     let final_result = loop {
@@ -337,7 +337,7 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
             },
         )
         .await
-        .map_err(|e| ResolveError::Internal(format!("resolver task panicked: {e}")))?;
+        .map_err(|e| ResolveError::Internal(format!("resolver task: {e}")))?;
         // Accumulate this pass's pubgrub wall-clock. Split-retry
         // passes each add to the total, matching how `metadata_rpc_ms`
         // accumulates at the registry layer.

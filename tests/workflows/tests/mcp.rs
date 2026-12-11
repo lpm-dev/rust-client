@@ -1314,6 +1314,36 @@ async fn mcp_serve_stops_a_running_command_when_the_editor_disconnects() {
 }
 
 #[tokio::test]
+async fn mcp_serve_answers_with_a_single_blocking_thread() {
+    let project = TempProject::empty(r#"{"name":"mcp-serve","version":"1.0.0"}"#);
+    let registry = MockRegistry::start().await;
+    let mut command = lpm_spawnable_with_registry(&project, &registry.url());
+    // The read waiting for the next message must not take the only thread
+    // the reply needs.
+    command.env("LPM_MAX_BLOCKING_THREADS", "1");
+    let mut server = McpServer::spawn_command(command, false);
+
+    let initialized = server.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "workflow-test", "version": "1.0.0" },
+        }),
+    );
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let listed = server.request("tools/list", json!({}));
+
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "lpm");
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
 async fn mcp_serve_tells_a_listen_stream_opened_after_the_registry_tools_arrived() {
     let project = TempProject::empty(r#"{"name":"mcp-serve","version":"1.0.0"}"#);
     let registry = MockRegistry::start().await;

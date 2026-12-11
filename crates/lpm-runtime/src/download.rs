@@ -139,11 +139,7 @@ pub async fn install_node_with_report(
     }
 
     let lock_path = runtime_install_lock_path(&target_dir)?;
-    let _install_lock = tokio::task::spawn_blocking(move || {
-        lpm_common::acquire_single_file_exclusive_lock(lock_path)
-    })
-    .await
-    .map_err(|error| LpmError::Internal(format!("runtime install lock task failed: {error}")))??;
+    let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
     if runtime_is_complete(&target_dir, executable_relative_path) {
         return Ok(RuntimeInstallReport::already_installed(version));
     }
@@ -256,11 +252,7 @@ pub async fn install_bun_with_report(
     }
 
     let lock_path = runtime_install_lock_path(&target_dir)?;
-    let _install_lock = tokio::task::spawn_blocking(move || {
-        lpm_common::acquire_single_file_exclusive_lock(lock_path)
-    })
-    .await
-    .map_err(|error| LpmError::Internal(format!("runtime install lock task failed: {error}")))??;
+    let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
     if runtime_is_complete(&target_dir, executable_relative_path) {
         return Ok(RuntimeInstallReport::already_installed(version));
     }

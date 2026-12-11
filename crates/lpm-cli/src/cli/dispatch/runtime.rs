@@ -142,11 +142,20 @@ pub(super) fn run_async_main() -> Result<()> {
             let result = runtime.block_on(async_main(cli));
             finish_session_refreshes_at_exit();
             keep_state_ignored_at_exit();
+            shut_down(runtime);
             result
         })
         .expect("failed to spawn async main thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Drops the runtime, which waits for its blocking-pool tasks, then waits
+/// the same way for work moved off that pool onto threads of its own, such as
+/// a cancelled tool's child process still being stopped.
+fn shut_down(runtime: tokio::runtime::Runtime) {
+    drop(runtime);
+    lpm_common::own_thread::wait_for_running_work();
 }
 
 fn resolve_max_blocking_threads(env_override: Option<&str>) -> Option<usize> {
@@ -688,6 +697,42 @@ mod tests {
         assert_eq!(
             runtime_worker_threads(cli.command.as_ref(), false, 18, Some(project.path())),
             None
+        );
+    }
+
+    #[test]
+    fn shutting_down_waits_for_own_thread_work_whose_future_was_dropped() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        runtime.block_on({
+            let finished = Arc::clone(&finished);
+            async move {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                drop(lpm_common::own_thread::run_on_own_thread(
+                    "shutdown-test",
+                    None,
+                    move || {
+                        let _ = started_tx.send(());
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        finished.store(true, Ordering::SeqCst);
+                    },
+                ));
+                started_rx.await.unwrap();
+            }
+        });
+
+        super::shut_down(runtime);
+
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "the process would exit while a cancelled command was still being stopped"
         );
     }
 
