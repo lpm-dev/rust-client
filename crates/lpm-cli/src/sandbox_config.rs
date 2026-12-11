@@ -592,6 +592,8 @@ fn merge(project: RawSandboxKeys, global: RawSandboxKeys) -> (SandboxOptions, Re
         virtualize_self_process_group: false,
         #[cfg(target_os = "macos")]
         apple_developer_dir: None,
+        #[cfg(target_os = "macos")]
+        apple_build_tools: false,
     };
     (options, resolved)
 }

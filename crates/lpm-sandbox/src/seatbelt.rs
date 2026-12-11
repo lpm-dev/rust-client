@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 /// allow list, an explicit `file-write*` allow list, unrestricted
 /// network, process spawn, and the mach / sysctl primitives
 /// node-gyp needs.
+#[cfg(test)]
 pub(crate) fn render_profile(
     spec: &SandboxSpec,
     deny_outbound_network: bool,
@@ -37,6 +38,7 @@ pub(crate) fn render_profile(
     render_profile_with_isolation(spec, deny_outbound_network, false)
 }
 
+#[cfg(test)]
 pub(crate) fn render_profile_with_isolation(
     spec: &SandboxSpec,
     deny_outbound_network: bool,
@@ -45,25 +47,37 @@ pub(crate) fn render_profile_with_isolation(
     render_profile_with_toolchain(spec, deny_outbound_network, build_cache_isolation, None)
 }
 
+/// The Apple developer directory a profile grants, and how much of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AppleDeveloper<'a> {
+    pub(crate) dir: &'a Path,
+    /// For build tools: Xcode's whole bundle readable and its developer
+    /// directory runnable. Otherwise only its compilers run.
+    pub(crate) build_tools: bool,
+}
+
+const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
+
 pub(crate) fn render_profile_with_toolchain(
     spec: &SandboxSpec,
     deny_outbound_network: bool,
     build_cache_isolation: bool,
-    apple_developer_dir: Option<&Path>,
+    apple_developer: Option<AppleDeveloper<'_>>,
 ) -> Result<String, SandboxError> {
-    let developer_dir = apple_developer_dir
-        .map(|path| {
-            let path = canonicalize_or_passthrough(path, "apple_developer_dir")?;
-            if !path.ends_with("Contents/Developer")
-                && path != Path::new("/Library/Developer/CommandLineTools")
-            {
-                return Err(SandboxError::InvalidSpec {
-                    reason:
-                        "Apple developer directory must be an Xcode or CommandLineTools directory"
-                            .into(),
-                });
-            }
-            Ok(path)
+    let developer_dir = apple_developer
+        .map(|apple| {
+            let dir = if apple.dir == Path::new(COMMAND_LINE_TOOLS) {
+                Some(apple.dir.to_path_buf())
+            } else {
+                lpm_common::platform::macos_developer_dir(apple.dir)
+                    .filter(|dir| xcode_bundle(dir).is_some())
+            };
+            dir.map(|dir| (dir, apple.build_tools))
+                .ok_or_else(|| SandboxError::InvalidSpec {
+                    reason: "Apple developer directory must be an Xcode bundle's \
+                             Contents/Developer or the Command Line Tools"
+                        .into(),
+                })
         })
         .transpose()?;
     // Canonicalize base paths so Seatbelt rules match against the
@@ -139,6 +153,7 @@ pub(crate) fn render_profile_with_toolchain(
     let mut out = String::with_capacity(
         6144 + APP_CONTROL_REFUSAL.len()
             + CODE_LAUNCHING_SERVICE_REFUSAL.len()
+            + XCODE_SERVICE_REFUSAL.len()
             + BUNDLED_XPC_SERVICE_REFUSAL.len()
             + network_services
             + 128 * extras.len()
@@ -206,13 +221,22 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("  (subpath \"/sbin\")\n");
     out.push_str("  (subpath \"/System\")\n");
     out.push_str("  (subpath \"/Library/Developer/CommandLineTools\")\n");
-    if let Some(path) = &developer_dir {
-        let quoted = quoted_path(path, "apple_developer_dir")?;
-        push_subpath_rule(&mut out, &quoted);
-        if path.ends_with("Contents/Developer") {
-            let frameworks = path.parent().unwrap().join("SharedFrameworks");
-            let quoted = quoted_path(&frameworks, "Apple shared frameworks")?;
-            push_subpath_rule(&mut out, &quoted);
+    // The Command Line Tools are readable above. For build tools, `xcrun`
+    // asks Xcode's `xcodebuild` where a tool is, which loads frameworks and
+    // plug-ins from across the bundle; compilers alone need the developer
+    // directory and the frameworks it shares.
+    if let Some((path, build_tools)) = &developer_dir
+        && let Some(bundle) = xcode_bundle(path)
+    {
+        if *build_tools {
+            push_subpath_rule(&mut out, &quoted_path(bundle, "Xcode bundle")?);
+        } else {
+            push_subpath_rule(&mut out, &quoted_path(path, "apple_developer_dir")?);
+            let frameworks = bundle.join("Contents/SharedFrameworks");
+            push_subpath_rule(
+                &mut out,
+                &quoted_path(&frameworks, "Apple shared frameworks")?,
+            );
         }
     }
     out.push_str("  (subpath \"/Library/Preferences\")\n");
@@ -377,13 +401,20 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("  (literal \"/usr/bin/shortcuts\")\n");
     out.push_str("  (subpath \"/Applications\")\n");
     out.push_str(")\n");
-    if let Some(path) = &developer_dir {
-        let compilers = if path.ends_with("Contents/Developer") {
-            path.join("Toolchains")
-        } else {
-            path.join("usr/bin")
+    // `/usr/bin` forwards `cc`, `make`, `python3` and `git` to the selected
+    // developer directory. Xcode's sits under `/Applications`, refused above,
+    // so its compilers, or for build tools its whole developer directory,
+    // are allowed back. That isn't a boundary within the bundle: a script
+    // that can read Xcode can copy any of its programs into its own
+    // directory and run them there. XCODE_SERVICE_REFUSAL keeps those
+    // programs from acting outside the sandbox.
+    if let Some((path, build_tools)) = &developer_dir {
+        let tools = match (xcode_bundle(path).is_some(), *build_tools) {
+            (true, true) => path.clone(),
+            (true, false) => path.join("Toolchains"),
+            (false, _) => path.join("usr/bin"),
         };
-        let quoted = quoted_path(&compilers, "Apple compiler directory")?;
+        let quoted = quoted_path(&tools, "Apple developer tools directory")?;
         out.push_str("(allow process-exec (subpath ");
         out.push_str(&quoted);
         out.push_str("))\n");
@@ -421,6 +452,7 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("\")\n");
     out.push_str(")\n");
     out.push_str(CODE_LAUNCHING_SERVICE_REFUSAL);
+    out.push_str(XCODE_SERVICE_REFUSAL);
     if deny_outbound_network {
         out.push_str(NETWORK_SERVICE_REFUSAL);
     }
@@ -429,6 +461,20 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str(BUNDLED_XPC_SERVICE_REFUSAL);
 
     Ok(out)
+}
+
+/// The Xcode bundle a developer directory belongs to, when it is Xcode's
+/// `Contents/Developer` rather than the Command Line Tools.
+fn xcode_bundle(developer_dir: &Path) -> Option<&Path> {
+    developer_dir
+        .ends_with("Contents/Developer")
+        .then(|| developer_dir.parent().and_then(Path::parent))
+        .flatten()
+        .filter(|bundle| {
+            bundle
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        })
 }
 
 /// The Unix-socket connects a script may make when the network is allowed.
@@ -595,7 +641,9 @@ const CODE_LAUNCHING_SERVICE_REFUSAL: &str = concat!(
     "  (global-name \"com.apple.siriactionsd\")\n",
     "  (global-name \"com.apple.siriactionsd.xpc\")\n",
     // The installer daemons, which run a package's scripts and write its
-    // payload as root:
+    // payload as root, and the one that offers to install the Command Line
+    // Tools when a developer tool is missing:
+    "  (global-name \"com.apple.dt.CommandLineTools.installondemand\")\n",
     "  (global-name \"com.apple.installd\")\n",
     "  (global-name \"com.apple.installd.user\")\n",
     "  (global-name \"com.apple.package-script-service\")\n",
@@ -605,6 +653,34 @@ const CODE_LAUNCHING_SERVICE_REFUSAL: &str = concat!(
     "  (global-name \"com.apple.CoreDevice.CoreDeviceService\")\n",
     "  (global-name \"com.apple.CoreDevice.remotepairingd\")\n",
     "  (global-name \"com.apple.CoreSimulator.CoreSimulatorService\")\n",
+    ")\n"
+);
+
+/// Every posture refuses the daemons Xcode's own tools drive: testing,
+/// previews, device pairing, the Mac's Game Mode policy, asset and cryptex
+/// downloads, Rosetta updates, UI automation and the bridge to a running
+/// Xcode's agent tools. A script that can read Xcode
+/// can run those tools, or copies of them, with their entitlements, so these
+/// refusals, not the profile's exec rules, keep it from changing the system
+/// through them. Building needs none of them. Apple's system profile allows
+/// every process the automation-mode reader, which stays allowed.
+const XCODE_SERVICE_REFUSAL: &str = concat!(
+    "(deny mach-lookup\n",
+    "  (global-name \"com.apple.CoreSimulator.simdiskimaged\")\n",
+    "  (global-name \"com.apple.PairingManager\")\n",
+    "  (global-name \"com.apple.RosettaUpdateService\")\n",
+    "  (global-name \"com.apple.dt.RemotePairingDataVaultHelper\")\n",
+    "  (global-name \"com.apple.dt.automationmode\")\n",
+    "  (global-name \"com.apple.dt.automationmode.writer\")\n",
+    "  (global-name-prefix \"com.apple.dt.mcpbridge\")\n",
+    "  (global-name-prefix \"com.apple.dt.previewsd\")\n",
+    "  (global-name-prefix \"com.apple.dt.xctestd.\")\n",
+    "  (global-name-prefix \"com.apple.gamepolicyd\")\n",
+    "  (global-name-prefix \"com.apple.mobileasset\")\n",
+    "  (global-name \"com.apple.oahd\")\n",
+    "  (global-name \"com.apple.security.cryptex.xpc\")\n",
+    "  (global-name \"com.apple.security.cryptexd\")\n",
+    "  (global-name-prefix \"com.apple.testmanagerd\")\n",
     ")\n"
 );
 
@@ -1601,13 +1677,31 @@ fn scheme_quote_strict(s: &str, field: &str) -> Result<String, SandboxError> {
 /// Reports flow through the unified log. Users run
 /// `log show --last 5m --predicate 'senderImagePath CONTAINS "Sandbox"' | grep -w <pid>`
 /// to see what would-have-been-denied operations fired.
+#[cfg(test)]
 pub(crate) fn render_logonly_profile(
     spec: &SandboxSpec,
     deny_outbound_network: bool,
 ) -> Result<String, SandboxError> {
+    render_logonly_profile_with_toolchain(spec, deny_outbound_network, false, None)
+}
+
+/// The log-only profile, with the build-cache isolation and Apple developer
+/// directory the enforced profile would have, so diagnostic runs build as
+/// enforced ones do.
+pub(crate) fn render_logonly_profile_with_toolchain(
+    spec: &SandboxSpec,
+    deny_outbound_network: bool,
+    build_cache_isolation: bool,
+    apple_developer: Option<AppleDeveloper<'_>>,
+) -> Result<String, SandboxError> {
     // Build the Enforce profile body first — these are the rules
     // that should remain SILENT under LogOnly.
-    let enforce_body = render_profile(spec, deny_outbound_network)?;
+    let enforce_body = render_profile_with_toolchain(
+        spec,
+        deny_outbound_network,
+        build_cache_isolation,
+        apple_developer,
+    )?;
     // The enforce profile starts with `(version 1)\n(deny default)\n`.
     // Strip those two lines: LogOnly replaces `(deny default)` with
     // the permissive `(allow (with report) default)` fallback.
@@ -3298,9 +3392,21 @@ mod tests {
     /// Every rendered profile, by posture and strictness, for checks that
     /// hold in all of them.
     fn every_rendered_profile() -> Vec<(String, String)> {
-        let toolchain = Path::new("/Library/Developer/CommandLineTools");
-        let xcode = Path::new("/Applications/Selected Xcode.app/Contents/Developer");
-        let mut profiles = Vec::with_capacity(10);
+        let command_line_tools = AppleDeveloper {
+            dir: Path::new(COMMAND_LINE_TOOLS),
+            build_tools: true,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let xcode_dir = xcode_developer_dir(root.path());
+        let compilers = AppleDeveloper {
+            dir: &xcode_dir,
+            build_tools: false,
+        };
+        let build_tools = AppleDeveloper {
+            dir: &xcode_dir,
+            build_tools: true,
+        };
+        let mut profiles = Vec::with_capacity(16);
         for strict in [false, true] {
             for (label, p) in [
                 ("enforce", render_profile(&spec(), strict).unwrap()),
@@ -3309,14 +3415,30 @@ mod tests {
                     render_profile_with_isolation(&spec(), strict, true).unwrap(),
                 ),
                 (
-                    "Apple toolchain",
-                    render_profile_with_toolchain(&spec(), strict, false, Some(toolchain)).unwrap(),
+                    "Command Line Tools",
+                    render_profile_with_toolchain(&spec(), strict, false, Some(command_line_tools))
+                        .unwrap(),
                 ),
                 (
-                    "publish with Xcode",
-                    render_profile_with_toolchain(&spec(), strict, true, Some(xcode)).unwrap(),
+                    "Swift inspection with Xcode",
+                    render_profile_with_toolchain(&spec(), strict, true, Some(compilers)).unwrap(),
+                ),
+                (
+                    "lifecycle with Xcode",
+                    render_profile_with_toolchain(&spec(), strict, false, Some(build_tools))
+                        .unwrap(),
                 ),
                 ("log-only", render_logonly_profile(&spec(), strict).unwrap()),
+                (
+                    "log-only lifecycle with Xcode",
+                    render_logonly_profile_with_toolchain(
+                        &spec(),
+                        strict,
+                        false,
+                        Some(build_tools),
+                    )
+                    .unwrap(),
+                ),
             ] {
                 profiles.push((format!("{label} strict={strict}"), p));
             }
@@ -3600,41 +3722,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn selected_xcode_compilers_do_not_enable_unrelated_app_execution() {
-        let selected = Path::new("/Applications/Selected Xcode.app/Contents/Developer");
-        let profile = render_profile_with_toolchain(&spec(), true, true, Some(selected)).unwrap();
-        let exception = "(allow process-exec (subpath \"/Applications/Selected Xcode.app/Contents/Developer/Toolchains\"))";
-        assert!(profile.contains(exception));
-        assert!(profile.find("(deny process-exec").unwrap() < profile.find(exception).unwrap());
-        assert!(
-            profile.contains(
-                "(subpath \"/Applications/Selected Xcode.app/Contents/SharedFrameworks\")"
-            )
-        );
-        assert!(!profile.contains("(allow network"));
-        let writes = profile
-            .split("(allow file-write*\n")
+    /// Makes an Xcode-shaped bundle under `root` and returns its developer
+    /// directory, resolved.
+    fn xcode_developer_dir(root: &Path) -> PathBuf {
+        let developer = root.join("Selected Xcode.app/Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        developer.canonicalize().unwrap()
+    }
+
+    /// The rules in `profile`'s first block of `kind` rules.
+    fn rules_of<'a>(profile: &'a str, kind: &str) -> &'a str {
+        profile
+            .split(&format!("(allow {kind}\n"))
             .nth(1)
-            .unwrap()
-            .split("\n)\n")
-            .next()
-            .unwrap();
-        assert!(!writes.contains("/Applications"));
-        assert!(!profile.contains("(allow process-exec (subpath \"/Applications\"))"));
+            .and_then(|rest| rest.split("\n)\n").next())
+            .unwrap_or_else(|| panic!("no {kind} block: {profile}"))
+    }
+
+    fn exec_allows(profile: &str) -> Vec<&str> {
+        profile
+            .lines()
+            .filter(|line| line.starts_with("(allow process-exec"))
+            .collect()
+    }
+
+    #[test]
+    fn a_selected_xcodes_build_tools_read_its_bundle_and_run_from_its_developer_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let developer = xcode_developer_dir(root.path());
+        let bundle = developer.parent().unwrap().parent().unwrap();
+        let apple = AppleDeveloper {
+            dir: &developer,
+            build_tools: true,
+        };
+        for (label, profile) in [
+            (
+                "enforce",
+                render_profile_with_toolchain(&spec(), true, false, Some(apple)).unwrap(),
+            ),
+            (
+                "log-only",
+                render_logonly_profile_with_toolchain(&spec(), true, false, Some(apple)).unwrap(),
+            ),
+        ] {
+            let exception = format!("(allow process-exec (subpath \"{}\"))", developer.display());
+            assert_eq!(
+                exec_allows(&profile),
+                [exception.as_str()],
+                "{label}: {profile}"
+            );
+            assert!(
+                profile.find("(deny process-exec").unwrap() < profile.find(&exception).unwrap(),
+                "{label}: the developer directory must be allowed after /Applications is refused"
+            );
+            assert!(
+                rules_of(&profile, "file-read*")
+                    .contains(&format!("(subpath \"{}\")", bundle.display())),
+                "{label}: xcodebuild reads frameworks and plug-ins across the bundle: {profile}"
+            );
+            assert!(!rules_of(&profile, "file-write*").contains(&bundle.display().to_string()));
+            assert!(!profile.contains("(allow process-exec (subpath \"/Applications\"))"));
+        }
+    }
+
+    #[test]
+    fn swift_inspection_with_xcode_runs_only_its_compilers() {
+        let root = tempfile::tempdir().unwrap();
+        let developer = xcode_developer_dir(root.path());
+        let bundle = developer.parent().unwrap().parent().unwrap();
+        let apple = AppleDeveloper {
+            dir: &developer,
+            build_tools: false,
+        };
+        let profile = render_profile_with_toolchain(&spec(), true, true, Some(apple)).unwrap();
+        let toolchains = format!(
+            "(allow process-exec (subpath \"{}\"))",
+            developer.join("Toolchains").display()
+        );
+        assert_eq!(exec_allows(&profile), [toolchains.as_str()], "{profile}");
+        let reads = rules_of(&profile, "file-read*");
+        assert!(reads.contains(&format!("(subpath \"{}\")", developer.display())));
+        assert!(reads.contains(&format!(
+            "(subpath \"{}\")",
+            bundle.join("Contents/SharedFrameworks").display()
+        )));
+        assert!(
+            !reads.contains(&format!("(subpath \"{}\")", bundle.display())),
+            "Swift inspection reads only what the compilers need: {profile}"
+        );
+    }
+
+    #[test]
+    fn the_command_line_tools_add_only_their_compilers_directory() {
+        let apple = AppleDeveloper {
+            dir: Path::new(COMMAND_LINE_TOOLS),
+            build_tools: true,
+        };
+        let profile = render_profile_with_toolchain(&spec(), false, false, Some(apple)).unwrap();
+        assert_eq!(
+            exec_allows(&profile),
+            ["(allow process-exec (subpath \"/Library/Developer/CommandLineTools/usr/bin\"))"]
+        );
+        assert_eq!(
+            profile
+                .matches("(subpath \"/Library/Developer/CommandLineTools\")")
+                .count(),
+            1,
+            "{profile}"
+        );
     }
 
     #[test]
     fn toolchain_exception_rejects_arbitrary_application_directories() {
-        assert!(
-            render_profile_with_toolchain(
-                &spec(),
-                true,
-                true,
-                Some(Path::new("/Applications/Other.app"))
-            )
-            .is_err()
-        );
+        let root = tempfile::tempdir().unwrap();
+        let lookalike = root.path().join("tools/Contents/Developer");
+        std::fs::create_dir_all(&lookalike).unwrap();
+        for dir in [
+            Path::new("/Applications/Other.app"),
+            Path::new("/Contents/Developer"),
+            lookalike.as_path(),
+        ] {
+            let apple = AppleDeveloper {
+                dir,
+                build_tools: true,
+            };
+            assert!(
+                render_profile_with_toolchain(&spec(), true, true, Some(apple)).is_err(),
+                "{} granted",
+                dir.display()
+            );
+        }
     }
 
     #[test]

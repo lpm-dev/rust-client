@@ -213,6 +213,8 @@ fn validation_hash(
     for path in host_package_state_paths().iter().map(Path::new) {
         hash_path_metadata(path, &mut hasher)?;
     }
+    #[cfg(target_os = "macos")]
+    hash_developer_dir(environment, &mut hasher)?;
     for path in pkg_config_paths {
         hash_directory_entry_metadata(path, &mut hasher)?;
     }
@@ -242,6 +244,61 @@ fn validation_hash(
         hash_rustup_metadata(&home.join(".rustup"), &mut hasher)?;
     }
     Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
+}
+
+/// The developer directory toolchain probes run with: the environment's
+/// `DEVELOPER_DIR` when it names one, as `xcrun` takes it, else what
+/// `selected` reports, which is the system's selection outside tests.
+#[cfg(target_os = "macos")]
+pub(super) fn probe_developer_dir(
+    environment: &super::super::sandbox_env::ChildEnvironment,
+    selected: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    environment
+        .iter()
+        .find(|(key, _)| key.as_os_str() == "DEVELOPER_DIR")
+        .map(|(_, value)| Path::new(value))
+        .filter(|value| !value.as_os_str().is_empty())
+        .and_then(lpm_common::platform::macos_developer_dir)
+        .or_else(selected)
+}
+
+#[cfg(target_os = "macos")]
+fn hash_developer_dir(
+    environment: &super::super::sandbox_env::ChildEnvironment,
+    hasher: &mut Sha256,
+) -> std::io::Result<()> {
+    hasher.update(b"developer-dir-v1\0");
+    let developer = probe_developer_dir(
+        environment,
+        lpm_common::platform::macos_selected_developer_dir,
+    );
+    match developer {
+        Some(developer) => hash_developer_dir_identity(&developer, hasher),
+        None => {
+            hasher.update(b"none\x1e");
+            Ok(())
+        }
+    }
+}
+
+/// The developer directory's metadata and, for an Xcode bundle's, the
+/// bundle's and its `version.plist`'s, so replacing or updating Xcode at the
+/// same path ends a snapshot even though the selection link and the
+/// `/usr/bin` shims stay the same.
+#[cfg(target_os = "macos")]
+fn hash_developer_dir_identity(developer: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
+    hash_path_metadata(developer, hasher)?;
+    let bundle = developer.parent().and_then(Path::parent).filter(|bundle| {
+        bundle
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+    });
+    if let Some(bundle) = bundle {
+        hash_path_metadata(bundle, hasher)?;
+        hash_path_metadata(&bundle.join("Contents/version.plist"), hasher)?;
+    }
+    Ok(())
 }
 
 fn hash_directory_entry_metadata(root: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
@@ -433,6 +490,75 @@ fn is_sha256_fingerprint(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Probes use the environment's `DEVELOPER_DIR` when it names a developer
+    /// directory, else the selection; with neither there is none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn probes_use_the_approved_developer_directory_else_the_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let developer = temp.path().join("Xcode-beta.app/Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        let developer = developer.canonicalize().unwrap();
+        let selection = PathBuf::from("/Library/Developer/CommandLineTools");
+        let with = |value: Option<&Path>| {
+            value
+                .map(|value| {
+                    std::collections::HashMap::from([(
+                        "DEVELOPER_DIR".into(),
+                        value.as_os_str().to_owned(),
+                    )])
+                })
+                .unwrap_or_default()
+        };
+
+        assert_eq!(
+            probe_developer_dir(&with(Some(&temp.path().join("Xcode-beta.app"))), || None),
+            Some(developer)
+        );
+        assert_eq!(
+            probe_developer_dir(&with(Some(Path::new(""))), || Some(selection.clone())),
+            Some(selection.clone())
+        );
+        assert_eq!(
+            probe_developer_dir(&with(Some(&temp.path().join("missing.app"))), || {
+                Some(selection.clone())
+            }),
+            Some(selection)
+        );
+        assert_eq!(probe_developer_dir(&with(None), || None), None);
+    }
+
+    /// Replacing Xcode at the same path, or updating it in place, changes
+    /// what a snapshot validates, though the selection link and the
+    /// `/usr/bin` shims stay the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replacing_xcode_at_the_same_path_changes_the_developer_directory_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Xcode.app");
+        let developer = bundle.join("Contents/Developer");
+        let make_bundle = || {
+            std::fs::create_dir_all(&developer).unwrap();
+            std::fs::write(bundle.join("Contents/version.plist"), "27B52").unwrap();
+        };
+        let identity = || {
+            let mut hasher = Sha256::new();
+            hash_developer_dir_identity(&developer, &mut hasher).unwrap();
+            hasher.finalize()
+        };
+        make_bundle();
+        let installed = identity();
+        assert_eq!(identity(), installed, "the identity is stable");
+
+        std::fs::rename(&bundle, temp.path().join("Xcode-old.app")).unwrap();
+        make_bundle();
+        let replaced = identity();
+        assert_ne!(replaced, installed, "a bundle replaced at the same path");
+
+        std::fs::write(bundle.join("Contents/version.plist"), "27C11").unwrap();
+        assert_ne!(identity(), replaced, "a bundle updated in place");
+    }
 
     fn environment(
         temp: &tempfile::TempDir,

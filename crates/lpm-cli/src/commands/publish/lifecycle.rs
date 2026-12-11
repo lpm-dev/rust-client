@@ -57,6 +57,13 @@ impl LifecycleCommand {
     }
 }
 
+/// How a failed publish script can be run again. Before the upload, the
+/// whole command runs again. After it the version may already be published,
+/// so nothing is suggested and the run's own warning says what to check.
+fn retry_after_failure(after_upload: bool) -> Option<&'static str> {
+    (!after_upload).then_some("the command again")
+}
+
 impl PublishLifecycle {
     pub(crate) fn load_for_publish(
         project_dir: &Path,
@@ -159,7 +166,12 @@ impl PublishLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
-        self.run_scripts(project_dir, &self.before_pack, json_output)
+        self.run_scripts(
+            project_dir,
+            &self.before_pack,
+            json_output,
+            retry_after_failure(false),
+        )
     }
 
     pub(crate) fn run_after_pack(
@@ -167,7 +179,12 @@ impl PublishLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
-        self.run_scripts(project_dir, &self.after_pack, json_output)
+        self.run_scripts(
+            project_dir,
+            &self.after_pack,
+            json_output,
+            retry_after_failure(false),
+        )
     }
 
     pub(crate) fn run_after_publish(
@@ -175,7 +192,12 @@ impl PublishLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
-        self.run_scripts(project_dir, &self.after_publish, json_output)
+        self.run_scripts(
+            project_dir,
+            &self.after_publish,
+            json_output,
+            retry_after_failure(true),
+        )
     }
 
     fn run_scripts(
@@ -183,9 +205,10 @@ impl PublishLifecycle {
         project_dir: &Path,
         scripts: &[PublishLifecycleScript],
         json_output: bool,
+        retry: Option<&str>,
     ) -> Result<(), LpmError> {
         for script in scripts {
-            self.run_script(project_dir, script, json_output)?;
+            self.run_script(project_dir, script, json_output, retry)?;
         }
         Ok(())
     }
@@ -195,6 +218,7 @@ impl PublishLifecycle {
         project_dir: &Path,
         script: &PublishLifecycleScript,
         json_output: bool,
+        retry: Option<&str>,
     ) -> Result<(), LpmError> {
         let directory = publish_common::open_tarball_source_root(project_dir)?;
         if DirectoryIdentity::from_directory(&directory).map_err(LpmError::Io)?
@@ -218,6 +242,8 @@ impl PublishLifecycle {
             .map_err(LpmError::Io)?;
         let store_root = runtime.path().join("store");
         std::fs::create_dir(&store_root).map_err(LpmError::Io)?;
+        #[cfg(target_os = "macos")]
+        lpm_common::platform::macos_seed_xcrun_cache(runtime.path());
         let envs = self.envs_for(project_dir, runtime.path(), script);
         crate::commands::rebuild::execute_publish_lifecycle_script(
             &script.command,
@@ -230,6 +256,7 @@ impl PublishLifecycle {
             runtime.path(),
             runtime.path(),
             PUBLISH_LIFECYCLE_TIMEOUT,
+            retry,
         )
         .map_err(|error| {
             LpmError::Script(format!(
@@ -268,6 +295,7 @@ impl PublishLifecycle {
         envs.push(("TMPDIR".into(), runtime.to_owned()));
         envs.push(("TMP".into(), runtime.to_owned()));
         envs.push(("TEMP".into(), runtime.to_owned()));
+        envs.extend(crate::commands::rebuild::xcrun_cache_variable(runtime_dir));
         envs.push(("INIT_CWD".into(), project_dir.as_os_str().to_owned()));
         envs.push(("npm_lifecycle_event".into(), script.phase.into()));
         envs.push(("npm_lifecycle_script".into(), script.command.clone().into()));
@@ -491,5 +519,90 @@ mod manifest_before_scripts_tests {
             "\u{feff}{\"name\":\"a\",\"version\":\"1.0.0\",\"scripts\":{\"prepare\":\"tsc\"}}",
         );
         assert!(manifest.runs_scripts_before_pack && manifest.publishable);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod xcrun_cache_tests {
+    use super::{LifecycleCommand, PublishLifecycle};
+
+    #[test]
+    fn a_publish_scripts_xcrun_cache_is_in_its_own_runtime_directory() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"a","version":"1.0.0","scripts":{"prepack":"cc --version"}}"#,
+        )
+        .unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(project.path(), cap_std::ambient_authority())
+                .unwrap();
+        let lifecycle = PublishLifecycle::load_from_directory(
+            project.path(),
+            &directory,
+            true,
+            true,
+            LifecycleCommand::Release,
+        )
+        .unwrap()
+        .expect("a prepack script");
+        let runtime = tempfile::tempdir().unwrap();
+        let envs = lifecycle.envs_for(project.path(), runtime.path(), &lifecycle.before_pack[0]);
+        let caches: Vec<&std::ffi::OsStr> = envs
+            .iter()
+            .filter(|(name, _)| name == "xcrun_db")
+            .map(|(_, value)| value.as_os_str())
+            .collect();
+        assert_eq!(caches, [runtime.path().join("xcrun_db").as_os_str()]);
+    }
+
+    /// Publish scripts build with the system's developer directory: an
+    /// override in LPM's own environment doesn't reach them, since publish
+    /// has no `passEnv` approval to carry it.
+    #[test]
+    fn a_publish_script_gets_no_developer_directory_override() {
+        let _env = crate::test_env::ScopedEnv::set([(
+            "DEVELOPER_DIR",
+            "/Applications/Xcode-beta.app/Contents/Developer".into(),
+        )]);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"a","version":"1.0.0","scripts":{"prepack":"cc --version"}}"#,
+        )
+        .unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(project.path(), cap_std::ambient_authority())
+                .unwrap();
+        let lifecycle = PublishLifecycle::load_from_directory(
+            project.path(),
+            &directory,
+            true,
+            true,
+            LifecycleCommand::Release,
+        )
+        .unwrap()
+        .expect("a prepack script");
+        let runtime = tempfile::tempdir().unwrap();
+        let envs = lifecycle.envs_for(project.path(), runtime.path(), &lifecycle.before_pack[0]);
+        assert!(
+            !envs
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("DEVELOPER_DIR")),
+            "{envs:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    #[test]
+    fn a_failed_publish_script_after_the_upload_never_says_to_run_the_command_again() {
+        assert_eq!(super::retry_after_failure(false), Some("the command again"));
+        assert_eq!(
+            super::retry_after_failure(true),
+            None,
+            "the version may already be published"
+        );
     }
 }

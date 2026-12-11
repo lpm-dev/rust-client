@@ -8,9 +8,9 @@
 //!
 //! **Mode coverage:**
 //! - [`SandboxMode::Enforce`]: standard sandbox-exec deny-default
-//!   profile from [`seatbelt::render_profile`].
+//!   profile from [`seatbelt::render_profile_with_toolchain`].
 //! - [`SandboxMode::LogOnly`]: permissive profile from
-//!   [`seatbelt::render_logonly_profile`]. Opens with
+//!   [`seatbelt::render_logonly_profile_with_toolchain`]. Opens with
 //!   `(allow (with report) default)`, then layers the Enforce allow
 //!   list after it — under SBPL last-match-wins, Enforce-covered
 //!   operations are silent allows and everything else falls through
@@ -53,14 +53,27 @@ impl SeatbeltSandbox {
         options: SandboxOptions,
     ) -> Result<Self, SandboxError> {
         let deny_outbound_network = options.deny_outbound_network;
+        let apple_developer =
+            options
+                .apple_developer_dir
+                .as_deref()
+                .map(|dir| seatbelt::AppleDeveloper {
+                    dir,
+                    build_tools: options.apple_build_tools,
+                });
         let profile = match mode {
             SandboxMode::Enforce => seatbelt::render_profile_with_toolchain(
                 &spec,
                 deny_outbound_network,
                 options.build_cache_isolation,
-                options.apple_developer_dir.as_deref(),
+                apple_developer,
             )?,
-            SandboxMode::LogOnly => seatbelt::render_logonly_profile(&spec, deny_outbound_network)?,
+            SandboxMode::LogOnly => seatbelt::render_logonly_profile_with_toolchain(
+                &spec,
+                deny_outbound_network,
+                options.build_cache_isolation,
+                apple_developer,
+            )?,
             // Disabled never reaches this backend — the factory in
             // [`crate::new_for_platform`] short-circuits to
             // [`crate::NoopSandbox`] before dispatching. Defend with
@@ -193,7 +206,7 @@ mod tests {
     }
 
     /// Build a realistic spec backed by live tempdirs.
-    /// [`seatbelt::render_profile`] canonicalizes base paths, so every
+    /// [`seatbelt::render_profile_with_toolchain`] canonicalizes base paths, so every
     /// path referenced by the profile must exist on the host.
     fn realistic_spec() -> RealisticSpec {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -592,16 +605,12 @@ mod tests {
     /// ask about the live process's policy.
     fn with_a_waiting_script<T>(
         mode: SandboxMode,
-        deny_outbound_network: bool,
+        options: SandboxOptions,
         check: impl FnOnce(libc::pid_t) -> T,
     ) -> T {
         use std::io::BufRead;
 
         let rs = realistic_spec();
-        let options = crate::SandboxOptions {
-            deny_outbound_network,
-            ..crate::SandboxOptions::default()
-        };
         let sb = crate::new_for_platform_with_options(rs.spec, mode, options).unwrap();
         let mut cmd = SandboxedCommand::new("/bin/sh")
             .arg("-c")
@@ -621,14 +630,53 @@ mod tests {
         checked
     }
 
+    /// The options a script runs with, outbound network allowed or denied.
+    fn network_options(deny_outbound_network: bool) -> SandboxOptions {
+        SandboxOptions {
+            deny_outbound_network,
+            ..SandboxOptions::default()
+        }
+    }
+
+    /// Every posture, each without developer tools and, when this Mac has a
+    /// developer directory selected, with it and its build tools, as a
+    /// lifecycle script gets them: a refusal must hold under the Xcode grant
+    /// too. Each comes with a label for assertions.
+    fn every_posture_and_developer_grant() -> Vec<(String, SandboxMode, SandboxOptions)> {
+        let developer = lpm_common::platform::macos_selected_developer_dir();
+        let mut postures = Vec::with_capacity(8);
+        for (mode, deny_outbound_network) in [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ] {
+            let label = format!("{mode:?} with deny_outbound_network={deny_outbound_network}");
+            postures.push((label.clone(), mode, network_options(deny_outbound_network)));
+            if let Some(developer) = &developer {
+                postures.push((
+                    format!("{label} and {}", developer.display()),
+                    mode,
+                    SandboxOptions {
+                        deny_outbound_network,
+                        apple_developer_dir: Some(developer.clone()),
+                        apple_build_tools: true,
+                        ..SandboxOptions::default()
+                    },
+                ));
+            }
+        }
+        postures
+    }
+
     /// Whether Seatbelt refuses each named Mach lookup to a script running
     /// under `mode`, checked against the live process's policy.
     fn mach_lookups_refused(
         mode: SandboxMode,
-        deny_outbound_network: bool,
+        options: SandboxOptions,
         names: &[&str],
     ) -> Vec<(String, Option<bool>)> {
-        with_a_waiting_script(mode, deny_outbound_network, |pid| {
+        with_a_waiting_script(mode, options, |pid| {
             names
                 .iter()
                 .map(|name| {
@@ -666,7 +714,7 @@ mod tests {
 
     /// The services that run, install or record code for their caller,
     /// pinned apart from the rule's own list.
-    const CODE_LAUNCHING_SERVICES: [&str; 28] = [
+    const CODE_LAUNCHING_SERVICES: [&str; 29] = [
         "com.apple.backgroundtaskmanagement",
         "com.apple.backgroundtaskmanagement.agent",
         "com.apple.backgroundtaskmanagement.registrar",
@@ -688,6 +736,7 @@ mod tests {
         "com.apple.siri.VoiceShortcuts.xpc",
         "com.apple.siriactionsd",
         "com.apple.siriactionsd.xpc",
+        "com.apple.dt.CommandLineTools.installondemand",
         "com.apple.installd",
         "com.apple.installd.user",
         "com.apple.package-script-service",
@@ -697,23 +746,178 @@ mod tests {
         "com.apple.CoreSimulator.CoreSimulatorService",
     ];
 
+    /// The daemons Xcode's own tools drive, pinned apart from the rule's list.
+    const XCODE_SERVICES: [&str; 39] = [
+        "com.apple.CoreSimulator.simdiskimaged",
+        "com.apple.PairingManager",
+        "com.apple.RosettaUpdateService",
+        "com.apple.dt.RemotePairingDataVaultHelper",
+        "com.apple.dt.automationmode",
+        "com.apple.dt.automationmode.writer",
+        "com.apple.dt.previewsd",
+        "com.apple.dt.previewsd.agentpipeservice",
+        "com.apple.dt.previewsd.agentpipeservice.mac",
+        "com.apple.dt.previewsd.crashlistener",
+        "com.apple.dt.previewsd.installservice",
+        "com.apple.dt.previewsd.installservice.mac",
+        "com.apple.dt.previewsd.previewservice",
+        "com.apple.dt.previewsd.previewservice.mac",
+        "com.apple.dt.previewsd.processexit",
+        "com.apple.dt.previewsd.shellpipeservice",
+        "com.apple.dt.previewsd.shellpipeservice.mac",
+        "com.apple.dt.xctestd.remote.runner",
+        "com.apple.dt.xctestd.remote.target",
+        "com.apple.dt.xctestd.target",
+        "com.apple.gamepolicyd",
+        "com.apple.gamepolicyd.app",
+        "com.apple.gamepolicyd.app.privileged",
+        "com.apple.gamepolicyd.mobile",
+        "com.apple.gamepolicyd.tool",
+        "com.apple.gamepolicyd.tool.privileged",
+        "com.apple.mobileasset.autoasset",
+        "com.apple.mobileassetd",
+        "com.apple.mobileassetd.cache",
+        "com.apple.mobileassetd.push",
+        "com.apple.mobileassetd.v2",
+        "com.apple.oahd",
+        "com.apple.security.cryptex.xpc",
+        "com.apple.security.cryptexd",
+        "com.apple.testmanagerd",
+        "com.apple.testmanagerd.control",
+        "com.apple.testmanagerd.remote",
+        "com.apple.dt.mcpbridge.services",
+        "com.apple.dt.automationmode.reader",
+    ];
+
+    #[test]
+    fn every_posture_refuses_the_daemons_xcodes_tools_drive() {
+        // Apple's system profile allows the automation-mode reader to every
+        // process; only the rest is refused.
+        let allowed = "com.apple.dt.automationmode.reader";
+        for (posture, mode, options) in every_posture_and_developer_grant() {
+            for (name, refused) in mach_lookups_refused(mode, options, &XCODE_SERVICES) {
+                assert_eq!(refused, Some(name != allowed), "{posture}: {name}");
+            }
+        }
+    }
+
+    /// Runs `command` with `/bin/sh` in each posture at once, with the
+    /// selected developer directory and its build tools, and returns what
+    /// each printed, by posture.
+    fn run_in_every_posture_with_build_tools(
+        developer: &std::path::Path,
+        command: &str,
+    ) -> Vec<(String, String)> {
+        // Spawning every posture before waiting on any runs them at once.
+        #[allow(clippy::needless_collect)]
+        let runs: Vec<_> = [
+            (SandboxMode::Enforce, false),
+            (SandboxMode::Enforce, true),
+            (SandboxMode::LogOnly, false),
+            (SandboxMode::LogOnly, true),
+        ]
+        .into_iter()
+        .map(|(mode, deny_outbound_network)| {
+            let RealisticSpec { spec, _tmp: tmp } = realistic_spec();
+            let xcrun_cache = spec.tmpdir.join("xcrun_db");
+            let options = SandboxOptions {
+                deny_outbound_network,
+                apple_developer_dir: Some(developer.to_path_buf()),
+                apple_build_tools: true,
+                ..SandboxOptions::default()
+            };
+            let sb = crate::new_for_platform_with_options(spec, mode, options).unwrap();
+            let mut cmd = SandboxedCommand::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .envs_cleared([
+                    ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
+                    ("xcrun_db", xcrun_cache.as_os_str()),
+                ]);
+            cmd.stdout = SandboxStdio::Piped;
+            cmd.stderr = SandboxStdio::Null;
+            let child = sb.spawn(cmd).expect("spawn");
+            (
+                format!("{mode:?} with deny_outbound_network={deny_outbound_network}"),
+                child,
+                tmp,
+            )
+        })
+        .collect();
+        runs.into_iter()
+            .map(|(posture, child, _tmp)| {
+                let output = child.wait_with_output().expect("wait");
+                (
+                    posture,
+                    String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_selected_developer_directorys_compiler_runs_in_every_posture() {
+        let Some(developer) = lpm_common::platform::macos_selected_developer_dir() else {
+            eprintln!("skipping: no developer directory is selected");
+            return;
+        };
+        for (posture, printed) in run_in_every_posture_with_build_tools(
+            &developer,
+            "/usr/bin/cc --version >/dev/null 2>&1; echo \"exit $?\"",
+        ) {
+            assert_eq!(printed, "exit 0", "{posture}: cc didn't run");
+        }
+    }
+
+    /// With Xcode selected, a script can run its tools, but the daemons they
+    /// drive don't answer it: `gamepolicyctl` changes the Mac's Game Mode
+    /// policy through a privileged daemon. Asking for the status changes
+    /// nothing.
+    #[test]
+    fn xcodes_tools_run_in_every_posture_but_their_daemons_refuse_the_script() {
+        let Some(developer) = lpm_common::platform::macos_selected_developer_dir()
+            .filter(|developer| developer.ends_with("Contents/Developer"))
+        else {
+            eprintln!("skipping: Xcode isn't the selected developer directory");
+            return;
+        };
+        let tool = developer.join("usr/bin/gamepolicyctl");
+        if !tool.exists() {
+            eprintln!("skipping: this Xcode has no gamepolicyctl");
+            return;
+        }
+        let control = std::process::Command::new(&tool)
+            .args(["game-mode", "status"])
+            .output()
+            .expect("run gamepolicyctl unsandboxed");
+        assert!(
+            control.status.success(),
+            "gamepolicyctl can't reach its daemon unsandboxed, so a refusal proves nothing: {control:?}"
+        );
+        let command = format!(
+            "'{}' game-mode status >/dev/null 2>&1; echo \"exit $?\"",
+            tool.display()
+        );
+        for (posture, printed) in run_in_every_posture_with_build_tools(&developer, &command) {
+            assert_ne!(
+                printed, "exit 126",
+                "{posture}: gamepolicyctl didn't run at all"
+            );
+            assert_ne!(
+                printed, "exit 0",
+                "{posture}: gamepolicyctl reached the privileged Game Mode daemon"
+            );
+        }
+    }
+
     #[test]
     fn every_posture_refuses_the_services_that_run_code_for_a_script() {
         let lookups = "com.apple.lsd.mapdb";
         let mut names = CODE_LAUNCHING_SERVICES.to_vec();
         names.push(lookups);
-        for (mode, deny_outbound_network) in [
-            (SandboxMode::Enforce, false),
-            (SandboxMode::Enforce, true),
-            (SandboxMode::LogOnly, false),
-            (SandboxMode::LogOnly, true),
-        ] {
-            for (name, refused) in mach_lookups_refused(mode, deny_outbound_network, &names) {
-                assert_eq!(
-                    refused,
-                    Some(name != lookups),
-                    "{mode:?} with deny_outbound_network={deny_outbound_network}: {name}"
-                );
+        for (posture, mode, options) in every_posture_and_developer_grant() {
+            for (name, refused) in mach_lookups_refused(mode, options, &names) {
+                assert_eq!(refused, Some(name != lookups), "{posture}: {name}");
             }
         }
     }
@@ -903,7 +1107,7 @@ mod tests {
             (SandboxMode::LogOnly, true),
         ] {
             let (open, drive, type_into, fork) =
-                with_a_waiting_script(mode, deny_outbound_network, |pid| {
+                with_a_waiting_script(mode, network_options(deny_outbound_network), |pid| {
                     (
                         operation_refused(pid, c"lsopen"),
                         operation_refused(pid, c"appleevent-send"),
@@ -946,7 +1150,9 @@ mod tests {
         ] {
             let mut names = services.to_vec();
             names.push(ordinary);
-            for (name, refused) in mach_lookups_refused(mode, deny_outbound_network, &names) {
+            for (name, refused) in
+                mach_lookups_refused(mode, network_options(deny_outbound_network), &names)
+            {
                 let expected = expected && name != ordinary;
                 assert_eq!(
                     refused,

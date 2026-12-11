@@ -76,6 +76,7 @@ pub(crate) use self::script_execution::NPM_CONFIG_NODE_GYP;
 use self::script_execution::PreparedPackageScripts;
 pub(in crate::commands) use self::script_execution::{
     build_lifecycle_path as publish_lifecycle_path, execute_publish_lifecycle_script,
+    xcrun_cache_variable,
 };
 #[cfg(test)]
 use self::scripts::toposort_packages;
@@ -1645,7 +1646,7 @@ async fn run_under_store_lock(
             };
 
             let phase_result = if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                Err("Lifecycle script interrupted".to_string())
+                Err(script_execution::PhaseFailure::interrupted())
             } else {
                 let runner = match prepared_scripts.as_ref() {
                     Some(runner) => Ok(runner),
@@ -1669,7 +1670,7 @@ async fn run_under_store_lock(
                     )
                     .map(|runner| &*prepared_scripts.insert(runner)),
                 };
-                runner.and_then(|runner| {
+                runner.map_err(script_execution::PhaseFailure::from).and_then(|runner| {
                     runner.execute_phase(cmd, phase, &timeout, &cancelled, json_output)
                 })
             };
@@ -1690,7 +1691,7 @@ async fn run_under_store_lock(
                 Err(e) => {
                     let mut hints = Vec::new();
                     #[cfg(windows)]
-                    if process_tree::is_of_a_script_out_of_time(&e)
+                    if process_tree::is_of_a_script_out_of_time(e.reason())
                         && let Some(node) = stuck_node
                     {
                         hints.push(node.timeout_hint());
@@ -1703,7 +1704,18 @@ async fn run_under_store_lock(
                     if tools.lacks_node_gyp(&pkg.scripts, project_dir, searched) {
                         hints.push(lifecycle_tools::NODE_GYP_MISSING.to_string());
                     }
-                    script_failure = Some(failed.script(pkg, phase, &e, hints));
+                    #[cfg(target_os = "macos")]
+                    if let Some(hint) = script_execution::apple_build_tools_hint(
+                        e.exit_code(),
+                        sanitized_env
+                            .get(std::ffi::OsStr::new("DEVELOPER_DIR"))
+                            .map(std::ffi::OsString::as_os_str),
+                        Some(&scripts::BuildRetry::after(provenance_check, &pkg.name)),
+                        &script_execution::MacDeveloperDirs,
+                    ) {
+                        hints.push(hint);
+                    }
+                    script_failure = Some(failed.script(pkg, phase, e.reason(), hints));
                     break; // Don't run subsequent phases if one fails
                 }
             }

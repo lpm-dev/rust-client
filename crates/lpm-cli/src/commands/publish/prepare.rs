@@ -1159,6 +1159,8 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
         virtualize_self_process_group: true,
         #[cfg(target_os = "macos")]
         apple_developer_dir: apple_developer_dir.clone(),
+        #[cfg(target_os = "macos")]
+        apple_build_tools: false,
         ..lpm_sandbox::SandboxOptions::default()
     };
     let sandbox = lpm_sandbox::new_for_platform_with_options(
@@ -1322,18 +1324,8 @@ fn swift_inspection_error(error: impl std::fmt::Display) -> LpmError {
 
 #[cfg(target_os = "macos")]
 fn apple_swift_developer_directory() -> Result<std::path::PathBuf, LpmError> {
-    let output = std::process::Command::new("/usr/bin/xcode-select")
-        .arg("--print-path")
-        .env_clear()
-        .output()
-        .map_err(swift_inspection_error)?;
-    if !output.status.success() {
-        return Err(swift_inspection_error(
-            "Xcode Command Line Tools are not configured",
-        ));
-    }
-    let directory = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    directory.canonicalize().map_err(swift_inspection_error)
+    lpm_common::platform::macos_selected_developer_dir()
+        .ok_or_else(|| swift_inspection_error("Xcode Command Line Tools are not configured"))
 }
 
 fn swift_manifest_tool_path() -> &'static str {

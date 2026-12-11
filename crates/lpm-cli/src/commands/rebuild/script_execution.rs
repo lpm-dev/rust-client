@@ -13,6 +13,195 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// `options` for a lifecycle script whose environment is `env`, with the
+/// Apple developer directory its build tools use, and those tools, when the
+/// caller named no directory.
+#[cfg(target_os = "macos")]
+fn lifecycle_sandbox_options<'a>(
+    options: &lpm_sandbox::SandboxOptions,
+    env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> lpm_sandbox::SandboxOptions {
+    let mut options = options.clone();
+    if options.apple_developer_dir.is_none() {
+        let developer_dir = env
+            .into_iter()
+            .find(|(name, _)| *name == "DEVELOPER_DIR")
+            .map(|(_, value)| value);
+        options.apple_developer_dir = lifecycle_developer_dir(developer_dir);
+        options.apple_build_tools = true;
+    }
+    options
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lifecycle_sandbox_options<'a>(
+    options: &lpm_sandbox::SandboxOptions,
+    _env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> lpm_sandbox::SandboxOptions {
+    options.clone()
+}
+
+/// The Apple developer directory a lifecycle script's build tools use: its
+/// approved `DEVELOPER_DIR` when that names one, otherwise the system's
+/// selection, as `xcrun` chooses; an empty `DEVELOPER_DIR` counts as unset.
+/// Its sandbox grants that directory, so `/usr/bin/cc`, `make` and `python3`
+/// work with Xcode selected as well as with the Command Line Tools.
+#[cfg(target_os = "macos")]
+fn lifecycle_developer_dir(developer_dir: Option<&OsStr>) -> Option<PathBuf> {
+    match developer_dir.filter(|value| !value.is_empty()) {
+        Some(value) => lpm_common::platform::macos_developer_dir(Path::new(value)),
+        None => lpm_common::platform::macos_selected_developer_dir(),
+    }
+}
+
+/// Whether `/usr/bin`'s `cc`, `make`, `git` and `python3` can run from
+/// `directory`, the developer directory `xcrun` chooses: it holds their
+/// library, or, in older tools, an `xcrun` that can run.
+#[cfg(target_os = "macos")]
+fn runs_apple_build_tools(directory: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    directory.join("usr/lib/libxcrun.dylib").is_file()
+        || std::fs::metadata(directory.join("usr/bin/xcrun"))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// The developer directory Apple's tools use for a `DEVELOPER_DIR` of
+/// `path`, found as `xcrun` finds it: `path` itself when it holds their
+/// entry points, otherwise its `Contents/Developer`, as in an Xcode bundle,
+/// or that of an `Xcode.app` inside it.
+#[cfg(target_os = "macos")]
+fn apple_developer_contents(path: &Path) -> PathBuf {
+    if path.join("usr/lib/libxcrun.dylib").exists() || path.join("usr/bin/xcrun").exists() {
+        return path.to_path_buf();
+    }
+    ["Contents/Developer", "Xcode.app/Contents/Developer"]
+        .into_iter()
+        .map(|inner| path.join(inner))
+        .find(|candidate| candidate.is_dir())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Where Apple's tools find their developer directory, for
+/// [`apple_build_tools_hint`].
+#[cfg(target_os = "macos")]
+pub(in crate::commands) trait AppleDeveloperDirs {
+    /// Where the Command Line Tools install.
+    fn command_line_tools(&self) -> &Path;
+    /// The developer directory Apple's tools use without `DEVELOPER_DIR`.
+    fn system(&self) -> Option<PathBuf>;
+}
+
+/// This Mac's developer directories.
+#[cfg(target_os = "macos")]
+pub(in crate::commands) struct MacDeveloperDirs;
+
+#[cfg(target_os = "macos")]
+impl AppleDeveloperDirs for MacDeveloperDirs {
+    fn command_line_tools(&self) -> &Path {
+        Path::new("/Library/Developer/CommandLineTools")
+    }
+
+    fn system(&self) -> Option<PathBuf> {
+        lpm_common::platform::macos_system_developer_dir()
+    }
+}
+
+/// What the failure of a script `/usr/bin`'s build tools can't serve says.
+#[cfg(target_os = "macos")]
+const BUILD_TOOLS_CANT_RUN: &str =
+    "`cc`, `make` and Apple's other `/usr/bin` build tools can't run";
+
+/// What may help after a lifecycle script exited with `exit_code` on a Mac
+/// whose Apple build tools can't run, found as those tools find their
+/// developer directory: from the script's `DEVELOPER_DIR`, or, with none
+/// set, from the system's selection in `dirs`. `retry` says how to run the
+/// script again, where that is safe. `None` where the tools can run, and for
+/// a script that a signal, its timeout or an interrupt stopped, or that never
+/// started.
+///
+/// Without a developer directory, those tools ask `xcode-select` to offer
+/// the Command Line Tools, a request the sandbox refuses, so the script
+/// fails with Apple's error and nothing says what to do.
+#[cfg(target_os = "macos")]
+pub(in crate::commands) fn apple_build_tools_hint(
+    exit_code: Option<i32>,
+    developer_dir: Option<&OsStr>,
+    retry: Option<&dyn std::fmt::Display>,
+    dirs: &impl AppleDeveloperDirs,
+) -> Option<String> {
+    exit_code?;
+    let command_line_tools = dirs.command_line_tools();
+    let mut hint = match developer_dir
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+    {
+        // A relative `DEVELOPER_DIR` names a directory beside the script,
+        // which LPM doesn't judge.
+        Some(named)
+            if !named.is_absolute() || runs_apple_build_tools(&apple_developer_contents(named)) =>
+        {
+            return None;
+        }
+        Some(named) if named == command_line_tools => format!(
+            "DEVELOPER_DIR names the Command Line Tools, which aren't installed, so \
+             {BUILD_TOOLS_CANT_RUN}: install them with `xcode-select --install`, or unset \
+             DEVELOPER_DIR"
+        ),
+        Some(named) => format!(
+            "DEVELOPER_DIR, {}, names no Xcode or Command Line Tools, so \
+             {BUILD_TOOLS_CANT_RUN}: correct it or unset it",
+            named.display()
+        ),
+        None => match dirs.system() {
+            Some(selected) if runs_apple_build_tools(&selected) => return None,
+            Some(selected) if selected != command_line_tools => {
+                let fix = if runs_apple_build_tools(command_line_tools) {
+                    "use the Command Line Tools with `sudo xcode-select --reset`, or select an \
+                     Xcode with `sudo xcode-select --switch <path>`"
+                } else {
+                    "select an Xcode with `sudo xcode-select --switch <path>`, or install the \
+                     Command Line Tools with `xcode-select --install` and run \
+                     `sudo xcode-select --reset`"
+                };
+                format!(
+                    "xcode-select selects {}, which holds no build tools, so \
+                     {BUILD_TOOLS_CANT_RUN}: {fix}",
+                    selected.display()
+                )
+            }
+            _ => format!(
+                "Apple's Command Line Tools aren't installed, so {BUILD_TOOLS_CANT_RUN}: \
+                 install them with `xcode-select --install`"
+            ),
+        },
+    };
+    if let Some(retry) = retry {
+        use std::fmt::Write as _;
+        let _ = write!(hint, ", then run {retry}");
+    }
+    Some(hint)
+}
+
+/// Where `xcrun` caches the tools it has looked up. Its default, in the
+/// user's temporary directory, is outside the sandbox, so `xcrun` would
+/// print an error and ask Xcode's `xcodebuild` again, most of a second, for
+/// every tool a script runs. Each package's scripts keep the cache in their
+/// own temporary directory, seeded from the user's, so no package's lookups
+/// reach another's.
+pub(in crate::commands) const XCRUN_CACHE: &str = "xcrun_db";
+
+/// The `xcrun` cache variable for a script whose temporary directory is
+/// `tmpdir`, on macOS.
+pub(in crate::commands) fn xcrun_cache_variable(tmpdir: &Path) -> Option<(OsString, OsString)> {
+    cfg!(target_os = "macos").then(|| {
+        (
+            XCRUN_CACHE.into(),
+            tmpdir.join(XCRUN_CACHE).into_os_string(),
+        )
+    })
+}
+
 /// Prebuilt per-package sandbox and base environment reused across `preinstall`,
 /// `install`, and `postinstall` phases of the same package.
 pub(super) struct PreparedPackageScripts {
@@ -45,6 +234,8 @@ impl PreparedPackageScripts {
     ) -> Result<Self, String> {
         use lpm_sandbox::{SandboxSpec, new_for_platform_with_options};
 
+        #[cfg(target_os = "macos")]
+        lpm_common::platform::macos_seed_xcrun_cache(tmpdir);
         let base_envs: HashMap<_, _> = build_lifecycle_environment(
             env,
             project_dir,
@@ -78,7 +269,13 @@ impl PreparedPackageScripts {
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
-        let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
+        let options = lifecycle_sandbox_options(
+            sandbox_options,
+            base_envs
+                .iter()
+                .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+        );
+        let sandbox = new_for_platform_with_options(spec, sandbox_mode, options)
             .map_err(|e| format!("sandbox init failed: {e}"))?;
         Ok(Self {
             sandbox,
@@ -96,9 +293,9 @@ impl PreparedPackageScripts {
         timeout: &Duration,
         cancelled: &AtomicBool,
         json_output: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), PhaseFailure> {
         if cancelled.load(Ordering::Acquire) {
-            return Err("Lifecycle script interrupted".to_string());
+            return Err(PhaseFailure::interrupted());
         }
         let mut envs = self.base_envs.clone();
         self.npm_context.apply(&mut envs, phase, cmd);
@@ -107,7 +304,7 @@ impl PreparedPackageScripts {
         let start = std::time::Instant::now();
 
         if cancelled.load(Ordering::Acquire) {
-            return Err("Lifecycle script interrupted".to_string());
+            return Err(PhaseFailure::interrupted());
         }
         let (mut child, _directory) = spawn_with_sandbox(
             self.sandbox.as_ref(),
@@ -120,24 +317,68 @@ impl PreparedPackageScripts {
         )?;
         let output_readers = spawn_sanitized_output_readers(&mut child, json_output);
 
-        let output =
-            wait_with_timeout_or_cancel(child, timeout, cancelled, "Lifecycle script interrupted");
+        let output = wait_with_timeout_or_cancel(child, timeout, cancelled, INTERRUPTED);
         output_readers.finish_and_join();
 
         match output {
             Ok(status) => {
                 if cancelled.load(Ordering::Acquire) {
-                    return Err("Lifecycle script interrupted".to_string());
+                    return Err(PhaseFailure::interrupted());
                 }
                 if status.success() {
                     let elapsed = start.elapsed();
                     tracing::debug!("script completed in {:.1}s", elapsed.as_secs_f64());
                     Ok(())
                 } else {
-                    Err(format!("exit code {}", status.code().unwrap_or(-1)))
+                    Err(PhaseFailure::exited(status.code()))
                 }
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+const INTERRUPTED: &str = "Lifecycle script interrupted";
+
+/// Why a lifecycle script phase failed.
+#[derive(Debug)]
+pub(super) struct PhaseFailure {
+    reason: String,
+    exit_code: Option<i32>,
+}
+
+impl PhaseFailure {
+    pub(super) fn interrupted() -> Self {
+        INTERRUPTED.to_owned().into()
+    }
+
+    /// A script that ended with `code`, `None` when a signal stopped it.
+    fn exited(code: Option<i32>) -> Self {
+        Self {
+            reason: format!("exit code {}", code.unwrap_or(-1)),
+            exit_code: code,
+        }
+    }
+
+    /// What went wrong, for the failure line.
+    pub(super) fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// The code the script exited with, when it ran to its end and failed.
+    /// `None` when a signal, its timeout or an interrupt stopped it, or it
+    /// never started.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+}
+
+impl From<String> for PhaseFailure {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            exit_code: None,
         }
     }
 }
@@ -165,9 +406,9 @@ pub(super) fn execute_script(
     tmpdir: &Path,
     json_output: bool,
     policy_project_dir: &Path,
-) -> Result<(), String> {
+) -> Result<(), PhaseFailure> {
     if cancelled.load(Ordering::Acquire) {
-        return Err("Lifecycle script interrupted".to_string());
+        return Err(PhaseFailure::interrupted());
     }
     let prepared = PreparedPackageScripts::new(
         tools,
@@ -317,6 +558,7 @@ pub(super) fn build_lifecycle_environment(
     envs.push(("TMPDIR".into(), tmp.to_owned()));
     envs.push(("TMP".into(), tmp.to_owned()));
     envs.push(("TEMP".into(), tmp.to_owned()));
+    envs.extend(xcrun_cache_variable(tmpdir));
     envs.extend(
         NESTED_INSTALL_SCRIPT_GUARD
             .iter()
@@ -451,7 +693,12 @@ pub(super) fn spawn_lifecycle_child(
     // visible behavior change midway through an install, which is
     // exactly the inconsistency the shared `sandbox_options` value
     // exists to prevent.
-    let sandbox = new_for_platform_with_options(spec, sandbox_mode, sandbox_options.clone())
+    let options = lifecycle_sandbox_options(
+        sandbox_options,
+        envs.iter()
+            .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+    );
+    let sandbox = new_for_platform_with_options(spec, sandbox_mode, options)
         .map_err(|e| format!("sandbox init failed: {e}"))?;
 
     if let Some(directory) = retained_directory {
@@ -598,6 +845,7 @@ pub(in crate::commands) fn execute_publish_lifecycle_script(
     home_dir: &Path,
     tmpdir: &Path,
     timeout: Duration,
+    retry: Option<&str>,
 ) -> Result<(), String> {
     let sandbox_options = lpm_sandbox::SandboxOptions {
         allow_degraded: false,
@@ -607,6 +855,8 @@ pub(in crate::commands) fn execute_publish_lifecycle_script(
         virtualize_self_process_group: false,
         #[cfg(target_os = "macos")]
         apple_developer_dir: None,
+        #[cfg(target_os = "macos")]
+        apple_build_tools: false,
     };
     let (mut child, _directory) = spawn_lifecycle_child(
         cmd,
@@ -632,9 +882,38 @@ pub(in crate::commands) fn execute_publish_lifecycle_script(
     output_readers.finish_and_join();
     match output {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("exit code {}", status.code().unwrap_or(-1))),
+        Ok(status) => Err(publish_script_failure(
+            status.code(),
+            retry,
+            #[cfg(target_os = "macos")]
+            &MacDeveloperDirs,
+        )),
         Err(error) => Err(error),
     }
+}
+
+/// Why a publish script that exited with `code` failed, with what may help,
+/// `retry` saying how to run it again where that is safe. Publish scripts
+/// get no `DEVELOPER_DIR`, so on macOS their build tools are those of the
+/// system's developer directory in `dirs`.
+fn publish_script_failure(
+    code: Option<i32>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] retry: Option<&str>,
+    #[cfg(target_os = "macos")] dirs: &impl AppleDeveloperDirs,
+) -> String {
+    #[allow(unused_mut)]
+    let mut failure = format!("exit code {}", code.unwrap_or(-1));
+    #[cfg(target_os = "macos")]
+    if let Some(hint) = apple_build_tools_hint(
+        code,
+        None,
+        retry.as_ref().map(|retry| retry as &dyn std::fmt::Display),
+        dirs,
+    ) {
+        failure.push_str(". ");
+        failure.push_str(&hint);
+    }
+    failure
 }
 
 #[cfg(unix)]
@@ -1097,8 +1376,85 @@ mod cancellation_tests {
             false,
             root.path(),
         );
-        assert_eq!(result.unwrap_err(), "Lifecycle script interrupted");
+        assert_eq!(result.unwrap_err().reason(), "Lifecycle script interrupted");
         assert!(!root.path().join("started.txt").exists());
+    }
+
+    fn run(script: &str, timeout: Duration, cancelled: &AtomicBool) -> PhaseFailure {
+        let root = tempfile::tempdir().unwrap();
+        execute_script(
+            script,
+            "postinstall",
+            &super::super::lifecycle_tools::LifecycleTools::prepare(
+                root.path(),
+                None,
+                root.path(),
+                root.path(),
+                super::super::lifecycle_tools::ToolScope::Dependencies,
+                None,
+                &Default::default(),
+            )
+            .unwrap(),
+            "exit-probe",
+            "1.0.0",
+            root.path(),
+            root.path(),
+            &HashMap::new(),
+            &timeout,
+            cancelled,
+            SandboxMode::Disabled,
+            false,
+            &lpm_sandbox::SandboxOptions::default(),
+            &[],
+            &[],
+            root.path(),
+            root.path(),
+            root.path(),
+            false,
+            root.path(),
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn a_script_that_fails_reports_the_code_it_exited_with() {
+        let failure = run("exit 3", Duration::from_secs(10), &AtomicBool::new(false));
+        assert_eq!(failure.reason(), "exit code 3");
+        assert_eq!(failure.exit_code(), Some(3));
+    }
+
+    #[test]
+    fn a_script_a_signal_or_its_timeout_stopped_reports_no_exit_code() {
+        let killed = run(
+            "kill -9 $$",
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(killed.reason(), "exit code -1");
+        assert_eq!(killed.exit_code(), None);
+
+        let timed_out = run(
+            "exec /bin/sleep 10",
+            Duration::from_millis(200),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(timed_out.exit_code(), None, "{}", timed_out.reason());
+    }
+
+    #[test]
+    fn a_script_an_interrupt_stopped_reports_no_exit_code() {
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let interrupt = {
+            let cancelled = std::sync::Arc::clone(&cancelled);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                cancelled.store(true, Ordering::Release);
+            })
+        };
+        let failure = run("exec /bin/sleep 10", Duration::from_secs(10), &cancelled);
+        interrupt.join().unwrap();
+        assert_eq!(failure.reason(), "Lifecycle script interrupted");
+        assert_eq!(failure.exit_code(), None);
     }
 }
 
@@ -1125,5 +1481,375 @@ mod output_by_reading_tests {
         copy_sanitized_output_by_reading(std::io::repeat(b'x'), &mut copied, &finished);
 
         assert_eq!(copied.len(), 1024 * 1024);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod lifecycle_developer_dir_tests {
+    use super::{AppleDeveloperDirs, apple_build_tools_hint, lifecycle_sandbox_options};
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    struct Dirs {
+        command_line_tools: PathBuf,
+        /// `None` where the hint must not look up the system's selection.
+        system: Option<Option<PathBuf>>,
+    }
+
+    impl AppleDeveloperDirs for Dirs {
+        fn command_line_tools(&self) -> &Path {
+            &self.command_line_tools
+        }
+
+        fn system(&self) -> Option<PathBuf> {
+            self.system
+                .clone()
+                .expect("a DEVELOPER_DIR, not the system's selection, decides this hint")
+        }
+    }
+
+    struct Unreached;
+
+    impl AppleDeveloperDirs for Unreached {
+        fn command_line_tools(&self) -> &Path {
+            panic!("a stopped script's developer directory isn't looked up")
+        }
+
+        fn system(&self) -> Option<PathBuf> {
+            panic!("a stopped script's developer directory isn't looked up")
+        }
+    }
+
+    /// A developer directory at `root/relative`, with `/usr/bin`'s build
+    /// tools' library when `working`.
+    fn developer_dir(root: &Path, relative: &str, working: bool) -> PathBuf {
+        let developer = root.join(relative);
+        std::fs::create_dir_all(developer.join("usr/lib")).unwrap();
+        if working {
+            std::fs::write(developer.join("usr/lib/libxcrun.dylib"), b"").unwrap();
+        }
+        developer.canonicalize().unwrap()
+    }
+
+    fn xcode(root: &Path, working: bool) -> PathBuf {
+        developer_dir(root, "Xcode.app/Contents/Developer", working)
+    }
+
+    /// The hint after a script exited with 1, its retry `lpm rebuild probe`.
+    fn hint(developer_dir: Option<&OsStr>, dirs: &Dirs) -> Option<String> {
+        apple_build_tools_hint(Some(1), developer_dir, Some(&"`lpm rebuild probe`"), dirs)
+    }
+
+    fn selecting(command_line_tools: PathBuf, system: Option<PathBuf>) -> Dirs {
+        Dirs {
+            command_line_tools,
+            system: Some(system),
+        }
+    }
+
+    fn named_only(command_line_tools: PathBuf) -> Dirs {
+        Dirs {
+            command_line_tools,
+            system: None,
+        }
+    }
+
+    const CANT_RUN: &str = "`cc`, `make` and Apple's other `/usr/bin` build tools can't run";
+
+    #[test]
+    fn a_failed_script_on_a_mac_without_developer_tools_is_told_to_install_them() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("CommandLineTools");
+        let told = hint(None, &selecting(missing.clone(), None))
+            .expect("a hint where Apple's tools find no developer directory");
+        assert!(
+            told.starts_with(&format!(
+                "Apple's Command Line Tools aren't installed, so {CANT_RUN}: install them \
+                 with `xcode-select --install`"
+            )),
+            "{told}"
+        );
+        assert!(told.ends_with(", then run `lpm rebuild probe`"), "{told}");
+        assert_eq!(
+            hint(Some(OsStr::new("")), &selecting(missing, None)),
+            Some(told.clone()),
+            "an empty DEVELOPER_DIR counts as unset, as xcrun reads it"
+        );
+
+        let without_library = developer_dir(root.path(), "CommandLineTools", false);
+        assert_eq!(
+            hint(
+                None,
+                &selecting(without_library.clone(), Some(without_library))
+            ),
+            Some(told),
+            "Command Line Tools without their library aren't installed, by the file \
+             `xcode-select --install` checks"
+        );
+    }
+
+    #[test]
+    fn a_failed_script_whose_selected_xcode_holds_no_tools_is_told_to_reset_or_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let broken = xcode(root.path(), false);
+        let installed = developer_dir(root.path(), "CommandLineTools", true);
+        let told = hint(None, &selecting(installed, Some(broken.clone())))
+            .expect("a hint where the selected Xcode holds no build tools");
+        assert!(
+            told.starts_with(&format!(
+                "xcode-select selects {}, which holds no build tools, so {CANT_RUN}: use the \
+                 Command Line Tools with `sudo xcode-select --reset`, or select an Xcode with \
+                 `sudo xcode-select --switch <path>`",
+                broken.display()
+            )),
+            "{told}"
+        );
+        assert!(
+            !told.contains("--install"),
+            "the Command Line Tools are installed; the selection is what's wrong: {told}"
+        );
+        assert!(told.ends_with(", then run `lpm rebuild probe`"), "{told}");
+
+        let missing = root.path().join("Missing/CommandLineTools");
+        let told = hint(None, &selecting(missing, Some(broken))).unwrap();
+        assert!(
+            told.contains(
+                "install the Command Line Tools with `xcode-select --install` and run \
+                 `sudo xcode-select --reset`"
+            ),
+            "{told}"
+        );
+    }
+
+    #[test]
+    fn a_failed_script_with_working_developer_tools_gets_no_hint_about_them() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("CommandLineTools");
+        let working = xcode(root.path(), true);
+        assert_eq!(hint(None, &selecting(missing.clone(), Some(working))), None);
+        let installed = developer_dir(root.path(), "CommandLineTools", true);
+        assert_eq!(
+            hint(None, &selecting(installed.clone(), Some(installed))),
+            None
+        );
+        assert_eq!(
+            hint(
+                Some(root.path().join("Xcode.app").as_os_str()),
+                &named_only(missing)
+            ),
+            None,
+            "an approved DEVELOPER_DIR naming working tools needs no selection"
+        );
+    }
+
+    #[test]
+    fn older_tools_count_as_working_only_with_an_xcrun_that_can_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let older = tempfile::tempdir().unwrap();
+        let developer = xcode(older.path(), false);
+        let xcrun = developer.join("usr/bin/xcrun");
+        std::fs::create_dir_all(xcrun.parent().unwrap()).unwrap();
+        std::fs::write(&xcrun, b"").unwrap();
+        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dirs = selecting(older.path().join("CommandLineTools"), Some(developer));
+        assert!(
+            hint(None, &dirs).is_some(),
+            "an xcrun that can't run is no build tool"
+        );
+        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(hint(None, &dirs), None);
+    }
+
+    #[test]
+    fn a_failed_script_whose_developer_dir_names_no_tools_is_told_to_correct_or_unset_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = named_only(developer_dir(root.path(), "CommandLineTools", true));
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let without_library = root.path().join("Broken");
+        xcode(&without_library, false);
+        for named in [
+            empty,
+            root.path().join("missing"),
+            without_library.join("Xcode.app"),
+        ] {
+            let told = hint(Some(named.as_os_str()), &dirs)
+                .unwrap_or_else(|| panic!("a hint where DEVELOPER_DIR={named:?} holds no tools"));
+            assert!(
+                told.starts_with(&format!(
+                    "DEVELOPER_DIR, {}, names no Xcode or Command Line Tools, so {CANT_RUN}: \
+                     correct it or unset it",
+                    named.display()
+                )),
+                "{told}"
+            );
+            assert!(
+                !told.contains("--install"),
+                "the tools may be installed; the variable is what's wrong: {told}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_developer_dir_apples_tools_accept_gets_no_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = named_only(root.path().join("CommandLineTools"));
+        developer_dir(root.path(), "renamed-xcode/Contents/Developer", true);
+        developer_dir(root.path(), "xcodes/Xcode.app/Contents/Developer", true);
+        developer_dir(root.path(), "tools", true);
+        for named in ["renamed-xcode", "xcodes", "tools"] {
+            assert_eq!(
+                hint(Some(root.path().join(named).as_os_str()), &dirs),
+                None,
+                "xcrun finds tools from DEVELOPER_DIR={named}"
+            );
+        }
+        assert_eq!(
+            hint(Some(OsStr::new("relative/Xcode.app")), &dirs),
+            None,
+            "a relative DEVELOPER_DIR names a directory beside the script, which LPM \
+             doesn't judge"
+        );
+    }
+
+    #[test]
+    fn a_developer_dir_naming_missing_command_line_tools_is_told_to_install_them() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("CommandLineTools");
+        let dirs = named_only(missing.clone());
+        let expected = format!(
+            "DEVELOPER_DIR names the Command Line Tools, which aren't installed, so \
+             {CANT_RUN}: install them with `xcode-select --install`, or unset DEVELOPER_DIR, \
+             then run `lpm rebuild probe`"
+        );
+        assert_eq!(
+            hint(Some(missing.as_os_str()), &dirs).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            hint(Some(OsStr::new(&format!("{}/", missing.display()))), &dirs).as_deref(),
+            Some(expected.as_str()),
+            "a trailing slash names the same directory"
+        );
+    }
+
+    #[test]
+    fn a_hint_without_a_safe_retry_names_none() {
+        let root = tempfile::tempdir().unwrap();
+        let told = apple_build_tools_hint(
+            Some(1),
+            None,
+            None,
+            &selecting(root.path().join("CommandLineTools"), None),
+        )
+        .unwrap();
+        assert!(told.ends_with("`xcode-select --install`"), "{told}");
+        assert!(!told.contains("then run"), "{told}");
+    }
+
+    #[test]
+    fn a_script_a_signal_timeout_or_interrupt_stopped_gets_no_hint_about_developer_tools() {
+        assert_eq!(
+            apple_build_tools_hint(
+                None,
+                Some(OsStr::new("/nonexistent")),
+                Some(&"`lpm rebuild probe`"),
+                &Unreached
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_publish_script_on_a_mac_without_developer_tools_says_to_install_them() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = selecting(root.path().join("CommandLineTools"), None);
+        let failure = super::publish_script_failure(Some(1), Some("the command again"), &missing);
+        assert!(failure.starts_with("exit code 1. "), "{failure}");
+        assert!(failure.contains("`xcode-select --install`"), "{failure}");
+        assert!(failure.ends_with("then run the command again"), "{failure}");
+
+        let after_upload = super::publish_script_failure(Some(1), None, &missing);
+        assert!(
+            after_upload.contains("`xcode-select --install`"),
+            "{after_upload}"
+        );
+        assert!(!after_upload.contains("then run"), "{after_upload}");
+
+        let working = selecting(
+            root.path().join("CommandLineTools"),
+            Some(xcode(root.path(), true)),
+        );
+        assert_eq!(
+            super::publish_script_failure(Some(2), Some("the command again"), &working),
+            "exit code 2"
+        );
+    }
+
+    #[test]
+    fn a_publish_script_a_signal_stopped_gets_no_hint_about_developer_tools() {
+        assert_eq!(
+            super::publish_script_failure(None, Some("the command again"), &Unreached),
+            "exit code -1"
+        );
+    }
+
+    fn options_with(env: &[(&str, &OsStr)]) -> lpm_sandbox::SandboxOptions {
+        lifecycle_sandbox_options(
+            &lpm_sandbox::SandboxOptions::default(),
+            env.iter().map(|(name, value)| (OsStr::new(name), *value)),
+        )
+    }
+
+    #[test]
+    fn a_script_gets_the_selected_developer_directory_and_its_build_tools_without_its_own() {
+        let options = options_with(&[("PATH", OsStr::new("/usr/bin"))]);
+        assert_eq!(
+            options.apple_developer_dir,
+            lpm_common::platform::macos_selected_developer_dir()
+        );
+        assert!(options.apple_build_tools);
+    }
+
+    #[test]
+    fn an_empty_developer_dir_counts_as_unset_as_xcrun_reads_it() {
+        assert_eq!(
+            options_with(&[("DEVELOPER_DIR", OsStr::new(""))]).apple_developer_dir,
+            lpm_common::platform::macos_selected_developer_dir()
+        );
+    }
+
+    #[test]
+    fn a_scripts_approved_developer_dir_names_the_directory_it_gets() {
+        let root = tempfile::tempdir().unwrap();
+        let developer = root.path().join("Xcode-beta.app/Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        assert_eq!(
+            options_with(&[(
+                "DEVELOPER_DIR",
+                root.path().join("Xcode-beta.app").as_os_str()
+            )])
+            .apple_developer_dir,
+            Some(developer.canonicalize().unwrap())
+        );
+        assert_eq!(
+            options_with(&[("DEVELOPER_DIR", root.path().as_os_str())]).apple_developer_dir,
+            None,
+            "a DEVELOPER_DIR naming no developer directory grants nothing"
+        );
+    }
+
+    #[test]
+    fn a_callers_developer_directory_is_kept() {
+        let chosen = std::path::PathBuf::from("/Library/Developer/CommandLineTools");
+        let options = lpm_sandbox::SandboxOptions {
+            apple_developer_dir: Some(chosen.clone()),
+            ..lpm_sandbox::SandboxOptions::default()
+        };
+        assert_eq!(
+            lifecycle_sandbox_options(&options, std::iter::empty()).apple_developer_dir,
+            Some(chosen)
+        );
     }
 }

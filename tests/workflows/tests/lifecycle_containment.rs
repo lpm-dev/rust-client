@@ -32,6 +32,16 @@ impl Fixture {
         script: &str,
         capabilities: serde_json::Value,
     ) -> Self {
+        Self::with_files(parent, postinstall, &[("probe.js", script)], capabilities)
+    }
+
+    /// A package whose postinstall runs `postinstall`, shipping `files`.
+    fn with_files(
+        parent: &std::path::Path,
+        postinstall: &str,
+        files: &[(&str, &str)],
+        capabilities: serde_json::Value,
+    ) -> Self {
         let project = TempProject::empty_in(
             parent,
             &serde_json::json!({
@@ -62,7 +72,9 @@ impl Fixture {
             )
             .unwrap();
             std::fs::write(path.join(".integrity"), "sha512-fixture-skip-verify").unwrap();
-            std::fs::write(path.join("probe.js"), script).unwrap();
+            for (name, contents) in files {
+                std::fs::write(path.join(name), contents).unwrap();
+            }
         }
         let mut state: serde_json::Value =
             serde_json::from_str(&project.read_file(".lpm/build-state.json")).unwrap();
@@ -99,6 +111,117 @@ fn assert_success(output: &Output) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Builds with the tools `/usr/bin` forwards to the selected Apple developer
+/// directory, named by path so other copies on `PATH` can't stand in, as
+/// node-gyp uses them: `make`, `python3`, `xcrun`, `git` and `cc`.
+#[cfg(target_os = "macos")]
+const APPLE_BUILD_MAKEFILE: &str = "result.json: probe.c\n\
+\t/usr/bin/python3 -c 'import sys'\n\
+\t/usr/bin/xcrun --show-sdk-path >/dev/null\n\
+\t/usr/bin/git --version >/dev/null\n\
+\t/usr/bin/cc -o probe probe.c\n\
+\t./probe > result.json\n";
+
+#[cfg(target_os = "macos")]
+const APPLE_BUILD_SOURCE: &str =
+    "#include <stdio.h>\nint main(void) { puts(\"{\\\"built\\\":true}\"); return 0; }\n";
+
+/// Runs `lpm rebuild` with `rebuild_args` on a package whose postinstall
+/// builds with the selected developer directory's tools, and checks it built.
+#[cfg(target_os = "macos")]
+fn assert_builds_with_the_selected_apple_developer_directory(rebuild_args: &[&str]) {
+    let selected = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .env_remove("DEVELOPER_DIR")
+        .output()
+        .unwrap();
+    if !selected.status.success() {
+        eprintln!("skipping: no Apple developer directory is selected");
+        return;
+    }
+    let home = std::env::var_os("HOME").expect("HOME for filesystem fixture");
+    let fixture = Fixture::with_files(
+        std::path::Path::new(&home),
+        "/usr/bin/make -f build.mk",
+        &[
+            ("build.mk", APPLE_BUILD_MAKEFILE),
+            ("probe.c", APPLE_BUILD_SOURCE),
+        ],
+        serde_json::json!({}),
+    );
+    let output = lpm(&fixture.project)
+        .arg("rebuild")
+        .args(rebuild_args)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(
+        fixture.result()["built"],
+        true,
+        "built with {}",
+        String::from_utf8_lossy(&selected.stdout).trim()
+    );
+}
+
+/// On macOS, `/usr/bin`'s build tools run the selected developer directory's,
+/// Xcode's or the Command Line Tools'.
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_scripts_build_with_the_selected_apple_developer_directory() {
+    assert_builds_with_the_selected_apple_developer_directory(&[]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lifecycle_scripts_build_with_the_selected_apple_developer_directory_in_the_diagnostic_mode() {
+    assert_builds_with_the_selected_apple_developer_directory(&["--sandbox-log"]);
+}
+
+/// A build whose approved `DEVELOPER_DIR` names no developer tools fails,
+/// and the run says what to fix rather than leaving Apple's error alone.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_build_whose_developer_dir_names_no_tools_says_what_to_fix() {
+    let home = std::env::var_os("HOME").expect("HOME for filesystem fixture");
+    let fixture = Fixture::with_files(
+        std::path::Path::new(&home),
+        "echo \"script DEVELOPER_DIR=$DEVELOPER_DIR\" && /usr/bin/cc -o probe probe.c",
+        &[("probe.c", APPLE_BUILD_SOURCE)],
+        serde_json::json!({"passEnv": ["DEVELOPER_DIR"]}),
+    );
+    let not_tools = tempfile::tempdir().unwrap();
+    let output = lpm(&fixture.project)
+        .arg("rebuild")
+        .env("DEVELOPER_DIR", not_tools.path())
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{said}");
+    assert!(
+        said.contains(&format!(
+            "script DEVELOPER_DIR={}",
+            not_tools.path().display()
+        )),
+        "the script ran, with the approved variable, before its build failed: {said}"
+    );
+    assert!(
+        said.contains("failed: exit code 1"),
+        "the build itself failed, not the run around it: {said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "DEVELOPER_DIR, {}, names no Xcode or Command Line Tools",
+            not_tools.path().display()
+        )),
+        "{said}"
+    );
+    assert!(said.contains(&format!("`lpm rebuild {PACKAGE}`")), "{said}");
 }
 
 const READ_PROBE: &str = r#"
@@ -617,6 +740,57 @@ async fn cancelled_install_preserves_manifest_and_user_files_and_retry_builds() 
     );
     assert!(package.join(".lpm-built").exists());
     assert_eq!(project.read_file("user.txt"), "preserve me");
+}
+
+/// A failed install isn't recorded as up to date, so running the same
+/// command again builds the package again, as the failure's advice says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installs_failed_build_runs_again_when_the_command_is_run_again() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE, "version": "1.0.0", "scripts": {"postinstall": "node probe.js"}
+            }),
+            &[(
+                "probe.js",
+                br#"const fs=require('fs'),p=require('path');if(!fs.existsSync(p.join(process.env.INIT_CWD,'tsconfig.json')))process.exit(4);fs.writeFileSync('built.txt','built');"#,
+            )],
+        )
+        .await;
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "retry-install", "version": "1.0.0", "dependencies": {PACKAGE: "1.0.0"}
+        })
+        .to_string(),
+    );
+    write_signed_unlock(&project, &["scripts-allow"]);
+    let args = ["install", "--policy", "allow", "--no-skills"];
+    let failed = support::lpm_with_registry(&project, &registry.url())
+        .args(args)
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(!failed.status.success(), "{said}");
+    assert!(said.contains("failed: exit code 4"), "{said}");
+    let package = project.path().join("node_modules").join(PACKAGE);
+    assert!(!package.join(".lpm-built").exists());
+
+    project.write_file("tsconfig.json", "{}");
+    let retried = support::lpm_with_registry(&project, &registry.url())
+        .args(args)
+        .output()
+        .unwrap();
+    assert_success(&retried);
+    assert_eq!(
+        std::fs::read_to_string(package.join("built.txt")).unwrap(),
+        "built"
+    );
+    assert!(package.join(".lpm-built").exists());
 }
 
 #[test]

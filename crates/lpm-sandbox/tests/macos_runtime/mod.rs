@@ -83,6 +83,7 @@ pub fn run_in(
         deny_outbound_network,
         build_cache_isolation: false,
         apple_developer_dir: None,
+        apple_build_tools: false,
     };
     let sandbox =
         new_for_platform_with_options(spec(tmpdir), mode, options).expect("sandbox construction");
