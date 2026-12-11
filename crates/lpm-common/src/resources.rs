@@ -110,6 +110,30 @@ pub fn default_max_concurrent_downloads_for_os(memory_limit: Option<u64>, is_mac
     }
 }
 
+/// Blocking-pool threads kept free of batch workers, for the file reads, DNS
+/// lookups and parses other work needs while a batch runs.
+const BLOCKING_POOL_RESERVE: usize = 4;
+
+static MAX_BLOCKING_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Records the cap the runtime's blocking pool was built with.
+pub fn record_max_blocking_threads(threads: usize) {
+    let _ = MAX_BLOCKING_THREADS.set(threads);
+}
+
+/// How many of `wanted` batch workers, each holding a blocking-pool thread
+/// until its shared queue runs dry, to start: enough to leave the pool room for
+/// other blocking work.
+pub fn blocking_pool_batch_workers(wanted: usize) -> usize {
+    batch_workers_under_cap(wanted, MAX_BLOCKING_THREADS.get().copied())
+}
+
+fn batch_workers_under_cap(wanted: usize, max_blocking_threads: Option<usize>) -> usize {
+    max_blocking_threads.map_or(wanted, |cap| {
+        wanted.min(cap.saturating_sub(BLOCKING_POOL_RESERVE).max(1))
+    })
+}
+
 /// Default Tokio `max_blocking_threads` cap when `LPM_MAX_BLOCKING_THREADS` is unset.
 ///
 /// The floor of 16 lets file I/O, DNS lookups and metadata parses run side
@@ -830,6 +854,16 @@ mod tests {
         );
         assert_eq!(default_max_blocking_threads(16, Some(32 * GIB)), 32);
         assert_eq!(default_tree_walk_helper_cap(16), 3);
+    }
+
+    #[test]
+    fn batch_workers_leave_room_under_the_blocking_pool_cap() {
+        assert_eq!(batch_workers_under_cap(16, Some(12)), 8);
+        assert_eq!(batch_workers_under_cap(16, Some(32)), 16);
+        assert_eq!(batch_workers_under_cap(4, Some(16)), 4);
+        assert_eq!(batch_workers_under_cap(16, Some(4)), 1);
+        assert_eq!(batch_workers_under_cap(16, Some(1)), 1);
+        assert_eq!(batch_workers_under_cap(16, None), 16);
     }
 
     #[test]

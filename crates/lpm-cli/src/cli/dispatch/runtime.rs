@@ -121,6 +121,17 @@ pub(super) fn run_async_main() -> Result<()> {
         cpus,
         project_dir.as_deref(),
     );
+    let max_blocking_threads = runtime_max_blocking_threads(
+        std::env::var("LPM_MAX_BLOCKING_THREADS").ok().as_deref(),
+        explicit_install_targets(cli.command.as_ref()),
+        || {
+            lpm_common::resources::default_max_blocking_threads(
+                cpus,
+                lpm_common::resources::effective_memory_limit_bytes(),
+            )
+        },
+    );
+    lpm_common::resources::record_max_blocking_threads(max_blocking_threads);
     std::thread::Builder::new()
         .name("lpm-async-main".into())
         .stack_size(ASYNC_STACK_BYTES)
@@ -131,11 +142,7 @@ pub(super) fn run_async_main() -> Result<()> {
             if let Some(workers) = workers {
                 runtime_builder.worker_threads(workers);
             }
-            runtime_builder.max_blocking_threads(resolve_max_blocking_threads(
-                std::env::var("LPM_MAX_BLOCKING_THREADS").ok().as_deref(),
-                cpus,
-                lpm_common::resources::effective_memory_limit_bytes(),
-            ));
+            runtime_builder.max_blocking_threads(max_blocking_threads);
             let runtime = runtime_builder
                 .build()
                 .expect("failed to create tokio runtime");
@@ -158,21 +165,53 @@ fn shut_down(runtime: tokio::runtime::Runtime) {
     lpm_common::own_thread::wait_for_running_work();
 }
 
-/// Bursts of blocking work, such as metadata cache reads and large parses
-/// during resolution, otherwise grow tokio's pool toward its default of 512
-/// threads, each keeping its stack and kernel pages until it has idled for
-/// ten seconds.
-fn resolve_max_blocking_threads(
+const MAX_BLOCKING_THREADS_LIMIT: usize = 4096;
+
+/// The cap on tokio's blocking pool. Bursts of blocking work, such as
+/// metadata cache reads and large parses during resolution, otherwise grow the
+/// pool toward tokio's default of 512 threads, each keeping its stack and
+/// kernel pages until it has idled for ten seconds.
+///
+/// `LPM_MAX_BLOCKING_THREADS` wins when it holds an integer from 1 to 4096.
+/// Otherwise the CPU- and memory-based default grows by one thread for each
+/// workspace target an explicit concurrency lets a recursive install run at
+/// once: a target holds a pool thread for as long as its lifecycle scripts
+/// run.
+fn runtime_max_blocking_threads(
     env_override: Option<&str>,
-    cpus: usize,
-    memory_limit: Option<u64>,
+    explicit_install_targets: usize,
+    default: impl FnOnce() -> usize,
 ) -> usize {
-    env_override
-        .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
-        .map_or_else(
-            || lpm_common::resources::default_max_blocking_threads(cpus, memory_limit),
-            std::num::NonZeroUsize::get,
-        )
+    let valid_override = env_override.and_then(|raw| {
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|threads| (1..=MAX_BLOCKING_THREADS_LIMIT).contains(threads))
+    });
+    if let Some(threads) = valid_override {
+        return threads;
+    }
+    let threads = default()
+        .saturating_add(explicit_install_targets)
+        .min(MAX_BLOCKING_THREADS_LIMIT);
+    if let Some(raw) = env_override {
+        let raw = lpm_common::sanitize_terminal_inline(raw);
+        crate::output::warn(&format!(
+            "LPM_MAX_BLOCKING_THREADS={raw:?} is not a valid integer in \
+             1..={MAX_BLOCKING_THREADS_LIMIT} — falling back to default ({threads})"
+        ));
+    }
+    threads
+}
+
+/// Workspace targets `--workspace-concurrency` or `LPM_WORKSPACE_CONCURRENCY`
+/// lets a recursive install run at once; none without either.
+fn explicit_install_targets(command: Option<&Commands>) -> usize {
+    let cli_override = match command {
+        Some(Commands::Install(args)) => args.workspace_concurrency,
+        _ => None,
+    };
+    crate::commands::install::explicit_workspace_install_concurrency(cli_override).unwrap_or(0)
 }
 
 /// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
@@ -748,21 +787,54 @@ mod tests {
     }
 
     #[test]
-    fn blocking_thread_pool_is_capped_by_cpus_and_memory_unless_env_overridden() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(super::resolve_max_blocking_threads(None, 18, None), 32);
-        assert_eq!(super::resolve_max_blocking_threads(None, 4, None), 16);
-        assert_eq!(super::resolve_max_blocking_threads(None, 10, None), 24);
-        assert_eq!(super::resolve_max_blocking_threads(None, 8, Some(GIB)), 12);
+    fn blocking_thread_cap_takes_a_trimmed_override_from_one_to_4096() {
+        let unused_default = || -> usize { panic!("probed the machine despite a valid override") };
         assert_eq!(
-            super::resolve_max_blocking_threads(Some("24"), 18, None),
+            super::runtime_max_blocking_threads(Some("24"), 0, unused_default),
             24
         );
-        assert_eq!(super::resolve_max_blocking_threads(Some("1"), 18, None), 1);
-        assert_eq!(super::resolve_max_blocking_threads(Some("0"), 18, None), 32);
         assert_eq!(
-            super::resolve_max_blocking_threads(Some("not-a-number"), 4, None),
-            16
+            super::runtime_max_blocking_threads(Some(" 8\n"), 0, unused_default),
+            8
         );
+        assert_eq!(
+            super::runtime_max_blocking_threads(Some("1"), 6, unused_default),
+            1
+        );
+        assert_eq!(
+            super::runtime_max_blocking_threads(Some("4096"), 0, unused_default),
+            4096
+        );
+    }
+
+    #[test]
+    fn blocking_thread_cap_falls_back_to_the_default_plus_explicit_install_targets() {
+        assert_eq!(super::runtime_max_blocking_threads(None, 0, || 16), 16);
+        assert_eq!(super::runtime_max_blocking_threads(None, 20, || 16), 36);
+        let overflowing = usize::MAX.to_string();
+        for invalid in ["0", "-1", "", "not-a-number", "4097", overflowing.as_str()] {
+            assert_eq!(
+                super::runtime_max_blocking_threads(Some(invalid), 4, || 12),
+                16,
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            super::runtime_max_blocking_threads(None, usize::MAX, || 32),
+            super::MAX_BLOCKING_THREADS_LIMIT
+        );
+    }
+
+    #[test]
+    fn an_explicit_workspace_concurrency_adds_its_install_targets() {
+        let cli = Cli::try_parse_from([
+            "lpm",
+            "install",
+            "--recursive",
+            "--workspace-concurrency",
+            "20",
+        ])
+        .unwrap();
+        assert_eq!(super::explicit_install_targets(cli.command.as_ref()), 20);
     }
 }

@@ -46,6 +46,7 @@ mod peer;
 pub(crate) mod policy_extensions;
 mod ready_file_admission;
 mod recursive;
+pub(crate) use recursive::explicit_workspace_install_concurrency;
 mod replay;
 mod report_capture;
 mod reporting;

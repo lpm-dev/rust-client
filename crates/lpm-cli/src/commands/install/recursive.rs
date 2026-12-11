@@ -1636,7 +1636,9 @@ fn resolve_workspace_install_concurrency(
     limit.min(target_count.max(1))
 }
 
-fn explicit_workspace_install_concurrency(cli_override: Option<NonZeroUsize>) -> Option<usize> {
+pub(crate) fn explicit_workspace_install_concurrency(
+    cli_override: Option<NonZeroUsize>,
+) -> Option<usize> {
     cli_override.map(NonZeroUsize::get).or_else(|| {
         std::env::var(ENV_WORKSPACE_CONCURRENCY)
             .ok()
