@@ -997,15 +997,15 @@ fn spanning_withheld_rule(text: &str, folder: &Path, names_checked_below: &Path)
 }
 
 /// How many bytes of regex the workspace and dependency read rules of one
-/// profile may hold before the kernel refuses it whatever else it holds.
-/// Each regex rule, cut to [`REGEX_PATH_BUDGET`], compiles as an object of
-/// its own, so none comes near the kernel's 64 KB limit on one (a
-/// `subpath` rule apiece shares one, which some 1,500 store packages fill).
-/// What bounds a profile of them is its whole compiled size: measured with
-/// `sandbox-exec`, 4,500 store package paths (about 250 KB of these
-/// regexes) still apply and 5,000 are refused as too large. The other rules
-/// of a profile take some of that room too, so a profile near this is
-/// tried before use ([`crate::macos`]).
+/// profile may hold before no profile with them applies. Each regex rule,
+/// cut to [`REGEX_PATH_BUDGET`], compiles as an object of its own, so none
+/// comes near the kernel's 64 KB limit on one (a `subpath` rule apiece
+/// shares one, which some 1,500 store packages fill). What bounds a profile
+/// of them is its whole compiled size: measured with `sandbox-exec` on
+/// macOS 27, it takes about 250 to 270 KB of dependency regexes (3,000 to
+/// 5,300 store packages, as their names vary) and about 200 KB of workspace
+/// regexes. So the estimate widens only past this, and the backend tries
+/// any long profile before use ([`crate::macos`]).
 const READ_RULES_LIMIT: usize = 300 * 1024;
 
 /// The bytes a dependency rule adds around its factored paths
