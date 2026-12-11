@@ -1149,6 +1149,7 @@ pub(crate) fn try_workspace_up_to_date(
             || crate::install_recovery::pending(&target_dir)
             || target_dir.join("Package.swift").exists()
             || (target.has_node_modules && !target_dir.join("node_modules").is_dir())
+            || !lpm_linker::v2::workspace_member_bins_ready(&target_dir)
         {
             return Ok(None);
         }

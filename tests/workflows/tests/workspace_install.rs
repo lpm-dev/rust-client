@@ -10760,6 +10760,99 @@ fn member_bin_shim(project: &TempProject, dir: &str, command: &str) -> std::path
         .join(name)
 }
 
+#[tokio::test]
+async fn a_member_bin_built_after_an_install_is_shimmed_by_the_next_install() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        for (dir, args) in [
+            ("packages/app", &[][..]),
+            ("", &["--recursive"][..]),
+            ("", &[][..]),
+        ] {
+            let context = format!("{store_version}, {dir:?} {args:?}");
+            let project = TempProject::empty(
+                r#"{ "name": "late-bin", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+            );
+            write_members(
+                &project,
+                &[
+                    (
+                        "tool",
+                        r#"{ "name": "tool", "version": "1.0.0", "bin": { "tool-cli": "dist/cli.js" } }"#,
+                        "",
+                    ),
+                    (
+                        "app",
+                        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "tool": "workspace:*" } }"#,
+                        "",
+                    ),
+                ],
+            );
+            // The build writes into a folder that exists already, so the
+            // member's own folder doesn't change.
+            project.write_file("packages/tool/dist/.gitkeep", "");
+            let bare_install = || {
+                lpm(&project)
+                    .env("LPM_REGISTRY_URL", mock.url())
+                    .env("LPM_STORE_VERSION", store_version)
+                    .current_dir(project.path().join(dir))
+                    .arg("install")
+                    .args(args)
+                    .output()
+                    .expect("run install")
+            };
+            assert_install_succeeded(
+                &install_with(&project, &mock, dir, store_version, args),
+                &format!("{context}: before the tool is built"),
+            );
+            assert_install_succeeded(
+                &bare_install(),
+                &format!("{context}: again before the tool is built"),
+            );
+            let shim = member_bin_shim(&project, "packages/app", "tool-cli");
+            assert!(
+                shim.symlink_metadata().is_err(),
+                "{context}: a bin whose script isn't built yet has no shim"
+            );
+
+            project.write_file(
+                "packages/tool/dist/cli.js",
+                "#!/usr/bin/env node\nprocess.stdout.write('built');\n",
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    project.path().join("packages/tool/dist/cli.js"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            // As a user runs it: a bare install takes the fast lane when the
+            // project looks up to date.
+            for step in ["after the tool is built", "once nothing changed"] {
+                assert_install_succeeded(&bare_install(), &format!("{context}: {step}"));
+                assert!(
+                    shim.symlink_metadata().is_ok(),
+                    "{context}: {step}, the bin built since the last install has its shim"
+                );
+                #[cfg(unix)]
+                {
+                    let ran = std::process::Command::new(&shim)
+                        .output()
+                        .expect("run the shim");
+                    assert_eq!(
+                        String::from_utf8_lossy(&ran.stdout),
+                        "built",
+                        "{context}: {step}, the shim runs the built script\nstderr: {}",
+                        String::from_utf8_lossy(&ran.stderr)
+                    );
+                }
+            }
+        }
+    }
+}
+
 const GENERATE_BIN: &str = r#"node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.writeFileSync('bin/cli.js','#!/usr/bin/env node\\n');fs.chmodSync('bin/cli.js',0o755)\""#;
 
 #[tokio::test]

@@ -389,6 +389,72 @@ pub struct WorkspaceMemberBinSource<'a> {
 /// reconciles to its own.
 const WORKSPACE_MEMBER_BINS_RECORD: &str = ".workspace-member-bins";
 
+/// The record, beside [`WORKSPACE_MEMBER_BINS_RECORD`], of the member bins
+/// left out because the member hadn't built their scripts yet: one script
+/// per line, as a path from `node_modules` through the project's link to the
+/// member. Present only while there are some, so a project without any pays
+/// one failed open to check (see [`workspace_member_bins_ready`]).
+const UNBUILT_MEMBER_BINS_RECORD: &str = ".workspace-member-bins-unbuilt";
+
+/// Whether the member bins a project's last linking left out because their
+/// scripts weren't built still have none. `false` once a member has built
+/// one, so an install that is otherwise up to date links the project's
+/// member bins again.
+pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
+    let node_modules = project_dir.join("node_modules");
+    let mut record = node_modules.join(".lpm");
+    record.push(UNBUILT_MEMBER_BINS_RECORD);
+    let Ok(content) =
+        lpm_common::read_text_file_capped(&record, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return true;
+    };
+    let mut script = PathBuf::with_capacity(node_modules.as_os_str().len() + 64);
+    content
+        .lines()
+        .filter(|line| is_recorded_script_path(line))
+        .all(|line| {
+            script.clear();
+            script.push(&node_modules);
+            script.push(line);
+            std::fs::metadata(&script).is_err()
+        })
+}
+
+/// The script `bin_rel_path` of the member linked as `link_name`, as the
+/// record holds it: `/`-separated plain names from `node_modules`. `None`
+/// for a path that would leave the member, which is never shimmed anyway.
+fn recorded_script_path(link_name: &str, bin_rel_path: &str) -> Option<String> {
+    let mut script = String::with_capacity(link_name.len() + bin_rel_path.len() + 1);
+    for component in Path::new(link_name)
+        .components()
+        .chain(Path::new(bin_rel_path).components())
+    {
+        match component {
+            std::path::Component::Normal(name) => {
+                if !script.is_empty() {
+                    script.push('/');
+                }
+                script.push_str(name.to_str()?);
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    is_recorded_script_path(&script).then_some(script)
+}
+
+/// Whether `line` is a script path the record could hold: relative, and
+/// never leaving `node_modules`.
+fn is_recorded_script_path(line: &str) -> bool {
+    let path = Path::new(line);
+    !line.is_empty()
+        && path.is_relative()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
 /// Write `node_modules/.bin` shims for the bins of the workspace members a
 /// project links. Each reaches its script through the project's own link to
 /// the member, by a path relative to the shim, so an edit to the member's
@@ -432,6 +498,7 @@ pub fn link_workspace_member_bins_with(
     let project_node_modules = project_dir.join("node_modules");
     let bin_dir = project_node_modules.join(".bin");
     let mut desired: Vec<MemberShimCandidate> = Vec::new();
+    let mut unbuilt = Vec::new();
     for member in members {
         member_shims(
             &project_node_modules,
@@ -439,9 +506,10 @@ pub fn link_workspace_member_bins_with(
             member,
             missing,
             &mut desired,
+            &mut unbuilt,
         );
     }
-    write_member_shims(&project_node_modules, desired)
+    write_member_shims(&project_node_modules, desired, &unbuilt)
 }
 
 /// The member shims a project's linked workspace members call for, kept
@@ -459,6 +527,8 @@ struct PlannedMemberBins {
     folder: PathBuf,
     /// The member's shims as last read; `None` until read.
     shims: Option<Vec<MemberShimCandidate>>,
+    /// The scripts that read found not built yet.
+    unbuilt: Vec<String>,
     /// Whether that read left a bin out for a reporting pass.
     left_out: bool,
 }
@@ -473,6 +543,7 @@ impl WorkspaceMemberBinPlan {
                     link_name: member.link_name.to_string(),
                     folder: member.folder.to_path_buf(),
                     shims: None,
+                    unbuilt: Vec::new(),
                     left_out: false,
                 })
                 .collect(),
@@ -499,6 +570,7 @@ impl WorkspaceMemberBinPlan {
                 || (missing == MissingBinTarget::Warn && member.left_out);
             if stale {
                 let mut shims = Vec::new();
+                member.unbuilt.clear();
                 member.left_out = member_shims(
                     &project_node_modules,
                     &bin_dir,
@@ -508,29 +580,35 @@ impl WorkspaceMemberBinPlan {
                     },
                     missing,
                     &mut shims,
+                    &mut member.unbuilt,
                 );
                 member.shims = Some(shims);
             }
             wanted += member.shims.as_ref().map_or(0, Vec::len);
         }
         let mut desired = Vec::with_capacity(wanted);
+        let mut unbuilt = Vec::new();
         for member in &self.members {
             desired.extend(member.shims.iter().flatten().cloned());
+            unbuilt.extend(member.unbuilt.iter().cloned());
         }
-        write_member_shims(&project_node_modules, desired)
+        write_member_shims(&project_node_modules, desired, &unbuilt)
     }
 }
 
 /// Put `desired` in `project_node_modules/.bin`, one shim per command, and
 /// remove the shims an earlier pass recorded that it no longer holds.
+/// Records the `unbuilt` scripts of the bins left out for now.
 fn write_member_shims(
     project_node_modules: &Path,
     desired: Vec<MemberShimCandidate>,
+    unbuilt: &[String],
 ) -> Result<usize, LpmError> {
     let bin_dir = project_node_modules.join(".bin");
     let state_dir = project_node_modules.join(".lpm");
     let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
     let state_dir_is_real = is_real_dir(&state_dir)?;
+    record_unbuilt_member_bins(&state_dir, state_dir_is_real, unbuilt)?;
     let previous = if state_dir_is_real {
         read_member_bins_record(&record_path)
     } else {
@@ -594,6 +672,30 @@ fn write_member_shims(
         write_member_bins_record(&record_path, &owned)?;
     }
     Ok(owned.len())
+}
+
+/// Keep the record of the `unbuilt` member scripts in `state_dir`, or take
+/// it away when there are none.
+fn record_unbuilt_member_bins(
+    state_dir: &Path,
+    state_dir_is_real: bool,
+    unbuilt: &[String],
+) -> Result<(), LpmError> {
+    let record_path = state_dir.join(UNBUILT_MEMBER_BINS_RECORD);
+    if unbuilt.is_empty() {
+        return if state_dir_is_real {
+            remove_member_bins_record(&record_path)
+        } else {
+            Ok(())
+        };
+    }
+    crate::validation::ensure_child_dir(state_dir, "project state")?;
+    let mut content = String::with_capacity(unbuilt.iter().map(|script| script.len() + 1).sum());
+    for script in unbuilt {
+        content.push_str(script);
+        content.push('\n');
+    }
+    lpm_common::write_file_atomic(&record_path, content.as_bytes()).map_err(LpmError::Io)
 }
 
 /// Whether `path` is a real directory (not a link or junction to one);
@@ -704,13 +806,15 @@ impl MemberShim {
 /// With [`MissingBinTarget::Skip`] nothing is reported: a bin whose script
 /// doesn't exist yet, or that can't be shimmed as it stands (a script may
 /// still be writing it), is left out for a reporting pass to read again.
-/// Returns whether one was.
+/// Returns whether one was. Each script not built yet goes in `unbuilt`, as
+/// a path from `node_modules` through the project's link to the member.
 fn member_shims(
     project_node_modules: &Path,
     bin_dir: &Path,
     member: &WorkspaceMemberBinSource<'_>,
     missing: MissingBinTarget,
     shims: &mut Vec<MemberShimCandidate>,
+    unbuilt: &mut Vec<String>,
 ) -> bool {
     let mut left_out = false;
     let quiet = missing == MissingBinTarget::Skip;
@@ -737,9 +841,14 @@ fn member_shims(
             }
             continue;
         }
-        if quiet && std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err() {
-            left_out = true;
-            continue;
+        if std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err() {
+            if let Some(script) = recorded_script_path(member.link_name, &bin_rel_path) {
+                unbuilt.push(script);
+            }
+            if quiet {
+                left_out = true;
+                continue;
+            }
         }
         if let Err(reason) = validate_bin_target_confined(member.folder, &bin_rel_path) {
             if quiet {

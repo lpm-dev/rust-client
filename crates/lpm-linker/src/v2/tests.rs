@@ -3563,6 +3563,72 @@ fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refres
     );
 }
 
+#[test]
+fn member_bins_are_ready_until_a_member_builds_a_script_its_shims_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir_all(&node_modules).unwrap();
+    let late = dir.path().join("packages/late");
+    std::fs::create_dir_all(late.join("bin")).unwrap();
+    std::fs::write(
+        late.join("package.json"),
+        r#"{"name":"late","version":"1.0.0","bin":{"late":"./bin/cli.js"}}"#,
+    )
+    .unwrap();
+    crate::link_workspace_member(&node_modules, "late", &late).unwrap();
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "late",
+        folder: &late,
+    }];
+    let record = node_modules.join(".lpm/.workspace-member-bins-unbuilt");
+
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "late/bin/cli.js\n",
+        "the script not built yet is recorded through the project's link"
+    );
+    assert!(workspace_member_bins_ready(&project));
+
+    let script = late.join("bin/cli.js");
+    std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(
+        !workspace_member_bins_ready(&project),
+        "a script built since the last linking calls for linking again"
+    );
+
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
+    assert!(!record.exists(), "nothing is left out once it is built");
+    assert!(workspace_member_bins_ready(&project));
+}
+
+#[test]
+fn member_bin_readiness_reads_only_scripts_inside_node_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let state = project.join("node_modules/.lpm");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(project.join("outside.js"), "").unwrap();
+    std::fs::write(project.join("node_modules/inside.js"), "").unwrap();
+    let outside = project.join("outside.js");
+    std::fs::write(
+        state.join(".workspace-member-bins-unbuilt"),
+        format!("../outside.js\n{}\n\n./inside.js\n", outside.display()),
+    )
+    .unwrap();
+
+    assert!(
+        workspace_member_bins_ready(&project),
+        "a line that leaves node_modules, or isn't a plain path in it, is never read"
+    );
+}
+
 /// A workspace member folder `name` under `root` declaring the bin `cmd`.
 #[cfg(unix)]
 fn member_with_bin(root: &Path, name: &str, cmd: &str) -> PathBuf {
