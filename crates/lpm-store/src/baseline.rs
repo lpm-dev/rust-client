@@ -2125,4 +2125,47 @@ mod tests {
             "lookups keep one entry per graph digest"
         );
     }
+
+    /// A linked folder's store entry leads to the user's own folder, not to
+    /// stored content, so the walk lists no package directory for it,
+    /// whether the project links it or reaches it through a dependency.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_index_never_lists_a_linked_folders_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let v2 = crate::v2::Store::from_lpm_root_for_version(&lpm_root, crate::StoreVersion::V2);
+        let member_digest = "5555555555555555".repeat(4);
+        let member = write_link_entry(&v2, "member", "5555555555555555", &member_digest, &[]);
+        let folder = dir.path().join("workspace").join("member");
+        std::fs::create_dir_all(&folder).unwrap();
+        let member_package_dir = member.join("node_modules").join("member");
+        std::fs::remove_dir_all(&member_package_dir).unwrap();
+        std::os::unix::fs::symlink(&folder, &member_package_dir).unwrap();
+        let sidecar = crate::v2::link_meta::LinkMeta::read_from(&member)
+            .unwrap()
+            .for_linked_directory();
+        sidecar.write_to(&member).unwrap();
+        let dependent_digest = "6666666666666666".repeat(4);
+        let dependent = write_link_entry(
+            &v2,
+            "dependent",
+            "6666666666666666",
+            &dependent_digest,
+            &[("member", &member_digest)],
+        );
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        for (entry, name) in [(&dependent, "dependent"), (&member, "member")] {
+            std::os::unix::fs::symlink(
+                entry.join("node_modules").join(name),
+                project.join("node_modules").join(name),
+            )
+            .unwrap();
+        }
+
+        let index = V2BaselineIndex::for_project(&project, &lpm_root);
+        let reached: Vec<_> = index.materialized_package_dirs().collect();
+        assert_eq!(reached, vec![dependent.join("node_modules/dependent")]);
+    }
 }
