@@ -451,9 +451,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             .with_workspace_specs(workspace_specs)
                             .with_undeclared_names(promoted_workspace_registry_roots.clone());
 
-                        let (resolve_res, initial_batch_ms_measured): (
+                        let (resolve_res, initial_batch_ms_measured, union_release): (
                             Result<lpm_resolver::ResolveResult, LpmError>,
                             u128,
+                            Option<Arc<workspace_resolution::UnionMetadataRelease>>,
                         ) = if fusion_enabled_local {
                             let fetch_overlap_allowed_local = fetch_overlap_enabled(
                                 fusion_enabled_local,
@@ -716,10 +717,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 },
                             )
                             .await?;
+                            let mut union_release = None;
                             let res = match union_result {
-                        workspace_resolution::WorkspaceUnionResolution::Projected(result) => {
+                        workspace_resolution::WorkspaceUnionResolution::Projected(projection) => {
                             drop(selected_package_tx);
-                            Ok(*result)
+                            union_release = projection.release;
+                            Ok(*projection.result)
                         }
                         workspace_resolution::WorkspaceUnionResolution::Isolated(union_timing) => {
                             lpm_resolver::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
@@ -775,7 +778,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 guard => drop(guard),
                             }
                             drop(held_selected_tx);
-                            (res, 0u128)
+                            (res, 0u128, union_release)
                         } else {
                             let dep_names: Vec<String> = deps
                                 .iter()
@@ -905,7 +908,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 skipped_auth: dispatcher_counters.skipped_auth,
                             });
 
-                            (resolve_res_legacy, batch_ms)
+                            (resolve_res_legacy, batch_ms, None)
                         };
                         initial_batch_ms = initial_batch_ms_measured;
 
@@ -960,6 +963,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             &resolve_result.cache,
                         );
                         let latest = build_latest_versions(&resolve_result.cache);
+                        // The last importer to let go of a workspace union's
+                        // metadata trims the allocator, so the metadata goes first.
+                        drop(resolve_result);
+                        drop(union_release);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
                         apply_post_resolve_directory_link_fixup(
                             &mut packages,

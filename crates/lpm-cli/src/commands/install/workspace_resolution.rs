@@ -236,6 +236,14 @@ impl WorkspaceResolutionCoordinator {
         coordinator
     }
 
+    #[cfg(test)]
+    fn with_union_allocator_trim(mut self, trim: AllocatorTrim) -> Self {
+        if let Some(union) = self.union.as_mut() {
+            union.trim_allocator = trim;
+        }
+        self
+    }
+
     async fn enter(self: &Arc<Self>, index: usize) -> Arc<WorkspaceResolutionTask> {
         let reserved_permit = if self.root_index == Some(index) {
             self.reserved_root_permit
@@ -342,11 +350,15 @@ impl WorkspaceResolutionCoordinator {
     }
 }
 
+/// Returns freed memory to the system after a phase.
+type AllocatorTrim = Arc<dyn Fn() + Send + Sync>;
+
 struct WorkspaceUnionState {
     requests: std::sync::Mutex<Vec<Option<WorkspaceUnionRequest>>>,
     results: std::sync::Mutex<Vec<Option<WorkspaceUnionResult>>>,
     submitted: std::sync::atomic::AtomicUsize,
     ready: Notify,
+    trim_allocator: AllocatorTrim,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -366,6 +378,7 @@ impl WorkspaceUnionState {
             results: std::sync::Mutex::new((0..target_count).map(|_| None).collect()),
             submitted: std::sync::atomic::AtomicUsize::new(0),
             ready: Notify::new(),
+            trim_allocator: Arc::new(crate::trim_allocator_after_phase),
         }
     }
 }
@@ -385,15 +398,39 @@ pub(super) struct WorkspaceUnionRequest {
 }
 
 enum WorkspaceUnionResult {
-    Projected(Box<lpm_resolver::ResolveResult>),
+    Projected(
+        Box<lpm_resolver::ResolveResult>,
+        Option<Arc<UnionMetadataRelease>>,
+    ),
     Isolated(Option<lpm_resolver::WorkspaceUnionStageTiming>),
     Failed(lpm_resolver::ResolveError),
     AnotherImporterFailed,
 }
 
 pub(super) enum WorkspaceUnionResolution {
-    Projected(Box<lpm_resolver::ResolveResult>),
+    Projected(UnionProjection),
     Isolated(Option<lpm_resolver::WorkspaceUnionStageTiming>),
+}
+
+/// One importer's share of a workspace union resolution.
+pub(super) struct UnionProjection {
+    pub(super) result: Box<lpm_resolver::ResolveResult>,
+    /// Kept until `result` is gone: the union's package metadata lives as
+    /// long as any importer's result.
+    pub(super) release: Option<Arc<UnionMetadataRelease>>,
+}
+
+/// Shared by every projection of a union whose importers all projected:
+/// when the last one drops, the union's metadata is gone and the allocator
+/// is trimmed.
+pub(super) struct UnionMetadataRelease {
+    trim_allocator: AllocatorTrim,
+}
+
+impl Drop for UnionMetadataRelease {
+    fn drop(&mut self) {
+        (self.trim_allocator)();
+    }
 }
 
 struct RootProviderState {
@@ -905,7 +942,12 @@ pub(super) async fn resolve_workspace_union(
             LpmError::Internal("workspace union resolver completed without a result".to_string())
         })?;
     match result {
-        WorkspaceUnionResult::Projected(result) => Ok(WorkspaceUnionResolution::Projected(result)),
+        WorkspaceUnionResult::Projected(result, release) => {
+            Ok(WorkspaceUnionResolution::Projected(UnionProjection {
+                result,
+                release,
+            }))
+        }
         WorkspaceUnionResult::Isolated(timing) => Ok(WorkspaceUnionResolution::Isolated(timing)),
         WorkspaceUnionResult::Failed(error) => {
             Err(crate::resolver_error::resolver_error_to_lpm(error))
@@ -1056,7 +1098,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
                 for (index, projection) in indices.into_iter().zip(projected) {
                     if let Some(projection) = projection {
                         results[index] =
-                            Some(WorkspaceUnionResult::Projected(Box::new(projection)));
+                            Some(WorkspaceUnionResult::Projected(Box::new(projection), None));
                     }
                 }
             }
@@ -1077,14 +1119,21 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
 
     let all_projected = results
         .iter()
-        .all(|result| matches!(result, Some(WorkspaceUnionResult::Projected(_))));
+        .all(|result| matches!(result, Some(WorkspaceUnionResult::Projected(..))));
     for request in &requests {
         request.client.clear_metadata_memory_cache();
     }
     drop(requests);
     if all_projected {
         coordinator.caches.clear_fact_caches();
-        crate::trim_allocator_after_phase();
+        let release = Arc::new(UnionMetadataRelease {
+            trim_allocator: Arc::clone(&union.trim_allocator),
+        });
+        for result in &mut results {
+            if let Some(WorkspaceUnionResult::Projected(_, slot)) = result {
+                *slot = Some(Arc::clone(&release));
+            }
+        }
     }
     *union
         .results
@@ -2363,11 +2412,23 @@ mod tests {
         Option<lpm_resolver::ResolveResult>,
         Option<lpm_resolver::ResolveResult>,
     ) {
-        let coordinator = Arc::new(WorkspaceResolutionCoordinator::new_union_at_unix(
-            2,
-            None,
-            current_unix_timestamp(),
-        ));
+        let coordinator =
+            WorkspaceResolutionCoordinator::new_union_at_unix(2, None, current_unix_timestamp());
+        let (first, second) =
+            workspace_union_resolutions(coordinator, first_route, second_route).await;
+        let projected = |resolution| match resolution {
+            WorkspaceUnionResolution::Projected(projection) => Some(*projection.result),
+            WorkspaceUnionResolution::Isolated(_) => None,
+        };
+        (projected(first), projected(second))
+    }
+
+    async fn workspace_union_resolutions(
+        coordinator: WorkspaceResolutionCoordinator,
+        first_route: lpm_registry::RouteTable,
+        second_route: lpm_registry::RouteTable,
+    ) -> (WorkspaceUnionResolution, WorkspaceUnionResolution) {
+        let coordinator = Arc::new(coordinator);
         let local = tokio::task::LocalSet::new();
         let (first, second) = local
             .run_until(async {
@@ -2399,14 +2460,7 @@ mod tests {
                 )
             })
             .await;
-        let projected = |resolution| match resolution {
-            WorkspaceUnionResolution::Projected(result) => Some(*result),
-            WorkspaceUnionResolution::Isolated(_) => None,
-        };
-        (
-            projected(first.unwrap().unwrap()),
-            projected(second.unwrap().unwrap()),
-        )
+        (first.unwrap().unwrap(), second.unwrap().unwrap())
     }
 
     async fn fact_caches_for_resolution_importers(
@@ -3401,6 +3455,40 @@ mod tests {
         coordinator.keep_failure(&mut kept, 0, primary);
         coordinator.keep_failure(&mut kept, 1, follow_on);
         assert_eq!(kept.unwrap().error_code(), "not_found");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_union_trims_the_allocator_once_the_last_projection_is_dropped() {
+        let trims = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted_trims = Arc::clone(&trims);
+        let coordinator =
+            WorkspaceResolutionCoordinator::new_union_at_unix(2, None, current_unix_timestamp())
+                .with_union_allocator_trim(Arc::new(move || {
+                    counted_trims.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }));
+        let route = || lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let (first, second) = workspace_union_resolutions(coordinator, route(), route()).await;
+        assert!(matches!(first, WorkspaceUnionResolution::Projected(_)));
+        assert!(matches!(second, WorkspaceUnionResolution::Projected(_)));
+        let trimmed = || trims.load(std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(
+            trimmed(),
+            0,
+            "trimmed while every projection still held the metadata"
+        );
+        drop(first);
+        assert_eq!(
+            trimmed(),
+            0,
+            "trimmed while one projection still held the metadata"
+        );
+        drop(second);
+        assert_eq!(
+            trimmed(),
+            1,
+            "the last projection's drop must trim exactly once"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
