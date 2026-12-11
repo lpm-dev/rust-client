@@ -1885,7 +1885,7 @@ async fn env_pull_overwrites_local_state_with_remote_environments() {
         String::from_utf8_lossy(&default_list.stderr),
     );
     assert_eq!(
-        parse_json_output(&default_list.stdout),
+        parse_json_output(&default_list.stdout)["values"],
         serde_json::json!({
             "API_URL": "https://api.example.com",
             "SHARED_ENV": "remote-default"
@@ -1902,8 +1902,13 @@ async fn env_pull_overwrites_local_state_with_remote_environments() {
         String::from_utf8_lossy(&live_list.stdout),
         String::from_utf8_lossy(&live_list.stderr),
     );
+    let live_list = parse_json_output(&live_list.stdout);
     assert_eq!(
-        parse_json_output(&live_list.stdout),
+        live_list["env"], "live",
+        "the envelope names the environment read"
+    );
+    assert_eq!(
+        live_list["values"],
         serde_json::json!({
             "LIVE_ONLY": "remote-live"
         })
@@ -1920,7 +1925,7 @@ async fn env_pull_overwrites_local_state_with_remote_environments() {
         String::from_utf8_lossy(&preview_list.stderr),
     );
     assert_eq!(
-        parse_json_output(&preview_list.stdout),
+        parse_json_output(&preview_list.stdout)["values"],
         serde_json::json!({})
     );
 
@@ -2001,7 +2006,7 @@ async fn env_pull_joined_org_selector_never_falls_back_to_personal_scope() {
         .output()
         .expect("failed to read local env after rejected organization pull");
     assert_eq!(
-        parse_json_output(&local.stdout),
+        parse_json_output(&local.stdout)["values"],
         serde_json::json!({ "KEEP": "local" })
     );
 }
@@ -4558,7 +4563,7 @@ async fn env_pull_with_json_overwrites_local_state_without_yes() {
         .expect("list the pulled values");
     assert!(list.status.success());
     assert_eq!(
-        parse_json_output(&list.stdout),
+        parse_json_output(&list.stdout)["values"],
         serde_json::json!({"API_URL": "https://api.example.com"})
     );
 }

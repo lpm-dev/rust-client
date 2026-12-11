@@ -509,13 +509,26 @@ pub(super) fn vars_list(
     let env_label = env_name.unwrap_or("default");
 
     if json_output {
-        if reveal {
-            println!("{}", serde_json::to_string_pretty(&secrets).unwrap());
-        } else {
-            let masked: std::collections::HashMap<&str, &str> =
-                secrets.keys().map(|k| (k.as_str(), "••••••••")).collect();
-            println!("{}", serde_json::to_string_pretty(&masked).unwrap());
-        }
+        let mut entries: Vec<(&str, &str)> = secrets
+            .iter()
+            .map(|(key, value)| {
+                let shown = if reveal {
+                    value.as_str()
+                } else {
+                    "••••••••"
+                };
+                (key.as_str(), shown)
+            })
+            .collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let listed = EnvListJson {
+            env: env_label,
+            entries: &entries,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&listed).expect("the env list should serialize")
+        );
     } else if secrets.is_empty() {
         output::info(&format!("No secrets in vault ({env_label})"));
         println!("  Run {} to add one", "lpm env set KEY".cyan());
@@ -542,6 +555,46 @@ pub(super) fn vars_list(
         }
     }
     Ok(())
+}
+
+/// `env list --json`: the listed values under `values`, and for scripts
+/// written before that envelope, each value under its own name too, unless
+/// the name is one of the envelope's fields. It serializes from the borrowed
+/// entries, so no value is copied before it's printed.
+struct EnvListJson<'a> {
+    env: &'a str,
+    entries: &'a [(&'a str, &'a str)],
+}
+
+/// The envelope's own fields, which no listed key may take over.
+const ENV_LIST_ENVELOPE: [&str; 4] = ["success", "env", "count", "values"];
+
+impl serde::Serialize for EnvListJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let legacy = self
+            .entries
+            .iter()
+            .filter(|(key, _)| !ENV_LIST_ENVELOPE.contains(key));
+        let mut map =
+            serializer.serialize_map(Some(ENV_LIST_ENVELOPE.len() + legacy.clone().count()))?;
+        map.serialize_entry("success", &true)?;
+        map.serialize_entry("env", self.env)?;
+        map.serialize_entry("count", &self.entries.len())?;
+        map.serialize_entry("values", &EnvListValues(self.entries))?;
+        for (key, shown) in legacy {
+            map.serialize_entry(key, shown)?;
+        }
+        map.end()
+    }
+}
+
+struct EnvListValues<'a>(&'a [(&'a str, &'a str)]);
+
+impl serde::Serialize for EnvListValues<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key, shown)| (key, shown)))
+    }
 }
 
 #[cfg(test)]
