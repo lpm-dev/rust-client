@@ -813,60 +813,37 @@ async fn strict_replay_failure_preserves_v1_project_links() {
 #[tokio::test]
 async fn strict_replay_rejects_substituted_local_peer_source() {
     let mock = MockRegistry::start().await;
-    for protocol in ["file:", "link:", "workspace:"] {
-        let workspace = protocol == "workspace:";
-        let peer_slot = if workspace { "expected" } else { "peer-alias" };
+    // A `workspace:` peer links the member's directory and records no row a
+    // lockfile could substitute.
+    for protocol in ["file:", "link:"] {
+        let peer_slot = "peer-alias";
         let project = TempProject::empty(
             r#"{"name":"consumer","dependencies":{"host":"file:./packages/host","other":"file:./packages/other","expected":"file:./packages/expected"}}"#,
         );
-        if workspace {
-            let mut root: serde_json::Value =
-                serde_json::from_str(&project.read_file("package.json")).unwrap();
-            root["workspaces"] =
-                serde_json::json!(["packages/app", "packages/host", "packages/expected"]);
-            root.as_object_mut().unwrap().remove("dependencies");
-            project.write_file("packages/app/package.json", r#"{"name":"app","version":"1.0.0","dependencies":{"host":"file:../host","expected":"workspace:*","other":"file:../other"}}"#);
-            project.write_file("package.json", &root.to_string());
-        }
         project.write_file(
             "packages/expected/package.json",
             r#"{"name":"expected","version":"1.0.0"}"#,
         );
         project.write_file(
             "packages/other/package.json",
-            &serde_json::json!({"name":if workspace {"expected"} else {"other"},"version":"1.0.0"})
-                .to_string(),
+            r#"{"name":"other","version":"1.0.0"}"#,
         );
-        project.write_file("packages/host/package.json", &serde_json::json!({"name":"host","version":"1.0.0","peerDependencies":{peer_slot:if workspace {"workspace:*".to_string()} else {format!("{protocol}../expected")}}}).to_string());
+        project.write_file(
+            "packages/host/package.json",
+            &serde_json::json!({"name":"host","version":"1.0.0","peerDependencies":{peer_slot:format!("{protocol}../expected")}}).to_string(),
+        );
         install(&project, &mock.url())
             .arg("--strict-peer-dependencies")
-            .args(if workspace {
-                &["--filter", "app"][..]
-            } else {
-                &[][..]
-            })
             .assert()
             .success();
         install(&project, &mock.url())
             .arg("--strict-peer-dependencies")
-            .args(if workspace {
-                &["--filter", "app"][..]
-            } else {
-                &[][..]
-            })
             .arg("--offline")
             .assert()
             .success();
-        if workspace {
-            let mut root: serde_json::Value =
-                serde_json::from_str(&project.read_file("package.json")).unwrap();
-            root["workspaces"] = serde_json::json!(["packages/app", "packages/expected"]);
-            project.write_file("package.json", &root.to_string());
-        }
         let mut union =
             lpm_lockfile::Lockfile::read_fast(&project.path().join("lpm.lock")).unwrap();
-        let importer = if workspace { "packages/app" } else { "." };
-        let mut lockfile = union.project_importer(importer).unwrap();
+        let mut lockfile = union.project_importer(".").unwrap();
         let other = lockfile
             .packages
             .iter()
@@ -893,21 +870,13 @@ async fn strict_replay_rejects_substituted_local_peer_source() {
         peer.target_name = other.name.clone();
         peer.target_version = other.version.clone();
         peer.target_wrapper_id = Some(other.source_kind().unwrap().unwrap().source_id());
-        if workspace {
-            union.importers.remove("packages/host");
-        }
-        union.replace_importer(importer, lockfile).unwrap();
+        union.replace_importer(".", lockfile).unwrap();
         union
             .write_to_file(&project.path().join("lpm.lock"))
             .unwrap();
         for args in [&["--frozen-lockfile"][..], &["--offline"][..]] {
             let output = install(&project, &mock.url())
                 .arg("--strict-peer-dependencies")
-                .args(if workspace {
-                    &["--filter", "app"][..]
-                } else {
-                    &[][..]
-                })
                 .args(args)
                 .assert()
                 .failure()

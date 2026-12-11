@@ -591,8 +591,15 @@ fn lpm_ci_rejects_workspace_member_dependency_edge_absent_from_lockfile() {
 
     install_workspace_once(&project);
     assert!(
-        project.path().join("node_modules/bar").exists(),
-        "a mutable install must reconcile the changed workspace dependency graph"
+        project
+            .path()
+            .join("packages/foo/node_modules/bar")
+            .exists(),
+        "a mutable install must reconcile the changed workspace dependency graph: foo's own install links bar"
+    );
+    assert!(
+        !project.path().join("node_modules/bar").exists(),
+        "the root doesn't declare bar"
     );
     assert_ne!(
         project.read_file("lpm.lock"),

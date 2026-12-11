@@ -190,7 +190,8 @@ struct PruneLinkEntry {
     raw_dir: PathBuf,
     graph_key_digest_hex: String,
     dependency_graph_keys: Vec<String>,
-    object_segment: String,
+    /// `None` for a linked directory's entry, which no object backs.
+    object_segment: Option<String>,
     last_referenced_at: Option<lpm_common::Timestamp>,
 }
 
@@ -1362,12 +1363,13 @@ fn compute_prune(
         }
         let sidecar_path = raw_dir.join(lpm_store::v2::LINK_META_FILENAME);
         let last_referenced_at = max_age.map(|_| meta.effective_last_referenced_at(&sidecar_path));
-        let object_segment = meta
-            .object_path
-            .strip_prefix("objects/")
-            .unwrap_or(&meta.object_path)
-            .trim_end_matches('/')
-            .to_owned();
+        let object_segment = (!meta.linked_directory).then(|| {
+            meta.object_path
+                .strip_prefix("objects/")
+                .unwrap_or(&meta.object_path)
+                .trim_end_matches('/')
+                .to_owned()
+        });
         all_link_entries.push(PruneLinkEntry {
             raw_dir,
             graph_key_digest_hex: meta.graph_key_digest_hex,
@@ -1462,7 +1464,9 @@ fn compute_prune(
         if orphan_link_set[index] {
             continue;
         }
-        object_referenced_segments.insert(entry.object_segment.as_str());
+        if let Some(segment) = &entry.object_segment {
+            object_referenced_segments.insert(segment.as_str());
+        }
     }
     let live_graph_keys = if build_full_plan {
         all_link_entries
@@ -1638,21 +1642,56 @@ fn add_canonical_link_to_store(
     links_roots_canonical: &[PathBuf],
     outputs: &mut [HashSet<PathBuf>],
 ) -> Result<(), LpmError> {
-    let canonical = std::fs::canonicalize(candidate)
-        .map_err(|error| prune_inspection_error(candidate, error))?;
-    for (links_root, output) in links_roots_canonical.iter().zip(outputs) {
-        add_canonical_if_link_descendant(&canonical, links_root, output);
+    // A store entry that links a local folder resolves to that folder, or to
+    // nothing once the folder moves, so a project link to it is found by the
+    // entry it names.
+    let add_named_entry = |outputs: &mut [HashSet<PathBuf>]| {
+        let Some(entry_package_dir) = link_target_without_its_last_hop(candidate) else {
+            return false;
+        };
+        let mut found = false;
+        for (links_root, output) in links_roots_canonical.iter().zip(outputs) {
+            found |= add_canonical_if_link_descendant(&entry_package_dir, links_root, output);
+        }
+        found
+    };
+    let canonical = match std::fs::canonicalize(candidate) {
+        Ok(canonical) => canonical,
+        Err(_) if add_named_entry(outputs) => return Ok(()),
+        Err(error) => return Err(prune_inspection_error(candidate, error)),
+    };
+    let mut found = false;
+    for (links_root, output) in links_roots_canonical.iter().zip(outputs.iter_mut()) {
+        found |= add_canonical_if_link_descendant(&canonical, links_root, output);
+    }
+    if !found {
+        add_named_entry(outputs);
     }
     Ok(())
+}
+
+/// The canonical form of the path the link `candidate` names, with every
+/// directory leading to it resolved but the path itself not followed.
+fn link_target_without_its_last_hop(candidate: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(candidate).ok()?;
+    let target = if target.is_absolute() {
+        target
+    } else {
+        candidate.parent()?.join(target)
+    };
+    let name = target.file_name()?;
+    let mut resolved = std::fs::canonicalize(target.parent()?).ok()?;
+    resolved.push(name);
+    Some(resolved)
 }
 
 fn add_canonical_if_link_descendant(
     canonical: &Path,
     links_root_canonical: &Path,
     out: &mut HashSet<PathBuf>,
-) {
+) -> bool {
     if !canonical.starts_with(links_root_canonical) {
-        return;
+        return false;
     }
     // The canonical path is `<store>/links/<key>/node_modules/<pkg>/`.
     // The `links/<key>` directory itself is the link entry root —
@@ -1663,7 +1702,9 @@ fn add_canonical_if_link_descendant(
     }
     if walk.parent() == Some(links_root_canonical) {
         out.insert(walk);
+        return true;
     }
+    false
 }
 
 /// clap `value_parser` for `lpm cache prune --max-age`: a whole number of
@@ -2177,8 +2218,8 @@ mod tests {
     use lpm_common::known_projects::{Entry, Registry};
     #[cfg(unix)]
     use lpm_store::v2::{
-        DepLink, GraphKey, GraphKeyInputs, LinkEntryRequest, LinkMetaPlatform, LinkerModeTag,
-        PlatformTuple,
+        DepLink, GraphKey, GraphKeyInputs, LinkEntryRequest, LinkMetaPlatform,
+        LinkedDirectoryEntryRequest, LinkerModeTag, PlatformTuple,
     };
     #[cfg(unix)]
     use std::sync::Arc;
@@ -3105,6 +3146,221 @@ mod tests {
         assert!(
             err.to_string().contains("disagrees with installed link"),
             "symlink traversal must fall back to canonicalize and reject: {err}"
+        );
+    }
+
+    /// A workspace member folder under `dir` and the store entry linking
+    /// it, keyed `key`.
+    #[cfg(unix)]
+    fn linked_member_entry(dir: &Path, store: &V2Store, key: &Arc<GraphKey>) -> PathBuf {
+        let member = dir.join("workspace/packages/member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            br#"{"name":"member","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        store
+            .populate_linked_directory_entry(LinkedDirectoryEntryRequest {
+                graph_key: Arc::clone(key),
+                source_sri: synthetic_sri(b"linked/member"),
+                directory: member.clone(),
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        member
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_keeps_a_linked_member_entry_a_retained_package_reaches_without_an_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        linked_member_entry(dir.path(), &store, &member_key);
+        let consumer_key = entry_depending_on_member(&store, &member_key);
+        let project = dir.path().join("project");
+        synthesize_project(&project, &store, &[("consumer", consumer_key)]);
+        known_projects::register(&root.known_projects(), &project).unwrap();
+
+        let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
+
+        assert_eq!(summary.link_entries_total, 2);
+        assert_eq!(summary.link_entries_reachable, 2);
+        assert!(summary.link_entries_orphaned.is_empty());
+        assert_eq!(summary.object_entries_total, 1);
+        assert_eq!(summary.object_entries_reachable, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_finds_a_linked_member_entry_a_project_links_to_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        linked_member_entry(dir.path(), &store, &member_key);
+        let project = dir.path().join("project");
+        synthesize_project(&project, &store, &[("member", member_key)]);
+        known_projects::register(&root.known_projects(), &project).unwrap();
+
+        let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
+
+        assert_eq!(summary.link_entries_reachable, 1);
+        assert!(summary.link_entries_orphaned.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_apply_removes_an_unused_linked_member_entry_and_keeps_the_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let unrelated = dir.path().join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        known_projects::register(&root.known_projects(), &unrelated).unwrap();
+
+        let summary = run_locked(
+            &root,
+            &store,
+            &PruneFlags {
+                apply: true,
+                ..PruneFlags::default()
+            },
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert!(summary.applied);
+        assert_eq!(summary.link_entries_orphaned.len(), 1);
+        assert!(summary.object_entries_orphaned.is_empty());
+        assert!(!store.paths().link_dir(&member_key).exists());
+        assert_eq!(
+            std::fs::read(member.join("package.json")).unwrap(),
+            br#"{"name":"member","version":"1.0.0"}"#
+        );
+    }
+
+    /// A registry package's entry depending on the linked member entry
+    /// `member_key`, keyed `consumer`.
+    #[cfg(unix)]
+    fn entry_depending_on_member(store: &V2Store, member_key: &Arc<GraphKey>) -> Arc<GraphKey> {
+        let consumer_sri = synthetic_sri(b"linked/consumer-of-member");
+        write_object(store, &consumer_sri);
+        let consumer_key = key_for("consumer", "1.0.0");
+        store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: consumer_key.clone(),
+                source_sri: consumer_sri.clone(),
+                object_dir: store.paths().object_dir(&consumer_sri).unwrap(),
+                deps: vec![DepLink {
+                    local: "member".into(),
+                    target: Arc::clone(member_key),
+                }],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        consumer_key
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_apply_removes_the_entries_of_a_removed_workspace_without_following_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let consumer_key = entry_depending_on_member(&store, &member_key);
+        let unrelated = dir.path().join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        known_projects::register(&root.known_projects(), &unrelated).unwrap();
+        std::fs::rename(&member, dir.path().join("workspace-moved")).unwrap();
+
+        let summary = run_locked(
+            &root,
+            &store,
+            &PruneFlags {
+                apply: true,
+                ..PruneFlags::default()
+            },
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(summary.link_entries_orphaned.len(), 2);
+        assert!(!store.paths().link_dir(&consumer_key).exists());
+        assert!(!store.paths().link_dir(&member_key).exists());
+        assert!(dir.path().join("workspace-moved/package.json").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_keeps_a_used_entry_whose_linked_member_folder_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let consumer_key = entry_depending_on_member(&store, &member_key);
+        let project = dir.path().join("project");
+        synthesize_project(&project, &store, &[("consumer", consumer_key)]);
+        known_projects::register(&root.known_projects(), &project).unwrap();
+        std::fs::rename(&member, dir.path().join("workspace-moved")).unwrap();
+
+        let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
+
+        assert_eq!(summary.link_entries_reachable, 2);
+        assert!(summary.link_entries_orphaned.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_keeps_a_linked_member_entry_a_project_links_after_its_folder_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        let member = linked_member_entry(dir.path(), &store, &member_key);
+        let project = dir.path().join("project");
+        synthesize_project(&project, &store, &[("member", member_key)]);
+        known_projects::register(&root.known_projects(), &project).unwrap();
+        std::fs::rename(&member, dir.path().join("workspace-moved")).unwrap();
+
+        let summary = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap();
+
+        assert_eq!(summary.link_entries_reachable, 1);
+        assert!(summary.link_entries_orphaned.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_refuses_a_linked_member_entry_that_holds_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let store = V2Store::from_lpm_root(&root);
+        let member_key = key_for("member", "1.0.0");
+        linked_member_entry(dir.path(), &store, &member_key);
+        let package_dir = store.paths().link_package_dir(&member_key);
+        std::fs::remove_file(&package_dir).unwrap();
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(package_dir.join("index.js"), b"planted").unwrap();
+        let unrelated = dir.path().join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        known_projects::register(&root.known_projects(), &unrelated).unwrap();
+
+        let err = compute_prune_plan(&root, &store, &PruneFlags::default(), None).unwrap_err();
+
+        assert!(
+            err.to_string().contains("linked entry holds files"),
+            "{err}"
         );
     }
 

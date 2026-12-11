@@ -30,6 +30,10 @@ pub(crate) enum RuleAccess {
     /// Full access: read + create + remove + write. The full
     /// `AccessFs::from_all(abi)` set for the negotiated ABI.
     ReadWrite,
+    /// Listing only: `ReadDir`, for a directory whose entries are granted
+    /// one by one. Landlock applies it to every directory below, which
+    /// shows names, never contents.
+    List,
 }
 
 /// Read-only system paths every reasonable Linux lifecycle script
@@ -80,6 +84,29 @@ pub(crate) const SYSTEM_READ_PATHS: &[&str] = &[
 #[cfg(test)]
 pub(crate) fn describe_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
     describe_rules_with_isolation(spec, false)
+}
+
+/// The rules for the spec's workspace folders: the paths of each the
+/// script may read (see [`crate::workspace_reads`]), so Landlock, which
+/// can't subtract from a grant, never grants a withheld file, and listing
+/// for the directories granted entry by entry. Landlock's listing reaches
+/// every directory below its rule's, so a directory with a withheld
+/// directory anywhere below it can't be listed: that would show the names
+/// inside, such as those under `.git` or in a project the script doesn't
+/// read.
+pub(crate) fn workspace_read_rules(spec: &SandboxSpec) -> Vec<(PathBuf, RuleAccess)> {
+    let reads = crate::workspace_reads::workspace_reads(spec);
+    let listable = reads
+        .split_dirs
+        .into_iter()
+        .filter(|split| !split.holds_withheld_dir)
+        .map(|split| (split.path, RuleAccess::List));
+    reads
+        .readable
+        .into_iter()
+        .map(|path| (path, RuleAccess::Read))
+        .chain(listable)
+        .collect()
 }
 
 pub(crate) fn describe_rules_with_isolation(
@@ -207,6 +234,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -215,6 +243,106 @@ mod tests {
         rules
             .iter()
             .any(|(p, a)| p.as_os_str() == path && *a == access)
+    }
+
+    #[test]
+    fn a_workspace_folder_is_read_by_its_entries_without_its_secret_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path();
+        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(member.join(".env"), "SECRET=1").unwrap();
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.to_path_buf(),
+            excluded: Vec::new(),
+        }];
+
+        let rules = workspace_read_rules(&spec);
+
+        let member = member.canonicalize().unwrap();
+        assert_eq!(
+            rules,
+            vec![
+                (member.join("index.js"), RuleAccess::Read),
+                (member, RuleAccess::List),
+            ]
+        );
+    }
+
+    /// Landlock's `ReadDir` reaches every directory below the rule's, so a
+    /// list rule above a withheld directory would show the names in it.
+    #[test]
+    fn only_a_split_directory_without_a_withheld_directory_below_it_is_listable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for file in [
+            "index.js",
+            ".git/refs/heads/main",
+            "src/lib.js",
+            "src/.env",
+            "packages/billing/index.js",
+            "packages/app/index.js",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: root.clone(),
+            excluded: vec![root.join("packages/billing")],
+        }];
+
+        let rules = workspace_read_rules(&spec);
+
+        let listed: Vec<_> = rules
+            .iter()
+            .filter(|(_, access)| *access == RuleAccess::List)
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(listed, vec![root.join("src")], "{rules:?}");
+        assert!(contains_rule(
+            &rules,
+            root.join("packages/app").to_str().unwrap(),
+            RuleAccess::Read
+        ));
+    }
+
+    /// Every installed member has LPM's state, and many a build cache:
+    /// withheld, but nothing that needs hiding from a listing, so the
+    /// member can still be listed. A `.git` below can't be.
+    #[test]
+    fn a_folder_holding_only_project_state_and_caches_below_is_listable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for file in [
+            "member/index.js",
+            "member/.env",
+            "member/.lpm/install-state.json",
+            "member/.turbo/log",
+            "member/target/out.js",
+            "repo/index.js",
+            "repo/.git/refs/heads/main",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let folder = |dir: &str| crate::WorkspaceReadDir {
+            dir: root.join(dir),
+            excluded: Vec::new(),
+        };
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![folder("member"), folder("repo")];
+
+        let rules = workspace_read_rules(&spec);
+
+        let listed: Vec<_> = rules
+            .iter()
+            .filter(|(_, access)| *access == RuleAccess::List)
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(listed, vec![root.join("member")], "{rules:?}");
     }
 
     #[test]

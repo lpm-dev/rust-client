@@ -119,32 +119,39 @@ async fn install_workspace_member_semver_jsr_dependency_installs_alias_dependenc
         .assert()
         .success();
 
-    let lockfile = lpm_lockfile::Lockfile::read_for_project(project.path())
-        .expect("root lockfile projection should parse after install")
-        .lockfile;
-    let app = lockfile
-        .packages
-        .iter()
-        .find(|package| package.name == "app")
-        .expect("workspace member should be resolved from the seeded cache");
-    assert!(
-        app.dependencies.iter().any(|dep| dep == "@std/path@1.1.6"),
-        "workspace member lockfile entry must retain the JSR local alias dependency; got {:?}",
-        app.dependencies,
+    // The root links the member to its folder; the member's own importer
+    // records its JSR dependency.
+    let app_lockfile =
+        lpm_lockfile::Lockfile::read_for_project(&project.path().join("packages/app"))
+            .expect("the member's lockfile projection should parse after install")
+            .lockfile;
+    assert_eq!(
+        app_lockfile
+            .root_aliases
+            .get("@std/path")
+            .map(String::as_str),
+        Some("@jsr/std__path"),
+        "the member's importer must map the JSR local alias to the npm.jsr.io package; got {:?}",
+        app_lockfile.root_aliases,
     );
     assert!(
-        app.alias_dependencies
-            .iter()
-            .any(|[local, target]| local == "@std/path" && target == "@jsr/std__path"),
-        "workspace member lockfile entry must map the JSR local alias to the npm.jsr.io package; got {:?}",
-        app.alias_dependencies,
-    );
-    assert!(
-        lockfile
+        app_lockfile
             .packages
             .iter()
             .any(|package| package.name == "@jsr/std__path" && package.version == "1.1.6"),
-        "normalized JSR target package must be resolved into the lockfile"
+        "normalized JSR target package must be resolved into the member's lockfile"
+    );
+    assert_eq!(
+        std::fs::canonicalize(project.path().join("node_modules/app")).ok(),
+        std::fs::canonicalize(project.path().join("packages/app")).ok(),
+        "the root links the member to its folder"
+    );
+    assert!(
+        project
+            .path()
+            .join("packages/app/node_modules/@std/path/index.js")
+            .exists(),
+        "the member's own install links its JSR dependency"
     );
 }
 

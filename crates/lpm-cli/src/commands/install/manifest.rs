@@ -46,6 +46,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_finalized_dependency_on_a_versionless_member_or_the_named_root_has_a_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "root-lib", "version": "2.1.0", "workspaces": ["packages/*"] }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/bare")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/bare/package.json"),
+            r#"{ "name": "bare" }"#,
+        )
+        .unwrap();
+        let workspace = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("a workspace");
+
+        assert_eq!(
+            finalized_dependency_version("bare", None, Some(&workspace)).unwrap(),
+            "0.0.0"
+        );
+        assert_eq!(
+            finalized_dependency_version("root-lib", None, Some(&workspace)).unwrap(),
+            "2.1.0"
+        );
+        assert!(finalized_dependency_version("absent", None, Some(&workspace)).is_err());
+    }
+
+    #[test]
     fn an_existing_spec_that_does_not_parse_is_named_without_its_url_secrets() {
         for (spec, shown) in [
             (
@@ -2360,6 +2389,15 @@ pub async fn run_install_filtered_add(
             // firewall verdicts instead of each asking about them.
             let firewall_live_verdicts =
                 Arc::new(super::firewall::WorkspaceFirewallVerdictCache::default());
+            // The members' installs, side by side or one by one, leave the
+            // members they reach to the command, which installs them once
+            // every member's install finished.
+            let member_installs = super::workspace::MemberInstallScope::enter();
+            // Each target installs as itself, from its finished manifest, so
+            // another target that links it never installs it first.
+            for root in &member_install_roots {
+                super::workspace::note_installed_project(root);
+            }
             if concurrency > 1 {
                 let materialization = Arc::new(
                     super::workspace_materialization::WorkspaceMaterializationCoordinator::default(
@@ -2632,6 +2670,40 @@ pub async fn run_install_filtered_add(
                     return Err(e);
                 }
             }
+            if member_installs.is_outermost() {
+                let options = super::member_closure::MemberClosureOptions {
+                    json_output,
+                    offline: false,
+                    frozen_lockfile: FrozenLockfileMode::Never,
+                    force,
+                    allow_new,
+                    strict_integrity: install_options.strict_integrity,
+                    no_engine_strict,
+                    strict_peer_dependencies_override,
+                    linker_override: install_options.linker_override,
+                    lpm_skills_preference,
+                    no_security_summary: install_options.no_security_summary,
+                    auto_build: install_options.auto_build,
+                    script_policy_override,
+                    advisor_override: advisor_override.clone(),
+                    min_release_age_override,
+                    min_release_age_exclude,
+                    drift_ignore_policy: drift_ignore_policy.clone(),
+                    verify_policy: verify_policy.clone(),
+                    omit_policy,
+                    strict_sandbox,
+                    no_sandbox,
+                    verbose,
+                    audit_after_install,
+                };
+                super::member_closure::install_graph_linked_members(
+                    active_client,
+                    &workspace_root_for_config,
+                    &options.recursive_options(),
+                )
+                .await?;
+            }
+            drop(member_installs);
 
             for (idx, staged) in staged_manifests.iter().enumerate() {
                 if !finalized_flags[idx].load(std::sync::atomic::Ordering::Acquire) {
@@ -2775,18 +2847,15 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
 
     let root_resolutions = lockfile::root_resolutions_for_lockfile(packages_for_lockfile);
     for resolution in &finalized_dep_catalogs {
-        let root = root_resolutions
-            .get(&resolution.package_name)
-            .ok_or_else(|| {
-                LpmError::Internal(format!(
-                    "catalog snapshot: finalized dependency `{}` has no exact root resolution",
-                    resolution.package_name
-                ))
-            })?;
-        let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
+        let version = finalized_dependency_version(
+            &resolution.package_name,
+            root_resolutions.get(&resolution.package_name),
+            effective_workspace,
+        )?;
+        let resolved_version = lpm_semver::Version::parse(version).map_err(|e| {
             LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
-                root.version, resolution.package_name
+                version, resolution.package_name
             ))
         })?;
         let version_range =
@@ -2802,7 +2871,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         {
             return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
-                resolution.package_name, root.version, resolution.specifier
+                resolution.package_name, version, resolution.specifier
             )));
         }
     }
@@ -2821,6 +2890,32 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     updated_catalogs.extend_from_slice(override_catalog_resolutions);
     *catalog_resolutions = updated_catalogs;
     Ok(())
+}
+
+/// The version a finalized catalog dependency installed: its root
+/// resolution, or the version of the workspace member the install linked
+/// under its name, which no resolution reports.
+fn finalized_dependency_version<'a>(
+    name: &str,
+    root: Option<&'a lpm_lockfile::LockedRootResolution>,
+    workspace: Option<&'a lpm_workspace::Workspace>,
+) -> Result<&'a str, LpmError> {
+    if let Some(root) = root {
+        return Ok(&root.version);
+    }
+    // Linked as the install links it: the root counts when it has a name,
+    // and a package without a version is `0.0.0`.
+    workspace
+        .and_then(|workspace| {
+            super::workspace::linkable_workspace_packages(workspace)
+                .find(|(package, _)| package.name.as_deref() == Some(name))
+        })
+        .map(|(package, _)| package.version.as_deref().unwrap_or("0.0.0"))
+        .ok_or_else(|| {
+            LpmError::Internal(format!(
+                "catalog snapshot: finalized dependency `{name}` has no exact root resolution"
+            ))
+        })
 }
 
 pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Result<(), LpmError> {
@@ -2862,8 +2957,12 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
     let catalogs = workspace.as_ref().map_or(&package.catalogs, |workspace| {
         &workspace.root_package.catalogs
     });
-    let catalogs_changed =
-        reconcile_finalized_dependency_catalog_snapshots(&package, catalogs, &mut lockfile)?;
+    let catalogs_changed = reconcile_finalized_dependency_catalog_snapshots(
+        &package,
+        catalogs,
+        workspace.as_deref(),
+        &mut lockfile,
+    )?;
     let importer = finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
@@ -2883,6 +2982,7 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
 fn reconcile_finalized_dependency_catalog_snapshots(
     package: &lpm_workspace::PackageJson,
     catalogs: &HashMap<String, HashMap<String, String>>,
+    workspace: Option<&lpm_workspace::Workspace>,
     lockfile: &mut lpm_lockfile::Lockfile,
 ) -> Result<bool, LpmError> {
     let mut dependencies = manifest_install_deps(package);
@@ -2891,19 +2991,16 @@ fn reconcile_finalized_dependency_catalog_snapshots(
     let mut changed = false;
 
     for resolution in resolutions {
-        let root = lockfile
-            .root_resolutions
-            .get(&resolution.package_name)
-            .ok_or_else(|| {
-                LpmError::Internal(format!(
-                    "catalog snapshot: finalized dependency `{}` has no exact root resolution",
-                    resolution.package_name
-                ))
-            })?;
-        let resolved_version = lpm_semver::Version::parse(&root.version).map_err(|e| {
+        let version = finalized_dependency_version(
+            &resolution.package_name,
+            lockfile.root_resolutions.get(&resolution.package_name),
+            workspace,
+        )?
+        .to_owned();
+        let resolved_version = lpm_semver::Version::parse(&version).map_err(|e| {
             LpmError::Internal(format!(
                 "catalog snapshot: resolved version `{}` for `{}` did not parse as semver: {e}",
-                root.version, resolution.package_name
+                version, resolution.package_name
             ))
         })?;
         let version_range =
@@ -2920,13 +3017,13 @@ fn reconcile_finalized_dependency_catalog_snapshots(
         {
             return Err(LpmError::Workspace(format!(
                 "catalog snapshot: resolved {}@{} does not satisfy finalized catalog range {}",
-                resolution.package_name, root.version, resolution.specifier
+                resolution.package_name, version, resolution.specifier
             )));
         }
 
         let snapshot = lpm_lockfile::CatalogSnapshotEntry {
             specifier: resolution.specifier,
-            version: root.version.clone(),
+            version,
             reference: resolution.reference,
         };
         let catalog = lockfile

@@ -103,6 +103,12 @@ pub struct LinkMeta {
     pub object_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_digest: Option<String>,
+    /// The entry's package directory is a symlink to a local folder (a
+    /// workspace member) instead of files from a store object: no object
+    /// backs it, so [`Self::object_path`] names none, and it has no
+    /// dependency links, since the folder resolves its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked_directory: bool,
     /// Sibling-dep symlink targets — the BFS edges prune walks.
     pub deps: Vec<LinkMetaDep>,
     /// Platform tuple frozen at materialization time. Lets prune detect
@@ -139,6 +145,7 @@ impl LinkMeta {
             source_sri: source_sri.into(),
             object_path: object_path.into(),
             tree_digest: None,
+            linked_directory: false,
             deps,
             platform,
             created_at: now,
@@ -148,6 +155,13 @@ impl LinkMeta {
 
     pub(crate) fn with_tree_digest(mut self, tree_digest: Option<String>) -> Self {
         self.tree_digest = tree_digest;
+        self
+    }
+
+    /// Mark the sidecar as a linked directory's (see
+    /// [`Self::linked_directory`]).
+    pub(crate) fn for_linked_directory(mut self) -> Self {
+        self.linked_directory = true;
         self
     }
 
@@ -335,6 +349,12 @@ impl LinkMeta {
         {
             return Err(LpmError::Store(format!(
                 "virtual-store link sidecar at {} has invalid CAS tree digest",
+                path.display()
+            )));
+        }
+        if parsed.linked_directory && (!parsed.deps.is_empty() || parsed.tree_digest.is_some()) {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} records stored content for a linked directory",
                 path.display()
             )));
         }
@@ -552,6 +572,42 @@ mod tests {
         std::fs::write(&final_path, serde_json::to_vec(&meta).unwrap()).unwrap();
         let err = LinkMeta::read_from(dir.path()).unwrap_err();
         assert!(format!("{err}").contains("unsupported schema 99"));
+    }
+
+    #[test]
+    fn a_linked_directory_sidecar_round_trips_and_an_older_sidecar_reads_as_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = sample_meta();
+        meta.deps.clear();
+        let linked = meta.clone().for_linked_directory();
+        linked.write_to(dir.path()).unwrap();
+        assert!(LinkMeta::read_from(dir.path()).unwrap().linked_directory);
+
+        let older = serde_json::to_vec(&meta).unwrap();
+        assert!(!String::from_utf8_lossy(&older).contains("linked_directory"));
+        std::fs::write(dir.path().join(LINK_META_FILENAME), older).unwrap();
+        assert!(!LinkMeta::read_from(dir.path()).unwrap().linked_directory);
+    }
+
+    #[test]
+    fn a_linked_directory_sidecar_recording_stored_content_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_deps = sample_meta().for_linked_directory();
+        let mut with_tree = sample_meta().for_linked_directory();
+        with_tree.deps.clear();
+        with_tree.tree_digest = Some("a".repeat(64));
+        for meta in [with_deps, with_tree] {
+            std::fs::write(
+                dir.path().join(LINK_META_FILENAME),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+            let err = LinkMeta::read_from(dir.path()).unwrap_err();
+            assert!(
+                format!("{err}").contains("records stored content for a linked directory"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

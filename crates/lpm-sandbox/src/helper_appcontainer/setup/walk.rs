@@ -202,7 +202,7 @@ impl Target {
         if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
             return Err(last_error("inspect a sandbox setup target"));
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if opened_link(raw, info.dwFileAttributes) {
             return Err(AppContainerError::ReparsePointRoot {
                 path: path.to_path_buf(),
             });

@@ -668,6 +668,56 @@ pub async fn installed_manifest_dependency_graph(linker: &str) -> TempProject {
     project
 }
 
+/// Whether this process can create symbolic links: always on Unix; on
+/// Windows only with the symbolic-link right (Developer Mode or an elevated
+/// shell), which store v1's per-file links need.
+pub fn symlinks_available() -> bool {
+    #[cfg(windows)]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let dir = TempDir::new().expect("symlink probe tempdir");
+            let target = dir.path().join("target");
+            std::fs::write(&target, "").expect("symlink probe target");
+            let available =
+                std::os::windows::fs::symlink_file(&target, dir.path().join("link")).is_ok();
+            if !available {
+                eprintln!(
+                    "note: this Windows user can't create symbolic links, so store v1 cases are skipped"
+                );
+            }
+            available
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// `versions` without store v1 where this process can't create the links it
+/// makes (see [`symlinks_available`]).
+pub fn store_versions(versions: &[&'static str]) -> Vec<&'static str> {
+    versions
+        .iter()
+        .copied()
+        .filter(|version| *version != "v1" || symlinks_available())
+        .collect()
+}
+
+/// `path` as Node and most tools print it: without the `\\?\` prefix
+/// Windows' canonical paths carry.
+pub fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => text.into_owned(),
+    }
+}
+
 pub fn project_bin_path(project: &TempProject, name: &str) -> PathBuf {
     let bin_dir = project.path().join("node_modules").join(".bin");
     #[cfg(windows)]

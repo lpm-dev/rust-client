@@ -149,6 +149,34 @@ pub(super) fn walk_link_entries(
                 path.display()
             )));
         }
+        if meta.linked_directory {
+            let mut parent_buf = [OsStr::new(""); 3];
+            parent_buf[0] = file_name.as_os_str();
+            parent_buf[1] = OsStr::new("node_modules");
+            let mut parent_len = 2usize;
+            if let Some((scope, _)) = meta.name.split_once('/') {
+                parent_buf[parent_len] = OsStr::new(scope);
+                parent_len += 1;
+            }
+            let parent_is_real = ensure_real_dir_chain(
+                &root,
+                &parent_buf[..parent_len],
+                &mut verified_real_dirs,
+                MAX_VERIFIED_REAL_DIRS,
+                &mut scratch_cursor,
+            )?;
+            let mut package_dir = path.join("node_modules");
+            package_dir.push(&meta.name);
+            let package_dir_is_link = std::fs::symlink_metadata(&package_dir)
+                .map_err(|error| super::prune_inspection_error(&package_dir, error))
+                .map(|metadata| lpm_common::is_symlink_or_junction(&metadata))?;
+            if !parent_is_real || !package_dir_is_link {
+                return Err(LpmError::Store(format!(
+                    "cache prune: linked entry holds files at {}; repair the installation before pruning",
+                    path.display()
+                )));
+            }
+        }
         for dependency in &meta.deps {
             if !safe_package_path(&dependency.local) || !safe_package_path(&dependency.target_name)
             {
@@ -219,26 +247,50 @@ pub(super) fn walk_link_entries(
                 MAX_VERIFIED_REAL_DIRS,
                 &mut scratch_cursor,
             )?;
-            if parent_is_real && expected_is_real {
-                let expected_canonical =
-                    path_from_components(&links_root_canonical, expected_components);
-                if let Ok(raw_target) = std::fs::read_link(&link)
-                    && fast_link_target_matches(
-                        &raw_target,
-                        parent_components,
-                        expected_components,
-                        &expected_path,
-                        &expected_canonical,
-                    )
+            // A dependency on a linked directory's entry ends at a link to
+            // a folder outside the store, which may be gone: the dependency
+            // link must name the entry, and is never followed past it.
+            let expected_is_linked_entry = !expected_is_real
+                && ensure_real_dir_chain(
+                    &root,
+                    &expected_components[..expected_components.len() - 1],
+                    &mut verified_real_dirs,
+                    MAX_VERIFIED_REAL_DIRS,
+                    &mut scratch_cursor,
+                )?
+                && std::fs::symlink_metadata(&expected_path)
+                    .is_ok_and(|metadata| lpm_common::is_symlink_or_junction(&metadata));
+            let expected_canonical =
+                path_from_components(&links_root_canonical, expected_components);
+            if parent_is_real
+                && (expected_is_real || expected_is_linked_entry)
+                && let Ok(raw_target) = std::fs::read_link(&link)
+                && fast_link_target_matches(
+                    &raw_target,
+                    parent_components,
+                    expected_components,
+                    &expected_path,
+                    &expected_canonical,
+                )
+            {
+                continue;
+            }
+            if expected_is_linked_entry {
+                if super::link_target_without_its_last_hop(&link).as_ref()
+                    == Some(&expected_canonical)
                 {
                     continue;
                 }
+                return Err(LpmError::Store(format!(
+                    "cache prune: dependency metadata disagrees with installed link at {}",
+                    link.display()
+                )));
             }
 
             let actual = std::fs::canonicalize(&link)
                 .map_err(|error| super::prune_inspection_error(&link, error))?;
             let expected = if expected_is_real {
-                path_from_components(&links_root_canonical, expected_components)
+                expected_canonical
             } else {
                 std::fs::canonicalize(&expected_path)
                     .map_err(|error| super::prune_inspection_error(&expected_path, error))?

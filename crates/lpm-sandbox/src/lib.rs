@@ -172,6 +172,18 @@ mod project_reads;
     all(test, not(target_os = "windows"))
 ))]
 mod secret_paths;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    all(test, not(target_os = "windows"))
+))]
+mod workspace_folders;
+// The walk that grants a workspace folder's readable paths, for the
+// backends that can't subtract from a grant. Seatbelt denies by the shape
+// of a path instead, so macOS builds it for its tests only.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod workspace_reads;
 
 // Shared project-secret enumerator plus the Linux bind-mount overlay.
 // Windows production consumes only `enumerate_project_secrets`; the
@@ -247,8 +259,36 @@ pub struct SandboxSpec {
     /// Validated installed dependency directories and lifecycle tool shims.
     /// Internal callers supply these read-only roots after resolving the package graph.
     pub dependency_read_dirs: Vec<PathBuf>,
+    /// Workspace folders the script's dependencies link to (workspace
+    /// members, or the root), which hold the user's files rather than store
+    /// content. The script reads each folder's own files only: not the
+    /// secret catalog's files and directories at any depth (`.env`,
+    /// `.npmrc`, `.ssh`, `*.pem`, …, without regard to case) unless
+    /// [`secret_read_allow`](Self::secret_read_allow) names them, not any
+    /// `.git` or project state, not build caches (`.turbo`, `.next` and the
+    /// like at any depth; `target`, `coverage`, `.cache` and `.yarn` at the
+    /// folder's top), and not the projects nested in it that any folder's
+    /// [`excluded`](WorkspaceReadDir::excluded) names. Installed packages
+    /// under a folder's `node_modules` are read whole. What the script reads
+    /// for another reason stays readable inside a folder: its own project,
+    /// its package and dependency directories, and a folder granted inside
+    /// another, which is read by its own rules. A project the user approved
+    /// reading in full ([`read_project_full`](Self::read_project_full)) is
+    /// read in full wherever it sits.
+    pub workspace_read_dirs: Vec<WorkspaceReadDir>,
     /// Allow all project files, including secrets, after explicit capability approval.
     pub read_project_full: bool,
+}
+
+/// A workspace folder a lifecycle script reads (see
+/// [`SandboxSpec::workspace_read_dirs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkspaceReadDir {
+    /// The folder, absolute.
+    pub dir: PathBuf,
+    /// The workspace projects nested in the folder that the script doesn't
+    /// read, absolute.
+    pub excluded: Vec<PathBuf>,
 }
 
 /// Caller-tunable knobs the sandbox factory consumes alongside
@@ -1327,7 +1367,29 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             return Err(SandboxError::InvalidSpec { reason });
         }
     }
-    for path in &spec.dependency_read_dirs {
+    let canonical_home = std::fs::canonicalize(&spec.home_dir).ok();
+    for folder in &spec.workspace_read_dirs {
+        let canonical_folder = std::fs::canonicalize(&folder.dir).ok();
+        let homes = std::iter::once(&spec.home_dir).chain(canonical_home.as_ref());
+        let holds_home = homes.into_iter().any(|home| {
+            std::iter::once(&folder.dir)
+                .chain(canonical_folder.as_ref())
+                .any(|dir| home.starts_with(dir))
+        });
+        if holds_home {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "workspace folder {} holds the home directory; a lifecycle script can't be given it",
+                    folder.dir.display()
+                ),
+            });
+        }
+    }
+    let workspace_paths = spec
+        .workspace_read_dirs
+        .iter()
+        .flat_map(|folder| std::iter::once(&folder.dir).chain(&folder.excluded));
+    for path in spec.dependency_read_dirs.iter().chain(workspace_paths) {
         if !path.is_absolute()
             || path
                 .components()
@@ -1456,6 +1518,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1706,6 +1769,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![],
         };
         assert!(prepare_writable_dirs(&spec).is_err());
@@ -1728,6 +1792,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![],
         };
         assert!(prepare_writable_dirs(&spec).is_err());
@@ -1749,6 +1814,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1836,6 +1902,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1899,6 +1966,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: vec![extra_a.clone(), extra_b.clone()],
         };
         std::fs::create_dir_all(&spec.package_dir).unwrap();

@@ -1205,13 +1205,13 @@ fn install_script_rules_current(install_hash: &str) -> bool {
         .any(|line| line.strip_prefix("r:") == Some(lpm_security::INSTALL_SCRIPT_RULES))
 }
 
-/// How a project links workspace members. Under layout 2 every install of
-/// a project links its own workspace peers into its own `node_modules`, and
-/// in a recursive install that includes the workspace root, members leave
-/// the root's `node_modules` to the root. A workspace project linked under
-/// an earlier layout may lack its peers, or, at a workspace root, hold
-/// members' links, even over the root's own, so it is linked again once.
-pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "3";
+/// How a project links workspace members. Under layout 4 every linker
+/// links a workspace member, and a project's own workspace peers, to the
+/// member's directory, and the root's `node_modules` holds only the root's
+/// own dependencies. A workspace project linked under an earlier layout may
+/// hold store copies of members, which miss edits to their files, or, at a
+/// workspace root, links made for members, so it is linked again once.
+pub(crate) const WORKSPACE_LINK_LAYOUT: &str = "4";
 
 /// Whether the install recorded in `install_hash` linked workspace members
 /// under [`WORKSPACE_LINK_LAYOUT`]. A project outside any workspace links

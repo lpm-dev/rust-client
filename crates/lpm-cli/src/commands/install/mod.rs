@@ -38,6 +38,7 @@ mod locked_integrity;
 mod lockfile;
 mod lockfile_libc;
 mod manifest;
+mod member_closure;
 mod package;
 mod patches;
 mod peer;
@@ -102,6 +103,7 @@ use manifest::*;
 pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filtered_add};
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
+pub(crate) use member_closure::workspace_linked_dependency_names;
 use package::*;
 use patches::*;
 pub(crate) use peer::peer_issues_json_value;
@@ -132,6 +134,7 @@ pub(crate) use validation::{FrozenLockfileMode, install_running_in_ci};
 use validation::{
     LockfileValidationInput, LockfileValidationState, validate_install_lockfile_state,
 };
+pub(crate) use workspace::workspace_project_folders;
 use workspace::*;
 pub(crate) use workspace::{MemberMutation, confirm_multi_member_mutation};
 
@@ -899,8 +902,43 @@ pub(crate) async fn run_with_options_with_lpm_root(
     caller_context: Option<InstallCallerContext<'_>>,
     lpm_root: lpm_common::LpmRoot,
 ) -> Result<InstallCompletion, LpmError> {
-    if dependency_skills_deferred() {
-        return Box::pin(run_install_pipeline(
+    let member_installs = workspace::MemberInstallScope::enter();
+    workspace::note_installed_project(project_dir);
+    let closure_options = member_closure::MemberClosureOptions {
+        json_output: json_output || reserve_stdout,
+        offline,
+        frozen_lockfile,
+        force,
+        allow_new,
+        strict_integrity,
+        no_engine_strict: cli_no_engine_strict,
+        strict_peer_dependencies_override,
+        linker_override,
+        lpm_skills_preference,
+        no_security_summary,
+        auto_build,
+        script_policy_override,
+        advisor_override: advisor_override.clone(),
+        min_release_age_override,
+        min_release_age_exclude,
+        drift_ignore_policy: drift_ignore_policy.clone(),
+        verify_policy: verify_policy.clone(),
+        omit_policy,
+        strict_sandbox,
+        no_sandbox,
+        verbose,
+        audit_after_install,
+    };
+    boxed_future(|| {
+        member_closure::install_workspace_dependency_members(
+            client,
+            project_dir,
+            closure_options.clone(),
+        )
+    })
+    .await?;
+    let pipeline = boxed_future(|| {
+        run_install_pipeline(
             client,
             project_dir,
             json_output,
@@ -935,49 +973,33 @@ pub(crate) async fn run_with_options_with_lpm_root(
             reserve_stdout,
             caller_context,
             lpm_root,
-        ))
+        )
+    });
+    if dependency_skills_deferred() {
+        let result = pipeline.await;
+        return boxed_future(|| {
+            install_graph_linked_members_after(
+                client,
+                project_dir,
+                &member_installs,
+                closure_options,
+                result,
+            )
+        })
         .await;
     }
     let capture = report_capture::new_capture();
-    let result = report_capture::scope(
-        capture.clone(),
-        Box::pin(run_install_pipeline(
+    let result = report_capture::scope(capture.clone(), pipeline).await;
+    let installed = result.is_ok();
+    let result = boxed_future(|| {
+        install_graph_linked_members_after(
             client,
             project_dir,
-            json_output,
-            offline,
-            frozen_lockfile,
-            force,
-            allow_new,
-            strict_integrity,
-            cli_no_engine_strict,
-            strict_peer_dependencies_override,
-            linker_override,
-            lpm_skills_preference,
-            no_security_summary,
-            auto_build,
-            target_set,
-            direct_versions_out,
-            requested_add_count,
-            script_policy_override,
-            advisor_override,
-            min_release_age_override,
-            min_release_age_exclude,
-            drift_ignore_policy,
-            verify_policy,
-            omit_policy,
-            strict_sandbox,
-            no_sandbox,
-            verbose,
-            audit_after_install,
-            timing,
-            compatibility_bin_names,
-            emit_install_report,
-            reserve_stdout,
-            caller_context,
-            lpm_root,
-        )),
-    )
+            &member_installs,
+            closure_options,
+            result,
+        )
+    })
     .await;
     let report = report_capture::take(&capture);
     if let Ok(completion) = &result {
@@ -993,11 +1015,51 @@ pub(crate) async fn run_with_options_with_lpm_root(
                 None => {}
             }
         }
-    } else if let Some(report) = report {
+    } else if let Some(report) = report
+        && !installed
+    {
+        // A failed install reports itself; when the members it reached fail
+        // instead, their error is the command's one outcome.
         report_capture::emit_install_json(&report);
     }
     report_capture::print_unreported_warnings(&capture);
     result
+}
+
+/// `make`'s future, built in this function's own frame, boxed and its type
+/// erased: an async body that awaits a large future built inline can keep
+/// room for it in its own state, which a recursive install holds once per
+/// workspace target, and the install's future types contain each other.
+#[inline(never)]
+pub(super) fn boxed_future<'a, F>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make())
+}
+
+/// After the install of `project_dir` outside a recursive install, install
+/// the workspace members it linked from its graph that this command hasn't
+/// installed (see [`member_closure::install_graph_linked_members`]).
+async fn install_graph_linked_members_after(
+    client: &RegistryClient,
+    project_dir: &Path,
+    member_installs: &workspace::MemberInstallScope,
+    options: member_closure::MemberClosureOptions<'_>,
+    result: Result<InstallCompletion, LpmError>,
+) -> Result<InstallCompletion, LpmError> {
+    let completion = result?;
+    if member_installs.is_outermost() && !workspace::in_recursive_install() {
+        member_closure::install_graph_linked_members(
+            client,
+            project_dir,
+            &options.recursive_options(),
+        )
+        .await?;
+    }
+    Ok(completion)
 }
 
 tokio::task_local! {
@@ -1560,7 +1622,7 @@ async fn run_with_options_under_store_lock(
         store_version,
         manifest_deps,
         mut root_optional_dependency_names,
-        mut production_dependency_names,
+        production_dependency_names,
     } = prepare_install_setup_context(InstallSetupInput {
         project_dir,
         policy_project_dir,
@@ -1732,9 +1794,9 @@ async fn run_with_options_under_store_lock(
     let WorkspaceInstallContext {
         workspace,
         mut workspace_member_deps,
-        mut direct_workspace_member_deps,
+        direct_workspace_member_deps,
         mut own_workspace_peers,
-        all_workspace_members,
+        all_workspace_members: workspace_member_index,
         mut catalog_resolutions,
     } = prepare_workspace_install_context(
         project_dir,
@@ -1744,51 +1806,13 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         json_output,
     )?;
+    let all_workspace_members = workspace_member_index.members();
     for member in workspace_member_deps
         .iter()
         .filter(|member| !member.optional)
     {
         root_optional_dependency_names.remove(&member.link_name);
     }
-    let peer_lockfile = (!pkg.peer_dependencies.is_empty())
-        .then(|| workspace_lockfile::read_project_metadata_shared(project_dir).ok())
-        .flatten();
-    if let Some(stray) = peer_lockfile.as_deref().and_then(|lockfile| {
-        workspace::stray_peer_root(lockfile, project_dir, &pkg, &own_workspace_peers.links)
-    }) {
-        if offline || frozen_lockfile_active {
-            return Err(LpmError::Lockfile(format!(
-                "{}. Run `lpm install` to update lpm.lock.",
-                stray.reason(project_dir)
-            )));
-        }
-        own_workspace_peers.lockfile_lacks_peers = true;
-    }
-    let mut kept_peer_roots = workspace::KeptPeerRoots::default();
-    if requested_v2_mode {
-        let entries = own_workspace_peers.take_store_entries(
-            project_dir,
-            workspace.as_deref(),
-            omit_policy,
-            offline || frozen_lockfile_active,
-            peer_lockfile.as_deref(),
-            &mut direct_workspace_member_deps,
-        );
-        for peer in &entries.added {
-            production_dependency_names.insert(peer.link_name.clone());
-            if peer.optional {
-                root_optional_dependency_names.insert(peer.link_name.clone());
-            }
-        }
-        for (name, optional) in entries.kept_dev {
-            production_dependency_names.insert(name.clone());
-            if optional {
-                kept_peer_roots.optional.insert(name);
-            }
-        }
-    }
-    let _pending_peer_records = (!own_workspace_peers.unrecorded.is_empty())
-        .then(|| workspace::PendingPeerRecords::new(project_dir));
     let required_member_sources: HashSet<String> = direct_workspace_member_deps
         .iter()
         .filter(|member| !root_optional_dependency_names.contains(&member.link_name))
@@ -1801,12 +1825,6 @@ async fn run_with_options_under_store_lock(
         &mut own_workspace_peers.links,
         dependency_engine_policy.as_ref(),
     )?;
-    own_workspace_peers.add_root_fallback_dependencies(
-        project_dir,
-        workspace.as_deref(),
-        &all_workspace_members,
-        omit_policy,
-    );
     own_workspace_peers.report_warnings(json_output);
     reject_remote_tarball_url_deps_with_policy_extensions(&policy_extension_configs, &deps)?;
 
@@ -1975,7 +1993,7 @@ async fn run_with_options_under_store_lock(
             project_dir,
             &mut deps,
             &direct_workspace_member_deps,
-            &all_workspace_members,
+            all_workspace_members,
             &root_optional_dependency_names,
             json_output,
             auto_install_peers,
@@ -1994,9 +2012,6 @@ async fn run_with_options_under_store_lock(
     } else {
         HashSet::new()
     };
-    if requested_v2_mode {
-        workspace_member_deps.retain(WorkspaceMemberLink::needs_publish_projection_link);
-    }
 
     let resolver_excludes = minimum_release_age_exclude.iter().cloned();
     let release_age_reference_unix = workspace_resolution::release_age_reference_unix();
@@ -2057,7 +2072,6 @@ async fn run_with_options_under_store_lock(
             omit_policy,
             root_optional_dependency_names: &root_optional_dependency_names,
             production_dependency_names: &production_dependency_names,
-            kept_peer_roots: &kept_peer_roots,
             required_member_sources: &required_member_sources,
             store_version,
             object_integrity_policy,
@@ -2076,7 +2090,6 @@ async fn run_with_options_under_store_lock(
             policy_extension_configs: &policy_extension_configs,
             workspace_member_deps: &mut workspace_member_deps,
             own_workspace_peers: &own_workspace_peers,
-            all_workspace_members: &all_workspace_members,
             v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
             start,
             linker_mode,
@@ -2116,12 +2129,25 @@ async fn run_with_options_under_store_lock(
         overrides_changed: override_drift.changed(),
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
-        lockfile_lacks_own_peers: own_workspace_peers.lockfile_lacks_peers,
         required_member_sources: &required_member_sources,
+        linked_member_dirs: &|| {
+            workspace::workspace_linked_member_dirs(
+                workspace.as_ref(),
+                all_workspace_members,
+                &own_workspace_peers.store_names,
+            )
+        },
         is_add_invocation,
         auto_install_peers,
         json_output,
     })?;
+    let _withheld_record = lockfile_result
+        .as_ref()
+        .filter(|fast| !fast.linked_member_copies.is_empty())
+        .map(|fast| {
+            workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
+            workspace::WithheldInstallRecord::new(project_dir)
+        });
     // The fetch semaphore is hoisted out of the fetch loop so the optional
     // speculative dispatcher can share the download pool with the
     // post-resolve real-fetch loop. Without sharing, a
@@ -2285,7 +2311,7 @@ async fn run_with_options_under_store_lock(
             &mut deps,
             json_output,
             strict_integrity,
-            &all_workspace_members,
+            all_workspace_members,
             &v2_workspace_root_pre_resolve.optional_registry_roots,
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
@@ -2306,24 +2332,13 @@ async fn run_with_options_under_store_lock(
                     .cloned(),
             ),
         );
-        expand_workspace_member_deps_with_transitives(
-            &mut workspace_member_deps,
-            &all_workspace_members,
-        )?;
         if omit_policy.optional {
             filter_optional_workspace_member_links(&mut workspace_member_deps);
         }
-        if requested_v2_mode {
-            skip_optional_workspace_members_with_rejected_engines(
-                &mut workspace_member_deps,
-                dependency_engine_policy.as_ref(),
-            )?;
-        } else {
-            enforce_required_workspace_member_engines(
-                &mut workspace_member_deps,
-                dependency_engine_policy.as_ref(),
-            )?;
-        }
+        enforce_required_workspace_member_engines(
+            &mut workspace_member_deps,
+            dependency_engine_policy.as_ref(),
+        )?;
         spike_pre_resolved_install_pkgs
             .extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
         for (source, deps) in &v2_workspace_root_pre_resolve.source_deps {
@@ -2408,7 +2423,7 @@ async fn run_with_options_under_store_lock(
         v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
         promoted_workspace_registry_roots: &promoted_workspace_registry_roots,
         workspace_member_deps: &mut workspace_member_deps,
-        all_workspace_members: &all_workspace_members,
+        all_workspace_members,
         store: store.clone(),
         store_v2_handle: store_v2_handle.clone(),
         fetch_semaphore: fetch_semaphore.clone(),
@@ -2430,7 +2445,6 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
-        kept_peer_roots: &kept_peer_roots,
         own_peer_links: &own_workspace_peers.links,
         pubgrub_opt_out,
         auto_install_peers,
@@ -2629,7 +2643,7 @@ async fn run_with_options_under_store_lock(
         project_dir,
         &packages,
         &mut workspace_member_deps,
-        &all_workspace_members,
+        all_workspace_members,
         &direct_workspace_member_deps,
     );
 
@@ -3118,7 +3132,11 @@ async fn run_with_options_under_store_lock(
 
     let mut finalized_in_pipeline = false;
     if let Some(finalizer) = manifest_finalizer {
-        let direct_versions = collect_direct_versions(&packages);
+        let mut direct_versions = collect_direct_versions(&packages);
+        direct_versions.extend(workspace::declared_member_versions(
+            &workspace_member_deps,
+            &own_workspace_peers.declared,
+        ));
         let doc_mutated = manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
             finalizer.staged,
             &direct_versions,
@@ -3152,6 +3170,10 @@ async fn run_with_options_under_store_lock(
     }
 
     debug_assert!(used_lockfile || packages_for_lockfile.is_some());
+    let linked_member_versions: HashMap<String, String> = workspace_member_deps
+        .iter()
+        .map(|member| (member.link_name.clone(), member.version.clone()))
+        .collect();
     let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
         project_dir,
         lockfile_path: &lockfile_path,
@@ -3163,6 +3185,7 @@ async fn run_with_options_under_store_lock(
         ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
         catalog_resolutions: &catalog_resolutions,
         dependency_catalog_resolution_count,
+        linked_member_versions: &linked_member_versions,
         override_catalog_resolutions: &override_catalog_resolutions,
         applied_overrides: &applied_overrides,
         current_lockfile_patches: &current_lockfile_patches,
@@ -3482,6 +3505,10 @@ async fn run_with_options_under_store_lock(
     // collisions on the same name are impossible by construction.
     if let Some(out) = direct_versions_out {
         out.extend(collect_direct_versions(&packages));
+        out.extend(workspace::declared_member_versions(
+            &workspace_member_deps,
+            &own_workspace_peers.declared,
+        ));
     }
 
     if !workspace_resolution::active() {

@@ -32,6 +32,12 @@ pub(in crate::commands::install) fn enabled() -> bool {
     std::env::var(ENV_EXPERIMENTAL_RESOLVER).as_deref() == Ok("1")
 }
 
+/// Whether installs measure the experimental installer without leaving
+/// anything they install behind.
+pub(in crate::commands::install) fn benchmark_only() -> bool {
+    enabled() && std::env::var(ENV_EXPERIMENTAL_RESOLVER_BENCHMARK_ONLY).as_deref() == Ok("1")
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::commands::install) struct ExperimentalResolverAdmission {
     pub(in crate::commands::install) json_output: bool,
@@ -70,13 +76,11 @@ pub(in crate::commands::install) fn should_run(
     if !enabled() {
         return Ok(false);
     }
-    let benchmark_only =
-        std::env::var(ENV_EXPERIMENTAL_RESOLVER_BENCHMARK_ONLY).as_deref() == Ok("1");
     let reasons = unsupported_admission_reasons(
         admission,
         ExperimentalResolverGraphSource::from_env(),
         ExperimentalResolverParityMode::from_env(),
-        benchmark_only,
+        benchmark_only(),
     );
     if reasons.is_empty() {
         return Ok(true);
@@ -1080,6 +1084,7 @@ async fn compute_parity_if_requested(
                     client: client.as_ref(),
                     gate_stats: &gate_stats,
                     accept_unsafe_sources: true,
+                    linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                 },
             )
             .map(|fast| fast.packages)

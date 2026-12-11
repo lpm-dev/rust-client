@@ -40,8 +40,8 @@ use std::path::PathBuf;
 /// Bumping this constant requires coordinated work on both the
 /// parent serializer ([`crate`]-side `AppContainerSandbox::spawn`)
 /// and the helper-side parser; during development the only
-/// valid value is `3`.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// valid value is `5` (`--listable-dirs-file` arrived in 5).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The only argument with which `lpm-sandbox-helper.exe` prints
 /// [`HELPER_RELEASE`] and exits. A helper from before it knew this flag
@@ -172,6 +172,12 @@ pub struct HelperArgs {
     /// couldn't be constructed correctly. Surface the error
     /// instead of silently downgrading containment.
     pub readable_dirs: Vec<PathBuf>,
+    /// Directories the AppContainer SID may list, and nothing more, for the
+    /// run (`--listable-dirs-file`): those of a workspace folder granted
+    /// entry by entry. The grant reaches no entry inside, so a withheld
+    /// one stays closed, and comes off when the run ends, as the run's way
+    /// through the directories above its trees does.
+    pub listable_dirs: Vec<PathBuf>,
     /// Directories to grant Read+Execute on with **best-effort**
     /// semantics: a root-level grant failure is logged at WARN but
     /// the spawn proceeds. Used for PATH-derived tool dirs (e.g.
@@ -330,6 +336,20 @@ pub enum ParseError {
         /// The path it was given.
         value: String,
     },
+    /// A flag that names a file of paths came twice: a second file would
+    /// replace the first, which nothing then removes.
+    #[error("helper flag `{0}` may be given once")]
+    RepeatedFlag(String),
+    /// The file of paths a flag named can't be read.
+    #[error("helper flag `{flag}` names {file}, which can't be read: {reason}")]
+    UnreadablePathList {
+        /// The flag.
+        flag: String,
+        /// The file it named.
+        file: String,
+        /// Why it can't be read.
+        reason: String,
+    },
 }
 
 /// Parse `argv[1..]` into a [`HelperArgs`].
@@ -354,6 +374,8 @@ pub enum ParseError {
 /// | `--take-back-run` | (flag) | optional cleanup run: no stdio flags, `--` or program |
 /// | `--sweep-record` | absolute path | optional, once |
 /// | `--readable-dir` | absolute path | zero+ (strict — root-grant failure is fatal) |
+/// | `--readable-dirs-file` | absolute path of a file of absolute paths, one per line, each read like `--readable-dir` | optional, once |
+/// | `--listable-dirs-file` | absolute path of a file of absolute directory paths, one per line, each listable for the run | optional, once |
 /// | `--readable-dir-best-effort` | absolute path | zero+ (root-grant failure logs WARN + continues) |
 /// | `--writable-dir` | absolute path | zero+ |
 /// | `--secret-read-deny` | absolute path | zero+ |
@@ -368,7 +390,9 @@ pub enum ParseError {
 ///
 /// Repeated single-value flags overwrite the previous value (last
 /// wins). The parent currently never emits repeats; this behavior is
-/// chosen for forward compatibility rather than as a feature.
+/// chosen for forward compatibility rather than as a feature. The flags
+/// that name a file of paths are refused when repeated: the parent writes
+/// each file for the helper to remove ([`path_list_files`]).
 pub fn parse_argv<I>(args: I) -> Result<HelperArgs, ParseError>
 where
     I: IntoIterator<Item = OsString>,
@@ -386,6 +410,8 @@ where
     let mut job: Option<String> = None;
     let mut sweep_record: Option<PathBuf> = None;
     let mut readable_dirs: Vec<PathBuf> = Vec::new();
+    let mut listable_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_path_lists: Vec<&'static str> = Vec::new();
     let mut best_effort_readable_dirs: Vec<PathBuf> = Vec::new();
     let mut writable_dirs: Vec<PathBuf> = Vec::new();
     let mut secret_read_denied_paths: Vec<PathBuf> = Vec::new();
@@ -480,6 +506,20 @@ where
             }
             "--readable-dir" => {
                 readable_dirs.push(absolute_value(&mut it, "--readable-dir")?);
+            }
+            READABLE_DIRS_FILE => {
+                readable_dirs.extend(path_list_value(
+                    &mut it,
+                    READABLE_DIRS_FILE,
+                    &mut seen_path_lists,
+                )?);
+            }
+            LISTABLE_DIRS_FILE => {
+                listable_dirs.extend(path_list_value(
+                    &mut it,
+                    LISTABLE_DIRS_FILE,
+                    &mut seen_path_lists,
+                )?);
             }
             "--readable-dir-best-effort" => {
                 best_effort_readable_dirs
@@ -604,6 +644,7 @@ where
         job,
         sweep_record,
         readable_dirs,
+        listable_dirs,
         best_effort_readable_dirs,
         writable_dirs,
         secret_read_denied_paths,
@@ -617,6 +658,71 @@ where
         program,
         program_args,
     })
+}
+
+const READABLE_DIRS_FILE: &str = "--readable-dirs-file";
+const LISTABLE_DIRS_FILE: &str = "--listable-dirs-file";
+
+/// The files of paths `argv`, the helper's arguments, names before its
+/// `--`: those the parent wrote for this run alone, which the helper
+/// removes once it has parsed `argv`, whether or not it parsed.
+pub fn path_list_files(argv: &[OsString]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut arguments = argv.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            break;
+        }
+        if (argument == READABLE_DIRS_FILE || argument == LISTABLE_DIRS_FILE)
+            && let Some(file) = arguments.next()
+            && is_windows_absolute(file)
+        {
+            files.push(PathBuf::from(file));
+        }
+    }
+    files
+}
+
+/// The paths in the file `flag`, one of the flags that name a file of
+/// paths, names. Each of those may come once; `seen` holds those given.
+fn path_list_value<I>(
+    it: &mut I,
+    flag: &'static str,
+    seen: &mut Vec<&'static str>,
+) -> Result<Vec<PathBuf>, ParseError>
+where
+    I: Iterator<Item = OsString>,
+{
+    if seen.contains(&flag) {
+        return Err(ParseError::RepeatedFlag(flag.to_string()));
+    }
+    seen.push(flag);
+    let file = absolute_value(it, flag)?;
+    read_path_list(&file, flag)
+}
+
+/// The paths, one per line, in the file `flag` named; each must be
+/// absolute, as `--readable-dir`'s value must.
+fn read_path_list(file: &std::path::Path, flag: &str) -> Result<Vec<PathBuf>, ParseError> {
+    let text = std::fs::read_to_string(file).map_err(|error| ParseError::UnreadablePathList {
+        flag: flag.to_string(),
+        file: file.display().to_string(),
+        reason: error.to_string(),
+    })?;
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let path = OsString::from(line);
+            if is_windows_absolute(&path) {
+                Ok(PathBuf::from(path))
+            } else {
+                Err(ParseError::NotAbsolute {
+                    flag: flag.to_string(),
+                    value: line.to_string(),
+                })
+            }
+        })
+        .collect()
 }
 
 fn next_value<I>(it: &mut I, flag: &str) -> Result<OsString, ParseError>
@@ -711,6 +817,14 @@ pub fn split_env_entry(entry: &std::ffi::OsStr) -> Option<(OsString, OsString)> 
 mod tests {
     use super::*;
 
+    /// [`PROTOCOL_VERSION`] as an argv value.
+    const VERSION: &str = "5";
+
+    #[test]
+    fn the_tests_send_the_current_protocol_version() {
+        assert_eq!(VERSION, PROTOCOL_VERSION.to_string());
+    }
+
     fn make_argv(parts: &[&str]) -> Vec<OsString> {
         parts.iter().map(|s| OsString::from(*s)).collect()
     }
@@ -718,7 +832,7 @@ mod tests {
     fn minimal_required_flags() -> Vec<&'static str> {
         vec![
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild",
             "--stdio-stdin",
@@ -736,7 +850,7 @@ mod tests {
     fn parse_argv_accepts_a_revoke_only_run_without_stdio_or_program() {
         let parsed = parse_argv(make_argv(&[
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--grant-record",
@@ -756,7 +870,7 @@ mod tests {
     fn parse_argv_refuses_a_revoke_only_run_without_a_record_or_with_a_program() {
         let base = [
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--revoke-only",
@@ -782,7 +896,7 @@ mod tests {
     fn parse_argv_accepts_a_take_back_run_as_it_does_a_revoke_only_one() {
         let base = [
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--take-back-run",
@@ -823,7 +937,7 @@ mod tests {
     fn parse_argv_takes_a_job_for_a_run_and_for_a_take_back_of_one() {
         let identity = [
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild-0123",
             "--grant-record",
@@ -862,7 +976,7 @@ mod tests {
 
     const IDENTITY: [&str; 6] = [
         "--protocol-version",
-        "3",
+        VERSION,
         "--appcontainer-name",
         "LpmSandboxLifecycleChild-0123",
         "--grant-record",
@@ -1286,7 +1400,7 @@ mod tests {
         // Drop --stdio-stderr + its value; keep stdin + stdout.
         let parts: Vec<&str> = vec![
             "--protocol-version",
-            "3",
+            VERSION,
             "--appcontainer-name",
             "LpmSandboxLifecycleChild",
             "--stdio-stdin",
@@ -1304,7 +1418,7 @@ mod tests {
     fn parse_argv_requires_appcontainer_name() {
         let parts: Vec<&str> = vec![
             "--protocol-version",
-            "3",
+            VERSION,
             "--stdio-stdin",
             "null",
             "--stdio-stdout",
@@ -1347,5 +1461,123 @@ mod tests {
         for mode in [StdioMode::Inherit, StdioMode::Null, StdioMode::Piped] {
             assert_eq!(StdioMode::parse(mode.as_str()), Some(mode));
         }
+    }
+
+    /// `path` as an argument the parser takes as absolute on every
+    /// platform: a Unix temporary path passes as a UNC-shaped one, which
+    /// Unix resolves as it is.
+    fn absolute_argument(path: &std::path::Path) -> String {
+        if cfg!(windows) {
+            path.display().to_string()
+        } else {
+            format!("/{}", path.display())
+        }
+    }
+
+    /// The minimal flags with `extra` before the separator.
+    fn argv_with(extra: &[&str]) -> Vec<OsString> {
+        let mut flags = minimal_required_flags();
+        let separator = flags.iter().position(|flag| *flag == "--").unwrap();
+        flags.splice(separator..separator, extra.iter().copied());
+        make_argv(&flags)
+    }
+
+    #[test]
+    fn parse_argv_grants_the_paths_a_readable_dirs_file_names_after_the_readable_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("reads.txt");
+        std::fs::write(&list, "C:\\ws\\index.js\nC:\\ws\\src\n").unwrap();
+        let list = absolute_argument(&list);
+
+        let parsed = parse_argv(argv_with(&[
+            "--readable-dir",
+            "C:\\project",
+            "--readable-dirs-file",
+            &list,
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            parsed.readable_dirs,
+            vec![
+                PathBuf::from("C:\\project"),
+                PathBuf::from("C:\\ws\\index.js"),
+                PathBuf::from("C:\\ws\\src"),
+            ]
+        );
+        assert!(parsed.listable_dirs.is_empty());
+    }
+
+    #[test]
+    fn parse_argv_gives_the_directories_a_listable_dirs_file_names_listing_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("lists.txt");
+        std::fs::write(&list, "C:\\ws\nC:\\ws\\src\n").unwrap();
+        let list = absolute_argument(&list);
+
+        let parsed = parse_argv(argv_with(&["--listable-dirs-file", &list])).unwrap();
+
+        assert_eq!(
+            parsed.listable_dirs,
+            vec![PathBuf::from("C:\\ws"), PathBuf::from("C:\\ws\\src")]
+        );
+        assert!(parsed.readable_dirs.is_empty());
+    }
+
+    #[test]
+    fn parse_argv_refuses_a_second_file_of_paths_for_one_flag() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.txt");
+        let second = directory.path().join("second.txt");
+        std::fs::write(&first, "C:\\ws\\a\n").unwrap();
+        std::fs::write(&second, "C:\\ws\\b\n").unwrap();
+        let (first, second) = (absolute_argument(&first), absolute_argument(&second));
+
+        for flag in ["--readable-dirs-file", "--listable-dirs-file"] {
+            assert_eq!(
+                parse_argv(argv_with(&[flag, &first, flag, &second])),
+                Err(ParseError::RepeatedFlag(flag.to_string())),
+            );
+        }
+    }
+
+    #[test]
+    fn the_files_of_paths_an_argv_names_are_found_when_it_does_not_parse() {
+        let argv = make_argv(&[
+            "--protocol-version",
+            "1",
+            "--readable-dirs-file",
+            "C:\\lpm\\sandbox\\reads.txt",
+            "--listable-dirs-file",
+            "C:\\lpm\\sandbox\\lists.txt",
+            "--readable-dirs-file",
+            "relative.txt",
+            "--",
+            "cmd.exe",
+            "--readable-dirs-file",
+            "C:\\after\\separator.txt",
+        ]);
+
+        assert!(parse_argv(argv.clone()).is_err());
+        assert_eq!(
+            path_list_files(&argv),
+            vec![
+                PathBuf::from("C:\\lpm\\sandbox\\reads.txt"),
+                PathBuf::from("C:\\lpm\\sandbox\\lists.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_readable_dirs_file_with_a_relative_path_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("reads.txt");
+        std::fs::write(&list, "C:\\ws\\index.js\npackages\\helper\n").unwrap();
+        let list = absolute_argument(&list);
+
+        assert!(matches!(
+            parse_argv(argv_with(&["--readable-dirs-file", &list])),
+            Err(ParseError::NotAbsolute { .. })
+        ));
     }
 }

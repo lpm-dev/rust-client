@@ -458,14 +458,13 @@ fn run_verify(
     let deep = deep || fix;
     maintenance::verify_roots(&lpm_root.store_root())?;
     let mut packages: Vec<StoreVerifyEntry> = list_v1_verify_entries(store)?;
-    let (v2_entries, mut sidecar_issues) = list_v2_verify_entries(lpm_root)?;
-    let (v3_entries, mut v3_sidecar_issues) =
-        list_virtual_verify_entries(lpm_root, lpm_store::StoreVersion::V3)?;
-    let virtual_link_count =
-        v2_entries.len() + sidecar_issues.len() + v3_entries.len() + v3_sidecar_issues.len();
-    packages.extend(v2_entries);
-    packages.extend(v3_entries);
-    sidecar_issues.append(&mut v3_sidecar_issues);
+    let v2_listing = list_v2_verify_entries(lpm_root)?;
+    let v3_listing = list_virtual_verify_entries(lpm_root, lpm_store::StoreVersion::V3)?;
+    let virtual_link_count = v2_listing.links() + v3_listing.links();
+    let mut sidecar_issues = v2_listing.issues;
+    sidecar_issues.extend(v3_listing.issues);
+    packages.extend(v2_listing.packages);
+    packages.extend(v3_listing.packages);
     let mut virtual_object_paths =
         list_virtual_object_paths(lpm_root, lpm_store::StoreVersion::V2)?;
     virtual_object_paths.extend(list_virtual_object_paths(
@@ -1295,36 +1294,66 @@ fn list_v1_verify_entries(store: &PackageStore) -> Result<Vec<StoreVerifyEntry>,
     Ok(packages)
 }
 
-/// enumerate v2 link entries
-/// for `lpm store verify`. Each link's sidecar (`.lpm-link-meta.json`)
-/// supplies `(name, version, source_sri)` directly; the materialized
-/// package dir is `<link>/node_modules/<name>/`. Multi-source-same-coords
-/// yields one entry per link, so two links sharing `(name, version)`
-/// get verified independently.
-///
-/// Returns `(entries, sidecar_issues)`. `sidecar_issues` lists every
-/// v2 link directory whose `.lpm-link-meta.json` was missing,
-/// malformed, schema-mismatched, or carried an unsafe name (L57). The
-/// caller folds these into the corruption list so verify reports the
-/// problem instead of inheriting the iterator's skip-on-malformed
-/// shape.
-fn list_v2_verify_entries(
-    lpm_root: &LpmRoot,
-) -> Result<(Vec<StoreVerifyEntry>, Vec<String>), LpmError> {
+/// The link entries of one virtual store, as `lpm store verify` walks them.
+struct VirtualVerifyListing {
+    /// Entries backed by a store object, whose content verify checks. Each
+    /// link's sidecar (`.lpm-link-meta.json`) supplies `(name, version,
+    /// source_sri)` directly; the materialized package dir is
+    /// `<link>/node_modules/<name>/`. Two links sharing `(name, version)`
+    /// are verified independently.
+    packages: Vec<StoreVerifyEntry>,
+    /// Every link directory whose sidecar was missing, malformed,
+    /// schema-mismatched or carried an unsafe name, or whose shape
+    /// disagrees with it. The caller folds these into the corruption list.
+    issues: Vec<String>,
+    /// Well-formed entries that link a local folder: they hold no store
+    /// content, so verify checks only that each is still a link.
+    linked_directories: usize,
+}
+
+impl VirtualVerifyListing {
+    fn links(&self) -> usize {
+        self.packages.len() + self.issues.len() + self.linked_directories
+    }
+}
+
+fn list_v2_verify_entries(lpm_root: &LpmRoot) -> Result<VirtualVerifyListing, LpmError> {
     list_virtual_verify_entries(lpm_root, lpm_store::StoreVersion::V2)
 }
 
 fn list_virtual_verify_entries(
     lpm_root: &LpmRoot,
     store_version: lpm_store::StoreVersion,
-) -> Result<(Vec<StoreVerifyEntry>, Vec<String>), LpmError> {
+) -> Result<VirtualVerifyListing, LpmError> {
     let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
     let mut packages = Vec::new();
-    let mut sidecar_issues = Vec::new();
+    let mut issues = Vec::new();
+    let mut linked_directories = 0usize;
+    // Link directory names live under the user's store root but may have
+    // been planted by a hostile same-user writer, and error text can carry
+    // sidecar bytes (filename / parse-position previews).
+    let dir_name = |link_dir: &std::path::Path| {
+        link_dir.file_name().map_or_else(
+            || link_dir.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        )
+    };
     for (link_dir, result) in store_v2.iter_link_entries_for_verify()? {
         match result {
             Ok(meta) => {
                 let pkg_dir = link_dir.join("node_modules").join(&meta.name);
+                if meta.linked_directory {
+                    match std::fs::symlink_metadata(&pkg_dir) {
+                        Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) => {
+                            linked_directories += 1;
+                        }
+                        _ => issues.push(format!(
+                            "{store_version} link {} — linked entry is not a link to its folder",
+                            sanitize_for_terminal(&dir_name(&link_dir)),
+                        )),
+                    }
+                    continue;
+                }
                 packages.push(StoreVerifyEntry {
                     name: meta.name,
                     version: meta.version,
@@ -1336,17 +1365,9 @@ fn list_virtual_verify_entries(
                 });
             }
             Err(e) => {
-                // L59: link directory names live under the user's
-                // store root but may have been planted by a hostile
-                // same-user writer. The error text itself can carry
-                // sidecar bytes (filename / parse-position previews).
-                let dir_name = link_dir.file_name().map_or_else(
-                    || link_dir.display().to_string(),
-                    |s| s.to_string_lossy().into_owned(),
-                );
-                sidecar_issues.push(format!(
+                issues.push(format!(
                     "{store_version} link {} — sidecar unreadable: {}",
-                    sanitize_for_terminal(&dir_name),
+                    sanitize_for_terminal(&dir_name(&link_dir)),
                     sanitize_for_terminal(&e.to_string())
                 ));
             }
@@ -1359,8 +1380,12 @@ fn list_virtual_verify_entries(
             b.dir.as_path(),
         ))
     });
-    sidecar_issues.sort();
-    Ok((packages, sidecar_issues))
+    issues.sort();
+    Ok(VirtualVerifyListing {
+        packages,
+        issues,
+        linked_directories,
+    })
 }
 
 fn list_virtual_object_paths(
@@ -1485,6 +1510,7 @@ mod tests {
             source_sri: sri.clone(),
             object_path: object_path.clone(),
             tree_digest: None,
+            linked_directory: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".to_string(),
@@ -1652,7 +1678,11 @@ mod tests {
         let (sri, object_path) = seed_v2_verify_entry(&lpm_root, "test-pkg", "1.0.0", true);
 
         // Step 1: the v2 walker enumerates the entry.
-        let (entries, sidecar_issues) = list_v2_verify_entries(&lpm_root).unwrap();
+        let VirtualVerifyListing {
+            packages: entries,
+            issues: sidecar_issues,
+            ..
+        } = list_v2_verify_entries(&lpm_root).unwrap();
         assert!(sidecar_issues.is_empty(), "no sidecar issues expected");
         assert_eq!(
             entries.len(),
@@ -1703,7 +1733,11 @@ mod tests {
         seed_v2_verify_entry(&lpm_root, "v2-pkg", "2.0.0", true);
 
         let v1_entries = list_v1_verify_entries(&store).unwrap();
-        let (v2_entries, v2_issues) = list_v2_verify_entries(&lpm_root).unwrap();
+        let VirtualVerifyListing {
+            packages: v2_entries,
+            issues: v2_issues,
+            ..
+        } = list_v2_verify_entries(&lpm_root).unwrap();
         assert_eq!(v1_entries.len(), 1);
         assert_eq!(v2_entries.len(), 1);
         assert!(v2_issues.is_empty(), "no sidecar issues expected");
@@ -1769,7 +1803,11 @@ mod tests {
         std::fs::create_dir_all(&link_dir).unwrap();
         std::fs::write(link_dir.join(".lpm-link-meta.json"), b"{not valid json").unwrap();
 
-        let (entries, sidecar_issues) = list_v2_verify_entries(&lpm_root).unwrap();
+        let VirtualVerifyListing {
+            packages: entries,
+            issues: sidecar_issues,
+            ..
+        } = list_v2_verify_entries(&lpm_root).unwrap();
         assert!(entries.is_empty(), "malformed entry must not be verified");
         assert_eq!(sidecar_issues.len(), 1, "got: {sidecar_issues:?}");
         assert!(
@@ -1781,6 +1819,61 @@ mod tests {
             sidecar_issues[0].contains("sidecar unreadable"),
             "issue must describe the failure type: {}",
             sidecar_issues[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_counts_a_linked_member_entry_and_reports_one_that_holds_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(dir.path());
+        let store = PackageStore::at(dir.path().join("store"));
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+        let member = dir.path().join("workspace/packages/member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            br#"{"name":"member","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let key = std::sync::Arc::new(lpm_store::v2::GraphKey::derive(
+            &lpm_store::v2::GraphKeyInputs::new(
+                "member",
+                "1.0.0",
+                lpm_store::v2::PlatformTuple::current(),
+                lpm_store::v2::LinkerModeTag::Isolated,
+            ),
+        ));
+        store_v2
+            .populate_linked_directory_entry(lpm_store::v2::LinkedDirectoryEntryRequest {
+                graph_key: std::sync::Arc::clone(&key),
+                source_sri: lpm_store::compute_sri_hash(b"linked/member"),
+                directory: member,
+                platform: std::sync::Arc::new(lpm_store::v2::LinkMetaPlatform {
+                    os: "darwin".to_string(),
+                    cpu: "arm64".to_string(),
+                    libc: None,
+                }),
+            })
+            .unwrap();
+
+        let listing = list_v2_verify_entries(&lpm_root).unwrap();
+        assert!(listing.packages.is_empty());
+        assert!(listing.issues.is_empty(), "{:?}", listing.issues);
+        assert_eq!(listing.linked_directories, 1);
+        assert_eq!(listing.links(), 1);
+        run_verify(&lpm_root, &store, true, false, true)
+            .expect("a linked member entry holds no store content to verify");
+
+        let package_dir = store_v2.paths().link_package_dir(&key);
+        std::fs::remove_file(&package_dir).unwrap();
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let listing = list_v2_verify_entries(&lpm_root).unwrap();
+        assert_eq!(listing.issues.len(), 1, "{:?}", listing.issues);
+        assert!(
+            listing.issues[0].contains("linked entry is not a link to its folder"),
+            "{}",
+            listing.issues[0]
         );
     }
 

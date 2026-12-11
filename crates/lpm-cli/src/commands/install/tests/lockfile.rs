@@ -3182,6 +3182,7 @@ fn replay_keeps_ambient_peer_non_direct_when_optional_declaration_is_unresolved(
         client: &client,
         gate_stats: &GateStats::default(),
         accept_unsafe_sources: false,
+        linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
     })
     .expect("ambient peer graph remains replayable");
     let runtime = result
@@ -3747,7 +3748,6 @@ fn omit(
         OmittedRoots {
             production: &production,
             optional: &optional_roots,
-            kept_by_peers: &super::super::workspace::KeptPeerRoots::default(),
         },
         &[],
     );
@@ -3960,7 +3960,6 @@ fn omitting_dev_and_optional_keeps_the_dev_root_an_automatic_peers_required_peer
         OmittedRoots {
             production: &production,
             optional: &HashSet::new(),
-            kept_by_peers: &super::super::workspace::KeptPeerRoots::default(),
         },
         &["ambient".to_string()],
     );

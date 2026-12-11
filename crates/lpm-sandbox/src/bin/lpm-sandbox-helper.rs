@@ -88,7 +88,14 @@ mod windows_main {
             );
             std::process::exit(0);
         }
-        let args = match parse_argv(argv) {
+        // The files of paths the parent wrote for this run go once read,
+        // whether or not the arguments parse.
+        let path_lists = lpm_sandbox::helper_protocol::path_list_files(&argv);
+        let parsed = parse_argv(argv);
+        for file in path_lists {
+            let _ = std::fs::remove_file(file);
+        }
+        let args = match parsed {
             Ok(args) => args,
             Err(e) => {
                 say_why(format_args!("argv parse failed: {e}"));

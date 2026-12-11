@@ -1386,9 +1386,9 @@ async fn flow_workspace_install_filter_member_a_does_not_mutate_member_b() {
         String::from_utf8_lossy(&out_add.stderr)
     );
 
-    // Step 5 — load-bearing: @test/core's quadruple is BYTE-IDENTICAL.
-    // If any of these differ, the filtered install on @test/app
-    // mutated @test/core's state, breaking the workspace-member
+    // Step 5 — load-bearing: @test/core's manifest and lockfiles are
+    // BYTE-IDENTICAL. If any of these differ, the filtered install on
+    // @test/app mutated @test/core's state, breaking the workspace-member
     // isolation contract.
     let core_pkg_json_after = std::fs::read(core_dir.join("package.json"))
         .expect("@test/core/package.json must still exist after filtered install");
@@ -1410,12 +1410,21 @@ async fn flow_workspace_install_filter_member_a_does_not_mutate_member_b() {
         "@test/core/lpm.lockb was mutated by filtered install on @test/app — \
          workspace isolation contract violated."
     );
-    let core_install_hash_after = std::fs::read(core_dir.join(".lpm/install-hash")).ok();
+    // An install of @test/app installs the members it links first, and
+    // @test/core's freshness covers every member's manifest, @test/app's
+    // included: the filtered install leaves @test/core current, so its next
+    // install has nothing to do.
+    let core_reinstall = lpm_with_registry(&project, &mock.url())
+        .current_dir(&core_dir)
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("spawn install in @test/core");
+    let core_reinstall_json = assertions::parse_json_output(&core_reinstall.stdout);
     assert_eq!(
-        core_install_hash_before, core_install_hash_after,
-        "@test/core/.lpm/install-hash was mutated by filtered install on @test/app — \
-         the install-hash invalidation surface escapes member-scope, which would \
-         force @test/core's NEXT install to re-resolve unnecessarily."
+        core_reinstall_json["up_to_date"],
+        serde_json::json!(true),
+        "@test/core must be current after the filtered install on @test/app: {core_reinstall_json:#}\nstderr: {}",
+        String::from_utf8_lossy(&core_reinstall.stderr)
     );
 
     // Bonus: the literal `chalk` directory must NOT appear in

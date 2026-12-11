@@ -4737,11 +4737,20 @@ async fn install_experimental_spike_live_graph_links_workspace_member_source_wit
     });
     let parity = &envelope["timing"]["experimental_installer_spike"]["parity"];
     assert_eq!(parity["matches"], serde_json::json!(true));
-    assert_eq!(parity["candidate_count"], serde_json::json!(1));
-    assert_eq!(parity["baseline_count"], serde_json::json!(1));
+    assert_eq!(
+        parity["candidate_count"],
+        serde_json::json!(0),
+        "the member is linked to its directory, not installed as a package"
+    );
+    assert_eq!(parity["baseline_count"], serde_json::json!(0));
     assert!(
         !project.file_exists("lpm.lock"),
         "experimental benchmark-only install must not persist a workspace lockfile"
+    );
+    assert_root_symlink_resolves_to(
+        &project,
+        "ws-member-a",
+        &project.path().join("packages/ws-member-a"),
     );
 
     let require_member = std::process::Command::new("node")
@@ -9521,19 +9530,7 @@ fn install_workspace_star_dep_accepts_member_without_version() {
         .assert()
         .success();
 
-    let link = project.path().join("node_modules/no-ver");
-    assert!(
-        std::fs::symlink_metadata(&link)
-            .expect("versionless workspace member must be linked")
-            .file_type()
-            .is_symlink(),
-        "v2 must materialize the versionless workspace member through its link store",
-    );
-    let resolved = std::fs::canonicalize(link).expect("resolve versionless workspace member link");
-    assert!(
-        resolved.to_string_lossy().contains("no-ver@0.0.0"),
-        "versionless workspace members must retain the workspace discovery default"
-    );
+    assert_root_symlink_resolves_to(&project, "no-ver", &project.path().join("packages/no-ver"));
 }
 
 /// `workspace:^` is a published-time hint — the member is still installed
@@ -9737,7 +9734,7 @@ async fn install_direct_workspace_dep_resolves_workspace_child_under_v2_store() 
 }
 
 #[tokio::test]
-async fn install_registry_reentry_to_workspace_cycle_dedupes_v2_link_target() {
+async fn a_registry_package_depending_on_a_workspace_cycle_member_links_its_directory() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-registry-reentry-cycle-root",
@@ -9848,6 +9845,24 @@ exports.peer = require("@smoke/cycle-a").name
         String::from_utf8_lossy(&runtime.stdout),
         "cycle-a:cycle-b:cycle-b",
         "runtime should resolve both the direct workspace cycle and registry re-entry",
+    );
+    let resolved = std::process::Command::new("node")
+        .current_dir(&app_dir)
+        .arg("-e")
+        .arg(
+            "const path = require('path'); \
+             process.stdout.write(path.dirname(require.resolve('@smoke/cycle-b/package.json', \
+             { paths: [path.dirname(require.resolve('external-reentry'))] })))",
+        )
+        .output()
+        .expect("spawn node resolution check");
+    assert_eq!(
+        String::from_utf8_lossy(&resolved.stdout),
+        std::fs::canonicalize(project.path().join("packages/cycle-b"))
+            .unwrap()
+            .to_string_lossy(),
+        "the registry package links the member's directory\nstderr: {}",
+        String::from_utf8_lossy(&resolved.stderr)
     );
 }
 
@@ -13281,29 +13296,32 @@ async fn recursive_workspace_install_and_offline_replay_preserve_member_github_d
         String::from_utf8_lossy(&output.stderr),
     );
 
-    let lockfile = read_project_lockfile(&project, "");
+    // The root links the editor to its directory; the editor's own install
+    // locks the GitHub dependency.
+    let root_lockfile = read_project_lockfile(&project, "");
+    assert!(
+        root_lockfile.packages.is_empty(),
+        "the root links its only dependency, a member: {:?}",
+        root_lockfile.packages
+    );
+    let lockfile = read_project_lockfile(&project, "packages/editor");
     let git_package = lockfile
         .packages
         .iter()
         .find(|package| package.name == "wa-sqlite")
-        .expect("workspace root lockfile should contain the GitHub dependency");
+        .expect("the editor's lockfile should contain the GitHub dependency");
     assert_eq!(
         git_package.dependencies,
         vec!["git-child@1.0.0"],
         "GitHub package registry dependencies must remain in its locked graph",
     );
-    let member = lockfile
-        .packages
-        .iter()
-        .find(|package| package.name == "workspace-editor")
-        .expect("workspace root lockfile should contain the workspace member");
     assert!(
-        member
-            .dependencies
-            .iter()
-            .any(|dependency| dependency.starts_with("wa-sqlite@g-")),
-        "workspace member must point at the commit-pinned GitHub source: {:?}",
-        member.dependencies,
+        git_package
+            .source
+            .as_deref()
+            .is_some_and(|source| source.contains(COMMIT)),
+        "the editor's GitHub dependency is pinned to the commit: {:?}",
+        git_package.source,
     );
     assert!(
         !project.path().join("node_modules/wa-sqlite").exists(),
@@ -13353,6 +13371,22 @@ async fn recursive_workspace_install_and_offline_replay_preserve_member_github_d
             .len(),
         github_requests_before_replay,
         "offline replay must not contact GitHub",
+    );
+    let required = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("-e")
+        .arg("process.stdout.write(require.resolve('workspace-editor/package.json') + '\\n' + require('module').createRequire(require.resolve('workspace-editor/package.json'))('wa-sqlite/package.json').version)")
+        .output()
+        .expect("run node");
+    assert!(
+        required.status.success(),
+        "the root reaches the editor and the editor its GitHub dependency\nstderr: {}",
+        String::from_utf8_lossy(&required.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&required.stdout).ends_with("1.0.9"),
+        "{}",
+        String::from_utf8_lossy(&required.stdout)
     );
 }
 
@@ -13988,6 +14022,23 @@ fn assert_root_symlink_resolves_to(
     );
 }
 
+/// Assert `<member>/node_modules/<name>` resolves to `expected_target`: a
+/// member's own install links the members it depends on.
+fn assert_member_link_resolves_to(
+    project: &TempProject,
+    member: &str,
+    name: &str,
+    expected_target: &std::path::Path,
+) {
+    let link = project.path().join(member).join("node_modules").join(name);
+    assert_eq!(
+        link.canonicalize()
+            .unwrap_or_else(|e| panic!("failed to resolve {link:?}: {e}")),
+        expected_target.canonicalize().unwrap(),
+        "{member}/node_modules/{name}"
+    );
+}
+
 /// F9 immediate-file-dedupe path: a workspace where the root depends on
 /// `foo` via `file:./packages/foo` AND foo is a workspace member must
 /// plant `node_modules/foo` as a symlink — even though `foo` isn't a
@@ -14019,27 +14070,7 @@ fn install_workspace_file_dedupe_plants_root_symlink_for_member() {
         String::from_utf8_lossy(&out.stderr),
     );
 
-    let root_link = project.path().join("node_modules/foo");
-    assert!(
-        root_link
-            .symlink_metadata()
-            .expect("file-deduped workspace member must be linked")
-            .file_type()
-            .is_symlink(),
-        "file-deduped workspace member must be a root symlink"
-    );
-    let resolved = root_link
-        .canonicalize()
-        .expect("resolve file-deduped workspace member");
-    let links_root = project
-        .store_dir()
-        .join("v2/links")
-        .canonicalize()
-        .expect("resolve v2 links root");
-    assert!(
-        resolved.starts_with(links_root),
-        "default v2 install must materialize the workspace source graph in the v2 link store; got {resolved:?}"
-    );
+    assert_root_symlink_resolves_to(&project, "foo", &project.path().join("packages/foo"));
 
     // F9 path actually fired — guards against a future fix that plants
     // the symlink via a different path while leaving F9 silently broken.
@@ -14054,13 +14085,11 @@ fn install_workspace_file_dedupe_plants_root_symlink_for_member() {
     );
 }
 
-/// BFS over linked members' manifests: root depends on `foo` via
-/// `workspace:*`, and foo's manifest declares `bar: workspace:*` against
-/// a sibling member. Both `foo` AND `bar` must end up root-symlinked —
-/// the BFS continues into linked members rather than stopping at the
-/// top-level extracted set.
+/// Root depends on `foo` via `workspace:*`, and foo's manifest declares
+/// `bar: workspace:*` against a sibling member: the root links `foo`, and
+/// foo's own install links `bar`, which the root doesn't declare.
 #[test]
-fn store_v1_rollback_workspace_transitives_link_member_sources_at_root() {
+fn store_v1_rollback_links_a_members_workspace_dependency_in_its_own_install() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-transitive-root",
@@ -14097,7 +14126,8 @@ fn store_v1_rollback_workspace_transitives_link_member_sources_at_root() {
     );
 
     assert_root_symlink_resolves_to(&project, "foo", &foo_dir);
-    assert_root_symlink_resolves_to(&project, "bar", &bar_dir);
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
+    assert_root_symlink_missing(&project, "bar");
 }
 
 #[tokio::test]
@@ -14185,7 +14215,9 @@ async fn install_registry_transitive_keeps_registry_and_workspace_instances_sepa
         String::from_utf8_lossy(&output.stderr),
     );
     let app_dir = project.path().join("apps/app");
-    let cycle_b_link = app_dir.join("node_modules/@smoke/cycle-b");
+    let cycle_b_link = project
+        .path()
+        .join("packages/cycle-a/node_modules/@smoke/cycle-b");
     let cycle_b_resolved = cycle_b_link
         .canonicalize()
         .unwrap_or_else(|e| panic!("failed to resolve {}: {e}", cycle_b_link.display()));
@@ -14496,7 +14528,9 @@ async fn install_registry_transitive_keeps_registry_and_workspace_instances_sepa
     );
 
     let app_dir = project.path().join("apps/app");
-    let cycle_b_link = app_dir.join("node_modules/@smoke/cycle-b");
+    let cycle_b_link = project
+        .path()
+        .join("packages/cycle-a/node_modules/@smoke/cycle-b");
     let cycle_b_resolved = cycle_b_link
         .canonicalize()
         .unwrap_or_else(|e| panic!("failed to resolve {}: {e}", cycle_b_link.display()));
@@ -14507,7 +14541,7 @@ async fn install_registry_transitive_keeps_registry_and_workspace_instances_sepa
         .expect("resolve workspace cycle-b package");
     assert_eq!(
         cycle_b_resolved, cycle_b_expected,
-        "v2 install must still root-link the workspace member for direct workspace consumers",
+        "cycle-a's own install links the workspace member it depends on",
     );
 
     let runtime = std::process::Command::new("node")
@@ -14638,13 +14672,11 @@ fn install_workspace_dev_self_dependency_succeeds_without_creating_a_self_link()
     );
 }
 
-/// Three-deep chain combining both discovery paths: root → foo via
-/// `file:` (F9 path) → bar via `workspace:*` (BFS path) → baz via
-/// `workspace:*` (BFS path again). All three must root-symlink. Pre-fix
-/// the deepest link (baz) was lost when the BFS started from the
-/// extracted top-level set rather than from F9-discovered members.
+/// Three-deep chain: root → foo via `file:` → bar via `workspace:*` → baz
+/// via `workspace:*`. Each project's own install links the member it
+/// depends on, the deepest one included.
 #[test]
-fn store_v1_rollback_file_dedupe_transitives_link_member_sources_at_root() {
+fn store_v1_rollback_links_each_member_of_a_file_chain_in_its_own_install() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-chain-root",
@@ -14691,8 +14723,10 @@ fn store_v1_rollback_file_dedupe_transitives_link_member_sources_at_root() {
     );
 
     assert_root_symlink_resolves_to(&project, "foo", &foo_dir);
-    assert_root_symlink_resolves_to(&project, "bar", &bar_dir);
-    assert_root_symlink_resolves_to(&project, "baz", &baz_dir);
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
+    assert_member_link_resolves_to(&project, "packages/bar", "baz", &baz_dir);
+    assert_root_symlink_missing(&project, "bar");
+    assert_root_symlink_missing(&project, "baz");
 }
 
 // ─── install-hash freshness, offline, ghost members ───
@@ -14973,7 +15007,7 @@ fn recursive_frozen_replay_accepts_aliased_file_workspace_member_identity() {
 }
 
 #[test]
-fn recursive_lockfile_records_canonical_alias_for_transitive_file_workspace_member() {
+fn recursive_install_links_a_file_workspace_member_under_its_alias() {
     let project = TempProject::empty(
         r#"{
   "name": "recursive-transitive-file-alias",
@@ -15018,18 +15052,29 @@ fn recursive_lockfile_records_canonical_alias_for_transitive_file_workspace_memb
         String::from_utf8_lossy(&install.stderr),
     );
 
+    // host and leaf are workspace members (`packages/**`), so the `file:`
+    // paths to them link their directories, and host's own install links
+    // leaf under the alias host requires it by.
+    let link_target = |link: &str| {
+        std::fs::canonicalize(project.path().join(link))
+            .unwrap_or_else(|error| panic!("resolve {link}: {error}"))
+    };
+    assert_eq!(
+        link_target("packages/app/node_modules/host"),
+        link_target("packages/app/host")
+    );
+    assert_eq!(
+        link_target("packages/app/host/node_modules/leaf-alias"),
+        link_target("packages/app/leaf")
+    );
     let lockfile = read_project_lockfile(&project, "packages/app");
-    let host = lockfile
-        .packages
-        .iter()
-        .find(|package| package.name == "host")
-        .expect("app lockfile should contain the local host package");
     assert!(
-        host.alias_dependencies
+        lockfile
+            .packages
             .iter()
-            .any(|alias| { alias[0] == "leaf-alias" && alias[1] == "@test/leaf" }),
-        "the transitive local edge must preserve its local and canonical names: {:?}",
-        host.alias_dependencies,
+            .all(|package| package.name != "host"),
+        "a linked member has no package row: {:?}",
+        lockfile.packages
     );
 }
 
@@ -15331,7 +15376,7 @@ async fn recursive_workspace_root_local_dependency_satisfies_member_transitive_p
 }
 
 #[tokio::test]
-async fn recursive_workspace_root_local_dependency_closure_satisfies_member_transitive_peer() {
+async fn a_root_workspace_members_own_dependencies_provide_no_peers_to_other_members() {
     let mock = MockRegistry::start().await;
     mock.with_manifest_package(
         serde_json::json!({
@@ -15394,42 +15439,22 @@ async fn recursive_workspace_root_local_dependency_closure_satisfies_member_tran
         ])
         .output()
         .expect("spawn recursive install");
+    // The root links workspace-provider to its directory, where its own
+    // install keeps provider-child: the root itself provides no
+    // provider-child for app's peer-consumer.
     assert!(
-        install.status.success(),
-        "recursive install should expose the root local provider's closure as peer context\nstdout:\n{}\nstderr:\n{}",
+        !install.status.success(),
+        "strict peers report the peer no project provides\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&install.stdout),
         String::from_utf8_lossy(&install.stderr),
     );
-
-    let member_lockfile = read_project_lockfile(&project, "app");
-    let consumer = member_lockfile
-        .packages
-        .iter()
-        .find(|package| package.name == "peer-consumer")
-        .expect("member lockfile should contain peer-consumer");
-    assert_eq!(
-        consumer.peer_edges,
-        [lpm_common::PeerEdge::registry(
-            "provider-child",
-            "provider-child",
-            "1.0.0",
-        )]
-    );
-    assert_eq!(consumer.peer_targets.len(), 1);
-
-    let runtime = std::process::Command::new("node")
-        .current_dir(project.path().join("app"))
-        .arg("-e")
-        .arg("process.stdout.write(require('peer-consumer'))")
-        .output()
-        .expect("run member peer consumer");
     assert!(
-        runtime.status.success(),
-        "member consumer should resolve the root provider closure\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&runtime.stdout),
-        String::from_utf8_lossy(&runtime.stderr),
+        String::from_utf8_lossy(&install.stderr).contains(
+            "peer-consumer@1.0.0 requires peer provider-child (^1.0.0), but it is not installed"
+        ),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&runtime.stdout), "1.0.0");
 }
 
 #[tokio::test]
@@ -16044,11 +16069,11 @@ async fn recursive_frozen_replay_ignores_registry_roots_injected_by_workspace_so
 }
 
 /// Install-hash must fold member manifests into its freshness key. A
-/// workspace member's `package.json` edit that introduces a transitive
-/// `workspace:` ref must invalidate the cached hash so the second
-/// install actually re-runs the BFS expansion. Pre-fix the member
-/// manifests were invisible to the install-hash and the second install
-/// hit "up to date (0ms)" — leaving the new sibling root symlink unset.
+/// workspace member's `package.json` edit that introduces a `workspace:`
+/// ref must invalidate the cached hash, so the second install puts the
+/// member's own install back, which links the new sibling. Pre-fix the
+/// member manifests were invisible to the install-hash and the second
+/// install hit "up to date (0ms)".
 #[test]
 fn install_hash_invalidates_on_workspace_member_manifest_change() {
     let project = TempProject::empty(
@@ -16068,8 +16093,8 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
         r#"{ "name": "bar", "version": "1.0.0" }"#,
     );
 
-    // First install — only foo gets root-linked (bar isn't yet a
-    // transitive `workspace:` ref of any linked member).
+    // First install — only foo is linked (bar isn't yet a `workspace:` ref
+    // of any linked member).
     let out1 = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -16082,19 +16107,25 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
     assert_root_symlink_exists(&project, "foo");
     assert_root_symlink_missing(&project, "bar");
 
-    // Edit foo's manifest to add `bar: workspace:*`.
+    // Edit foo's manifest to add `bar: workspace:*` and a command, which
+    // the root's own install shims through its link to foo.
     project.write_file(
         "packages/foo/package.json",
         r#"{
   "name": "foo",
   "version": "1.0.0",
+  "bin": { "foo-cli": "cli.js" },
   "dependencies": { "bar": "workspace:*" }
 }"#,
     );
+    project.write_file(
+        "packages/foo/cli.js",
+        "#!/usr/bin/env node\nconsole.log('foo');\n",
+    );
 
-    // Second install must NOT take the up-to-date fast-exit; the
-    // member-manifest hash fold causes invalidation and the BFS plants
-    // the new bar symlink.
+    // Second install must NOT take the root's up-to-date fast-exit: the
+    // member-manifest hash fold invalidates it, so the root relinks foo's
+    // command, and foo's own install links bar.
     let out2 = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -16105,7 +16136,26 @@ fn install_hash_invalidates_on_workspace_member_manifest_change() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert_root_symlink_exists(&project, "foo");
-    assert_root_symlink_exists(&project, "bar");
+    let command = if cfg!(windows) {
+        "foo-cli.cmd"
+    } else {
+        "foo-cli"
+    };
+    assert!(
+        project
+            .path()
+            .join("node_modules/.bin")
+            .join(command)
+            .symlink_metadata()
+            .is_ok(),
+        "the root's install ran again and shimmed foo's new command"
+    );
+    assert_member_link_resolves_to(
+        &project,
+        "packages/foo",
+        "bar",
+        &project.path().join("packages/bar"),
+    );
 }
 
 #[test]
@@ -16184,6 +16234,16 @@ fn workspace_repeat_install_json_keeps_the_recursive_workspace_envelope() {
 #[test]
 fn recursive_install_timing_distinguishes_command_work_from_target_observations() {
     let project = workspace_repeat_project();
+    // The root links the member; the member's own install brings one
+    // store-backed package for the counts to observe.
+    project.write_file(
+        "packages/foo/package.json",
+        r#"{ "name": "foo", "version": "1.0.0", "dependencies": { "vendored": "file:./vendored" } }"#,
+    );
+    project.write_file(
+        "packages/foo/vendored/package.json",
+        r#"{ "name": "vendored", "version": "1.0.0" }"#,
+    );
 
     let output = lpm(&project)
         .env("LPM_TIMING_DETAIL", "trace")
@@ -16730,8 +16790,8 @@ async fn recursive_fresh_resolution_matches_metadata_cache_warm_resolution() {
     let cold_root_lock =
         std::fs::read_to_string(project.path().join("lpm.lock")).expect("read cold root lockfile");
     assert!(
-        cold_root_lock.contains("dependencies = [\"shared-dependency@1.0.0\"]"),
-        "the explicit root constraint must govern the overlapping transitive edge"
+        cold_root_lock.contains("version = \"1.0.0\""),
+        "the root's explicit constraint selects its own shared dependency"
     );
     let cold_member_lock = read_project_lockfile(&project, "packages/a")
         .to_toml()
@@ -17063,12 +17123,10 @@ async fn assert_forced_resolution_preserves_prior_unpacked_size(route: &str) {
     );
 }
 
-/// `lpm install --offline` re-runs the workspace-member BFS expansion
-/// rather than skipping it — pre-fix the offline branch handed the
-/// extracted top-level slice straight to `run_link_and_finish` and the
-/// transitively-discovered sibling member symlink was lost.
+/// `lpm install --offline` puts back the root's member links and the
+/// members' own installs, which link the members they depend on.
 #[test]
-fn offline_install_reruns_workspace_member_bfs_expansion() {
+fn offline_install_relinks_members_and_their_own_workspace_dependencies() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-offline-bfs",
@@ -17090,7 +17148,6 @@ fn offline_install_reruns_workspace_member_bfs_expansion() {
         r#"{ "name": "bar", "version": "1.2.3" }"#,
     );
 
-    // Online install plants both root symlinks (BFS expansion).
     let out_online = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -17100,11 +17157,13 @@ fn offline_install_reruns_workspace_member_bfs_expansion() {
         "online install failed:\n{}",
         String::from_utf8_lossy(&out_online.stderr)
     );
+    let bar_dir = project.path().join("packages/bar");
     assert_root_symlink_exists(&project, "foo");
-    assert_root_symlink_exists(&project, "bar");
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
 
-    // Wipe node_modules; offline install must rebuild both symlinks.
+    // Wipe both; offline install must rebuild both links.
     std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/foo/node_modules")).unwrap();
     let out_offline = lpm_with_registry(&project, "http://127.0.0.1:1")
         .args([
             "install",
@@ -17120,7 +17179,8 @@ fn offline_install_reruns_workspace_member_bfs_expansion() {
         String::from_utf8_lossy(&out_offline.stderr)
     );
     assert_root_symlink_exists(&project, "foo");
-    assert_root_symlink_exists(&project, "bar");
+    assert_member_link_resolves_to(&project, "packages/foo", "bar", &bar_dir);
+    assert_root_symlink_missing(&project, "bar");
 }
 
 /// `lpm install --offline` must accept a `file:` dep against a workspace
@@ -17437,12 +17497,11 @@ fn frozen_replay_rejects_local_manifest_mutation_before_materialization() {
     );
 }
 
-/// Both online and offline arms must plant the canonical AND the alias
-/// root link when they share a target. Pre-fix the shared BFS deduped
-/// only by canonical realpath, so the alias seed suppressed the
-/// canonical `node_modules/foo` link.
+/// Both online and offline arms link the alias the root declares, and bar's
+/// own install links foo under its canonical name, though the root
+/// already links foo's folder under the alias.
 #[test]
-fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
+fn store_v1_rollback_links_an_aliased_member_and_a_members_own_dependency() {
     let project = TempProject::empty(
         r#"{
   "name": "ws-alias-transitive",
@@ -17464,7 +17523,6 @@ fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
 }"#,
     );
 
-    // Online: all three root links (canonical foo + alias aliasfoo + bar).
     let out = lpm_v1_with_registry(&project, "http://127.0.0.1:1")
         .args(WORKSPACE_INSTALL_FLAGS)
         .output()
@@ -17474,12 +17532,15 @@ fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
         "install failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let foo_dir = project.path().join("packages/foo");
     assert_root_symlink_exists(&project, "bar");
     assert_root_symlink_exists(&project, "aliasfoo");
-    assert_root_symlink_exists(&project, "foo");
+    assert_root_symlink_missing(&project, "foo");
+    assert_member_link_resolves_to(&project, "packages/bar", "foo", &foo_dir);
 
     // Offline rebuild must produce the same set.
     std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/bar/node_modules")).unwrap();
     let out_offline = lpm_v1_with_registry(&project, "http://127.0.0.1:1")
         .args([
             "install",
@@ -17497,7 +17558,8 @@ fn store_v1_rollback_workspace_alias_and_transitive_target_get_root_links() {
     );
     assert_root_symlink_exists(&project, "bar");
     assert_root_symlink_exists(&project, "aliasfoo");
-    assert_root_symlink_exists(&project, "foo");
+    assert_root_symlink_missing(&project, "foo");
+    assert_member_link_resolves_to(&project, "packages/bar", "foo", &foo_dir);
 }
 
 /// A workspace member referencing a non-existent member via

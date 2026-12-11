@@ -759,6 +759,20 @@ pub(super) fn remove_build_marker_durably(marker_path: &Path) -> std::io::Result
     Ok(())
 }
 
+/// Why what a package's dependencies are keeps its build out of the cache;
+/// `None` when they allow it.
+fn dependency_bypass_reason(tools: &LifecycleTools) -> Option<&'static str> {
+    // Build artifacts cannot represent linker-owned links that escape the package tree.
+    if tools.has_nested_dependency {
+        return Some("package contains a nested same-name dependency link");
+    }
+    // A workspace folder is the user's live files, which no key stands for.
+    if !tools.workspace_read_dirs.is_empty() {
+        return Some("package depends on a linked workspace folder");
+    }
+    None
+}
+
 pub(super) fn build_key_for_package(
     invocation: &BuildCacheInvocation,
     package: &ScriptablePackage,
@@ -766,9 +780,8 @@ pub(super) fn build_key_for_package(
     tools: &LifecycleTools,
     scratch_path: &Path,
 ) -> Option<BuildCacheKey> {
-    // Build artifacts cannot represent linker-owned links that escape the package tree.
-    if tools.has_nested_dependency {
-        debug_bypass("package contains a nested same-name dependency link");
+    if let Some(reason) = dependency_bypass_reason(tools) {
+        debug_bypass(reason);
         return None;
     }
     let Some(graph_key_digest) = package.graph_key_digest.as_ref() else {
@@ -2456,16 +2469,20 @@ mod tests {
         );
     }
 
-    #[test]
+    /// A runtime-only native build of `esbuild` whose key the build cache
+    /// can compute, with a project `node` shadowing the trusted runtime when
+    /// `project_node` is set.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn runtime_only_key_is_rejected_when_project_node_shadows_trusted_runtime() {
+    fn esbuild_key_fixture(
+        temp: &Path,
+        project_node: bool,
+    ) -> (BuildCacheInvocation, ScriptablePackage, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
-        let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().join("project");
+        let project = temp.join("project");
         let project_bin = project.join("node_modules/.bin");
-        let trusted_bin = temp.path().join("trusted-bin");
-        let link_dir = temp.path().join("links/esbuild");
+        let trusted_bin = temp.join("trusted-bin");
+        let link_dir = temp.join("links/esbuild");
         let package_dir = link_dir.join("node_modules/esbuild");
         std::fs::create_dir_all(&project_bin).unwrap();
         std::fs::create_dir(&trusted_bin).unwrap();
@@ -2521,25 +2538,58 @@ mod tests {
         let mut package = scriptable_package("esbuild", "node install.js");
         package.store_path = package_dir;
         package.graph_key_digest = Some(graph_key_digest);
+        if !project_node {
+            std::fs::remove_file(project_bin.join("node")).unwrap();
+        }
+        (invocation, package, project)
+    }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn esbuild_key(
+        invocation: &BuildCacheInvocation,
+        package: &ScriptablePackage,
+        project: &Path,
+        workspace_read_dirs: Vec<lpm_sandbox::WorkspaceReadDir>,
+    ) -> Option<BuildCacheKey> {
+        let mut tools = LifecycleTools::prepare(
+            project,
+            None,
+            project,
+            project,
+            super::super::lifecycle_tools::ToolScope::Dependencies,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        tools.workspace_read_dirs = workspace_read_dirs;
+        build_key_for_package(invocation, package, project, &tools, project)
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn runtime_only_key_is_rejected_when_project_node_shadows_trusted_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let (invocation, package, project) = esbuild_key_fixture(temp.path(), true);
+
+        assert!(esbuild_key(&invocation, &package, &project, Vec::new()).is_none());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_package_depending_on_a_linked_workspace_folder_bypasses_the_build_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let (invocation, package, project) = esbuild_key_fixture(temp.path(), false);
         assert!(
-            build_key_for_package(
-                &invocation,
-                &package,
-                &project,
-                &LifecycleTools::prepare(
-                    &project,
-                    None,
-                    &project,
-                    &project,
-                    super::super::lifecycle_tools::ToolScope::Dependencies,
-                    None,
-                )
-                .unwrap(),
-                &project
-            )
-            .is_none()
+            esbuild_key(&invocation, &package, &project, Vec::new()).is_some(),
+            "the fixture's build is cacheable on its own"
         );
+
+        let member = lpm_sandbox::WorkspaceReadDir {
+            dir: temp.path().join("packages/helper"),
+            excluded: Vec::new(),
+        };
+
+        assert!(esbuild_key(&invocation, &package, &project, vec![member]).is_none());
     }
 
     #[test]

@@ -63,15 +63,21 @@ use std::sync::Arc;
 
 use lpm_common::LpmError;
 use lpm_store::v2::{
-    DepLink, ExtractedObject, GraphKey, LinkEntryRequest, LinkMetaPlatform, LinkerModeTag,
-    PlatformTuple, Store, VerifiedObjectIntegrity,
+    DepLink, ExtractedObject, GraphKey, LinkEntryRequest, LinkMetaPlatform,
+    LinkedDirectoryEntryRequest, LinkerModeTag, PlatformTuple, Store, VerifiedObjectIntegrity,
 };
 
 use crate::validation::is_safe_node_modules_entry_name as is_safe_root_link_name;
-use crate::{LinkDependency, LinkResult, LinkTarget, LinkerMode, MaterializedPackage};
+use crate::{
+    LinkDependency, LinkResult, LinkTarget, LinkerMode, Materialization, MaterializedPackage,
+};
 
 mod bin_shims;
-pub use bin_shims::{LifecycleBin, LifecycleBinProvider, create_lifecycle_bin_links};
+pub use bin_shims::{
+    LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinPlan,
+    WorkspaceMemberBinSource, create_lifecycle_bin_links, link_workspace_member_bins,
+    link_workspace_member_bins_with,
+};
 mod compat_island;
 mod keymap;
 mod reconcile;
@@ -877,8 +883,11 @@ fn ensure_peer_context(targets: &mut [V2Target], store: &Store) -> Result<(), Lp
     // the underlying capacity.
     let mut pkg_json_path = PathBuf::with_capacity(256);
     for v2t in targets.iter_mut() {
-        if !v2t.target.peers.is_empty() {
-            // Resolver-threaded — trust it.
+        // Resolver-threaded peers are trusted; a linked workspace member
+        // resolves its own peers from its own `node_modules`.
+        if !v2t.target.peers.is_empty()
+            || v2t.target.materialization == Materialization::LinkedDirectory
+        {
             continue;
         }
         let object_dir = store.paths().object_dir(&v2t.source_sri)?;
@@ -1215,6 +1224,20 @@ fn populate_one(
         ))
     })?;
 
+    if v2t.target.materialization == Materialization::LinkedDirectory {
+        let entry = store.populate_linked_directory_entry(LinkedDirectoryEntryRequest {
+            graph_key: key.clone(),
+            source_sri: v2t.source_sri.clone(),
+            directory: v2t.target.store_path.clone(),
+            platform: Arc::clone(meta_platform),
+        })?;
+        return Ok(PopulatedEntry {
+            key,
+            freshly_populated: entry.freshly_populated,
+            timings: entry.timings,
+        });
+    }
+
     let object_dir = store.paths().object_dir(&v2t.source_sri)?;
 
     // Dependency and peer edges preserve their local slots while resolving
@@ -1345,13 +1368,17 @@ fn existing_link_entry_packages(
             ))
         })?;
         let package_dir = store.paths().link_package_dir(key);
-        ensure_existing_link_package_dir(
-            &open_links_root,
-            &links_root,
-            &package_dir,
-            &v2t.target.name,
-            &v2t.target.version,
-        )?;
+        if v2t.target.materialization == Materialization::LinkedDirectory {
+            ensure_existing_linked_directory(&package_dir, &v2t.target)?;
+        } else {
+            ensure_existing_link_package_dir(
+                &open_links_root,
+                &links_root,
+                &package_dir,
+                &v2t.target.name,
+                &v2t.target.version,
+            )?;
+        }
         materialized.push(MaterializedPackage {
             instance_id: Some(v2t.instance_id),
             name: v2t.target.name.clone(),
@@ -1361,6 +1388,33 @@ fn existing_link_entry_packages(
         });
     }
     Ok(materialized)
+}
+
+fn ensure_existing_linked_directory(
+    package_dir: &Path,
+    target: &LinkTarget,
+) -> Result<(), LpmError> {
+    match std::fs::read_link(package_dir) {
+        Ok(linked)
+            if lpm_common::link_targets_equivalent(&linked, package_dir, &target.store_path) =>
+        {
+            Ok(())
+        }
+        Ok(linked) => Err(LpmError::Store(format!(
+            "virtual-store linker: link entry for {}@{} at {} points at {} rather than {}",
+            target.name,
+            target.version,
+            package_dir.display(),
+            linked.display(),
+            target.store_path.display()
+        ))),
+        Err(error) => Err(LpmError::Store(format!(
+            "virtual-store linker: required link entry for {}@{} is missing at {}: {error}",
+            target.name,
+            target.version,
+            package_dir.display()
+        ))),
+    }
 }
 
 fn ensure_existing_link_package_dir(

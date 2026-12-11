@@ -1115,9 +1115,16 @@ pub(super) async fn run_online_fetch_phase(
     // resolver output — so building them here is safe. Reused by both
     // the event-driven and serial link paths.
     let source_index = Arc::new(source_dependency_index(&packages));
+    let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
+    let virtual_store = store_v2_handle.is_some();
+    let mut graph_linked_members = Vec::new();
     let link_targets: Vec<LinkTarget> = packages
         .iter()
         .map(|p| -> Result<LinkTarget, LpmError> {
+            let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
+            let materialization =
+                p.link_materialization(linked_member_dir.is_some(), virtual_store);
+            graph_linked_members.extend(linked_member_dir);
             // Typed-error path for the source-aware store path.
             // - Source::Tarball (https://) routes to the integrity-
             // keyed CAS.
@@ -1136,7 +1143,7 @@ pub(super) async fn run_online_fetch_phase(
                 is_direct: p.is_direct,
                 root_link_names: p.root_link_names.clone(),
                 wrapper_id: p.wrapper_id_for_source(),
-                materialization: p.materialization_for_source(),
+                materialization,
                 peers: p.peers.clone(),
                 patch_fingerprint: patch_fingerprints
                     .get(&(p.name.clone(), p.version.clone()))
@@ -1144,6 +1151,7 @@ pub(super) async fn run_online_fetch_phase(
             })
         })
         .collect::<Result<_, _>>()?;
+    workspace::note_graph_linked_members(graph_linked_members);
 
     // Event-driven link mode runs per-package work inside the fetch pipeline,
     // parallel with sibling tarball downloads, then runs final project wiring
@@ -1244,7 +1252,8 @@ pub(super) async fn run_online_fetch_phase(
                         break;
                     }
                 },
-                lpm_linker::Materialization::DirectorySource => {
+                lpm_linker::Materialization::DirectorySource
+                | lpm_linker::Materialization::LinkedDirectory => {
                     acc.push(lpm_linker::v2::V2Target {
                         instance_id: p.instance_id.expect("link inputs have exact instance IDs"),
                         target: Arc::new(lt.clone()),
@@ -3147,9 +3156,11 @@ fn verify_local_packages_match_resolution(
                 ))
             })?;
         let current = read_local_manifest_semantics(&canonical)?;
+        // A linked member's row carries its linked fingerprint (see
+        // `leave_linked_members_bare`), domain-separated from a copy's.
         if current.name != package.name
             || current.version != package.version
-            || current.fingerprint != expected
+            || (current.fingerprint != expected && current.linked_fingerprint != expected)
         {
             return Err(LpmError::DependencySource(format!(
                 "local source for {}@{} changed before materialization; rerun `lpm install`",

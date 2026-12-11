@@ -4205,6 +4205,7 @@ dependencies = [
  "libc",
  "lpm-common",
  "rayon",
+ "regex",
  "seccompiler",
  "serde",
  "serde_json",

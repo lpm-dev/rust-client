@@ -390,3 +390,47 @@ fn install_pkg_acquire_permit() -> tokio::sync::OwnedSemaphorePermit {
         .try_acquire_owned()
         .expect("permit must be available in test setup")
 }
+
+#[test]
+fn an_install_future_is_small_enough_to_hold_one_per_workspace_target() {
+    let client = RegistryClient::new();
+    let dir = tempfile::tempdir().unwrap();
+    let future = run_with_options_with_lpm_root(
+        &client,
+        dir.path(),
+        false,
+        false,
+        FrozenLockfileMode::default(),
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        Default::default(),
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        Default::default(),
+        Default::default(),
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        &[],
+        true,
+        false,
+        None,
+        lpm_common::LpmRoot::from_dir(dir.path().join("lpm-home")),
+    );
+    let size = std::mem::size_of_val(&future);
+    assert!(size <= 64 * 1024, "the install future is {size} bytes");
+}

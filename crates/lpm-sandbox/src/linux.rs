@@ -414,10 +414,11 @@ impl Sandbox for LandlockSandbox {
         for (index, path) in self.spec.extra_write_dirs.iter().enumerate() {
             crate::config::revalidate_effective_write_dir(path, index)?;
         }
-        let rules = crate::landlock_rules::describe_rules_with_isolation(
+        let mut rules = crate::landlock_rules::describe_rules_with_isolation(
             &self.spec,
             self.build_cache_isolation,
         );
+        rules.extend(crate::landlock_rules::workspace_read_rules(&self.spec));
         crate::mount_aliases::refuse_state_aliases(&self.spec, &rules)?;
 
         let mut command = Command::new(&cmd.program);
@@ -722,6 +723,11 @@ fn build_parent_side_ruleset(
         };
         let is_file = !metadata.is_dir();
         let access_bits = rule_access_bits(*access, abi, is_file);
+        // A listing rule on what is a file by now grants nothing, and the
+        // kernel refuses a rule without access.
+        if access_bits.is_empty() {
+            continue;
+        }
         ruleset = ruleset.add_rule(PathBeneath::new(fd, access_bits))?;
     }
     Ok(ruleset)
@@ -736,6 +742,7 @@ fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<Acc
     match access {
         RuleAccess::Read => valid & AccessFs::from_read(abi),
         RuleAccess::ReadWrite => valid,
+        RuleAccess::List => valid & AccessFs::ReadDir,
     }
 }
 
@@ -804,6 +811,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
     }
@@ -1033,6 +1041,33 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_rule_on_what_is_now_a_file_is_skipped_rather_than_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("was-a-directory");
+        std::fs::write(&file, "x").unwrap();
+        assert!(rule_access_bits(RuleAccess::List, ABI::V4, true).is_empty());
+        let rules = vec![(file, RuleAccess::List)];
+
+        for posture in [
+            BackendPosture::Strict,
+            BackendPosture::Degraded {
+                detected_kernel: "5.15.0-test".to_string(),
+            },
+        ] {
+            if let Err(error) = build_parent_side_ruleset(&posture, &rules) {
+                // A kernel without Landlock at this ABI fails before any rule.
+                let message = error.to_string();
+                assert!(
+                    message.contains("create")
+                        || message.contains("handle_access")
+                        || message.contains("HandleAccesses"),
+                    "{posture:?}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn spawns_a_trivial_benign_command_under_enforce() {
         let project = tempfile::tempdir().expect("project tempdir");
         let mut spec = realistic_spec();
@@ -1196,6 +1231,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
@@ -1251,6 +1287,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {

@@ -16,6 +16,9 @@
 #![cfg(target_os = "macos")]
 
 use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
+use crate::workspace_folders::{
+    BUILD_CACHE_NAMES, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
+};
 use crate::{SandboxError, SandboxSpec};
 use std::path::{Path, PathBuf};
 
@@ -141,6 +144,8 @@ pub(crate) fn render_profile_with_toolchain(
     // tests confirm the secret-contents guard holds.
     out.push_str("(allow file-read-metadata)\n");
     out.push('\n');
+
+    render_workspace_folders(&mut out, spec);
 
     out.push_str("(allow file-read*\n");
     // Stat-the-root is required by the dyld loader on macOS; without
@@ -398,6 +403,521 @@ fn package_dependency_root(spec: &SandboxSpec, canonical_package_dir: &Path) -> 
         .to_path_buf()
 }
 
+/// Allows the spec's workspace folders and denies, by the shape of a path,
+/// what each withholds ([`crate::workspace_folders`]): the secret catalog's
+/// names, `.git`, LPM's project state and build caches at the depth each
+/// is withheld at, all without regard to case, outside the installed
+/// packages under its `node_modules`, and the nested projects the folders
+/// name. A shape also covers what appears after the profile is made, and
+/// the profile stays the same size however many files a folder holds.
+///
+/// Emitted before every other read allow: SBPL takes the last rule that
+/// matches, so what the script reads for another reason (its own project,
+/// its package, its dependency directories, scratch space, toolchains)
+/// stays readable inside a withheld path. Folders go in levels, by how many
+/// of the folders hold them: a folder granted inside another, such as a
+/// publish directory inside a project the root withholds, is allowed after
+/// the outer one's denials and denied what it withholds itself after
+/// that. Folders of one level never hold one another, so a rule may name
+/// several, their shared prefixes spelled once; the rules of a level are
+/// cut to a size the kernel takes ([`REGEX_PATH_BUDGET`]). A folder, or a
+/// nested project it withholds, that the profile can't spell isn't granted.
+fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
+    let resolved = WorkspaceFolders::of(spec);
+    let mut levels: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
+    let mut holders: Vec<&Path> = Vec::new();
+    for folder in &resolved.folders {
+        let Some(text) = spelled_path(folder) else {
+            continue;
+        };
+        let Some(excluded) = resolved
+            .excluded_in(folder)
+            .map(spelled_path)
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        // The folders come sorted, each directly followed by those inside it.
+        while holders
+            .last()
+            .is_some_and(|holder| !folder.starts_with(holder))
+        {
+            holders.pop();
+        }
+        let level = holders.len();
+        holders.push(folder);
+        if levels.len() <= level {
+            levels.resize_with(level + 1, Default::default);
+        }
+        levels[level].0.push(text);
+        levels[level].1.extend(excluded);
+    }
+    if levels.is_empty() {
+        return;
+    }
+    let shape = withheld_shape();
+    let mut pattern = String::new();
+    for (folders, excluded) in &mut levels {
+        // Sorted by bytes, the paths that share a prefix are neighbours.
+        folders.sort_unstable();
+        for chunk in regex_path_chunks(folders) {
+            pattern.clear();
+            pattern.push_str("^(");
+            push_factored_paths(&mut pattern, chunk);
+            pattern.push(')');
+            let anchored = pattern.len();
+            pattern.push_str("(/.*)?$");
+            out.push_str("(allow file-read* ");
+            push_regex_filter(out, &pattern);
+            out.push_str(")\n(deny file-read* ");
+            pattern.truncate(anchored);
+            pattern.push_str("/(");
+            pattern.push_str(&shape);
+            pattern.push_str(")$");
+            push_regex_filter(out, &pattern);
+            out.push_str(")\n");
+        }
+        excluded.sort_unstable();
+        excluded.dedup();
+        for chunk in regex_path_chunks(excluded) {
+            pattern.clear();
+            pattern.push_str("^(");
+            push_factored_paths(&mut pattern, chunk);
+            pattern.push_str(")(/.*)?$");
+            out.push_str("(deny file-read* ");
+            push_regex_filter(out, &pattern);
+            out.push_str(")\n");
+        }
+    }
+    out.push('\n');
+}
+
+/// `path` as text the profile can hold, or `None`.
+fn spelled_path(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|text| scheme_quote_strict(text, "workspace path").is_ok())
+}
+
+/// About how many bytes of paths, in their factored form
+/// ([`push_factored_paths`]), one regex of the workspace rules holds. The
+/// kernel refuses a single regex a few times larger, and a profile of
+/// regexes about this size holds the most folders before it is too large to
+/// apply: some 100 KB of folder paths as factored, so around 8,500 of a
+/// monorepo's usual names, which share their directories, but only 1,100
+/// paths of 85 bytes that share nothing, or 470 of 200.
+const REGEX_PATH_BUDGET: usize = 8 * 1024;
+
+/// How deep [`push_factored_paths`] nests its groups. The kernel's regex
+/// compiler crashes once it holds 32 operators pending: each group holds
+/// two, one opened after a `|` and a character three, as the groups of a
+/// ladder of names (`a`, `ba`, `bba`, …) factored without a limit are. At
+/// this depth the rules peak at 19, one more for an alternative after a
+/// `|`; what is left of the tree is spelled whole, or factored again as an
+/// alternative of its own.
+const FACTORED_DEPTH: usize = 5;
+
+/// `paths`, sorted by bytes, cut into runs whose factored form
+/// ([`push_factored_paths`]) fits in [`REGEX_PATH_BUDGET`]; a path longer
+/// than that alone makes a run. Each run is as long as fits: its end is
+/// found by doubling, then halving, the paths it takes, each try measured
+/// as it would be written ([`factored_len`]), so the work is the total
+/// length of the paths times a logarithm of their count.
+fn regex_path_chunks<'p, 'a>(paths: &'p [&'a str]) -> Vec<&'p [&'a str]> {
+    let fits = |run: &[&str]| run.len() == 1 || factored_len(run) <= REGEX_PATH_BUDGET;
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < paths.len() {
+        // `paths[start..fitting]` fits; `paths[start..too_many]` doesn't.
+        let mut fitting = start + 1;
+        let mut too_many = None;
+        let mut step = 1;
+        while fitting < paths.len() {
+            let end = (fitting + step).min(paths.len());
+            if fits(&paths[start..end]) {
+                fitting = end;
+                step *= 2;
+            } else {
+                too_many = Some(end);
+                break;
+            }
+        }
+        if let Some(mut too_many) = too_many {
+            while too_many - fitting > 1 {
+                let middle = fitting + (too_many - fitting) / 2;
+                if fits(&paths[start..middle]) {
+                    fitting = middle;
+                } else {
+                    too_many = middle;
+                }
+            }
+        }
+        chunks.push(&paths[start..fitting]);
+        start = fitting;
+    }
+    chunks
+}
+
+/// The length of the prefix `a` and `b` share, ending at a character.
+fn shared_prefix_len(a: &str, b: &str) -> usize {
+    let mut length = a
+        .bytes()
+        .zip(b.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    while !a.is_char_boundary(length) {
+        length -= 1;
+    }
+    length
+}
+
+/// `paths`, sorted by bytes and distinct, as a regex that matches each of
+/// them and nothing else, a prefix several share spelled once, its groups
+/// nested at most [`FACTORED_DEPTH`] deep. Where that depth is reached, a
+/// part of the tree whose paths still share a prefix becomes an
+/// alternative of its own after the others, its whole prefix spelled once
+/// and factored from the top again, whenever that is shorter than spelling
+/// each of its paths whole there: folders under one long stem then spell
+/// the stem once, not once each.
+fn push_factored_paths(out: &mut String, paths: &[&str]) {
+    push_factored_paths_capped(out, paths, FACTORED_DEPTH);
+}
+
+fn push_factored_paths_capped(out: &mut String, paths: &[&str], cap: usize) {
+    let mut writer = FactorWriter {
+        out,
+        roots: Vec::new(),
+        cap,
+    };
+    factor_node(&mut writer, paths, 0, cap);
+    while let Some((root, offset)) = writer.roots.pop() {
+        writer.out.push('|');
+        push_regex_escaped_str(writer.out, &root[0][..offset]);
+        factor_node(&mut writer, root, offset, cap);
+    }
+}
+
+/// The length [`push_factored_paths`] writes for `paths`.
+fn factored_len(paths: &[&str]) -> usize {
+    root_factored_len(paths, 0, FACTORED_DEPTH)
+}
+
+/// The length of `paths`, alike up to `offset`, written as an alternative
+/// of their own: their prefix spelled whole, then factored from the top.
+fn root_factored_len(paths: &[&str], offset: usize, cap: usize) -> usize {
+    let mut measure = FactorMeasure {
+        length: regex_escaped_len(&paths[0][..offset]),
+        cap,
+    };
+    factor_node(&mut measure, paths, offset, cap);
+    measure.length
+}
+
+/// Where the factoring of workspace paths goes: written into a regex, or
+/// measured. Both take the same steps, so the measure is what is written.
+trait FactorSink<'p, 'a> {
+    /// How deep the groups of an alternative nest.
+    fn cap(&self) -> usize;
+    fn escaped(&mut self, text: &str);
+    fn mark(&mut self, mark: char);
+    /// Takes `paths`, alike up to `offset`, as an alternative of their own,
+    /// `length` long with its separator.
+    fn alternative(&mut self, paths: &'p [&'a str], offset: usize, length: usize);
+}
+
+struct FactorWriter<'o, 'p, 'a> {
+    out: &'o mut String,
+    roots: Vec<(&'p [&'a str], usize)>,
+    cap: usize,
+}
+
+impl<'p, 'a> FactorSink<'p, 'a> for FactorWriter<'_, 'p, 'a> {
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn escaped(&mut self, text: &str) {
+        push_regex_escaped_str(self.out, text);
+    }
+
+    fn mark(&mut self, mark: char) {
+        self.out.push(mark);
+    }
+
+    fn alternative(&mut self, paths: &'p [&'a str], offset: usize, _length: usize) {
+        self.roots.push((paths, offset));
+    }
+}
+
+struct FactorMeasure {
+    length: usize,
+    cap: usize,
+}
+
+impl<'p, 'a> FactorSink<'p, 'a> for FactorMeasure {
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn escaped(&mut self, text: &str) {
+        self.length += regex_escaped_len(text);
+    }
+
+    fn mark(&mut self, _mark: char) {
+        self.length += 1;
+    }
+
+    fn alternative(&mut self, _paths: &'p [&'a str], _offset: usize, length: usize) {
+        self.length += length;
+    }
+}
+
+/// The paths the regex for `paths`, all alike up to `offset`, factors at
+/// this level: the end of the prefix they share past `offset`, whether one
+/// of them ends there, and the others. Of distinct sorted paths at most one
+/// ends there, and it sorts first; the prefix all share is the one the
+/// first and last share.
+fn factoring_step<'p, 'a>(
+    paths: &'p [&'a str],
+    offset: usize,
+) -> Option<(usize, bool, &'p [&'a str])> {
+    let (first, last) = (paths.first()?, paths.last()?);
+    let shared = offset + shared_prefix_len(&first[offset..], &last[offset..]);
+    let ends_here = first.len() == shared;
+    Some((shared, ends_here, &paths[usize::from(ends_here)..]))
+}
+
+/// `rests`, alike up to `shared`, in runs that go on alike past it.
+fn branches<'p, 'a>(
+    rests: &'p [&'a str],
+    shared: usize,
+) -> std::slice::ChunkBy<'p, &'a str, impl FnMut(&&'a str, &&'a str) -> bool> {
+    rests.chunk_by(move |a, b| a[shared..].chars().next() == b[shared..].chars().next())
+}
+
+/// Factors `paths`, alike up to `offset`, into `sink` with groups at most
+/// `depth` deep.
+fn factor_node<'p, 'a>(
+    sink: &mut impl FactorSink<'p, 'a>,
+    paths: &'p [&'a str],
+    offset: usize,
+    depth: usize,
+) {
+    let Some((shared, ends_here, rests)) = factoring_step(paths, offset) else {
+        return;
+    };
+    sink.escaped(&paths[0][offset..shared]);
+    if rests.is_empty() {
+        return;
+    }
+    if depth > 1 {
+        sink.mark('(');
+        for (index, branch) in branches(rests, shared).enumerate() {
+            if index > 0 {
+                sink.mark('|');
+            }
+            factor_node(sink, branch, shared, depth - 1);
+        }
+        sink.mark(')');
+        if ends_here {
+            sink.mark('?');
+        }
+        return;
+    }
+    // The last group: each branch either spells its paths whole in it or,
+    // when that is longer, becomes an alternative of its own.
+    let whole = |paths: &[&str]| {
+        paths.len() - 1
+            + paths
+                .iter()
+                .map(|path| regex_escaped_len(&path[shared..]))
+                .sum::<usize>()
+    };
+    let cap = sink.cap();
+    let alone = |paths: &'p [&'a str]| Alternative {
+        paths,
+        length: 1 + root_factored_len(paths, shared, cap),
+    };
+    let mut choices: Vec<LastGroupChoice<'p, 'a>> = branches(rests, shared)
+        .map(|branch| match (branch.len() > 1).then(|| alone(branch)) {
+            Some(taken) if taken.length < whole(branch) => LastGroupChoice {
+                kept: &branch[..0],
+                taken: Some(taken),
+            },
+            _ => LastGroupChoice {
+                kept: branch,
+                taken: None,
+            },
+        })
+        .collect();
+    // A prefix that isn't a path keeps a path in its group, so that it never
+    // matches alone: the first of one branch, the rest of which is taken
+    // out, whichever costs least.
+    if !ends_here && choices.iter().all(|choice| choice.kept.is_empty()) {
+        let (index, kept, rest) = choices
+            .iter()
+            .enumerate()
+            .filter_map(|(index, choice)| {
+                let taken = choice.taken?;
+                let rest = alone(&taken.paths[1..]);
+                let kept = &taken.paths[..1];
+                let extra = (whole(kept) + rest.length) as isize - taken.length as isize;
+                Some((extra, index, kept, rest))
+            })
+            .min_by_key(|(extra, ..)| *extra)
+            .map(|(_, index, kept, rest)| (index, kept, rest))
+            .expect("a prefix that isn't a path has a branch");
+        choices[index] = LastGroupChoice {
+            kept,
+            taken: Some(rest),
+        };
+    }
+    if choices.iter().any(|choice| !choice.kept.is_empty()) {
+        sink.mark('(');
+        let mut first = true;
+        for path in choices.iter().flat_map(|choice| choice.kept) {
+            if !first {
+                sink.mark('|');
+            }
+            first = false;
+            sink.escaped(&path[shared..]);
+        }
+        sink.mark(')');
+        if ends_here {
+            sink.mark('?');
+        }
+    }
+    for taken in choices.into_iter().filter_map(|choice| choice.taken) {
+        sink.alternative(taken.paths, shared, taken.length);
+    }
+}
+
+/// Paths taken out of the last group as an alternative of their own, and
+/// its length with its separator.
+#[derive(Clone, Copy)]
+struct Alternative<'p, 'a> {
+    paths: &'p [&'a str],
+    length: usize,
+}
+
+/// What a branch of the last group spells in it, and what is taken out.
+struct LastGroupChoice<'p, 'a> {
+    kept: &'p [&'a str],
+    taken: Option<Alternative<'p, 'a>>,
+}
+
+fn push_regex_escaped_str(out: &mut String, text: &str) {
+    for character in text.chars() {
+        push_regex_escaped(out, character);
+    }
+}
+
+fn regex_escaped_len(text: &str) -> usize {
+    text.len()
+        + text
+            .chars()
+            .filter(|character| is_regex_meta(*character))
+            .count()
+}
+
+/// Pushes a `regex` filter for `pattern`. An SBPL string holds at most 1023
+/// bytes, so the pattern is put together from shorter strings.
+fn push_regex_filter(out: &mut String, pattern: &str) {
+    const MAX_PIECE: usize = 1000;
+    out.push_str("(regex (string-append \"");
+    let mut length = 0;
+    for character in pattern.chars() {
+        let escaped = matches!(character, '"' | '\\');
+        let width = character.len_utf8() + usize::from(escaped);
+        if length + width > MAX_PIECE {
+            out.push_str("\" \"");
+            length = 0;
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out.push(character);
+        length += width;
+    }
+    out.push_str("\"))");
+}
+
+/// What a workspace folder withholds, as a regex matched against a path
+/// below the folder: a name of the secret catalog, a file with one of its
+/// extensions, one of its directories, `.git`, LPM's project state or an
+/// unambiguous build cache, with everything inside those, reached without
+/// passing through a `node_modules` directory, whose installed packages
+/// are their own (LPM's compatibility islands below `node_modules/.lpm`
+/// among them); or an ambiguous build cache at the folder's top.
+fn withheld_shape() -> String {
+    let mut shape = String::with_capacity(2560);
+    shape.push('(');
+    push_not_node_modules(&mut shape);
+    shape.push_str("/)*((");
+    push_folded_alternatives(&mut shape, SECRET_LITERAL_PATHS);
+    shape.push_str(")|[^/]*(");
+    push_folded_alternatives(&mut shape, SECRET_FILE_EXTENSIONS);
+    shape.push_str(")|(");
+    push_folded_alternatives(
+        &mut shape,
+        SECRET_SUBPATH_DIRS
+            .iter()
+            .chain(STATE_NAMES)
+            .chain(BUILD_CACHE_NAMES),
+    );
+    shape.push_str(")(/.*)?)|(");
+    push_folded_alternatives(&mut shape, TOP_LEVEL_BUILD_CACHE_NAMES);
+    shape.push_str(")(/.*)?");
+    shape
+}
+
+/// A path component other than `node_modules`, as a regex: one that turns
+/// away from that name at some character, stops short of its end, or runs
+/// past it.
+fn push_not_node_modules(out: &mut String) {
+    const NAME: &str = "node_modules";
+    out.push('(');
+    for (index, character) in NAME.char_indices() {
+        if index > 0 {
+            out.push('|');
+        }
+        out.push_str(&NAME[..index]);
+        // A component can't be empty, but it can be a start of the name.
+        out.push_str(if index > 0 { "([^" } else { "[^" });
+        out.push(character);
+        out.push_str("/][^/]*");
+        if index > 0 {
+            out.push_str(")?");
+        }
+    }
+    out.push('|');
+    out.push_str(NAME);
+    out.push_str("[^/]+)");
+}
+
+/// `names` as regex alternatives that match each as a folding volume
+/// resolves it: every ASCII letter in either case, and `k` and `s` also as
+/// the Kelvin sign and the long s, which fold to them.
+fn push_folded_alternatives<'a>(out: &mut String, names: impl IntoIterator<Item = &'a &'a str>) {
+    for (index, name) in names.into_iter().enumerate() {
+        if index > 0 {
+            out.push('|');
+        }
+        for character in name.chars() {
+            match character.to_ascii_lowercase() {
+                'k' => out.push_str("(k|K|\u{212A})"),
+                's' => out.push_str("(s|S|\u{17F})"),
+                letter if letter.is_ascii_lowercase() => {
+                    out.push('[');
+                    out.push(letter);
+                    out.push(letter.to_ascii_uppercase());
+                    out.push(']');
+                }
+                other => push_regex_escaped(out, other),
+            }
+        }
+    }
+}
+
 /// Emit the `(deny file-read* ...)` block for well-known secret
 /// conventions. Driven by the shared catalog in
 /// [`crate::secret_paths`]; all entries are rendered project-rooted
@@ -536,15 +1056,25 @@ fn seatbelt_regex_literal(r: &str) -> String {
 fn regex_escape_literal_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for c in path.chars() {
-        match c {
-            '.' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '*' | '?' | '|' | '^' | '$' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
+        push_regex_escaped(&mut out, c);
     }
     out
+}
+
+#[inline]
+fn push_regex_escaped(out: &mut String, c: char) {
+    if is_regex_meta(c) {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+#[inline]
+fn is_regex_meta(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '*' | '?' | '|' | '^' | '$' | '\\'
+    )
 }
 
 /// Escape a path into a quoted Seatbelt string literal. Handles
@@ -738,8 +1268,856 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
+    }
+
+    /// `path` as the workspace rules spell it inside an SBPL string: escaped
+    /// for a regex, then for the string.
+    fn spelled_in_rules(path: &Path) -> String {
+        regex_escape_literal_path(path.to_str().unwrap())
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+
+    #[test]
+    fn a_workspace_folder_is_allowed_and_denied_what_it_withholds_by_shape() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path().canonicalize().unwrap();
+        let billing = member.join("packages/billing");
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: vec![billing.clone()],
+        }];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        let folder = spelled_in_rules(&member);
+        let allow = profile
+            .find(&format!(
+                "(allow file-read* (regex (string-append \"^({folder})(/.*)?$\")))"
+            ))
+            .expect("the folder is allowed");
+        let denial = profile
+            .find(&format!(
+                "(deny file-read* (regex (string-append \"^({folder})/((([^n/]"
+            ))
+            .expect("what the folder withholds is denied by shape");
+        let nested = profile
+            .find(&format!(
+                "(deny file-read* (regex (string-append \"^({})(/.*)?$\")))",
+                spelled_in_rules(&billing)
+            ))
+            .expect("the nested project is denied");
+        assert!(allow < denial && denial < nested, "{profile}");
+    }
+
+    #[test]
+    fn a_long_regex_is_put_together_from_strings_sbpl_can_hold() {
+        let pattern = format!("^{}\"\\\\.env$", "/folder".repeat(400));
+        let mut out = String::new();
+
+        push_regex_filter(&mut out, &pattern);
+
+        let pieces: Vec<&str> = out
+            .strip_prefix("(regex (string-append \"")
+            .and_then(|rest| rest.strip_suffix("\"))"))
+            .unwrap()
+            .split("\" \"")
+            .collect();
+        assert!(pieces.len() > 2, "{out}");
+        assert!(pieces.iter().all(|piece| piece.len() <= 1000), "{out}");
+        let joined: String = pieces.concat().replace("\\\"", "\"").replace("\\\\", "\\");
+        assert_eq!(joined, pattern);
+    }
+
+    #[test]
+    fn factored_paths_match_each_path_and_what_is_inside_it_and_nothing_else() {
+        let mut paths = vec![
+            "/ws/ui",
+            "/ws/ui-kit",
+            "/ws/api",
+            "/ws/a.b(c)",
+            "/ws/\u{fc}n\u{ef}",
+            "/ws/\u{fc}x",
+            "/other/tree",
+        ];
+        paths.sort_unstable();
+        let mut factored = String::from("^(");
+        push_factored_paths(&mut factored, &paths);
+        factored.push_str(")(/.*)?$");
+        let matcher = regex::Regex::new(&factored).unwrap();
+
+        for path in &paths {
+            assert!(matcher.is_match(path), "{path} in {factored}");
+            assert!(matcher.is_match(&format!("{path}/index.js")), "{factored}");
+        }
+        for other in [
+            "/ws/u",
+            "/ws/uix",
+            "/ws/ui-ki",
+            "/ws/ui-kitchen",
+            "/ws/axb(c)",
+            "/ws/\u{fc}",
+            "/ws",
+            "/other",
+            "/ws/apix/index.js",
+        ] {
+            assert!(!matcher.is_match(other), "{other} in {factored}");
+        }
+        assert!(factored.starts_with("^(/(other/tree|ws/("), "{factored}");
+    }
+
+    /// The kernel's regex compiler crashes once it holds about 30 pending
+    /// operators, some 14 nested groups of this output, as factoring names
+    /// that start one another without a limit would make it.
+    #[test]
+    fn factored_paths_nest_no_deeper_than_the_kernel_compiles() {
+        let names: Vec<String> = (1..=32)
+            .map(|length| format!("/ws/packages/member-{}", "x".repeat(length)))
+            .chain([
+                "/ws/apps/web".to_owned(),
+                "/ws/apps/web-admin/inner".to_owned(),
+            ])
+            .collect();
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        let mut factored = String::new();
+
+        push_factored_paths(&mut factored, &paths);
+
+        let deepest = factored
+            .chars()
+            .scan(0_usize, |depth, character| {
+                match character {
+                    '(' => *depth += 1,
+                    ')' => *depth -= 1,
+                    _ => {}
+                }
+                Some(*depth)
+            })
+            .max();
+        assert!(deepest <= Some(FACTORED_DEPTH), "{factored}");
+        let matcher = regex::Regex::new(&format!("^({factored})(/.*)?$")).unwrap();
+        for path in &paths {
+            assert!(matcher.is_match(path), "{path} in {factored}");
+        }
+        for other in [
+            "/ws/packages/member-",
+            "/ws/packages/member-y",
+            &format!("/ws/packages/member-{}", "x".repeat(33)),
+            "/ws/apps/web-admin",
+        ] {
+            assert!(!matcher.is_match(other), "{other} in {factored}");
+        }
+    }
+
+    /// Reads `path` with `/bin/cat` in `sandbox`: the exit code and output.
+    fn cat_in(sandbox: &dyn crate::Sandbox, path: &Path) -> (i32, Vec<u8>) {
+        let mut command = crate::SandboxedCommand::new("/bin/cat");
+        command.args.push(path.into());
+        command.stdout = crate::SandboxStdio::Piped;
+        command.stderr = crate::SandboxStdio::Piped;
+        let output = sandbox
+            .spawn(command)
+            .expect("sandbox-exec spawn")
+            .wait_with_output()
+            .expect("collect output");
+        (output.status.code().unwrap_or(-1), output.stdout)
+    }
+
+    /// A sandbox reading `folders`, and the directories it lives on.
+    struct FolderSandbox {
+        sandbox: Box<dyn crate::Sandbox>,
+        _project: tempfile::TempDir,
+        _scratch: tempfile::TempDir,
+    }
+
+    fn reading_folders(folders: &[PathBuf]) -> FolderSandbox {
+        let project = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let home = dirs::home_dir().unwrap();
+        let spec = SandboxSpec {
+            package_dir: home.join(".lpm/store/testpkg@0.1.0"),
+            project_dir: project.path().to_path_buf(),
+            package_name: "testpkg".into(),
+            package_version: "0.1.0".into(),
+            store_root: home.join(".lpm/store"),
+            home_dir: home,
+            tmpdir: scratch.path().to_path_buf(),
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: folders
+                .iter()
+                .map(|folder| crate::WorkspaceReadDir {
+                    dir: folder.clone(),
+                    excluded: Vec::new(),
+                })
+                .collect(),
+            extra_write_dirs: Vec::new(),
+        };
+        let sandbox = crate::new_for_platform_with_options(
+            spec,
+            crate::SandboxMode::Enforce,
+            crate::SandboxOptions::default(),
+        )
+        .unwrap();
+        FolderSandbox {
+            sandbox,
+            _project: project,
+            _scratch: scratch,
+        }
+    }
+
+    /// Makes `folders`, gives the first and the last a module and a secret,
+    /// and checks a sandbox reading them all reads each module and neither
+    /// secret: its profile applies.
+    fn assert_the_last_folder_is_read_without_its_secret(folders: &[PathBuf]) {
+        for folder in folders {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let ends = [folders.first().unwrap(), folders.last().unwrap()];
+        for folder in ends {
+            std::fs::write(folder.join("index.js"), "module.exports = 1;\n").unwrap();
+            std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+        }
+        let reading = reading_folders(folders);
+
+        for folder in ends {
+            let (code, stdout) = cat_in(&*reading.sandbox, &folder.join("index.js"));
+            assert_eq!(code, 0, "{}", folder.display());
+            assert_eq!(stdout, b"module.exports = 1;\n");
+            let (code, stdout) = cat_in(&*reading.sandbox, &folder.join(".env"));
+            assert_ne!(code, 0, "{}: its secret stays denied", folder.display());
+            assert!(stdout.is_empty());
+        }
+    }
+
+    /// Names that start one another: `a`, `ab`, `abc`, …
+    fn prefix_chain(count: usize) -> Vec<String> {
+        (1..=count)
+            .map(|length| ('a'..='z').cycle().take(length).collect())
+            .collect()
+    }
+
+    /// Names that each add a step before the last: `a`, `ba`, `bba`, …
+    fn ladder(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|steps| format!("{}a", "b".repeat(steps)))
+            .collect()
+    }
+
+    /// `count` distinct names of `length` letters `a` and `b`, the same
+    /// every run.
+    fn random_ab_names(count: usize, length: usize) -> Vec<String> {
+        let mut seed: u64 = 7;
+        let mut names = std::collections::BTreeSet::new();
+        while names.len() < count {
+            let name: String = (0..length)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    if seed >> 63 == 0 { 'a' } else { 'b' }
+                })
+                .collect();
+            names.insert(name);
+        }
+        names.into_iter().collect()
+    }
+
+    /// The most operators the kernel's regex compiler holds pending at once
+    /// for `regex`, read as an operator stack: `(` binds loosest, then `|`,
+    /// then the concatenation between two atoms, and an operator pops those
+    /// on the stack that bind as tightly. The compiler crashes at 32.
+    fn pending_operators(regex: &str) -> usize {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Operator {
+            Open,
+            Or,
+            Then,
+        }
+        let binding = |operator: Operator| match operator {
+            Operator::Open => 0,
+            Operator::Or => 1,
+            Operator::Then => 2,
+        };
+        let mut stack: Vec<Operator> = Vec::new();
+        let mut most = 0;
+        let mut push = |stack: &mut Vec<Operator>, operator: Operator| {
+            if operator != Operator::Open {
+                while stack
+                    .last()
+                    .is_some_and(|top| binding(*top) >= binding(operator))
+                {
+                    stack.pop();
+                }
+            }
+            stack.push(operator);
+            most = most.max(stack.len());
+        };
+        let mut after_atom = false;
+        let mut characters = regex.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '(' => {
+                    if after_atom {
+                        push(&mut stack, Operator::Then);
+                    }
+                    push(&mut stack, Operator::Open);
+                    after_atom = false;
+                }
+                ')' => {
+                    while stack.pop().is_some_and(|top| top != Operator::Open) {}
+                    after_atom = true;
+                }
+                '|' => {
+                    push(&mut stack, Operator::Or);
+                    after_atom = false;
+                }
+                '?' | '*' | '+' => after_atom = true,
+                _ => {
+                    if after_atom {
+                        push(&mut stack, Operator::Then);
+                    }
+                    match character {
+                        '\\' => {
+                            characters.next();
+                        }
+                        '[' => for _ in characters.by_ref().take_while(|inner| *inner != ']') {},
+                        _ => {}
+                    }
+                    after_atom = true;
+                }
+            }
+        }
+        most
+    }
+
+    /// The counter matches what the compiler was seen to hold: a ladder
+    /// factored at this depth holds 19, more than if each group opened
+    /// right after its `|`; a level deeper passes the bound the rules are
+    /// held to, and ten deep reaches the 32 the compiler crashes at.
+    #[test]
+    fn the_operator_count_matches_what_the_kernel_compiler_holds() {
+        let ladder: Vec<String> = ladder(64)
+            .into_iter()
+            .map(|name| format!("/Users/someone/ws/{name}"))
+            .collect();
+        let mut paths: Vec<&str> = ladder.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        let regex = |cap: usize| {
+            let mut factored = String::new();
+            push_factored_paths_capped(&mut factored, &paths, cap);
+            format!("^({factored})(/.*)?$")
+        };
+
+        let at_this_depth = regex(FACTORED_DEPTH);
+        assert_eq!(pending_operators(&at_this_depth), 19, "{at_this_depth}");
+        assert!(pending_operators(&at_this_depth.replace("|b(", "|(")) < 19);
+        assert!(pending_operators(&regex(FACTORED_DEPTH + 1)) > 20);
+        assert!(pending_operators(&regex(10)) >= 32);
+    }
+
+    #[test]
+    fn the_workspace_rules_hold_well_under_the_operators_the_kernel_compiles() {
+        let shape = withheld_shape();
+        // Well under the 32 the compiler crashes at: the rules peak at 19,
+        // and a deeper factoring would pass this.
+        let most = 20;
+        let below = stems_below_the_factoring_depth("/Users/someone/ws", 4);
+        for names in [
+            prefix_chain(64),
+            ladder(64),
+            random_ab_names(400, 20),
+            below,
+        ] {
+            let paths_owned: Vec<String> = names
+                .iter()
+                .map(|name| format!("/Users/someone/ws/{name}"))
+                .collect();
+            let mut paths: Vec<&str> = paths_owned.iter().map(String::as_str).collect();
+            paths.sort_unstable();
+            for chunk in regex_path_chunks(&paths) {
+                let mut factored = String::new();
+                push_factored_paths(&mut factored, chunk);
+                assert!(!factored.contains("|("), "{factored}");
+                for regex in [
+                    format!("^({factored})(/.*)?$"),
+                    format!("^({factored})/({shape})$"),
+                ] {
+                    let operators = pending_operators(&regex);
+                    assert!(operators <= most, "{operators} pending in {regex}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folders_named_as_a_chain_a_ladder_and_random_letters_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        for (set, names) in [
+            ("chain", prefix_chain(24)),
+            ("ladder", ladder(24)),
+            ("random", random_ab_names(400, 20)),
+        ] {
+            let folders: Vec<PathBuf> =
+                names.iter().map(|name| root.join(set).join(name)).collect();
+            assert_the_last_folder_is_read_without_its_secret(&folders);
+        }
+    }
+
+    #[test]
+    fn folders_of_hyphenated_names_branching_eight_deep_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let packages = workspace.path().canonicalize().unwrap().join("packages");
+        let mut folders = Vec::new();
+        let mut stem = String::from("app");
+        for _ in 0..8 {
+            folders.push(packages.join(format!("{stem}-a")));
+            stem.push_str("-b");
+            folders.push(packages.join(&stem));
+        }
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    #[test]
+    fn twelve_folders_each_in_a_directory_below_the_last_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut directory = workspace.path().canonicalize().unwrap().join("nested");
+        let mut folders = Vec::new();
+        for _ in 0..12 {
+            folders.push(directory.join("leaf"));
+            directory.push("sub");
+        }
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    #[test]
+    fn sixty_four_folders_named_as_starts_of_one_another_are_read_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folders: Vec<PathBuf> = (1..=64)
+            .map(|length| root.join(format!("p{}", "a".repeat(length))))
+            .collect();
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    /// Paths that branch more times than the factoring nests, then share a
+    /// long stem, each spell the stem whole past the last group.
+    fn long_stems_past_the_factoring_depth(root: &str, count: usize) -> Vec<String> {
+        let stem = "long.stem".repeat(22);
+        let shallow = ["a", "ba", "bba"];
+        let deep = ["bbba", "bbbba", "bbbbba", "bbbbbb"];
+        shallow
+            .iter()
+            .map(|branch| format!("{root}/p-{branch}/{stem}/000"))
+            .chain((0..count).map(|index| {
+                let branch = deep[index % deep.len()];
+                format!("{root}/p-{branch}/{stem}/{index:04}")
+            }))
+            .collect()
+    }
+
+    /// Groups whose folders share a long stem just below the factoring
+    /// depth: a ladder of five names, then many folders under one stem.
+    fn stems_below_the_factoring_depth(root: &str, groups: usize) -> Vec<String> {
+        let stem = "longstem".repeat(23);
+        let mut folders = Vec::new();
+        for group in 0..groups {
+            for steps in 0..5 {
+                folders.push(format!("{root}/{group:02x}/{}a", "b".repeat(steps)));
+            }
+            for index in 0..34 {
+                folders.push(format!("{root}/{group:02x}/bbbbb/{stem}-{index:03}"));
+            }
+        }
+        folders
+    }
+
+    #[test]
+    fn a_stem_folders_share_below_the_factoring_depth_is_written_once() {
+        let names = stems_below_the_factoring_depth("/Users/someone/ws", 1);
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        let mut factored = String::new();
+
+        push_factored_paths(&mut factored, &paths);
+
+        assert_eq!(
+            factored.matches("longstem".repeat(23).as_str()).count(),
+            1,
+            "{factored}"
+        );
+        let matcher = regex::Regex::new(&format!("^({factored})(/.*)?$")).unwrap();
+        for path in &paths {
+            assert!(matcher.is_match(path), "{path} in {factored}");
+        }
+        for other in [
+            "/Users/someone/ws/00/bbbbb",
+            "/Users/someone/ws/00/bb",
+            "/Users/someone/ws/00/bbbbba",
+        ] {
+            assert!(!matcher.is_match(other), "{other} in {factored}");
+        }
+    }
+
+    #[test]
+    fn stems_below_the_factoring_depth_make_a_profile_that_applies_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folders: Vec<PathBuf> = stems_below_the_factoring_depth(root.to_str().unwrap(), 62)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    #[test]
+    fn the_measured_length_of_factored_paths_is_the_length_written() {
+        let stems = long_stems_past_the_factoring_depth("/Users/some one/w.s", 40);
+        let chain: Vec<String> = (1..=40)
+            .map(|length| format!("/ws/packages/member-{}", "x".repeat(length)))
+            .collect();
+        let mixed: Vec<String> = [
+            "/ws/ui",
+            "/ws/ui-kit",
+            "/ws/a.b(c)",
+            "/ws/\u{fc}n\u{ef}",
+            "/ws/\u{fc}x",
+            "/other/tree",
+        ]
+        .map(String::from)
+        .to_vec();
+        let below = stems_below_the_factoring_depth("/Users/someone/ws", 2);
+        for names in [stems, chain, mixed, below] {
+            let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+            paths.sort_unstable();
+            for end in 1..=paths.len() {
+                let mut factored = String::new();
+                push_factored_paths(&mut factored, &paths[..end]);
+                assert_eq!(factored_len(&paths[..end]), factored.len(), "{factored}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_run_of_workspace_rules_fits_the_budget_as_it_is_written() {
+        let names = long_stems_past_the_factoring_depth("/Users/someone/work/ws", 1_000);
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+
+        let chunks = regex_path_chunks(&paths);
+
+        assert_eq!(chunks.concat(), paths);
+        for chunk in &chunks {
+            let mut factored = String::new();
+            push_factored_paths(&mut factored, chunk);
+            assert!(
+                chunk.len() == 1 || factored.len() <= REGEX_PATH_BUDGET,
+                "a run of {} paths writes {} bytes",
+                chunk.len(),
+                factored.len()
+            );
+        }
+    }
+
+    #[test]
+    fn long_stems_past_the_factoring_depth_make_a_profile_that_applies_at_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folders: Vec<PathBuf> =
+            long_stems_past_the_factoring_depth(root.to_str().unwrap(), 300)
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+
+        assert_the_last_folder_is_read_without_its_secret(&folders);
+    }
+
+    /// A workspace whose folders a script reads by the thousand gets a
+    /// profile of several rules that the system applies: the folders at the
+    /// ends of each rule, and the first and last, are read and their
+    /// secrets aren't, and a folder no rule names isn't read at all.
+    #[test]
+    fn a_thousand_workspace_folders_split_across_rules_are_each_read_at_runtime() {
+        let project = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let packages = workspace.path().canonicalize().unwrap().join("packages");
+        // Names that differ from their first character share little, so a
+        // rule holds a few hundred of them.
+        let folders: Vec<PathBuf> = (0..1_000)
+            .map(|index| packages.join(format!("{index:04}-member-with-a-descriptive-name")))
+            .collect();
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("index.js"), "module.exports = 1;\n").unwrap();
+            std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+        }
+        let ungranted = packages.join("0500-ungranted-member");
+        std::fs::create_dir_all(&ungranted).unwrap();
+        std::fs::write(ungranted.join("index.js"), "UNGRANTED\n").unwrap();
+        let home = dirs::home_dir().unwrap();
+        let spec = SandboxSpec {
+            package_dir: home.join(".lpm/store/testpkg@0.1.0"),
+            project_dir: project.path().to_path_buf(),
+            package_name: "testpkg".into(),
+            package_version: "0.1.0".into(),
+            store_root: home.join(".lpm/store"),
+            home_dir: home,
+            tmpdir: scratch.path().to_path_buf(),
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: folders
+                .iter()
+                .map(|folder| crate::WorkspaceReadDir {
+                    dir: folder.clone(),
+                    excluded: Vec::new(),
+                })
+                .collect(),
+            extra_write_dirs: Vec::new(),
+        };
+        let mut sorted: Vec<&str> = folders
+            .iter()
+            .map(|folder| folder.to_str().unwrap())
+            .collect();
+        sorted.sort_unstable();
+        let chunks = regex_path_chunks(&sorted);
+        assert!(
+            chunks.len() > 2,
+            "the folders take several rules: {}",
+            chunks.len()
+        );
+        let mut checked = vec![sorted[0], sorted[sorted.len() - 1]];
+        for pair in chunks.windows(2) {
+            checked.push(pair[0][pair[0].len() - 1]);
+            checked.push(pair[1][0]);
+        }
+        let sandbox = crate::new_for_platform_with_options(
+            spec,
+            crate::SandboxMode::Enforce,
+            crate::SandboxOptions::default(),
+        )
+        .unwrap();
+
+        for folder in checked.iter().map(Path::new) {
+            let (code, stdout) = cat_in(&*sandbox, &folder.join("index.js"));
+            assert_eq!(code, 0, "{}", folder.display());
+            assert_eq!(stdout, b"module.exports = 1;\n");
+            let (code, stdout) = cat_in(&*sandbox, &folder.join(".env"));
+            assert_ne!(code, 0, "{}: its secret stays denied", folder.display());
+            assert!(stdout.is_empty());
+        }
+        let (code, stdout) = cat_in(&*sandbox, &ungranted.join("index.js"));
+        assert_ne!(code, 0, "a folder no rule names isn't read");
+        assert!(stdout.is_empty());
+    }
+
+    #[test]
+    fn workspace_rules_are_cut_into_runs_the_kernel_takes_covering_every_path() {
+        let names: Vec<String> = (0..3_000)
+            .map(|index| {
+                format!("/Users/someone/work/monorepo/packages/{index:05}-member-with-a-long-name")
+            })
+            .collect();
+        let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+
+        let chunks = regex_path_chunks(&paths);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), paths);
+        for chunk in &chunks {
+            let mut factored = String::new();
+            push_factored_paths(&mut factored, chunk);
+            assert!(factored.len() <= REGEX_PATH_BUDGET, "{}", factored.len());
+        }
+        let long = "/l".repeat(REGEX_PATH_BUDGET);
+        assert_eq!(
+            regex_path_chunks(&[long.as_str()]),
+            vec![&[long.as_str()][..]]
+        );
+    }
+
+    #[test]
+    fn the_withheld_shape_matches_what_a_workspace_folder_withholds_below_it() {
+        let matcher = regex::Regex::new(&format!("^/ws/({})$", withheld_shape())).unwrap();
+
+        for withheld in [
+            ".env",
+            "config/.ENV.production",
+            ".pem",
+            "sub/.key",
+            "deploy/Server.KEY",
+            "tools/.aws/credentials",
+            "tools/.config/gcloud/creds.db",
+            "secrets/token",
+            ".git",
+            "vendor/.GIT/config",
+            "sub/.Lpm/state.json",
+            "target/debug/out.js",
+            "Coverage/lcov.info",
+            "apps/web/.next/server.js",
+            "tools/.\u{212A}ube/config",
+            "tools/.\u{17F}sh/known_hosts",
+            ".lpm/wrappers/pkg/node_modules/pkg/state.json",
+            "secrets/node_modules/api.key",
+            ".git/node_modules/hook.js",
+            "target/node_modules/out.js",
+            "apps/web/.next/node_modules/chunk.js",
+        ] {
+            assert!(matcher.is_match(&format!("/ws/{withheld}")), "{withheld}");
+        }
+        for readable in [
+            "index.js",
+            "lib/target/node.js",
+            "src/coverage/report.js",
+            "src/.cache/entry.js",
+            "x.pem.js",
+            "environment.js",
+            "node_modules/dep/.npmrc",
+            "node_modules/.lpm/compat/index.js",
+            "node_modules/.lpm/compat/dep@1.0.0/node_modules/dep/index.js",
+            "node_modules/dep/secrets/token.js",
+            "lib/target/node_modules/dep/index.js",
+            "node_modules_x/index.js",
+        ] {
+            assert!(!matcher.is_match(&format!("/ws/{readable}")), "{readable}");
+        }
+    }
+
+    /// A volume that folds names opens `.kube` by the Kelvin sign and `.ssh`
+    /// by the long s, so the shapes name them too.
+    #[test]
+    fn the_withheld_shape_spells_every_letter_as_a_folding_volume_reads_it() {
+        let shape = withheld_shape();
+
+        assert!(shape.contains("(k|K|\u{212A})"), "{shape}");
+        assert!(shape.contains("(s|S|\u{17F})"), "{shape}");
+        assert!(shape.contains(r"\.[eE][nN][vV]"), "{shape}");
+        assert!(!shape.contains("env"), "every letter is a class: {shape}");
+    }
+
+    #[test]
+    fn a_fully_read_project_is_allowed_after_the_workspace_denials_it_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let member = project.join("packages/helper");
+        std::fs::create_dir_all(&member).unwrap();
+        let mut spec = spec();
+        spec.project_dir = project.clone();
+        spec.read_project_full = true;
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: Vec::new(),
+        }];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        let denial = profile
+            .find(&format!("^({})/(", spelled_in_rules(&member)))
+            .expect("the member's denials");
+        let project_allow = profile
+            .rfind(&format!("(subpath \"{}\")", project.display()))
+            .expect("the project is allowed");
+        assert!(
+            denial < project_allow,
+            "approving the whole project covers its members:\n{profile}"
+        );
+    }
+
+    #[test]
+    fn folders_inside_folders_are_allowed_after_the_denials_of_the_folders_holding_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let helper = root.join("packages/helper");
+        let dist = helper.join("dist");
+        let other = root.join("packages/other");
+        for dir in [&dist, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut spec = spec();
+        spec.workspace_read_dirs = [
+            (&root, vec![helper.clone()]),
+            (&dist, vec![]),
+            (&other, vec![]),
+        ]
+        .into_iter()
+        .map(|(dir, excluded)| crate::WorkspaceReadDir {
+            dir: dir.clone(),
+            excluded,
+        })
+        .collect();
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        let root_allow = profile
+            .find(&format!("^({})(/.*)?$", spelled_in_rules(&root)))
+            .unwrap();
+        let helper_denial = profile
+            .find(&format!("^({})(/.*)?$", spelled_in_rules(&helper)))
+            .unwrap();
+        // `dist` and `other` don't hold each other: one rule names both.
+        let packages = spelled_in_rules(&root.join("packages"));
+        let level_allow = profile
+            .find(&format!("^({packages}/(helper/dist|other))(/.*)?$"))
+            .unwrap_or_else(|| panic!("folders of one level share a rule:\n{profile}"));
+        assert!(
+            root_allow < helper_denial && helper_denial < level_allow,
+            "{profile}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_profile_does_not_grow_with_the_files_its_folder_withholds() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path().canonicalize().unwrap();
+        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: Vec::new(),
+        }];
+        let before = render_profile(&spec, false).unwrap();
+
+        for index in 0..500 {
+            std::fs::write(member.join(format!("key-{index:03}.pem")), "k").unwrap();
+            std::fs::create_dir_all(member.join(format!("pkg-{index:03}/.git"))).unwrap();
+        }
+        let after = render_profile(&spec, false).unwrap();
+
+        assert_eq!(before, after, "the denials name shapes, never files");
+    }
+
+    #[test]
+    fn the_workspace_folders_come_before_every_other_read_allow() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = temp.path().canonicalize().unwrap();
+        let mut spec = spec();
+        spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
+            dir: member.clone(),
+            excluded: Vec::new(),
+        }];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        let folder = profile
+            .find(&format!("^({})(/.*)?$", spelled_in_rules(&member)))
+            .expect("the folder is allowed");
+        let package = profile
+            .find("(subpath \"/lpm-store/prisma@5.22.0\")")
+            .expect("the package is allowed");
+        assert!(folder < package, "{profile}");
     }
 
     #[test]

@@ -172,6 +172,22 @@ pub enum Materialization {
     /// `Source::Link` (`link:`). Edits to the source are visible
     /// through the wrapper without re-running `lpm install`.
     DirectorySource,
+    /// A workspace member the install links to its folder, reached from a
+    /// package in the graph (a dependency or peer of a registry package).
+    /// The virtual-store linkers make its link entry's package folder a
+    /// symlink to `store_path`, the member's folder, so the package that
+    /// reaches it shares the one live instance the workspace's own links
+    /// point at, and the member resolves its own dependencies from its own
+    /// `node_modules`. The v1 linkers treat it as [`Self::DirectorySource`].
+    LinkedDirectory,
+}
+
+impl Materialization {
+    /// Whether the package is a local folder rather than a store object.
+    #[inline]
+    pub fn is_local_directory(self) -> bool {
+        matches!(self, Self::DirectorySource | Self::LinkedDirectory)
+    }
 }
 
 /// One dependency edge inside a linked package.

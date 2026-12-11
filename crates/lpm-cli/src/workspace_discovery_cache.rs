@@ -37,7 +37,11 @@ struct CanonicalPathState {
     generation: u64,
     entries: std::collections::HashMap<PathBuf, PathBuf>,
     member_sets: Vec<(std::sync::Weak<Workspace>, MemberCanonicalSetSlot)>,
+    linked_member_sets: Vec<(std::sync::Weak<Workspace>, MemberCanonicalSetSlot)>,
+    memos: Vec<(std::sync::Weak<Workspace>, std::any::TypeId, Memo)>,
 }
+
+type Memo = Arc<dyn std::any::Any + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceFreshnessCache {
@@ -65,6 +69,58 @@ impl WorkspaceFreshnessCache {
         state.generation = state.generation.wrapping_add(1);
         state.entries.clear();
         state.member_sets.clear();
+        state.linked_member_sets.clear();
+        state.memos.clear();
+    }
+
+    fn memoized<T, E>(
+        &self,
+        workspace: &Arc<Workspace>,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: Send + Sync + 'static,
+    {
+        let type_id = std::any::TypeId::of::<T>();
+        let stored = |state: &CanonicalPathState| {
+            state
+                .memos
+                .iter()
+                .find(|(weak, kind, _)| {
+                    *kind == type_id && weak.upgrade().is_some_and(|ws| Arc::ptr_eq(&ws, workspace))
+                })
+                .and_then(|(_, _, memo)| Arc::clone(memo).downcast::<T>().ok())
+        };
+        let generation = {
+            let mut state = self
+                .canonical_paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.memos.retain(|(weak, _, _)| weak.strong_count() > 0);
+            if let Some(value) = stored(&state) {
+                return Ok(value);
+            }
+            state.generation
+        };
+        let value = Arc::new(build()?);
+        let mut state = self
+            .canonical_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A value built across an invalidation may describe the files as they
+        // were before it; it serves this caller only.
+        if state.generation != generation {
+            return Ok(value);
+        }
+        if let Some(existing) = stored(&state) {
+            return Ok(existing);
+        }
+        state.memos.push((
+            Arc::downgrade(workspace),
+            type_id,
+            Arc::clone(&value) as Memo,
+        ));
+        Ok(value)
     }
 
     fn get_or_init(
@@ -101,6 +157,36 @@ impl WorkspaceFreshnessCache {
             state.entries.insert(path.to_path_buf(), canonical.clone());
         }
         Ok(canonical)
+    }
+
+    fn linked_member_dirs(
+        &self,
+        workspace: &Arc<Workspace>,
+        build: impl FnOnce() -> std::collections::HashSet<PathBuf>,
+    ) -> Arc<std::collections::HashSet<PathBuf>> {
+        let slot = {
+            let mut state = self
+                .canonical_paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .linked_member_sets
+                .retain(|(weak, _)| weak.strong_count() > 0);
+            if let Some((_, existing)) = state
+                .linked_member_sets
+                .iter()
+                .find(|(weak, _)| weak.upgrade().is_some_and(|ws| Arc::ptr_eq(&ws, workspace)))
+            {
+                Arc::clone(existing)
+            } else {
+                let slot = Arc::new(std::sync::OnceLock::new());
+                state
+                    .linked_member_sets
+                    .push((Arc::downgrade(workspace), Arc::clone(&slot)));
+                slot
+            }
+        };
+        Arc::clone(slot.get_or_init(|| Arc::new(build())))
     }
 
     fn canonical_member_paths(
@@ -151,6 +237,35 @@ pub(crate) fn canonicalize_cached(path: &Path) -> std::io::Result<PathBuf> {
 
 pub(crate) fn canonicalize_or_original(path: &Path) -> PathBuf {
     canonicalize_cached(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The canonical folders of the projects of `workspace` installs link,
+/// built by `build` once per workspace an install scope sees, so a
+/// recursive install builds them once for all its targets.
+pub(crate) fn linked_member_dirs(
+    workspace: &Arc<Workspace>,
+    build: impl FnOnce() -> std::collections::HashSet<PathBuf>,
+) -> Arc<std::collections::HashSet<PathBuf>> {
+    match ACTIVE_WORKSPACE.try_with(|context| Arc::clone(&context.freshness_cache)) {
+        Ok(cache) => cache.linked_member_dirs(workspace, build),
+        Err(_) => Arc::new(build()),
+    }
+}
+
+/// `build`'s value for `workspace`, built once per workspace an install
+/// scope sees (until its cache is invalidated); outside a scope, built each
+/// time. A failed build isn't kept.
+pub(crate) fn memoized<T, E>(
+    workspace: &Arc<Workspace>,
+    build: impl FnOnce() -> Result<T, E>,
+) -> Result<Arc<T>, E>
+where
+    T: Send + Sync + 'static,
+{
+    match ACTIVE_WORKSPACE.try_with(|context| Arc::clone(&context.freshness_cache)) {
+        Ok(cache) => cache.memoized(workspace, build),
+        Err(_) => build().map(Arc::new),
+    }
 }
 
 struct ActiveWorkspaceContext {
@@ -209,6 +324,24 @@ where
             ACTIVE_ROOT_PROVIDER_FINGERPRINT.scope(None, future),
         )
         .await
+}
+
+/// Run `f` in a discovery scope of `workspace` that keeps what it learns in
+/// `freshness_cache`, as [`scope`] runs a future.
+pub(crate) fn with_discovery<R>(
+    workspace: Arc<Workspace>,
+    freshness_cache: Arc<WorkspaceFreshnessCache>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let scope_root = workspace.root.clone();
+    ACTIVE_WORKSPACE.sync_scope(
+        ActiveWorkspaceContext {
+            workspace: Some(workspace),
+            scope_root,
+            freshness_cache,
+        },
+        || ACTIVE_ROOT_PROVIDER_FINGERPRINT.sync_scope(None, f),
+    )
 }
 
 pub(crate) fn workspace_freshness_snapshot(
@@ -492,6 +625,49 @@ mod tests {
             assert!(!Arc::ptr_eq(&first, &second));
         })
         .await;
+    }
+
+    fn empty_workspace(root: &Path) -> Arc<Workspace> {
+        Arc::new(Workspace {
+            root: root.to_path_buf(),
+            root_package: lpm_workspace::PackageJson::default(),
+            members: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_memo_built_across_an_invalidation_is_not_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = empty_workspace(directory.path());
+        let cache = WorkspaceFreshnessCache::default();
+
+        let stale = cache
+            .memoized(&workspace, || {
+                cache.invalidate();
+                Ok::<_, ()>(1_u32)
+            })
+            .unwrap();
+        let fresh = cache.memoized(&workspace, || Ok::<_, ()>(2_u32)).unwrap();
+
+        assert_eq!((*stale, *fresh), (1, 2));
+    }
+
+    #[test]
+    fn a_memo_stored_while_another_was_built_is_the_one_returned() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = empty_workspace(directory.path());
+        let cache = WorkspaceFreshnessCache::default();
+
+        let built = cache
+            .memoized(&workspace, || {
+                cache.memoized(&workspace, || Ok::<_, ()>(1_u32)).unwrap();
+                Ok::<_, ()>(2_u32)
+            })
+            .unwrap();
+        let later = cache.memoized(&workspace, || Ok::<_, ()>(3_u32)).unwrap();
+
+        assert_eq!((*built, *later), (1, 1));
+        assert_eq!(cache.canonical_paths.lock().unwrap().memos.len(), 1);
     }
 
     #[tokio::test]

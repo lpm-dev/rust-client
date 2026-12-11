@@ -779,11 +779,24 @@ fn prune_lockfile_with_state(
     let exact_schema =
         lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
     let reachable_instances = if exact_schema {
+        let linked_members = std::cell::OnceCell::new();
+        let is_linked_member = |local: &str| {
+            linked_members
+                .get_or_init(|| {
+                    <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(manifest)
+                        .map(|package| {
+                            super::install::workspace_linked_dependency_names(project_dir, &package)
+                        })
+                        .unwrap_or_default()
+                })
+                .contains(local)
+        };
         Some(
             exact_reachable_instances(
                 &lockfile,
                 &direct_specs,
                 &collect_manifest_section(manifest, "optionalDependencies"),
+                is_linked_member,
             )
             .ok_or_else(|| {
                 LpmError::Lockfile(
@@ -861,10 +874,14 @@ fn prune_lockfile_with_state(
     })
 }
 
+/// The package instances the current manifest's dependencies reach, or
+/// `None` when a dependency has no exact root. A dependency the install
+/// links to a workspace project's folder (`is_linked_member`) has none.
 fn exact_reachable_instances(
     lockfile: &lpm_lockfile::Lockfile,
     direct_specs: &HashMap<String, String>,
     optional_specs: &BTreeMap<String, String>,
+    is_linked_member: impl Fn(&str) -> bool,
 ) -> Option<HashSet<lpm_common::PackageInstanceId>> {
     let package_index = lockfile
         .packages
@@ -875,7 +892,7 @@ fn exact_reachable_instances(
     for local in direct_specs.keys() {
         match lockfile.root_resolutions.get(local) {
             Some(root) => queue.push_back(root.instance_id?),
-            None if optional_specs.contains_key(local) => {}
+            None if optional_specs.contains_key(local) || is_linked_member(local) => {}
             None => return None,
         }
     }

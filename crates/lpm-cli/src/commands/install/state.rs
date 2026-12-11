@@ -573,6 +573,7 @@ pub(super) async fn run_install_freshness_phase(
                             client: input.client,
                             gate_stats: &gate_stats,
                             accept_unsafe_sources: false,
+                            linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                         })
                         .and_then(|fast| {
                             let locked = fast.lockfile.importers.get(".").and_then(|importer| {
@@ -609,7 +610,6 @@ pub(super) async fn run_install_freshness_phase(
                     OmittedRoots {
                         production: input.production_dependency_names,
                         optional: input.root_optional_dependency_names,
-                        kept_by_peers: &super::workspace::KeptPeerRoots::default(),
                     },
                     ambient_peer_installs,
                 );
@@ -892,7 +892,18 @@ pub(super) fn source_analysis_caches_are_current(
         .uses_virtual_store()
         .then(|| lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, store_version));
     let mut checked = HashSet::with_capacity(packages.len());
+    let linked_member_dirs = store_v2
+        .as_ref()
+        .map(|_| super::workspace::linked_member_dirs_for_packages(project_dir, packages))
+        .unwrap_or_default();
     for package in packages {
+        // A linked workspace member has no store object to analyze.
+        if package
+            .linked_member_dir(project_dir, &linked_member_dirs)
+            .is_some()
+        {
+            continue;
+        }
         let package_dir = if let Some(store_v2) = store_v2.as_ref() {
             let sri = match package.source_kind() {
                 Ok(lpm_lockfile::Source::Directory { .. })

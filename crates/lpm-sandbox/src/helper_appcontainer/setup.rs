@@ -14,12 +14,17 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
-    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_TRAVERSE, GetFileInformationByHandle, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(super) const METADATA_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+/// Listing a directory, and nothing inside it, granted for a run without
+/// inheritance: a workspace directory whose entries are granted one by one.
+pub(super) const LIST_ACCESS: u32 =
+    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
 const TOOL_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
 /// The approved access to one directory.
@@ -285,7 +290,7 @@ fn open_permissions(
     if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
         return Err(last_error("inspect a sandbox permission target"));
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if opened_link(raw, info.dwFileAttributes) {
         return Err(AppContainerError::ReparsePointRoot {
             path: path.to_path_buf(),
         });
@@ -1373,28 +1378,55 @@ pub(super) fn prepare<'a>(
         temporary: Vec::new(),
         invocation,
     };
-    let roots: Vec<PathBuf> = args
+    // A granted file needs its directories stat-able as much as a granted
+    // directory does: a workspace folder granted entry by entry holds
+    // files whose parent isn't granted itself.
+    let granted: Vec<(PathBuf, bool)> = args
         .readable_dirs
         .iter()
         .chain(&args.writable_dirs)
         .chain(&args.best_effort_readable_dirs)
-        .filter(|path| {
-            std::fs::symlink_metadata(path)
-                .is_ok_and(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
+        .filter_map(|path| {
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                return None;
+            }
+            Some((path.canonicalize().ok()?, metadata.is_dir()))
         })
-        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let roots: Vec<&PathBuf> = granted
+        .iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(path, _)| path)
+        .collect();
+    let outside_trees = |path: &Path| !roots.iter().any(|root| path.starts_with(root));
+    // A directory inside a granted tree can list itself already.
+    let listable: std::collections::BTreeSet<PathBuf> = args
+        .listable_dirs
+        .iter()
+        .filter_map(|path| {
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            if is_link(&metadata) || !metadata.is_dir() {
+                return None;
+            }
+            path.canonicalize().ok()
+        })
+        .filter(|path| outside_trees(path))
         .collect();
     let mut ancestors = std::collections::BTreeSet::new();
-    for root in &roots {
+    for path in granted.iter().map(|(path, _)| path).chain(&listable) {
         ancestors.extend(
-            root.ancestors()
+            path.ancestors()
                 .skip(1)
-                .filter(|ancestor| !roots.iter().any(|root| ancestor.starts_with(root)))
+                .filter(|ancestor| outside_trees(ancestor))
                 .map(Path::to_path_buf),
         );
     }
     let mut traversed = Vec::new();
     for path in ancestors {
+        if listable.contains(&path) {
+            continue;
+        }
         let entry = grant_for(&path, Permission::Metadata, &user_sid)?;
         if entry.configured {
             access
@@ -1404,6 +1436,9 @@ pub(super) fn prepare<'a>(
             traversed.push(path);
         }
     }
+    // The listing is the run's own, whatever passing through the
+    // directory takes, and comes off with the run's other access.
+    traversed.extend(listable.iter().cloned());
     // A directory this user can't change stops the run before anything
     // is recorded or set, so the record names exactly what is then set.
     if let Some(path) = traversed.iter().find(|path| !can_change_permissions(path)) {
@@ -1411,7 +1446,12 @@ pub(super) fn prepare<'a>(
     }
     before_traversal(&traversed)?;
     for path in traversed {
-        update_ace(&path, invocation.0, Some((METADATA_ACCESS, 0)))
+        let access_mask = if listable.contains(&path) {
+            LIST_ACCESS
+        } else {
+            METADATA_ACCESS
+        };
+        update_ace(&path, invocation.0, Some((access_mask, 0)))
             .map_err(|_| AppContainerError::SetupRequired { path: path.clone() })?;
         access.temporary.push(path);
     }
@@ -1422,7 +1462,7 @@ pub(super) fn prepare<'a>(
         .collect();
     for tool in &args.best_effort_readable_dirs {
         if !std::fs::symlink_metadata(tool)
-            .is_ok_and(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
+            .is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata))
         {
             continue;
         }

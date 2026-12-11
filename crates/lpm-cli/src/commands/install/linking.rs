@@ -75,8 +75,18 @@ pub(super) fn link_target_lookup_key(name: &str, version: &str) -> String {
     k
 }
 
+/// The identity of the store entry for a local folder `target`: a copy of
+/// the folder's files and a link to the folder get different identities, so
+/// one never stands in for the other.
 pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
-    local_source_sri(
+    let domain = match target.materialization {
+        lpm_linker::Materialization::LinkedDirectory => LINKED_DIRECTORY_DOMAIN,
+        lpm_linker::Materialization::DirectorySource | lpm_linker::Materialization::CasBacked => {
+            LOCAL_SOURCE_DOMAIN
+        }
+    };
+    local_directory_sri(
+        domain,
         &target.name,
         &target.version,
         target.wrapper_id.as_deref(),
@@ -84,7 +94,22 @@ pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
     )
 }
 
+const LOCAL_SOURCE_DOMAIN: &str = "lpm-v2-local-source";
+const LINKED_DIRECTORY_DOMAIN: &str = "lpm-v2-linked-directory";
+
+/// The identity of the store object copied from the local folder
+/// `store_path`.
 pub(super) fn local_source_sri(
+    name: &str,
+    version: &str,
+    wrapper_id: Option<&str>,
+    store_path: &Path,
+) -> String {
+    local_directory_sri(LOCAL_SOURCE_DOMAIN, name, version, wrapper_id, store_path)
+}
+
+fn local_directory_sri(
+    domain: &str,
     name: &str,
     version: &str,
     wrapper_id: Option<&str>,
@@ -94,7 +119,7 @@ pub(super) fn local_source_sri(
     // two directories one identity when their names differ only in bytes
     // that aren't valid UTF-8.
     let mut seed = format!(
-        "lpm-v2-local-source\0{}\0{}\0{}\0",
+        "{domain}\0{}\0{}\0{}\0",
         name,
         version,
         wrapper_id.unwrap_or(""),
@@ -114,13 +139,11 @@ pub(super) fn stored_integrities_known(
     link_targets: &[LinkTarget],
 ) -> bool {
     packages.iter().zip(link_targets).all(|(package, target)| {
-        matches!(
-            target.materialization,
-            lpm_linker::Materialization::DirectorySource
-        ) || package
-            .integrity
-            .as_deref()
-            .is_some_and(names_stored_object)
+        target.materialization.is_local_directory()
+            || package
+                .integrity
+                .as_deref()
+                .is_some_and(names_stored_object)
     })
 }
 
@@ -188,7 +211,8 @@ pub(super) fn build_v2_targets(
         })?;
         let sri = match target.materialization {
             lpm_linker::Materialization::CasBacked => package.integrity.clone(),
-            lpm_linker::Materialization::DirectorySource => {
+            lpm_linker::Materialization::DirectorySource
+            | lpm_linker::Materialization::LinkedDirectory => {
                 Some(local_source_sri_for_target(target))
             }
         }
@@ -700,9 +724,16 @@ pub(super) async fn run_link_and_finish(
         compute_patch_fingerprints(&current_patches_for_link, current_lockfile_patches)?;
 
     let source_index = source_dependency_index(&packages);
+    let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
+    let virtual_store = store_version.uses_virtual_store();
+    let mut graph_linked_members = Vec::new();
     let link_targets: Vec<LinkTarget> = packages
         .iter()
         .map(|p| -> Result<LinkTarget, LpmError> {
+            let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
+            let materialization =
+                p.link_materialization(linked_member_dir.is_some(), virtual_store);
+            graph_linked_members.extend(linked_member_dir);
             // Typed-error path for the source-aware store path. See
             // `run_with_options` for the same conversion in the
             // cold-resolve link batch.
@@ -715,7 +746,7 @@ pub(super) async fn run_link_and_finish(
                 is_direct: p.is_direct,
                 root_link_names: p.root_link_names.clone(),
                 wrapper_id: p.wrapper_id_for_source(),
-                materialization: p.materialization_for_source(),
+                materialization,
                 peers: p.peers.clone(),
                 patch_fingerprint: patch_fingerprints
                     .get(&(p.name.clone(), p.version.clone()))
@@ -723,6 +754,7 @@ pub(super) async fn run_link_and_finish(
             })
         })
         .collect::<Result<_, _>>()?;
+    workspace::note_graph_linked_members(graph_linked_members);
 
     let link_start = Instant::now();
     let mut link_result = if store_version.uses_virtual_store() {

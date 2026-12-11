@@ -406,6 +406,7 @@ async fn run_under_store_lock(
         lifecycle_tools::project_tool_publishers(&lockfile, |instance_id| {
             Some(instance_baselines.get(&instance_id)?.package_dir.clone())
         });
+    let workspace_folders = lifecycle_tools::WorkspaceFolders::of_project(project_dir);
 
     // Collect packages that have lifecycle scripts.
     // When specific package names are requested, inspect only matching packages
@@ -1136,6 +1137,7 @@ async fn run_under_store_lock(
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: extra_write_dirs.clone(),
         };
         lpm_sandbox::prepare_writable_dirs(&prepare_spec)
@@ -1177,6 +1179,7 @@ async fn run_under_store_lock(
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
         let probe_sandbox = lpm_sandbox::new_for_platform_with_options(
@@ -1428,7 +1431,7 @@ async fn run_under_store_lock(
             } else {
                 lifecycle_tools::ToolScope::Dependencies
             };
-            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &virtual_store.paths().links_root(), scratch_path, scope, Some(&host_tools))
+            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &virtual_store.paths().links_root(), scratch_path, scope, Some(&host_tools), &workspace_folders)
         }) {
             Ok(tools) => tools,
             Err(error) => { result.failures.push(failed.package(pkg, &error)); return result; }

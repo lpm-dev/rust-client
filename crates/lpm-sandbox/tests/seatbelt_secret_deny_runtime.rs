@@ -43,6 +43,7 @@ fn fixture_spec(project_dir: &Path) -> SandboxSpec {
         read_project_full: false,
         secret_read_allow: Vec::new(),
         dependency_read_dirs: Vec::new(),
+        workspace_read_dirs: Vec::new(),
         extra_write_dirs: Vec::new(),
     }
 }
@@ -51,23 +52,46 @@ fn fixture_spec(project_dir: &Path) -> SandboxSpec {
 /// sandbox and return `(exit_code, stdout, stderr)`. The sandbox
 /// is constructed per call so individual tests get isolated state.
 fn cat_through_sandbox(project_dir: &Path, path_to_cat: &Path) -> (i32, Vec<u8>, Vec<u8>) {
-    let spec = fixture_spec(project_dir);
+    cat_through_sandbox_with(fixture_spec(project_dir), path_to_cat)
+}
+
+fn cat_through_sandbox_with(spec: SandboxSpec, path_to_cat: &Path) -> (i32, Vec<u8>, Vec<u8>) {
+    run_through_sandbox_with(spec, "/bin/cat", path_to_cat)
+}
+
+fn run_through_sandbox_with(
+    spec: SandboxSpec,
+    program: &str,
+    argument: &Path,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    run_in(&*enforce_sandbox(spec), program, argument)
+}
+
+/// The default-mode sandbox for `spec`, whose profile is rendered now.
+fn enforce_sandbox(spec: SandboxSpec) -> Box<dyn lpm_sandbox::Sandbox> {
     let options = SandboxOptions {
         allow_degraded: false,
         deny_outbound_network: false,
         build_cache_isolation: false,
         apple_developer_dir: None,
     };
-    let sandbox = new_for_platform_with_options(spec, SandboxMode::Enforce, options)
-        .expect("sandbox construction");
+    new_for_platform_with_options(spec, SandboxMode::Enforce, options)
+        .expect("sandbox construction")
+}
 
-    let mut cmd = SandboxedCommand::new("/bin/cat");
-    cmd.args.push(path_to_cat.into());
+/// Runs `program argument` in `sandbox`: `(exit_code, stdout, stderr)`.
+fn run_in(
+    sandbox: &dyn lpm_sandbox::Sandbox,
+    program: &str,
+    argument: &Path,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut cmd = SandboxedCommand::new(program);
+    cmd.args.push(argument.into());
     cmd.stdout = SandboxStdio::Piped;
     cmd.stderr = SandboxStdio::Piped;
 
-    let child = sandbox.spawn(cmd).expect("sandbox-exec spawn for /bin/cat");
-    let output = child.wait_with_output().expect("collect /bin/cat output");
+    let child = sandbox.spawn(cmd).expect("sandbox-exec spawn");
+    let output = child.wait_with_output().expect("collect output");
 
     (
         output.status.code().unwrap_or(-1),
@@ -255,4 +279,593 @@ fn seatbelt_secret_read_allow_restores_dotenv_at_runtime() {
         expected,
         "full .env contents must reach stdout when the file is on the override list"
     );
+}
+
+/// A spec reading `folders`, whose scratch directory is `scratch` rather
+/// than the whole temp directory the fixtures live in, which the profile
+/// grants as scratch space.
+fn reading_workspace_folders(
+    project_dir: &Path,
+    scratch: &Path,
+    folders: Vec<lpm_sandbox::WorkspaceReadDir>,
+) -> SandboxSpec {
+    let mut spec = fixture_spec(project_dir);
+    spec.tmpdir = scratch.to_path_buf();
+    spec.workspace_read_dirs = folders;
+    spec
+}
+
+fn workspace_folder(dir: &Path, excluded: &[&Path]) -> lpm_sandbox::WorkspaceReadDir {
+    lpm_sandbox::WorkspaceReadDir {
+        dir: dir.to_path_buf(),
+        excluded: excluded.iter().map(|path| path.to_path_buf()).collect(),
+    }
+}
+
+/// A workspace folder a dependency links to is readable, but its secret
+/// files stay denied at any depth, like the project's own.
+#[test]
+fn seatbelt_reads_a_workspace_folder_but_denies_its_secret_files_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    for dir in ["config", "examples/demo"] {
+        std::fs::create_dir_all(member.join(dir)).unwrap();
+    }
+    std::fs::write(member.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(member.join(".env"), "API_KEY=actually-secret\n").unwrap();
+    std::fs::write(member.join("config/.env.production"), "K=nested\n").unwrap();
+    std::fs::write(member.join("examples/demo/.npmrc"), "//r/:_authToken=x\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &member.join("index.js"));
+    assert_eq!(
+        code,
+        0,
+        "the member's code is readable: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(stdout, b"module.exports = 1;\n");
+
+    for secret in [".env", "config/.env.production", "examples/demo/.npmrc"] {
+        let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &member.join(secret));
+        assert_ne!(code, 0, "{secret} under the member must be denied");
+        assert!(stdout.is_empty(), "no {secret} bytes leak past the deny");
+    }
+}
+
+/// A linked workspace root doesn't open the projects nested in it that the
+/// script doesn't read, nor their secret files.
+#[test]
+fn seatbelt_denies_the_projects_nested_in_a_workspace_folder_at_runtime() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let root = workspace.path();
+    let app = root.join("packages/app");
+    let billing = root.join("packages/billing");
+    std::fs::create_dir_all(billing.join(".aws")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(root.join("index.js"), "module.exports = 'root';\n").unwrap();
+    std::fs::write(app.join("private.js"), "PRIVATE\n").unwrap();
+    std::fs::write(billing.join("index.js"), "BILLING\n").unwrap();
+    std::fs::write(billing.join(".env"), "BILLING_SECRET=1\n").unwrap();
+    std::fs::write(billing.join(".aws/credentials"), "aws_secret=1\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            &app,
+            scratch.path(),
+            vec![workspace_folder(root, &[app.as_path(), billing.as_path()])],
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &root.join("index.js"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"module.exports = 'root';\n");
+    for withheld in [
+        app.join("private.js"),
+        billing.join("index.js"),
+        billing.join(".env"),
+        billing.join(".aws/credentials"),
+    ] {
+        let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &withheld);
+        assert_ne!(code, 0, "{} must stay unreadable", withheld.display());
+        assert!(stdout.is_empty(), "{} leaked bytes", withheld.display());
+    }
+}
+
+/// A secret named in another case is still denied, through either spelling,
+/// and the member's root can be listed.
+#[test]
+fn seatbelt_denies_a_case_variant_secret_and_lists_the_member_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    std::fs::write(member.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(member.join(".ENV"), "API_KEY=actually-secret\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    for spelling in [".ENV", ".env"] {
+        let (code, stdout, _stderr) = cat_through_sandbox_with(spec(), &member.join(spelling));
+        assert_ne!(code, 0, "{spelling}: a case variant of .env must be denied");
+        assert!(stdout.is_empty(), "{spelling}: no bytes leak");
+    }
+    let (code, stdout, stderr) = run_through_sandbox_with(spec(), "/bin/ls", member);
+    assert_eq!(code, 0, "listing: {:?}", String::from_utf8_lossy(&stderr));
+    assert!(String::from_utf8_lossy(&stdout).contains("index.js"));
+}
+
+/// Many secret files keep the profile small: each folder's denials name
+/// the shapes of what it withholds, never its files one by one, so the
+/// profile `sandbox-exec` takes as one argument stays far below the system's
+/// argument limit, and a file beside them stays readable.
+#[test]
+fn seatbelt_reads_a_member_beside_thousands_of_secret_files_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    let keys = member.join("fixtures/keys-for-the-signing-tests");
+    std::fs::create_dir_all(&keys).unwrap();
+    for index in 0..15_000 {
+        std::fs::write(keys.join(format!("signing-key-{index:05}.pem")), "k\n").unwrap();
+    }
+    std::fs::write(member.join("fixtures/case.json"), "{}\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    let (code, stdout, stderr) =
+        cat_through_sandbox_with(spec(), &member.join("fixtures/case.json"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"{}\n");
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &keys.join("signing-key-14999.pem"));
+    assert_ne!(code, 0, "the key stays denied");
+    assert!(stdout.is_empty());
+}
+
+/// A sandbox built for a folder before a secret appears in it still denies
+/// the secret: the denials name what a path looks like, not the files there
+/// when the profile was made.
+#[test]
+fn seatbelt_denies_a_secret_created_after_the_sandbox_was_built_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    std::fs::write(member.join("index.js"), "module.exports = 1;\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let sandbox = enforce_sandbox(reading_workspace_folders(
+        project.path(),
+        scratch.path(),
+        vec![workspace_folder(member, &[])],
+    ));
+
+    std::fs::create_dir_all(member.join("config")).unwrap();
+    std::fs::write(member.join("config/.env"), "API_KEY=late\n").unwrap();
+
+    let (code, stdout, _) = run_in(&*sandbox, "/bin/cat", &member.join("config/.env"));
+    assert_ne!(code, 0, "a secret made after the profile stays denied");
+    assert!(stdout.is_empty());
+}
+
+/// One process launches many scripts. A secret a hook creates between two
+/// of them is denied to the second, which never reuses what was found for
+/// the first.
+#[test]
+fn seatbelt_denies_a_secret_created_between_two_scripts_of_one_process_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    std::fs::write(member.join("index.js"), "module.exports = 1;\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+    let (code, _, stderr) = cat_through_sandbox_with(spec(), &member.join("index.js"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+
+    std::fs::write(member.join(".env"), "API_KEY=made-by-a-hook\n").unwrap();
+
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &member.join(".env"));
+    assert_ne!(code, 0, "the second script must not read the new .env");
+    assert!(stdout.is_empty());
+}
+
+/// A script whose project sits inside a folder it reads, which withholds
+/// that project as a nested one, still reads its own project's manifest,
+/// configuration and installed packages.
+#[test]
+fn seatbelt_keeps_the_scripts_own_project_readable_inside_a_folder_it_reads_at_runtime() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    // The project's own reads are rendered as the spec names them, which
+    // the CLI gives canonical.
+    let ui = workspace.path().canonicalize().unwrap().join("packages/ui");
+    let playground = ui.join("playground");
+    std::fs::create_dir_all(playground.join("node_modules/dep")).unwrap();
+    std::fs::write(ui.join("index.js"), "module.exports = 'ui';\n").unwrap();
+    std::fs::write(playground.join("package.json"), "{}\n").unwrap();
+    std::fs::write(playground.join("tsconfig.json"), "{}\n").unwrap();
+    std::fs::write(playground.join("node_modules/dep/index.js"), "dep\n").unwrap();
+    std::fs::write(playground.join("private.js"), "PRIVATE\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            &playground,
+            scratch.path(),
+            vec![workspace_folder(&ui, &[playground.as_path()])],
+        )
+    };
+
+    for readable in [
+        ui.join("index.js"),
+        playground.join("package.json"),
+        playground.join("tsconfig.json"),
+        playground.join("node_modules/dep/index.js"),
+    ] {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &readable);
+        assert_eq!(
+            code,
+            0,
+            "{}: {:?}",
+            readable.display(),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &playground.join("private.js"));
+    assert_ne!(code, 0, "the rest of the project stays its own");
+    assert!(stdout.is_empty());
+}
+
+/// A publish directory granted inside a project its workspace root
+/// withholds, and that project's installed packages, stay readable; the
+/// rest of the project, and its secrets, don't.
+#[test]
+fn seatbelt_reads_a_publish_directory_inside_a_withheld_project_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let root = workspace.path();
+    let helper = root.join("packages/helper");
+    std::fs::create_dir_all(helper.join("dist")).unwrap();
+    std::fs::create_dir_all(helper.join("node_modules/leaf")).unwrap();
+    std::fs::create_dir_all(helper.join("src")).unwrap();
+    std::fs::write(root.join("index.js"), "root\n").unwrap();
+    std::fs::write(helper.join("dist/index.js"), "dist\n").unwrap();
+    std::fs::write(helper.join("node_modules/leaf/index.js"), "leaf\n").unwrap();
+    std::fs::write(helper.join("src/index.ts"), "SOURCE\n").unwrap();
+    std::fs::write(helper.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(helper.join("dist/.env"), "SECRET=2\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        let mut spec = reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![
+                workspace_folder(root, &[helper.as_path()]),
+                workspace_folder(&helper.join("dist"), &[]),
+            ],
+        );
+        spec.dependency_read_dirs.push(helper.join("node_modules"));
+        spec
+    };
+
+    for readable in [
+        root.join("index.js"),
+        helper.join("dist/index.js"),
+        helper.join("node_modules/leaf/index.js"),
+    ] {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &readable);
+        assert_eq!(
+            code,
+            0,
+            "{}: {:?}",
+            readable.display(),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    for withheld in [
+        helper.join("src/index.ts"),
+        helper.join(".env"),
+        helper.join("dist/.env"),
+    ] {
+        let (code, stdout, _) = cat_through_sandbox_with(spec(), &withheld);
+        assert_ne!(code, 0, "{} must stay unreadable", withheld.display());
+        assert!(stdout.is_empty());
+    }
+}
+
+/// What a folder withholds by name, matched at the depth each name is
+/// withheld at, in any case: `.git` whether a directory or the file of a
+/// linked worktree, LPM's project state, build caches (the ambiguous names
+/// only at the folder's top), and secrets named with the letters a folding
+/// volume reads as `k` and `s`. Source directories named like a cache below
+/// the top, and installed packages, stay readable.
+#[test]
+fn seatbelt_withholds_what_a_workspace_folder_names_at_its_depth_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    let files = [
+        "index.js",
+        ".git",
+        "vendor/lib/.GIT/config",
+        "sub/.Lpm/env-sync.json",
+        "target/debug/out.js",
+        "Coverage/lcov.info",
+        "lib/target/node.js",
+        "src/coverage/report.js",
+        "src/.cache/entry.js",
+        "apps/web/.next/server.js",
+        "apps/web/.Svelte-Kit/out.js",
+        "tools/.\u{212A}ube/config",
+        "tools/.\u{17F}sh/known_hosts",
+        "deploy/Server.KEY",
+        ".pem",
+        "sub/.key",
+        "node_modules/dep/.npmrc",
+        "node_modules/dep/.git/config",
+    ];
+    for file in files {
+        let path = member.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "content\n").unwrap();
+    }
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    for readable in [
+        "index.js",
+        "lib/target/node.js",
+        "src/coverage/report.js",
+        "src/.cache/entry.js",
+        "node_modules/dep/.npmrc",
+        "node_modules/dep/.git/config",
+    ] {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &member.join(readable));
+        assert_eq!(
+            code,
+            0,
+            "{readable}: {:?}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    for withheld in [
+        ".git",
+        "vendor/lib/.GIT/config",
+        "sub/.Lpm/env-sync.json",
+        "target/debug/out.js",
+        "Coverage/lcov.info",
+        "apps/web/.next/server.js",
+        "apps/web/.Svelte-Kit/out.js",
+        "tools/.\u{212A}ube/config",
+        "tools/.\u{17F}sh/known_hosts",
+        "deploy/Server.KEY",
+        ".pem",
+        "sub/.key",
+    ] {
+        let (code, stdout, _) = cat_through_sandbox_with(spec(), &member.join(withheld));
+        assert_ne!(code, 0, "{withheld} must stay unreadable");
+        assert!(stdout.is_empty(), "{withheld} leaked bytes");
+    }
+}
+
+/// A folder granted inside another one is read by its own rules: its own
+/// top-level build caches stay withheld though the outer folder reads its
+/// path as ordinary source.
+#[test]
+fn seatbelt_reads_a_nested_granted_folder_by_its_own_rules_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let root = workspace.path();
+    let helper = root.join("packages/helper");
+    for file in ["index.js", "target/out.js", "lib/target/node.js", ".env"] {
+        let path = helper.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "content\n").unwrap();
+    }
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(root, &[]), workspace_folder(&helper, &[])],
+        )
+    };
+
+    for readable in ["index.js", "lib/target/node.js"] {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &helper.join(readable));
+        assert_eq!(
+            code,
+            0,
+            "{readable}: {:?}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    for withheld in ["target/out.js", ".env"] {
+        let (code, stdout, _) = cat_through_sandbox_with(spec(), &helper.join(withheld));
+        assert_ne!(code, 0, "{withheld} must stay unreadable");
+        assert!(stdout.is_empty());
+    }
+}
+
+/// An approved secret file in a workspace folder inside the project stays
+/// readable; the folder's other secrets don't.
+#[test]
+fn seatbelt_reads_an_approved_secret_in_a_workspace_folder_at_runtime() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let root = workspace.path().canonicalize().unwrap();
+    let helper = root.join("packages/helper");
+    std::fs::create_dir_all(&helper).unwrap();
+    std::fs::write(helper.join(".env"), "APPROVED=1\n").unwrap();
+    std::fs::write(helper.join(".npmrc"), "//r/:_authToken=x\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        let mut spec =
+            reading_workspace_folders(&root, scratch.path(), vec![workspace_folder(&helper, &[])]);
+        spec.secret_read_allow = vec![helper.join(".env")];
+        spec
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &helper.join(".env"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"APPROVED=1\n");
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &helper.join(".npmrc"));
+    assert_ne!(code, 0);
+    assert!(stdout.is_empty());
+}
+
+/// A project the user approved reading in full stays read in full, secrets
+/// included, inside a project its workspace root withholds; the root's
+/// denials still hold everywhere else.
+#[test]
+fn seatbelt_reads_a_fully_approved_project_inside_a_withheld_one_at_runtime() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let root = workspace.path().canonicalize().unwrap();
+    let apps = root.join("apps");
+    let web = apps.join("web");
+    std::fs::create_dir_all(web.join("src")).unwrap();
+    std::fs::write(web.join("src/index.js"), "web\n").unwrap();
+    std::fs::write(web.join(".env"), "WEB_SECRET=1\n").unwrap();
+    std::fs::write(apps.join("index.js"), "APPS\n").unwrap();
+    std::fs::write(root.join(".env"), "ROOT_SECRET=1\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        let mut spec = reading_workspace_folders(
+            &web,
+            scratch.path(),
+            vec![workspace_folder(&root, &[apps.as_path()])],
+        );
+        spec.read_project_full = true;
+        spec
+    };
+
+    for readable in [web.join("src/index.js"), web.join(".env")] {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &readable);
+        assert_eq!(
+            code,
+            0,
+            "{}: {:?}",
+            readable.display(),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    for withheld in [apps.join("index.js"), root.join(".env")] {
+        let (code, stdout, _) = cat_through_sandbox_with(spec(), &withheld);
+        assert_ne!(code, 0, "{} must stay unreadable", withheld.display());
+        assert!(stdout.is_empty());
+    }
+}
+
+/// Installed packages under a folder's `node_modules` are the dependencies'
+/// own, so the folder's withheld names don't apply inside them, LPM's
+/// compatibility islands included. A `node_modules` inside something the
+/// folder withholds is withheld with it.
+#[test]
+fn seatbelt_denies_node_modules_inside_withheld_workspace_directories_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let member = tempfile::tempdir().expect("member tempdir");
+    let member = member.path();
+    let readable = [
+        "node_modules/dep/.npmrc",
+        "node_modules/.lpm/compat/index.js",
+        "node_modules/.lpm/compat/dep@1.0.0/node_modules/dep/index.js",
+        "node_modules/dep/secrets/token.js",
+        "lib/target/node_modules/dep/index.js",
+    ];
+    let withheld = [
+        ".lpm/wrappers/pkg/node_modules/pkg/state.json",
+        "secrets/node_modules/api.key",
+        "secrets/node_modules/token.txt",
+        ".git/node_modules/hook.js",
+        "target/node_modules/out.js",
+        "apps/web/.next/node_modules/chunk.js",
+    ];
+    for file in readable.iter().chain(&withheld) {
+        let path = member.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "content\n").unwrap();
+    }
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            vec![workspace_folder(member, &[])],
+        )
+    };
+
+    for file in readable {
+        let (code, _, stderr) = cat_through_sandbox_with(spec(), &member.join(file));
+        assert_eq!(code, 0, "{file}: {:?}", String::from_utf8_lossy(&stderr));
+    }
+    for file in withheld {
+        let (code, stdout, _) = cat_through_sandbox_with(spec(), &member.join(file));
+        assert_ne!(code, 0, "{file} must stay unreadable");
+        assert!(stdout.is_empty(), "{file} leaked bytes");
+    }
+}
+
+/// Folders named as starts of one another's names (`member-x`,
+/// `member-xx`, …) get a profile the system applies.
+#[test]
+fn seatbelt_reads_folders_named_as_starts_of_each_others_names_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let folders: Vec<_> = (1..=32)
+        .map(|length| {
+            workspace
+                .path()
+                .join(format!("member-{}", "x".repeat(length)))
+        })
+        .collect();
+    for folder in &folders {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let last = folders.last().unwrap();
+    std::fs::write(last.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(last.join(".env"), "SECRET=1\n").unwrap();
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let spec = || {
+        reading_workspace_folders(
+            project.path(),
+            scratch.path(),
+            folders
+                .iter()
+                .map(|folder| workspace_folder(folder, &[]))
+                .collect(),
+        )
+    };
+
+    let (code, stdout, stderr) = cat_through_sandbox_with(spec(), &last.join("index.js"));
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"module.exports = 1;\n");
+    let (code, stdout, _) = cat_through_sandbox_with(spec(), &last.join(".env"));
+    assert_ne!(code, 0, "the folder's secret stays denied");
+    assert!(stdout.is_empty());
 }

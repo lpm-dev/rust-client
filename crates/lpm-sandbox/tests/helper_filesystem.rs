@@ -537,6 +537,84 @@ fn helper_readable_dir_grant_lets_lifecycle_child_read_preexisting_file() {
     );
 }
 
+/// A workspace folder granted entry by entry: the script lists the folder
+/// and reads what it was granted, but neither reads a withheld file nor
+/// lists a withheld directory inside, and the run's listing comes off
+/// with it. The helper removes the files the paths came in.
+#[test]
+fn a_workspace_folder_granted_entry_by_entry_is_listed_without_opening_what_it_withholds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(workspace.join(".git")).expect("seed .git");
+    fs::write(workspace.join("index.js"), "module-content").expect("seed index.js");
+    fs::write(workspace.join(".env"), "secret-content").expect("seed .env");
+    fs::write(workspace.join(".git").join("config"), "[core]").expect("seed .git/config");
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let lists = tempfile::tempdir().expect("list tempdir");
+    let readable = lists.path().join("readable.txt");
+    let listable = lists.path().join("listable.txt");
+    fs::write(
+        &readable,
+        format!("{}\n", canonical.join("index.js").display()),
+    )
+    .unwrap();
+    fs::write(&listable, format!("{}\n", canonical.display())).unwrap();
+    let shown = workspace.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$names = (Get-ChildItem -Force -Name '{shown}' | Sort-Object) -join ','
+[Console]::WriteLine("LISTED:" + $names)
+[Console]::WriteLine("READ:" + [System.IO.File]::ReadAllText('{shown}\index.js'))
+try {{ [System.IO.File]::ReadAllText('{shown}\.env') | Out-Null; [Console]::WriteLine('SECRET-READ') }} catch {{ [Console]::WriteLine('SECRET-DENIED') }}
+try {{ Get-ChildItem -Force -Name '{shown}\.git' | Out-Null; [Console]::WriteLine('GIT-LISTED') }} catch {{ [Console]::WriteLine('GIT-DENIED') }}
+"#
+    );
+
+    let mut argv = helper_argv_base();
+    argv.extend([
+        "--readable-dirs-file".into(),
+        readable.to_string_lossy().into_owned(),
+        "--listable-dirs-file".into(),
+        listable.to_string_lossy().into_owned(),
+        "--".into(),
+        POWERSHELL.into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        script,
+    ]);
+    let out = Command::cargo_bin("lpm-sandbox-helper")
+        .expect("locate helper")
+        .args(&argv)
+        .output()
+        .expect("spawn helper");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{:?}\nstdout: {stdout}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("LISTED:.env,.git,index.js"), "{stdout}");
+    assert!(stdout.contains("READ:module-content"), "{stdout}");
+    assert!(stdout.contains("SECRET-DENIED"), "{stdout}");
+    assert!(stdout.contains("GIT-DENIED"), "{stdout}");
+    assert!(
+        !readable.exists() && !listable.exists(),
+        "the helper removes the lists"
+    );
+    assert!(
+        !saved_entries(&workspace).iter().any(|entry| entry
+            .rsplit(';')
+            .next()
+            .is_some_and(|sid| sid.starts_with("S-1-15-2-"))),
+        "the run's listing comes off with it: {:?}",
+        saved_entries(&workspace)
+    );
+}
+
 #[test]
 fn helper_secret_read_deny_overrides_broad_read_and_does_not_leave_a_stale_deny() {
     let tmp = tempfile::tempdir().expect("tempdir");
