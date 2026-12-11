@@ -103,7 +103,7 @@ use manifest::*;
 pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filtered_add};
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
-pub(crate) use member_closure::workspace_linked_dependency_names;
+pub(crate) use member_closure::{copied_workspace_peer_names, workspace_linked_dependency_names};
 use package::*;
 use patches::*;
 pub(crate) use peer::peer_issues_json_value;
@@ -134,9 +134,9 @@ pub(crate) use validation::{FrozenLockfileMode, install_running_in_ci};
 use validation::{
     LockfileValidationInput, LockfileValidationState, validate_install_lockfile_state,
 };
-pub(crate) use workspace::workspace_project_folders;
 use workspace::*;
 pub(crate) use workspace::{MemberMutation, confirm_multi_member_mutation};
+pub(crate) use workspace::{member_copy_folders, workspace_project_folders};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InstallOmitPolicy {
@@ -1213,6 +1213,7 @@ async fn run_install_pipeline(
     crate::release_plan::ensure_no_pending_release_transaction(&transaction_root)?;
     validation::validate_project_layout(project_dir)?;
     workspace_project_state::sweep_stale_rollback_dirs(project_dir);
+    crate::install_state::forget_copied_local_folders(project_dir);
     // `--force` probes Node again, so a reinstall can always refresh the version.
     let node_versions = if force {
         crate::engine_check::NodeVersionReuse::refreshing()
@@ -1795,6 +1796,7 @@ async fn run_with_options_under_store_lock(
         workspace,
         mut workspace_member_deps,
         direct_workspace_member_deps,
+        member_copy_folders,
         mut own_workspace_peers,
         all_workspace_members: workspace_member_index,
         mut catalog_resolutions,
@@ -1806,6 +1808,10 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         json_output,
     )?;
+    let _member_copy_registration =
+        workspace::MemberCopyRegistration::register(project_dir, &member_copy_folders);
+    let member_copies =
+        ExpectedMemberCopies::new(&direct_workspace_member_deps, member_copy_folders);
     let all_workspace_members = workspace_member_index.members();
     for member in workspace_member_deps
         .iter()
@@ -2091,6 +2097,7 @@ async fn run_with_options_under_store_lock(
             workspace_member_deps: &mut workspace_member_deps,
             own_workspace_peers: &own_workspace_peers,
             v2_workspace_root_pre_resolve: &v2_workspace_root_pre_resolve,
+            member_copies: &member_copies,
             start,
             linker_mode,
             force,
@@ -2130,13 +2137,8 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         required_member_sources: &required_member_sources,
-        linked_member_dirs: &|| {
-            workspace::workspace_linked_member_dirs(
-                workspace.as_ref(),
-                all_workspace_members,
-                &own_workspace_peers.store_names,
-            )
-        },
+        linked_member_dirs: &|| workspace::project_linked_member_dirs(project_dir),
+        member_copies: &member_copies,
         is_add_invocation,
         auto_install_peers,
         json_output,

@@ -390,7 +390,21 @@ pub(crate) fn discover_workspace(
         return Ok(cached);
     }
 
+    #[cfg(test)]
+    UNSCOPED_DISCOVERIES.with(|count| count.set(count.get() + 1));
     lpm_workspace::discover_workspace(start_dir).map(|workspace| workspace.map(Arc::new))
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNSCOPED_DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread discovered a workspace from disk outside a
+/// discovery scope.
+#[cfg(test)]
+pub(crate) fn unscoped_discoveries() -> usize {
+    UNSCOPED_DISCOVERIES.with(std::cell::Cell::get)
 }
 
 pub(crate) fn active_workspace(start_dir: &Path) -> Option<Arc<Workspace>> {

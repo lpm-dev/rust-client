@@ -381,8 +381,11 @@ pub(crate) struct WorkspaceMaterializationCoordinator {
     object_validation_batch: OnceLock<lpm_store::v2::ReusableObjectValidationBatch>,
     union_object_candidates: OnceLock<Arc<HashSet<String>>>,
     union_object_validation: OnceLock<Arc<UnionObjectValidationOperation>>,
-    local_source_populations:
-        SingleFlight<LocalSourcePopulationKey, std::path::PathBuf, SharedMaterializationError>,
+    local_source_populations: SingleFlight<
+        LocalSourcePopulationKey,
+        lpm_store::v2::LocalSourcePopulation,
+        SharedMaterializationError,
+    >,
     link_materializations:
         StdMutex<HashMap<LinkMaterializationKey, Arc<RetainedOperation<LinkMaterialization>>>>,
     script_hash_cache: dashmap::DashMap<
@@ -604,7 +607,7 @@ impl WorkspaceMaterializationCoordinator {
         source_dir: std::path::PathBuf,
         source_sri: String,
         store: Arc<lpm_store::v2::Store>,
-    ) -> Result<Coordinated<std::path::PathBuf>, LpmError> {
+    ) -> Result<Coordinated<lpm_store::v2::LocalSourcePopulation>, LpmError> {
         if self
             .unshared_local_source_roots
             .iter()
@@ -612,7 +615,7 @@ impl WorkspaceMaterializationCoordinator {
         {
             let validation_sri = source_sri.clone();
             let object_dir = tokio::task::spawn_blocking(move || {
-                store.populate_object_from_local_source(&source_dir, &source_sri)
+                store.populate_local_source_object(&source_dir, &source_sri)
             })
             .await
             .map_err(|error| {
@@ -635,7 +638,7 @@ impl WorkspaceMaterializationCoordinator {
             .local_source_populations
             .run(key, || async move {
                 tokio::task::spawn_blocking(move || {
-                    store.populate_object_from_local_source(
+                    store.populate_local_source_object(
                         &operation_key.source_dir,
                         &operation_key.source_sri,
                     )
@@ -1487,7 +1490,7 @@ mod tests {
             1
         );
         assert_eq!(first.value, second.value);
-        assert!(first.value.join("package.json").is_file());
+        assert!(first.value.object_dir.join("package.json").is_file());
     }
 
     #[tokio::test]

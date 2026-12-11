@@ -367,6 +367,10 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "publishes a complete link-entry directory, whose package directory links a local folder, after staging it under the entry's build lock",
     ),
     (
+        "crates/lpm-store/src/v2/store.rs::swap_into_place",
+        "swaps a complete staged link-entry directory for the published one, which it moves to a randomized sibling first and puts back if the swap fails; it never rewrites file contents",
+    ),
+    (
         "crates/lpm-store/src/v3/cas.rs::quarantine_entry",
         "moves a corrupt CAS entry to a randomized quarantine path without rewriting its contents",
     ),

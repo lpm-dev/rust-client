@@ -1387,3 +1387,209 @@ source = "directory+packages/member-a"
         "the root links the ambient peer although optional, and not the other instance of its name"
     );
 }
+
+fn write_member(root: &Path, dir: &str, manifest: serde_json::Value) {
+    std::fs::write(
+        root.join(dir).join("package.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+fn member_copy_context(
+    root: &Path,
+    project: &str,
+    requested_v2_mode: bool,
+) -> super::super::workspace::WorkspaceInstallContext {
+    let project_dir = root.join(project);
+    let pkg = lpm_workspace::read_package_json(&project_dir.join("package.json")).unwrap();
+    let mut deps = super::super::manifest_install_deps(&pkg);
+    super::super::workspace::prepare_workspace_install_context(
+        &project_dir,
+        &pkg,
+        &mut deps,
+        requested_v2_mode,
+        InstallOmitPolicy::default(),
+        true,
+    )
+    .unwrap()
+}
+
+fn sorted_link_names(members: &[WorkspaceMemberLink]) -> Vec<&str> {
+    let mut names: Vec<&str> = members
+        .iter()
+        .map(|member| member.link_name.as_str())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn a_virtual_store_install_copies_the_members_dependencies_meta_marks_injected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/lib", "packages/lib"),
+            ("@test/core", "packages/core"),
+            ("@test/linked", "packages/linked"),
+            ("@test/peer", "packages/peer"),
+            ("@test/optional-peer", "packages/optional-peer"),
+        ],
+    );
+    write_member(
+        root,
+        "packages/app",
+        serde_json::json!({
+            "name": "@test/app",
+            "version": "0.0.0",
+            "dependencies": {
+                "@test/lib": "workspace:*",
+                "@test/core": "workspace:*",
+                "@test/linked": "link:../linked"
+            },
+            "peerDependencies": {
+                "@test/peer": "workspace:*",
+                "@test/optional-peer": "workspace:*"
+            },
+            "peerDependenciesMeta": { "@test/optional-peer": { "optional": true } },
+            "dependenciesMeta": {
+                "@test/lib": { "injected": true },
+                "@test/linked": { "injected": true },
+                "@test/peer": { "injected": true },
+                "@test/optional-peer": { "injected": true }
+            }
+        }),
+    );
+
+    let context = member_copy_context(root, "packages/app", true);
+    assert_eq!(
+        sorted_link_names(&context.direct_workspace_member_deps),
+        ["@test/lib", "@test/peer"]
+    );
+    assert_eq!(
+        sorted_link_names(&context.workspace_member_deps),
+        ["@test/core", "@test/linked"]
+    );
+    assert_eq!(
+        sorted_link_names(&context.own_workspace_peers.links),
+        ["@test/optional-peer"]
+    );
+    let canonical = |dir: &str| root.join(dir).canonicalize().unwrap();
+    assert_eq!(
+        context.member_copy_folders.sources,
+        [canonical("packages/lib"), canonical("packages/peer")]
+    );
+    assert!(
+        context
+            .own_workspace_peers
+            .store_names
+            .contains("@test/lib")
+    );
+
+    let store_v1 = member_copy_context(root, "packages/app", false);
+    assert!(store_v1.direct_workspace_member_deps.is_empty());
+    assert!(store_v1.member_copy_folders.is_empty());
+}
+
+#[test]
+fn inject_workspace_packages_copies_what_a_copied_member_depends_on_but_not_its_dev_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("@test/app", "packages/app"),
+            ("@test/lib", "packages/lib"),
+            ("@test/core", "packages/core"),
+            ("@test/tooling", "packages/tooling"),
+        ],
+    );
+    let root_manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+    let mut root_manifest = root_manifest;
+    root_manifest["lpm"] = serde_json::json!({ "injectWorkspacePackages": true });
+    std::fs::write(root.join("package.json"), root_manifest.to_string()).unwrap();
+    write_member(
+        root,
+        "packages/app",
+        serde_json::json!({
+            "name": "@test/app",
+            "version": "0.0.0",
+            "dependencies": { "@test/lib": "workspace:*" }
+        }),
+    );
+    write_member(
+        root,
+        "packages/lib",
+        serde_json::json!({
+            "name": "@test/lib",
+            "version": "0.0.0",
+            "dependencies": { "@test/core": "workspace:*", "@test/app": "workspace:*" },
+            "devDependencies": { "@test/tooling": "workspace:*" }
+        }),
+    );
+
+    let context = member_copy_context(root, "packages/app", true);
+    let canonical = |dir: &str| root.join(dir).canonicalize().unwrap();
+    assert_eq!(
+        context.member_copy_folders.sources,
+        [canonical("packages/core"), canonical("packages/lib")],
+        "the copies reach core but neither app itself nor lib's dev tooling"
+    );
+}
+
+#[test]
+fn a_nested_member_copy_registration_restores_the_outer_one_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = |path: &str| {
+        Arc::new(super::super::workspace::CopiedMemberFolders {
+            all: HashSet::from([PathBuf::from(path)]),
+            sources: vec![PathBuf::from(path)],
+        })
+    };
+    let outer = folders("/outer");
+    let _outer = super::super::workspace::MemberCopyRegistration::register(dir.path(), &outer);
+    {
+        let inner = folders("/inner");
+        let _inner = super::super::workspace::MemberCopyRegistration::register(dir.path(), &inner);
+        assert_eq!(
+            super::super::workspace::member_copy_folders(dir.path()).sources,
+            [PathBuf::from("/inner")]
+        );
+    }
+    assert_eq!(
+        super::super::workspace::member_copy_folders(dir.path()).sources,
+        [PathBuf::from("/outer")]
+    );
+}
+
+#[test]
+fn member_copy_registrations_ending_out_of_order_keep_the_live_one_and_leave_none_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = |path: &str| {
+        Arc::new(super::super::workspace::CopiedMemberFolders {
+            all: HashSet::from([PathBuf::from(path)]),
+            sources: vec![PathBuf::from(path)],
+        })
+    };
+    let first =
+        super::super::workspace::MemberCopyRegistration::register(dir.path(), &folders("/first"));
+    let second =
+        super::super::workspace::MemberCopyRegistration::register(dir.path(), &folders("/second"));
+    drop(first);
+    assert_eq!(
+        super::super::workspace::member_copy_folders(dir.path()).sources,
+        [PathBuf::from("/second")],
+        "the earlier registration ending leaves the live one"
+    );
+    drop(second);
+    assert!(
+        super::super::workspace::member_copy_folders(dir.path())
+            .sources
+            .is_empty(),
+        "nothing registered stays behind once both end"
+    );
+}

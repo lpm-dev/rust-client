@@ -490,6 +490,32 @@ pub struct LinkEntryRequest {
     pub platform: Arc<LinkMetaPlatform>,
 }
 
+/// Moves the staged `staged` over the directory `target`: `target` moves
+/// aside first and is removed once `staged` took its place, or put back if
+/// it couldn't. A leftover moved aside is a staging directory a later sweep
+/// removes.
+fn swap_into_place(staged: &Path, target: &Path) -> std::io::Result<()> {
+    let aside = tmp_sibling(target);
+    std::fs::rename(target, &aside)?;
+    if let Err(error) = std::fs::rename(staged, target) {
+        let _ = std::fs::rename(&aside, target);
+        return Err(error);
+    }
+    let _ = std::fs::remove_dir_all(&aside);
+    Ok(())
+}
+
+/// What populating a store object from a local folder made of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSourcePopulation {
+    /// The object's directory.
+    pub object_dir: PathBuf,
+    /// The [`super::local_source_fingerprint`] of the folder's files as the
+    /// object holds them; `None` when this platform can't fingerprint a
+    /// folder.
+    pub fingerprint: Option<String>,
+}
+
 /// A link entry whose package folder is a symlink to `directory`, a
 /// workspace member's folder: whatever reaches the entry runs the member
 /// itself, which resolves its own dependencies from its own `node_modules`,
@@ -2828,12 +2854,15 @@ impl Store {
         timings.build_lock_wait_ns =
             nanos_between(build_lock_wait_start, std::time::Instant::now());
 
-        // Mirrors the v1 store's "incomplete-on-disk → remove and
-        // re-populate" recovery (lib.rs:303-315). Without it, a crash
-        // mid-populate leaves a partial `links/<graph-key>/` that
-        // either masquerades as complete (sidecar lingered, but the
-        // package dir got truncated) or causes the subsequent rename
-        // to hard-fail with ENOTEMPTY against a non-empty leftover.
+        // Mirrors the v1 store's "incomplete-on-disk → replace" recovery
+        // (lib.rs:303-315). Without it, a crash mid-populate leaves a
+        // partial `links/<graph-key>/` that either masquerades as complete
+        // (sidecar lingered, but the package dir got truncated) or causes
+        // the subsequent rename to hard-fail with ENOTEMPTY against a
+        // non-empty leftover. The stale entry stays in place until its
+        // replacement is staged, so a project linking it never sees it
+        // missing for longer than two renames.
+        let mut stale_entry = false;
         if final_dir.exists() {
             let reuse_check_start = std::time::Instant::now();
             if let Some(hit) = link_entry_is_reusable(
@@ -2857,17 +2886,7 @@ impl Store {
                 ));
             }
             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-
-            tracing::warn!(
-                target = %final_dir.display(),
-                "virtual store: incomplete or stale link entry; removing before re-populate"
-            );
-            std::fs::remove_dir_all(&final_dir).map_err(|e| {
-                LpmError::Store(format!(
-                    "failed to remove incomplete or stale virtual-store link entry at {}: {e}",
-                    final_dir.display()
-                ))
-            })?;
+            stale_entry = true;
         }
 
         // Held until after the writer slot is released (locals drop in
@@ -2876,6 +2895,19 @@ impl Store {
         #[cfg(unix)]
         let link_preclones = self.link_preclones();
         let local_source = has_local_source_sentinel(&object_dir);
+        if stale_entry && local_source {
+            // A local folder's copy refreshed: the expected way an entry of
+            // one goes stale.
+            tracing::debug!(
+                target = %final_dir.display(),
+                "virtual store: replacing a local folder's link entry with its refreshed copy"
+            );
+        } else if stale_entry {
+            tracing::warn!(
+                target = %final_dir.display(),
+                "virtual store: incomplete or stale link entry; replacing it"
+            );
+        }
         #[cfg(target_os = "macos")]
         let _volume_populate_permit = {
             let (permit, wait_ns) = timed_volume_populate_permit();
@@ -2983,7 +3015,11 @@ impl Store {
         };
 
         let rename_start = std::time::Instant::now();
-        let rename_result = std::fs::rename(&tmp_dir, &final_dir);
+        let rename_result = if stale_entry && final_dir.exists() {
+            swap_into_place(&tmp_dir, &final_dir)
+        } else {
+            std::fs::rename(&tmp_dir, &final_dir)
+        };
         let renamed = std::time::Instant::now();
         timings.rename_ms = renamed.duration_since(rename_start).as_millis();
         match rename_result {
@@ -3592,6 +3628,17 @@ impl Store {
         source_dir: &Path,
         sri: &str,
     ) -> Result<PathBuf, LpmError> {
+        self.populate_local_source_object(source_dir, sri)
+            .map(|population| population.object_dir)
+    }
+
+    /// [`Self::populate_object_from_local_source`], also saying which state
+    /// of the folder's files the object holds.
+    pub fn populate_local_source_object(
+        &self,
+        source_dir: &Path,
+        sri: &str,
+    ) -> Result<LocalSourcePopulation, LpmError> {
         let canonical_source = source_dir.canonicalize().map_err(|e| {
             LpmError::Store(format!(
                 "virtual-store local-source object: failed to canonicalize {}: {e}",
@@ -3642,7 +3689,10 @@ impl Store {
                 );
                 if cas_ready {
                     self.backfill_security_cache_if_enabled(&object_dir, sri);
-                    return Ok(object_dir);
+                    return Ok(LocalSourcePopulation {
+                        object_dir,
+                        fingerprint: source_fingerprint.map(LocalSourceFingerprint::into_string),
+                    });
                 }
             }
         }
@@ -3718,7 +3768,10 @@ impl Store {
                     object_dir.display()
                 )));
             }
-            return Ok(object_dir);
+            return Ok(LocalSourcePopulation {
+                object_dir,
+                fingerprint: after_population.map(LocalSourceFingerprint::into_string),
+            });
         }
         Err(LpmError::Store(format!(
             "virtual-store local-source object changed repeatedly while snapshotting {}",

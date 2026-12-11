@@ -1684,6 +1684,27 @@ pub(crate) mod linux_copy {
         )
     }
 
+    /// Copies the open regular file `source` to a new file at `dst` with its
+    /// permissions.
+    pub(crate) fn copy_open_file(
+        source: &mut File,
+        source_metadata: &Metadata,
+        dst: &Path,
+    ) -> std::io::Result<()> {
+        let mode = source_metadata.permissions().mode() & 0o7777;
+        let mut destination = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(dst)?;
+        let copied = copy_open_files(source, &mut destination, source_metadata, mode, false, None);
+        if copied.is_err() {
+            drop(destination);
+            let _ = std::fs::remove_file(dst);
+        }
+        copied.map(|_| ())
+    }
+
     pub fn copy_file_plain_io(src: &Path, dst: &Path) -> std::io::Result<()> {
         copy_file_io(src, dst, false, None)
             .map(|_| ())

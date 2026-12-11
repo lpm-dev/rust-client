@@ -26,6 +26,172 @@ pub(super) struct LockfileFastPath {
     pub(super) linked_member_copies: Vec<String>,
 }
 
+/// The workspace members an install copies rather than links (see
+/// [`super::workspace::MemberCopies`]), which its lockfile records as rows
+/// for their folders with full manifest fingerprints.
+#[derive(Default)]
+pub(super) struct ExpectedMemberCopies {
+    /// The folders of every member the install copies.
+    pub(super) folders: Arc<super::workspace::CopiedMemberFolders>,
+    /// The canonical folder of each copied member the project depends on or
+    /// peers on, with its name.
+    pub(super) direct: Vec<(PathBuf, String)>,
+}
+
+impl ExpectedMemberCopies {
+    /// The copies `folders` of an install whose project depends on, or peers
+    /// on, the copied `members`.
+    pub(super) fn new(
+        members: &[WorkspaceMemberLink],
+        folders: Arc<super::workspace::CopiedMemberFolders>,
+    ) -> Self {
+        let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
+        let mut direct: Vec<(PathBuf, String)> = members
+            .iter()
+            .map(|member| (canonicalize(member.resolution_dir()), member.name.clone()))
+            .collect();
+        direct.sort_unstable();
+        direct.dedup();
+        Self { folders, direct }
+    }
+
+    /// How `rows`, a lockfile's rows relative to `lockfile_dir`, record the
+    /// copied members (see [`CopyRecordIssues`]).
+    pub(super) fn check(
+        &self,
+        rows: &[&lpm_lockfile::LockedPackage],
+        lockfile_dir: &Path,
+    ) -> CopyRecordIssues {
+        let mut issues = CopyRecordIssues::default();
+        if self.folders.is_empty() {
+            return issues;
+        }
+        let mut recorded = HashSet::with_capacity(self.direct.len());
+        for row in rows {
+            let Some(Ok(lpm_lockfile::Source::Directory { path })) = row.source_kind() else {
+                continue;
+            };
+            let Ok(folder) = lockfile_dir.join(&path).canonicalize() else {
+                continue;
+            };
+            if !self.folders.all.contains(&folder) {
+                continue;
+            }
+            let Ok(semantics) = read_local_manifest_semantics(&folder) else {
+                continue;
+            };
+            let fingerprint = row.manifest_fingerprint.as_deref();
+            if fingerprint == Some(semantics.linked_fingerprint.as_str()) {
+                issues.as_links.push(row.name.clone());
+                continue;
+            }
+            if fingerprint != Some(semantics.fingerprint.as_str()) {
+                issues.drifted.push(row.name.clone());
+            }
+            recorded.insert(folder);
+        }
+        issues.as_links.extend(
+            self.direct
+                .iter()
+                .filter(|(folder, _)| !recorded.contains(folder))
+                .map(|(_, name)| name.clone()),
+        );
+        for names in [&mut issues.as_links, &mut issues.drifted] {
+            names.sort_unstable();
+            names.dedup();
+        }
+        issues
+    }
+
+    /// [`Self::check`] of the lockfile at `lockfile_path`.
+    fn check_at(&self, lockfile_path: &Path) -> CopyRecordIssues {
+        if self.folders.is_empty() || !workspace_lockfile::exists(lockfile_path) {
+            return CopyRecordIssues::default();
+        }
+        let Some(lockfile_dir) = lockfile_path.parent() else {
+            return CopyRecordIssues::default();
+        };
+        workspace_lockfile::with_package_rows(lockfile_path, |_, rows| {
+            self.check(rows, lockfile_dir)
+        })
+        .unwrap_or_default()
+    }
+}
+
+/// How a lockfile fails to record the copies an install makes of
+/// workspace members.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct CopyRecordIssues {
+    /// Copied members it records as links (a row with the manifest
+    /// fingerprint of a linked member), or doesn't record at all.
+    pub(super) as_links: Vec<String>,
+    /// Copied members it records copies of made from a manifest that has
+    /// changed since.
+    pub(super) drifted: Vec<String>,
+}
+
+impl CopyRecordIssues {
+    pub(super) fn is_empty(&self) -> bool {
+        self.as_links.is_empty() && self.drifted.is_empty()
+    }
+
+    /// What lpm.lock records wrongly, in words.
+    fn describe(&self) -> String {
+        let mut parts = Vec::with_capacity(2);
+        if !self.as_links.is_empty() {
+            let one = self.as_links.len() == 1;
+            parts.push(format!(
+                "lpm.lock records workspace {} as {}, but this install copies {} (injected)",
+                member_list(&self.as_links),
+                if one { "a link" } else { "links" },
+                if one { "it" } else { "them" },
+            ));
+        }
+        if !self.drifted.is_empty() {
+            parts.push(format!(
+                "lpm.lock records a copy of workspace {} made from an older package.json",
+                member_list(&self.drifted),
+            ));
+        }
+        parts.join("; ")
+    }
+
+    /// The info line an online install prints before it resolves again.
+    fn resolving_again(&self) -> &'static str {
+        if self.as_links.is_empty() {
+            "Lockfile records copies of injected workspace members made from older manifests; resolving again."
+        } else {
+            "Lockfile records injected workspace members as links; resolving again to copy them."
+        }
+    }
+
+    fn frozen_error(&self) -> LpmError {
+        LpmError::Lockfile(format!(
+            "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        {}; run `lpm install` locally and commit lpm.lock",
+            self.describe()
+        ))
+    }
+
+    fn offline_error(&self) -> LpmError {
+        LpmError::Lockfile(format!(
+            "--offline: {}. Run `lpm install` online to record the current copies, then retry --offline.",
+            self.describe()
+        ))
+    }
+}
+
+fn member_list(members: &[String]) -> String {
+    format!(
+        "{} {}",
+        if members.len() == 1 {
+            "member"
+        } else {
+            "members"
+        },
+        members.join(", ")
+    )
+}
+
 pub(super) const MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE: u32 = 2;
 
 pub(super) fn lockfile_needs_dependency_engine_repair(lockfile: &lpm_lockfile::Lockfile) -> bool {
@@ -72,6 +238,8 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) required_member_sources: &'a HashSet<String>,
     /// See [`TryLockfileFastPathInput::linked_member_dirs`].
     pub(super) linked_member_dirs: LinkedMemberDirs<'a>,
+    /// See [`TryLockfileFastPathInput::member_copies`].
+    pub(super) member_copies: &'a ExpectedMemberCopies,
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) json_output: bool,
@@ -80,7 +248,13 @@ pub(super) struct LockfileSelectionInput<'a> {
 pub(super) fn select_lockfile_install_plan(
     input: LockfileSelectionInput<'_>,
 ) -> Result<Option<LockfileFastPath>, LpmError> {
+    // A replay of rows that don't record the copies would link stale or
+    // missing ones, and its own checks would blame the rows' sources.
+    let copy_record = input.member_copies.check_at(input.lockfile_path);
     if input.frozen_lockfile_active {
+        if !copy_record.is_empty() {
+            return Err(copy_record.frozen_error());
+        }
         if let Ok(lockfile) = workspace_lockfile::read_metadata_shared(input.lockfile_path)
             && lockfile.metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
@@ -139,6 +313,12 @@ pub(super) fn select_lockfile_install_plan(
         || input.importer_snapshot_changed
         || input.is_add_invocation
     {
+        return Ok(None);
+    }
+    if !copy_record.is_empty() {
+        if !input.json_output {
+            output::info(copy_record.resolving_again());
+        }
         return Ok(None);
     }
 
@@ -1234,6 +1414,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) workspace_member_deps: &'a mut Vec<WorkspaceMemberLink>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
     pub(super) v2_workspace_root_pre_resolve: &'a V2WorkspaceRootPreResolveResult,
+    pub(super) member_copies: &'a ExpectedMemberCopies,
     pub(super) start: Instant,
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) force: bool,
@@ -1291,6 +1472,7 @@ pub(super) async fn run_offline_install_phase(
         workspace_member_deps,
         own_workspace_peers,
         v2_workspace_root_pre_resolve,
+        member_copies,
         start,
         linker_mode,
         force,
@@ -1330,6 +1512,10 @@ pub(super) async fn run_offline_install_phase(
         )));
     }
 
+    let copy_record = member_copies.check_at(lockfile_path);
+    if !copy_record.is_empty() {
+        return Err(copy_record.offline_error());
+    }
     // Offline replay cannot fresh-resolve, so it trusts lockfile-local source entries.
     let fast = try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
         lockfile_path,
@@ -1358,7 +1544,7 @@ pub(super) async fn run_offline_install_phase(
     {
         return Err(stale_member_optionality_error(member));
     }
-    let _withheld_record = (!fast.linked_member_copies.is_empty()).then(|| {
+    let withheld_record = (!fast.linked_member_copies.is_empty()).then(|| {
         super::workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
         super::workspace::WithheldInstallRecord::new(project_dir)
     });
@@ -1478,7 +1664,7 @@ pub(super) async fn run_offline_install_phase(
     let keyed = !member_keys.is_empty() || !checked_pins.is_empty();
     for (index, p) in locked.iter().enumerate() {
         let key = keyed.then(|| install_pkg_key(p));
-        // Members link from their own directories.
+        // A copied member's object is made from its folder when it links.
         if key.as_ref().is_some_and(|key| member_keys.contains(key)) {
             continue;
         }
@@ -1573,7 +1759,7 @@ pub(super) async fn run_offline_install_phase(
     for (index, stored) in stored_pins {
         locked[index].integrity = Some(stored.clone());
     }
-    run_link_and_finish(
+    let linked = run_link_and_finish(
         client,
         project_dir,
         deps,
@@ -1597,6 +1783,7 @@ pub(super) async fn run_offline_install_phase(
         lpm_root,
         global_config,
         object_integrity_policy,
+        security_analysis_policy,
         auto_build,
         no_sandbox,
         strict_sandbox,
@@ -1607,7 +1794,12 @@ pub(super) async fn run_offline_install_phase(
         strict_peer_dependencies,
         route_table,
     )
-    .await
+    .await;
+    // A withheld replay leaves no earlier record claiming the tree is current.
+    if linked.is_ok() && withheld_record.is_some() {
+        super::workspace::withhold_install_record(project_dir);
+    }
+    linked
 }
 
 pub(super) fn catalog_protocol_error_to_lpm(
@@ -4365,7 +4557,6 @@ fn try_lockfile_fast_path_from_rows(
     } else {
         Vec::new()
     };
-
     Some(LockfileFastPath {
         packages,
         lockfile: Arc::clone(lockfile),

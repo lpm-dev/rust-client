@@ -2663,7 +2663,22 @@ fn source_dep_specs_from_value_with_bundled(
             // pointing at the offending source dir + dep key,
             // instead of a deep "invalid semver range" error from
             // inside the resolver.
-            let kind = classify_source_dep(source_dir, effective_raw, local_name)?;
+            let kind = match classify_source_dep(source_dir, effective_raw, local_name) {
+                Ok(kind) => kind,
+                // An optional dependency a local source's graph can't hold
+                // (a tarball, a missing `file:` folder) is left out, as an
+                // unavailable optional dependency of the project's own is.
+                Err(error) if field == "optionalDependencies" => {
+                    tracing::warn!(
+                        dependency = %local_name,
+                        source = %source_dir.display(),
+                        error = %error,
+                        "skipping unavailable optional dependency of a local source"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let optional_peer =
                 field == "peerDependencies" && optional_peer_names.contains(local_name.as_str());
             out.push(SourceDep {
@@ -3062,7 +3077,6 @@ fn promote_workspace_member_source_graph(
     install_pkgs_out: &mut Vec<InstallPackage>,
     source_deps_out: &mut HashMap<String, Vec<SourceDep>>,
     visited: &mut HashMap<PathBuf, String>,
-    current_depth: u32,
     max_depth: u32,
     workspace_index: &WorkspaceOverlapIndex<'_>,
     json_output: bool,
@@ -3122,6 +3136,8 @@ fn promote_workspace_member_source_graph(
         metadata_checked_for_tarball: false,
         manifest_fingerprint: Some(semantics.fingerprint),
     });
+    // A member's dependencies expand as fully as a direct member's, however
+    // deep the chain that reached it: `visited` already ends a cycle.
     recurse_local_source_deps_with_index(
         project_dir,
         project_realpath,
@@ -3131,7 +3147,7 @@ fn promote_workspace_member_source_graph(
         install_pkgs_out,
         source_deps_out,
         visited,
-        current_depth + 1,
+        1,
         max_depth,
         workspace_index,
         json_output,
@@ -3260,7 +3276,14 @@ fn recurse_local_source_deps_with_index(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
                 ) && optional_path;
-                if !graph_backed_root_link {
+                // The source graph holds the edge to the member itself, so
+                // the consumer gets no root link for a member it doesn't
+                // declare.
+                let root_symlink_only = matches!(
+                    workspace_transitives,
+                    WorkspaceTransitiveMode::RootSymlinkOnly
+                );
+                if root_symlink_only && !graph_backed_root_link {
                     additional_workspace_links.push(WorkspaceMemberLink {
                         name: matched_member.name.clone(),
                         link_name: spec.local_name.clone(),
@@ -3289,7 +3312,6 @@ fn recurse_local_source_deps_with_index(
                     install_pkgs_out,
                     source_deps_out,
                     visited,
-                    current_depth,
                     max_depth,
                     workspace_index,
                     json_output,
@@ -3341,11 +3363,12 @@ fn recurse_local_source_deps_with_index(
                             ));
                         }
                         let optional_path = inherited_optional || spec.optional;
-                        let graph_backed_root_link = matches!(
+                        let root_symlink_only = matches!(
                             workspace_transitives,
                             WorkspaceTransitiveMode::RootSymlinkOnly
-                        ) && optional_path;
-                        if !graph_backed_root_link {
+                        );
+                        let graph_backed_root_link = root_symlink_only && optional_path;
+                        if root_symlink_only && !graph_backed_root_link {
                             additional_workspace_links.push(WorkspaceMemberLink {
                                 name: member.name.clone(),
                                 link_name: spec.local_name.clone(),
@@ -3370,7 +3393,6 @@ fn recurse_local_source_deps_with_index(
                                 install_pkgs_out,
                                 source_deps_out,
                                 visited,
-                                current_depth,
                                 max_depth,
                                 workspace_index,
                                 json_output,
@@ -4141,6 +4163,9 @@ fn required_local_sources<'a>(
     required_sources
 }
 
+/// Which roots the expansion promoted from local sources' dependencies
+/// (registry ranges, and Git sources, which the consumer fetches as its
+/// own) only optional edges reach, and which a required edge reaches.
 fn registry_root_optionality(
     packages: &[InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
@@ -4150,7 +4175,9 @@ fn registry_root_optionality(
     for (source, specs) in source_deps {
         let parent_required = required_sources.contains(source.as_str());
         for spec in specs {
-            if !matches!(spec.kind, DepKind::Registry) || matches!(spec.role, SourceDepRole::Peer) {
+            if !matches!(spec.kind, DepKind::Registry | DepKind::Git)
+                || matches!(spec.role, SourceDepRole::Peer)
+            {
                 continue;
             }
             if parent_required && !spec.optional {

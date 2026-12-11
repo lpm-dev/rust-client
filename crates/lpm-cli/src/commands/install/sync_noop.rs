@@ -970,6 +970,20 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             if manifest_has_local_file_or_link(&pkg_content) {
                 return Err(format!("local file/link dep in {}", pkg_path.display()));
             }
+            // A copied member's files change without any manifest changing,
+            // and a member whose publish directory isn't built yet becomes a
+            // copy once it is.
+            if store_version.uses_virtual_store()
+                && serde_json::from_str::<lpm_workspace::PackageJson>(
+                    lpm_common::strip_utf8_bom_str(&pkg_content),
+                )
+                .is_ok_and(|package| {
+                    !lpm_workspace::WorkspaceInjection::new(&workspace.root_package, &package)
+                        .is_none()
+                })
+            {
+                return Err(format!("injected workspace dep in {}", pkg_path.display()));
+            }
             let rel_path = if input.path == root {
                 ".".to_string()
             } else {

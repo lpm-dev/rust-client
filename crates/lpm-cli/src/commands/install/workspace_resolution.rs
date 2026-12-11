@@ -1941,6 +1941,7 @@ fn root_workspace_install_packages(
     )
     .ok()?;
     let mut links = context.workspace_member_deps;
+    links.extend(context.direct_workspace_member_deps);
     links.extend(context.own_workspace_peers.links);
     super::source_resolution::workspace_member_root_packages(root_dir, &links, &optional_names).ok()
 }

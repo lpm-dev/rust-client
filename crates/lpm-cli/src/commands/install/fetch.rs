@@ -1161,36 +1161,9 @@ pub(super) async fn run_online_fetch_phase(
     let serial_link =
         defer_link_for_peer_validation || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
     let v2_mode = store_v2_handle.is_some();
-    if v2_mode {
-        let store_v2 = store_v2_handle
-            .as_deref()
-            .expect("v2_mode implies virtual-store store handle is available");
-        for target in &link_targets {
-            if !matches!(
-                target.materialization,
-                lpm_linker::Materialization::DirectorySource
-            ) {
-                continue;
-            }
-            let sri = local_source_sri_for_target(target);
-            if let Some(coordinator) = workspace_coordinator.as_ref() {
-                let population = coordinator
-                    .populate_local_source(
-                        target.store_path.clone(),
-                        sri,
-                        Arc::clone(
-                            store_v2_handle
-                                .as_ref()
-                                .expect("v2_mode implies virtual-store store handle is available"),
-                        ),
-                    )
-                    .await?;
-                fetch_stage_timings.local_source_count += u64::from(population.performed);
-            } else {
-                store_v2.populate_object_from_local_source(&target.store_path, &sri)?;
-                fetch_stage_timings.local_source_count += 1;
-            }
-        }
+    if let Some(store_v2) = store_v2_handle.as_ref() {
+        fetch_stage_timings.local_source_count +=
+            populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
     }
     // Under v2 mode, `link_packages_v2` needs the full LinkTarget set in one
     // batch so the GraphKey pre-pass can resolve cross-references. The v2

@@ -200,8 +200,11 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             lock_stamp,
         ))
     });
-    let file_link_bytes =
-        crate::install_state::collect_file_link_manifest_bytes_shared(project_dir, &pkg);
+    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
+        project_dir,
+        &pkg,
+        lpm_store::StoreVersion::from_env(),
+    );
     let platform = lpm_store::v2::PlatformTuple::current();
     let hash = crate::install_state::compute_install_hash_v10(
         &pkg,

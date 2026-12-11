@@ -4336,7 +4336,12 @@ fn v3_portable_materialization_preserves_local_source_symlinks() {
 
     assert_eq!(
         std::fs::read_link(destination.join("alias-dir")).unwrap(),
-        source.join("target-dir").canonicalize().unwrap()
+        Path::new("target-dir")
+    );
+    assert_eq!(
+        std::fs::read(destination.join("alias-dir/index.js")).unwrap(),
+        b"target",
+        "the link reaches the materialized copy's own directory"
     );
 }
 
@@ -8216,4 +8221,354 @@ fn a_linked_directory_entry_never_reuses_an_entry_whose_sidecar_records_a_copy()
     assert!(entry.freshly_populated);
     assert!(LinkMeta::read_from(&link_dir).unwrap().linked_directory);
     assert_eq!(std::fs::read_link(&package_dir).unwrap(), member);
+}
+
+#[cfg(unix)]
+fn local_source_with_package(dir: &Path) -> PathBuf {
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("package.json"),
+        b"{\"name\":\"local-pkg\",\"version\":\"1.0.0\"}",
+    )
+    .unwrap();
+    source.canonicalize().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn populating_a_local_source_never_writes_through_its_links_named_like_object_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for name in [
+        ".integrity",
+        ".lpm-security.json",
+        ".lpm-object-integrity",
+        ".lpm-tree-snapshot.json",
+    ] {
+        std::os::unix::fs::symlink(outside.join(name), source.join(name)).unwrap();
+    }
+
+    let sri = synthetic_sri(b"populating_a_local_source_never_writes_through");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing is created where the folder's links point"
+    );
+    assert!(
+        !object_dir
+            .join(".integrity")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the object's own metadata is a file the store wrote"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_source_link_out_of_the_folder_is_kept_as_a_link_not_read_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, b"host file\n").unwrap();
+    std::os::unix::fs::symlink(&secret, source.join("secret.txt")).unwrap();
+    std::os::unix::fs::symlink("../missing/target", source.join("dangling")).unwrap();
+    std::fs::write(source.join("inside.js"), b"inside\n").unwrap();
+    std::os::unix::fs::symlink("inside.js", source.join("alias.js")).unwrap();
+
+    let sri = synthetic_sri(b"a_local_source_link_out_of_the_folder");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    let escaping = object_dir.join("secret.txt");
+    assert!(
+        escaping
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "a link out of the folder stays a link"
+    );
+    assert_eq!(
+        std::fs::read_link(&escaping).unwrap(),
+        secret.canonicalize().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_link(object_dir.join("dangling")).unwrap(),
+        source.join("../missing/target"),
+        "a dangling link points where the source's link points, never back at the source's link"
+    );
+    assert_eq!(
+        std::fs::read(object_dir.join("alias.js")).unwrap(),
+        b"inside\n",
+        "a link to a file inside the folder is copied as the file"
+    );
+
+    assert!(
+        crate::v2::local_source::local_source_snapshot_matches(&source, &object_dir).unwrap(),
+        "the copy matches the folder it was made from"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_directory_inside_the_folder_stays_inside_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    std::fs::create_dir_all(source.join("sub")).unwrap();
+    std::fs::write(source.join("sub/index.js"), b"sub\n").unwrap();
+    std::os::unix::fs::symlink("sub", source.join("alias-dir")).unwrap();
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::os::unix::fs::symlink(source.join("sub"), source.join("nested/up")).unwrap();
+
+    let sri = synthetic_sri(b"a_link_to_a_directory_inside_the_folder");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_link(object_dir.join("alias-dir")).unwrap(),
+        Path::new("sub")
+    );
+    assert_eq!(
+        std::fs::read_link(object_dir.join("nested/up")).unwrap(),
+        Path::new("../sub"),
+        "an absolute link into the folder becomes a link inside the copy"
+    );
+    let copy = object_dir.canonicalize().unwrap();
+    for link in ["alias-dir", "nested/up"] {
+        assert!(
+            object_dir
+                .join(link)
+                .canonicalize()
+                .unwrap()
+                .starts_with(&copy),
+            "{link} resolves inside the copy, not back into the folder"
+        );
+    }
+    assert!(
+        crate::v2::local_source::local_source_snapshot_matches(&source, &object_dir).unwrap(),
+        "the copy matches the folder it was made from"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_keeps_the_path_its_source_link_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    let elsewhere = dir.path().canonicalize().unwrap().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("deep/inner")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("deep/inner"), source.join("dir-link")).unwrap();
+    // The system resolves `dir-link/..` to `elsewhere/deep`, not to the folder.
+    std::os::unix::fs::symlink("dir-link/../missing", source.join("dangling")).unwrap();
+
+    let sri = synthetic_sri(b"a_dangling_link_keeps_the_path");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_link(object_dir.join("dangling")).unwrap(),
+        source.join("dir-link/../missing")
+    );
+    std::fs::write(elsewhere.join("deep/missing"), b"appeared\n").unwrap();
+    assert_eq!(
+        std::fs::read(object_dir.join("dangling")).unwrap(),
+        b"appeared\n",
+        "the copy's link reaches the file the folder's link reaches once it exists"
+    );
+}
+
+#[test]
+fn populating_a_local_source_leaves_out_case_variants_of_object_metadata_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = dir.path().join("source");
+    std::fs::create_dir_all(source.join(".INTEGRITY")).unwrap();
+    std::fs::write(
+        source.join("package.json"),
+        b"{\"name\":\"local-pkg\",\"version\":\"1.0.0\"}",
+    )
+    .unwrap();
+    std::fs::write(source.join(".LPM-OBJECT-INTEGRITY"), b"package file").unwrap();
+    std::fs::write(source.join(".Lpm-Tree-Snapshot.json"), b"package file").unwrap();
+    std::fs::write(source.join(".LPM-SECURITY.JSON"), b"package file").unwrap();
+
+    let sri = synthetic_sri(b"case_variants_of_object_metadata_names");
+    for attempt in ["first", "again"] {
+        let object_dir = store
+            .populate_object_from_local_source(&source, &sri)
+            .unwrap_or_else(|error| panic!("{attempt}: {error}"));
+        let names: Vec<String> = std::fs::read_dir(&object_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for variant in [
+            ".INTEGRITY",
+            ".LPM-OBJECT-INTEGRITY",
+            ".Lpm-Tree-Snapshot.json",
+            ".LPM-SECURITY.JSON",
+        ] {
+            assert!(
+                !names.iter().any(|name| name == variant),
+                "{attempt}: {variant} isn't copied: {names:?}"
+            );
+        }
+        assert!(
+            std::fs::read_to_string(object_dir.join(".integrity"))
+                .unwrap()
+                .contains(&sri),
+            "{attempt}: the store's own metadata is intact"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_object_fingerprinted_before_out_of_folder_links_were_kept_is_compared_by_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store"));
+    let source = local_source_with_package(dir.path());
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, b"host file\n").unwrap();
+    std::os::unix::fs::symlink(&secret, source.join("secret.txt")).unwrap();
+    let sri = synthetic_sri(b"an_object_fingerprinted_before_links_were_kept");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    // What an older store left: the outside file's content, and a fingerprint
+    // without the representation it describes.
+    std::fs::remove_file(object_dir.join("secret.txt")).unwrap();
+    std::fs::write(object_dir.join("secret.txt"), b"host file\n").unwrap();
+    write_tree_object_integrity(&object_dir).unwrap();
+    let fingerprint_path = local_source_fingerprint_path(&object_dir).unwrap();
+    let stored = std::fs::read_to_string(&fingerprint_path).unwrap();
+    let digest = stored.trim().rsplit('-').next().unwrap();
+    std::fs::write(&fingerprint_path, format!("sha256-{digest}\n")).unwrap();
+
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+    assert!(
+        object_dir
+            .join("secret.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the copy is made again with the link kept"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_entry_swapped_for_a_link_while_it_is_copied_brings_nothing_from_outside_the_folder() {
+    use crate::v2::local_source::walk_hook::{self, Event};
+
+    for swapped in ["sub", "file.js"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store"));
+        let source = local_source_with_package(dir.path());
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("sub/a.js"), b"inside\n").unwrap();
+        std::fs::write(source.join("file.js"), b"inside\n").unwrap();
+        std::fs::create_dir_all(source.join("node_modules")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.js"), b"outside secret\n").unwrap();
+        std::fs::write(outside.join("file.js"), b"outside secret\n").unwrap();
+
+        // Move the entry away and link the outside in its place once the walk
+        // knows its kind, then put it back once the walk is past it.
+        let entry = source.join(swapped);
+        let parked = source.join("node_modules").join(swapped);
+        let target = if swapped == "sub" {
+            outside.clone()
+        } else {
+            outside.join("file.js")
+        };
+        let mut swapped_out = false;
+        let _hook = walk_hook::set(move |event, path| {
+            if path != entry {
+                return;
+            }
+            match event {
+                Event::BeforeOpening if !swapped_out => {
+                    std::fs::rename(&entry, &parked).unwrap();
+                    std::os::unix::fs::symlink(&target, &entry).unwrap();
+                    swapped_out = true;
+                }
+                Event::AfterCopying if swapped_out => {
+                    std::fs::remove_file(&entry).unwrap();
+                    std::fs::rename(&parked, &entry).unwrap();
+                }
+                _ => {}
+            }
+        });
+
+        let sri = synthetic_sri(format!("an_entry_swapped_for_a_link {swapped}").as_bytes());
+        if let Ok(object_dir) = store.populate_object_from_local_source(&source, &sri) {
+            let mut pending = vec![object_dir];
+            while let Some(path) = pending.pop() {
+                let metadata = path.symlink_metadata().unwrap();
+                if metadata.is_dir() {
+                    pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                } else if metadata.is_file() {
+                    assert_ne!(
+                        std::fs::read(&path).unwrap(),
+                        b"outside secret\n",
+                        "{swapped}: {} holds a file from outside the folder",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn swapping_a_staged_link_entry_into_place_replaces_the_old_one_and_leaves_nothing_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let staged = dir.path().join("staged");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("index.js"), b"old").unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("index.js"), b"new").unwrap();
+
+    swap_into_place(&staged, &target).unwrap();
+
+    assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"new");
+    assert!(!staged.exists());
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "the old entry doesn't linger beside the new one"
+    );
+}
+
+#[test]
+fn a_failed_swap_puts_the_old_link_entry_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("index.js"), b"old").unwrap();
+
+    assert!(swap_into_place(&dir.path().join("missing-stage"), &target).is_err());
+    assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"old");
 }
