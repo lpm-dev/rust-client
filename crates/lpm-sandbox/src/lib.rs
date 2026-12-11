@@ -160,11 +160,11 @@ mod mount_aliases;
 #[cfg(any(target_os = "linux", all(test, not(target_os = "windows"))))]
 mod posture_decision;
 
+mod project_reads;
 // Shared secret-file path catalog consumed by the Seatbelt
 // (macOS) deny renderer, Linux bind-mount overlay enumerator, and
 // Windows AppContainer DACL-deny enumerator. Single source of truth
 // makes drift a type-system error.
-mod project_reads;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
@@ -264,6 +264,7 @@ mod report_stream_tests {
     }
 }
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
+pub use project_reads::project_reads;
 
 /// Inputs the sandbox backend needs to render its containment profile
 /// for a single post-install script invocation.
@@ -348,6 +349,11 @@ pub struct SandboxSpec {
     /// reading in full ([`read_project_full`](Self::read_project_full)) is
     /// read in full wherever it sits.
     pub workspace_read_dirs: Vec<WorkspaceReadDir>,
+    /// Folders outside the project that scripts read as source code, such
+    /// as the workspace members a published package depends on. Each is
+    /// readable, and the secret files the project's own are refused by are
+    /// refused in each, whether or not the project is fully readable.
+    pub source_read_dirs: Vec<PathBuf>,
     /// Unix-domain sockets outside the script's own writable directories
     /// that it may connect to, such as the SSH agent's when an approved
     /// `passEnv` hands the script `SSH_AUTH_SOCK`. On macOS, with the network
@@ -1483,27 +1489,37 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             });
         }
     }
+    let absolute_without_traversal = |path: &Path| {
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+    };
     let workspace_paths = spec
         .workspace_read_dirs
         .iter()
         .flat_map(|folder| std::iter::once(&folder.dir).chain(&folder.excluded));
-    for path in spec
+    if !spec
         .dependency_read_dirs
         .iter()
         .chain(&spec.dependency_links)
         .chain(workspace_paths)
+        .all(|path| absolute_without_traversal(path))
     {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Err(SandboxError::InvalidSpec {
-                reason:
-                    "dependency read directories and links must be absolute without parent traversal"
-                        .into(),
-            });
-        }
+        return Err(SandboxError::InvalidSpec {
+            reason:
+                "dependency read directories and links must be absolute without parent traversal"
+                    .into(),
+        });
+    }
+    if !spec
+        .source_read_dirs
+        .iter()
+        .all(|path| absolute_without_traversal(path))
+    {
+        return Err(SandboxError::InvalidSpec {
+            reason: "source read directories must be absolute without parent traversal".into(),
+        });
     }
     config::validate_builtin_write_dirs(spec)?;
     for path in &spec.secret_read_allow {
@@ -1624,6 +1640,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1877,6 +1894,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: vec![],
         };
@@ -1902,6 +1920,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: vec![],
         };
@@ -1926,6 +1945,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -2016,6 +2036,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -2082,6 +2103,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: vec![extra_a.clone(), extra_b.clone()],
         };
@@ -2285,6 +2307,18 @@ mod tests {
             reason.contains("TMPDIR") || reason.contains("TMP") || reason.contains("TEMP"),
             "reason must hint at the TMPDIR / TMP / TEMP env var: {reason}"
         );
+    }
+
+    #[test]
+    fn validate_spec_rejects_a_relative_or_traversing_source_folder() {
+        for path in ["relative/shared", "/home/u/ws/../elsewhere"] {
+            let mut spec = sample_spec();
+            spec.source_read_dirs = vec![PathBuf::from(path)];
+            assert!(
+                matches!(validate_spec(&spec), Err(SandboxError::InvalidSpec { .. })),
+                "{path}"
+            );
+        }
     }
 
     #[test]

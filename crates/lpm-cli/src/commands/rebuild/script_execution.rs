@@ -263,9 +263,14 @@ impl PreparedPackageScripts {
             tmpdir: tmpdir.to_path_buf(),
             read_project_full,
             secret_read_allow: extra_secret_read_allow.to_vec(),
-            dependency_read_dirs: tools.sandbox_read_dirs(),
+            dependency_read_dirs: if sandbox_options.build_cache_isolation {
+                tools.isolated_build_read_dirs()
+            } else {
+                tools.sandbox_read_dirs()
+            },
             dependency_links: tools.dependency_links.clone(),
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
@@ -649,7 +654,7 @@ pub(super) fn spawn_lifecycle_child(
     sandbox_options: &lpm_sandbox::SandboxOptions,
     extra_write_dirs: &[PathBuf],
     extra_secret_read_allow: &[PathBuf],
-    dependency_read_dirs: &[PathBuf],
+    reads: &PublishReads,
     store_root: &Path,
     home_dir: &Path,
     tmpdir: &Path,
@@ -678,9 +683,10 @@ pub(super) fn spawn_lifecycle_child(
         tmpdir: tmpdir.to_path_buf(),
         read_project_full,
         secret_read_allow: extra_secret_read_allow.to_vec(),
-        dependency_read_dirs: dependency_read_dirs.to_vec(),
+        dependency_read_dirs: reads.dependency_dirs.clone(),
         dependency_links: Vec::new(),
         workspace_read_dirs: Vec::new(),
+        source_read_dirs: reads.source_dirs.clone(),
         // Only the publish lifecycle spawns here, with the network denied,
         // where no socket is reachable.
         unix_socket_connect_allow: Vec::new(),
@@ -833,6 +839,15 @@ fn spawn_sanitized_output_readers(child: &mut Child, stdout_to_stderr: bool) -> 
     }
 }
 
+/// What a publish script reads besides its project.
+#[derive(Debug, Default)]
+pub(in crate::commands) struct PublishReads {
+    /// Installed dependency directories and the workspace root's metadata.
+    pub(in crate::commands) dependency_dirs: Vec<PathBuf>,
+    /// Workspace members the project depends on, read as source.
+    pub(in crate::commands) source_dirs: Vec<PathBuf>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::commands) fn execute_publish_lifecycle_script(
     cmd: &str,
@@ -841,6 +856,7 @@ pub(in crate::commands) fn execute_publish_lifecycle_script(
     project_dir: &Path,
     retained_directory: &cap_std::fs::Dir,
     envs: &[(OsString, OsString)],
+    reads: &PublishReads,
     store_root: &Path,
     home_dir: &Path,
     tmpdir: &Path,
@@ -870,7 +886,7 @@ pub(in crate::commands) fn execute_publish_lifecycle_script(
         &sandbox_options,
         &[],
         &[],
-        &[],
+        reads,
         store_root,
         home_dir,
         tmpdir,
@@ -1278,12 +1294,20 @@ pub(super) fn find_env_case_insensitive<'a>(
 /// The `PATH` a script of the project itself runs with: the project's
 /// `node_modules/.bin`, then the caller's entries, or the system
 /// directories when the caller has none.
+/// A publish script's `PATH`: the project's `node_modules/.bin`, then the
+/// workspace root's for a member, then the caller's.
 pub(in crate::commands) fn build_lifecycle_path(
     project_dir: &Path,
+    workspace_root: Option<&Path>,
     parent_path: Option<&OsStr>,
 ) -> OsString {
+    let separator = if cfg!(windows) { ";" } else { ":" };
     let mut path = project_bin_dir(project_dir).into_os_string();
-    path.push(if cfg!(windows) { ";" } else { ":" });
+    path.push(separator);
+    if let Some(root) = workspace_root {
+        path.push(project_bin_dir(root));
+        path.push(separator);
+    }
     path.push(inherited_path(parent_path));
     path
 }

@@ -3883,6 +3883,7 @@ fn build_lifecycle_path_uses_semicolon_and_system32_on_windows() {
     // With an inherited parent PATH.
     let with_parent = build_lifecycle_path(
         &project,
+        None,
         Some(std::ffi::OsStr::new(
             r"C:\OtherTool\bin;C:\Windows\System32",
         )),
@@ -3899,7 +3900,9 @@ fn build_lifecycle_path_uses_semicolon_and_system32_on_windows() {
     );
 
     // Without an inherited parent PATH (fallback path).
-    let fallback = build_lifecycle_path(&project, None).into_string().unwrap();
+    let fallback = build_lifecycle_path(&project, None, None)
+        .into_string()
+        .unwrap();
     assert!(
         fallback.starts_with(r"C:\proj\node_modules\.bin;"),
         "fallback PATH must still lead with node_modules\\.bin: {fallback}"
@@ -3920,6 +3923,7 @@ fn build_lifecycle_path_uses_colon_and_usr_bin_on_unix() {
     let project = std::path::PathBuf::from("/proj");
     let with_parent = build_lifecycle_path(
         &project,
+        None,
         Some(std::ffi::OsStr::new("/opt/tool/bin:/usr/local/bin")),
     )
     .into_string()
@@ -3929,10 +3933,28 @@ fn build_lifecycle_path_uses_colon_and_usr_bin_on_unix() {
         "node_modules/.bin must lead with `:` separator: {with_parent}"
     );
 
-    let fallback = build_lifecycle_path(&project, None).into_string().unwrap();
+    let fallback = build_lifecycle_path(&project, None, None)
+        .into_string()
+        .unwrap();
     assert!(
         fallback.starts_with("/proj/node_modules/.bin:/usr/bin:/bin"),
         "fallback must keep the historical POSIX shape: {fallback}"
+    );
+}
+
+/// A workspace member's scripts find the root's tools after their own, as
+/// npm and pnpm put the root's `node_modules/.bin` on a member's `PATH`.
+#[cfg(unix)]
+#[test]
+fn a_workspace_members_lifecycle_path_has_the_roots_tools_after_its_own() {
+    let path = build_lifecycle_path(
+        std::path::Path::new("/ws/packages/lib"),
+        Some(std::path::Path::new("/ws")),
+        Some(std::ffi::OsStr::new("/usr/bin")),
+    );
+    assert_eq!(
+        path,
+        "/ws/packages/lib/node_modules/.bin:/ws/node_modules/.bin:/usr/bin"
     );
 }
 
@@ -3994,6 +4016,7 @@ fn publish_lifecycle_rejects_replaced_directory_before_sandbox_configuration() {
         &member,
         &retained,
         &[("INIT_CWD".into(), member.as_os_str().to_owned())],
+        &super::script_execution::PublishReads::default(),
         &runtime,
         &runtime,
         &runtime,

@@ -75,7 +75,7 @@ use self::sandbox_env::build_sanitized_env;
 pub(crate) use self::script_execution::NPM_CONFIG_NODE_GYP;
 use self::script_execution::PreparedPackageScripts;
 pub(in crate::commands) use self::script_execution::{
-    build_lifecycle_path as publish_lifecycle_path, execute_publish_lifecycle_script,
+    PublishReads, build_lifecycle_path as publish_lifecycle_path, execute_publish_lifecycle_script,
     xcrun_cache_variable,
 };
 #[cfg(test)]
@@ -1153,6 +1153,7 @@ async fn run_under_store_lock(
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: extra_write_dirs.clone(),
         };
@@ -1197,6 +1198,7 @@ async fn run_under_store_lock(
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         };

@@ -120,16 +120,12 @@ pub(crate) fn describe_rules_with_isolation(
         rules.push((PathBuf::from(p), RuleAccess::Read));
     }
 
-    if build_cache_isolation {
-        // Virtual-store packages live below
-        // `store/v{2,3}/links/<key>/node_modules/`. Grant the owning
-        // `node_modules` directory so the package can read its sibling
-        // dependencies without exposing the rest of the global store.
-        rules.push((package_dependency_root(spec), RuleAccess::Read));
-    } else {
-        // The normal sandbox may read the project tree. The live package
-        // directory receives its own rule below because virtual-store
-        // package bytes can resolve outside the project through symlinks.
+    // Under build-cache isolation a script reads only its package and the
+    // dependency directories its caller names. Otherwise it may also read
+    // the project's dependencies and metadata. The live package directory
+    // receives its own rule below because virtual-store package bytes can
+    // resolve outside the project through symlinks.
+    if !build_cache_isolation {
         rules.extend(
             crate::project_reads::allowed_project_reads(spec)
                 .into_iter()
@@ -139,6 +135,7 @@ pub(crate) fn describe_rules_with_isolation(
     rules.extend(
         spec.dependency_read_dirs
             .iter()
+            .chain(&spec.source_read_dirs)
             .cloned()
             .map(|path| (path, RuleAccess::Read)),
     );
@@ -206,17 +203,6 @@ pub(crate) fn describe_rules_with_isolation(
     rules
 }
 
-fn package_dependency_root(spec: &SandboxSpec) -> PathBuf {
-    let mut root = spec.package_dir.as_path();
-    while let Some(parent) = root.parent() {
-        if root.file_name().is_some_and(|name| name == "node_modules") {
-            return root.to_path_buf();
-        }
-        root = parent;
-    }
-    spec.package_dir.clone()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +222,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -586,6 +573,19 @@ mod tests {
         // trailing-order-dependent layers can rely on the invariant.
         let last = rules.last().unwrap();
         assert_eq!(last.0.as_os_str(), "/home/u/.cache/ms-playwright");
+    }
+
+    #[test]
+    fn a_source_folder_is_readable_with_and_without_build_cache_isolation() {
+        let mut s = spec();
+        s.source_read_dirs = vec![PathBuf::from("/home/u/ws/packages/shared")];
+        for isolation in [false, true] {
+            let rules = describe_rules_with_isolation(&s, isolation);
+            assert!(
+                contains_rule(&rules, "/home/u/ws/packages/shared", RuleAccess::Read),
+                "isolation {isolation}: {rules:?}"
+            );
+        }
     }
 
     #[test]

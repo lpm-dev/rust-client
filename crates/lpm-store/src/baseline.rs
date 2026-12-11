@@ -510,6 +510,17 @@ impl V2BaselineIndex {
         self.by_graph_digest.values().map(Arc::as_ref)
     }
 
+    /// Every package directory a [`Self::for_project`] index reached, once
+    /// each. Unlike [`Self::materializations`], which keeps one entry per
+    /// graph digest, it lists both a v2 and a v3 entry that share one.
+    pub fn materialized_package_dirs(&self) -> impl Iterator<Item = &Path> {
+        let mut seen = HashSet::with_capacity(self.graph_digest_by_package_dir.len());
+        self.graph_digest_by_package_dir
+            .values()
+            .map(|(_, baseline)| baseline.package_dir.as_path())
+            .filter(move |package_dir| seen.insert(*package_dir))
+    }
+
     /// O(1) lookup. `None` means no v2 link entry covers the
     /// `(name, version)` pair — caller should fall back to v1.
     pub fn lookup(&self, name: &str, version: &str) -> Option<&InstalledPackageBaseline> {
@@ -2005,5 +2016,156 @@ mod tests {
             find_v2_baseline_for_package_dir(&outside, &lpm_root).is_none(),
             "outside-store directory must not resolve a virtual-store baseline"
         );
+    }
+
+    /// A link entry for `name@1.0.0` in `store`, whose folder name ends in
+    /// `short` and whose graph digest is `digest`, depending on the entries
+    /// named in `deps` (name, folder suffix, digest).
+    #[cfg(unix)]
+    fn write_link_entry(
+        store: &V2Store,
+        name: &str,
+        short: &str,
+        digest: &str,
+        deps: &[(&str, &str)],
+    ) -> PathBuf {
+        use crate::v2::link_meta::{LinkMeta, LinkMetaDep, LinkMetaPlatform};
+
+        let graph_key = format!("{name}@1.0.0+{short}");
+        let entry = store.paths().links_root().join(&graph_key);
+        let sri = synthetic_sri(graph_key.as_bytes());
+        let object_dir = write_object(store, &sri, &[("package.json", b"{}")]);
+        std::fs::create_dir_all(entry.join("node_modules").join(name)).unwrap();
+        LinkMeta {
+            schema: 1,
+            graph_key,
+            graph_key_digest_hex: digest.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            source_sri: sri,
+            object_path: object_dir
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            deps: deps
+                .iter()
+                .map(|(dep, dep_digest)| LinkMetaDep {
+                    local: (*dep).into(),
+                    target_graph_key: (*dep_digest).into(),
+                    target_name: (*dep).into(),
+                    target_version: "1.0.0".into(),
+                })
+                .collect(),
+            platform: std::sync::Arc::new(LinkMetaPlatform {
+                os: "darwin".into(),
+                cpu: "arm64".into(),
+                libc: None,
+            }),
+            created_at: lpm_common::Timestamp::now(),
+            last_referenced_at: lpm_common::Timestamp::now(),
+        }
+        .write_to(&entry)
+        .unwrap();
+        entry
+    }
+
+    /// Each package directory a project reaches, from a v2 and a v3 entry
+    /// that share a graph digest alike, and from an entry reached only
+    /// through another's dependency edge.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_index_lists_every_package_directory_it_reaches_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let v2 = crate::v2::Store::from_lpm_root_for_version(&lpm_root, crate::StoreVersion::V2);
+        let v3 = crate::v2::Store::from_lpm_root_for_version(&lpm_root, crate::StoreVersion::V3);
+        let shared_digest = "1111111111111111".repeat(4);
+        let transitive_digest = "3333333333333333".repeat(4);
+        let transitive = write_link_entry(
+            &v2,
+            "transitive",
+            "3333333333333333",
+            &transitive_digest,
+            &[],
+        );
+        let in_v2 = write_link_entry(
+            &v2,
+            "in-v2",
+            "1111111111111111",
+            &shared_digest,
+            &[("transitive", &transitive_digest)],
+        );
+        let in_v3 = write_link_entry(&v3, "in-v3", "1111111111111111", &shared_digest, &[]);
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        for (entry, name) in [(&in_v2, "in-v2"), (&in_v3, "in-v3")] {
+            std::os::unix::fs::symlink(
+                entry.join("node_modules").join(name),
+                project.join("node_modules").join(name),
+            )
+            .unwrap();
+        }
+
+        let index = V2BaselineIndex::for_project(&project, &lpm_root);
+        let mut reached: Vec<_> = index.materialized_package_dirs().collect();
+        reached.sort_unstable();
+        let mut expected = vec![
+            in_v2.join("node_modules/in-v2"),
+            in_v3.join("node_modules/in-v3"),
+            transitive.join("node_modules/transitive"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(reached, expected);
+        assert_eq!(
+            index.materializations().count(),
+            2,
+            "lookups keep one entry per graph digest"
+        );
+    }
+
+    /// A linked folder's store entry leads to the user's own folder, not to
+    /// stored content, so the walk lists no package directory for it,
+    /// whether the project links it or reaches it through a dependency.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_index_never_lists_a_linked_folders_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let v2 = crate::v2::Store::from_lpm_root_for_version(&lpm_root, crate::StoreVersion::V2);
+        let member_digest = "5555555555555555".repeat(4);
+        let member = write_link_entry(&v2, "member", "5555555555555555", &member_digest, &[]);
+        let folder = dir.path().join("workspace").join("member");
+        std::fs::create_dir_all(&folder).unwrap();
+        let member_package_dir = member.join("node_modules").join("member");
+        std::fs::remove_dir_all(&member_package_dir).unwrap();
+        std::os::unix::fs::symlink(&folder, &member_package_dir).unwrap();
+        let sidecar = crate::v2::link_meta::LinkMeta::read_from(&member)
+            .unwrap()
+            .for_linked_directory();
+        sidecar.write_to(&member).unwrap();
+        let dependent_digest = "6666666666666666".repeat(4);
+        let dependent = write_link_entry(
+            &v2,
+            "dependent",
+            "6666666666666666",
+            &dependent_digest,
+            &[("member", &member_digest)],
+        );
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        for (entry, name) in [(&dependent, "dependent"), (&member, "member")] {
+            std::os::unix::fs::symlink(
+                entry.join("node_modules").join(name),
+                project.join("node_modules").join(name),
+            )
+            .unwrap();
+        }
+
+        let index = V2BaselineIndex::for_project(&project, &lpm_root);
+        let reached: Vec<_> = index.materialized_package_dirs().collect();
+        assert_eq!(reached, vec![dependent.join("node_modules/dependent")]);
     }
 }

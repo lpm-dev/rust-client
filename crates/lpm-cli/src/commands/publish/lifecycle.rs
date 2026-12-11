@@ -1,8 +1,11 @@
 use crate::commands::publish_common::{self, DirectoryIdentity};
+use crate::commands::rebuild::PublishReads;
 use crate::install_ui;
 use lpm_common::LpmError;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const BEFORE_PACK_PHASES: &[&str] = &["prepublishOnly", "prepack", "prepare"];
@@ -18,6 +21,65 @@ pub(crate) struct PublishLifecycle {
     before_pack: Vec<PublishLifecycleScript>,
     after_pack: Vec<PublishLifecycleScript>,
     after_publish: Vec<PublishLifecycleScript>,
+    /// What the project's scripts read besides the project, found once for
+    /// the run's first script.
+    reads: OnceLock<ProjectReads>,
+    read_cache: Arc<PublishReadCache>,
+}
+
+/// What a project's publish scripts read besides the project, and the
+/// workspace root whose tools join their `PATH`.
+#[derive(Debug)]
+struct ProjectReads {
+    sandbox: PublishReads,
+    workspace_root: Option<PathBuf>,
+}
+
+/// The workspaces and installed packages publish scripts read, found once
+/// per command and shared by every package it runs scripts for, so a
+/// release of many members reads each workspace and each project's store
+/// entries once.
+#[derive(Debug, Default)]
+pub(crate) struct PublishReadCache {
+    workspaces: Mutex<HashMap<PathBuf, Arc<lpm_workspace::Workspace>>>,
+    installed: Mutex<HashMap<PathBuf, Arc<[PathBuf]>>>,
+}
+
+impl PublishReadCache {
+    /// The workspace rooted at `root`, from `discover` the first time.
+    fn workspace(
+        &self,
+        root: &Path,
+        discover: impl FnOnce() -> Result<Option<lpm_workspace::Workspace>, LpmError>,
+    ) -> Result<Option<Arc<lpm_workspace::Workspace>>, LpmError> {
+        let mut workspaces = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(workspace) = workspaces.get(root) {
+            return Ok(Some(Arc::clone(workspace)));
+        }
+        let Some(workspace) = discover()? else {
+            return Ok(None);
+        };
+        let workspace = Arc::new(workspace);
+        workspaces.insert(root.to_path_buf(), Arc::clone(&workspace));
+        Ok(Some(workspace))
+    }
+
+    /// What `project`'s `node_modules` reaches in LPM's store, from `walk`
+    /// the first time.
+    fn installed(&self, project: &Path, walk: impl FnOnce() -> Vec<PathBuf>) -> Arc<[PathBuf]> {
+        let mut installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            installed
+                .entry(project.to_path_buf())
+                .or_insert_with(|| walk().into()),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -106,15 +168,24 @@ impl PublishLifecycle {
             return Ok(None);
         }
         let directory = publish_common::open_tarball_source_root(project_dir)?;
-        Self::load_from_directory(project_dir, &directory, yes, json_output, command)
+        Self::load_from_directory(
+            project_dir,
+            &directory,
+            yes,
+            json_output,
+            command,
+            Arc::default(),
+        )
     }
 
+    /// `read_cache` is shared by every member the release runs scripts for.
     pub(crate) fn load_for_release(
         project_dir: &Path,
         directory: &cap_std::fs::Dir,
         yes: bool,
         ignore_scripts: bool,
         json_output: bool,
+        read_cache: &Arc<PublishReadCache>,
     ) -> Result<Option<Self>, LpmError> {
         if ignore_scripts {
             return Ok(None);
@@ -125,6 +196,7 @@ impl PublishLifecycle {
             yes,
             json_output,
             LifecycleCommand::Release,
+            Arc::clone(read_cache),
         )
     }
 
@@ -134,6 +206,7 @@ impl PublishLifecycle {
         yes: bool,
         json_output: bool,
         command: LifecycleCommand,
+        read_cache: Arc<PublishReadCache>,
     ) -> Result<Option<Self>, LpmError> {
         let content = read_lifecycle_manifest_text(project_dir, directory)?;
         let package: lpm_workspace::PackageJson =
@@ -158,6 +231,8 @@ impl PublishLifecycle {
             before_pack,
             after_pack,
             after_publish,
+            reads: OnceLock::new(),
+            read_cache,
         }))
     }
 
@@ -244,7 +319,19 @@ impl PublishLifecycle {
         std::fs::create_dir(&store_root).map_err(LpmError::Io)?;
         #[cfg(target_os = "macos")]
         lpm_common::platform::macos_seed_xcrun_cache(runtime.path());
-        let envs = self.envs_for(project_dir, runtime.path(), script);
+        let reads = match self.reads.get() {
+            Some(reads) => reads,
+            None => {
+                let reads = project_reads(project_dir, &directory, &self.read_cache)?;
+                self.reads.get_or_init(|| reads)
+            }
+        };
+        let envs = self.envs_for(
+            project_dir,
+            reads.workspace_root.as_deref(),
+            runtime.path(),
+            script,
+        );
         crate::commands::rebuild::execute_publish_lifecycle_script(
             &script.command,
             &self.package_name,
@@ -252,6 +339,7 @@ impl PublishLifecycle {
             project_dir,
             &directory,
             &envs,
+            &reads.sandbox,
             &store_root,
             runtime.path(),
             runtime.path(),
@@ -278,6 +366,7 @@ impl PublishLifecycle {
     fn envs_for(
         &self,
         project_dir: &Path,
+        workspace_root: Option<&Path>,
         runtime_dir: &Path,
         script: &PublishLifecycleScript,
     ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -287,6 +376,7 @@ impl PublishLifecycle {
             "PATH".into(),
             crate::commands::rebuild::publish_lifecycle_path(
                 project_dir,
+                workspace_root,
                 inherited_path.as_deref(),
             ),
         ));
@@ -311,6 +401,213 @@ impl PublishLifecycle {
         }
         envs
     }
+}
+
+/// What a project's publish scripts read besides the project:
+/// - the store entries its `node_modules` reaches;
+/// - for a workspace member, also the root's manifest, lockfiles,
+///   configuration and `node_modules` (only where they stay inside the
+///   workspace) and the store entries that reaches;
+/// - the members the project depends on, read as source with their secret
+///   files refused, with their own store entries.
+///
+/// A dependency copied into the project, as the hoisted layout does, is
+/// already readable as part of it.
+fn project_reads(
+    project_dir: &Path,
+    directory: &cap_std::fs::Dir,
+    cache: &PublishReadCache,
+) -> Result<ProjectReads, LpmError> {
+    let workspace_error =
+        |error: lpm_workspace::WorkspaceError| LpmError::Workspace(error.to_string());
+    let project = std::fs::canonicalize(project_dir).map_err(LpmError::Io)?;
+    let workspace =
+        match lpm_workspace::find_workspace_root_from_open_project(project_dir, directory)
+            .map_err(workspace_error)?
+        {
+            Some(root) if !lpm_workspace::is_same_directory(root.path(), project_dir) => {
+                let key = std::fs::canonicalize(root.path()).map_err(LpmError::Io)?;
+                cache.workspace(&key, || {
+                    lpm_workspace::discover_workspace_from_open_root(
+                        root.path(),
+                        root.directory(),
+                        project_dir,
+                    )
+                    .map_err(workspace_error)
+                })?
+            }
+            _ => None,
+        };
+    let mut dependency_dirs = BTreeSet::new();
+    let mut source_dirs = BTreeSet::new();
+    let mut projects = vec![project.clone()];
+    let mut workspace_root = None;
+    if let Some(workspace) = &workspace {
+        let root = std::fs::canonicalize(&workspace.root).map_err(LpmError::Io)?;
+        dependency_dirs.extend(
+            lpm_sandbox::project_reads(&workspace.root)
+                .into_iter()
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .filter(|path| path.starts_with(&root)),
+        );
+        let linked = linked_members(&project, &root, workspace);
+        source_dirs.extend(linked.folders);
+        projects.extend(linked.members);
+        if dependency_dirs.contains(&root.join("node_modules")) {
+            workspace_root = Some(workspace.root.clone());
+        }
+        projects.push(root);
+    }
+    // Windows publish scripts read no store entries: the walk below hasn't
+    // been run against a Windows store, whose links are junctions.
+    if !cfg!(windows) {
+        let lpm_root = lpm_common::LpmRoot::from_env()?;
+        for project in &projects {
+            let entries = cache.installed(project, || installed_entries(project, &lpm_root));
+            dependency_dirs.extend(entries.iter().cloned());
+        }
+    }
+    Ok(ProjectReads {
+        sandbox: PublishReads {
+            dependency_dirs: dependency_dirs.into_iter().collect(),
+            source_dirs: source_dirs.into_iter().collect(),
+        },
+        workspace_root,
+    })
+}
+
+/// The `node_modules` of each link entry `project`'s `node_modules` reaches
+/// in LPM's store, directly or through other entries: it holds the package
+/// and the links to its own dependencies.
+fn installed_entries(project: &Path, lpm_root: &lpm_common::LpmRoot) -> Vec<PathBuf> {
+    let index = lpm_store::V2BaselineIndex::for_project(project, lpm_root);
+    let entries: BTreeSet<PathBuf> = index
+        .materialized_package_dirs()
+        .filter_map(|package_dir| {
+            package_dir
+                .ancestors()
+                .find(|ancestor| {
+                    ancestor
+                        .file_name()
+                        .is_some_and(|name| name == "node_modules")
+                })
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    entries.into_iter().collect()
+}
+
+/// The workspace members a project depends on, directly or through other
+/// members.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LinkedMembers {
+    /// Each member's root, whose `node_modules` holds its own dependencies.
+    members: Vec<PathBuf>,
+    /// Where the dependents' slots hold those members: a member's root or a
+    /// folder inside it such as its `publishConfig.directory` when linked,
+    /// or the member's copy in LPM's store. Each is read as source, its
+    /// secret files refused, since a copy carries them too.
+    folders: Vec<PathBuf>,
+}
+
+/// Each dependency `project` and the members it reaches declare resolves as
+/// Node resolves it: the first `node_modules/<name>` from the dependent up to
+/// the workspace root. That slot holds a member when it links into the
+/// member's folder, or when the package there carries the member's name, as
+/// a copy in LPM's store does. All paths are canonical.
+fn linked_members(
+    project: &Path,
+    root: &Path,
+    workspace: &lpm_workspace::Workspace,
+) -> LinkedMembers {
+    let members: Vec<(PathBuf, &lpm_workspace::PackageJson)> = workspace
+        .members
+        .iter()
+        .filter_map(|member| Some((std::fs::canonicalize(&member.path).ok()?, &member.package)))
+        .collect();
+    let mut linked = LinkedMembers::default();
+    let mut visited = HashSet::from([project.to_path_buf()]);
+    let mut pending = vec![project.to_path_buf()];
+    let mut folders = BTreeSet::new();
+    while let Some(dependent) = pending.pop() {
+        let Some((_, manifest)) = members.iter().find(|(path, _)| *path == dependent) else {
+            continue;
+        };
+        let names = manifest
+            .dependencies
+            .keys()
+            .chain(manifest.dev_dependencies.keys())
+            .chain(manifest.optional_dependencies.keys())
+            .chain(manifest.peer_dependencies.keys());
+        for name in names {
+            let Some(installed) = installed_package(&dependent, root, name) else {
+                continue;
+            };
+            if installed.starts_with(project) {
+                continue;
+            }
+            let member = members
+                .iter()
+                .filter(|(path, _)| installed.starts_with(path))
+                .max_by_key(|(path, _)| path.as_os_str().len())
+                .or_else(|| {
+                    let installed_name = package_name_at(&installed)?;
+                    members
+                        .iter()
+                        .find(|(_, package)| package.name.as_deref() == Some(&installed_name))
+                });
+            let Some((member, _)) = member else {
+                continue;
+            };
+            if *member == project {
+                continue;
+            }
+            folders.insert(installed);
+            if visited.insert(member.clone()) {
+                linked.members.push(member.clone());
+                pending.push(member.clone());
+            }
+        }
+    }
+    linked.folders = folders.into_iter().collect();
+    linked
+}
+
+/// The canonical folder of the first `node_modules/<name>` from `dependent`
+/// up to `root`, whether a link, a junction or a real folder; `None` when
+/// nothing is there or `name` isn't a package name.
+fn installed_package(dependent: &Path, root: &Path, name: &str) -> Option<PathBuf> {
+    let name_path = Path::new(name);
+    let segments = name_path.components().count();
+    if !(1..=2).contains(&segments)
+        || !name_path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    dependent
+        .ancestors()
+        .take_while(|directory| directory.starts_with(root))
+        .map(|directory| directory.join("node_modules").join(name))
+        .find(|slot| std::fs::symlink_metadata(slot).is_ok())
+        .and_then(|slot| std::fs::canonicalize(slot).ok())
+}
+
+/// The `name` in the `package.json` at `package_dir`.
+fn package_name_at(package_dir: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Name {
+        name: Option<String>,
+    }
+    let manifest = lpm_common::read_text_file_capped_nofollow(
+        &package_dir.join("package.json"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    serde_json::from_str::<Name>(lpm_common::strip_utf8_bom_str(&manifest))
+        .ok()?
+        .name
 }
 
 fn require_consent(
@@ -543,11 +840,17 @@ mod xcrun_cache_tests {
             true,
             true,
             LifecycleCommand::Release,
+            std::sync::Arc::default(),
         )
         .unwrap()
         .expect("a prepack script");
         let runtime = tempfile::tempdir().unwrap();
-        let envs = lifecycle.envs_for(project.path(), runtime.path(), &lifecycle.before_pack[0]);
+        let envs = lifecycle.envs_for(
+            project.path(),
+            None,
+            runtime.path(),
+            &lifecycle.before_pack[0],
+        );
         let caches: Vec<&std::ffi::OsStr> = envs
             .iter()
             .filter(|(name, _)| name == "xcrun_db")
@@ -580,11 +883,17 @@ mod xcrun_cache_tests {
             true,
             true,
             LifecycleCommand::Release,
+            std::sync::Arc::default(),
         )
         .unwrap()
         .expect("a prepack script");
         let runtime = tempfile::tempdir().unwrap();
-        let envs = lifecycle.envs_for(project.path(), runtime.path(), &lifecycle.before_pack[0]);
+        let envs = lifecycle.envs_for(
+            project.path(),
+            None,
+            runtime.path(),
+            &lifecycle.before_pack[0],
+        );
         assert!(
             !envs
                 .iter()
@@ -604,5 +913,43 @@ mod retry_tests {
             None,
             "the version may already be published"
         );
+    }
+}
+
+#[cfg(test)]
+mod read_cache_tests {
+    use super::PublishReadCache;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// A release runs scripts for many members of one workspace: each
+    /// project's store entries are walked, and the workspace discovered,
+    /// once for all of them.
+    #[test]
+    fn the_read_cache_walks_each_project_and_discovers_each_workspace_once() {
+        let cache = PublishReadCache::default();
+        let project = Path::new("/workspace/packages/lib");
+        let first = cache.installed(project, || {
+            vec![PathBuf::from("/store/links/a/node_modules")]
+        });
+        let again = cache.installed(project, || panic!("walked the same project twice"));
+        assert!(Arc::ptr_eq(&first, &again));
+
+        let root = Path::new("/workspace");
+        let first = cache
+            .workspace(root, || {
+                Ok(Some(lpm_workspace::Workspace {
+                    root: root.to_path_buf(),
+                    root_package: lpm_workspace::PackageJson::default(),
+                    members: Vec::new(),
+                }))
+            })
+            .unwrap()
+            .unwrap();
+        let again = cache
+            .workspace(root, || panic!("discovered the same workspace twice"))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
     }
 }

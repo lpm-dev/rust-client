@@ -612,17 +612,21 @@ impl AppContainerSandbox {
         for (index, path) in self.spec.extra_write_dirs.iter().enumerate() {
             crate::config::revalidate_effective_write_dir(path, index)?;
         }
-        let secret_read_denied_paths = if self.spec.read_project_full {
-            Vec::new()
-        } else {
-            crate::linux_secret_overlay::enumerate_project_secrets(
-                &self.spec.project_dir,
-                &self.spec.secret_read_allow,
-            )
-            .map_err(|error| SandboxError::InvalidSpec {
-                reason: format!("AppContainer secret-read policy preparation failed: {error}"),
-            })?
+        let secret_policy_error = |error| SandboxError::InvalidSpec {
+            reason: format!("AppContainer secret-read policy preparation failed: {error}"),
         };
+        let mut secret_read_denied_paths =
+            crate::linux_secret_overlay::enumerate_source_secrets(&self.spec.source_read_dirs)
+                .map_err(secret_policy_error)?;
+        if !self.spec.read_project_full {
+            secret_read_denied_paths.extend(
+                crate::linux_secret_overlay::enumerate_project_secrets(
+                    &self.spec.project_dir,
+                    &self.spec.secret_read_allow,
+                )
+                .map_err(secret_policy_error)?,
+            );
+        }
 
         let mut helper_cmd = Command::new(&self.helper_path);
 
@@ -909,10 +913,12 @@ fn stdio_for_argv(s: SandboxStdio) -> StdioMode {
 /// The writable directories in the project ([`writable_allow_set`]) are
 /// granted after these; DACLs are additive, so an overlap keeps write
 /// access. The dependency directories go to the helper in a file
-/// ([`PathLists`]), as there can be more than a command line holds.
+/// ([`PathLists`]), as there can be more than a command line holds; the
+/// source folders, a workspace member's few, go here with the project's.
 pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(2);
     out.extend(crate::project_reads::allowed_project_reads(spec));
+    out.extend(spec.source_read_dirs.iter().cloned());
     let nvm = spec.home_dir.join(".nvm").join("versions");
     out.push(nvm);
     out
@@ -1815,6 +1821,7 @@ mod tests {
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -2861,6 +2868,15 @@ mod tests {
                 .any(|p| p == &spec.home_dir.join(".nvm").join("versions")),
             "readable_allow_set must include ~/.nvm/versions for toolchain probes; got: {set:?}",
         );
+    }
+
+    #[test]
+    fn a_source_folder_is_readable() {
+        let mut spec = make_spec();
+        let source = spec.home_dir.join("ws").join("packages").join("shared");
+        spec.source_read_dirs = vec![source.clone()];
+        let set = readable_allow_set(&spec);
+        assert!(set.contains(&source), "{set:?}");
     }
 
     #[test]
