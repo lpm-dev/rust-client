@@ -270,6 +270,15 @@ pub(super) const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 24;
 /// to `DEFAULT_MAX_CONCURRENT_DOWNLOADS` AFTER emitting a stderr warning so
 /// users notice their override silently didn't apply. Unset → default,
 /// silently.
+/// How many of a target's fetch tasks may be alive at once: enough to keep
+/// every download slot busy while finished downloads wait to extract, without
+/// a task per package waiting in memory.
+fn authoritative_fetch_task_limit(download_concurrency: usize) -> usize {
+    download_concurrency
+        .saturating_mul(2)
+        .max(DEFAULT_V2_STREAMING_CONCURRENCY)
+}
+
 pub(super) fn max_concurrent_downloads() -> usize {
     let default_downloads = lpm_common::resources::default_max_concurrent_downloads(
         lpm_common::resources::effective_memory_limit_bytes(),
@@ -697,6 +706,8 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) store: PackageStore,
     pub(super) store_v2_handle: Option<Arc<lpm_store::v2::Store>>,
     pub(super) fetch_semaphore: Arc<Semaphore>,
+    /// How many downloads `fetch_semaphore` lets run at once.
+    pub(super) download_concurrency: usize,
     pub(super) fetch_extract_limiter: FetchExtractLimiter,
     pub(super) v2_streaming_lane: Arc<V2StreamingLane>,
     pub(super) fetch_coord: Arc<FetchCoordinator>,
@@ -931,6 +942,7 @@ pub(super) async fn run_online_fetch_phase(
         store,
         store_v2_handle,
         fetch_semaphore,
+        download_concurrency,
         fetch_extract_limiter,
         v2_streaming_lane,
         fetch_coord,
@@ -2554,9 +2566,12 @@ pub(super) async fn run_online_fetch_phase(
         // dispatches (pre-resolve) and real fetches (post-resolve) draw
         // from the same 24-permit pool.
         let semaphore = fetch_semaphore.clone();
-        let mut handles = Vec::new();
-
-        for p in to_download {
+        let task_limit = authoritative_fetch_task_limit(download_concurrency);
+        // Reserved streaming candidates lead `to_download`, so they all start
+        // in the first fill: no running task waits on a key that a task not
+        // yet started holds.
+        debug_assert!(v2_streaming_candidates.len() <= task_limit);
+        let fetch_tasks = to_download.into_iter().map(|p| {
             let pkg_key = install_pkg_key(&p);
             let reserved_key_guard = v2_streaming_candidates.remove(&pkg_key);
             let is_v2_streaming_candidate = reserved_key_guard.is_some()
@@ -2611,337 +2626,332 @@ pub(super) async fn run_online_fetch_phase(
 
             let fetch_span =
                 tracing::trace_span!(target: "lpm_install_timeline", "authoritative_fetch_task");
-            handles.push(tokio::spawn(
-                async move {
-                    // v2-shaped link handle. Mutually exclusive with `LinkHandle`
-                    // at runtime: under v2_mode,
-                    // `event_link` is false (so `LinkHandle` is always None);
-                    // under !v2_mode, `v2_plan_arc` is None (so this is
-                    // always None).
-                    type FetchTaskResult = (
-                        String,
-                        Option<String>,
-                        String,
-                        TaskTimings,
-                        Option<LinkHandle>,
-                        Option<V2LinkHandle>,
-                        Option<String>,
-                    );
+            async move {
+                // v2-shaped link handle. Mutually exclusive with `LinkHandle`
+                // at runtime: under v2_mode,
+                // `event_link` is false (so `LinkHandle` is always None);
+                // under !v2_mode, `v2_plan_arc` is None (so this is
+                // always None).
+                type FetchTaskResult = (
+                    String,
+                    Option<String>,
+                    String,
+                    TaskTimings,
+                    Option<LinkHandle>,
+                    Option<V2LinkHandle>,
+                    Option<String>,
+                );
 
-                    // timing: spawn→key-lock→permit captures the full time this
-                    // task sat queued. It also covers the FetchCoordinator wait:
-                    // if a speculation is mid-fetch for the same `(name, ver)`,
-                    // we wait on the per-key lock and short-circuit via the
-                    // store-hit check below.
-                    let queue_start = std::time::Instant::now();
-                    let package_display =
-                        trace_slow_packages.then(|| format!("{}@{}", p.name, p.version));
-                    let package_key = install_pkg_key(&p);
+                // timing: download phase start→key-lock→permit captures the
+                // full time this task sat queued, including its wait for a
+                // slot among the target's tasks. It also covers the
+                // FetchCoordinator wait: if a speculation is mid-fetch for
+                // the same `(name, ver)`, we wait on the per-key lock and
+                // short-circuit via the store-hit check below.
+                let queue_start = download_wall_start;
+                let package_display =
+                    trace_slow_packages.then(|| format!("{}@{}", p.name, p.version));
+                let package_key = install_pkg_key(&p);
 
-                    //: per-key fetch coordination. Acquired BEFORE
-                    // the download permit — if a sibling (speculation) is
-                    // already fetching this key, we wait here without consuming
-                    // a permit. On wake, the store holds the package and we skip
-                    // the real fetch entirely (zero bandwidth, zero CPU).
-                    let mut key_guard = Some(match reserved_key_guard {
-                        Some(guard) => guard,
-                        None => coord.lock_for(package_key.clone()).await.lock_owned().await,
-                    });
+                //: per-key fetch coordination. Acquired BEFORE
+                // the download permit — if a sibling (speculation) is
+                // already fetching this key, we wait here without consuming
+                // a permit. On wake, the store holds the package and we skip
+                // the real fetch entirely (zero bandwidth, zero CPU).
+                let mut key_guard = Some(match reserved_key_guard {
+                    Some(guard) => guard,
+                    None => coord.lock_for(package_key.clone()).await.lock_owned().await,
+                });
 
-                    // Spawn the per-pkg link task once the tarball is in the
-                    // store. Used in both the sibling-skip path and the normal
-                    // fetch path — in either case the package is materialized
-                    // by the time we call `link_one_package`.
-                    //
-                    // The closure takes an optional sri_override so the post-fetch
-                    // path can pass the freshly-computed SRI before it
-                    // reaches `p.integrity`. Source-aware store_path
-                    // routes Source::Tarball to the integrity-keyed CAS,
-                    // never to the registry-keyed path.
-                    let spawn_link = |p: &InstallPackage,
-                                      sri_override: Option<&str>|
-                     -> Result<Option<LinkHandle>, LpmError> {
-                        if !event_link {
-                            return Ok(None);
-                        }
-                        // (reviewed): store_path_or_err
-                        // surfaces the missing-SRI invariant violation
-                        // as a typed error with full package context
-                        // instead of panicking. Reachable only on a
-                        // malformed lockfile that bypassed the
-                        // writer guard — should never fire in practice.
-                        let store_path =
-                            p.store_path_or_err(&store_ref, &project_dir_buf, sri_override)?;
-                        let target = LinkTarget {
-                            name: p.name.clone(),
-                            version: p.version.clone(),
-                            store_path,
-                            dependencies: link_dependencies_for_package(p, &source_index_for_pkg)?,
-                            aliases: p.aliases.clone(),
-                            is_direct: p.is_direct,
-                            root_link_names: p.root_link_names.clone(),
-                            wrapper_id: p.wrapper_id_for_source(),
-                            materialization: p.materialization_for_source(),
-                            peers: p.peers.clone(),
-                            patch_fingerprint: patch_fingerprint_for_pkg.clone(),
-                        };
-                        let pd = project_dir_buf.clone();
-                        Ok(Some(tokio::task::spawn_blocking(move || {
-                            lpm_linker::link_one_package(&pd, &target, force_flag)
-                        })))
-                    };
-
-                    if !force_flag
-                        && let (Some(store_v2), Some(expected_sri)) =
-                            (store_v2_ref.as_ref(), p.integrity.clone())
-                    {
-                        let sri_for_result = expected_sri.clone();
-                        let store_v2_check = std::sync::Arc::clone(store_v2);
-                        let reusable_object = tokio::task::spawn_blocking(move || {
-                            store_v2_check.reusable_object(&expected_sri)
-                        })
-                        .await
-                        .map_err(|e| {
-                            LpmError::Internal(format!(
-                                "virtual-store cache check task panicked: {e}"
-                            ))
-                        })??;
-                        if let Some(reusable_object) = reusable_object {
-                            let v2_link_h: Option<V2LinkHandle> =
-                                if let (Some(plan), Some(target), Some(store_v2)) = (
-                                    v2_plan_arc.as_ref(),
-                                    v2_target_for_pkg.as_ref(),
-                                    store_v2_ref.as_ref(),
-                                ) {
-                                    let plan_c = std::sync::Arc::clone(plan);
-                                    let mut target_c = (**target).clone();
-                                    target_c.verified_object_integrity =
-                                        Some(reusable_object.object_integrity);
-                                    let store_c = std::sync::Arc::clone(store_v2);
-                                    Some(spawn_v2_link_task(
-                                        plan_c,
-                                        Arc::new(target_c),
-                                        store_c,
-                                        Arc::clone(&v2_link_task_semaphore_c),
-                                        workspace_coordinator_c.clone(),
-                                    )?)
-                                } else {
-                                    None
-                                };
-                            overall.inc(1);
-                            spec_tracker_c.mark_consumed_if_completed(&package_key);
-                            return Ok::<FetchTaskResult, LpmError>((
-                                package_key,
-                                package_display,
-                                sri_for_result,
-                                TaskTimings {
-                                    queue_wait_ms: queue_start.elapsed().as_millis(),
-                                    ..Default::default()
-                                },
-                                None,
-                                v2_link_h,
-                                None,
-                            ));
-                        }
+                // Spawn the per-pkg link task once the tarball is in the
+                // store. Used in both the sibling-skip path and the normal
+                // fetch path — in either case the package is materialized
+                // by the time we call `link_one_package`.
+                //
+                // The closure takes an optional sri_override so the post-fetch
+                // path can pass the freshly-computed SRI before it
+                // reaches `p.integrity`. Source-aware store_path
+                // routes Source::Tarball to the integrity-keyed CAS,
+                // never to the registry-keyed path.
+                let spawn_link = |p: &InstallPackage,
+                                  sri_override: Option<&str>|
+                 -> Result<Option<LinkHandle>, LpmError> {
+                    if !event_link {
+                        return Ok(None);
                     }
+                    // (reviewed): store_path_or_err
+                    // surfaces the missing-SRI invariant violation
+                    // as a typed error with full package context
+                    // instead of panicking. Reachable only on a
+                    // malformed lockfile that bypassed the
+                    // writer guard — should never fire in practice.
+                    let store_path =
+                        p.store_path_or_err(&store_ref, &project_dir_buf, sri_override)?;
+                    let target = LinkTarget {
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        store_path,
+                        dependencies: link_dependencies_for_package(p, &source_index_for_pkg)?,
+                        aliases: p.aliases.clone(),
+                        is_direct: p.is_direct,
+                        root_link_names: p.root_link_names.clone(),
+                        wrapper_id: p.wrapper_id_for_source(),
+                        materialization: p.materialization_for_source(),
+                        peers: p.peers.clone(),
+                        patch_fingerprint: patch_fingerprint_for_pkg.clone(),
+                    };
+                    let pd = project_dir_buf.clone();
+                    Ok(Some(tokio::task::spawn_blocking(move || {
+                        lpm_linker::link_one_package(&pd, &target, force_flag)
+                    })))
+                };
 
-                    // Only honour the store-hit short-circuit when not in
-                    // `--force` mode. `--force` is the "re-verify
-                    // integrity against registry" path: the user explicitly
-                    // wants every tarball re-downloaded and re-hashed, even if
-                    // the store already has a valid copy. Without this gate, a
-                    // sibling task (or a prior install) making the store hot
-                    // would neuter `--force`.
-                    //
-                    // Source-aware existence check: a registry-CAS hit must NOT
-                    // satisfy a Source::Tarball pkg with the same
-                    // (name, version).
-                    //
-                    // The virtual store skips this check: a v1 entry, perhaps
-                    // left by an older install, says nothing about
-                    // `objects/<sri>/`, and the reusable-object check above
-                    // already found any object a sibling extracted.
-                    let check_v1_store = !force_flag && store_v2_ref.is_none();
-                    let store_path_pre_fetch = check_v1_store
-                        .then(|| p.store_path_source_aware(&store_ref, &project_dir_buf, None))
-                        .flatten();
-                    if check_v1_store
-                        && p.store_has_source_aware(&store_ref, &project_dir_buf)
-                        && let Some(existing_path) = store_path_pre_fetch
-                    {
-                        // A sibling completed the fetch while we waited on the
-                        // key lock. Use the stored SRI for lockfile output;
-                        // task_timings stays at defaults (no download work done
-                        // on THIS task's critical path — the sibling's timings
-                        // covered it). `None` for `final_url` here
-                        // because THIS task didn't hit the registry — the
-                        // sibling's task already reported the URL it used
-                        // (via its own return value) and will be folded into
-                        // the writeback aggregator. Reporting `None` avoids
-                        // double-counting a divergence or conflicting on the
-                        // URL value.
-                        let sri =
-                            lpm_store::read_stored_integrity(&existing_path).unwrap_or_default();
-                        let link_h = spawn_link(&p, None)?;
+                if !force_flag
+                    && let (Some(store_v2), Some(expected_sri)) =
+                        (store_v2_ref.as_ref(), p.integrity.clone())
+                {
+                    let sri_for_result = expected_sri.clone();
+                    let store_v2_check = std::sync::Arc::clone(store_v2);
+                    let reusable_object = tokio::task::spawn_blocking(move || {
+                        store_v2_check.reusable_object(&expected_sri)
+                    })
+                    .await
+                    .map_err(|e| {
+                        LpmError::Internal(format!("virtual-store cache check task panicked: {e}"))
+                    })??;
+                    if let Some(reusable_object) = reusable_object {
+                        let v2_link_h: Option<V2LinkHandle> =
+                            if let (Some(plan), Some(target), Some(store_v2)) = (
+                                v2_plan_arc.as_ref(),
+                                v2_target_for_pkg.as_ref(),
+                                store_v2_ref.as_ref(),
+                            ) {
+                                let plan_c = std::sync::Arc::clone(plan);
+                                let mut target_c = (**target).clone();
+                                target_c.verified_object_integrity =
+                                    Some(reusable_object.object_integrity);
+                                let store_c = std::sync::Arc::clone(store_v2);
+                                Some(spawn_v2_link_task(
+                                    plan_c,
+                                    Arc::new(target_c),
+                                    store_c,
+                                    Arc::clone(&v2_link_task_semaphore_c),
+                                    workspace_coordinator_c.clone(),
+                                )?)
+                            } else {
+                                None
+                            };
                         overall.inc(1);
                         spec_tracker_c.mark_consumed_if_completed(&package_key);
                         return Ok::<FetchTaskResult, LpmError>((
                             package_key,
                             package_display,
-                            sri,
+                            sri_for_result,
                             TaskTimings {
                                 queue_wait_ms: queue_start.elapsed().as_millis(),
                                 ..Default::default()
                             },
-                            link_h,
                             None,
+                            v2_link_h,
                             None,
                         ));
                     }
+                }
 
-                    // W6a — `acquire_owned` so the permit can be
-                    // *moved* into the fetch fn and dropped between
-                    // download and extract. The fn drops it as soon as
-                    // bytes are on the heap (streaming) or on temp disk
-                    // (legacy), letting the next download start while this
-                    // task continues with extract on the blocking pool.
-                    let permit = sem
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| LpmError::Internal("download semaphore closed".into()))?;
-                    let queue_wait_ms = queue_start.elapsed().as_millis();
-
-                    overall.set_message(
-                        lpm_common::sanitize_terminal_inline(&format!("{}@{}", p.name, p.version))
-                            .into_owned(),
-                    );
-
-                    // — Source::Tarball install packages
-                    // bypass the registry-routed legacy/streaming paths
-                    // entirely. The URL is the source identity; the
-                    // store path is content-addressable by integrity.
-                    let is_tarball_source = matches!(
-                        p.source_kind(),
-                        Ok(lpm_lockfile::Source::Tarball { .. })
-                            | Ok(lpm_lockfile::Source::Git { .. })
-                    );
-                    let store_v2_arg = store_v2_ref.as_deref();
-                    let fetched = if is_tarball_source {
-                        fetch_and_store_tarball_url(
-                            &client,
-                            &store_ref,
-                            store_v2_arg,
-                            &p,
-                            queue_wait_ms,
-                            permit,
-                            &fetch_extract_limiter_c,
-                        )
-                        .await
-                    } else if streaming_fetch {
-                        fetch_and_store_streaming(
-                            &client,
-                            &route_table_c,
-                            &store_ref,
-                            store_v2_arg,
-                            &p,
-                            queue_wait_ms,
-                            ArtifactSelection::from_used_lockfile(used_lockfile),
-                            &gate_stats_c,
-                            permit,
-                            &fetch_extract_limiter_c,
-                            install_accounting,
-                            if is_v2_streaming_candidate {
-                                V2StreamingEligibility::CriticalCandidate(
-                                    v2_streaming_lane_c.as_ref(),
-                                )
-                            } else {
-                                V2StreamingEligibility::Disabled
-                            },
-                            key_guard.take(),
-                        )
-                        .await
-                    } else {
-                        fetch_and_store_legacy(
-                            &client,
-                            &route_table_c,
-                            &store_ref,
-                            store_v2_arg,
-                            &p,
-                            queue_wait_ms,
-                            ArtifactSelection::from_used_lockfile(used_lockfile),
-                            &gate_stats_c,
-                            permit,
-                            &fetch_extract_limiter_c,
-                            install_accounting,
-                        )
-                        .await
-                    };
-                    let (computed_sri, task_timings, final_url, fresh_object) =
-                        fetched.map_err(|error| package_fetch_error(error, &p))?;
-                    // Spawn per-pkg link immediately; the package is
-                    // now materialized. Runs on the blocking pool in parallel
-                    // with sibling fetch tasks still downloading.
-                    //
-                    // Pass the freshly-computed SRI as override so Source::Tarball
-                    // packages link from the integrity-keyed CAS path
-                    // (the freshly-stored content), not the legacy
-                    // registry slot. Registry sources ignore the override.
-                    let link_h = spawn_link(&p, Some(&computed_sri))?;
-
-                    // Dispatch v2 link entry materialization on the blocking pool now that the
-                    // tarball is extracted into `objects/<sri>/`. Runs in
-                    // parallel with sibling fetch tasks still downloading
-                    // and (importantly) cuts the post-fetch link-stage tail.
-                    let v2_link_h: Option<V2LinkHandle> =
-                        if let (Some(plan), Some(target), Some(store_v2)) = (
-                            v2_plan_arc.as_ref(),
-                            v2_target_for_pkg.as_ref(),
-                            store_v2_ref.as_ref(),
-                        ) {
-                            let plan_c = std::sync::Arc::clone(plan);
-                            let mut target_c = (**target).clone();
-                            if let Some(object) = fresh_object {
-                                target_c.source_sri = computed_sri.clone();
-                                target_c.fresh_object = Some(object);
-                            }
-                            let store_c = std::sync::Arc::clone(store_v2);
-                            Some(spawn_v2_link_task(
-                                plan_c,
-                                Arc::new(target_c),
-                                store_c,
-                                Arc::clone(&v2_link_task_semaphore_c),
-                                workspace_coordinator_c,
-                            )?)
-                        } else {
-                            None
-                        };
-
+                // Only honour the store-hit short-circuit when not in
+                // `--force` mode. `--force` is the "re-verify
+                // integrity against registry" path: the user explicitly
+                // wants every tarball re-downloaded and re-hashed, even if
+                // the store already has a valid copy. Without this gate, a
+                // sibling task (or a prior install) making the store hot
+                // would neuter `--force`.
+                //
+                // Source-aware existence check: a registry-CAS hit must NOT
+                // satisfy a Source::Tarball pkg with the same
+                // (name, version).
+                //
+                // The virtual store skips this check: a v1 entry, perhaps
+                // left by an older install, says nothing about
+                // `objects/<sri>/`, and the reusable-object check above
+                // already found any object a sibling extracted.
+                let check_v1_store = !force_flag && store_v2_ref.is_none();
+                let store_path_pre_fetch = check_v1_store
+                    .then(|| p.store_path_source_aware(&store_ref, &project_dir_buf, None))
+                    .flatten();
+                if check_v1_store
+                    && p.store_has_source_aware(&store_ref, &project_dir_buf)
+                    && let Some(existing_path) = store_path_pre_fetch
+                {
+                    // A sibling completed the fetch while we waited on the
+                    // key lock. Use the stored SRI for lockfile output;
+                    // task_timings stays at defaults (no download work done
+                    // on THIS task's critical path — the sibling's timings
+                    // covered it). `None` for `final_url` here
+                    // because THIS task didn't hit the registry — the
+                    // sibling's task already reported the URL it used
+                    // (via its own return value) and will be folded into
+                    // the writeback aggregator. Reporting `None` avoids
+                    // double-counting a divergence or conflicting on the
+                    // URL value.
+                    let sri = lpm_store::read_stored_integrity(&existing_path).unwrap_or_default();
+                    let link_h = spawn_link(&p, None)?;
                     overall.inc(1);
-                    spec_tracker_c.mark_duplicated_if_failed(&package_key);
-                    Ok::<FetchTaskResult, LpmError>((
+                    spec_tracker_c.mark_consumed_if_completed(&package_key);
+                    return Ok::<FetchTaskResult, LpmError>((
                         package_key,
                         package_display,
-                        computed_sri,
-                        task_timings,
+                        sri,
+                        TaskTimings {
+                            queue_wait_ms: queue_start.elapsed().as_millis(),
+                            ..Default::default()
+                        },
                         link_h,
-                        v2_link_h,
-                        Some(final_url),
-                    ))
+                        None,
+                        None,
+                    ));
                 }
-                .instrument(fetch_span),
-            ));
-        }
+
+                // W6a — `acquire_owned` so the permit can be
+                // *moved* into the fetch fn and dropped between
+                // download and extract. The fn drops it as soon as
+                // bytes are on the heap (streaming) or on temp disk
+                // (legacy), letting the next download start while this
+                // task continues with extract on the blocking pool.
+                let permit = sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| LpmError::Internal("download semaphore closed".into()))?;
+                let queue_wait_ms = queue_start.elapsed().as_millis();
+
+                overall.set_message(
+                    lpm_common::sanitize_terminal_inline(&format!("{}@{}", p.name, p.version))
+                        .into_owned(),
+                );
+
+                // — Source::Tarball install packages
+                // bypass the registry-routed legacy/streaming paths
+                // entirely. The URL is the source identity; the
+                // store path is content-addressable by integrity.
+                let is_tarball_source = matches!(
+                    p.source_kind(),
+                    Ok(lpm_lockfile::Source::Tarball { .. }) | Ok(lpm_lockfile::Source::Git { .. })
+                );
+                let store_v2_arg = store_v2_ref.as_deref();
+                let fetched = if is_tarball_source {
+                    Box::pin(fetch_and_store_tarball_url(
+                        &client,
+                        &store_ref,
+                        store_v2_arg,
+                        &p,
+                        queue_wait_ms,
+                        permit,
+                        &fetch_extract_limiter_c,
+                    ))
+                    .await
+                } else if streaming_fetch {
+                    Box::pin(fetch_and_store_streaming(
+                        &client,
+                        &route_table_c,
+                        &store_ref,
+                        store_v2_arg,
+                        &p,
+                        queue_wait_ms,
+                        ArtifactSelection::from_used_lockfile(used_lockfile),
+                        &gate_stats_c,
+                        permit,
+                        &fetch_extract_limiter_c,
+                        install_accounting,
+                        if is_v2_streaming_candidate {
+                            V2StreamingEligibility::CriticalCandidate(v2_streaming_lane_c.as_ref())
+                        } else {
+                            V2StreamingEligibility::Disabled
+                        },
+                        key_guard.take(),
+                    ))
+                    .await
+                } else {
+                    Box::pin(fetch_and_store_legacy(
+                        &client,
+                        &route_table_c,
+                        &store_ref,
+                        store_v2_arg,
+                        &p,
+                        queue_wait_ms,
+                        ArtifactSelection::from_used_lockfile(used_lockfile),
+                        &gate_stats_c,
+                        permit,
+                        &fetch_extract_limiter_c,
+                        install_accounting,
+                    ))
+                    .await
+                };
+                let (computed_sri, task_timings, final_url, fresh_object) =
+                    fetched.map_err(|error| package_fetch_error(error, &p))?;
+                // Spawn per-pkg link immediately; the package is
+                // now materialized. Runs on the blocking pool in parallel
+                // with sibling fetch tasks still downloading.
+                //
+                // Pass the freshly-computed SRI as override so Source::Tarball
+                // packages link from the integrity-keyed CAS path
+                // (the freshly-stored content), not the legacy
+                // registry slot. Registry sources ignore the override.
+                let link_h = spawn_link(&p, Some(&computed_sri))?;
+
+                // Dispatch v2 link entry materialization on the blocking pool now that the
+                // tarball is extracted into `objects/<sri>/`. Runs in
+                // parallel with sibling fetch tasks still downloading
+                // and (importantly) cuts the post-fetch link-stage tail.
+                let v2_link_h: Option<V2LinkHandle> =
+                    if let (Some(plan), Some(target), Some(store_v2)) = (
+                        v2_plan_arc.as_ref(),
+                        v2_target_for_pkg.as_ref(),
+                        store_v2_ref.as_ref(),
+                    ) {
+                        let plan_c = std::sync::Arc::clone(plan);
+                        let mut target_c = (**target).clone();
+                        if let Some(object) = fresh_object {
+                            target_c.source_sri = computed_sri.clone();
+                            target_c.fresh_object = Some(object);
+                        }
+                        let store_c = std::sync::Arc::clone(store_v2);
+                        Some(spawn_v2_link_task(
+                            plan_c,
+                            Arc::new(target_c),
+                            store_c,
+                            Arc::clone(&v2_link_task_semaphore_c),
+                            workspace_coordinator_c,
+                        )?)
+                    } else {
+                        None
+                    };
+
+                overall.inc(1);
+                spec_tracker_c.mark_duplicated_if_failed(&package_key);
+                Ok::<FetchTaskResult, LpmError>((
+                    package_key,
+                    package_display,
+                    computed_sri,
+                    task_timings,
+                    link_h,
+                    v2_link_h,
+                    Some(final_url),
+                ))
+            }
+            .instrument(fetch_span)
+        });
+        let fetched =
+            super::bounded_tasks::run_bounded_in_order(fetch_tasks, task_limit, |error| {
+                LpmError::Internal(format!("download task panicked: {error}"))
+            })
+            .await?;
 
         // Collect computed integrity hashes and fold per-task timings into
         // the aggregate breakdown. `fresh_urls` aggregates the URL that
         // served each package's bytes. The lockfile phase compares it with
         // the URL the package is locked with, which a replay may have set
         // aside, and writes back only one that differs.
-        for handle in handles {
-            let (pkg_key, package_display, sri, timings, link_h, v2_link_h, final_url) = handle
-                .await
-                .map_err(|e| LpmError::Internal(format!("download task panicked: {e}")))??;
+        for (pkg_key, package_display, sri, timings, link_h, v2_link_h, final_url) in fetched {
             integrity_map.insert(pkg_key.clone(), sri);
             fetch_breakdown.record(timings);
             if let Some(package_display) = package_display.as_deref() {
@@ -3147,6 +3157,15 @@ fn verify_local_packages_match_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_targets_fetch_tasks_keep_two_per_download_slot_and_admit_every_reserved_stream() {
+        assert_eq!(authoritative_fetch_task_limit(24), 48);
+        assert_eq!(authoritative_fetch_task_limit(48), 96);
+        for downloads in 1..=4 {
+            assert!(authoritative_fetch_task_limit(downloads) >= DEFAULT_V2_STREAMING_CONCURRENCY);
+        }
+    }
 
     #[test]
     fn a_provenance_drift_block_is_an_install_policy_refusal() {
@@ -6375,7 +6394,7 @@ pub(super) async fn fetch_and_store_streaming(
             Some(lane)
         }
         (Some(store_v2), _) => {
-            return fetch_and_store_legacy(
+            return Box::pin(fetch_and_store_legacy(
                 client,
                 route_table,
                 store,
@@ -6387,7 +6406,7 @@ pub(super) async fn fetch_and_store_streaming(
                 permit,
                 fetch_extract_limiter,
                 install_accounting,
-            )
+            ))
             .await;
         }
         (None, _) => None,
