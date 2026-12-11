@@ -3432,6 +3432,14 @@ fn a_sweep_never_removes_a_staging_dir_another_store_is_still_making() {
         })),
         ..StreamStagingHooks::default()
     });
+    // Left by a process that ended without cleaning up, so both stores sweep.
+    std::fs::create_dir_all(
+        making
+            .paths()
+            .objects_root()
+            .join(".stream.tmp.00000000000000a8"),
+    )
+    .unwrap();
     let maker = std::thread::spawn(move || making.create_stream_object_staging_dir());
     arrived.wait();
 
@@ -3554,6 +3562,49 @@ fn staging_dirs_made_after_a_stores_first_sweep_never_wait_for_each_other() {
         Ok(true),
         "a staging dir is made while another store makes one"
     );
+}
+
+#[test]
+fn a_sweep_leaves_abandoned_staging_alone_while_a_staging_dir_is_being_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let arrived = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let (hook_arrived, hook_resume) = (Arc::clone(&arrived), Arc::clone(&resume));
+    let pausing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause = Arc::clone(&pausing);
+    let making = Store::at(dir.path()).with_stream_staging_hooks(StreamStagingHooks {
+        made: Some(Arc::new(move |_: &Path| {
+            if pause.load(std::sync::atomic::Ordering::SeqCst) {
+                hook_arrived.wait();
+                hook_resume.wait();
+            }
+        })),
+        ..StreamStagingHooks::default()
+    });
+    drop(making.create_stream_object_staging_dir().unwrap());
+    let stale = making
+        .paths()
+        .objects_root()
+        .join(".stream.tmp.00000000000000a7");
+    std::fs::create_dir_all(&stale).unwrap();
+    pausing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let maker = std::thread::spawn(move || making.create_stream_object_staging_dir().is_ok());
+    arrived.wait();
+
+    let sweeping = Store::at(dir.path());
+    let swept_meanwhile = sweeping.create_stream_object_staging_dir();
+    let stale_kept = stale.exists();
+
+    resume.wait();
+    assert!(maker.join().unwrap());
+    assert!(swept_meanwhile.is_ok());
+    assert!(
+        stale_kept,
+        "a sweep runs only while no staging dir is being made"
+    );
+    drop(swept_meanwhile);
+    drop(sweeping.create_stream_object_staging_dir().unwrap());
+    assert!(!stale.exists(), "the next staging dir sweeps it");
 }
 
 #[test]

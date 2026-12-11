@@ -757,8 +757,8 @@ pub struct Store {
 struct StreamStagingHooks {
     /// Runs once a new staging directory exists.
     made: Option<StreamStagingHook>,
-    /// Runs for each staging directory a sweep finds, before it checks the
-    /// directory's lock.
+    /// Runs for each abandoned staging directory a sweep holds the lock of,
+    /// before it sets the directory aside.
     found: Option<StreamStagingHook>,
 }
 
@@ -1881,19 +1881,33 @@ impl Store {
             // free at once: a sweep waiting for creators could wait as long
             // as they keep coming, so a busy lock leaves it for a later one.
             let found = scan_stream_staging(&objects_root, &locks_root);
-            let cleanup = lpm_common::open_lock_file_nofollow(&cleanup_lock)
-                .map_err(LpmError::Io)
-                .and_then(lpm_common::try_acquire_single_file_exclusive_lock_from_file)?;
-            if let Some(cleanup) = cleanup {
-                let trash =
-                    self.set_aside_abandoned_stream_staging(&objects_root, &locks_root, found);
-                let staging = self.make_stream_staging(&objects_root, &locks_root);
-                drop(cleanup);
-                remove_stream_staging_trash(&trash);
+            if found.dirs.is_empty() && found.stray_locks.is_empty() {
+                let staging = {
+                    let _cleanup = lpm_common::acquire_single_file_shared_lock(&cleanup_lock)?;
+                    self.make_stream_staging(&objects_root, &locks_root)
+                };
+                remove_stream_staging_trash(&found.trash);
                 return staging;
             }
-            self.stream_staging_swept
-                .store(false, std::sync::atomic::Ordering::Release);
+            match lpm_common::open_lock_file_nofollow(&cleanup_lock)
+                .map_err(LpmError::Io)
+                .and_then(lpm_common::try_acquire_single_file_exclusive_lock_from_file)
+            {
+                Ok(Some(cleanup)) => {
+                    let trash =
+                        self.set_aside_abandoned_stream_staging(&objects_root, &locks_root, found);
+                    let staging = self.make_stream_staging(&objects_root, &locks_root);
+                    drop(cleanup);
+                    remove_stream_staging_trash(&trash);
+                    return staging;
+                }
+                Ok(None) => self
+                    .stream_staging_swept
+                    .store(false, std::sync::atomic::Ordering::Release),
+                Err(error) => tracing::debug!(
+                    "left abandoned streamed-object staging for a later sweep: {error}"
+                ),
+            }
         }
         let _cleanup = lpm_common::acquire_single_file_shared_lock(&cleanup_lock)?;
         self.make_stream_staging(&objects_root, &locks_root)
@@ -1937,11 +1951,9 @@ impl Store {
         let mut trash = found.trash;
         for name in &found.dirs {
             let dir = objects_root.join(name);
-            #[cfg(test)]
-            if let Some(found) = &self.stream_staging_hooks.found {
-                found(&dir);
-            }
-            if !std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|metadata| {
+                metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata)
+            }) {
                 continue;
             }
             let lock_path = stream_staging_lock_path(locks_root, name);
@@ -1959,14 +1971,22 @@ impl Store {
                     continue;
                 }
             };
+            #[cfg(test)]
+            if let Some(found) = &self.stream_staging_hooks.found {
+                found(&dir);
+            }
             let aside = tmp_sibling(&objects_root.join(STREAM_STAGING_TRASH_ANCHOR));
             match std::fs::rename(&dir, &aside) {
                 Ok(()) => trash.push(aside),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => tracing::debug!(
-                    "left streamed-object staging {} in place: {error}",
-                    dir.display()
-                ),
+                Err(error) => {
+                    // Its lock stays with it, for a later sweep.
+                    tracing::debug!(
+                        "left streamed-object staging {} in place: {error}",
+                        dir.display()
+                    );
+                    continue;
+                }
             }
             drop(lock);
             let _ = std::fs::remove_file(lock_path);
@@ -1986,10 +2006,9 @@ impl Store {
             let Ok(lock_file) = lpm_common::open_nofollow(&lock_path) else {
                 continue;
             };
-            if !lock_file
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file())
-            {
+            if !lock_file.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && !lpm_common::is_symlink_or_junction(&metadata)
+            }) {
                 continue;
             }
             if let Ok(Some(lock)) =
