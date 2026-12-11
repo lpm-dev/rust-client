@@ -131,8 +131,13 @@ pub(crate) fn render_profile_with_toolchain(
     }
 
     // The socket rules add about 400 bytes, plus each approved socket's path.
+    let network_services = if deny_outbound_network {
+        NETWORK_SERVICE_REFUSAL.len()
+    } else {
+        0
+    };
     let mut out = String::with_capacity(
-        6144 + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
+        6144 + network_services + 128 * extras.len() + 128 * spec.unix_socket_connect_allow.len(),
     );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
@@ -404,6 +409,9 @@ pub(crate) fn render_profile_with_toolchain(
     );
     out.push_str("\")\n");
     out.push_str(")\n");
+    if deny_outbound_network {
+        out.push_str(NETWORK_SERVICE_REFUSAL);
+    }
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow iokit-open)\n");
 
@@ -511,6 +519,83 @@ fn link_under(path: &Path, writable_roots: &[PathBuf]) -> Option<PathBuf> {
 /// name. The log-only profile reports such connects instead.
 const UNIX_SOCKET_REFUSAL: &str = "(deny network-outbound (remote unix-socket))\n";
 const UNIX_SOCKET_REPORT: &str = "(allow (with report) network-outbound (remote unix-socket))\n";
+
+/// Declares the Mach services strict mode refuses, by global name and by
+/// bundled XPC service name prefix, with the rule that refuses them and the
+/// rule log-only reports them with instead, from one list.
+macro_rules! strict_network_services {
+    (
+        names: [$($name:literal),+ $(,)?],
+        xpc_service_prefixes: [$($prefix:literal),+ $(,)?] $(,)?
+    ) => {
+        #[cfg(test)]
+        pub(crate) const STRICT_NETWORK_SERVICES: &[&str] = &[$($name),+];
+        #[cfg(test)]
+        pub(crate) const STRICT_NETWORK_XPC_SERVICE_PREFIXES: &[&str] = &[$($prefix),+];
+        const NETWORK_SERVICE_REFUSAL: &str = concat!(
+            "(deny mach-lookup\n",
+            $("  (global-name \"", $name, "\")\n",)+
+            $("  (xpc-service-name-prefix \"", $prefix, "\")\n",)+
+            ")\n"
+        );
+        const NETWORK_SERVICE_REPORT: &str = concat!(
+            "(allow (with report) mach-lookup\n",
+            $("  (global-name \"", $name, "\")\n",)+
+            $("  (xpc-service-name-prefix \"", $prefix, "\")\n",)+
+            ")\n"
+        );
+    };
+}
+
+// System services reach the network for a client from their own process,
+// outside its sandbox, so strict mode's network refusal has to name them.
+// The first two groups are the services Apple's own profiles grant only with
+// network access: `(system-network)` in system.sb and `(network-client)` in
+// appsandbox-common.sb, and Kerberos's credential manager, which
+// application.sb grants on the same terms. The rest fetch for a client
+// although Apple doesn't gate them that way. Every XPC service bundled in a
+// framework or app is refused too: no global name covers them, hundreds ship
+// with macOS, and some make requests for any caller without App Sandbox
+// entitlements (timestamping, ACME, printing, WebKit). Without these, a
+// strict script can't evaluate certificate trust, query directory nodes or
+// use a framework's XPC service; parsing certificates and resolving users and
+// groups still work. AVFoundation and launchd job submission refuse a
+// sandboxed client on their own.
+strict_network_services!(
+    names: [
+        "com.apple.AppSSO.service-xpc",
+        "com.apple.SystemConfiguration.PPPController",
+        "com.apple.SystemConfiguration.SCNetworkReachability",
+        "com.apple.cfnetwork.cfnetworkagent",
+        "com.apple.dnssd.service",
+        "com.apple.nehelper",
+        "com.apple.nesessionmanager",
+        "com.apple.networkd",
+        "com.apple.networkscored",
+        "com.apple.symptomsd",
+        "com.apple.usymptomsd",
+        // `(network-client)` adds:
+        "com.apple.NetworkDiagnostic.agent",
+        "com.apple.WebKit.PluginAgent",
+        "com.apple.airportd",
+        "com.apple.cfnetwork.AuthBrokerAgent",
+        "com.apple.corewlan-xpc",
+        "com.apple.nesessionmanager.content-filter",
+        "com.apple.networkserviceproxy.fetch-token",
+        "com.apple.nsurlsessiond",
+        // application.sb grants this one only with a network entitlement:
+        "org.h5l.kcm",
+        // Background transfers, directory nodes such as LDAP, certificate issuer
+        // and revocation fetches, map searches and Safe Browsing lookups:
+        "com.apple.nsurlsessiond-launchondemand",
+        "com.apple.system.opendirectoryd.api",
+        "com.apple.trustd",
+        "com.apple.trustd.agent",
+        "com.apple.geod",
+        "com.apple.Safari.SafeBrowsing.Service",
+    ],
+    xpc_service_prefixes: [""],
+);
 
 /// The system services a script reaches over a Unix socket: name
 /// resolution, and the legacy syslog interface.
@@ -1467,11 +1552,37 @@ pub(crate) fn render_logonly_profile(
     // Enforce rules that follow override to silent allows for their
     // covered paths.
     out.push_str("(allow (with report) default)\n");
-    // The Unix-socket refusal is containment, not a protection the log
-    // keeps, like the Keychain's: here it reports, as strict log-only does
-    // for every socket.
-    out.push_str(&body_after_deny.replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1));
+    // The Unix-socket and network-service refusals are network
+    // containment, not protections the log keeps, like the Keychain's: here
+    // they report, as log-only does for every other network operation.
+    push_with_reports(
+        &mut out,
+        body_after_deny,
+        [
+            (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
+            (NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT),
+        ],
+    );
     Ok(out)
+}
+
+/// Copies `body` into `out` in one pass, writing each refusal's report in
+/// place of every occurrence of that refusal.
+fn push_with_reports(out: &mut String, body: &str, swaps: [(&str, &str); 2]) {
+    let mut rest = body;
+    loop {
+        let next = swaps
+            .iter()
+            .filter_map(|(refusal, report)| {
+                rest.find(refusal).map(|at| (at, refusal.len(), *report))
+            })
+            .min_by_key(|(at, ..)| *at);
+        let Some((at, len, report)) = next else { break };
+        out.push_str(&rest[..at]);
+        out.push_str(report);
+        rest = &rest[at + len..];
+    }
+    out.push_str(rest);
 }
 
 #[cfg(test)]
@@ -2540,6 +2651,628 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_refuses_the_network_services_after_allowing_mach_lookups() {
+        let p = render_profile(&spec(), true).unwrap();
+        let allow = p
+            .find("(allow mach-lookup)\n")
+            .expect("Mach lookups are allowed");
+        let refusal = p
+            .find(NETWORK_SERVICE_REFUSAL)
+            .expect("strict mode refuses the network services");
+        assert!(
+            refusal > allow,
+            "the refusal must follow the allow, which would otherwise win: {p}"
+        );
+    }
+
+    /// One SBPL form: a list, a string (plain or `#"…"`), or a symbol.
+    enum Form {
+        List(Vec<Form>),
+        Text(String),
+        Symbol(String),
+    }
+
+    /// The top-level forms of an SBPL profile, without its `;` comments.
+    fn read_forms(profile: &str) -> Vec<Form> {
+        fn read_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+            let mut text = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => text.extend(chars.next()),
+                    '"' => return text,
+                    c => text.push(c),
+                }
+            }
+            panic!("an unterminated string");
+        }
+        fn read_items(
+            chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+            nested: bool,
+        ) -> Vec<Form> {
+            let mut items = Vec::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    ';' => {
+                        for c in chars.by_ref() {
+                            if c == '\n' {
+                                break;
+                            }
+                        }
+                    }
+                    '(' => items.push(Form::List(read_items(chars, true))),
+                    ')' => {
+                        assert!(nested, "an unbalanced ')'");
+                        return items;
+                    }
+                    '"' => items.push(Form::Text(read_string(chars))),
+                    '#' if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        items.push(Form::Text(read_string(chars)));
+                    }
+                    '#' if chars.peek() == Some(&'\\') => {
+                        chars.next();
+                        let literal = chars.next().expect("a character after #\\");
+                        items.push(Form::Symbol(format!("#\\{literal}")));
+                    }
+                    c if c.is_whitespace() => {}
+                    c => {
+                        let mut symbol = String::from(c);
+                        while let Some(&next) = chars.peek() {
+                            if next.is_whitespace() || "()\";".contains(next) {
+                                break;
+                            }
+                            symbol.push(next);
+                            chars.next();
+                        }
+                        items.push(Form::Symbol(symbol));
+                    }
+                }
+            }
+            assert!(!nested, "an unclosed '('");
+            items
+        }
+        read_items(&mut profile.chars().peekable(), false)
+    }
+
+    /// What a profile definition grants Mach lookups to: exact global names,
+    /// and every other kind of filter, such as a prefix or a bundled XPC
+    /// service, written as `(kind value)`.
+    #[derive(Debug, Default, PartialEq)]
+    struct Granted {
+        names: Vec<String>,
+        other: Vec<String>,
+    }
+
+    /// `form` written back as SBPL, for messages.
+    fn render(form: &Form) -> String {
+        match form {
+            Form::List(items) => format!(
+                "({})",
+                items.iter().map(render).collect::<Vec<_>>().join(" ")
+            ),
+            Form::Text(text) => format!("{text:?}"),
+            Form::Symbol(symbol) => symbol.clone(),
+        }
+    }
+
+    /// Every `(define (name) …)` among the top-level `forms`, by name, with
+    /// its parameters. A name defined twice fails, since the reader can't
+    /// tell which body Seatbelt would use.
+    fn definitions_in<'a>(
+        forms: &'a [Form],
+        files: &str,
+    ) -> std::collections::BTreeMap<&'a str, (usize, &'a [Form])> {
+        let mut definitions = std::collections::BTreeMap::new();
+        for form in forms {
+            if let Form::List(items) = form
+                && let [Form::Symbol(define), Form::List(header), body @ ..] = items.as_slice()
+                && define == "define"
+                && let [Form::Symbol(name), parameters @ ..] = header.as_slice()
+            {
+                assert!(
+                    definitions
+                        .insert(name.as_str(), (parameters.len(), body))
+                        .is_none(),
+                    "{files} define ({name}) twice"
+                );
+            }
+        }
+        definitions
+    }
+
+    /// Whether a condition grants with network access (`Some(true)`), only
+    /// without it (`Some(false)`), or doesn't involve it (`None`). A condition
+    /// that names network entitlements both ways is unsupported.
+    fn network_polarity(condition: &Form) -> Result<Option<bool>, String> {
+        match condition {
+            Form::List(items) => match items.as_slice() {
+                [Form::Symbol(head), Form::Text(name)]
+                    if head == "entitlement"
+                        && matches!(
+                            name.as_str(),
+                            "com.apple.security.network.client"
+                                | "com.apple.security.network.server"
+                        ) =>
+                {
+                    Ok(Some(true))
+                }
+                [Form::Symbol(head), inner] if head == "not" || head == "require-not" => {
+                    Ok(network_polarity(inner)?.map(|polarity| !polarity))
+                }
+                items => {
+                    let mut found = None;
+                    for item in items {
+                        match (found, network_polarity(item)?) {
+                            (_, None) => {}
+                            (None, polarity) => found = polarity,
+                            (Some(a), Some(b)) if a == b => {}
+                            _ => {
+                                return Err(format!(
+                                    "a mixed network condition: {}",
+                                    render(condition)
+                                ));
+                            }
+                        }
+                    }
+                    Ok(found)
+                }
+            },
+            _ => Ok(None),
+        }
+    }
+
+    struct Reader<'a> {
+        definitions: std::collections::BTreeMap<&'a str, (usize, &'a [Form])>,
+        granted: Granted,
+    }
+
+    impl<'a> Reader<'a> {
+        /// Collects what `forms` grant Mach lookups to, as granted under
+        /// network access: exact names on `allow mach-lookup` rules, following
+        /// calls, each definition at most once per path.
+        fn collect(&mut self, forms: &'a [Form], followed: &mut Vec<&'a str>) {
+            for form in forms {
+                let Form::List(items) = form else { continue };
+                match items.as_slice() {
+                    [Form::Symbol(action), rest @ ..] if action == "allow" => {
+                        let operations = rest
+                            .iter()
+                            .take_while(|item| matches!(item, Form::Symbol(_)))
+                            .collect::<Vec<_>>();
+                        if !operations
+                            .iter()
+                            .any(|operation| matches!(operation, Form::Symbol(op) if op.starts_with("mach-lookup") || op == "mach*" || op == "default"))
+                        {
+                            continue;
+                        }
+                        let filters = &rest[operations.len()..];
+                        if filters.is_empty() {
+                            self.granted
+                                .other
+                                .push(format!("{} with no filter", render(form)));
+                        }
+                        for filter in filters {
+                            match filter {
+                                Form::List(parts)
+                                    if matches!(parts.first(), Some(Form::Symbol(head)) if head == "global-name")
+                                        && parts.len() > 1
+                                        && parts[1..]
+                                            .iter()
+                                            .all(|part| matches!(part, Form::Text(_))) =>
+                                {
+                                    self.granted.names.extend(parts[1..].iter().filter_map(
+                                        |part| match part {
+                                            Form::Text(name) => Some(name.clone()),
+                                            _ => None,
+                                        },
+                                    ));
+                                }
+                                filter => self.granted.other.push(render(filter)),
+                            }
+                        }
+                    }
+                    [Form::Symbol(head), condition, body @ ..]
+                        if head == "when" || head == "unless" =>
+                    {
+                        match network_polarity(condition) {
+                            Err(reason) => self.granted.other.push(reason),
+                            Ok(polarity) => {
+                                let grants = polarity.is_none_or(|p| p == (head == "when"));
+                                if grants {
+                                    self.collect(body, followed);
+                                }
+                            }
+                        }
+                    }
+                    [Form::Symbol(head), condition, branches @ ..] if head == "if" => {
+                        match network_polarity(condition) {
+                            Err(reason) => self.granted.other.push(reason),
+                            Ok(None) => self.collect(branches, followed),
+                            Ok(Some(polarity)) => {
+                                let branch = usize::from(!polarity);
+                                self.collect(
+                                    &branches[branch.min(branches.len())
+                                        ..(branch + 1).min(branches.len())],
+                                    followed,
+                                );
+                            }
+                        }
+                    }
+                    [Form::Symbol(call), arguments @ ..]
+                        if self.definitions.contains_key(call.as_str()) =>
+                    {
+                        let (parameters, body) = self.definitions[call.as_str()];
+                        if parameters > 0 || !arguments.is_empty() {
+                            self.granted.other.push(format!(
+                                "{} calls a definition with arguments",
+                                render(form)
+                            ));
+                        } else if !followed.contains(&call.as_str()) {
+                            followed.push(call.as_str());
+                            self.collect(body, followed);
+                            followed.pop();
+                        }
+                    }
+                    _ => self.collect(items, followed),
+                }
+            }
+        }
+
+        /// Collects the bodies of conditions anywhere in `forms` that grant
+        /// only with network access.
+        fn scan(&mut self, forms: &'a [Form]) {
+            for form in forms {
+                let Form::List(items) = form else { continue };
+                if let [Form::Symbol(head), condition, rest @ ..] = items.as_slice()
+                    && matches!(head.as_str(), "when" | "unless" | "if")
+                {
+                    match network_polarity(condition) {
+                        Err(reason) => self.granted.other.push(reason),
+                        Ok(Some(polarity)) => {
+                            let gated: &'a [Form] = match head.as_str() {
+                                "when" if polarity => rest,
+                                "unless" if !polarity => rest,
+                                "if" => {
+                                    let branch = usize::from(!polarity);
+                                    &rest[branch.min(rest.len())..(branch + 1).min(rest.len())]
+                                }
+                                _ => &[],
+                            };
+                            self.collect(gated, &mut Vec::new());
+                            continue;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                self.scan(items);
+            }
+        }
+    }
+
+    /// What `profiles`, as `(file, text)` pairs, grant Mach lookups to only
+    /// with network access: through the named `definitions`, and, with
+    /// `everywhere`, through every condition on a network entitlement.
+    fn mach_names_granted_with_network(
+        profiles: &[(&str, &str)],
+        definitions: &[&str],
+        everywhere: bool,
+    ) -> Granted {
+        let files = profiles
+            .iter()
+            .map(|(file, _)| *file)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let forms = profiles
+            .iter()
+            .flat_map(|(_, text)| read_forms(text))
+            .collect::<Vec<_>>();
+        let mut reader = Reader {
+            definitions: definitions_in(&forms, &files),
+            granted: Granted::default(),
+        };
+        for definition in definitions {
+            let Some((_, body)) = reader.definitions.get(definition).copied() else {
+                panic!("{files} doesn't define ({definition})");
+            };
+            reader.collect(body, &mut vec![*definition]);
+        }
+        if everywhere {
+            reader.scan(&forms);
+        }
+        reader.granted
+    }
+
+    /// What `(define (definition) …)` grants, read from `profiles`.
+    fn mach_names_in_definition(profiles: &[(&str, &str)], definition: &str) -> Granted {
+        mach_names_granted_with_network(profiles, &[definition], false)
+    }
+
+    fn granted(names: &[&str], other: &[&str]) -> Granted {
+        Granted {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            other: other.iter().map(|filter| (*filter).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_profile_reader_skips_a_parenthesis_in_a_comment() {
+        let profile = "(define (net)\n  (allow mach-lookup\n    (global-name \"a\" ; a ) in a comment\n                 \"b\")))\n";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(&["a", "b"], &[])
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_reads_only_the_named_definition() {
+        let profile = "(define (net) (allow mach-lookup (global-name \"a\")))\n\
+                       (allow mach-lookup (global-name \"outside\"))\n\
+                       ;; (define (net) (allow mach-lookup (global-name \"commented\")))\n\
+                       (define (other) (allow mach-lookup (global-name \"c\")))\n";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(&["a"], &[])
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_keeps_other_filters_apart_from_names() {
+        let profile = "(define (net) (allow mach-lookup (global-name-prefix \"com.example.\") \
+                       (xpc-service-name \"com.example.service\") (global-name #\"x\")))";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(
+                &["x"],
+                &[
+                    "(global-name-prefix \"com.example.\")",
+                    "(xpc-service-name \"com.example.service\")"
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_follows_calls_to_other_definitions() {
+        let helpers = "(define (helper) (allow mach-lookup (global-name \"h\")))";
+        let profile = "(define (net) (helper) (allow mach-lookup (global-name \"a\")))";
+        assert_eq!(
+            mach_names_in_definition(&[("helpers.sb", helpers), ("test.sb", profile)], "net"),
+            granted(&["h", "a"], &[])
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_collects_forms_gated_on_a_network_entitlement() {
+        let profile = "(when (or (entitlement \"com.apple.security.network.client\") \
+                       (entitlement \"com.apple.security.network.server\")) \
+                       (allow mach-lookup (global-name \"gated\")))\n\
+                       (when (entitlement \"com.example.other\") (allow mach-lookup (global-name \"other\")))\n\
+                       (unless (entitlement \"com.apple.security.network.client\") \
+                       (deny mach-lookup (global-name \"refused\")))\n\
+                       (define (net) (allow mach-lookup (global-name \"a\")))";
+        assert_eq!(
+            mach_names_granted_with_network(&[("test.sb", profile)], &["net"], true),
+            granted(&["a", "gated"], &[])
+        );
+    }
+
+    fn sorted(mut granted: Granted) -> Granted {
+        granted.names.sort();
+        granted.other.sort();
+        granted
+    }
+
+    #[test]
+    fn the_profile_reader_reads_character_literals_as_one_token() {
+        let profile = "(define (chars) (string-index \"a\" #\\\" #\\( #\\) #\\;))\n\
+                       (define (net) (allow mach-lookup (global-name \"kept\")))";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(&["kept"], &[])
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_takes_only_exact_names_on_mach_lookup_allows() {
+        let profile = "(define (net)\n\
+                       (allow mach-lookup (require-not (global-name \"inverted\")))\n\
+                       (allow mach-lookup)\n\
+                       (deny mach-lookup (global-name \"denied\"))\n\
+                       (allow mach-register (global-name \"registered\"))\n\
+                       (allow mach-lookup (global-name \"kept\")))";
+        assert_eq!(
+            mach_names_in_definition(&[("test.sb", profile)], "net"),
+            granted(
+                &["kept"],
+                &[
+                    "(require-not (global-name \"inverted\"))",
+                    "(allow mach-lookup) with no filter"
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_follows_network_conditions_wherever_they_appear() {
+        let profile = "(define (helper) (when (entitlement \"com.apple.security.network.client\") \
+                       (allow mach-lookup (global-name \"in-helper\"))))\n\
+                       (helper)\n\
+                       (if (entitlement \"com.apple.security.network.server\") \
+                       (allow mach-lookup (global-name \"then\")) (allow mach-lookup (global-name \"else\")))\n\
+                       (when (not (entitlement \"com.apple.security.network.client\")) \
+                       (allow mach-lookup (global-name \"offline\")))\n\
+                       (unless (entitlement \"com.apple.security.network.client\") \
+                       (allow mach-lookup (global-name \"also-offline\")))";
+        assert_eq!(
+            sorted(mach_names_granted_with_network(
+                &[("test.sb", profile)],
+                &[],
+                true
+            )),
+            granted(&["in-helper", "then"], &[])
+        );
+    }
+
+    #[test]
+    fn the_profile_reader_reports_what_it_cannot_follow() {
+        let profile = "(define (service name) (allow mach-lookup (global-name name)))\n\
+                       (when (entitlement \"com.apple.security.network.client\") (service \"x\"))\n\
+                       (when (or (entitlement \"com.apple.security.network.client\") \
+                       (not (entitlement \"com.apple.security.network.server\"))) \
+                       (allow mach-lookup (global-name \"mixed\")))";
+        let granted = mach_names_granted_with_network(&[("test.sb", profile)], &[], true);
+        assert!(granted.names.is_empty(), "{granted:?}");
+        assert_eq!(granted.other.len(), 2, "{granted:?}");
+        assert!(
+            granted.other[0].contains("calls a definition with arguments"),
+            "{granted:?}"
+        );
+        assert!(
+            granted.other[1].starts_with("a mixed network condition"),
+            "{granted:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "one.sb or two.sb define (net) twice")]
+    fn the_profile_reader_refuses_a_definition_given_twice() {
+        mach_names_in_definition(
+            &[
+                (
+                    "one.sb",
+                    "(define (net) (allow mach-lookup (global-name \"a\")))",
+                ),
+                (
+                    "two.sb",
+                    "(define (net) (allow mach-lookup (global-name \"b\")))",
+                ),
+            ],
+            "net",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "test.sb doesn't define (net)")]
+    fn the_profile_reader_names_the_file_and_definition_it_cannot_find() {
+        mach_names_in_definition(&[("test.sb", "(define (other) (allow default))")], "net");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn strict_mode_refuses_every_service_apple_grants_only_with_network_access() {
+        let files = [
+            "/System/Library/Sandbox/Profiles/system.sb",
+            "/System/Library/Sandbox/Profiles/appsandbox-common.sb",
+            "/System/Library/Sandbox/Profiles/application.sb",
+        ];
+        let texts = files.map(|file| std::fs::read_to_string(file).expect("read Apple's profile"));
+        let profiles = [
+            (files[0], texts[0].as_str()),
+            (files[1], texts[1].as_str()),
+            (files[2], texts[2].as_str()),
+        ];
+        let granted =
+            mach_names_granted_with_network(&profiles, &["system-network", "network-client"], true);
+        assert!(
+            granted.other.is_empty(),
+            "this macOS grants Mach lookups only with network access through filters strict mode doesn't refuse by name: {:?}",
+            granted.other
+        );
+        let exact = granted
+            .names
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let listed = STRICT_NETWORK_SERVICES
+            .iter()
+            .filter(|name| !FETCHERS_APPLE_DOES_NOT_GATE.contains(name))
+            .map(|name| (*name).to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        let missing = exact.difference(&listed).collect::<Vec<_>>();
+        assert!(
+            missing.is_empty(),
+            "this macOS grants these Mach services only with network access, and strict mode doesn't refuse them: {missing:?}"
+        );
+        let gone = listed.difference(&exact).collect::<Vec<_>>();
+        assert!(
+            gone.is_empty(),
+            "this macOS no longer grants these listed services only with network access; check where they went before dropping them: {gone:?}"
+        );
+    }
+
+    #[test]
+    fn log_only_reports_every_network_refusal_wherever_it_appears() {
+        let body = format!(
+            "a\n{NETWORK_SERVICE_REFUSAL}b\n{UNIX_SOCKET_REFUSAL}c\n{NETWORK_SERVICE_REFUSAL}d\n"
+        );
+        let mut out = String::new();
+        push_with_reports(
+            &mut out,
+            &body,
+            [
+                (UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
+                (NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT),
+            ],
+        );
+        assert_eq!(
+            out,
+            format!(
+                "a\n{NETWORK_SERVICE_REPORT}b\n{UNIX_SOCKET_REPORT}c\n{NETWORK_SERVICE_REPORT}d\n"
+            )
+        );
+    }
+
+    #[test]
+    fn strict_mode_refuses_every_bundled_xpc_service() {
+        assert_eq!(STRICT_NETWORK_XPC_SERVICE_PREFIXES, [""]);
+        let p = render_profile(&spec(), true).unwrap();
+        let allow = p
+            .find("(allow mach-lookup)\n")
+            .expect("Mach lookups are allowed");
+        let refusal = p
+            .find("  (xpc-service-name-prefix \"\")\n")
+            .expect("strict mode refuses bundled XPC services");
+        assert!(refusal > allow, "{p}");
+        let default = render_profile(&spec(), false).unwrap();
+        assert!(!default.contains("xpc-service-name-prefix"), "{default}");
+    }
+
+    /// The services strict mode refuses although Apple's profiles don't gate
+    /// them on network access, pinned apart from the rule's own list.
+    const FETCHERS_APPLE_DOES_NOT_GATE: [&str; 6] = [
+        "com.apple.nsurlsessiond-launchondemand",
+        "com.apple.system.opendirectoryd.api",
+        "com.apple.trustd",
+        "com.apple.trustd.agent",
+        "com.apple.geod",
+        "com.apple.Safari.SafeBrowsing.Service",
+    ];
+
+    #[test]
+    fn strict_mode_refuses_the_fetchers_apple_does_not_gate_on_network_access() {
+        for name in FETCHERS_APPLE_DOES_NOT_GATE {
+            assert!(
+                NETWORK_SERVICE_REFUSAL.contains(&format!("(global-name \"{name}\")")),
+                "strict mode no longer refuses {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_posture_leaves_the_network_services_to_its_network_allow() {
+        let p = render_profile(&spec(), false).unwrap();
+        for service in STRICT_NETWORK_SERVICES {
+            assert!(!p.contains(&format!("\"{service}\"")), "{service}: {p}");
+        }
+    }
+
+    #[test]
+    fn strict_log_only_reports_the_network_services_instead_of_refusing_them() {
+        let p = render_logonly_profile(&spec(), true).unwrap();
+        assert!(!p.contains(NETWORK_SERVICE_REFUSAL), "{p}");
+        assert!(p.contains(NETWORK_SERVICE_REPORT), "{p}");
+    }
+
+    #[test]
     fn approved_sockets_and_own_directories_add_nothing_under_strict_mode() {
         let (_dir, socket) = approved_fixture();
         let mut spec = spec();
@@ -3070,22 +3803,30 @@ mod tests {
 
     #[test]
     fn logonly_profile_package_dir_and_writable_paths_match_enforce() {
-        let enforce = render_profile(&spec(), false).unwrap();
-        let logonly = render_logonly_profile(&spec(), false).unwrap();
-        // Same path content — only the header differs.
-        assert!(logonly.contains("/lpm-store/prisma@5.22.0"));
-        assert!(logonly.contains("/home/u/proj/node_modules"));
-        assert!(logonly.contains("/home/u/.cache"));
-        // Everything Enforce lists is still present; only the header and
-        // the Unix-socket refusal, which log-only reports, differ.
-        let enforce_after_header = enforce
-            .strip_prefix("(version 1)\n(deny default)\n")
-            .unwrap()
-            .replacen(UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT, 1);
-        let logonly_after_header = logonly
-            .strip_prefix("(version 1)\n(allow (with report) default)\n")
-            .unwrap();
-        assert_eq!(enforce_after_header, logonly_after_header);
+        // Everything Enforce lists is still present in either posture; only
+        // the header and the network refusal log-only reports differ.
+        for (strict, refusal, report) in [
+            (false, UNIX_SOCKET_REFUSAL, UNIX_SOCKET_REPORT),
+            (true, NETWORK_SERVICE_REFUSAL, NETWORK_SERVICE_REPORT),
+        ] {
+            let enforce = render_profile(&spec(), strict).unwrap();
+            let logonly = render_logonly_profile(&spec(), strict).unwrap();
+            assert!(logonly.contains("/lpm-store/prisma@5.22.0"));
+            assert!(logonly.contains("/home/u/proj/node_modules"));
+            assert!(logonly.contains("/home/u/.cache"));
+            assert!(enforce.contains(refusal), "strict={strict}: {enforce}");
+            let enforce_after_header = enforce
+                .strip_prefix("(version 1)\n(deny default)\n")
+                .unwrap()
+                .replacen(refusal, report, 1);
+            let logonly_after_header = logonly
+                .strip_prefix("(version 1)\n(allow (with report) default)\n")
+                .unwrap();
+            assert_eq!(
+                enforce_after_header, logonly_after_header,
+                "strict={strict}"
+            );
+        }
     }
 
     #[test]
