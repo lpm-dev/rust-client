@@ -60,6 +60,7 @@ fn enforce_profile(
             widening,
         )?;
         if profile.len() <= PROFILE_TRIED_ABOVE {
+            report_widening(spec, &reads);
             return Ok(profile);
         }
         // As a spawn runs it ([`SeatbeltSandbox::profile_with_mark`]).
@@ -70,9 +71,12 @@ fn enforce_profile(
         crate::seatbelt_tree::ProfileMark::new().append_rules(&mut spawned);
         spawned.push_str(seatbelt::BUNDLED_XPC_SERVICE_REFUSAL);
         match kernel_takes_profile(&spawned) {
-            ProfileTrial::Taken | ProfileTrial::Unknown => return Ok(profile),
-            ProfileTrial::TooLarge(_) if reads.widened < reads.widenable => {
-                widening = seatbelt::DependencyWidening::Roots(reads.widened + 1);
+            ProfileTrial::Taken | ProfileTrial::Unknown => {
+                report_widening(spec, &reads);
+                return Ok(profile);
+            }
+            ProfileTrial::TooLarge(_) if reads.widened.len() < reads.widenable => {
+                widening = seatbelt::DependencyWidening::Roots(reads.widened.len() + 1);
             }
             ProfileTrial::TooLarge(reason) => {
                 return Err(SandboxError::ProfileRenderFailed {
@@ -88,6 +92,32 @@ fn enforce_profile(
                 });
             }
         }
+    }
+}
+
+/// Says which package roots a script's profile grants whole: once a run for
+/// each root, as a warning, and for each package at `--verbose`.
+fn report_widening(spec: &SandboxSpec, reads: &seatbelt::DependencyReads) {
+    static WARNED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    for (root, held) in &reads.widened {
+        let mut warned = WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !warned.contains(root) {
+            warned.push(root.clone());
+            tracing::warn!(
+                "some lifecycle scripts depend on more packages than a macOS sandbox profile \
+                 can list, so they may read every package in {}; `--verbose` names them",
+                root.display()
+            );
+        }
+        tracing::info!(
+            "{}@{}: its dependency folders are more than a macOS sandbox profile can \
+             list, so its scripts may read every package in {} ({held} of them its own)",
+            spec.package_name,
+            spec.package_version,
+            root.display()
+        );
     }
 }
 

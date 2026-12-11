@@ -117,6 +117,13 @@ fn a_script_reads_its_dependencies_when_there_are_more_than_a_profile_can_list()
             package.display()
         );
     }
+    let outside_the_root = fixture.spec.store_root.join("v2/objects/sha512-x/index.js");
+    std::fs::create_dir_all(outside_the_root.parent().unwrap()).unwrap();
+    std::fs::write(&outside_the_root, b"module.exports = 2;\n").unwrap();
+    assert!(
+        !reads(&fixture, &outside_the_root),
+        "the grant stays within the package root"
+    );
 }
 
 #[test]

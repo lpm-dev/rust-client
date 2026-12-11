@@ -1526,6 +1526,24 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             reason: "source read directories must be absolute without parent traversal".into(),
         });
     }
+    for root in &spec.dependency_package_roots {
+        // A root may be granted whole, so it must hold none of these.
+        let holds = |path: &Path| path.starts_with(root);
+        if !absolute_without_traversal(root)
+            || root.parent().is_none()
+            || holds(&spec.home_dir)
+            || holds(&spec.project_dir)
+            || holds(&spec.store_root)
+        {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "dependency package root {} must be an absolute store package folder \
+                     that holds no home, project or store root",
+                    root.display()
+                ),
+            });
+        }
+    }
     config::validate_builtin_write_dirs(spec)?;
     for path in &spec.secret_read_allow {
         config::validate_read_file(&spec.project_dir, path)?;
@@ -2222,6 +2240,33 @@ mod tests {
                 assert!(reason.contains("package_name"));
             }
             other => panic!("expected InvalidSpec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_spec_takes_only_package_roots_that_hold_no_home_project_or_store() {
+        let base = sample_spec();
+        let root = |path: PathBuf| {
+            let mut spec = base.clone();
+            spec.dependency_package_roots = vec![path];
+            validate_spec(&spec)
+        };
+
+        assert!(root(base.store_root.join("v2/links")).is_ok());
+        for refused in [
+            PathBuf::from("/"),
+            PathBuf::from("relative/links"),
+            base.store_root.join("v2/../v2/links"),
+            base.home_dir.clone(),
+            base.project_dir.clone(),
+            base.store_root.clone(),
+            base.store_root.parent().unwrap().to_path_buf(),
+        ] {
+            assert!(
+                matches!(root(refused.clone()), Err(SandboxError::InvalidSpec { .. })),
+                "{} is refused as a package root",
+                refused.display()
+            );
         }
     }
 

@@ -88,10 +88,11 @@ pub(crate) enum DependencyWidening {
 }
 
 /// How a profile granted its dependency folders.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DependencyReads {
-    /// Package roots granted whole.
-    pub(crate) widened: usize,
+    /// Package roots granted whole, each with how many of the folders it
+    /// holds.
+    pub(crate) widened: Vec<(PathBuf, usize)>,
     /// Package roots that hold dependency folders, which could be.
     pub(crate) widenable: usize,
 }
@@ -1044,15 +1045,13 @@ fn render_dependency_reads(
                 ),
             })?;
         check_sbpl_spellable(text, "dependency read directory")?;
-        // A folder spelled with a trailing slash matches as one without;
-        // the filesystem root is matched by a rule of its own.
-        match text.trim_end_matches('/') {
-            "" => {
-                out.push_str("(allow file-read* (subpath \"/\"))\n");
-                return Ok(DependencyReads::default());
-            }
-            folder => paths.push(folder),
-        }
+        // A folder spelled with a trailing slash matches as one without.
+        paths.push(text.trim_end_matches('/'));
+    }
+    // The filesystem root holds every other folder, so it is their rule.
+    if paths.contains(&"") {
+        out.push_str("(allow file-read* (subpath \"/\"))\n");
+        return Ok(DependencyReads::default());
     }
     // Sorted by bytes, the paths that share a prefix are neighbours.
     paths.sort_unstable();
@@ -1099,7 +1098,10 @@ fn render_dependency_reads(
     };
     if widened == 0 {
         push_dependency_patterns(out, &regex_path_chunks(&paths));
-        return Ok(DependencyReads { widened, widenable });
+        return Ok(DependencyReads {
+            widened: Vec::new(),
+            widenable,
+        });
     }
 
     let mut exact = elsewhere;
@@ -1107,30 +1109,19 @@ fn render_dependency_reads(
         exact.extend_from_slice(&held[index]);
     }
     exact.sort_unstable();
+    let mut granted = Vec::with_capacity(widened);
     for &(index, _) in &ranked[..widened] {
         let root = &roots[index];
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::warn!(
-                "some lifecycle scripts depend on more packages than a macOS sandbox profile \
-                 can list, so they may read every package in {}; `--verbose` names them",
-                root.display()
-            );
-        }
-        tracing::info!(
-            "{}@{}: its dependency folders are more than a macOS sandbox profile can \
-             list, so its scripts may read every package in {} ({} of them its own)",
-            spec.package_name,
-            spec.package_version,
-            root.display(),
-            held[index].len()
-        );
         out.push_str("(allow file-read*\n");
         push_subpath_rule(out, &quoted_path(root, "dependency package root")?);
         out.push_str(")\n");
+        granted.push((root.clone(), held[index].len()));
     }
     push_dependency_patterns(out, &regex_path_chunks(&exact));
-    Ok(DependencyReads { widened, widenable })
+    Ok(DependencyReads {
+        widened: granted,
+        widenable,
+    })
 }
 
 /// The regex bytes [`push_dependency_patterns`] writes for `paths`, sorted.
@@ -1164,11 +1155,8 @@ fn spelled_path(path: &Path) -> Option<&str> {
 
 /// About how many bytes of paths, in their factored form
 /// ([`push_factored_paths`]), one regex of the workspace rules holds. The
-/// kernel refuses a single regex a few times larger, and a profile of
-/// regexes about this size holds the most folders before it is too large to
-/// apply: some 100 KB of folder paths as factored, so around 8,500 of a
-/// monorepo's usual names, which share their directories, but only 1,100
-/// paths of 85 bytes that share nothing, or 470 of 200.
+/// kernel refuses a single regex a few times larger; how much a whole
+/// profile of them holds is [`READ_RULES_LIMIT`].
 const REGEX_PATH_BUDGET: usize = 8 * 1024;
 
 /// How deep [`push_factored_paths`] nests its groups. The kernel's regex
@@ -2136,12 +2124,24 @@ mod tests {
         assert_eq!(
             reads,
             DependencyReads {
-                widened: 1,
+                widened: vec![(PathBuf::from("/lpm-store/v2/links"), 50)],
                 widenable: 2
             }
         );
         assert!(widens(&profile));
         assert!(!profile.contains("(subpath \"/lpm-store/v3/links\")"));
+    }
+
+    #[test]
+    fn a_dependency_folder_at_the_filesystem_root_is_the_only_dependency_rule() {
+        let mut spec = spec();
+        spec.dependency_read_dirs = store_packages(3);
+        spec.dependency_read_dirs.push(PathBuf::from("/"));
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(profile.contains("(allow file-read* (subpath \"/\"))"));
+        assert!(!profile.contains("pkg-0"), "{profile}");
     }
 
     #[test]
