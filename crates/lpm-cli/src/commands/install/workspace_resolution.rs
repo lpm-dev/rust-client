@@ -236,6 +236,14 @@ impl WorkspaceResolutionCoordinator {
         coordinator
     }
 
+    #[cfg(test)]
+    fn with_union_allocator_trim(mut self, trim: AllocatorTrim) -> Self {
+        if let Some(union) = self.union.as_mut() {
+            union.trim_allocator = trim;
+        }
+        self
+    }
+
     async fn enter(self: &Arc<Self>, index: usize) -> Arc<WorkspaceResolutionTask> {
         let reserved_permit = if self.root_index == Some(index) {
             self.reserved_root_permit
@@ -342,11 +350,15 @@ impl WorkspaceResolutionCoordinator {
     }
 }
 
+/// Returns freed memory to the system after a phase.
+type AllocatorTrim = Arc<dyn Fn() + Send + Sync>;
+
 struct WorkspaceUnionState {
     requests: std::sync::Mutex<Vec<Option<WorkspaceUnionRequest>>>,
     results: std::sync::Mutex<Vec<Option<WorkspaceUnionResult>>>,
     submitted: std::sync::atomic::AtomicUsize,
     ready: Notify,
+    trim_allocator: AllocatorTrim,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -366,6 +378,7 @@ impl WorkspaceUnionState {
             results: std::sync::Mutex::new((0..target_count).map(|_| None).collect()),
             submitted: std::sync::atomic::AtomicUsize::new(0),
             ready: Notify::new(),
+            trim_allocator: Arc::new(crate::trim_allocator_after_phase),
         }
     }
 }
@@ -385,15 +398,50 @@ pub(super) struct WorkspaceUnionRequest {
 }
 
 enum WorkspaceUnionResult {
-    Projected(Box<lpm_resolver::ResolveResult>),
-    Isolated(Option<lpm_resolver::WorkspaceUnionStageTiming>),
+    Projected(
+        Box<lpm_resolver::ResolveResult>,
+        Option<Arc<UnionMetadataRelease>>,
+    ),
+    Isolated(
+        Option<lpm_resolver::WorkspaceUnionStageTiming>,
+        Option<Arc<UnionMetadataRelease>>,
+    ),
     Failed(lpm_resolver::ResolveError),
     AnotherImporterFailed,
 }
 
 pub(super) enum WorkspaceUnionResolution {
-    Projected(Box<lpm_resolver::ResolveResult>),
-    Isolated(Option<lpm_resolver::WorkspaceUnionStageTiming>),
+    Projected(UnionProjection),
+    /// The importer resolves on its own, holding `release` until it's done.
+    Isolated {
+        timing: Option<lpm_resolver::WorkspaceUnionStageTiming>,
+        release: Option<Arc<UnionMetadataRelease>>,
+    },
+}
+
+/// One importer's share of a workspace union resolution.
+pub(super) struct UnionProjection {
+    pub(super) result: Box<lpm_resolver::ResolveResult>,
+    /// Kept until `result` is gone: the union's package metadata lives as
+    /// long as any importer's result.
+    pub(super) release: Option<Arc<UnionMetadataRelease>>,
+}
+
+/// Shared by every importer of a union, projected or resolving on its own:
+/// when the last one drops, every importer is done with resolution, so the
+/// shared fact caches go and the allocator is trimmed.
+pub(super) struct UnionMetadataRelease {
+    coordinator: std::sync::Weak<WorkspaceResolutionCoordinator>,
+    trim_allocator: AllocatorTrim,
+}
+
+impl Drop for UnionMetadataRelease {
+    fn drop(&mut self) {
+        if let Some(coordinator) = self.coordinator.upgrade() {
+            coordinator.caches.clear_fact_caches();
+        }
+        (self.trim_allocator)();
+    }
 }
 
 struct RootProviderState {
@@ -856,10 +904,16 @@ pub(super) async fn resolve_workspace_union(
     request: WorkspaceUnionRequest,
 ) -> Result<WorkspaceUnionResolution, LpmError> {
     let Ok(task) = ACTIVE_TASK.try_with(Arc::clone) else {
-        return Ok(WorkspaceUnionResolution::Isolated(None));
+        return Ok(WorkspaceUnionResolution::Isolated {
+            timing: None,
+            release: None,
+        });
     };
     let Some(union) = task.coordinator.union.as_ref() else {
-        return Ok(WorkspaceUnionResolution::Isolated(None));
+        return Ok(WorkspaceUnionResolution::Isolated {
+            timing: None,
+            release: None,
+        });
     };
 
     {
@@ -905,8 +959,15 @@ pub(super) async fn resolve_workspace_union(
             LpmError::Internal("workspace union resolver completed without a result".to_string())
         })?;
     match result {
-        WorkspaceUnionResult::Projected(result) => Ok(WorkspaceUnionResolution::Projected(result)),
-        WorkspaceUnionResult::Isolated(timing) => Ok(WorkspaceUnionResolution::Isolated(timing)),
+        WorkspaceUnionResult::Projected(result, release) => {
+            Ok(WorkspaceUnionResolution::Projected(UnionProjection {
+                result,
+                release,
+            }))
+        }
+        WorkspaceUnionResult::Isolated(timing, release) => {
+            Ok(WorkspaceUnionResolution::Isolated { timing, release })
+        }
         WorkspaceUnionResult::Failed(error) => {
             Err(crate::resolver_error::resolver_error_to_lpm(error))
         }
@@ -916,7 +977,7 @@ pub(super) async fn resolve_workspace_union(
     }
 }
 
-async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoordinator) {
+async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutionCoordinator>) {
     let Some(union) = coordinator.union.as_ref() else {
         return;
     };
@@ -970,7 +1031,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
     }
 
     let mut results = (0..requests.len())
-        .map(|_| Some(WorkspaceUnionResult::Isolated(None)))
+        .map(|_| Some(WorkspaceUnionResult::Isolated(None, None)))
         .collect::<Vec<_>>();
     for (route_key, indices) in groups {
         if indices.len() < 2 {
@@ -1051,12 +1112,12 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
                     "workspace union resolution completed"
                 );
                 if projected_count == 0 {
-                    results[indices[0]] = Some(WorkspaceUnionResult::Isolated(Some(timing)));
+                    results[indices[0]] = Some(WorkspaceUnionResult::Isolated(Some(timing), None));
                 }
                 for (index, projection) in indices.into_iter().zip(projected) {
                     if let Some(projection) = projection {
                         results[index] =
-                            Some(WorkspaceUnionResult::Projected(Box::new(projection)));
+                            Some(WorkspaceUnionResult::Projected(Box::new(projection), None));
                     }
                 }
             }
@@ -1077,14 +1138,25 @@ async fn resolve_submitted_workspace_unions(coordinator: &WorkspaceResolutionCoo
 
     let all_projected = results
         .iter()
-        .all(|result| matches!(result, Some(WorkspaceUnionResult::Projected(_))));
+        .all(|result| matches!(result, Some(WorkspaceUnionResult::Projected(..))));
     for request in &requests {
         request.client.clear_metadata_memory_cache();
     }
     drop(requests);
     if all_projected {
         coordinator.caches.clear_fact_caches();
-        crate::trim_allocator_after_phase();
+    }
+    let release = Arc::new(UnionMetadataRelease {
+        coordinator: Arc::downgrade(coordinator),
+        trim_allocator: Arc::clone(&union.trim_allocator),
+    });
+    for result in &mut results {
+        if let Some(
+            WorkspaceUnionResult::Projected(_, slot) | WorkspaceUnionResult::Isolated(_, slot),
+        ) = result
+        {
+            *slot = Some(Arc::clone(&release));
+        }
     }
     *union
         .results
@@ -2368,12 +2440,26 @@ mod tests {
             None,
             current_unix_timestamp(),
         ));
+        let (first, second) =
+            workspace_union_resolutions(&coordinator, first_route, second_route).await;
+        let projected = |resolution| match resolution {
+            WorkspaceUnionResolution::Projected(projection) => Some(*projection.result),
+            WorkspaceUnionResolution::Isolated { .. } => None,
+        };
+        (projected(first), projected(second))
+    }
+
+    async fn workspace_union_resolutions(
+        coordinator: &Arc<WorkspaceResolutionCoordinator>,
+        first_route: lpm_registry::RouteTable,
+        second_route: lpm_registry::RouteTable,
+    ) -> (WorkspaceUnionResolution, WorkspaceUnionResolution) {
         let local = tokio::task::LocalSet::new();
         let (first, second) = local
             .run_until(async {
                 tokio::join!(
                     {
-                        let coordinator = Arc::clone(&coordinator);
+                        let coordinator = Arc::clone(coordinator);
                         tokio::task::spawn_local(async move {
                             scope(coordinator, 0, async {
                                 resolve_workspace_union(workspace_union_request_with_route_table(
@@ -2385,7 +2471,7 @@ mod tests {
                         })
                     },
                     {
-                        let coordinator = Arc::clone(&coordinator);
+                        let coordinator = Arc::clone(coordinator);
                         tokio::task::spawn_local(async move {
                             scope(coordinator, 1, async {
                                 resolve_workspace_union(workspace_union_request_with_route_table(
@@ -2399,14 +2485,7 @@ mod tests {
                 )
             })
             .await;
-        let projected = |resolution| match resolution {
-            WorkspaceUnionResolution::Projected(result) => Some(*result),
-            WorkspaceUnionResolution::Isolated(_) => None,
-        };
-        (
-            projected(first.unwrap().unwrap()),
-            projected(second.unwrap().unwrap()),
-        )
+        (first.unwrap().unwrap(), second.unwrap().unwrap())
     }
 
     async fn fact_caches_for_resolution_importers(
@@ -3401,6 +3480,149 @@ mod tests {
         coordinator.keep_failure(&mut kept, 0, primary);
         coordinator.keep_failure(&mut kept, 1, follow_on);
         assert_eq!(kept.unwrap().error_code(), "not_found");
+    }
+
+    /// Says whether a watched value is still alive.
+    type AliveCheck = Box<dyn Fn() -> bool + Send>;
+
+    /// Counts allocator trims, and how many ran while a watched value was
+    /// still alive.
+    #[derive(Clone, Default)]
+    struct TrimProbe {
+        trims: Arc<std::sync::atomic::AtomicUsize>,
+        trims_while_watched_alive: Arc<std::sync::atomic::AtomicUsize>,
+        watched: Arc<std::sync::Mutex<Vec<AliveCheck>>>,
+    }
+
+    impl TrimProbe {
+        fn trim(&self) -> AllocatorTrim {
+            let probe = self.clone();
+            Arc::new(move || {
+                probe
+                    .trims
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if probe.watched.lock().unwrap().iter().any(|alive| alive()) {
+                    probe
+                        .trims_while_watched_alive
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        }
+
+        fn watch<T: Send + Sync + 'static>(&self, value: &Arc<T>) {
+            let weak = Arc::downgrade(value);
+            self.watched
+                .lock()
+                .unwrap()
+                .push(Box::new(move || weak.upgrade().is_some()));
+        }
+
+        fn trims(&self) -> usize {
+            self.trims.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn trims_while_watched_alive(&self) -> usize {
+            self.trims_while_watched_alive
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn fact_cache_routes(coordinator: &WorkspaceResolutionCoordinator) -> usize {
+        coordinator.caches.fact_caches.lock().unwrap().len()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_union_trims_the_allocator_once_the_last_projection_is_dropped() {
+        let probe = TrimProbe::default();
+        let coordinator = Arc::new(
+            WorkspaceResolutionCoordinator::new_union_at_unix(2, None, current_unix_timestamp())
+                .with_union_allocator_trim(probe.trim()),
+        );
+        let route = || lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let (first, second) = workspace_union_resolutions(&coordinator, route(), route()).await;
+        for resolution in [&first, &second] {
+            let WorkspaceUnionResolution::Projected(projection) = resolution else {
+                panic!("both importers should project the union");
+            };
+            probe.watch(&projection.result.cache);
+        }
+
+        assert_eq!(
+            probe.trims(),
+            0,
+            "trimmed while every projection still held the metadata"
+        );
+        drop(first);
+        assert_eq!(
+            probe.trims(),
+            0,
+            "trimmed while one projection still held the metadata"
+        );
+        drop(second);
+        assert_eq!(
+            probe.trims(),
+            1,
+            "the last projection's drop must trim exactly once"
+        );
+        assert_eq!(
+            probe.trims_while_watched_alive(),
+            0,
+            "the trim ran before the union's metadata was gone"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn isolated_union_importers_clear_the_fact_caches_and_trim_once_both_are_done() {
+        let probe = TrimProbe::default();
+        let coordinator = Arc::new(
+            WorkspaceResolutionCoordinator::new_union_at_unix(2, None, current_unix_timestamp())
+                .with_union_allocator_trim(probe.trim()),
+        );
+        let (first_route, second_route) = (
+            credentialed_route_table("first-token"),
+            credentialed_route_table("second-token"),
+        );
+        let (first, second) =
+            workspace_union_resolutions(&coordinator, first_route.clone(), second_route.clone())
+                .await;
+        for resolution in [&first, &second] {
+            assert!(
+                matches!(
+                    resolution,
+                    WorkspaceUnionResolution::Isolated {
+                        release: Some(_),
+                        ..
+                    }
+                ),
+                "an importer resolving on its own must hold the union's release",
+            );
+        }
+        // Each importer then resolves on its own, through its route's fact cache.
+        for route in [&first_route, &second_route] {
+            let route_key = route.workspace_resolution_key().unwrap();
+            probe.watch(&coordinator.caches.fact_cache_for(&route_key));
+        }
+        assert_eq!(fact_cache_routes(&coordinator), 2);
+
+        drop(first);
+        assert_eq!(
+            probe.trims(),
+            0,
+            "trimmed while one importer was still resolving"
+        );
+        assert_eq!(fact_cache_routes(&coordinator), 2);
+        drop(second);
+        assert_eq!(probe.trims(), 1);
+        assert_eq!(
+            fact_cache_routes(&coordinator),
+            0,
+            "the fact caches outlived every importer's resolution"
+        );
+        assert_eq!(
+            probe.trims_while_watched_alive(),
+            0,
+            "the trim ran while a fact cache was still held"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

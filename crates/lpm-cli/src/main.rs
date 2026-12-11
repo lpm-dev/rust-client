@@ -175,10 +175,19 @@ fn configure_process_allocator() {
 /// boundary (such as dropping workspace resolution metadata caches).
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 pub(crate) fn trim_allocator_after_phase() {
-    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free top
-    // chunks back to the OS without invalidating any live allocations.
-    unsafe {
-        libc::malloc_trim(0);
+    fn trim() {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free
+        // top chunks back to the OS without invalidating any live allocations.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+    // The trim walks every arena under its lock for a few milliseconds; on
+    // the blocking pool it doesn't stall the runtime worker that dropped the
+    // last of the metadata, which other tasks may be waiting on.
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(trim)),
+        Err(_) => trim(),
     }
 }
 

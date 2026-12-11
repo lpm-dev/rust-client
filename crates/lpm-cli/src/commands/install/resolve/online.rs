@@ -112,6 +112,15 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseResult {
     pub(in crate::commands::install) deferred_engine_check: Option<DeferredEngineCheck>,
 }
 
+/// A resolution and the workspace union release it keeps alive. Fields drop
+/// in declaration order, so on every path the result, and with it this
+/// importer's hold on the union's metadata, goes before the release whose
+/// last drop trims the allocator.
+struct HeldResolution {
+    result: lpm_resolver::ResolveResult,
+    _union_release: Option<Arc<workspace_resolution::UnionMetadataRelease>>,
+}
+
 pub(in crate::commands::install) async fn run_online_resolution_phase(
     input: OnlineResolutionPhaseInput<'_>,
 ) -> Result<OnlineResolutionPhaseResult, LpmError> {
@@ -451,9 +460,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             .with_workspace_specs(workspace_specs)
                             .with_undeclared_names(promoted_workspace_registry_roots.clone());
 
-                        let (resolve_res, initial_batch_ms_measured): (
+                        let (resolve_res, initial_batch_ms_measured, union_release): (
                             Result<lpm_resolver::ResolveResult, LpmError>,
                             u128,
+                            Option<Arc<workspace_resolution::UnionMetadataRelease>>,
                         ) = if fusion_enabled_local {
                             let fetch_overlap_allowed_local = fetch_overlap_enabled(
                                 fusion_enabled_local,
@@ -716,13 +726,21 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 },
                             )
                             .await?;
+                            let union_release;
                             let res = match union_result {
-                        workspace_resolution::WorkspaceUnionResolution::Projected(result) => {
-                            drop(selected_package_tx);
-                            Ok(*result)
-                        }
-                        workspace_resolution::WorkspaceUnionResolution::Isolated(union_timing) => {
-                            lpm_resolver::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+                                workspace_resolution::WorkspaceUnionResolution::Projected(
+                                    projection,
+                                ) => {
+                                    drop(selected_package_tx);
+                                    union_release = projection.release;
+                                    Ok(*projection.result)
+                                }
+                                workspace_resolution::WorkspaceUnionResolution::Isolated {
+                                    timing: union_timing,
+                                    release,
+                                } => {
+                                    union_release = release;
+                                    lpm_resolver::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
                             arc_client.clone(),
                             resolver_root_dependencies.clone(),
                             override_set.clone(),
@@ -748,8 +766,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             result
                         })
                         .map_err(crate::resolver_error::resolver_error_to_lpm)
-                        }
-                    };
+                                }
+                            };
 
                             if let Some((dispatcher_handle, dispatcher_counters)) =
                                 spawned_speculation
@@ -775,7 +793,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 guard => drop(guard),
                             }
                             drop(held_selected_tx);
-                            (res, 0u128)
+                            (res, 0u128, union_release)
                         } else {
                             let dep_names: Vec<String> = deps
                                 .iter()
@@ -905,11 +923,15 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 skipped_auth: dispatcher_counters.skipped_auth,
                             });
 
-                            (resolve_res_legacy, batch_ms)
+                            (resolve_res_legacy, batch_ms, None)
                         };
                         initial_batch_ms = initial_batch_ms_measured;
 
-                        let resolve_result = resolve_res?;
+                        let held_resolution = HeldResolution {
+                            result: resolve_res?,
+                            _union_release: union_release,
+                        };
+                        let resolve_result = &held_resolution.result;
                         let ms = resolve_start.elapsed().as_millis();
 
                         let peer_rules_cfg = pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules);
@@ -960,6 +982,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             &resolve_result.cache,
                         );
                         let latest = build_latest_versions(&resolve_result.cache);
+                        drop(held_resolution);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
                         apply_post_resolve_directory_link_fixup(
                             &mut packages,
