@@ -6,10 +6,11 @@ mod walk;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::Security::{
-    CopySid, DeriveCapabilitySidsFromName, GetLengthSid, GetSecurityDescriptorControl,
-    GetTokenInformation, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+    CopySid, DeriveCapabilitySidsFromName, GetKernelObjectSecurity, GetLengthSid,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+    SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
     SECURITY_DESCRIPTOR_CONTROL, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
     TokenUser,
 };
@@ -504,38 +505,73 @@ pub fn required_metadata_setup(roots: &[PathBuf]) -> Result<Vec<PathBuf>, AppCon
     Ok(missing)
 }
 
+/// A security descriptor as its object stores it.
+struct StoredDescriptor(Vec<u32>);
+
+impl StoredDescriptor {
+    fn as_raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+/// The object's DACL as it stores it, inside the descriptor holding it.
+///
+/// Not as `GetSecurityInfo` gives it: that shows a DACL kept from before
+/// automatic inheritance as automatic inheritance would have made it, the
+/// entries its parent hands down marked inherited, or the whole list
+/// protected when it lacks one of them. Written back, that is what would
+/// be stored.
 fn read_dacl(
     handle: &HandleGuard,
     path: &Path,
-) -> Result<(*mut ACL, LocalAllocGuard), AppContainerError> {
-    let mut acl = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: the live handle has READ_CONTROL and all out parameters are initialized.
-    let error = unsafe {
-        GetSecurityInfo(
-            handle.as_raw(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut acl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
+) -> Result<(*mut ACL, StoredDescriptor), AppContainerError> {
+    let failed = |win32_error| AppContainerError::ReadDacl {
+        path: path.to_path_buf(),
+        win32_error,
     };
-    if error != ERROR_SUCCESS {
-        return Err(AppContainerError::ReadDacl {
-            path: path.to_path_buf(),
-            win32_error: error,
-        });
+    let mut descriptor = StoredDescriptor(vec![0; 128]);
+    loop {
+        let length = (descriptor.0.len() * std::mem::size_of::<u32>()) as u32;
+        let mut needed = 0;
+        // SAFETY: the live handle has READ_CONTROL and the buffer holds `length` bytes.
+        if unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_raw(),
+                length,
+                &mut needed,
+            )
+        } != 0
+        {
+            break;
+        }
+        // SAFETY: reads this thread's last error.
+        let error = unsafe { GetLastError() };
+        if error != ERROR_INSUFFICIENT_BUFFER || needed <= length {
+            return Err(failed(error));
+        }
+        descriptor
+            .0
+            .resize((needed as usize).div_ceil(std::mem::size_of::<u32>()), 0);
     }
-    let guard = LocalAllocGuard(descriptor.cast());
-    if acl.is_null() {
+    let (mut present, mut defaulted) = (0, 0);
+    let mut acl = ptr::null_mut();
+    // SAFETY: the buffer holds the self-relative descriptor just read, and
+    // every output is initialized.
+    if unsafe {
+        GetSecurityDescriptorDacl(descriptor.as_raw(), &mut present, &mut acl, &mut defaulted)
+    } == 0
+    {
+        // SAFETY: reads this thread's last error.
+        return Err(failed(unsafe { GetLastError() }));
+    }
+    if present == 0 || acl.is_null() {
         return Err(AppContainerError::NullDacl {
             path: path.to_path_buf(),
         });
     }
-    Ok((acl, guard))
+    Ok((acl, descriptor))
 }
 
 fn has_grant(
@@ -596,11 +632,13 @@ impl DaclInheritance {
     const BITS: SECURITY_DESCRIPTOR_CONTROL = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
 
     /// What the descriptor [`read_dacl`] returned says of its object.
-    fn of(descriptor: &LocalAllocGuard) -> Result<Self, AppContainerError> {
+    fn of(descriptor: &StoredDescriptor) -> Result<Self, AppContainerError> {
         let mut control = 0;
         let mut revision = 0;
         // SAFETY: the descriptor is live and both outputs are correctly typed.
-        if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+        if unsafe { GetSecurityDescriptorControl(descriptor.as_raw(), &mut control, &mut revision) }
+            == 0
+        {
             return Err(last_error("read how a sandbox permission target inherits"));
         }
         Ok(Self(control & Self::BITS))
@@ -1812,7 +1850,11 @@ mod tests {
         // SAFETY: the descriptor is live and both out parameters are correctly typed.
         assert_ne!(
             unsafe {
-                GetSecurityDescriptorControl(old_descriptor.0, &mut old_control, &mut revision)
+                GetSecurityDescriptorControl(
+                    old_descriptor.as_raw(),
+                    &mut old_control,
+                    &mut revision,
+                )
             },
             0
         );
@@ -1831,7 +1873,11 @@ mod tests {
         // SAFETY: the descriptor is live and both out parameters are correctly typed.
         assert_ne!(
             unsafe {
-                GetSecurityDescriptorControl(new_descriptor.0, &mut new_control, &mut revision)
+                GetSecurityDescriptorControl(
+                    new_descriptor.as_raw(),
+                    &mut new_control,
+                    &mut revision,
+                )
             },
             0
         );
@@ -2018,6 +2064,65 @@ mod tests {
             "the link is named before it is granted"
         );
         assert!(!link_grants(&link, sid.0, LINK_ACCESS));
+    }
+
+    #[test]
+    fn a_run_leaves_a_link_s_dacl_as_stored_when_its_folder_hands_down_the_same_entries() {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        keep_from_before_auto_inheritance(&[link.parent().unwrap(), &link]);
+        let before = stored_dacl(&link);
+        let sid = derive_appcontainer_sid("LpmRunKeptLinkTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+
+        access.resolve_links(std::slice::from_ref(&link)).unwrap();
+        let resolvable = stored_dacl(&link);
+        access.release();
+
+        assert_eq!(stored_dacl(&link), before, "while resolvable: {resolvable}");
+    }
+
+    #[test]
+    fn a_run_leaves_a_directory_it_passes_through_or_lists_as_stored_when_its_parent_hands_down_the_same_entries()
+     {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let sid = derive_appcontainer_sid("LpmRunKeptDirectoryTest").unwrap();
+        for access in [METADATA_ACCESS, LIST_ACCESS] {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("passed");
+            std::fs::create_dir(&directory).unwrap();
+            keep_from_before_auto_inheritance(&[root.path(), &directory]);
+            let before = stored_dacl(&directory);
+
+            update_ace(&directory, sid.0, Some((access, 0))).unwrap();
+            let open = stored_dacl(&directory);
+            update_ace(&directory, sid.0, None).unwrap();
+
+            assert_eq!(
+                stored_dacl(&directory),
+                before,
+                "access {access:#x}, while open: {open}"
+            );
+        }
+    }
+
+    #[test]
+    fn denying_a_secret_and_taking_the_denial_back_leaves_its_dacl_as_stored_when_its_folder_hands_down_the_same_entries()
+     {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join(".env");
+        std::fs::write(&secret, "TOKEN=1").unwrap();
+        keep_from_before_auto_inheritance(&[root.path(), &secret]);
+        let before = stored_dacl(&secret);
+        let sid = derive_appcontainer_sid("LpmRunKeptSecretTest").unwrap();
+
+        deny_appcontainer_read(&secret, sid.0).unwrap();
+        let denied = stored_dacl(&secret);
+        remove_appcontainer_read_deny(&secret, sid.0).unwrap();
+
+        assert_eq!(stored_dacl(&secret), before, "while denied: {denied}");
     }
 
     #[test]
@@ -2536,7 +2641,9 @@ mod tests {
     /// DACL's protected and auto-inherited flags.
     #[test]
     fn a_removal_leaves_a_hard_linked_file_it_never_granted_untouched() {
-        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+        };
 
         let temporary = tempfile::tempdir().unwrap();
         let tool = temporary.path().join("tool");

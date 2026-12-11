@@ -1009,6 +1009,27 @@ mod tests {
     }
 
     #[test]
+    fn granting_and_revoking_a_tree_leaves_each_dacl_in_it_as_stored_when_each_folder_hands_down_the_same_entries()
+     {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let root = tempfile::tempdir().unwrap();
+        let (tree, link) = tree_with_a_link(root.path(), "kept");
+        let inner = tree.join("inner");
+        let file = inner.join("file.txt");
+        let paths = [root.path(), &tree, &inner, &file, &link];
+        keep_from_before_auto_inheritance(&paths);
+        let stored = || paths.map(stored_dacl);
+        let before = stored();
+        let sid = derive_appcontainer_sid("LpmIdentityKeptTreeTest").unwrap();
+
+        grant_dacl_ace_to_tree(&tree, None, sid.0, FILE_GENERIC_READ, true).unwrap();
+        let granted = stored();
+        revoke_tree(&tree, sid.0, true).unwrap();
+
+        assert_eq!(stored(), before, "while granted: {granted:#?}");
+    }
+
+    #[test]
     fn a_sweep_takes_a_dead_profiles_access_off_the_links_inside_a_tree_too() {
         let live_name = unique_name("LpmSweepLinkLive");
         let live = create_or_reuse_appcontainer_sid(&live_name).unwrap();

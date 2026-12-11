@@ -72,8 +72,8 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS,
+    SetEntriesInAclW, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -206,13 +206,12 @@ pub enum AppContainerError {
         /// `GetLastError` reading.
         last_error: u32,
     },
-    /// Reading the existing DACL via `GetNamedSecurityInfoW` failed.
+    /// Opening a path for its DACL, or reading the DACL, failed.
     #[error("cannot read permissions for {path}: Win32 error {win32_error}")]
     ReadDacl {
         /// Path whose DACL we tried to read.
         path: PathBuf,
-        /// `WIN32_ERROR` returned by the call (NOT GetLastError —
-        /// `GetNamedSecurityInfoW` returns the error directly).
+        /// The `WIN32_ERROR` the open or the read failed with.
         win32_error: u32,
     },
     /// `SetEntriesInAclW` failed merging the AppContainer ACE.
@@ -2641,6 +2640,131 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    /// `path`, a link as itself, opened for `access` to its permissions.
+    fn open_as_itself(path: &Path, access: u32) -> HandleGuard {
+        let wide = to_wide_with_nul(path.as_os_str());
+        // SAFETY: the path is NUL-terminated and no handle is inherited.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE, "open {}", path.display());
+        HandleGuard(raw)
+    }
+
+    /// `path`'s DACL as stored, a link's its own, in SDDL with the flags
+    /// that say how it inherits. Where `GetSecurityInfo` shows a DACL kept
+    /// from before automatic inheritance as automatic inheritance would
+    /// have made it, this shows it as it is.
+    pub(super) fn stored_dacl(path: &Path) -> String {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::GetKernelObjectSecurity;
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+        let handle = open_as_itself(path, READ_CONTROL);
+        let mut length = 0;
+        // SAFETY: the sizing call supplies a null buffer of length zero.
+        unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                0,
+                &mut length,
+            );
+        }
+        let mut descriptor = vec![0u32; (length as usize).div_ceil(std::mem::size_of::<u32>())];
+        // SAFETY: the aligned buffer holds at least `length` bytes.
+        let read = unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        };
+        assert_ne!(read, 0, "read the DACL of {}", path.display());
+        let mut text = ptr::null_mut();
+        // SAFETY: the buffer holds the self-relative descriptor just read.
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor.as_mut_ptr().cast(),
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(converted, 0, "write the DACL of {} as SDDL", path.display());
+        let _text = LocalAllocGuard(text.cast());
+        // SAFETY: the string is NUL-terminated, and the units before the NUL
+        // are initialized.
+        unsafe {
+            let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+        }
+    }
+
+    /// Stores, as each of `paths`' DACL, the one a CI runner's temporary
+    /// folders hold: full access for SYSTEM, the administrators and this
+    /// user, each passed on to what is made inside a folder, as entries of
+    /// its own. A parent given it hands down the very entries its children
+    /// then hold of their own, as a DACL kept from before automatic
+    /// inheritance does.
+    pub(super) fn keep_from_before_auto_inheritance(paths: &[&Path]) {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::SetKernelObjectSecurity;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, READ_CONTROL, WRITE_DAC,
+        };
+        let user = setup::current_user_sid().unwrap();
+        for path in paths {
+            let attributes = std::fs::symlink_metadata(path).unwrap().file_attributes();
+            // What a folder passes on to a file holds no inheritance of its own.
+            let passed_on = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                "OICI"
+            } else {
+                ""
+            };
+            let sddl = format!(
+                "D:(A;{passed_on};FA;;;SY)(A;{passed_on};FA;;;BA)(A;{passed_on};FA;;;{user})"
+            );
+            let wide = to_wide_with_nul(OsStr::new(&sddl));
+            let mut descriptor = ptr::null_mut();
+            // SAFETY: the SDDL is NUL-terminated and the descriptor is an output.
+            let made = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(made, 0, "{sddl}");
+            let _descriptor = LocalAllocGuard(descriptor);
+            let handle = open_as_itself(path, READ_CONTROL | WRITE_DAC);
+            // SAFETY: the handle is open for WRITE_DAC and the descriptor is
+            // live; it asks for no automatic inheritance, so it is stored as it is.
+            let written = unsafe {
+                SetKernelObjectSecurity(handle.as_raw(), DACL_SECURITY_INFORMATION, descriptor)
+            };
+            assert_ne!(written, 0, "store the DACL of {}", path.display());
+            assert_eq!(stored_dacl(path), sddl, "{}", path.display());
+        }
     }
 
     #[test]
