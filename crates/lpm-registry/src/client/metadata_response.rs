@@ -134,33 +134,27 @@ impl<'c> MetadataReplay<'c> {
     }
 }
 
-/// The headers a reader's caller takes from the first answer and stores its
-/// body under: the validator and the caching rules. A replay that answers
-/// with others is another document, or the same one under other rules, and
-/// its body can't be stored as the first answer's.
+/// What a reader's caller takes from the first answer and stores its body
+/// under: the validator and the caching rules the answer's headers make,
+/// `Age` included. A replay that answers with others is another document,
+/// or the same one under other rules, and its body can't be stored as the
+/// first answer's.
 struct DocumentHeaders {
     etag: Option<reqwest::header::HeaderValue>,
-    cache_control: Vec<reqwest::header::HeaderValue>,
+    directive: super::cache::MetadataCacheDirective,
 }
 
 impl DocumentHeaders {
     fn of(headers: &reqwest::header::HeaderMap) -> Self {
         Self {
             etag: headers.get(reqwest::header::ETAG).cloned(),
-            cache_control: headers
-                .get_all(reqwest::header::CACHE_CONTROL)
-                .iter()
-                .cloned()
-                .collect(),
+            directive: RegistryClient::metadata_cache_directive(headers),
         }
     }
 
     fn match_answer(&self, headers: &reqwest::header::HeaderMap) -> bool {
         headers.get(reqwest::header::ETAG) == self.etag.as_ref()
-            && headers
-                .get_all(reqwest::header::CACHE_CONTROL)
-                .iter()
-                .eq(self.cache_control.iter())
+            && RegistryClient::metadata_cache_directive(headers) == self.directive
     }
 }
 
@@ -240,8 +234,8 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_the_same_document_only_with_the_same_validator_and_caching_rules() {
-        let headers = |etag: Option<&str>, cache_control: &[&str]| {
+    fn an_answer_is_the_same_document_only_with_the_same_validator_and_cache_directive() {
+        let headers = |etag: Option<&str>, cache_control: &[&str], age: &str| {
             let mut headers = reqwest::header::HeaderMap::new();
             if let Some(etag) = etag {
                 headers.insert(reqwest::header::ETAG, etag.parse().unwrap());
@@ -249,16 +243,27 @@ mod tests {
             for value in cache_control {
                 headers.append(reqwest::header::CACHE_CONTROL, value.parse().unwrap());
             }
-            headers.insert(reqwest::header::AGE, "120".parse().unwrap());
+            headers.insert(reqwest::header::AGE, age.parse().unwrap());
             headers
         };
-        let first = DocumentHeaders::of(&headers(Some("\"v2\""), &["max-age=300"]));
+        let first = DocumentHeaders::of(&headers(Some("\"v2\""), &["max-age=300"], "120"));
 
-        assert!(first.match_answer(&headers(Some("\"v2\""), &["max-age=300"])));
-        assert!(!first.match_answer(&headers(Some("\"v1\""), &["max-age=300"])));
-        assert!(!first.match_answer(&headers(None, &["max-age=300"])));
-        assert!(!first.match_answer(&headers(Some("\"v2\""), &["no-store"])));
-        assert!(!first.match_answer(&headers(Some("\"v2\""), &["max-age=300", "no-store"])));
-        assert!(DocumentHeaders::of(&headers(None, &[])).match_answer(&headers(None, &[])));
+        assert!(first.match_answer(&headers(Some("\"v2\""), &["max-age=300"], "30")));
+        assert!(first.match_answer(&headers(Some("\"v2\""), &["max-age = 300"], "30")));
+        assert!(!first.match_answer(&headers(Some("\"v1\""), &["max-age=300"], "120")));
+        assert!(!first.match_answer(&headers(None, &["max-age=300"], "120")));
+        assert!(!first.match_answer(&headers(Some("\"v2\""), &["no-store"], "120")));
+        assert!(!first.match_answer(&headers(
+            Some("\"v2\""),
+            &["max-age=300", "no-store"],
+            "120"
+        )));
+        assert!(
+            !first.match_answer(&headers(Some("\"v2\""), &["max-age=300"], "600")),
+            "a copy older than its lifetime may not be reused when stale"
+        );
+        assert!(
+            DocumentHeaders::of(&headers(None, &[], "0")).match_answer(&headers(None, &[], "0"))
+        );
     }
 }

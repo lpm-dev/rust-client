@@ -180,10 +180,10 @@ async fn read_metadata_body(
             Err(error @ lpm_http::ResponseBodyError::Read(_)) => error,
             Err(error) => return (Err(MetadataBodyFailure::Body(error)), guard),
         };
-        // The budget no longer covers what was read, so neither may the
-        // allocation while the replay waits.
-        drop(guard);
+        // What was read goes before the budget that covers it, so no other
+        // read takes the budget while this one still holds the bytes.
         *body = Vec::new();
+        drop(guard);
         response = match retry.after_broken_body(&error).await {
             Ok(Some(response)) => response,
             Ok(None) => return (Err(MetadataBodyFailure::Body(error)), None),
