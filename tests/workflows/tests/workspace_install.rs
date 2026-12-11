@@ -5898,6 +5898,82 @@ async fn an_optional_workspace_peer_with_mismatched_engines_is_left_out_of_a_con
 }
 
 #[tokio::test]
+async fn an_optional_workspace_peer_a_consumer_also_declares_optional_is_left_out_with_omit_optional()
+ {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        for (dir, args) in [("packages/app", &[][..]), ("", &["--recursive"][..])] {
+            let project = TempProject::empty(
+                r#"{
+  "name": "optional-peer-declared-optional",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+            );
+            write_members(
+                &project,
+                &[
+                    (
+                        "native",
+                        r#"{ "name": "@fixture/native", "version": "1.0.0", "engines": { "node": ">=999.0.0" } }"#,
+                        "module.exports = 'native';\n",
+                    ),
+                    (
+                        "lib",
+                        r#"{
+  "name": "@fixture/lib",
+  "version": "1.0.0",
+  "peerDependencies": { "@fixture/native": "workspace:*" },
+  "peerDependenciesMeta": { "@fixture/native": { "optional": true } }
+}"#,
+                        "let native;\ntry { native = require('@fixture/native'); } catch (error) { native = 'none'; }\nmodule.exports = 'lib+' + native;\n",
+                    ),
+                    (
+                        "app",
+                        r#"{
+  "name": "@fixture/app",
+  "version": "1.0.0",
+  "dependencies": { "@fixture/lib": "workspace:*" },
+  "optionalDependencies": { "@fixture/native": "workspace:*" }
+}"#,
+                        "",
+                    ),
+                ],
+            );
+            for step in ["cold", "warm", "frozen", "offline"] {
+                let mut command = lpm_with_registry(&project, &mock.url());
+                support::configure_fake_node(&mut command, &project, "20.0.0");
+                command
+                    .env("LPM_STORE_VERSION", store_version)
+                    .current_dir(project.path().join(dir))
+                    .arg("install")
+                    .args(INSTALL_FLAGS)
+                    .args(args)
+                    .args(["--omit", "optional"]);
+                match step {
+                    "frozen" => {
+                        command.arg("--frozen-lockfile");
+                    }
+                    "offline" => {
+                        command.arg("--offline");
+                    }
+                    _ => {}
+                }
+                let output = command.output().expect("run install");
+                let context = format!("{store_version}, {dir:?} {args:?}, {step} install");
+                assert_install_succeeded(&output, &context);
+                assert_eq!(
+                    node_require(&project, "packages/app", "@fixture/lib"),
+                    "lib+none",
+                    "{context}: the omitted optional peer isn't installed for the consumer",
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_offline_install_leaving_out_optional_dependencies_keeps_a_members_workspace_peer() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(
@@ -7416,7 +7492,7 @@ fn install_with(
 #[tokio::test]
 async fn an_own_workspace_peer_finds_its_own_registry_dependencies() {
     let mock = MockRegistry::start().await;
-    for store_version in ["v2", "v3"] {
+    for store_version in ["v1", "v2", "v3"] {
         for linker in ["hoisted", "isolated"] {
             for (dir, recursive) in [("packages/app", false), ("", true)] {
                 let project = own_peer_with_registry_dependencies(&mock).await;
@@ -10759,6 +10835,279 @@ fn member_bin_shim(project: &TempProject, dir: &str, command: &str) -> std::path
         .join("node_modules/.bin")
         .join(name)
 }
+
+#[tokio::test]
+async fn a_member_bin_built_after_an_install_is_shimmed_by_the_next_install() {
+    let mock = MockRegistry::start().await;
+    for store_version in ["v1", "v2", "v3"] {
+        for (dir, args) in [
+            ("packages/app", &[][..]),
+            ("", &["--recursive"][..]),
+            ("", &[][..]),
+        ] {
+            let context = format!("{store_version}, {dir:?} {args:?}");
+            let project = TempProject::empty(
+                r#"{ "name": "late-bin", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+            );
+            write_members(
+                &project,
+                &[
+                    (
+                        "tool",
+                        r#"{ "name": "tool", "version": "1.0.0", "bin": { "tool-cli": "dist/cli.js" } }"#,
+                        "",
+                    ),
+                    (
+                        "app",
+                        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "tool": "workspace:*" } }"#,
+                        "",
+                    ),
+                ],
+            );
+            // The build writes into a folder that exists already, so the
+            // member's own folder doesn't change.
+            project.write_file("packages/tool/dist/.gitkeep", "");
+            let bare_install = || {
+                lpm(&project)
+                    .env("LPM_REGISTRY_URL", mock.url())
+                    .env("LPM_STORE_VERSION", store_version)
+                    .current_dir(project.path().join(dir))
+                    .arg("install")
+                    .args(args)
+                    .output()
+                    .expect("run install")
+            };
+            assert_install_succeeded(
+                &install_with(&project, &mock, dir, store_version, args),
+                &format!("{context}: before the tool is built"),
+            );
+            assert_install_succeeded(
+                &bare_install(),
+                &format!("{context}: again before the tool is built"),
+            );
+            let shim = member_bin_shim(&project, "packages/app", "tool-cli");
+            assert!(
+                shim.symlink_metadata().is_err(),
+                "{context}: a bin whose script isn't built yet has no shim"
+            );
+
+            project.write_file(
+                "packages/tool/dist/cli.js",
+                "#!/usr/bin/env node\nprocess.stdout.write('built');\n",
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    project.path().join("packages/tool/dist/cli.js"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            // As a user runs it: a bare install takes the fast lane when the
+            // project looks up to date.
+            for step in ["after the tool is built", "once nothing changed"] {
+                assert_install_succeeded(&bare_install(), &format!("{context}: {step}"));
+                assert!(
+                    shim.symlink_metadata().is_ok(),
+                    "{context}: {step}, the bin built since the last install has its shim"
+                );
+                #[cfg(unix)]
+                {
+                    let ran = std::process::Command::new(&shim)
+                        .output()
+                        .expect("run the shim");
+                    assert_eq!(
+                        String::from_utf8_lossy(&ran.stdout),
+                        "built",
+                        "{context}: {step}, the shim runs the built script\nstderr: {}",
+                        String::from_utf8_lossy(&ran.stderr)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bin_a_member_only_install_left_out_reaches_the_workspace_roots_fast_lane() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{ "name": "late-bin-member", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "tool",
+                r#"{ "name": "tool", "version": "1.0.0", "bin": { "tool-cli": "dist/cli.js" } }"#,
+                "",
+            ),
+            (
+                "app",
+                r#"{ "name": "app", "version": "1.0.0", "dependencies": { "tool": "workspace:*" } }"#,
+                "",
+            ),
+        ],
+    );
+    let script = project.path().join("packages/tool/dist/cli.js");
+    let build = || {
+        project.write_file("packages/tool/dist/cli.js", "#!/usr/bin/env node\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    let bare_install = |dir: &str, args: &[&str]| {
+        lpm(&project)
+            .env("LPM_REGISTRY_URL", mock.url())
+            .env("LPM_STORE_VERSION", "v2")
+            .current_dir(project.path().join(dir))
+            .arg("install")
+            .args(args)
+            .output()
+            .expect("run install")
+    };
+    build();
+    assert_install_succeeded(&install_with(&project, &mock, "", "v2", &[]), "first");
+    assert_install_succeeded(&bare_install("", &[]), "the root's fast lane is recorded");
+    let shim = member_bin_shim(&project, "packages/app", "tool-cli");
+    assert!(shim.symlink_metadata().is_ok());
+
+    // The member's own install links it again and leaves the bin out, then
+    // the tool builds it.
+    std::fs::remove_file(&script).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/app/node_modules")).unwrap();
+    assert_install_succeeded(
+        &bare_install("packages/app", &[]),
+        "the member, with the bin unbuilt",
+    );
+    assert!(shim.symlink_metadata().is_err());
+    build();
+
+    assert_install_succeeded(&bare_install("", &[]), "the root, after the build");
+    assert!(
+        shim.symlink_metadata().is_ok(),
+        "the root's install shims the bin the member's install left out"
+    );
+}
+
+#[tokio::test]
+async fn a_member_linked_to_a_publish_directory_built_after_an_install_gets_its_bin_shim() {
+    let mock = MockRegistry::start().await;
+    for dir in ["packages/app", ""] {
+        let project = TempProject::empty(
+            r#"{ "name": "late-publish-dir", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        write_members(
+            &project,
+            &[
+                (
+                    "tool",
+                    r#"{ "name": "tool", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+                    "",
+                ),
+                (
+                    "app",
+                    r#"{ "name": "app", "version": "1.0.0", "dependencies": { "tool": "workspace:*" } }"#,
+                    "",
+                ),
+            ],
+        );
+        project.write_file("packages/tool/dist/.gitkeep", "");
+        let bare_install = || {
+            lpm(&project)
+                .env("LPM_REGISTRY_URL", mock.url())
+                .env("LPM_STORE_VERSION", "v2")
+                .current_dir(project.path().join(dir))
+                .arg("install")
+                .output()
+                .expect("run install")
+        };
+        assert_install_succeeded(
+            &install_with(&project, &mock, dir, "v2", &[]),
+            &format!("{dir:?}: before the tool is built"),
+        );
+        assert_install_succeeded(&bare_install(), &format!("{dir:?}: again"));
+
+        project.write_file(
+            "packages/tool/dist/package.json",
+            r#"{ "name": "tool", "version": "1.0.0", "bin": { "tool-cli": "cli.js" } }"#,
+        );
+        project.write_file(
+            "packages/tool/dist/cli.js",
+            "#!/usr/bin/env node\nprocess.stdout.write('built');\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                project.path().join("packages/tool/dist/cli.js"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        assert_install_succeeded(&bare_install(), &format!("{dir:?}: after the build"));
+        assert!(
+            member_bin_shim(&project, "packages/app", "tool-cli")
+                .symlink_metadata()
+                .is_ok(),
+            "{dir:?}: the bin of the built publish directory has its shim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_root_shims_the_bin_a_member_builds_in_an_install_the_root_is_up_to_date_for() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{ "name": "late-root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "dependencies": { "tool": "workspace:*" } }"#,
+    );
+    project.write_file(
+        "packages/tool/package.json",
+        &format!(
+            r#"{{ "name": "tool", "version": "1.0.0", "bin": {{ "tool-cli": "bin/cli.js" }}, "scripts": {{ "postinstall": "{GENERATE_BIN_ONCE_ASKED}" }} }}"#
+        ),
+    );
+    assert_install_succeeded(
+        &install_with(&project, &mock, "", "v2", &["--recursive"]),
+        "before the tool builds its bin",
+    );
+    let shim = member_bin_shim(&project, "", "tool-cli");
+    assert!(shim.symlink_metadata().is_err());
+    let warm = install_with(&project, &mock, "", "v2", &["--recursive"]);
+    assert_install_succeeded(&warm, "again, with nothing built");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert!(
+        !said.contains("workspace member bin tool-cli"),
+        "an install that changes nothing links the root's members no more: {said}"
+    );
+
+    // The tool installs again and builds its bin; nothing the root records
+    // changed.
+    project.write_file("packages/tool/build-now", "");
+    std::fs::remove_file(project.path().join("packages/tool/.lpm/install-hash")).unwrap();
+    assert_install_succeeded(
+        &install_with(&project, &mock, "", "v2", &["--recursive"]),
+        "once the tool builds its bin",
+    );
+    assert!(
+        project.path().join("packages/tool/bin/cli.js").exists(),
+        "the tool built its bin"
+    );
+    assert!(
+        shim.symlink_metadata().is_ok(),
+        "the root shims the bin in the install that built it"
+    );
+}
+
+/// A postinstall that builds `bin/cli.js` once `build-now` exists.
+const GENERATE_BIN_ONCE_ASKED: &str = r#"node -e \"const fs=require('fs');if(fs.existsSync('build-now')){fs.mkdirSync('bin',{recursive:true});fs.writeFileSync('bin/cli.js','#!/usr/bin/env node\\n');fs.chmodSync('bin/cli.js',0o755)}\""#;
 
 const GENERATE_BIN: &str = r#"node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.writeFileSync('bin/cli.js','#!/usr/bin/env node\\n');fs.chmodSync('bin/cli.js',0o755)\""#;
 

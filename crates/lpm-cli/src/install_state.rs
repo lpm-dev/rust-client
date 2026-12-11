@@ -1361,6 +1361,32 @@ fn check_install_state_with_paths(
     hash_context: InstallHashContext<'_>,
     allow_mtime_fast_path: bool,
 ) -> InstallState {
+    let mut state = check_recorded_install_state(
+        paths,
+        pkg_content,
+        linker_mode,
+        object_integrity_policy,
+        store_version,
+        hash_context,
+        allow_mtime_fast_path,
+    );
+    // A member bin left out because its script wasn't built yet changes
+    // nothing an install records, so building it never makes one stale.
+    if state.up_to_date && !lpm_linker::v2::workspace_member_bins_ready(paths.project_dir) {
+        state.up_to_date = false;
+    }
+    state
+}
+
+fn check_recorded_install_state(
+    paths: FreshnessPaths<'_>,
+    pkg_content: &str,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    store_version: lpm_store::StoreVersion,
+    hash_context: InstallHashContext<'_>,
+    allow_mtime_fast_path: bool,
+) -> InstallState {
     let project_dir = paths.project_dir;
     let platform = PlatformTuple::current();
     if allow_mtime_fast_path
