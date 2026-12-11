@@ -64,6 +64,48 @@ pub(crate) fn render_profile_with_toolchain(
     build_cache_isolation: bool,
     apple_developer: Option<AppleDeveloper<'_>>,
 ) -> Result<String, SandboxError> {
+    render_profile_widening(
+        spec,
+        deny_outbound_network,
+        build_cache_isolation,
+        apple_developer,
+        DependencyWidening::Estimated,
+    )
+    .map(|(profile, _)| profile)
+}
+
+/// How many of the spec's dependency package roots
+/// ([`SandboxSpec::dependency_package_roots`]) a profile grants whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DependencyWidening {
+    /// Only as many as the dependency rules need to stay within
+    /// [`READ_RULES_LIMIT`], past which the kernel takes no profile. The
+    /// macOS backend then tries the profile, and grants one root more while
+    /// the kernel finds it too large.
+    Estimated,
+    /// The given number, those that hold the most rule bytes first.
+    Roots(usize),
+}
+
+/// How a profile granted its dependency folders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DependencyReads {
+    /// Package roots granted whole, each with how many of the folders it
+    /// holds.
+    pub(crate) widened: Vec<(PathBuf, usize)>,
+    /// Package roots that hold dependency folders, which could be.
+    pub(crate) widenable: usize,
+}
+
+/// [`render_profile_with_toolchain`], granting dependency package roots
+/// whole as `widening` says.
+pub(crate) fn render_profile_widening(
+    spec: &SandboxSpec,
+    deny_outbound_network: bool,
+    build_cache_isolation: bool,
+    apple_developer: Option<AppleDeveloper<'_>>,
+    widening: DependencyWidening,
+) -> Result<(String, DependencyReads), SandboxError> {
     let developer_dir = apple_developer
         .map(|apple| {
             let dir = if apple.dir == Path::new(COMMAND_LINE_TOOLS) {
@@ -157,7 +199,13 @@ pub(crate) fn render_profile_with_toolchain(
             + BUNDLED_XPC_SERVICE_REFUSAL.len()
             + network_services
             + 128 * extras.len()
-            + 128 * spec.unix_socket_connect_allow.len(),
+            + 128 * spec.unix_socket_connect_allow.len()
+            + spec
+                .dependency_read_dirs
+                .iter()
+                .map(|path| path.as_os_str().len())
+                .sum::<usize>()
+                .min(READ_RULES_LIMIT),
     );
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
@@ -177,7 +225,13 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("(allow file-read-metadata)\n");
     out.push('\n');
 
-    render_workspace_folders(&mut out, spec);
+    let workspace_regex_bytes = render_workspace_folders(&mut out, spec);
+    let dependency_reads = render_dependency_reads(
+        &mut out,
+        spec,
+        READ_RULES_LIMIT.saturating_sub(workspace_regex_bytes),
+        widening,
+    )?;
 
     out.push_str("(allow file-read*\n");
     // Stat-the-root is required by the dyld loader on macOS; without
@@ -185,11 +239,6 @@ pub(crate) fn render_profile_with_toolchain(
     // deny-default profile.
     out.push_str("  (literal \"/\")\n");
     push_subpath_rule(&mut out, &package_dir);
-    for path in &spec.dependency_read_dirs {
-        let canonical = canonicalize_or_passthrough(path, "dependency read directory")?;
-        let quoted = quoted_path(&canonical, "dependency read directory")?;
-        push_subpath_rule(&mut out, &quoted);
-    }
     let canon_source_dirs = spec
         .source_read_dirs
         .iter()
@@ -466,7 +515,7 @@ pub(crate) fn render_profile_with_toolchain(
     out.push_str("(allow iokit-open)\n");
     out.push_str(BUNDLED_XPC_SERVICE_REFUSAL);
 
-    Ok(out)
+    Ok((out, dependency_reads))
 }
 
 /// The Xcode bundle a developer directory belongs to, when it is Xcode's
@@ -790,7 +839,8 @@ fn push_filter_rule(out: &mut String, filter: &str, quoted: &str) {
 /// several, their shared prefixes spelled once; the rules of a level are
 /// cut to a size the kernel takes ([`REGEX_PATH_BUDGET`]). A folder, or a
 /// nested project it withholds, that the profile can't spell isn't granted.
-fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
+/// Returns the bytes of the regexes it wrote ([`READ_RULES_LIMIT`]).
+fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) -> usize {
     let resolved = WorkspaceFolders::of(spec);
     let mut levels: Vec<(Vec<&str>, Vec<&str>, Vec<String>)> = Vec::new();
     let mut holders: Vec<&Path> = Vec::new();
@@ -826,9 +876,10 @@ fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
         }
     }
     if levels.is_empty() {
-        return;
+        return 0;
     }
     let shape = withheld_shape();
+    let mut regex_bytes = 0;
     let mut pattern = String::new();
     for (folders, excluded, spanning) in &mut levels {
         // Sorted by bytes, the paths that share a prefix are neighbours.
@@ -842,12 +893,14 @@ fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
             pattern.push_str("(/.*)?$");
             out.push_str("(allow file-read* ");
             push_regex_filter(out, &pattern);
+            regex_bytes += pattern.len();
             out.push_str(")\n(deny file-read* ");
             pattern.truncate(anchored);
             pattern.push_str("/(");
             pattern.push_str(&shape);
             pattern.push_str(")$");
             push_regex_filter(out, &pattern);
+            regex_bytes += pattern.len();
             out.push_str(")\n");
         }
         excluded.sort_unstable();
@@ -859,15 +912,18 @@ fn render_workspace_folders(out: &mut String, spec: &SandboxSpec) {
             pattern.push_str(")(/.*)?$");
             out.push_str("(deny file-read* ");
             push_regex_filter(out, &pattern);
+            regex_bytes += pattern.len();
             out.push_str(")\n");
         }
         for rule in spanning.iter() {
             out.push_str("(deny file-read* ");
             push_regex_filter(out, rule);
+            regex_bytes += rule.len();
             out.push_str(")\n");
         }
     }
     out.push('\n');
+    regex_bytes
 }
 
 /// A regex for what the folder spelled `text` at `folder` withholds by a
@@ -940,6 +996,157 @@ fn spanning_withheld_rule(text: &str, folder: &Path, names_checked_below: &Path)
     Some(rule)
 }
 
+/// How many bytes of regex the workspace and dependency read rules of one
+/// profile may hold before no profile with them applies. Each regex rule,
+/// cut to [`REGEX_PATH_BUDGET`], compiles as an object of its own, so none
+/// comes near the kernel's 64 KB limit on one (a `subpath` rule apiece
+/// shares one, which some 1,500 store packages fill). What bounds a profile
+/// of them is its whole compiled size: measured with `sandbox-exec` on
+/// macOS 27, it takes about 250 to 270 KB of dependency regexes (3,000 to
+/// 5,300 store packages, as their names vary) and about 200 KB of workspace
+/// regexes. So the estimate widens only past this, and the backend tries
+/// any long profile before use ([`crate::macos`]).
+const READ_RULES_LIMIT: usize = 300 * 1024;
+
+/// The bytes a dependency rule adds around its factored paths
+/// ([`push_dependency_patterns`]).
+const DEPENDENCY_PATTERN_FRAME: usize = "^()(/.*)?$".len();
+
+/// Allows the spec's dependency folders, each exactly by regex rules that
+/// spell the prefixes they share once and compile in time linear in their
+/// length (a `subpath` rule apiece compiles in quadratic time), except those
+/// inside the package roots `widening` grants whole: past what one profile
+/// holds, the folders inside a store package root the spec names
+/// ([`SandboxSpec::dependency_package_roots`]) are granted by that root,
+/// which the log says. Nothing else is ever widened. `budget` is
+/// [`READ_RULES_LIMIT`] less what the workspace rules took.
+fn render_dependency_reads(
+    out: &mut String,
+    spec: &SandboxSpec,
+    budget: usize,
+    widening: DependencyWidening,
+) -> Result<DependencyReads, SandboxError> {
+    if spec.dependency_read_dirs.is_empty() {
+        return Ok(DependencyReads::default());
+    }
+    let canonical = spec
+        .dependency_read_dirs
+        .iter()
+        .map(|path| canonicalize_or_passthrough(path, "dependency read directory"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut paths = Vec::with_capacity(canonical.len());
+    for path in &canonical {
+        let text = path
+            .to_str()
+            .ok_or_else(|| SandboxError::ProfileRenderFailed {
+                reason: format!(
+                    "dependency read directory is not valid UTF-8: {}",
+                    path.display()
+                ),
+            })?;
+        check_sbpl_spellable(text, "dependency read directory")?;
+        // A folder spelled with a trailing slash matches as one without.
+        paths.push(text.trim_end_matches('/'));
+    }
+    // The filesystem root holds every other folder, so it is their rule.
+    if paths.contains(&"") {
+        out.push_str("(allow file-read* (subpath \"/\"))\n");
+        return Ok(DependencyReads::default());
+    }
+    // Sorted by bytes, the paths that share a prefix are neighbours.
+    paths.sort_unstable();
+    paths.dedup();
+
+    let roots = spec
+        .dependency_package_roots
+        .iter()
+        .map(|root| canonicalize_or_passthrough(root, "dependency package root"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut held: Vec<Vec<&str>> = vec![Vec::new(); roots.len()];
+    let mut elsewhere = Vec::new();
+    for &path in &paths {
+        // A folder that is a root itself is granted exactly, as it is.
+        match roots
+            .iter()
+            .position(|root| Path::new(path).starts_with(root) && Path::new(path) != root)
+        {
+            Some(index) => held[index].push(path),
+            None => elsewhere.push(path),
+        }
+    }
+    // The roots that hold folders, those whose rules take the most first.
+    let mut ranked: Vec<(usize, usize)> = held
+        .iter()
+        .enumerate()
+        .filter(|(_, held)| !held.is_empty())
+        .map(|(index, held)| (index, dependency_regex_bytes(held)))
+        .collect();
+    ranked.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let widenable = ranked.len();
+    let widened = match widening {
+        DependencyWidening::Roots(count) => count.min(widenable),
+        DependencyWidening::Estimated => {
+            let total: usize = dependency_regex_bytes(&paths);
+            let mut freed = 0;
+            let mut count = 0;
+            while total - freed > budget && count < widenable {
+                freed += ranked[count].1;
+                count += 1;
+            }
+            count
+        }
+    };
+    if widened == 0 {
+        push_dependency_patterns(out, &regex_path_chunks(&paths));
+        return Ok(DependencyReads {
+            widened: Vec::new(),
+            widenable,
+        });
+    }
+
+    let mut exact = elsewhere;
+    for &(index, _) in &ranked[widened..] {
+        exact.extend_from_slice(&held[index]);
+    }
+    exact.sort_unstable();
+    let mut granted = Vec::with_capacity(widened);
+    for &(index, _) in &ranked[..widened] {
+        let root = &roots[index];
+        out.push_str("(allow file-read*\n");
+        push_subpath_rule(out, &quoted_path(root, "dependency package root")?);
+        out.push_str(")\n");
+        granted.push((root.clone(), held[index].len()));
+    }
+    push_dependency_patterns(out, &regex_path_chunks(&exact));
+    Ok(DependencyReads {
+        widened: granted,
+        widenable,
+    })
+}
+
+/// The regex bytes [`push_dependency_patterns`] writes for `paths`, sorted.
+pub(crate) fn dependency_regex_bytes(paths: &[&str]) -> usize {
+    regex_path_chunks(paths)
+        .iter()
+        .map(|chunk| factored_len(chunk) + DEPENDENCY_PATTERN_FRAME)
+        .sum()
+}
+
+/// One `(allow file-read* (regex …))` rule per chunk, matching each path of
+/// the chunk and everything inside it, as `subpath` does.
+fn push_dependency_patterns(out: &mut String, chunks: &[&[&str]]) {
+    let mut pattern = String::with_capacity(REGEX_PATH_BUDGET + DEPENDENCY_PATTERN_FRAME);
+    for chunk in chunks {
+        pattern.clear();
+        pattern.push_str("^(");
+        push_factored_paths(&mut pattern, chunk);
+        pattern.push_str(")(/.*)?$");
+        out.push_str("(allow file-read* ");
+        push_regex_filter(out, &pattern);
+        out.push_str(")\n");
+    }
+}
+
 /// `path` as text the profile can hold, or `None`.
 fn spelled_path(path: &Path) -> Option<&str> {
     path.to_str()
@@ -948,11 +1155,8 @@ fn spelled_path(path: &Path) -> Option<&str> {
 
 /// About how many bytes of paths, in their factored form
 /// ([`push_factored_paths`]), one regex of the workspace rules holds. The
-/// kernel refuses a single regex a few times larger, and a profile of
-/// regexes about this size holds the most folders before it is too large to
-/// apply: some 100 KB of folder paths as factored, so around 8,500 of a
-/// monorepo's usual names, which share their directories, but only 1,100
-/// paths of 85 bytes that share nothing, or 470 of 200.
+/// kernel refuses a single regex a few times larger; how much a whole
+/// profile of them holds is [`READ_RULES_LIMIT`].
 const REGEX_PATH_BUDGET: usize = 8 * 1024;
 
 /// How deep [`push_factored_paths`] nests its groups. The kernel's regex
@@ -971,38 +1175,44 @@ const FACTORED_DEPTH: usize = 5;
 /// as it would be written ([`factored_len`]), so the work is the total
 /// length of the paths times a logarithm of their count.
 fn regex_path_chunks<'p, 'a>(paths: &'p [&'a str]) -> Vec<&'p [&'a str]> {
-    let fits = |run: &[&str]| run.len() == 1 || factored_len(run) <= REGEX_PATH_BUDGET;
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < paths.len() {
-        // `paths[start..fitting]` fits; `paths[start..too_many]` doesn't.
-        let mut fitting = start + 1;
-        let mut too_many = None;
-        let mut step = 1;
-        while fitting < paths.len() {
-            let end = (fitting + step).min(paths.len());
-            if fits(&paths[start..end]) {
-                fitting = end;
-                step *= 2;
-            } else {
-                too_many = Some(end);
-                break;
-            }
-        }
-        if let Some(mut too_many) = too_many {
-            while too_many - fitting > 1 {
-                let middle = fitting + (too_many - fitting) / 2;
-                if fits(&paths[start..middle]) {
-                    fitting = middle;
-                } else {
-                    too_many = middle;
-                }
-            }
-        }
-        chunks.push(&paths[start..fitting]);
-        start = fitting;
+        let end = regex_path_chunk_end(paths, start);
+        chunks.push(&paths[start..end]);
+        start = end;
     }
     chunks
+}
+
+/// Where the run of [`regex_path_chunks`] that starts at `start` ends.
+fn regex_path_chunk_end(paths: &[&str], start: usize) -> usize {
+    let fits = |run: &[&str]| run.len() == 1 || factored_len(run) <= REGEX_PATH_BUDGET;
+    // `paths[start..fitting]` fits; `paths[start..too_many]` doesn't.
+    let mut fitting = start + 1;
+    let mut too_many = None;
+    let mut step = 1;
+    while fitting < paths.len() {
+        let end = (fitting + step).min(paths.len());
+        if fits(&paths[start..end]) {
+            fitting = end;
+            step *= 2;
+        } else {
+            too_many = Some(end);
+            break;
+        }
+    }
+    if let Some(mut too_many) = too_many {
+        while too_many - fitting > 1 {
+            let middle = fitting + (too_many - fitting) / 2;
+            if fits(&paths[start..middle]) {
+                fitting = middle;
+            } else {
+                too_many = middle;
+            }
+        }
+    }
+    fitting
 }
 
 /// The length of the prefix `a` and `b` share, ending at a character.
@@ -1614,8 +1824,23 @@ fn canonicalize_or_passthrough(path: &Path, field: &str) -> Result<PathBuf, Sand
 /// offending byte itself never reaches log output, and names the
 /// field so the caller knows which path was rejected.
 fn scheme_quote_strict(s: &str, field: &str) -> Result<String, SandboxError> {
+    check_sbpl_spellable(s, field)?;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Refuses text with a control character, which could perturb SBPL string
+/// parsing; what [`scheme_quote_strict`] checks, without quoting.
+fn check_sbpl_spellable(s: &str, field: &str) -> Result<(), SandboxError> {
     for (idx, c) in s.char_indices() {
         let code = c as u32;
         if code <= 0x1F || code == 0x7F || (0x80..=0x9F).contains(&code) {
@@ -1628,14 +1853,8 @@ fn scheme_quote_strict(s: &str, field: &str) -> Result<String, SandboxError> {
                 ),
             });
         }
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            _ => out.push(c),
-        }
     }
-    out.push('"');
-    Ok(out)
+    Ok(())
 }
 
 /// [`render_logonly_profile_with_toolchain`] with no build-cache isolation
@@ -1767,11 +1986,217 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
+    }
+
+    fn store_packages(count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|index| {
+                PathBuf::from(format!(
+                    "/lpm-store/v2/links/pkg-{index:05}@1.0.{index}+{index:016x}/node_modules/pkg-{index:05}"
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dependency_folders_are_allowed_by_regex_rules_that_spell_their_shared_prefix_once() {
+        let mut spec = spec();
+        spec.dependency_read_dirs = store_packages(3);
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert_eq!(
+            profile.matches("/lpm-store/v2/links/").count(),
+            1,
+            "{profile}"
+        );
+        assert!(profile.contains("(allow file-read* (regex"), "{profile}");
+        assert!(!profile.contains("(subpath \"/lpm-store/v2/links/pkg-"));
+    }
+
+    fn widens(profile: &str) -> bool {
+        profile.contains("(subpath \"/lpm-store/v2/links\")")
+    }
+
+    /// The fewest of [`store_packages`] whose rules pass `limit` bytes.
+    pub(crate) fn store_packages_past(limit: usize) -> usize {
+        let fits = |count: usize| {
+            let paths = store_packages(count);
+            let mut texts: Vec<&str> = paths.iter().map(|path| path.to_str().unwrap()).collect();
+            texts.sort_unstable();
+            dependency_regex_bytes(&texts) <= limit
+        };
+        let (mut low, mut high) = (1, 20_000);
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if fits(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        high
+    }
+
+    #[test]
+    fn an_estimate_widens_only_past_what_no_profile_holds() {
+        let past = store_packages_past(READ_RULES_LIMIT);
+        let mut spec = spec();
+        spec.dependency_package_roots = vec![PathBuf::from("/lpm-store/v2/links")];
+
+        spec.dependency_read_dirs = store_packages(past - 1);
+        let within = render_profile(&spec, false).unwrap();
+        spec.dependency_read_dirs = store_packages(past);
+        let beyond = render_profile(&spec, false).unwrap();
+
+        assert!(past > 4_000, "{past} store packages pass the limit");
+        assert!(
+            !widens(&within),
+            "{} store packages are listed exactly",
+            past - 1
+        );
+        assert!(widens(&beyond));
+    }
+
+    #[test]
+    fn past_the_limit_only_the_package_roots_it_needs_are_granted() {
+        let mut spec = spec();
+        spec.dependency_package_roots = vec![
+            PathBuf::from("/lpm-store/v2/links"),
+            PathBuf::from("/lpm-store/v3/links"),
+            PathBuf::from("/lpm-store/v9/links"),
+        ];
+        spec.dependency_read_dirs = store_packages(7_000);
+        spec.dependency_read_dirs.push(PathBuf::from(
+            "/lpm-store/v3/links/late@1.0.0+00000000000000aa/node_modules/late",
+        ));
+        spec.dependency_read_dirs
+            .push(PathBuf::from("/lpm-store/secondary/tool"));
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(widens(&profile));
+        assert!(
+            !profile.contains("(subpath \"/lpm-store/v3/links\")"),
+            "a root whose folders fit once the larger one is granted stays exact"
+        );
+        assert!(profile.contains("late@1"));
+        assert!(
+            !profile.contains("/lpm-store/v9/links"),
+            "a root holding none stays out"
+        );
+        assert!(
+            !profile.contains("(subpath \"/lpm-store\")"),
+            "the store itself is never granted"
+        );
+        assert!(
+            profile.contains("secondary/tool"),
+            "a folder outside the package roots stays exact"
+        );
+        assert!(
+            !profile.contains("pkg-00001"),
+            "no package of a granted root is listed"
+        );
+    }
+
+    #[test]
+    fn a_root_granted_one_at_a_time_takes_the_one_holding_the_most_rules_first() {
+        let mut spec = spec();
+        spec.dependency_package_roots = vec![
+            PathBuf::from("/lpm-store/v3/links"),
+            PathBuf::from("/lpm-store/v2/links"),
+        ];
+        spec.dependency_read_dirs = store_packages(50);
+        spec.dependency_read_dirs.push(PathBuf::from(
+            "/lpm-store/v3/links/late@1.0.0+00000000000000aa/node_modules/late",
+        ));
+
+        let (profile, reads) =
+            render_profile_widening(&spec, false, false, None, DependencyWidening::Roots(1))
+                .unwrap();
+
+        assert_eq!(
+            reads,
+            DependencyReads {
+                widened: vec![(PathBuf::from("/lpm-store/v2/links"), 50)],
+                widenable: 2
+            }
+        );
+        assert!(widens(&profile));
+        assert!(!profile.contains("(subpath \"/lpm-store/v3/links\")"));
+    }
+
+    #[test]
+    fn a_dependency_folder_at_the_filesystem_root_is_the_only_dependency_rule() {
+        let mut spec = spec();
+        spec.dependency_read_dirs = store_packages(3);
+        spec.dependency_read_dirs.push(PathBuf::from("/"));
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(profile.contains("(allow file-read* (subpath \"/\"))"));
+        assert!(!profile.contains("pkg-0"), "{profile}");
+    }
+
+    #[test]
+    fn a_dependency_folder_spelled_with_a_trailing_slash_grants_what_is_inside_it() {
+        let mut spec = spec();
+        spec.dependency_read_dirs = vec![PathBuf::from("/opt/tools/helper/")];
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(
+            profile.contains("/opt/tools/helper)(/.*)?$"),
+            "the folder matches without its slash, so its files match too: {profile}"
+        );
+    }
+
+    #[test]
+    fn without_package_roots_a_profile_lists_every_dependency_folder() {
+        let mut spec = spec();
+        spec.dependency_read_dirs = store_packages(7_000);
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(!widens(&profile));
+        assert!(profile.contains("pkg-0"));
+        assert!(
+            !profile.contains("(subpath \"/lpm-store/v2/links/pkg-"),
+            "even past the budget they stay regex rules"
+        );
+    }
+
+    #[test]
+    fn many_workspace_folders_leave_a_small_closure_listed_exactly() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().canonicalize().unwrap();
+        let mut spec = spec();
+        spec.workspace_read_dirs = (0..250)
+            .map(|index| {
+                let dir = ws.join(format!(
+                    "packages/a-rather-long-workspace-member-name-{index:04}-that-shares-little"
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                crate::WorkspaceReadDir {
+                    dir,
+                    excluded: Vec::new(),
+                    names_checked_below: ws.clone(),
+                }
+            })
+            .collect();
+        spec.dependency_package_roots = vec![PathBuf::from("/lpm-store/v2/links")];
+        spec.dependency_read_dirs = store_packages(5);
+
+        let profile = render_profile(&spec, false).unwrap();
+
+        assert!(!widens(&profile));
+        assert!(profile.contains("pkg-00004"));
     }
 
     /// `path` as the workspace rules spell it inside an SBPL string: escaped
@@ -1975,6 +2400,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: folders
@@ -2407,6 +2833,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
             workspace_read_dirs: folders

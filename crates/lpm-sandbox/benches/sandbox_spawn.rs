@@ -47,6 +47,7 @@ fn realistic_spec() -> SandboxSpec {
         secret_read_allow: Vec::new(),
         dependency_read_dirs: Vec::new(),
         dependency_links: Vec::new(),
+        dependency_package_roots: Vec::new(),
         workspace_read_dirs: Vec::new(),
         source_read_dirs: Vec::new(),
         unix_socket_connect_allow: Vec::new(),

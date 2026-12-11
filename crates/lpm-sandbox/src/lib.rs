@@ -324,6 +324,11 @@ pub struct SandboxSpec {
     /// Validated installed dependency directories and lifecycle tool shims.
     /// Internal callers supply these read-only roots after resolving the package graph.
     pub dependency_read_dirs: Vec<PathBuf>,
+    /// The store folders that hold installed packages, one entry per package
+    /// (`<store>/v2/links`, `<store>/v3/links`), resolved. When a backend
+    /// can't list every dependency folder, it may grant the ones of these
+    /// that hold dependency folders instead; nothing else is ever widened.
+    pub dependency_package_roots: Vec<PathBuf>,
     /// The links a script resolves on its way to the dependencies it reads,
     /// absolute: each dependency's link in its dependent's store entry, and
     /// the link of a linked folder's store entry. Node takes the real path
@@ -1521,6 +1526,24 @@ fn validate_spec(spec: &SandboxSpec) -> Result<(), SandboxError> {
             reason: "source read directories must be absolute without parent traversal".into(),
         });
     }
+    for root in &spec.dependency_package_roots {
+        // A root may be granted whole, so it must hold none of these.
+        let holds = |path: &Path| path.starts_with(root);
+        if !absolute_without_traversal(root)
+            || root.parent().is_none()
+            || holds(&spec.home_dir)
+            || holds(&spec.project_dir)
+            || holds(&spec.store_root)
+        {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "dependency package root {} must be an absolute store package folder \
+                     that holds no home, project or store root",
+                    root.display()
+                ),
+            });
+        }
+    }
     config::validate_builtin_write_dirs(spec)?;
     for path in &spec.secret_read_allow {
         config::validate_read_file(&spec.project_dir, path)?;
@@ -1639,6 +1662,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -1893,6 +1917,7 @@ mod tests {
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -1919,6 +1944,7 @@ mod tests {
             secret_read_allow: vec![],
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -1944,6 +1970,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -2035,6 +2062,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -2102,6 +2130,7 @@ mod tests {
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
             dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
             workspace_read_dirs: Vec::new(),
             source_read_dirs: Vec::new(),
             unix_socket_connect_allow: Vec::new(),
@@ -2211,6 +2240,33 @@ mod tests {
                 assert!(reason.contains("package_name"));
             }
             other => panic!("expected InvalidSpec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_spec_takes_only_package_roots_that_hold_no_home_project_or_store() {
+        let base = sample_spec();
+        let root = |path: PathBuf| {
+            let mut spec = base.clone();
+            spec.dependency_package_roots = vec![path];
+            validate_spec(&spec)
+        };
+
+        assert!(root(base.store_root.join("v2/links")).is_ok());
+        for refused in [
+            PathBuf::from("/"),
+            PathBuf::from("relative/links"),
+            base.store_root.join("v2/../v2/links"),
+            base.home_dir.clone(),
+            base.project_dir.clone(),
+            base.store_root.clone(),
+            base.store_root.parent().unwrap().to_path_buf(),
+        ] {
+            assert!(
+                matches!(root(refused.clone()), Err(SandboxError::InvalidSpec { .. })),
+                "{} is refused as a package root",
+                refused.display()
+            );
         }
     }
 
