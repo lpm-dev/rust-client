@@ -401,24 +401,65 @@ const UNBUILT_MEMBER_BINS_RECORD: &str = ".workspace-member-bins-unbuilt";
 /// one, so an install that is otherwise up to date links the project's
 /// member bins again.
 pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
-    let node_modules = project_dir.join("node_modules");
-    let mut record = node_modules.join(".lpm");
-    record.push(UNBUILT_MEMBER_BINS_RECORD);
-    let Ok(content) =
-        lpm_common::read_text_file_capped(&record, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
-    else {
+    let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + 48);
+    path.push(project_dir);
+    path.push("node_modules");
+    path.push(".lpm");
+    path.push(UNBUILT_MEMBER_BINS_RECORD);
+    let Some(content) = read_unbuilt_member_bins_record(&mut path) else {
         return true;
     };
+    path.pop();
+    path.pop();
+    let node_modules = path;
     let mut script = PathBuf::with_capacity(node_modules.as_os_str().len() + 64);
     content
         .lines()
         .filter(|line| is_recorded_script_path(line))
         .all(|line| {
-            script.clear();
-            script.push(&node_modules);
-            script.push(line);
+            // One name at a time, so Windows separators reach a verbatim path.
+            script.clone_from(&node_modules);
+            for name in line.split('/') {
+                script.push(name);
+            }
             std::fs::metadata(&script).is_err()
         })
+}
+
+/// Whether a project's last linking left a member bin out because its
+/// script wasn't built yet.
+pub fn workspace_member_bins_left_out(project_dir: &Path) -> bool {
+    let mut path = PathBuf::with_capacity(project_dir.as_os_str().len() + 48);
+    path.push(project_dir);
+    path.push("node_modules");
+    path.push(".lpm");
+    path.push(UNBUILT_MEMBER_BINS_RECORD);
+    read_unbuilt_member_bins_record(&mut path).is_some()
+}
+
+/// The record at `path`, read without following a link or blocking on a
+/// special file, and only from a real state directory. `None` when there is
+/// none, which a project without left-out bins pays one failed open for.
+/// Leaves `path` naming the record.
+fn read_unbuilt_member_bins_record(path: &mut PathBuf) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = lpm_common::open_nofollow(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+        return None;
+    }
+    path.pop();
+    let state_dir_is_real = is_real_dir(path).unwrap_or(false);
+    path.push(UNBUILT_MEMBER_BINS_RECORD);
+    if !state_dir_is_real {
+        return None;
+    }
+    let mut content = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+        .read_to_string(&mut content)
+        .ok()?;
+    Some(content)
 }
 
 /// The script `bin_rel_path` of the member linked as `link_name`, as the
@@ -689,12 +730,24 @@ fn record_unbuilt_member_bins(
             Ok(())
         };
     }
-    crate::validation::ensure_child_dir(state_dir, "project state")?;
-    let mut content = String::with_capacity(unbuilt.iter().map(|script| script.len() + 1).sum());
-    for script in unbuilt {
+    let mut scripts: Vec<&str> = unbuilt.iter().map(String::as_str).collect();
+    scripts.sort_unstable();
+    scripts.dedup();
+    let mut content = String::with_capacity(scripts.iter().map(|script| script.len() + 1).sum());
+    for script in scripts {
         content.push_str(script);
         content.push('\n');
     }
+    if state_dir_is_real
+        && lpm_common::read_text_file_capped_nofollow(
+            &record_path,
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        )
+        .is_ok_and(|recorded| recorded == content)
+    {
+        return Ok(());
+    }
+    crate::validation::ensure_child_dir(state_dir, "project state")?;
     lpm_common::write_file_atomic(&record_path, content.as_bytes()).map_err(LpmError::Io)
 }
 
@@ -818,11 +871,20 @@ fn member_shims(
 ) -> bool {
     let mut left_out = false;
     let quiet = missing == MissingBinTarget::Skip;
-    let Ok(content) = lpm_common::read_file_capped(
+    let content = match lpm_common::read_file_capped(
         &member.folder.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) else {
-        return left_out;
+    ) {
+        Ok(content) => content,
+        // A member linked to a folder its build makes, such as its
+        // `publishConfig.directory`: its bins are known once that exists.
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+            if let Some(manifest) = recorded_script_path(member.link_name, "package.json") {
+                unbuilt.push(manifest);
+            }
+            return left_out;
+        }
+        Err(_) => return left_out,
     };
     if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
         return left_out;
@@ -841,7 +903,9 @@ fn member_shims(
             }
             continue;
         }
-        if std::fs::symlink_metadata(member.folder.join(&bin_rel_path)).is_err() {
+        // Followed, as the shim will be: a link to a script not built yet is
+        // a script not built yet.
+        if std::fs::metadata(member.folder.join(&bin_rel_path)).is_err() {
             if let Some(script) = recorded_script_path(member.link_name, &bin_rel_path) {
                 unbuilt.push(script);
             }

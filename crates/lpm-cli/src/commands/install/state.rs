@@ -612,8 +612,15 @@ pub(super) async fn run_install_freshness_phase(
                 crate::install_state::parse_libc_answers_line(&state) == Some(expected.as_str())
             })
         });
-    let fast_path_base_eligible =
-        install_state.up_to_date && compatibility_bins_ready && libc_answers_current;
+    // A project whose member shims wait for the scripted projects it links
+    // gets them only from an install that links its members: one of those
+    // may build a bin it left out in this very install.
+    let member_bins_settled = !(super::workspace::defers_member_bins(input.project_dir)
+        && lpm_linker::v2::workspace_member_bins_left_out(input.project_dir));
+    let fast_path_base_eligible = install_state.up_to_date
+        && compatibility_bins_ready
+        && libc_answers_current
+        && member_bins_settled;
     let route_table = fast_path_base_eligible
         .then(|| RouteTable::from_env_and_filesystem(input.project_dir).ok())
         .flatten();

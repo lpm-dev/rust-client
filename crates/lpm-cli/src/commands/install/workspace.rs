@@ -2448,6 +2448,19 @@ fn recursive_target() -> Option<RecursiveTarget> {
     RECURSIVE_TARGET.try_with(RecursiveTarget::clone).ok()
 }
 
+/// Whether this install leaves `project_dir`'s member bin shims to a later
+/// pass of the recursive install, which only an install that links the
+/// project's members prepares.
+pub(super) fn defers_member_bins(project_dir: &Path) -> bool {
+    RECURSIVE_TARGET
+        .try_with(|target| {
+            target.member_bins.as_ref().is_some_and(|deferred| {
+                lpm_workspace::is_same_directory(&deferred.project_dir, project_dir)
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Whether this install runs as a target of a recursive install.
 pub(super) fn in_recursive_install() -> bool {
     RECURSIVE_TARGET.try_with(|_| ()).is_ok()

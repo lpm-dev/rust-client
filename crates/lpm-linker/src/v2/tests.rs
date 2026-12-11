@@ -3609,6 +3609,101 @@ fn member_bins_are_ready_until_a_member_builds_a_script_its_shims_left_out() {
 }
 
 #[test]
+fn a_member_whose_linked_folder_has_no_manifest_yet_is_ready_once_it_has_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir_all(&node_modules).unwrap();
+    let dist = dir.path().join("packages/tool/dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    crate::link_workspace_member(&node_modules, "tool", &dist).unwrap();
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &dist,
+    }];
+
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 0);
+    assert!(workspace_member_bins_ready(&project));
+    assert!(workspace_member_bins_left_out(&project));
+
+    std::fs::write(
+        dist.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"cli.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dist.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dist.join("cli.js"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    assert!(
+        !workspace_member_bins_ready(&project),
+        "the built folder's manifest calls for linking again"
+    );
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 1);
+    assert!(!workspace_member_bins_left_out(&project));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_member_bin_that_links_to_a_script_not_built_yet_waits_for_the_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir_all(&node_modules).unwrap();
+    let tool = dir.path().join("packages/tool");
+    std::fs::create_dir_all(tool.join("bin")).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"bin/tool","also":"bin/tool"}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../dist/cli.js", tool.join("bin/tool")).unwrap();
+    crate::link_workspace_member(&node_modules, "tool", &tool).unwrap();
+    let sources = [WorkspaceMemberBinSource {
+        link_name: "tool",
+        folder: &tool,
+    }];
+    let record = node_modules.join(".lpm/.workspace-member-bins-unbuilt");
+
+    assert_eq!(link_workspace_member_bins(&project, &sources).unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "tool/bin/tool\n",
+        "a script two bins share is recorded once"
+    );
+    let recorded = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&record).unwrap());
+    link_workspace_member_bins(&project, &sources).unwrap();
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&record).unwrap()),
+        recorded,
+        "an unchanged record isn't written again"
+    );
+    assert!(workspace_member_bins_ready(&project));
+
+    std::fs::create_dir_all(tool.join("dist")).unwrap();
+    std::fs::write(tool.join("dist/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    assert!(!workspace_member_bins_ready(&project));
+}
+
+#[cfg(unix)]
+#[test]
+fn member_bin_readiness_reads_no_record_through_a_linked_state_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    std::fs::create_dir_all(project.join("node_modules/built")).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join(".workspace-member-bins-unbuilt"), "built\n").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project.join("node_modules/.lpm")).unwrap();
+
+    assert!(workspace_member_bins_ready(&project));
+    assert!(!workspace_member_bins_left_out(&project));
+}
+
+#[test]
 fn member_bin_readiness_reads_only_scripts_inside_node_modules() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("app");

@@ -10929,6 +10929,111 @@ async fn a_member_bin_built_after_an_install_is_shimmed_by_the_next_install() {
     }
 }
 
+#[tokio::test]
+async fn a_member_linked_to_a_publish_directory_built_after_an_install_gets_its_bin_shim() {
+    let mock = MockRegistry::start().await;
+    for dir in ["packages/app", ""] {
+        let project = TempProject::empty(
+            r#"{ "name": "late-publish-dir", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        write_members(
+            &project,
+            &[
+                (
+                    "tool",
+                    r#"{ "name": "tool", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+                    "",
+                ),
+                (
+                    "app",
+                    r#"{ "name": "app", "version": "1.0.0", "dependencies": { "tool": "workspace:*" } }"#,
+                    "",
+                ),
+            ],
+        );
+        project.write_file("packages/tool/dist/.gitkeep", "");
+        let bare_install = || {
+            lpm(&project)
+                .env("LPM_REGISTRY_URL", mock.url())
+                .env("LPM_STORE_VERSION", "v2")
+                .current_dir(project.path().join(dir))
+                .arg("install")
+                .output()
+                .expect("run install")
+        };
+        assert_install_succeeded(
+            &install_with(&project, &mock, dir, "v2", &[]),
+            &format!("{dir:?}: before the tool is built"),
+        );
+        assert_install_succeeded(&bare_install(), &format!("{dir:?}: again"));
+
+        project.write_file(
+            "packages/tool/dist/package.json",
+            r#"{ "name": "tool", "version": "1.0.0", "bin": { "tool-cli": "cli.js" } }"#,
+        );
+        project.write_file(
+            "packages/tool/dist/cli.js",
+            "#!/usr/bin/env node\nprocess.stdout.write('built');\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                project.path().join("packages/tool/dist/cli.js"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        assert_install_succeeded(&bare_install(), &format!("{dir:?}: after the build"));
+        assert!(
+            member_bin_shim(&project, "packages/app", "tool-cli")
+                .symlink_metadata()
+                .is_ok(),
+            "{dir:?}: the bin of the built publish directory has its shim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_root_shims_the_bin_a_member_builds_in_an_install_the_root_is_up_to_date_for() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{ "name": "late-root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "dependencies": { "tool": "workspace:*" } }"#,
+    );
+    project.write_file(
+        "packages/tool/package.json",
+        &format!(
+            r#"{{ "name": "tool", "version": "1.0.0", "bin": {{ "tool-cli": "bin/cli.js" }}, "scripts": {{ "postinstall": "{GENERATE_BIN_ONCE_ASKED}" }} }}"#
+        ),
+    );
+    assert_install_succeeded(
+        &install_with(&project, &mock, "", "v2", &["--recursive"]),
+        "before the tool builds its bin",
+    );
+    let shim = member_bin_shim(&project, "", "tool-cli");
+    assert!(shim.symlink_metadata().is_err());
+
+    // The tool installs again and builds its bin; nothing the root records
+    // changed.
+    project.write_file("packages/tool/build-now", "");
+    std::fs::remove_file(project.path().join("packages/tool/.lpm/install-hash")).unwrap();
+    assert_install_succeeded(
+        &install_with(&project, &mock, "", "v2", &["--recursive"]),
+        "once the tool builds its bin",
+    );
+    assert!(
+        project.path().join("packages/tool/bin/cli.js").exists(),
+        "the tool built its bin"
+    );
+    assert!(
+        shim.symlink_metadata().is_ok(),
+        "the root shims the bin in the install that built it"
+    );
+}
+
+/// A postinstall that builds `bin/cli.js` once `build-now` exists.
+const GENERATE_BIN_ONCE_ASKED: &str = r#"node -e \"const fs=require('fs');if(fs.existsSync('build-now')){fs.mkdirSync('bin',{recursive:true});fs.writeFileSync('bin/cli.js','#!/usr/bin/env node\\n');fs.chmodSync('bin/cli.js',0o755)}\""#;
+
 const GENERATE_BIN: &str = r#"node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.writeFileSync('bin/cli.js','#!/usr/bin/env node\\n');fs.chmodSync('bin/cli.js',0o755)\""#;
 
 #[tokio::test]
