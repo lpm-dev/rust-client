@@ -537,6 +537,156 @@ fn helper_readable_dir_grant_lets_lifecycle_child_read_preexisting_file() {
     );
 }
 
+/// Writes `paths` to `file` as lpm passes a run's paths to its helper: each
+/// path's UTF-16 units, little-endian, ended by a NUL.
+fn write_path_list(file: &std::path::Path, paths: &[&std::path::Path]) {
+    use std::os::windows::ffi::OsStrExt as _;
+    let bytes: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(file, bytes).expect("write a file of paths");
+}
+
+/// Makes `link` a junction to `target`.
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("run mklink");
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// What `icacls /save` writes for the link `path` itself.
+fn saved_link_permissions(path: &std::path::Path) -> String {
+    let directory = tempfile::tempdir().expect("directory for the saved permissions");
+    let saved = directory.path().join("permissions");
+    let listing = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/save")
+        .arg(&saved)
+        .arg("/L")
+        .output()
+        .expect("icacls saves the permissions");
+    assert!(listing.status.success(), "{listing:?}");
+    let bytes = fs::read(&saved).expect("read the saved permissions");
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// A link a run lists, outside every tree it grants, resolves in its
+/// script, as Node needs to load a module through it, and only for the
+/// run: a link it doesn't list stays closed, and once the script exits the
+/// link's permissions are as they were and the record names nothing of the
+/// run.
+#[test]
+fn a_run_resolves_a_listed_link_outside_its_trees_for_as_long_as_it_lasts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path();
+    let dependency = base.join("dependency");
+    let withheld = base.join("withheld");
+    let entry = base.join("store").join("entry").join("node_modules");
+    let project = base.join("project");
+    for directory in [&dependency, &withheld, &entry, &project] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(dependency.join("index.js"), "module.exports = 'reached';").unwrap();
+    fs::write(withheld.join("secret.txt"), "withheld content").unwrap();
+    let link = entry.join("dependency");
+    let unlisted = entry.join("withheld");
+    junction(&link, &dependency);
+    junction(&unlisted, &withheld);
+    fs::write(
+        project.join("hook.cjs"),
+        format!(
+            r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const outcome = (label, f) => {{ try {{ console.log(label + ':' + f()); }} catch (e) {{ console.log(label + ':' + (e.code || e.message)); }} }};
+outcome('RESOLVED', () => fs.realpathSync(String.raw`{link}`));
+outcome('LOADED', () => require(String.raw`{link}`));
+outcome('UNLISTED-RESOLVED', () => fs.realpathSync(String.raw`{unlisted}`));
+outcome('UNLISTED-READ', () => fs.readFileSync(path.join(String.raw`{unlisted}`, 'secret.txt'), 'utf8'));
+"#,
+            link = link.display(),
+            unlisted = unlisted.display()
+        ),
+    )
+    .unwrap();
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("Node must be installed for the native filesystem gate");
+    assert!(node.status.success(), "{node:?}");
+    let node = std::path::PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+    let links = base.join("links.txt");
+    write_path_list(&links, &[&link]);
+    let link_before = saved_link_permissions(&link);
+    let mut argv = helper_argv_base();
+    let record = std::path::PathBuf::from(
+        argv.iter()
+            .skip_while(|argument| *argument != "--grant-record")
+            .nth(1)
+            .unwrap(),
+    );
+    argv.extend([
+        "--env-clear".into(),
+        "--env".into(),
+        format!("SystemRoot={}", std::env::var("SystemRoot").unwrap()),
+        "--env".into(),
+        format!("LOCALAPPDATA={}", project.display()),
+        "--working-dir".into(),
+        project.display().to_string(),
+        "--writable-dir".into(),
+        project.display().to_string(),
+        "--readable-dir".into(),
+        dependency.display().to_string(),
+        "--readable-dir-best-effort".into(),
+        node.parent().unwrap().display().to_string(),
+        "--readable-links-file".into(),
+        links.display().to_string(),
+        "--".into(),
+        node.display().to_string(),
+        "hook.cjs".into(),
+    ]);
+
+    let output = Command::cargo_bin("lpm-sandbox-helper")
+        .unwrap()
+        .args(&argv)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout.contains(&format!("RESOLVED:{}", dependency.display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("LOADED:reached"), "{stdout}");
+    assert!(
+        stdout.contains("UNLISTED-RESOLVED:EPERM") || stdout.contains("UNLISTED-RESOLVED:EACCES"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("UNLISTED-READ:EPERM") || stdout.contains("UNLISTED-READ:EACCES"),
+        "{stdout}"
+    );
+    assert_eq!(saved_link_permissions(&link), link_before);
+    let recorded: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(
+        recorded.get("run").is_none(),
+        "the run takes back and forgets what it set: {recorded}"
+    );
+}
+
 /// A workspace folder granted entry by entry: the script lists the folder
 /// and reads what it was granted, but neither reads a withheld file nor
 /// lists a withheld directory inside, and the run's listing comes off
@@ -553,12 +703,8 @@ fn a_workspace_folder_granted_entry_by_entry_is_listed_without_opening_what_it_w
     let lists = tempfile::tempdir().expect("list tempdir");
     let readable = lists.path().join("readable.txt");
     let listable = lists.path().join("listable.txt");
-    fs::write(
-        &readable,
-        format!("{}\n", canonical.join("index.js").display()),
-    )
-    .unwrap();
-    fs::write(&listable, format!("{}\n", canonical.display())).unwrap();
+    write_path_list(&readable, &[&canonical.join("index.js")]);
+    write_path_list(&listable, &[&canonical]);
     let shown = workspace.to_string_lossy().replace('\'', "''");
     let script = format!(
         r#"

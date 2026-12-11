@@ -4150,6 +4150,33 @@ fn a_copied_members_row_whose_manifest_changed_is_a_drifted_copy_not_a_link() {
 }
 
 #[test]
+fn a_copied_members_row_records_a_link_by_its_identity_whatever_its_dependencies() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = member_folder(
+        root.path(),
+        "lib",
+        r#"{"name":"lib","version":"1.0.0","dependencies":{"dep":"file:./dep.tgz"}}"#,
+    );
+    let linked = read_linked_manifest_semantics(&lib, "lib")
+        .unwrap()
+        .unwrap()
+        .fingerprint;
+    let copies = expected_copies(&[(&lib, "lib")]);
+
+    let as_link = copies.check(&[&member_row("lib", "lib", &linked)], root.path());
+    assert_eq!(as_link.as_links, ["lib"]);
+
+    let as_copy = copies.check(
+        &[&member_row("lib", "lib", "sha256-recorded-as-a-copy")],
+        root.path(),
+    );
+    assert!(
+        as_copy.as_links.is_empty(),
+        "a row recording a copy is no link: {as_copy:?}"
+    );
+}
+
+#[test]
 fn rows_of_members_an_install_links_are_not_checked_as_copies() {
     let root = tempfile::tempdir().unwrap();
     let lib = member_folder(root.path(), "lib", r#"{"name":"lib","version":"1.0.0"}"#);
@@ -4161,5 +4188,695 @@ fn rows_of_members_an_install_links_are_not_checked_as_copies() {
         ExpectedMemberCopies::default()
             .check(&[&row], root.path())
             .is_empty()
+    );
+}
+
+fn locked_link_package(
+    name: &str,
+    version: &str,
+    path: &str,
+    fingerprint: Option<String>,
+) -> lpm_lockfile::LockedPackage {
+    let mut package = locked_directory_package(name, version, path);
+    package.source = Some(format!("link+{path}"));
+    package.manifest_fingerprint = fingerprint;
+    package
+}
+
+#[test]
+fn replay_accepts_a_link_row_by_its_linked_identity_and_a_folder_that_does_not_exist_yet() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("vendor/tool");
+    std::fs::create_dir_all(&tool).expect("create tool");
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "dep": "^1.0.0" } }"#,
+    )
+    .expect("write tool manifest");
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
+    let full = read_local_manifest_semantics(&tool).unwrap();
+    let deps = HashMap::from([
+        ("tool".to_string(), "link:./vendor/tool".to_string()),
+        ("later".to_string(), "link:./vendor/later".to_string()),
+    ]);
+    let allowed = |package: &lpm_lockfile::LockedPackage| {
+        online_local_source_is_allowed(package, directory.path(), &deps, None)
+    };
+
+    assert!(allowed(&locked_link_package(
+        "tool",
+        "1.0.0",
+        "vendor/tool",
+        Some(linked.fingerprint.clone())
+    )));
+    assert!(
+        allowed(&locked_link_package(
+            "tool",
+            "1.0.0",
+            "vendor/tool",
+            Some(full.fingerprint)
+        )),
+        "an older CLI's row is replayed, and the install reports it as a copy"
+    );
+    assert!(!allowed(&locked_link_package(
+        "tool",
+        "2.0.0",
+        "vendor/tool",
+        Some(linked.fingerprint.clone())
+    )));
+    assert!(
+        !allowed(&locked_link_package(
+            "tool",
+            "1.0.0",
+            "vendor/elsewhere",
+            Some(linked.fingerprint)
+        )),
+        "a link the project doesn't declare is no row of its"
+    );
+    assert!(
+        allowed(&locked_link_package(
+            "later",
+            UNNAMED_LINK_VERSION,
+            "vendor/later",
+            Some(unnamed_link_fingerprint())
+        )),
+        "a declared folder that doesn't exist yet is linked as it is"
+    );
+}
+
+fn link_install_package_for(path: &str, fingerprint: Option<String>) -> InstallPackage {
+    let mut package = fake_pkg("tool", "1.0.0", true);
+    package.source = format!("link+{path}");
+    package.root_link_names = Some(vec!["tool".to_string()]);
+    package.manifest_fingerprint = fingerprint;
+    package
+}
+
+#[test]
+fn a_link_row_is_left_bare_and_an_older_clis_copy_of_it_is_reported() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("tool");
+    std::fs::create_dir_all(&tool).expect("create tool");
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "dep": "^1.0.0" } }"#,
+    )
+    .expect("write tool manifest");
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
+    let full = read_local_manifest_semantics(&tool).unwrap();
+    let no_members = HashSet::new();
+
+    let mut current = vec![link_install_package_for(
+        "tool",
+        Some(linked.fingerprint.clone()),
+    )];
+    let copies = leave_linked_members_bare(
+        &mut current,
+        directory.path(),
+        &no_members,
+        &mut LinkedManifestCache::default(),
+        &HashSet::new(),
+    );
+    assert!(copies.is_empty(), "{copies:?}");
+
+    let mut dep = fake_pkg("dep", "1.0.0", false);
+    dep.instance_id = Some(lpm_common::PackageInstanceId::derive(
+        "dep",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/dep",
+    ));
+    let mut with_edges = link_install_package_for("tool", Some(full.fingerprint.clone()));
+    with_edges.dependencies = vec![("dep".to_string(), "1.0.0".to_string())];
+    with_edges
+        .dependency_targets
+        .insert("dep".to_string(), dep.instance_id.unwrap());
+    let mut older = vec![with_edges, dep];
+    let copies = leave_linked_members_bare(
+        &mut older,
+        directory.path(),
+        &no_members,
+        &mut LinkedManifestCache::default(),
+        &HashSet::new(),
+    );
+    assert_eq!(copies.links, ["tool"]);
+    assert_eq!(
+        copies.links_with_dependencies,
+        [("tool".to_string(), tool.canonicalize().unwrap())],
+        "the row held the folder's dependencies"
+    );
+    assert!(copies.members.is_empty());
+    assert_eq!(
+        older.len(),
+        1,
+        "what only the copy's edges reached is dropped"
+    );
+    assert!(older[0].dependencies.is_empty() && older[0].dependency_targets.is_empty());
+    assert_eq!(
+        older[0].manifest_fingerprint.as_deref(),
+        Some(linked.fingerprint.as_str())
+    );
+
+    let mut full_without_edges = vec![link_install_package_for("tool", Some(full.fingerprint))];
+    let copies = leave_linked_members_bare(
+        &mut full_without_edges,
+        directory.path(),
+        &no_members,
+        &mut LinkedManifestCache::default(),
+        &HashSet::new(),
+    );
+    assert_eq!(
+        copies.links,
+        ["tool"],
+        "a row recording the folder's dependencies is a copy's, edges or not"
+    );
+    assert!(copies.links_with_dependencies.is_empty());
+}
+
+#[test]
+fn replay_rejects_local_folders_reachable_only_through_a_link_or_of_the_other_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tool");
+    let secret = dir.path().join("secret");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","dependencies":{"secret":"file:../secret"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        secret.join("package.json"),
+        r#"{"name":"secret","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let deps = HashMap::from([("tool".to_string(), "link:./tool".to_string())]);
+    let mut secret_row = locked_directory_package("secret", "1.0.0", "secret");
+    secret_row.manifest_fingerprint =
+        Some(read_local_manifest_semantics(&secret).unwrap().fingerprint);
+    let mut tool_as_copy = locked_directory_package("tool", "1.0.0", "tool");
+    tool_as_copy.manifest_fingerprint =
+        Some(read_local_manifest_semantics(&tool).unwrap().fingerprint);
+
+    assert!(
+        !online_local_source_is_allowed(&secret_row, dir.path(), &deps, None),
+        "a link folder's own dependencies authorize no row"
+    );
+    assert!(
+        !online_local_source_is_allowed(&tool_as_copy, dir.path(), &deps, None),
+        "a declared link authorizes no copy of its folder"
+    );
+    let copy_deps = HashMap::from([("tool".to_string(), "file:./tool".to_string())]);
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !online_local_source_is_allowed(
+            &locked_link_package("tool", "1.0.0", "tool", Some(linked.fingerprint)),
+            dir.path(),
+            &copy_deps,
+            None
+        ),
+        "a declared copy authorizes no link to its folder"
+    );
+}
+
+#[test]
+fn replay_requires_the_unnamed_fingerprint_of_a_link_folder_without_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("vendor/tool")).unwrap();
+    let deps = HashMap::from([("tool".to_string(), "link:./vendor/tool".to_string())]);
+    let allowed = |package: &lpm_lockfile::LockedPackage| {
+        online_local_source_is_allowed(package, dir.path(), &deps, None)
+    };
+
+    assert!(allowed(&locked_link_package(
+        "tool",
+        UNNAMED_LINK_VERSION,
+        "vendor/tool",
+        Some(unnamed_link_fingerprint())
+    )));
+    assert!(
+        !allowed(&locked_link_package(
+            "real-tool",
+            "2.0.0",
+            "vendor/tool",
+            Some("sha256-0000000000000000000000000000000000000000000000000000000000000000".into())
+        )),
+        "a folder whose manifest went away is no longer what its row records"
+    );
+    assert!(
+        !allowed(&locked_link_package(
+            "tool",
+            UNNAMED_LINK_VERSION,
+            "vendor/tool",
+            None
+        )),
+        "a row without a fingerprint never replays"
+    );
+}
+
+#[test]
+fn bare_link_rows_with_nothing_to_strip_leave_the_graph_and_report_nothing() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let linked = read_linked_manifest_semantics(&tool, "tool")
+        .unwrap()
+        .unwrap();
+    let stray = fake_pkg("unreached", "1.0.0", false);
+    let mut packages = vec![
+        link_install_package_for("tool", Some(linked.fingerprint)),
+        stray,
+    ];
+
+    let copies = leave_linked_members_bare(
+        &mut packages,
+        directory.path(),
+        &HashSet::new(),
+        &mut LinkedManifestCache::default(),
+        &HashSet::new(),
+    );
+
+    assert!(copies.is_empty(), "{copies:?}");
+    assert_eq!(
+        packages.len(),
+        2,
+        "with no edge stripped and no member row, no package is dropped"
+    );
+}
+
+#[test]
+fn bare_link_rows_report_each_link_once_in_name_order_with_nothing_to_strip() {
+    let directory = tempfile::tempdir().expect("create project");
+    let row = |name: &str, folder: &str, fingerprint: String| {
+        let dir = directory.path().join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{ "name": "{name}", "version": "1.0.0" }}"#),
+        )
+        .unwrap();
+        let mut package = link_install_package_for(folder, Some(fingerprint));
+        package.name = name.to_string();
+        package.root_link_names = Some(vec![name.to_string()]);
+        package
+    };
+    let stale =
+        || "sha256-0000000000000000000000000000000000000000000000000000000000000000".to_string();
+    let mut packages = vec![
+        row("zeta", "zeta", unnamed_link_fingerprint()),
+        row("alpha", "alpha", unnamed_link_fingerprint()),
+        row("alpha", "alpha-again", unnamed_link_fingerprint()),
+        row("yak", "yak", stale()),
+        row("bee", "bee", stale()),
+        row("bee", "bee-again", stale()),
+    ];
+
+    let copies = leave_linked_members_bare(
+        &mut packages,
+        directory.path(),
+        &HashSet::new(),
+        &mut LinkedManifestCache::default(),
+        &HashSet::new(),
+    );
+
+    assert_eq!(copies.links_locked_without_manifest, ["alpha", "zeta"]);
+    assert_eq!(copies.links, ["bee", "yak"]);
+}
+
+#[test]
+fn a_link_locked_before_its_folder_had_a_manifest_is_reported_and_kept() {
+    let directory = tempfile::tempdir().expect("create project");
+    let tool = directory.path().join("tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "tool", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let mut packages = vec![link_install_package_for(
+        "tool",
+        Some(unnamed_link_fingerprint()),
+    )];
+
+    let copies = leave_linked_members_bare(
+        &mut packages,
+        directory.path(),
+        &HashSet::new(),
+        &mut LinkedManifestCache::default(),
+        &HashSet::new(),
+    );
+
+    assert_eq!(copies.links_locked_without_manifest, ["tool"]);
+    assert!(copies.links.is_empty());
+    assert_eq!(
+        packages[0].manifest_fingerprint.as_deref(),
+        Some(unnamed_link_fingerprint().as_str())
+    );
+}
+
+/// A lockfile an LPM CLI that copied `link:` folders wrote for a project
+/// linking `tool`, whose folder depends on the copied folder `helper`: the
+/// link row has an edge to helper's row. `copy`, when given, is a declared
+/// `file:` copy whose row also has an edge to helper's row although its
+/// manifest doesn't name it.
+fn lockfile_with_a_link_row_reaching_a_copy(root: &Path, copy: bool) -> HashMap<String, String> {
+    let write = |relative: &str, manifest: &str| {
+        let dir = root.join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        dir
+    };
+    let tool = write(
+        "tool",
+        r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "helper": "file:../helper" } }"#,
+    );
+    let helper = write("helper", r#"{ "name": "helper", "version": "1.0.0" }"#);
+    let mut deps = HashMap::from([("tool".to_string(), "link:./tool".to_string())]);
+    let instance = |name: &str, source: &str, path: &str| {
+        lpm_common::PackageInstanceId::derive(name, "1.0.0", source, path)
+    };
+    let helper_id = instance("helper", "directory+helper", "root/tool/helper");
+    let mut helper_row = locked_directory_package("helper", "1.0.0", "helper");
+    helper_row.instance_id = Some(helper_id);
+    helper_row.manifest_fingerprint =
+        Some(read_local_manifest_semantics(&helper).unwrap().fingerprint);
+    let helper_slot = format!(
+        "helper@{}",
+        helper_row.source_kind().unwrap().unwrap().source_id()
+    );
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    let rooted = |row: lpm_lockfile::LockedPackage, lockfile: &mut lpm_lockfile::Lockfile| {
+        lockfile.root_resolutions.insert(
+            row.name.clone(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: row.instance_id,
+                package: row.name.clone(),
+                version: row.version.clone(),
+                source: row.source.clone(),
+            },
+        );
+        lockfile.add_package(row);
+    };
+    let mut tool_row = locked_link_package(
+        "tool",
+        "1.0.0",
+        "tool",
+        Some(read_local_manifest_semantics(&tool).unwrap().fingerprint),
+    );
+    tool_row.instance_id = Some(instance("tool", "link+tool", "root/tool"));
+    tool_row.dependencies = vec![helper_slot.clone()];
+    tool_row
+        .dependency_targets
+        .insert("helper".to_string(), helper_id);
+    rooted(tool_row, &mut lockfile);
+    if copy {
+        let copied = write("copy", r#"{ "name": "copy", "version": "1.0.0" }"#);
+        let mut copy_row = locked_directory_package("copy", "1.0.0", "copy");
+        copy_row.instance_id = Some(instance("copy", "directory+copy", "root/copy"));
+        copy_row.manifest_fingerprint =
+            Some(read_local_manifest_semantics(&copied).unwrap().fingerprint);
+        copy_row.dependencies = vec![helper_slot];
+        copy_row
+            .dependency_targets
+            .insert("helper".to_string(), helper_id);
+        rooted(copy_row, &mut lockfile);
+        deps.insert("copy".to_string(), "file:./copy".to_string());
+    }
+    lockfile.add_package(helper_row);
+    lockfile.write_to_file(&root.join("lpm.lock")).unwrap();
+    deps
+}
+
+#[test]
+fn replay_of_a_link_row_that_reaches_a_copy_leaves_the_link_bare_and_reports_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let deps = lockfile_with_a_link_row_reaching_a_copy(&root, false);
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+
+    let fast = try_lockfile_fast_path(
+        &root.join("lpm.lock"),
+        &deps,
+        &[],
+        None,
+        &client,
+        &gate_stats,
+        false,
+    )
+    .expect("what only the link row reaches is the folder's own to install");
+
+    assert_eq!(fast.linked_member_copies.links, ["tool"]);
+    assert!(
+        fast.packages.iter().all(|package| package.name != "helper"),
+        "{:?}",
+        fast.packages
+            .iter()
+            .map(|package| &package.name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn replay_refuses_a_copy_row_a_lockfile_hangs_on_a_declared_copy_beside_a_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let deps = lockfile_with_a_link_row_reaching_a_copy(&root, true);
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+
+    assert!(
+        try_lockfile_fast_path(
+            &root.join("lpm.lock"),
+            &deps,
+            &[],
+            None,
+            &client,
+            &gate_stats,
+            false,
+        )
+        .is_none(),
+        "a copy whose manifest doesn't name helper vouches for no helper row"
+    );
+}
+
+/// A row of [`lockfile_of_rows`]: a folder at `path` holding `manifest`,
+/// recorded as a link or a copy, with edges to the rows named `edges`, a
+/// root of the project when `root`.
+struct FixtureRow<'a> {
+    name: &'a str,
+    link: bool,
+    path: &'a str,
+    manifest: &'a str,
+    edges: &'a [&'a str],
+    root: bool,
+}
+
+/// Writes the folders of `rows` below `root` and a lockfile that an LPM CLI
+/// which copied `link:` folders could have written for them, every row with
+/// its folder's full manifest fingerprint.
+fn lockfile_of_rows(root: &Path, rows: &[FixtureRow<'_>]) {
+    for row in rows {
+        let dir = root.join(row.path);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), row.manifest).unwrap();
+    }
+    let mut built = Vec::new();
+    for row in rows {
+        let dir = root.join(row.path);
+        let mut locked = if row.link {
+            locked_link_package(row.name, "1.0.0", row.path, None)
+        } else {
+            locked_directory_package(row.name, "1.0.0", row.path)
+        };
+        locked.manifest_fingerprint =
+            Some(read_local_manifest_semantics(&dir).unwrap().fingerprint);
+        locked.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            row.name,
+            "1.0.0",
+            locked.source.as_deref().unwrap(),
+            &format!("root/{}", row.path),
+        ));
+        built.push(locked);
+    }
+    let slots: HashMap<String, (String, lpm_common::PackageInstanceId)> = built
+        .iter()
+        .map(|row| {
+            (
+                row.name.clone(),
+                (
+                    format!(
+                        "{}@{}",
+                        row.name,
+                        row.source_kind().unwrap().unwrap().source_id()
+                    ),
+                    row.instance_id.unwrap(),
+                ),
+            )
+        })
+        .collect();
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    for (row, mut locked) in rows.iter().zip(built) {
+        for edge in row.edges {
+            let (slot, target) = &slots[*edge];
+            locked.dependencies.push(slot.clone());
+            locked
+                .dependency_targets
+                .insert((*edge).to_string(), *target);
+        }
+        if row.root {
+            lockfile.root_resolutions.insert(
+                locked.name.clone(),
+                lpm_lockfile::LockedRootResolution {
+                    instance_id: locked.instance_id,
+                    package: locked.name.clone(),
+                    version: locked.version.clone(),
+                    source: locked.source.clone(),
+                },
+            );
+        }
+        lockfile.add_package(locked);
+    }
+    lockfile.write_to_file(&root.join("lpm.lock")).unwrap();
+}
+
+fn replay_rows(root: &Path, deps: &[(&str, &str)]) -> Option<LockfileFastPath> {
+    let deps: HashMap<String, String> = deps
+        .iter()
+        .map(|(name, spec)| (name.to_string(), spec.to_string()))
+        .collect();
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+    try_lockfile_fast_path(
+        &root.join("lpm.lock"),
+        &deps,
+        &[],
+        None,
+        &client,
+        &gate_stats,
+        false,
+    )
+}
+
+#[test]
+fn replay_of_a_link_row_that_reaches_another_link_leaves_the_link_bare_and_reports_it() {
+    let tool_reaching = |edge: &str| {
+        format!(r#"{{ "name": "tool", "version": "1.0.0", "dependencies": {{ "{edge}" }} }}"#)
+    };
+    let link_to_inner = tool_reaching(r#"inner": "link:../inner"#);
+    let file_to_helper = tool_reaching(r#"helper": "file:../helper"#);
+    let inner = r#"{ "name": "inner", "version": "1.0.0" }"#;
+    let chains: [&[FixtureRow<'_>]; 2] = [
+        &[
+            FixtureRow {
+                name: "tool",
+                link: true,
+                path: "tool",
+                manifest: &link_to_inner,
+                edges: &["inner"],
+                root: true,
+            },
+            FixtureRow {
+                name: "inner",
+                link: true,
+                path: "inner",
+                manifest: inner,
+                edges: &[],
+                root: false,
+            },
+        ],
+        &[
+            FixtureRow {
+                name: "tool",
+                link: true,
+                path: "tool",
+                manifest: &file_to_helper,
+                edges: &["helper"],
+                root: true,
+            },
+            FixtureRow {
+                name: "helper",
+                link: false,
+                path: "helper",
+                manifest: r#"{ "name": "helper", "version": "1.0.0", "dependencies": { "inner": "link:../inner" } }"#,
+                edges: &["inner"],
+                root: false,
+            },
+            FixtureRow {
+                name: "inner",
+                link: true,
+                path: "inner",
+                manifest: inner,
+                edges: &[],
+                root: false,
+            },
+        ],
+    ];
+    for rows in chains {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        lockfile_of_rows(&root, rows);
+
+        let fast = replay_rows(&root, &[("tool", "link:./tool")])
+            .expect("what only the link row reaches is the folder's own to install");
+
+        assert_eq!(fast.linked_member_copies.links, ["tool"]);
+        let names: Vec<&str> = fast
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect();
+        assert_eq!(names, ["tool"], "{} rows", rows.len());
+    }
+}
+
+#[test]
+fn replay_refuses_a_link_row_a_lockfile_hangs_on_a_declared_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    lockfile_of_rows(
+        &root,
+        &[
+            FixtureRow {
+                name: "tool",
+                link: true,
+                path: "tool",
+                manifest: r#"{ "name": "tool", "version": "1.0.0", "dependencies": { "inner": "link:../inner" } }"#,
+                edges: &["inner"],
+                root: true,
+            },
+            FixtureRow {
+                name: "copy",
+                link: false,
+                path: "copy",
+                manifest: r#"{ "name": "copy", "version": "1.0.0" }"#,
+                edges: &["inner"],
+                root: true,
+            },
+            FixtureRow {
+                name: "inner",
+                link: true,
+                path: "inner",
+                manifest: r#"{ "name": "inner", "version": "1.0.0" }"#,
+                edges: &[],
+                root: false,
+            },
+        ],
+    );
+
+    assert!(
+        replay_rows(&root, &[("tool", "link:./tool"), ("copy", "file:./copy")]).is_none(),
+        "a copy whose manifest doesn't name inner vouches for no inner row"
     );
 }

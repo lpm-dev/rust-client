@@ -369,6 +369,20 @@ pub(super) fn build_materialized_baseline_index(
                     .get(&(entry.name.as_str(), entry.version.as_str()))
                     .copied()
             });
+        // A linked folder (a `link:` folder or a linked workspace member)
+        // is a link to the folder, not a store package with a baseline, as
+        // `V2BaselineIndex::for_project` finds too; indexed, it would stand
+        // in for a store package of the same name and version. Only a local
+        // folder's entry can be one.
+        let linked_folder = match matched_pkg {
+            Some(pkg) if pkg.is_link_source() => true,
+            Some(pkg) if pkg.local_folder_source_path().is_none() => false,
+            _ => !std::fs::symlink_metadata(&entry.destination)
+                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink()),
+        };
+        if linked_folder {
+            continue;
+        }
         let is_direct = matched_pkg.is_some_and(|pkg| pkg.is_direct);
         let integrity_ref = matched_pkg
             .and_then(|pkg| pkg.integrity.as_deref())
@@ -949,10 +963,8 @@ pub(super) async fn run_link_and_finish(
 
     // capture the install-time blocked set into
     // build-state.json. Same wiring as the online path — see comment there.
-    let installed_with_integrity: Vec<(String, String, Option<String>)> = packages
-        .iter()
-        .map(|p| (p.name.clone(), p.version.clone(), p.integrity.clone()))
-        .collect();
+    let installed_with_integrity =
+        super::lifecycle::script_owner_coordinates(project_dir, &packages);
     let registry_packages = super::lifecycle::registry_packages(&packages);
     // Parse the project
     // capability request + user bound so the offline / lockfile-

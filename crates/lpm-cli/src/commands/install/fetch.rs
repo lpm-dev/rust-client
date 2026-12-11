@@ -1130,8 +1130,10 @@ pub(super) async fn run_online_fetch_phase(
             // keyed CAS.
             // - Source::Tarball (file:) routes to the local-CAS
             // ( follow-up).
-            // - Source::Directory / Link routes to the source's
-            // canonicalized realpath .
+            // - Source::Directory routes to the folder's canonical
+            // path, which the virtual store copies from; Source::Link
+            // routes to the folder itself (where it will be, before it
+            // exists), which the virtual store links.
             // - Source::Registry routes to the
             // (name, version)-keyed slot.
             Ok(LinkTarget {
@@ -3104,10 +3106,17 @@ fn verify_local_packages_match_resolution(
     project_dir: &Path,
     packages: &[InstallPackage],
 ) -> Result<(), LpmError> {
+    let changed = |package: &InstallPackage| {
+        LpmError::DependencySource(format!(
+            "local source for {}@{} changed before materialization; rerun `lpm install`",
+            package.name, package.version
+        ))
+    };
     for package in packages {
+        // Nothing is materialized from a `link:` folder's files: the folder
+        // is linked itself.
         let source_path = match package.source_kind() {
-            Ok(lpm_lockfile::Source::Directory { path })
-            | Ok(lpm_lockfile::Source::Link { path }) => path,
+            Ok(lpm_lockfile::Source::Directory { path }) => path,
             Ok(_) | Err(_) => continue,
         };
         let expected = package.manifest_fingerprint.as_deref().ok_or_else(|| {
@@ -3128,17 +3137,8 @@ fn verify_local_packages_match_resolution(
                     ),
                 ))
             })?;
-        let current = read_local_manifest_semantics(&canonical)?;
-        // A linked member's row carries its linked fingerprint (see
-        // `leave_linked_members_bare`), domain-separated from a copy's.
-        if current.name != package.name
-            || current.version != package.version
-            || (current.fingerprint != expected && current.linked_fingerprint != expected)
-        {
-            return Err(LpmError::DependencySource(format!(
-                "local source for {}@{} changed before materialization; rerun `lpm install`",
-                package.name, package.version
-            )));
+        if !local_folder_manifest_matches(&canonical, &package.name, &package.version, expected)? {
+            return Err(changed(package));
         }
     }
     Ok(())

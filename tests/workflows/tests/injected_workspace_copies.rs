@@ -1617,3 +1617,230 @@ fn an_injected_members_unavailable_optional_git_and_tarball_dependencies_are_ski
         }
     }
 }
+
+/// A workspace whose app injects core, which depends on the member lib
+/// (linked) and on the registry package leaf. core's build writes its
+/// `index.js` from `src.txt`, and the root lists the build in
+/// `syncInjectedDepsAfterScripts`.
+fn workspace_injecting_core_that_reaches_lib_and_leaf() -> TempProject {
+    let project = workspace_with(r#""syncInjectedDepsAfterScripts": ["build"]"#, "");
+    project.write_file("packages/lib/index.js", "module.exports = 'lib';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/core": "workspace:*" }, "dependenciesMeta": { "@fixture/core": { "injected": true } } }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/lib": "workspace:*", "leaf": "1.0.0" }, "scripts": { "build": "node build.js" } }"#,
+    );
+    project.write_file(
+        "packages/core/build.js",
+        "const fs = require('fs');\nconst text = JSON.stringify(fs.readFileSync('src.txt', 'utf8'));\nfs.writeFileSync('index.js', `module.exports = ${text} + '+' + require('@fixture/lib') + '+' + require('leaf');\\n`);\n",
+    );
+    project.write_file("packages/core/src.txt", "first");
+    project.write_file(
+        "packages/core/index.js",
+        "module.exports = 'first+' + require('@fixture/lib') + '+' + require('leaf');\n",
+    );
+    project
+}
+
+#[tokio::test]
+async fn an_injected_member_reaching_a_linked_member_and_a_registry_dep_replays_cleanly() {
+    let mock = registry_with_leaf().await;
+    for store_version in ["v2", "v3"] {
+        let project = workspace_injecting_core_that_reaches_lib_and_leaf();
+        assert_success(
+            &install(&project, &mock.url(), "packages/app", store_version, &[]),
+            store_version,
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/core"),
+            "first+lib+leaf"
+        );
+
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let context = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "packages/app");
+            let output = install(&project, &mock.url(), "packages/app", store_version, args);
+            assert_success(&output, &context);
+            let text = output_text(&output);
+            assert!(
+                !text.contains("records workspace member") && !text.contains("resolving again"),
+                "{context}: the lockfile records the copy and what it reaches\n{text}"
+            );
+            assert_eq!(
+                require(&project, "packages/app", "@fixture/core"),
+                "first+lib+leaf",
+                "{context}"
+            );
+        }
+
+        // The refresh after a listed script replays the app's lockfile
+        // offline, as its last install ran.
+        assert_success(
+            &install(&project, &mock.url(), "packages/app", store_version, &[]),
+            store_version,
+        );
+        project.write_file("packages/core/src.txt", "built");
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_STORE_VERSION", store_version)
+            .current_dir(project.path().join("packages/core"))
+            .args(["run", "build"])
+            .output()
+            .expect("run core's build");
+        assert_success(&output, &format!("{store_version}: build"));
+        assert!(
+            !output_text(&output).contains("records workspace member"),
+            "{store_version}\n{}",
+            output_text(&output)
+        );
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/core"),
+            "built+lib+leaf",
+            "{store_version}: the copy is refreshed with what it reaches\n{}",
+            output_text(&output)
+        );
+    }
+}
+
+#[test]
+fn omitting_dev_keeps_a_dev_injected_member_in_the_lockfile_and_replays_cleanly() {
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", "");
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "other": "file:../../vendor/other" }, "devDependencies": { "@fixture/core": "workspace:*" }, "dependenciesMeta": { "@fixture/core": { "injected": true } } }"#,
+        );
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/lib": "workspace:*" } }"#,
+        );
+        project.write_file(
+            "packages/core/index.js",
+            "module.exports = 'core+' + require('@fixture/lib');\n",
+        );
+        project.write_file(
+            "vendor/other/package.json",
+            r#"{ "name": "other", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file("vendor/other/index.js", "module.exports = 'other';\n");
+        assert_success(
+            &install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                &[],
+            ),
+            store_version,
+        );
+
+        for args in [
+            &["--omit=dev", "--frozen-lockfile"][..],
+            &["--omit=dev", "--offline"][..],
+            &["--omit=dev"][..],
+        ] {
+            let context = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "packages/app");
+            let output = install(
+                &project,
+                UNREACHABLE_REGISTRY,
+                "packages/app",
+                store_version,
+                args,
+            );
+            assert_success(&output, &context);
+            let text = output_text(&output);
+            assert!(
+                !text.contains("records workspace member") && !text.contains("resolving again"),
+                "{context}: the lockfile records what the install leaves out\n{text}"
+            );
+            assert!(
+                std::fs::symlink_metadata(
+                    project
+                        .path()
+                        .join("packages/app/node_modules/@fixture/core")
+                )
+                .is_err(),
+                "{context}: the dev member stays out"
+            );
+            assert_eq!(
+                require(&project, "packages/app", "other"),
+                "other",
+                "{context}"
+            );
+        }
+
+        remove_install_state(&project, "packages/app");
+        let output = install(
+            &project,
+            UNREACHABLE_REGISTRY,
+            "packages/app",
+            store_version,
+            &["--frozen-lockfile"],
+        );
+        assert_success(&output, &format!("{store_version}: full frozen install"));
+        assert_eq!(
+            require(&project, "packages/app", "@fixture/core"),
+            "core+first",
+            "{store_version}: the lockfile still holds the dev member's copy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_injected_member_a_copied_folder_reaches_too_installs_all_its_own_dependencies() {
+    let mock = registry_with_leaf().await;
+    for store_version in ["v2", "v3"] {
+        let project = workspace_with("", "");
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/core": "workspace:*", "copied": "file:../../vendor/copied" }, "dependenciesMeta": { "@fixture/core": { "injected": true } } }"#,
+        );
+        project.write_file(
+            "packages/core/package.json",
+            r#"{ "name": "@fixture/core", "version": "1.0.0", "main": "index.js", "dependencies": { "leaf": "1.0.0", "core-dep": "file:../../vendor/core-dep" } }"#,
+        );
+        project.write_file(
+            "packages/core/index.js",
+            "exports.where = __dirname;\nexports.text = require('leaf') + '+' + require('core-dep');\n",
+        );
+        project.write_file(
+            "vendor/core-dep/package.json",
+            r#"{ "name": "core-dep", "version": "1.0.0", "main": "index.js" }"#,
+        );
+        project.write_file("vendor/core-dep/index.js", "module.exports = 'dep';\n");
+        project.write_file(
+            "vendor/copied/package.json",
+            r#"{ "name": "copied", "version": "1.0.0", "main": "index.js", "dependencies": { "@fixture/core": "workspace:*" } }"#,
+        );
+        project.write_file(
+            "vendor/copied/index.js",
+            "module.exports = require('@fixture/core');\n",
+        );
+        for args in [&[][..], &["--frozen-lockfile"][..], &["--offline"][..]] {
+            let context = format!("{store_version}, {args:?}");
+            remove_install_state(&project, "packages/app");
+            let output = install(&project, &mock.url(), "packages/app", store_version, args);
+            assert_success(&output, &context);
+            let seen = node(
+                &project,
+                "packages/app",
+                "const core = require('@fixture/core'); const reached = require('copied'); \
+                 process.stdout.write(JSON.stringify([core.text, reached.text, core === reached, core.where]))",
+            );
+            let [direct, through_copy, same, place]: [serde_json::Value; 4] =
+                serde_json::from_str(&seen).unwrap();
+            assert_eq!(direct, "leaf+dep", "{context}: {seen}");
+            assert_eq!(through_copy, "leaf+dep", "{context}: {seen}");
+            assert_eq!(same, true, "{context}: one copy serves both: {seen}");
+            assert!(
+                !std::fs::canonicalize(place.as_str().unwrap())
+                    .unwrap()
+                    .starts_with(member_dir(&project, "core")),
+                "{context}: core is a copy: {seen}"
+            );
+        }
+    }
+}

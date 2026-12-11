@@ -55,6 +55,7 @@ mod skills;
 pub(crate) mod socket_firewall;
 pub(crate) use skills::{FetchedPackageSkills, fetch_published_skills};
 mod source_resolution;
+pub(crate) use source_resolution::{LinkFolder, link_target};
 mod state;
 mod strict_deps;
 mod swift;
@@ -140,7 +141,7 @@ use validation::{
 pub(crate) use workspace::installed_by_this_command;
 use workspace::*;
 pub(crate) use workspace::{MemberMutation, confirm_multi_member_mutation};
-pub(crate) use workspace::{member_copy_folders, workspace_project_folders};
+pub(crate) use workspace::{declared_link_folders, member_copy_folders, workspace_project_folders};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InstallOmitPolicy {
@@ -2331,6 +2332,7 @@ async fn run_with_options_under_store_lock(
         required_member_sources: &required_member_sources,
         linked_member_dirs: &|| workspace::project_linked_member_dirs(project_dir),
         member_copies: &member_copies,
+        members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
         is_add_invocation,
         auto_install_peers,
         json_output,
@@ -2342,6 +2344,14 @@ async fn run_with_options_under_store_lock(
             workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
             workspace::WithheldInstallRecord::new(project_dir)
         });
+    if let Some(fast) = lockfile_result.as_ref()
+        && requested_v2_mode
+    {
+        warn_missing_link_folders(
+            &missing_link_folders(&fast.packages, project_dir),
+            json_output,
+        );
+    }
     // The fetch semaphore is hoisted out of the fetch loop so the optional
     // speculative dispatcher can share the download pool with the
     // post-resolve real-fetch loop. Without sharing, a
@@ -2839,6 +2849,7 @@ async fn run_with_options_under_store_lock(
         &mut workspace_member_deps,
         all_workspace_members,
         &direct_workspace_member_deps,
+        store_version.uses_virtual_store(),
     );
 
     if verify_registry_signatures {

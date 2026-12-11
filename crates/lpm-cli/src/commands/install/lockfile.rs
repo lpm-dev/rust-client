@@ -20,10 +20,13 @@ pub(super) struct LockfileFastPath {
     /// Canonical paths and `(len, modified)` stamps for local `.tgz` archives
     /// already integrity-verified during lockfile replay validation.
     pub(super) verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
-    /// Workspace members the lockfile records as copies, written by an LPM
-    /// CLI that installed them from the store, which this install links to
-    /// their directories instead (see [`leave_linked_members_bare`]).
-    pub(super) linked_member_copies: Vec<String>,
+    /// Local folders the lockfile records as copies, written by an LPM CLI
+    /// that installed them from the store, which this install links to
+    /// their folders instead (see [`leave_linked_members_bare`]).
+    pub(super) linked_member_copies: LinkedFolderCopies,
+    /// The dependency specs of the local folders the replay read, by
+    /// canonical folder.
+    pub(super) local_source_specs: HashMap<PathBuf, Vec<SourceDep>>,
 }
 
 /// The workspace members an install copies rather than links (see
@@ -77,15 +80,23 @@ impl ExpectedMemberCopies {
             if !self.folders.all.contains(&folder) {
                 continue;
             }
-            let Ok(semantics) = read_local_manifest_semantics(&folder) else {
-                continue;
-            };
             let fingerprint = row.manifest_fingerprint.as_deref();
-            if fingerprint == Some(semantics.linked_fingerprint.as_str()) {
+            let identity = read_local_manifest_identity(&folder, Some(&row.name))
+                .ok()
+                .flatten();
+            // A link is recorded by the identity alone, which reads whatever
+            // the member's dependencies are.
+            if identity
+                .as_ref()
+                .is_some_and(|identity| fingerprint == Some(identity.linked_fingerprint().as_str()))
+            {
                 issues.as_links.push(row.name.clone());
                 continue;
             }
-            if fingerprint != Some(semantics.fingerprint.as_str()) {
+            if identity
+                .and_then(|identity| identity.semantics(&folder).ok())
+                .is_some_and(|semantics| fingerprint != Some(semantics.fingerprint.as_str()))
+            {
                 issues.drifted.push(row.name.clone());
             }
             recorded.insert(folder);
@@ -268,6 +279,10 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) linked_member_dirs: LinkedMemberDirs<'a>,
     /// See [`TryLockfileFastPathInput::member_copies`].
     pub(super) member_copies: &'a ExpectedMemberCopies,
+    /// The workspace members a copied folder may reach, under the virtual
+    /// store, which links them from the copy's own entry (see
+    /// [`copies_missing_member_edges`]).
+    pub(super) members_copies_reach: Option<&'a [WorkspaceMemberLink]>,
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) json_output: bool,
@@ -332,6 +347,25 @@ pub(super) fn select_lockfile_install_plan(
         {
             return Err(stale_member_optionality_error(member));
         }
+        let copies = copies_lacking_member_edges(&input, &candidate);
+        if !copies.is_empty() {
+            return Err(LpmError::Lockfile(format!(
+                "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        lpm.lock doesn't link the workspace members the copied {} {} {} from {} own store {}, as store v1 writes it; run `lpm install` locally and commit lpm.lock",
+                if copies.len() == 1 {
+                    "folder"
+                } else {
+                    "folders"
+                },
+                copies.join(", "),
+                if copies.len() == 1 { "needs" } else { "need" },
+                if copies.len() == 1 { "its" } else { "their" },
+                if copies.len() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                },
+            )));
+        }
         return Ok(Some(candidate));
     }
 
@@ -362,12 +396,36 @@ pub(super) fn select_lockfile_install_plan(
         accept_unsafe_sources: false,
         linked_member_dirs: input.linked_member_dirs,
     });
+    if let Some(fast) = &candidate
+        && !copies_lacking_member_edges(&input, fast).is_empty()
+    {
+        if !input.json_output {
+            output::info(
+                "Lockfile doesn't link the workspace members copied folders need from their own store entries; resolving again.",
+            );
+        }
+        return Ok(None);
+    }
     match candidate {
         Some(fast) if !fast.linked_member_copies.is_empty() => {
             if !input.json_output {
-                output::info(
-                    "Lockfile records workspace members as copies; resolving again to link them to their directories.",
-                );
+                let copies = &fast.linked_member_copies;
+                let linking = "link them to their directories";
+                let (what, why) = match (copies.members.is_empty(), copies.links.is_empty()) {
+                    (false, true) => ("workspace members as copies", linking),
+                    (true, false) => ("`link:` dependencies as copies", linking),
+                    (false, false) => (
+                        "workspace members and `link:` dependencies as copies",
+                        linking,
+                    ),
+                    (true, true) => (
+                        "`link:` dependencies from before their folders held a package.json",
+                        "record their manifests",
+                    ),
+                };
+                output::info(&format!(
+                    "Lockfile records {what}; resolving again to {why}."
+                ));
             }
             Ok(None)
         }
@@ -400,6 +458,24 @@ pub(super) fn select_lockfile_install_plan(
             Ok(None)
         }
         other => Ok(other),
+    }
+}
+
+/// The copied folders of `candidate`'s graph that lack an edge to a
+/// workspace member they need (see [`copies_missing_member_edges`]), when
+/// the install links members from copies' entries.
+fn copies_lacking_member_edges(
+    input: &LockfileSelectionInput<'_>,
+    candidate: &LockfileFastPath,
+) -> Vec<String> {
+    match (input.members_copies_reach, input.lockfile_path.parent()) {
+        (Some(members), Some(base_dir)) => copies_missing_member_edges(
+            &candidate.packages,
+            base_dir,
+            members,
+            &candidate.local_source_specs,
+        ),
+        _ => Vec::new(),
     }
 }
 
@@ -599,9 +675,20 @@ fn verify_local_manifest_fingerprint(
     source_base_dir: &Path,
     package: &InstallPackage,
 ) -> Result<(), LpmError> {
+    let changed = || {
+        LpmError::DependencySource(format!(
+            "local source for {}@{} changed during install; rerun `lpm install`",
+            package.name, package.version
+        ))
+    };
     let source_path = match package.source_kind() {
-        Ok(lpm_lockfile::Source::Directory { path }) | Ok(lpm_lockfile::Source::Link { path }) => {
-            path
+        Ok(lpm_lockfile::Source::Directory { path }) => path,
+        Ok(lpm_lockfile::Source::Link { path }) => {
+            return if link_folder_still_matches(&source_base_dir.join(path), package)? {
+                Ok(())
+            } else {
+                Err(changed())
+            };
         }
         Ok(_) | Err(_) => return Ok(()),
     };
@@ -611,20 +698,16 @@ fn verify_local_manifest_fingerprint(
             package.name, package.version
         ))
     })?;
-    let current = read_local_manifest_semantics(&source_base_dir.join(source_path))?;
-    // A linked member's row records its linked fingerprint, a copy's its
-    // full one; the two are domain-separated, so a row matches only the kind
-    // it was recorded with.
-    if current.name != package.name
-        || current.version != package.version
-        || (current.fingerprint != expected && current.linked_fingerprint != expected)
-    {
-        return Err(LpmError::DependencySource(format!(
-            "local source for {}@{} changed during install; rerun `lpm install`",
-            package.name, package.version
-        )));
+    if local_folder_manifest_matches(
+        &source_base_dir.join(source_path),
+        &package.name,
+        &package.version,
+        expected,
+    )? {
+        Ok(())
+    } else {
+        Err(changed())
     }
-    Ok(())
 }
 
 pub(super) fn locked_package_from_install_package(
@@ -1601,6 +1684,47 @@ pub(super) async fn run_offline_install_phase(
         super::workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
         super::workspace::WithheldInstallRecord::new(project_dir)
     });
+    if store_version.uses_virtual_store() {
+        warn_missing_link_folders(
+            &missing_link_folders(&fast.packages, project_dir),
+            json_output,
+        );
+    }
+    if store_version.uses_virtual_store() {
+        let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+            .ok()
+            .flatten();
+        let members = super::workspace::workspace_member_index(workspace.as_ref())?;
+        let copies = copies_missing_member_edges(
+            &fast.packages,
+            project_dir,
+            members.members(),
+            &fast.local_source_specs,
+        );
+        if !copies.is_empty() {
+            return Err(LpmError::Lockfile(format!(
+                "--offline: lpm.lock doesn't link the workspace members the copied {} {} {} from {} own store {}, as store v1 writes it. Run `lpm install` online to record {}, then retry --offline.",
+                if copies.len() == 1 {
+                    "folder"
+                } else {
+                    "folders"
+                },
+                copies.join(", "),
+                if copies.len() == 1 { "needs" } else { "need" },
+                if copies.len() == 1 { "its" } else { "their" },
+                if copies.len() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                },
+                if copies.len() == 1 {
+                    "the link"
+                } else {
+                    "the links"
+                },
+            )));
+        }
+    }
 
     if lockfile_needs_peer_state_repair(&fast.lockfile, auto_install_peers) {
         return Err(LpmError::Lockfile(format!(
@@ -1685,6 +1809,9 @@ pub(super) async fn run_offline_install_phase(
         },
         &ambient_peer_installs,
     );
+    if !store_version.uses_virtual_store() {
+        leave_out_missing_optional_link_folders(&mut locked, project_dir)?;
+    }
     if strict_integrity {
         enforce_registry_integrity_policy(&locked, true, json_output)?;
     }
@@ -1750,12 +1877,27 @@ pub(super) async fn run_offline_install_phase(
         )));
     }
 
+    let replayed_member_links = if store_version.uses_virtual_store() {
+        Vec::new()
+    } else {
+        let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+            .ok()
+            .flatten();
+        let members = super::workspace::workspace_member_index(workspace.as_ref())?;
+        replayed_root_symlink_member_links(
+            project_dir,
+            &locked,
+            members.members(),
+            auto_install_peers,
+        )?
+    };
     merge_workspace_member_links(
         workspace_member_deps,
         v2_workspace_root_pre_resolve
             .additional_workspace_links
             .iter()
-            .cloned(),
+            .cloned()
+            .chain(replayed_member_links),
     );
     if omit_policy.optional {
         filter_optional_workspace_member_links(workspace_member_deps);
@@ -2699,11 +2841,11 @@ fn locked_source_identity_matches_requested_spec(
         (
             lpm_resolver::Specifier::File { path },
             Some(Ok(lpm_lockfile::Source::Directory { path: locked_path })),
-        )
-        | (
+        ) => canonical_source_paths_match(lockfile_dir, &path, &locked_path),
+        (
             lpm_resolver::Specifier::Link { path },
             Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
-        ) => canonical_source_paths_match(lockfile_dir, &path, &locked_path),
+        ) => link_folder_paths_match(lockfile_dir, &path, &locked_path),
         (
             lpm_resolver::Specifier::File { path },
             Some(Ok(lpm_lockfile::Source::Tarball { url })),
@@ -2712,6 +2854,12 @@ fn locked_source_identity_matches_requested_spec(
         }),
         _ => locked_source_kind_matches_requested_spec(package, requested_spec),
     }
+}
+
+/// Whether two `link:` paths relative to `lockfile_dir` name one folder,
+/// which may not exist yet.
+fn link_folder_paths_match(lockfile_dir: &Path, requested: &str, locked: &str) -> bool {
+    link_folder_path(&lockfile_dir.join(requested)) == link_folder_path(&lockfile_dir.join(locked))
 }
 
 fn canonical_source_paths_match(lockfile_dir: &Path, requested: &str, locked: &str) -> bool {
@@ -3008,34 +3156,125 @@ fn prune_after_skipping(
     retain_packages(packages, &keep);
 }
 
-/// Leave the rows of the workspace members in `linked_member_dirs` without
-/// dependency or peer edges, and drop what only those edges reached: a
-/// member a package reaches is linked to its directory, where its own
-/// install provides its dependencies. Returns the members whose rows had
-/// edges or that no package reaches, which a lockfile from an LPM CLI that
-/// installed members from the store records. `base_dir` is the directory
-/// the rows' sources are relative to.
+/// The local folders a lockfile records as copies, written by an LPM CLI
+/// that installed them from the store, which an install links to their
+/// folders instead, and the links it records from before their folders held
+/// a `package.json` (see [`leave_linked_members_bare`]).
+#[derive(Debug, Default)]
+pub(super) struct LinkedFolderCopies {
+    /// Workspace members, by name.
+    pub(super) members: Vec<String>,
+    /// `link:` dependencies, by name.
+    pub(super) links: Vec<String>,
+    /// The `link:` dependencies among `links` whose rows held the folder's
+    /// own dependencies, which now come from its own `node_modules`, each
+    /// with its folder.
+    pub(super) links_with_dependencies: Vec<(String, PathBuf)>,
+    /// `link:` dependencies locked before their folders held a
+    /// `package.json`, by name.
+    pub(super) links_locked_without_manifest: Vec<String>,
+}
+
+impl LinkedFolderCopies {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.members.is_empty()
+            && self.links.is_empty()
+            && self.links_locked_without_manifest.is_empty()
+    }
+}
+
+/// The linked manifests of local folders an install reads, by folder and
+/// the name a manifest without one takes (see
+/// [`read_linked_manifest_semantics`]), each read once.
+#[derive(Default)]
+pub(super) struct LinkedManifestCache(
+    HashMap<(PathBuf, String), Result<Option<LinkedManifestSemantics>, ()>>,
+);
+
+impl LinkedManifestCache {
+    pub(super) fn get(
+        &mut self,
+        folder: &Path,
+        fallback_name: &str,
+    ) -> Result<Option<&LinkedManifestSemantics>, ()> {
+        self.0
+            .entry((folder.to_path_buf(), fallback_name.to_string()))
+            .or_insert_with(|| read_linked_manifest_semantics(folder, fallback_name).map_err(drop))
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|_| ())
+    }
+}
+
+/// Leave the rows of the workspace members in `linked_member_dirs`, and of
+/// `link:` folders, without dependency or peer edges, and drop what only
+/// those edges reached: such a folder is linked itself, and resolves its
+/// own dependencies from its own `node_modules`. Returns the folders a
+/// lockfile from an LPM CLI that installed them from the store records:
+/// members whose rows had edges or that no package reaches, and links whose
+/// rows had edges or record more than the link relies on; and the links it
+/// records from before their folders held a manifest. `base_dir` is the
+/// directory the rows' sources are relative to; `manifests` holds the
+/// manifests already read; `installed_roots` are the packages the install
+/// roots outside its dependencies, by instance.
 pub(super) fn leave_linked_members_bare(
     packages: &mut Vec<InstallPackage>,
     base_dir: &Path,
     linked_member_dirs: &HashSet<PathBuf>,
-) -> Vec<String> {
-    let mut names = Vec::new();
+    manifests: &mut LinkedManifestCache,
+    installed_roots: &HashSet<lpm_common::PackageInstanceId>,
+) -> LinkedFolderCopies {
+    let mut copies = LinkedFolderCopies::default();
     let mut is_member = vec![false; packages.len()];
+    let mut stripped_edges = false;
+    let unnamed = unnamed_link_fingerprint();
     for (index, package) in packages.iter_mut().enumerate() {
-        let Some(member_dir) = package.linked_member_dir(base_dir, linked_member_dirs) else {
-            continue;
-        };
-        is_member[index] = true;
-        // The row records what a project that links the member relies on,
-        // so editing the member's own dependencies leaves it current.
-        if let Ok(semantics) = read_local_manifest_semantics(&member_dir) {
-            package.manifest_fingerprint = Some(semantics.linked_fingerprint);
+        let had_edges = !package.dependencies.is_empty() || !package.peers.is_empty();
+        if package.is_link_source() {
+            let path = package
+                .local_folder_source_path()
+                .map(|path| base_dir.join(path));
+            let mut records_a_copy = false;
+            if let Some(Ok(LinkFolder::Folder(folder))) = path.as_deref().map(link_target)
+                && let Ok(Some(linked)) = manifests.get(&folder, &package.name)
+            {
+                if package.manifest_fingerprint.as_deref() == Some(unnamed.as_str()) {
+                    copies
+                        .links_locked_without_manifest
+                        .push(package.name.clone());
+                } else {
+                    records_a_copy = package.manifest_fingerprint.as_deref()
+                        != Some(linked.fingerprint.as_str());
+                    package.manifest_fingerprint = Some(linked.fingerprint.clone());
+                }
+            }
+            if had_edges && let Some(path) = &path {
+                copies
+                    .links_with_dependencies
+                    .push((package.name.clone(), link_folder_path(path)));
+            }
+            if had_edges || records_a_copy {
+                copies.links.push(package.name.clone());
+            }
+        } else {
+            let Some(member_dir) = package.linked_member_dir(base_dir, linked_member_dirs) else {
+                continue;
+            };
+            is_member[index] = true;
+            // The row records what a project that links the member relies
+            // on, so editing the member's own dependencies leaves it current.
+            if let Ok(Some(linked)) = manifests.get(&member_dir, &package.name) {
+                package.manifest_fingerprint = Some(linked.fingerprint.clone());
+            }
+            if had_edges {
+                copies.members.push(package.name.clone());
+            }
         }
-        if package.dependencies.is_empty() && package.peers.is_empty() {
+        if !had_edges {
             continue;
         }
-        names.push(package.name.clone());
+        stripped_edges = true;
         package.dependencies.clear();
         package.dependency_targets.clear();
         package.aliases.clear();
@@ -3045,8 +3284,14 @@ pub(super) fn leave_linked_members_bare(
             slots.clear();
         }
     }
-    if !is_member.contains(&true) {
-        return names;
+    for names in [&mut copies.links, &mut copies.links_locked_without_manifest] {
+        names.sort_unstable();
+        names.dedup();
+    }
+    // Only stripped edges strand packages, and only a member's row can be
+    // one no package reaches.
+    if !stripped_edges && !is_member.contains(&true) {
+        return copies;
     }
 
     let traversal = PackageTraversalIndex::new(packages);
@@ -3057,7 +3302,10 @@ pub(super) fn leave_linked_members_bare(
             || package
                 .root_link_names
                 .as_ref()
-                .is_some_and(|names| !names.is_empty());
+                .is_some_and(|names| !names.is_empty())
+            || package
+                .instance_id
+                .is_some_and(|instance| installed_roots.contains(&instance));
         if root {
             kept[idx] = true;
             queue.push_back(idx);
@@ -3083,7 +3331,7 @@ pub(super) fn leave_linked_members_bare(
     drop(traversal);
     // A member the project depends on is linked outside the graph, so its
     // row is one an older LPM CLI wrote even when it had no edges.
-    names.extend(
+    copies.members.extend(
         packages
             .iter()
             .zip(&kept)
@@ -3091,14 +3339,31 @@ pub(super) fn leave_linked_members_bare(
             .filter(|((_, kept), member)| !**kept && **member)
             .map(|((package, _), _)| package.name.clone()),
     );
-    names.sort_unstable();
-    names.dedup();
+    copies.members.sort_unstable();
+    copies.members.dedup();
+    // A link only another link's edges reached goes with them: the project
+    // links no such folder, so it records no copy of one.
+    let kept_links: HashSet<&str> = packages
+        .iter()
+        .zip(&kept)
+        .filter(|(package, kept)| **kept && package.is_link_source())
+        .map(|(package, _)| package.name.as_str())
+        .collect();
+    copies
+        .links
+        .retain(|name| kept_links.contains(name.as_str()));
+    copies
+        .links_locked_without_manifest
+        .retain(|name| kept_links.contains(name.as_str()));
+    copies
+        .links_with_dependencies
+        .retain(|(name, _)| kept_links.contains(name.as_str()));
     retain_packages(packages, &kept);
-    names
+    copies
 }
 
 /// Keep the packages `retained` marks, with no edge to a package it drops.
-fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
+pub(super) fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
     let kept_count = retained.iter().filter(|kept| **kept).count();
     let mut retained_instances = HashSet::with_capacity(kept_count);
     let mut retained_registry_keys = HashSet::with_capacity(kept_count);
@@ -3767,15 +4032,66 @@ fn lockfile_satisfies_fast_path_with_rows_and_optional_roots(
         input,
         &mut local_index,
     )
+    .is_some_and(|deferred| deferred.is_empty())
 }
 
+/// The rows among `packages` that the edges of a `link:` row reach,
+/// directly or through other rows, by instance.
+fn rows_link_rows_reach(
+    packages: &[&lpm_lockfile::LockedPackage],
+) -> HashSet<lpm_common::PackageInstanceId> {
+    let is_link = |package: &lpm_lockfile::LockedPackage| {
+        package
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("link+"))
+    };
+    let targets = |package: &lpm_lockfile::LockedPackage| {
+        package
+            .dependency_targets
+            .values()
+            .chain(package.peer_targets.values())
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let mut queue = packages
+        .iter()
+        .filter(|package| is_link(package))
+        .flat_map(|package| targets(package))
+        .collect::<VecDeque<_>>();
+    if queue.is_empty() {
+        return HashSet::new();
+    }
+    let by_instance = packages
+        .iter()
+        .filter_map(|package| Some((package.instance_id?, *package)))
+        .collect::<HashMap<_, _>>();
+    let mut reached = HashSet::new();
+    while let Some(instance) = queue.pop_front() {
+        let Some(package) = by_instance.get(&instance) else {
+            continue;
+        };
+        // A link row reached so is the folder's own too; its own edges are
+        // its folder's.
+        if !reached.insert(instance) || is_link(package) {
+            continue;
+        }
+        queue.extend(targets(package));
+    }
+    reached
+}
+
+/// Whether the lockfile's rows may replay: `None` when they may not, or
+/// the rows a `link:` row's edges reach that only that leaves unrefused,
+/// by instance. A linked folder installs its own dependencies, so the
+/// replay leaves those rows out, and refuses them only if they stay.
 fn lockfile_satisfies_fast_path_with_index(
     lockfile: &lpm_lockfile::Lockfile,
     rows: &LockedRows<'_, '_>,
     optional_root_names: &HashSet<String>,
     input: LockfileReplayInput<'_>,
     local_index: &mut LocalSourceReplayIndex<'_>,
-) -> bool {
+) -> Option<Vec<lpm_common::PackageInstanceId>> {
     let packages = rows.packages;
     let LockfileReplayInput {
         lockfile_dir,
@@ -3791,7 +4107,7 @@ fn lockfile_satisfies_fast_path_with_index(
                 "legacy lockfile has no exact package-instance graph; fresh resolution required"
             );
         }
-        return false;
+        return None;
     }
     if policy.emit_warnings {
         let insecure_count = packages
@@ -3813,6 +4129,8 @@ fn lockfile_satisfies_fast_path_with_index(
         }
     }
 
+    let link_reached = rows_link_rows_reach(packages);
+    let mut deferred = Vec::new();
     for &package in packages {
         if let Some(source) = package.source.as_deref()
             && !lpm_lockfile::is_safe_source(source)
@@ -3832,16 +4150,16 @@ fn lockfile_satisfies_fast_path_with_index(
                 }
                 continue;
             }
-            if policy.emit_warnings {
-                let safe_source = lpm_lockfile::safe_source_identity(source);
-                tracing::warn!(
-                    "package {}@{} has unsafe source URL: {} — skipping lockfile fast path",
-                    package.name,
-                    package.version,
-                    safe_source
-                );
+            if let Some(instance) = package.instance_id
+                && link_reached.contains(&instance)
+            {
+                deferred.push(instance);
+                continue;
             }
-            return false;
+            if policy.emit_warnings {
+                warn_unsafe_replay_source(&package.name, &package.version, source);
+            }
+            return None;
         }
         if !policy.accept_unsafe_sources
             && !locked_registry_source_matches_active_route(package, registry_source)
@@ -3853,7 +4171,7 @@ fn lockfile_satisfies_fast_path_with_index(
                     package.version
                 );
             }
-            return false;
+            return None;
         }
     }
 
@@ -3869,6 +4187,14 @@ fn lockfile_satisfies_fast_path_with_index(
         policy.emit_warnings,
         Some(local_index),
     )
+    .then_some(deferred)
+}
+
+fn warn_unsafe_replay_source(name: &str, version: &str, source: &str) {
+    tracing::warn!(
+        "package {name}@{version} has unsafe source URL: {} — skipping lockfile fast path",
+        lpm_lockfile::safe_source_identity(source)
+    );
 }
 
 /// The manifest side of a lockfile replay: dependency specs with `catalog:`
@@ -4073,13 +4399,23 @@ struct LocalSourceReplayIndex<'a> {
     workspace: Option<&'a lpm_workspace::Workspace>,
     workspace_canonical_sources: Option<HashSet<PathBuf>>,
     discovered_workspace_identities: Option<HashSet<(PathBuf, String, String)>>,
-    direct_local_sources: Option<HashSet<PathBuf>>,
-    reachable_local_sources: Option<HashSet<PathBuf>>,
+    direct_local_sources: Option<LocalFolders>,
+    reachable_local_sources: Option<LocalFolders>,
     manifest_semantics: HashMap<PathBuf, Option<LocalManifestSemantics>>,
+    linked_manifests: LinkedManifestCache,
     canonical_paths: HashMap<String, Option<PathBuf>>,
     verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    source_specs: HashMap<PathBuf, Vec<SourceDep>>,
     /// The lockfile's own directory and link rows, relative to it.
     local_row_sources: Vec<String>,
+}
+
+/// What a lockfile replay's checks of its local sources read, for the
+/// install that replays it.
+struct ReplayIndexParts {
+    verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    linked_manifests: LinkedManifestCache,
+    source_specs: HashMap<PathBuf, Vec<SourceDep>>,
 }
 
 impl<'a> LocalSourceReplayIndex<'a> {
@@ -4097,14 +4433,20 @@ impl<'a> LocalSourceReplayIndex<'a> {
             direct_local_sources: None,
             reachable_local_sources: None,
             manifest_semantics: HashMap::new(),
+            linked_manifests: LinkedManifestCache::default(),
             canonical_paths: HashMap::new(),
             verified_local_archives: HashMap::new(),
+            source_specs: HashMap::new(),
             local_row_sources: Vec::new(),
         }
     }
 
-    fn into_verified_local_archives(self) -> HashMap<PathBuf, (u64, std::time::SystemTime)> {
-        self.verified_local_archives
+    fn into_parts(self) -> ReplayIndexParts {
+        ReplayIndexParts {
+            verified_local_archives: self.verified_local_archives,
+            linked_manifests: self.linked_manifests,
+            source_specs: self.source_specs,
+        }
     }
 
     /// Note the lockfile's directory and link rows, from whose workspace
@@ -4154,11 +4496,11 @@ impl<'a> LocalSourceReplayIndex<'a> {
             (
                 lpm_resolver::Specifier::File { path },
                 Some(Ok(lpm_lockfile::Source::Directory { path: locked_path })),
-            )
-            | (
+            ) => self.canonical_source_paths_match(&path, &locked_path),
+            (
                 lpm_resolver::Specifier::Link { path },
                 Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
-            ) => self.canonical_source_paths_match(&path, &locked_path),
+            ) => link_folder_paths_match(self.lockfile_dir, &path, &locked_path),
             (
                 lpm_resolver::Specifier::File { path },
                 Some(Ok(lpm_lockfile::Source::Tarball { url })),
@@ -4212,21 +4554,19 @@ impl<'a> LocalSourceReplayIndex<'a> {
         })
     }
 
-    fn ensure_direct_local_sources(&mut self) -> &HashSet<PathBuf> {
+    fn ensure_direct_local_sources(&mut self) -> &LocalFolders {
         if self.direct_local_sources.is_none() {
-            let mut direct = HashSet::new();
-            let paths: Vec<&str> = self
-                .deps
-                .values()
-                .filter_map(|specifier| {
-                    specifier
-                        .strip_prefix("file:")
-                        .or_else(|| specifier.strip_prefix("link:"))
-                })
-                .collect();
-            for path in paths {
-                if let Some(canonical) = self.canonicalize_relative(path) {
-                    direct.insert(canonical);
+            let mut direct = LocalFolders::default();
+            let deps = self.deps;
+            for specifier in deps.values() {
+                if let Some(path) = specifier.strip_prefix("file:") {
+                    if let Some(canonical) = self.canonicalize_relative(path) {
+                        direct.copies.insert(canonical);
+                    }
+                } else if let Some(path) = specifier.strip_prefix("link:")
+                    && let Ok(target) = link_target(&self.lockfile_dir.join(path))
+                {
+                    direct.links.insert(target.into_path());
                 }
             }
             self.direct_local_sources = Some(direct);
@@ -4236,13 +4576,18 @@ impl<'a> LocalSourceReplayIndex<'a> {
             .expect("direct_local_sources initialized immediately above")
     }
 
-    /// Whether `target` is a local package that the project's own `file:`
-    /// or `link:` dependencies reach, or those of a workspace package the
-    /// lockfile installs for the project.
-    fn is_reachable_from_declared_local_source(&mut self, target: &Path) -> bool {
+    /// The local folders the project's own `file:` dependencies reach, or
+    /// those of a workspace package the lockfile installs for the project:
+    /// the copied folders, whose own dependencies are walked, and the
+    /// `link:` folders, whose dependencies are their own install's.
+    fn ensure_reachable_local_sources(&mut self) -> &LocalFolders {
         if self.reachable_local_sources.is_none() {
-            let mut queue: VecDeque<PathBuf> =
-                self.ensure_direct_local_sources().iter().cloned().collect();
+            let mut queue: VecDeque<PathBuf> = self
+                .ensure_direct_local_sources()
+                .copies
+                .iter()
+                .cloned()
+                .collect();
             let row_sources = std::mem::take(&mut self.local_row_sources);
             let row_dirs: Vec<PathBuf> = row_sources
                 .iter()
@@ -4259,44 +4604,69 @@ impl<'a> LocalSourceReplayIndex<'a> {
                     members.contains(dir) || discovered.iter().any(|(path, _, _)| path == dir)
                 }));
             }
-            let mut visited = HashSet::new();
+            let mut reachable = LocalFolders::default();
             while let Some(source) = queue.pop_front() {
-                if !visited.insert(source.clone()) {
+                if !reachable.copies.insert(source.clone()) {
                     continue;
                 }
-                let Ok(specs) = read_source_dep_specs(&source) else {
-                    continue;
+                let specs = match self.source_specs.entry(source.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Ok(specs) = read_source_dep_specs(&source) else {
+                            continue;
+                        };
+                        entry.insert(specs)
+                    }
                 };
-                for spec in specs {
-                    let path = match spec.kind {
-                        DepKind::FileDir => spec.raw_spec.strip_prefix("file:"),
-                        DepKind::Link => spec.raw_spec.strip_prefix("link:"),
-                        DepKind::Registry | DepKind::Workspace | DepKind::Git => None,
-                    };
-                    if let Some(path) = path
-                        && let Ok(child) = source.join(path).canonicalize()
-                        && !visited.contains(&child)
-                    {
-                        queue.push_back(child);
+                for spec in specs.iter() {
+                    match spec.kind {
+                        DepKind::FileDir => {
+                            if let Some(path) = spec.raw_spec.strip_prefix("file:")
+                                && let Ok(child) = source.join(path).canonicalize()
+                                && !reachable.copies.contains(&child)
+                            {
+                                queue.push_back(child);
+                            }
+                        }
+                        DepKind::Link => {
+                            if let Some(path) = spec.raw_spec.strip_prefix("link:")
+                                && let Ok(target) = link_target(&source.join(path))
+                            {
+                                reachable.links.insert(target.into_path());
+                            }
+                        }
+                        DepKind::Registry | DepKind::Workspace | DepKind::Git => {}
                     }
                 }
             }
-            self.reachable_local_sources = Some(visited);
+            self.reachable_local_sources = Some(reachable);
         }
         self.reachable_local_sources
             .as_ref()
-            .is_some_and(|reachable| reachable.contains(target))
+            .expect("reachable_local_sources initialized immediately above")
     }
 
     /// Whether the folder at `canonical_source` still has the manifest
     /// `package` recorded: a workspace member's row (`member`) may record
-    /// only what a project that links it relies on.
+    /// only what a project that links it relies on, read without its
+    /// dependencies.
     fn local_manifest_matches_locked_package(
         &mut self,
         canonical_source: &Path,
         package: &lpm_lockfile::LockedPackage,
         member: bool,
     ) -> bool {
+        let Some(recorded) = package.manifest_fingerprint.as_deref() else {
+            return false;
+        };
+        if member
+            && let Ok(Some(linked)) = self.linked_manifests.get(canonical_source, &package.name)
+            && linked.name == package.name
+            && linked.version == package.version
+            && linked.fingerprint == recorded
+        {
+            return true;
+        }
         let semantics = if let Some(cached) = self.manifest_semantics.get(canonical_source) {
             cached.as_ref()
         } else {
@@ -4312,13 +4682,40 @@ impl<'a> LocalSourceReplayIndex<'a> {
         };
         manifest.name == package.name
             && manifest.version == package.version
-            && package
-                .manifest_fingerprint
-                .as_deref()
-                .is_some_and(|fingerprint| {
-                    fingerprint == manifest.fingerprint
-                        || (member && fingerprint == manifest.linked_fingerprint)
-                })
+            && recorded == manifest.fingerprint
+    }
+
+    /// Whether the `link:` target `target` is still the folder `package`
+    /// records: a folder that doesn't exist (yet) is linked as it is; one
+    /// without a `package.json` records the unnamed fingerprint; one with a
+    /// manifest records its identity and fingerprint, the linked one or, in
+    /// a row an older LPM CLI wrote, the full one, or the unnamed one of a
+    /// row locked before the manifest existed, which the replay reports
+    /// (see [`leave_linked_members_bare`]).
+    fn link_manifest_matches_locked_package(
+        &mut self,
+        target: &LinkFolder,
+        package: &lpm_lockfile::LockedPackage,
+    ) -> bool {
+        let Some(recorded) = package.manifest_fingerprint.as_deref() else {
+            return false;
+        };
+        let LinkFolder::Folder(folder) = target else {
+            return true;
+        };
+        let unnamed = unnamed_link_fingerprint();
+        match self.linked_manifests.get(folder, &package.name) {
+            Err(()) => false,
+            Ok(None) => recorded == unnamed,
+            Ok(Some(linked)) => {
+                recorded == unnamed
+                    || (linked.name == package.name
+                        && linked.version == package.version
+                        && (recorded == linked.fingerprint
+                            || read_local_manifest_semantics(folder)
+                                .is_ok_and(|full| full.fingerprint == recorded)))
+            }
+        }
     }
 
     fn allows_package(&mut self, package: &lpm_lockfile::LockedPackage) -> bool {
@@ -4355,15 +4752,26 @@ impl<'a> LocalSourceReplayIndex<'a> {
             }
             return verified;
         }
-        let source_path = match package
+        let (source_path, link) = match package
             .source
             .as_deref()
             .and_then(|source| lpm_lockfile::Source::parse(source).ok())
         {
-            Some(lpm_lockfile::Source::Directory { path })
-            | Some(lpm_lockfile::Source::Link { path }) => path,
+            Some(lpm_lockfile::Source::Directory { path }) => (path, false),
+            Some(lpm_lockfile::Source::Link { path }) => (path, true),
             _ => return false,
         };
+        if link {
+            let Ok(target) = link_target(&self.lockfile_dir.join(&source_path)) else {
+                return false;
+            };
+            let folder = target.path();
+            let allowed_source = (matches!(target, LinkFolder::Folder(_))
+                && self.is_declared_workspace_source(folder, &package.name, &package.version))
+                || self.ensure_direct_local_sources().links.contains(folder)
+                || self.ensure_reachable_local_sources().links.contains(folder);
+            return allowed_source && self.link_manifest_matches_locked_package(&target, package);
+        }
         let Some(canonical_source) = self.canonicalize_relative(&source_path) else {
             return false;
         };
@@ -4376,14 +4784,28 @@ impl<'a> LocalSourceReplayIndex<'a> {
         let allowed_source = member
             || self
                 .ensure_direct_local_sources()
+                .copies
                 .contains(&canonical_source)
-            || self.is_reachable_from_declared_local_source(&canonical_source);
+            || self
+                .ensure_reachable_local_sources()
+                .copies
+                .contains(&canonical_source);
         if !allowed_source {
             return false;
         }
 
         self.local_manifest_matches_locked_package(&canonical_source, package, member)
     }
+}
+
+/// Local folders a project declares or reaches, by canonical path (a
+/// `link:` folder that doesn't exist yet by where it will be): the copied
+/// ones apart from the linked ones, as a link and a copy of one folder are
+/// different packages.
+#[derive(Debug, Default)]
+struct LocalFolders {
+    copies: HashSet<PathBuf>,
+    links: HashSet<PathBuf>,
 }
 
 #[cfg(test)]
@@ -4505,7 +4927,7 @@ fn try_lockfile_fast_path_from_rows(
     let lockfile_dir = input.lockfile_path.parent()?;
     let mut local_index = LocalSourceReplayIndex::new(lockfile_dir, input.deps, input.workspace)
         .with_local_rows(package_rows);
-    if !lockfile_satisfies_fast_path_with_index(
+    let refused_unless_left_out = lockfile_satisfies_fast_path_with_index(
         lockfile,
         &rows,
         input.optional_root_names,
@@ -4521,10 +4943,12 @@ fn try_lockfile_fast_path_from_rows(
             },
         },
         &mut local_index,
-    ) {
-        return None;
-    }
-    let verified_local_archives = local_index.into_verified_local_archives();
+    )?;
+    let ReplayIndexParts {
+        verified_local_archives,
+        mut linked_manifests,
+        source_specs: local_source_specs,
+    } = local_index.into_parts();
 
     // Rebuild per-package root_link_names from root_aliases + deps,
     // using the same algorithm as `resolved_to_install_packages` so
@@ -4622,17 +5046,73 @@ fn try_lockfile_fast_path_from_rows(
         .iter()
         .any(|package| package.local_folder_source_path().is_some())
     {
-        leave_linked_members_bare(&mut packages, lockfile_dir, &(input.linked_member_dirs)())
+        leave_linked_members_bare(
+            &mut packages,
+            lockfile_dir,
+            &(input.linked_member_dirs)(),
+            &mut linked_manifests,
+            &injected_member_roots(lockfile, &rows, input.deps, lockfile_dir),
+        )
     } else {
-        Vec::new()
+        LinkedFolderCopies::default()
     };
+    if !refused_unless_left_out.is_empty()
+        && let Some(kept) = packages.iter().find(|package| {
+            package
+                .instance_id
+                .is_some_and(|instance| refused_unless_left_out.contains(&instance))
+        })
+    {
+        warn_unsafe_replay_source(&kept.name, &kept.version, &kept.source);
+        return None;
+    }
+
     Some(LockfileFastPath {
         packages,
         lockfile: Arc::clone(lockfile),
         obsolete_binary_lockfile,
         verified_local_archives,
         linked_member_copies,
+        local_source_specs,
     })
+}
+
+/// The rows the lockfile's root resolutions name for the workspace members
+/// the project at `project_dir` injects, by instance: a copy of such a
+/// member is installed apart from the dependencies `deps` roots, and
+/// roots what it reaches.
+fn injected_member_roots(
+    lockfile: &lpm_lockfile::Lockfile,
+    rows: &LockedRows<'_, '_>,
+    deps: &HashMap<String, String>,
+    project_dir: &Path,
+) -> HashSet<lpm_common::PackageInstanceId> {
+    let mut undeclared = lockfile
+        .root_resolutions
+        .iter()
+        .filter(|(name, _)| !deps.contains_key(*name))
+        .filter_map(|(_, resolution)| resolution.instance_id)
+        .peekable();
+    if undeclared.peek().is_none() {
+        return HashSet::new();
+    }
+    let copies = super::workspace::member_copy_folders(project_dir);
+    if copies.is_empty() {
+        return HashSet::new();
+    }
+    undeclared
+        .filter(|instance| {
+            rows.instance(*instance).is_some_and(|row| {
+                let Some(Ok(lpm_lockfile::Source::Directory { path })) = row.source_kind() else {
+                    return false;
+                };
+                project_dir
+                    .join(path)
+                    .canonicalize()
+                    .is_ok_and(|folder| copies.all.contains(&folder))
+            })
+        })
+        .collect()
 }
 
 pub(super) fn locked_package_to_install_package(

@@ -5,7 +5,11 @@
 //! `workspace_reads` grants.
 
 use crate::SandboxSpec;
-use std::path::{Path, PathBuf};
+use crate::secret_paths::SECRET_SUBPATH_DIRS;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 /// Git's own name: a directory, or the file of a linked worktree or a
 /// submodule.
@@ -36,14 +40,37 @@ pub(crate) struct WorkspaceFolders {
     /// Every folder withholds those inside it, so a folder granted inside
     /// another withholds what the outer one does.
     pub(crate) excluded: Vec<PathBuf>,
+    /// Each folder's ancestor below which its names are checked, canonical,
+    /// where that isn't the folder itself (see
+    /// [`crate::WorkspaceReadDir::names_checked_below`]): the outermost a
+    /// folder is given.
+    pub(crate) names_checked_below: HashMap<PathBuf, PathBuf>,
 }
 
 impl WorkspaceFolders {
     pub(crate) fn of(spec: &SandboxSpec) -> Self {
+        let mut names_checked_below: HashMap<PathBuf, PathBuf> = HashMap::new();
         let mut folders: Vec<PathBuf> = spec
             .workspace_read_dirs
             .iter()
-            .filter_map(|folder| std::fs::canonicalize(&folder.dir).ok())
+            .filter_map(|folder| {
+                let dir = std::fs::canonicalize(&folder.dir).ok()?;
+                let below = canonical_or_given(&folder.names_checked_below);
+                if read_root_is_withheld(&dir, &below) {
+                    return None;
+                }
+                if below != dir && dir.starts_with(&below) {
+                    names_checked_below
+                        .entry(dir.clone())
+                        .and_modify(|kept| {
+                            if kept.starts_with(&below) {
+                                *kept = below.clone();
+                            }
+                        })
+                        .or_insert(below);
+                }
+                Some(dir)
+            })
             .collect();
         // Paths order by component, so a folder sorts before every path
         // inside it, and those follow it directly.
@@ -57,7 +84,11 @@ impl WorkspaceFolders {
             .collect();
         excluded.sort_unstable();
         excluded.dedup();
-        Self { folders, excluded }
+        Self {
+            folders,
+            excluded,
+            names_checked_below,
+        }
     }
 
     /// The excluded projects strictly inside `folder`.
@@ -72,6 +103,68 @@ impl WorkspaceFolders {
 
 pub(crate) fn canonical_or_given(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether the canonical folder `dir` is, or lies inside, a directory a
+/// folder withholds by name (one of the secret catalog's, a `.git`, or
+/// LPM's project state) below its ancestor `names_checked_below`. A folder
+/// withholds names only below itself, so a folder granted whole must not be
+/// one; names above where its tree starts are where the tree lives, not
+/// what it holds. A folder `names_checked_below` isn't an ancestor of has
+/// its whole path checked.
+pub fn read_root_is_withheld(dir: &Path, names_checked_below: &Path) -> bool {
+    let below = dir.strip_prefix(names_checked_below).unwrap_or(dir);
+    let mut relative = PathBuf::with_capacity(below.as_os_str().len());
+    for component in below.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        relative.push(name);
+        if is_any(&folded(name), STATE_NAMES) || is_secret_dir(&relative) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `name` folded as a filesystem that folds names resolves it, to compare
+/// with `eq_ignore_ascii_case`.
+pub(crate) fn folded(name: &OsStr) -> Cow<'_, [u8]> {
+    match name.to_str() {
+        Some(text) if !text.is_ascii() => {
+            Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
+        }
+        _ => Cow::Borrowed(name.as_encoded_bytes()),
+    }
+}
+
+pub(crate) fn is_any(folded_name: &[u8], names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|candidate| folded_name.eq_ignore_ascii_case(candidate.as_bytes()))
+}
+
+/// Whether `relative`'s last components are those of `suffix`, compared as
+/// a folding filesystem compares names.
+pub(crate) fn ends_with_components(relative: &Path, suffix: &str) -> bool {
+    let mut names = relative
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        });
+    suffix.rsplit('/').all(|wanted| {
+        names
+            .next()
+            .is_some_and(|name| folded(name).eq_ignore_ascii_case(wanted.as_bytes()))
+    })
+}
+
+pub(crate) fn is_secret_dir(relative: &Path) -> bool {
+    SECRET_SUBPATH_DIRS
+        .iter()
+        .any(|secret| ends_with_components(relative, secret))
 }
 
 #[cfg(test)]
@@ -91,6 +184,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: folders,
             extra_write_dirs: Vec::new(),
         }
@@ -105,6 +199,7 @@ mod tests {
         }
         let folder = |dir: &str, excluded: &[&str]| WorkspaceReadDir {
             dir: root.join(dir),
+            names_checked_below: root.join(dir),
             excluded: excluded.iter().map(|path| root.join(path)).collect(),
         };
 

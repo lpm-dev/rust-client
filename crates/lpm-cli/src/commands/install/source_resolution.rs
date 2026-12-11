@@ -83,10 +83,53 @@ pub(super) struct SourceDep {
     pub(super) registry_root: Option<String>,
 }
 
+/// How a walk of local folders treats what it reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WorkspaceTransitiveMode {
+    /// Store v1's walk of copied folders: a workspace member a folder
+    /// reaches is linked at the project's root, where the folder's files,
+    /// symlinked from where they live, find it.
     RootSymlinkOnly,
+    /// The virtual store's walk of copied folders: a copy lives in the store,
+    /// where no link at the project's root reaches it, so a workspace member
+    /// it reaches is a package of the graph linked to the member's folder,
+    /// whose own install provides its dependencies. A `link:` folder that
+    /// doesn't exist yet is linked too.
+    LinkedMember,
+    /// The walk of workspace members the virtual store copies: a member
+    /// they reach is copied too when the install copies it, and linked
+    /// otherwise.
     SourceGraph,
+}
+
+impl WorkspaceTransitiveMode {
+    /// Whether the walk links a `link:` folder that doesn't exist (yet), as
+    /// pnpm does: the virtual store's link entry can point at it, while the
+    /// store v1 linkers need its files.
+    #[inline]
+    fn links_missing_folders(self) -> bool {
+        !matches!(self, Self::RootSymlinkOnly)
+    }
+}
+
+/// What a project that links a `link:` folder relies on: the folder's
+/// identity, engines, platform and bins, without the dependencies its own
+/// install resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinkedManifestSemantics {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) node_engine: Option<String>,
+    pub(super) platform: Option<lpm_resolver::PlatformMeta>,
+    /// The same fingerprint as [`LocalManifestSemantics::linked_fingerprint`].
+    pub(super) fingerprint: String,
+}
+
+/// The dependencies a linked folder's manifest declares, by name, which the
+/// folder's own install provides.
+pub(super) struct DeclaredDependencies<'a> {
+    pub(super) required: Vec<&'a str>,
+    pub(super) optional: Vec<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,9 +139,10 @@ pub(super) struct LocalManifestSemantics {
     pub(super) node_engine: Option<String>,
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
     pub(super) fingerprint: String,
-    /// The fingerprint of the folder as a linked workspace member: what a
-    /// project that links it relies on (identity, engines, platform, bins),
-    /// without the dependencies the member's own install resolves.
+    /// The fingerprint of the folder as a linked folder (a workspace member
+    /// or a `link:` folder): what a project that links it relies on
+    /// (identity, engines, platform, bins), without the dependencies the
+    /// folder's own install resolves.
     pub(super) linked_fingerprint: String,
 }
 
@@ -125,23 +169,74 @@ fn normalize_local_platform_values(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
-pub(super) fn read_local_manifest_semantics(
-    source_dir: &Path,
-) -> Result<LocalManifestSemantics, LpmError> {
-    use sha2::Digest;
+/// The parsed manifest of a local folder and the identity fields both
+/// fingerprints cover.
+/// A local folder's manifest, read and parsed once: what both fingerprints
+/// cover, and the document its dependencies are read from.
+pub(super) struct LocalManifestIdentity {
+    pkg_json: serde_json::Value,
+    pub(super) name: String,
+    pub(super) version: String,
+    node_engine: Option<String>,
+    os: Vec<String>,
+    cpu: Vec<String>,
+    libc: Vec<String>,
+    bins: Vec<(String, String)>,
+}
 
-    let source_label = format!("local source at {}", source_dir.display());
-    let pkg_json_path = source_dir.join("package.json");
-    let pkg_json_str =
-        lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-            .map_err(|error| {
-            LpmError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to read package.json from {source_label}: {error}"),
-            ))
-        })?;
+impl LocalManifestIdentity {
+    fn platform(&self) -> Option<lpm_resolver::PlatformMeta> {
+        (!self.os.is_empty() || !self.cpu.is_empty() || !self.libc.is_empty()).then(|| {
+            lpm_resolver::PlatformMeta {
+                os: self.os.clone(),
+                cpu: self.cpu.clone(),
+                libc: self.libc.clone(),
+            }
+        })
+    }
+
+    fn hash(&self, hasher: &mut sha2::Sha256) {
+        use sha2::Digest;
+        hash_local_manifest_field(hasher, self.name.as_bytes());
+        hash_local_manifest_field(hasher, self.version.as_bytes());
+        hash_local_manifest_optional_field(hasher, self.node_engine.as_deref());
+        for values in [&self.os, &self.cpu, &self.libc] {
+            hasher.update((values.len() as u64).to_le_bytes());
+            for value in values {
+                hash_local_manifest_field(hasher, value.as_bytes());
+            }
+        }
+        hasher.update((self.bins.len() as u64).to_le_bytes());
+        for (command, path) in &self.bins {
+            hash_local_manifest_field(hasher, command.as_bytes());
+            hash_local_manifest_field(hasher, path.as_bytes());
+        }
+    }
+
+    pub(super) fn linked_fingerprint(&self) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"lpm-linked-manifest-fingerprint-v1\0");
+        self.hash(&mut hasher);
+        format!("sha256-{}", hex::encode(hasher.finalize()))
+    }
+}
+
+fn local_manifest_label(source_dir: &Path) -> String {
+    format!("local source at {}", source_dir.display())
+}
+
+/// Parse the manifest text of the folder at `source_dir`; a manifest without
+/// a `name` takes `fallback_name`, the name a `link:` dependency links the
+/// folder under, as pnpm names it, and is an error without one.
+fn parse_local_manifest_identity(
+    source_dir: &Path,
+    pkg_json_str: &str,
+    fallback_name: Option<&str>,
+) -> Result<LocalManifestIdentity, LpmError> {
+    let source_label = local_manifest_label(source_dir);
     let pkg_json: serde_json::Value =
-        serde_json::from_str(lpm_common::strip_utf8_bom_str(&pkg_json_str)).map_err(|error| {
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(pkg_json_str)).map_err(|error| {
             LpmError::DependencySource(format!("invalid package.json in {source_label}: {error}"))
         })?;
     let manifest: lpm_workspace::PackageJson =
@@ -150,11 +245,15 @@ pub(super) fn read_local_manifest_semantics(
                 "invalid package.json fields in {source_label}: {error}"
             ))
         })?;
-    let name = manifest.name.clone().ok_or_else(|| {
-        LpmError::DependencySource(format!(
-            "{source_label} has no `name` field in package.json"
-        ))
-    })?;
+    let name = manifest
+        .name
+        .clone()
+        .or_else(|| fallback_name.map(str::to_string))
+        .ok_or_else(|| {
+            LpmError::DependencySource(format!(
+                "{source_label} has no `name` field in package.json"
+            ))
+        })?;
     let version = manifest
         .version
         .clone()
@@ -166,86 +265,271 @@ pub(super) fn read_local_manifest_semantics(
             ))
         },
     )?;
-
-    let mut dependency_specs = source_dep_specs_from_value(source_dir, &pkg_json)?;
-    dependency_specs.sort_unstable_by(|left, right| {
-        left.local_name
-            .cmp(&right.local_name)
-            .then_with(|| left.raw_spec.cmp(&right.raw_spec))
-            .then_with(|| (left.kind as u8).cmp(&(right.kind as u8)))
-            .then_with(|| (left.role as u8).cmp(&(right.role as u8)))
-            .then_with(|| left.optional.cmp(&right.optional))
-            .then_with(|| left.auto_install.cmp(&right.auto_install))
-    });
-    let node_engine = manifest.engines.get("node").cloned();
-    let os = normalize_local_platform_values(manifest.os);
-    let cpu = normalize_local_platform_values(manifest.cpu);
-    let libc = normalize_local_platform_values(manifest.libc);
-    let platform = (!os.is_empty() || !cpu.is_empty() || !libc.is_empty()).then(|| {
-        lpm_resolver::PlatformMeta {
-            os: os.clone(),
-            cpu: cpu.clone(),
-            libc: libc.clone(),
-        }
-    });
     let mut bins = manifest
         .bin
         .as_ref()
         .map_or_else(Vec::new, |bin| bin.entries(&name));
     bins.sort_unstable();
-
-    let hash_identity = |hasher: &mut sha2::Sha256| {
-        hash_local_manifest_field(hasher, name.as_bytes());
-        hash_local_manifest_field(hasher, version.as_bytes());
-        hash_local_manifest_optional_field(hasher, node_engine.as_deref());
-        for values in [&os, &cpu, &libc] {
-            hasher.update((values.len() as u64).to_le_bytes());
-            for value in values {
-                hash_local_manifest_field(hasher, value.as_bytes());
-            }
-        }
-        hasher.update((bins.len() as u64).to_le_bytes());
-        for (command, path) in &bins {
-            hash_local_manifest_field(hasher, command.as_bytes());
-            hash_local_manifest_field(hasher, path.as_bytes());
-        }
-    };
-    let mut linked_hasher = sha2::Sha256::new();
-    linked_hasher.update(b"lpm-linked-manifest-fingerprint-v1\0");
-    hash_identity(&mut linked_hasher);
-    let linked_fingerprint = format!("sha256-{}", hex::encode(linked_hasher.finalize()));
-
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"lpm-local-manifest-fingerprint-v1\0");
-    hash_identity(&mut hasher);
-    hasher.update((dependency_specs.len() as u64).to_le_bytes());
-    for dependency in dependency_specs {
-        hash_local_manifest_field(&mut hasher, dependency.local_name.as_bytes());
-        hash_local_manifest_field(&mut hasher, dependency.raw_spec.as_bytes());
-        hasher.update([match dependency.kind {
-            DepKind::Registry => 0,
-            DepKind::Workspace => 1,
-            DepKind::FileDir => 2,
-            DepKind::Link => 3,
-            DepKind::Git => 4,
-        }]);
-        hasher.update([match dependency.role {
-            SourceDepRole::Dependency => 0,
-            SourceDepRole::Peer => 1,
-        }]);
-        hasher.update([u8::from(dependency.optional)]);
-        hasher.update([u8::from(dependency.auto_install)]);
-    }
-    let fingerprint = format!("sha256-{}", hex::encode(hasher.finalize()));
-
-    Ok(LocalManifestSemantics {
+    Ok(LocalManifestIdentity {
+        node_engine: manifest.engines.get("node").cloned(),
+        os: normalize_local_platform_values(manifest.os),
+        cpu: normalize_local_platform_values(manifest.cpu),
+        libc: normalize_local_platform_values(manifest.libc),
+        pkg_json,
         name,
         version,
-        node_engine,
-        platform,
-        fingerprint,
-        linked_fingerprint,
+        bins,
     })
+}
+
+fn read_local_manifest_text(source_dir: &Path) -> Result<String, lpm_common::BoundedReadError> {
+    lpm_common::read_text_file_capped(
+        &source_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+}
+
+fn manifest_read_error(source_dir: &Path, error: &lpm_common::BoundedReadError) -> LpmError {
+    LpmError::Io(std::io::Error::new(
+        error.kind(),
+        format!(
+            "failed to read package.json from {}: {error}",
+            local_manifest_label(source_dir)
+        ),
+    ))
+}
+
+/// The manifest of the folder at `source_dir`, read once; `None` when the
+/// folder holds no `package.json`. `fallback_name` names a manifest without
+/// a `name` (see [`parse_local_manifest_identity`]).
+pub(super) fn read_local_manifest_identity(
+    source_dir: &Path,
+    fallback_name: Option<&str>,
+) -> Result<Option<LocalManifestIdentity>, LpmError> {
+    match read_local_manifest_text(source_dir) {
+        Ok(text) => parse_local_manifest_identity(source_dir, &text, fallback_name).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(manifest_read_error(source_dir, &error)),
+    }
+}
+
+impl LocalManifestIdentity {
+    /// What a project that links the folder relies on.
+    pub(super) fn linked(&self) -> LinkedManifestSemantics {
+        LinkedManifestSemantics {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            node_engine: self.node_engine.clone(),
+            platform: self.platform(),
+            fingerprint: self.linked_fingerprint(),
+        }
+    }
+
+    /// The dependencies the manifest declares, by name.
+    pub(super) fn declared_dependencies(&self) -> DeclaredDependencies<'_> {
+        let names = |field: &str| {
+            self.pkg_json
+                .get(field)
+                .and_then(serde_json::Value::as_object)
+                .map(|dependencies| dependencies.keys().map(String::as_str).collect())
+                .unwrap_or_default()
+        };
+        DeclaredDependencies {
+            required: names("dependencies"),
+            optional: names("optionalDependencies"),
+        }
+    }
+
+    /// The folder's full semantics, its dependencies read from the manifest
+    /// of the folder at `source_dir`.
+    pub(super) fn semantics(self, source_dir: &Path) -> Result<LocalManifestSemantics, LpmError> {
+        use sha2::Digest;
+
+        let mut dependency_specs = source_dep_specs_from_value(source_dir, &self.pkg_json)?;
+        dependency_specs.sort_unstable_by(|left, right| {
+            left.local_name
+                .cmp(&right.local_name)
+                .then_with(|| left.raw_spec.cmp(&right.raw_spec))
+                .then_with(|| (left.kind as u8).cmp(&(right.kind as u8)))
+                .then_with(|| (left.role as u8).cmp(&(right.role as u8)))
+                .then_with(|| left.optional.cmp(&right.optional))
+                .then_with(|| left.auto_install.cmp(&right.auto_install))
+        });
+        let linked_fingerprint = self.linked_fingerprint();
+
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"lpm-local-manifest-fingerprint-v1\0");
+        self.hash(&mut hasher);
+        hasher.update((dependency_specs.len() as u64).to_le_bytes());
+        for dependency in dependency_specs {
+            hash_local_manifest_field(&mut hasher, dependency.local_name.as_bytes());
+            hash_local_manifest_field(&mut hasher, dependency.raw_spec.as_bytes());
+            hasher.update([match dependency.kind {
+                DepKind::Registry => 0,
+                DepKind::Workspace => 1,
+                DepKind::FileDir => 2,
+                DepKind::Link => 3,
+                DepKind::Git => 4,
+            }]);
+            hasher.update([match dependency.role {
+                SourceDepRole::Dependency => 0,
+                SourceDepRole::Peer => 1,
+            }]);
+            hasher.update([u8::from(dependency.optional)]);
+            hasher.update([u8::from(dependency.auto_install)]);
+        }
+        let fingerprint = format!("sha256-{}", hex::encode(hasher.finalize()));
+
+        Ok(LocalManifestSemantics {
+            platform: self.platform(),
+            name: self.name,
+            version: self.version,
+            node_engine: self.node_engine,
+            fingerprint,
+            linked_fingerprint,
+        })
+    }
+}
+
+pub(super) fn read_local_manifest_semantics(
+    source_dir: &Path,
+) -> Result<LocalManifestSemantics, LpmError> {
+    let pkg_json_str = read_local_manifest_text(source_dir)
+        .map_err(|error| manifest_read_error(source_dir, &error))?;
+    parse_local_manifest_identity(source_dir, &pkg_json_str, None)?.semantics(source_dir)
+}
+
+/// The manifest of the linked folder at `source_dir`, read without its
+/// dependencies; `None` when the folder holds no `package.json`: such a
+/// folder is linked as it is, as pnpm links it. `fallback_name` names a
+/// manifest without a `name`.
+pub(super) fn read_linked_manifest_semantics(
+    source_dir: &Path,
+    fallback_name: &str,
+) -> Result<Option<LinkedManifestSemantics>, LpmError> {
+    Ok(
+        read_local_manifest_identity(source_dir, Some(fallback_name))?
+            .map(|identity| identity.linked()),
+    )
+}
+
+/// Whether the folder at `source_dir` still has the manifest a local
+/// package `name@version` recorded with `expected`: a linked member's row
+/// records its linked fingerprint, compared without reading the member's
+/// dependencies, which its own install resolves; a copy's records its full
+/// one. The two are domain-separated, so a row matches only the kind it was
+/// recorded with.
+pub(super) fn local_folder_manifest_matches(
+    source_dir: &Path,
+    name: &str,
+    version: &str,
+    expected: &str,
+) -> Result<bool, LpmError> {
+    let identity = match read_local_manifest_identity(source_dir, None)? {
+        Some(identity) => identity,
+        None => return read_local_manifest_semantics(source_dir).map(|_| false),
+    };
+    if identity.name != name || identity.version != version {
+        return Ok(false);
+    }
+    if identity.linked_fingerprint() == expected {
+        return Ok(true);
+    }
+    Ok(identity.semantics(source_dir)?.fingerprint == expected)
+}
+
+/// What a `link:` dependency's path names.
+pub(crate) enum LinkFolder {
+    /// An existing folder, canonical.
+    Folder(PathBuf),
+    /// Nothing yet: where the folder will be (see [`link_folder_path`]).
+    Missing(PathBuf),
+}
+
+impl LinkFolder {
+    /// The folder, or where it will be.
+    #[inline]
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) | Self::Missing(path) => path,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_path(self) -> PathBuf {
+        match self {
+            Self::Folder(path) | Self::Missing(path) => path,
+        }
+    }
+}
+
+/// The [`LinkFolder`] of the `link:` path `path`: an error for an existing
+/// path that isn't a folder, or one that can't be read (a path through a
+/// file, a symlink loop).
+pub(crate) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => path.canonicalize().map(LinkFolder::Folder),
+        Ok(metadata) if metadata.is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "a regular file; use `file:` for a tarball, or for a folder to copy",
+        )),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a directory",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            missing_link_folder(link_folder_path(path))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The [`LinkFolder`] of a `link:` path the file system doesn't find, at
+/// `folder` (see [`link_folder_path`]): a folder yet to come, unless the
+/// deepest part of it that exists is a file, which Windows reports as a
+/// path not found and no folder can ever be below.
+pub(super) fn missing_link_folder(folder: PathBuf) -> std::io::Result<LinkFolder> {
+    let through_a_file = folder
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| std::fs::metadata(ancestor).ok())
+        .is_some_and(|metadata| !metadata.is_dir());
+    if through_a_file {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "a path through a file",
+        ));
+    }
+    Ok(LinkFolder::Missing(folder))
+}
+
+/// Whether the `link:` path `path` still names what `package` records of
+/// it: a folder that doesn't exist (yet) is linked as it is; one without a
+/// `package.json` records the unnamed fingerprint; one with a manifest
+/// records its identity and linked fingerprint, or the unnamed fingerprint
+/// of a row locked before the manifest existed, which a replay reports.
+pub(super) fn link_folder_still_matches(
+    path: &Path,
+    package: &InstallPackage,
+) -> Result<bool, LpmError> {
+    let recorded = package.manifest_fingerprint.as_deref();
+    let unnamed = unnamed_link_fingerprint();
+    let folder = match link_target(path) {
+        Ok(LinkFolder::Folder(folder)) => folder,
+        Ok(LinkFolder::Missing(_)) => return Ok(recorded.is_some()),
+        Err(_) => return Ok(false),
+    };
+    Ok(
+        match read_linked_manifest_semantics(&folder, &package.name)? {
+            None => recorded == Some(unnamed.as_str()),
+            Some(linked) => {
+                recorded == Some(unnamed.as_str())
+                    || (linked.name == package.name
+                        && linked.version == package.version
+                        && recorded == Some(linked.fingerprint.as_str()))
+            }
+        },
+    )
 }
 
 /// return shape for
@@ -517,6 +801,34 @@ fn canonical_workspace_path_key(path: &Path) -> CanonicalWorkspacePathKey {
     }
 }
 
+/// The local folders a walk made packages for, by canonical path, each with
+/// its package's source. Links (`link+`) are kept apart from copies and
+/// workspace members (`directory+`): a link and a copy of one folder are
+/// different packages.
+#[derive(Debug, Default)]
+struct VisitedFolders {
+    directories: HashMap<PathBuf, String>,
+    links: HashMap<PathBuf, String>,
+}
+
+impl VisitedFolders {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            directories: HashMap::with_capacity(capacity),
+            links: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn of_kind(&mut self, link: bool) -> &mut HashMap<PathBuf, String> {
+        if link {
+            &mut self.links
+        } else {
+            &mut self.directories
+        }
+    }
+}
+
 struct WorkspaceOverlapIndex<'a> {
     members: &'a [WorkspaceMemberLink],
     by_canonical_path: HashMap<CanonicalWorkspacePathKey, &'a WorkspaceMemberLink>,
@@ -590,37 +902,33 @@ pub(super) fn expand_local_source_install_packages(
     auto_install_peers: bool,
 ) -> Result<LocalSourceExpansionResult, LpmError> {
     let mut source_deps_out: HashMap<String, Vec<SourceDep>> = HashMap::new();
-    let mut visited_realpaths: HashMap<PathBuf, String> =
-        HashMap::with_capacity(install_pkgs.len());
+    let mut visited_realpaths = VisitedFolders::with_capacity(install_pkgs.len());
+    // A `link:` folder's own dependencies come from its own `node_modules`,
+    // so only copied folders are walked.
+    let mut immediate_dir_link: Vec<(String, PathBuf, bool)> =
+        Vec::with_capacity(install_pkgs.len());
     for p in &*install_pkgs {
-        if let Ok(s) = p.source_kind() {
-            let path_opt = match s {
-                lpm_lockfile::Source::Directory { path } => Some(path),
-                lpm_lockfile::Source::Link { path } => Some(path),
-                _ => None,
-            };
-            if let Some(path) = path_opt
-                && let Ok(rp) = project_dir.join(&path).canonicalize()
-            {
-                visited_realpaths
-                    .entry(rp)
-                    .or_insert_with(|| p.source.clone());
-            }
+        let (path, link) = match p.source_kind() {
+            Ok(lpm_lockfile::Source::Directory { path }) => (path, false),
+            Ok(lpm_lockfile::Source::Link { path }) => (path, true),
+            _ => continue,
+        };
+        let abs = project_dir.join(&path);
+        let realpath = if link {
+            Some(link_folder_path(&abs))
+        } else {
+            abs.canonicalize().ok()
+        };
+        if let Some(rp) = realpath {
+            visited_realpaths
+                .of_kind(link)
+                .entry(rp)
+                .or_insert_with(|| p.source.clone());
+        }
+        if !link {
+            immediate_dir_link.push((p.source.clone(), abs, p.optional));
         }
     }
-
-    let immediate_dir_link: Vec<(String, PathBuf, bool)> = install_pkgs
-        .iter()
-        .filter_map(|p| match p.source_kind() {
-            Ok(lpm_lockfile::Source::Directory { path }) => {
-                Some((p.source.clone(), project_dir.join(path), p.optional))
-            }
-            Ok(lpm_lockfile::Source::Link { path }) => {
-                Some((p.source.clone(), project_dir.join(path), p.optional))
-            }
-            _ => None,
-        })
-        .collect();
 
     let mut node_modules_warned: std::collections::HashSet<PathBuf> =
         std::collections::HashSet::new();
@@ -666,6 +974,205 @@ pub(super) fn expand_local_source_install_packages(
         additional_workspace_links,
         promoted_git_root_names,
     })
+}
+
+/// The workspace members store v1 links at `project_dir`'s root for the
+/// copied folders the project declares in the replayed graph `packages`:
+/// the walk of those folders adds them (see
+/// [`WorkspaceTransitiveMode::RootSymlinkOnly`]) and the lockfile records
+/// none of them, so a replay walks the folders again for them.
+pub(super) fn replayed_root_symlink_member_links(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    workspace_members: &[WorkspaceMemberLink],
+    auto_install_peers: bool,
+) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
+    if workspace_members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut copied_roots: Vec<InstallPackage> = packages
+        .iter()
+        .filter(|package| package.is_direct && package.source.starts_with("directory+"))
+        .cloned()
+        .collect();
+    if copied_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut deps = HashMap::new();
+    // Quiet: the install that wrote the lockfile reported what the walk notes.
+    let expansion = expand_local_source_install_packages(
+        project_dir,
+        &mut deps,
+        &mut copied_roots,
+        workspace_members,
+        true,
+        WorkspaceTransitiveMode::RootSymlinkOnly,
+        auto_install_peers,
+    )?;
+    Ok(expansion.additional_workspace_links)
+}
+
+/// The copied folders among the replayed graph `packages` (`directory+`
+/// rows of folders that are no workspace member), relative to `base_dir`,
+/// whose rows lack the edge to a workspace member of `workspace_members`
+/// their manifest depends on or peers on: a lockfile written under store v1,
+/// which links such a member at the project's root, records them so. The
+/// virtual store links the member from the copy's own entry, so such a
+/// lockfile can't be replayed there. `known_specs` holds the dependency
+/// specs of folders already read, by canonical folder.
+pub(super) fn copies_missing_member_edges(
+    packages: &[InstallPackage],
+    base_dir: &Path,
+    workspace_members: &[WorkspaceMemberLink],
+    known_specs: &HashMap<PathBuf, Vec<SourceDep>>,
+) -> Vec<String> {
+    if workspace_members.is_empty()
+        || !packages
+            .iter()
+            .any(|package| package.source.starts_with("directory+"))
+    {
+        return Vec::new();
+    }
+    let index = WorkspaceOverlapIndex::new(workspace_members);
+    let mut copies = Vec::new();
+    for package in packages {
+        let Some(path) = package.source.strip_prefix("directory+") else {
+            continue;
+        };
+        let Ok(folder) = base_dir.join(path).canonicalize() else {
+            continue;
+        };
+        if index
+            .by_canonical_path
+            .contains_key(&canonical_workspace_path_key(&folder))
+        {
+            continue;
+        }
+        let read;
+        let specs = match known_specs.get(&folder) {
+            Some(specs) => specs,
+            None => {
+                let Ok(specs) = read_source_dep_specs(&folder) else {
+                    continue;
+                };
+                read = specs;
+                &read
+            }
+        };
+        let has_edge = |local_name: &str| {
+            package
+                .dependencies
+                .iter()
+                .any(|(name, _)| name == local_name)
+                || package
+                    .peers
+                    .iter()
+                    .any(|peer| peer.local_name == local_name)
+        };
+        let needs_member = |spec: &SourceDep| match spec.kind {
+            DepKind::Workspace => index.get_by_name(&spec.local_name).is_some_and(|member| {
+                lpm_workspace::validate_workspace_protocol_version(
+                    &spec.local_name,
+                    &spec.raw_spec,
+                    &member.version,
+                )
+                .is_ok()
+            }),
+            DepKind::FileDir | DepKind::Link => spec
+                .raw_spec
+                .strip_prefix("file:")
+                .or_else(|| spec.raw_spec.strip_prefix("link:"))
+                .and_then(|path| folder.join(path).canonicalize().ok())
+                .is_some_and(|target| {
+                    index
+                        .by_canonical_path
+                        .contains_key(&canonical_workspace_path_key(&target))
+                }),
+            DepKind::Registry | DepKind::Git => false,
+        };
+        if specs
+            .iter()
+            .any(|spec| needs_member(spec) && !has_edge(&spec.local_name))
+        {
+            copies.push(package.name.clone());
+        }
+    }
+    copies.sort_unstable();
+    copies.dedup();
+    copies
+}
+
+/// The `link:` packages among `packages`, relative to `base_dir`, whose
+/// folders don't exist (yet), by name, each with where its folder will be.
+pub(super) fn missing_link_folders(
+    packages: &[InstallPackage],
+    base_dir: &Path,
+) -> Vec<(String, PathBuf)> {
+    packages
+        .iter()
+        .filter(|package| package.is_link_source())
+        .filter_map(|package| {
+            let path = package.local_folder_source_path()?;
+            match link_target(&base_dir.join(path)) {
+                Ok(LinkFolder::Missing(folder)) => Some((package.name.clone(), folder)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The error store v1 gives a replay whose `link:` folders `missing` don't
+/// exist: its linkers link a folder's files.
+pub(super) fn store_v1_missing_link_error(missing: &[(String, PathBuf)]) -> LpmError {
+    let (name, folder) = &missing[0];
+    LpmError::DependencySource(format!(
+        "store v1 links a folder's files, so it can't link `link:` dependency '{}' before its folder {} exists; create the folder, or install with the default store",
+        lpm_common::sanitize_terminal_inline(name),
+        lpm_common::sanitize_terminal_inline(&folder.display().to_string()),
+    ))
+}
+
+/// Leave out the optional `link:` packages among `packages`, relative to
+/// `base_dir`, whose folders don't exist, as a store v1 resolve does: its
+/// linkers link a folder's files. A required one is refused.
+pub(super) fn leave_out_missing_optional_link_folders(
+    packages: &mut Vec<InstallPackage>,
+    base_dir: &Path,
+) -> Result<(), LpmError> {
+    let missing = packages
+        .iter()
+        .map(|package| {
+            let path = package
+                .local_folder_source_path()
+                .filter(|_| package.is_link_source())?;
+            match link_target(&base_dir.join(path)) {
+                Ok(LinkFolder::Missing(folder)) => Some(folder),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if missing.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let required = packages
+        .iter()
+        .zip(&missing)
+        .filter(|(package, _)| !package.optional)
+        .filter_map(|(package, folder)| Some((package.name.clone(), folder.clone()?)))
+        .collect::<Vec<_>>();
+    if !required.is_empty() {
+        return Err(store_v1_missing_link_error(&required));
+    }
+    let kept = missing.iter().map(Option::is_none).collect::<Vec<_>>();
+    super::lockfile::retain_packages(packages, &kept);
+    Ok(())
+}
+
+/// Say that the `link:` folders `missing` don't exist yet, once each.
+pub(super) fn warn_missing_link_folders(missing: &[(String, PathBuf)], json_output: bool) {
+    for (name, folder) in missing {
+        warn_missing_link_folder(name, folder, json_output);
+    }
 }
 
 /// The workspace members `members` link at `project_dir`'s root, as bare
@@ -1061,56 +1568,38 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 }
             }
             Ok(lpm_resolver::Specifier::Link { path }) => {
-                // () — link: deps land here. Unlike
-                // file: (which can be tarball OR directory), link: is
-                // ALWAYS a directory. Verify via stat; non-directory
-                // targets surface an actionable manifest-boundary error.
-                //
-                // The pre-flight loop only validates here; the
-                // partition + processing happen below alongside
-                // directory: deps (link: shares the same wrapper-
-                // routing path with `l-` prefix instead of `f-` —
-                // `Source::Link.source_id()` already produces this).
+                // A `link:` names a directory, judged as every other `link:`
+                // is (see [`link_target`]); the processing below links it.
                 let abs_path = project_dir.join(&path);
-                match tokio::fs::metadata(&abs_path).await {
-                    Ok(meta) if meta.is_dir() => {
-                        // Valid link: target — processed below.
+                let unavailable = match link_target(&abs_path) {
+                    Ok(LinkFolder::Folder(_)) => None,
+                    // The virtual store links a folder that isn't there yet,
+                    // as pnpm does.
+                    Ok(LinkFolder::Missing(_)) if store_v2.is_some() => None,
+                    Ok(LinkFolder::Missing(folder)) => {
+                        Some(store_v1_missing_link_error(&[(local_name.clone(), folder)]))
                     }
-                    Ok(meta) if meta.is_file() => {
-                        return Err(LpmError::PackageJson(format!(
-                            "dep '{local_name}' uses link: specifier '{path}' which \
-                             resolves to a regular file ({}). link: requires a directory \
-                             containing package.json. Use `file:./<name>.tgz` for a local \
-                             tarball or `file:./<dir>` for a directory you want copied.",
-                            abs_path.display()
-                        )));
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(link_target_error(local_name, &path, &abs_path, &error));
                     }
-                    Ok(_) => {
-                        // Symlink-to-something-else / device file / etc.
-                        return Err(LpmError::PackageJson(format!(
-                            "dep '{local_name}' uses link: specifier '{path}' which \
-                             resolves to neither a regular file nor a directory ({}). \
-                             link: requires a directory containing package.json.",
-                            abs_path.display()
-                        )));
+                    Err(error) => Some(LpmError::DependencySource(format!(
+                        "dep '{local_name}' uses link: specifier '{path}' but the \
+                         resolved path ({}) is unreadable: {error}",
+                        link_folder_path(&abs_path).display()
+                    ))),
+                };
+                if let Some(error) = unavailable {
+                    if inherited_optional_registry_roots.contains(local_name) {
+                        tracing::warn!(
+                            dependency = %local_name,
+                            path = %link_folder_path(&abs_path).display(),
+                            error = %error,
+                            "skipping unavailable optional link dependency"
+                        );
+                        unavailable_optional_sources.push(local_name.clone());
+                        continue;
                     }
-                    Err(e) => {
-                        if inherited_optional_registry_roots.contains(local_name) {
-                            tracing::warn!(
-                                dependency = %local_name,
-                                path = %abs_path.display(),
-                                error = %e,
-                                "skipping unavailable optional link dependency"
-                            );
-                            unavailable_optional_sources.push(local_name.clone());
-                            continue;
-                        }
-                        return Err(LpmError::PackageJson(format!(
-                            "dep '{local_name}' uses link: specifier '{path}' but the \
-                             resolved path ({}) is unreadable: {e}",
-                            abs_path.display()
-                        )));
-                    }
+                    return Err(error);
                 }
             }
         }
@@ -1903,27 +2392,47 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     }
 
     // ── Arm 4: link: deps ─────────────────────────
+    // A `link:` folder is linked as it is: its own dependencies come from
+    // its own `node_modules`, so its manifest is read only for its identity.
     for (local_name, raw_path) in link_specs {
         let abs_path = project_dir.join(&raw_path);
-        let realpath = abs_path.canonicalize().map_err(|e| {
-            LpmError::PackageJson(format!(
-                "dep '{local_name}' link: dep at {} could not be canonicalized: {e}",
-                abs_path.display()
-            ))
-        })?;
+        let realpath = match link_target(&abs_path) {
+            Ok(LinkFolder::Folder(realpath)) => Some(realpath),
+            Ok(LinkFolder::Missing(path)) if store_v2.is_some() => {
+                warn_missing_link_folder(&local_name, &path, json_output);
+                None
+            }
+            Ok(LinkFolder::Missing(folder)) => {
+                return Err(store_v1_missing_link_error(&[(local_name, folder)]));
+            }
+            Err(error) => {
+                return Err(link_target_error(&local_name, &raw_path, &abs_path, &error));
+            }
+        };
+        let linked = match &realpath {
+            Some(realpath) => {
+                let identity = read_local_manifest_identity(realpath, Some(&local_name))?;
+                if let Some(identity) = &identity {
+                    warn_link_folder_without_its_dependencies(
+                        &local_name,
+                        identity,
+                        realpath,
+                        json_output,
+                    );
+                }
+                identity.map(|identity| identity.linked())
+            }
+            None => None,
+        };
 
-        let semantics = read_local_manifest_semantics(&realpath)?;
-        let real_name = semantics.name;
-        let real_version = semantics.version;
-
-        let overlap = match workspace_overlap_index.as_ref() {
-            Some(index) => index.detect_overlap(
-                &realpath,
-                &real_version,
+        let overlap = match (workspace_overlap_index.as_ref(), &realpath, &linked) {
+            (Some(index), Some(realpath), Some(linked)) => index.detect_overlap(
+                realpath,
+                &linked.version,
                 &local_name,
                 &format!("link:{raw_path}"),
             )?,
-            None => WorkspaceOverlap::NoOverlap,
+            _ => WorkspaceOverlap::NoOverlap,
         };
         match overlap {
             WorkspaceOverlap::DedupeWith(member) => {
@@ -1950,16 +2459,12 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             WorkspaceOverlap::NoOverlap => {}
         }
 
-        maybe_warn_pkg_node_modules(
-            &realpath,
-            &local_name,
-            json_output,
-            &mut node_modules_warned,
-        );
-
-        if local_name != real_name && !json_output {
+        if let (Some(realpath), Some(linked)) = (&realpath, &linked)
+            && local_name != linked.name
+            && !json_output
+        {
             let local_name = lpm_common::sanitize_terminal_inline(&local_name);
-            let real_name = lpm_common::sanitize_terminal_inline(&real_name);
+            let real_name = lpm_common::sanitize_terminal_inline(&linked.name);
             let path =
                 lpm_common::sanitize_terminal_inline(&realpath.display().to_string()).into_owned();
             output::warn(&format!(
@@ -1968,31 +2473,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             ));
         }
 
-        install_pkgs.push(InstallPackage {
-            instance_id: None,
-            dependency_targets: HashMap::new(),
-            peer_targets: HashMap::new(),
-            name: real_name,
-            version: real_version,
-            source: format!("link+{raw_path}"),
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            root_link_names: Some(vec![local_name]),
-            is_direct: true,
-            is_lpm: false,
-            optional_dependencies: Some(Vec::new()),
-            peers: Vec::new(),
-            integrity: None,
-            unpacked_size: None,
-            registry_signatures: Vec::new(),
-            registry_published_at: None,
-            platform: semantics.platform,
-            node_engine: semantics.node_engine,
-            optional: false,
-            tarball_url: None,
-            metadata_checked_for_tarball: false,
-            manifest_fingerprint: Some(semantics.fingerprint),
-        });
+        install_pkgs.push(link_install_package(
+            &local_name,
+            format!("link+{raw_path}"),
+            linked,
+            Some(vec![local_name.clone()]),
+            false,
+        ));
     }
 
     mark_direct_root_optionality(&mut install_pkgs, inherited_optional_registry_roots);
@@ -2006,7 +2493,11 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         &mut install_pkgs,
         workspace_members,
         json_output,
-        WorkspaceTransitiveMode::RootSymlinkOnly,
+        if store_v2.is_some() {
+            WorkspaceTransitiveMode::LinkedMember
+        } else {
+            WorkspaceTransitiveMode::RootSymlinkOnly
+        },
         auto_install_peers,
     )?;
     additional_workspace_links.extend(expanded_workspace_links);
@@ -3066,6 +3557,245 @@ pub(super) fn maybe_warn_pkg_node_modules(
     ));
 }
 
+/// The version of a `link:` folder that holds no `package.json` (yet): the
+/// folder is named by the dependency that links it, as pnpm names it.
+pub(super) const UNNAMED_LINK_VERSION: &str = "0.0.0";
+
+/// The fingerprint a `link:` folder that holds no `package.json` (yet)
+/// records: the lockfile keeps one for every local folder, and no manifest
+/// hashes to it.
+pub(super) fn unnamed_link_fingerprint() -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"lpm-unnamed-link-fingerprint-v1\0");
+    format!("sha256-{}", hex::encode(hasher.finalize()))
+}
+
+/// The package of a `link:` folder linked under `local_name` from `source`:
+/// the folder's identity from its manifest (`linked`), or, while it holds no
+/// `package.json`, `local_name` at [`UNNAMED_LINK_VERSION`]. Its dependencies
+/// are the folder's own, so it has none here.
+fn link_install_package(
+    local_name: &str,
+    source: String,
+    linked: Option<LinkedManifestSemantics>,
+    root_link_names: Option<Vec<String>>,
+    optional: bool,
+) -> InstallPackage {
+    let is_direct = root_link_names
+        .as_ref()
+        .is_some_and(|names| !names.is_empty());
+    let (name, version, platform, node_engine, manifest_fingerprint) = match linked {
+        Some(linked) => (
+            linked.name,
+            linked.version,
+            linked.platform,
+            linked.node_engine,
+            Some(linked.fingerprint),
+        ),
+        None => (
+            local_name.to_string(),
+            UNNAMED_LINK_VERSION.to_string(),
+            None,
+            None,
+            Some(unnamed_link_fingerprint()),
+        ),
+    };
+    InstallPackage {
+        instance_id: None,
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        name,
+        version,
+        source,
+        dependencies: Vec::new(),
+        aliases: HashMap::new(),
+        root_link_names,
+        is_direct,
+        is_lpm: false,
+        optional_dependencies: Some(Vec::new()),
+        peers: Vec::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform,
+        node_engine,
+        optional,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint,
+    }
+}
+
+fn link_target_error(
+    local_name: &str,
+    raw_path: &str,
+    abs_path: &Path,
+    error: &std::io::Error,
+) -> LpmError {
+    LpmError::DependencySource(format!(
+        "dep '{local_name}' uses link: specifier '{raw_path}', but {} is no directory ({error}); \
+         link: requires a directory",
+        link_folder_path(abs_path).display()
+    ))
+}
+
+/// Say that the `link:` folder at `folder`, linked under `local_name`,
+/// declares dependencies Node can't find from it: it runs with its own,
+/// which only its own install provides.
+fn warn_link_folder_without_its_dependencies(
+    local_name: &str,
+    identity: &LocalManifestIdentity,
+    folder: &Path,
+    json_output: bool,
+) {
+    if json_output {
+        return;
+    }
+    let missing = dependencies_node_cannot_find(&identity.declared_dependencies(), folder);
+    if missing.is_empty() {
+        return;
+    }
+    let local_name = lpm_common::sanitize_terminal_inline(local_name);
+    let folder = lpm_common::sanitize_terminal_inline(&folder.display().to_string()).into_owned();
+    let missing = lpm_common::sanitize_terminal_inline(&missing.join(", ")).into_owned();
+    output::warn(&format!(
+        "link: dependency '{local_name}' at {folder} declares dependencies no node_modules at or \
+         above it holds ({missing}); a linked folder runs with its own, so run `lpm install` in {folder}",
+    ));
+}
+
+/// The dependencies of the linked folder at `folder` that Node, looking in
+/// the `node_modules` of the folder and each of its ancestors, can't find.
+/// An optional one counts only when no such `node_modules` exists at all,
+/// as the folder's own install may leave it out.
+pub(super) fn dependencies_node_cannot_find<'a>(
+    declared: &DeclaredDependencies<'a>,
+    folder: &Path,
+) -> Vec<&'a str> {
+    if declared.required.is_empty() && declared.optional.is_empty() {
+        return Vec::new();
+    }
+    let node_modules = folder
+        .ancestors()
+        .map(|dir| dir.join("node_modules"))
+        .filter(|dir| dir.is_dir())
+        .collect::<Vec<_>>();
+    let found = |name: &str| node_modules.iter().any(|dir| dir.join(name).exists());
+    let optional = if node_modules.is_empty() {
+        declared.optional.as_slice()
+    } else {
+        &[]
+    };
+    declared
+        .required
+        .iter()
+        .chain(optional)
+        .copied()
+        .filter(|name| !found(name))
+        .collect()
+}
+
+fn warn_missing_link_folder(local_name: &str, path: &Path, json_output: bool) {
+    if json_output {
+        return;
+    }
+    let local_name = lpm_common::sanitize_terminal_inline(local_name);
+    let path = lpm_common::sanitize_terminal_inline(&path.display().to_string()).into_owned();
+    output::warn(&format!(
+        "link: dependency '{local_name}' points at {path}, which does not exist; it is linked \
+         anyway and resolves once the folder is there",
+    ));
+}
+
+/// Make the workspace member `member`, which a copied folder reaches
+/// through `spec`, a package of the graph that the linker links to the
+/// member's folder (see [`InstallPackage::linked_member_dir`]): the copy
+/// lives in the store, where no link at the project's root reaches it, so
+/// its own entry links the member. The member's own install provides its
+/// dependencies, so nothing in it is walked; one package serves every copy
+/// that reaches it.
+fn link_reached_workspace_member(
+    project_dir: &Path,
+    spec: &mut SourceDep,
+    member: &WorkspaceMemberLink,
+    install_pkgs_out: &mut Vec<InstallPackage>,
+    visited: &mut VisitedFolders,
+    optional: bool,
+) -> Result<(), LpmError> {
+    let Ok(realpath) =
+        crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir())
+    else {
+        return Ok(());
+    };
+    if let Some(existing_source) = visited.directories.get(&realpath) {
+        spec.target_source = Some(existing_source.clone());
+        return Ok(());
+    }
+    let linked = read_linked_manifest_semantics(member.resolution_dir(), &member.name)?
+        .ok_or_else(|| {
+            LpmError::Workspace(format!(
+                "workspace member {} has no package.json at {}",
+                member.name,
+                member.resolution_dir().display()
+            ))
+        })?;
+    let source = workspace_member_source(project_dir, member.resolution_dir());
+    visited.directories.insert(realpath, source.clone());
+    spec.target_source = Some(source.clone());
+    install_pkgs_out.push(InstallPackage {
+        instance_id: None,
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        name: member.name.clone(),
+        version: member.version.clone(),
+        source,
+        dependencies: Vec::new(),
+        aliases: HashMap::new(),
+        root_link_names: Some(Vec::new()),
+        is_direct: false,
+        is_lpm: false,
+        optional_dependencies: Some(Vec::new()),
+        peers: Vec::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: linked.platform,
+        node_engine: linked.node_engine,
+        optional,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: Some(linked.fingerprint),
+    });
+    Ok(())
+}
+
+/// Whether the install of `project_dir` copies the workspace member
+/// `member` (see [`super::workspace::member_copy_folders`]): a folder copy
+/// that reaches it then reaches that copy, walked like the project's own,
+/// so both describe one package.
+fn install_copies_member(project_dir: &Path, member: &WorkspaceMemberLink) -> bool {
+    crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir()).is_ok_and(
+        |realpath| {
+            super::workspace::member_copy_folders(project_dir)
+                .all
+                .contains(&realpath)
+        },
+    )
+}
+
+/// The mode a member promoted from `workspace_transitives` is walked in:
+/// one a folder copy reaches in [`WorkspaceTransitiveMode::LinkedMember`]
+/// is a member the install copies, walked as the project's own copy is.
+fn copied_member_walk(workspace_transitives: WorkspaceTransitiveMode) -> WorkspaceTransitiveMode {
+    match workspace_transitives {
+        WorkspaceTransitiveMode::LinkedMember => WorkspaceTransitiveMode::SourceGraph,
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_workspace_member_source_graph(
     project_dir: &Path,
@@ -3076,7 +3806,7 @@ fn promote_workspace_member_source_graph(
     consumer_deps_map: &mut HashMap<String, String>,
     install_pkgs_out: &mut Vec<InstallPackage>,
     source_deps_out: &mut HashMap<String, Vec<SourceDep>>,
-    visited: &mut HashMap<PathBuf, String>,
+    visited: &mut VisitedFolders,
     max_depth: u32,
     workspace_index: &WorkspaceOverlapIndex<'_>,
     json_output: bool,
@@ -3094,7 +3824,7 @@ fn promote_workspace_member_source_graph(
         Err(_) => return Ok(()),
     };
     let source_string = workspace_member_source(project_dir, matched_member.resolution_dir());
-    if let Some(existing_source) = visited.get(&realpath) {
+    if let Some(existing_source) = visited.directories.get(&realpath) {
         spec.target_source = Some(existing_source.clone());
         if let Some(root_link_name) = root_link_name
             && let Some(package) = install_pkgs_out
@@ -3108,7 +3838,26 @@ fn promote_workspace_member_source_graph(
         }
         return Ok(());
     }
-    visited.insert(realpath.clone(), source_string.clone());
+    // A member an injected copy reaches that the install doesn't copy is
+    // linked, and its own install resolves its dependencies.
+    if matches!(workspace_transitives, WorkspaceTransitiveMode::SourceGraph)
+        && root_link_name.is_none()
+        && !super::workspace::member_copy_folders(project_dir)
+            .all
+            .contains(&realpath)
+    {
+        return link_reached_workspace_member(
+            project_dir,
+            spec,
+            matched_member,
+            install_pkgs_out,
+            visited,
+            inherited_optional || spec.optional,
+        );
+    }
+    visited
+        .directories
+        .insert(realpath.clone(), source_string.clone());
     spec.target_source = Some(source_string.clone());
     let semantics = read_local_manifest_semantics(matched_member.resolution_dir())?;
     install_pkgs_out.push(InstallPackage {
@@ -3169,7 +3918,7 @@ fn recurse_local_source_deps_with_index(
     consumer_deps_map: &mut HashMap<String, String>,
     install_pkgs_out: &mut Vec<InstallPackage>,
     source_deps_out: &mut HashMap<String, Vec<SourceDep>>,
-    visited: &mut HashMap<PathBuf, String>,
+    visited: &mut VisitedFolders,
     current_depth: u32,
     max_depth: u32,
     workspace_index: &WorkspaceOverlapIndex<'_>,
@@ -3210,6 +3959,7 @@ fn recurse_local_source_deps_with_index(
                 if matches!(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
+                        | WorkspaceTransitiveMode::LinkedMember
                 ) {
                     return Err(LpmError::DependencySource(format!(
                         "Git dependency {:?} declared in {} requires the virtual-store source graph",
@@ -3272,6 +4022,19 @@ fn recurse_local_source_deps_with_index(
                 )
                 .map_err(LpmError::Workspace)?;
                 let optional_path = inherited_optional || spec.optional;
+                if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember)
+                    && !install_copies_member(project_dir, matched_member)
+                {
+                    link_reached_workspace_member(
+                        project_dir,
+                        spec,
+                        matched_member,
+                        install_pkgs_out,
+                        visited,
+                        optional_path,
+                    )?;
+                    continue;
+                }
                 let graph_backed_root_link = matches!(
                     workspace_transitives,
                     WorkspaceTransitiveMode::RootSymlinkOnly
@@ -3317,13 +4080,14 @@ fn recurse_local_source_deps_with_index(
                     json_output,
                     node_modules_warned,
                     additional_workspace_links,
-                    workspace_transitives,
+                    copied_member_walk(workspace_transitives),
                     promoted_git_root_names,
                     optional_path,
                     auto_install_peers,
                 )?;
             }
             DepKind::FileDir | DepKind::Link => {
+                let link = matches!(spec.kind, DepKind::Link);
                 let path_str = if let Some(p) = spec.raw_spec.strip_prefix("file:") {
                     p
                 } else if let Some(p) = spec.raw_spec.strip_prefix("link:") {
@@ -3332,23 +4096,78 @@ fn recurse_local_source_deps_with_index(
                     continue;
                 };
                 let abs = source_dir.join(path_str);
-                let realpath = match abs.canonicalize() {
-                    Ok(p) => p,
-                    Err(_) => continue,
+                let realpath = if link {
+                    match link_target(&abs) {
+                        Ok(LinkFolder::Folder(realpath)) => realpath,
+                        Ok(LinkFolder::Missing(path))
+                            if workspace_transitives.links_missing_folders() =>
+                        {
+                            if let Some(existing_source) = visited.links.get(&path) {
+                                spec.target_source = Some(existing_source.clone());
+                                continue;
+                            }
+                            warn_missing_link_folder(&spec.local_name, &path, json_output);
+                            let source_string = format!(
+                                "link+{}",
+                                project_relative_source_path_with_root(project_realpath, &path)
+                            );
+                            spec.target_source = Some(source_string.clone());
+                            visited.links.insert(path, source_string.clone());
+                            install_pkgs_out.push(link_install_package(
+                                &spec.local_name,
+                                source_string,
+                                None,
+                                Some(Vec::new()),
+                                inherited_optional || spec.optional,
+                            ));
+                            continue;
+                        }
+                        // Store v1 links a folder's files: a required link
+                        // needs its folder, as its replay does.
+                        Ok(LinkFolder::Missing(folder)) => {
+                            if inherited_optional || spec.optional {
+                                continue;
+                            }
+                            return Err(store_v1_missing_link_error(&[(
+                                spec.local_name.clone(),
+                                folder,
+                            )]));
+                        }
+                        Err(error) => {
+                            return Err(link_target_error(
+                                &spec.local_name,
+                                path_str,
+                                &abs,
+                                &error,
+                            ));
+                        }
+                    }
+                } else {
+                    match abs.canonicalize() {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    }
                 };
-                if let Some(existing_source) = visited.get(&realpath) {
+                if let Some(existing_source) = visited.of_kind(link).get(&realpath) {
                     spec.target_source = Some(existing_source.clone());
                     continue;
                 }
-                let semantics = read_local_manifest_semantics(&realpath)?;
-                let real_name = semantics.name;
-                let real_version = semantics.version;
-                match workspace_index.detect_overlap(
+                // Identity first: a folder that is a workspace member is
+                // linked, and its dependencies are its own install's.
+                let identity = read_local_manifest_identity(
                     &realpath,
-                    &real_version,
-                    &spec.local_name,
-                    &spec.raw_spec,
-                )? {
+                    link.then_some(spec.local_name.as_str()),
+                )?;
+                let overlap = match identity.as_ref() {
+                    Some(identity) => workspace_index.detect_overlap(
+                        &realpath,
+                        &identity.version,
+                        &spec.local_name,
+                        &spec.raw_spec,
+                    )?,
+                    None => WorkspaceOverlap::NoOverlap,
+                };
+                match overlap {
                     WorkspaceOverlap::DedupeWith(member) => {
                         if !json_output {
                             let local_name = lpm_common::sanitize_terminal_inline(&spec.local_name);
@@ -3363,6 +4182,19 @@ fn recurse_local_source_deps_with_index(
                             ));
                         }
                         let optional_path = inherited_optional || spec.optional;
+                        if matches!(workspace_transitives, WorkspaceTransitiveMode::LinkedMember)
+                            && !install_copies_member(project_dir, member)
+                        {
+                            link_reached_workspace_member(
+                                project_dir,
+                                spec,
+                                member,
+                                install_pkgs_out,
+                                visited,
+                                optional_path,
+                            )?;
+                            continue;
+                        }
                         let root_symlink_only = matches!(
                             workspace_transitives,
                             WorkspaceTransitiveMode::RootSymlinkOnly
@@ -3378,8 +4210,14 @@ fn recurse_local_source_deps_with_index(
                                 optional: optional_path,
                             });
                         }
-                        if matches!(workspace_transitives, WorkspaceTransitiveMode::SourceGraph)
-                            || graph_backed_root_link
+                        // A copied folder reaches a member the install copies
+                        // through the copy, as the project's own dependency on
+                        // it does.
+                        if matches!(
+                            workspace_transitives,
+                            WorkspaceTransitiveMode::SourceGraph
+                                | WorkspaceTransitiveMode::LinkedMember
+                        ) || graph_backed_root_link
                         {
                             let root_link_name =
                                 graph_backed_root_link.then(|| spec.local_name.clone());
@@ -3398,7 +4236,7 @@ fn recurse_local_source_deps_with_index(
                                 json_output,
                                 node_modules_warned,
                                 additional_workspace_links,
-                                workspace_transitives,
+                                copied_member_walk(workspace_transitives),
                                 promoted_git_root_names,
                                 optional_path,
                                 auto_install_peers,
@@ -3408,27 +4246,53 @@ fn recurse_local_source_deps_with_index(
                     }
                     WorkspaceOverlap::NoOverlap => {}
                 }
+                let source_path =
+                    project_relative_source_path_with_root(project_realpath, &realpath);
+                if link {
+                    // The folder's own dependencies come from its own
+                    // `node_modules`: nothing in it is walked.
+                    if let Some(identity) = &identity {
+                        warn_link_folder_without_its_dependencies(
+                            &spec.local_name,
+                            identity,
+                            &realpath,
+                            json_output,
+                        );
+                    }
+                    let linked = identity.map(|identity| identity.linked());
+                    let source_string = format!("link+{source_path}");
+                    spec.target_source = Some(source_string.clone());
+                    visited.links.insert(realpath, source_string.clone());
+                    install_pkgs_out.push(link_install_package(
+                        &spec.local_name,
+                        source_string,
+                        linked,
+                        Some(Vec::new()),
+                        inherited_optional || spec.optional,
+                    ));
+                    continue;
+                }
+                let semantics = match identity {
+                    Some(identity) => identity.semantics(&realpath)?,
+                    None => read_local_manifest_semantics(&realpath)?,
+                };
                 maybe_warn_pkg_node_modules(
                     &realpath,
                     &spec.local_name,
                     json_output,
                     node_modules_warned,
                 );
-                let source_path =
-                    project_relative_source_path_with_root(project_realpath, &realpath);
-                let source_string = match spec.kind {
-                    DepKind::FileDir => format!("directory+{source_path}"),
-                    DepKind::Link => format!("link+{source_path}"),
-                    DepKind::Registry | DepKind::Workspace | DepKind::Git => unreachable!(),
-                };
+                let source_string = format!("directory+{source_path}");
                 spec.target_source = Some(source_string.clone());
-                visited.insert(realpath.clone(), source_string.clone());
+                visited
+                    .directories
+                    .insert(realpath.clone(), source_string.clone());
                 install_pkgs_out.push(InstallPackage {
                     instance_id: None,
                     dependency_targets: HashMap::new(),
                     peer_targets: HashMap::new(),
-                    name: real_name,
-                    version: real_version,
+                    name: semantics.name,
+                    version: semantics.version,
                     source: source_string.clone(),
                     dependencies: Vec::new(),
                     aliases: HashMap::new(),

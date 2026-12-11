@@ -197,10 +197,7 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
         }
         crate::script_policy_config::ScriptPolicy::Allow => {}
         crate::script_policy_config::ScriptPolicy::Deny => {
-            let all_pkgs: Vec<(String, String, Option<String>)> = packages
-                .iter()
-                .map(|p| (p.name.clone(), p.version.clone(), p.integrity.clone()))
-                .collect();
+            let all_pkgs = script_owner_coordinates(project_dir, packages);
             crate::commands::rebuild::show_install_build_hint(
                 lpm_root,
                 &all_pkgs,
@@ -218,6 +215,38 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
 
     maybe_emit_post_install_version_diff_hints(project_dir, blocked_capture, json_output);
     Ok(())
+}
+
+/// The packages of the install of `project_dir` whose lifecycle scripts it
+/// answers for: neither a `link:` folder nor a workspace member a package
+/// reaches, each linked itself, whose scripts are the folder's own.
+pub(super) fn packages_with_install_scripts<'a>(
+    project_dir: &Path,
+    packages: &'a [InstallPackage],
+) -> Vec<&'a InstallPackage> {
+    let linked_member_dirs =
+        super::workspace::linked_member_dirs_for_packages(project_dir, packages);
+    packages
+        .iter()
+        .filter(|package| {
+            !package.is_link_source()
+                && package
+                    .linked_member_dir(project_dir, &linked_member_dirs)
+                    .is_none()
+        })
+        .collect()
+}
+
+/// Name, version and integrity of [`packages_with_install_scripts`], as the
+/// script trust checks take them.
+pub(super) fn script_owner_coordinates(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+) -> Vec<(String, String, Option<String>)> {
+    packages_with_install_scripts(project_dir, packages)
+        .into_iter()
+        .map(|p| (p.name.clone(), p.version.clone(), p.integrity.clone()))
+        .collect()
 }
 
 pub(super) fn resolve_blocked_capture_packages(
@@ -247,13 +276,8 @@ pub(super) fn resolve_blocked_capture_packages(
             }
         }
     }
-    // A workspace member a package reaches is the member itself, whose own
-    // install runs its scripts.
-    let linked_member_dirs =
-        super::workspace::linked_member_dirs_for_packages(project_dir, packages);
-    packages
-        .iter()
-        .filter(|package| package.linked_member_dir(project_dir, &linked_member_dirs).is_none())
+    packages_with_install_scripts(project_dir, packages)
+        .into_iter()
         .map(|package| {
         let package_dir = if uses_virtual_store {
             let location = package.instance_id.and_then(|id| by_instance.get(&id))
@@ -330,10 +354,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
 
     let policy =
         lpm_security::SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
-    let installed_with_integrity: Vec<(String, String, Option<String>)> = packages
-        .iter()
-        .map(|p| (p.name.clone(), p.version.clone(), p.integrity.clone()))
-        .collect();
+    let installed_with_integrity = script_owner_coordinates(project_dir, packages);
     let registry_packages = registry_packages(packages);
 
     let capture_packages = resolve_blocked_capture_packages(

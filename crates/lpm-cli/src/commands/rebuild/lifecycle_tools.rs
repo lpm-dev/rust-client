@@ -121,30 +121,266 @@ pub(super) enum ToolScope<'a> {
     },
 }
 
-/// The workspace projects a lifecycle dependency may link to, by their
-/// canonical package and publish directories, each to its canonical package
-/// directory (see [`crate::commands::install::workspace_project_folders`]),
-/// found when first asked for.
+/// The folders a lifecycle dependency may link to that a script may read:
+/// the workspace projects, by their canonical package and publish
+/// directories, each to its canonical package directory (see
+/// [`crate::commands::install::workspace_project_folders`]), and the
+/// `link:` folders the project or a workspace project declares (see
+/// [`Self::link_folder_access`]), each found when first asked for.
 #[derive(Default)]
 pub(super) struct WorkspaceFolders {
+    /// The project whose scripts run, canonical.
     project_dir: Option<PathBuf>,
     folders: std::sync::OnceLock<HashMap<PathBuf, PathBuf>>,
+    declared_links: std::sync::OnceLock<HashSet<PathBuf>>,
+    /// The project tree's root, canonical: the workspace root when there is
+    /// one, the project directory otherwise.
+    tree_root: std::sync::OnceLock<Option<PathBuf>>,
+    /// The home directory and LPM's own directory, canonical.
+    home: Option<PathBuf>,
+    lpm_home: Option<PathBuf>,
+    places: std::sync::OnceLock<ProtectedPlaces>,
+    /// The linked folders already reported as withheld in this run.
+    reported: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
+/// The places a linked folder may not be or hold, each as the identities
+/// of the directory and its ancestors, nearest first (see
+/// [`identity_chain`]); `None` when unknown or unreadable.
+struct ProtectedPlaces {
+    tree_root: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+    project_dir: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+    home: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+    lpm_home: Option<Vec<lpm_workspace::DirectoryIdentity>>,
+}
+
+/// The identities of the directory `path` and of each of its ancestors,
+/// nearest first, so that a path is judged by where it is, whatever names
+/// it: a link, a bind mount or the macOS data volume. `None` when one
+/// can't be read.
+fn identity_chain(path: &Path) -> Option<Vec<lpm_workspace::DirectoryIdentity>> {
+    path.ancestors()
+        .map(lpm_workspace::directory_identity)
+        .collect()
+}
+
+/// Why a script may not read a linked folder.
+pub(super) type WithheldReason = &'static str;
+
+const NOT_DECLARED: WithheldReason = "not declared by the project";
+const HOLDS_PROTECTED: WithheldReason =
+    "it is, or holds, the project, the home directory or LPM's own directory";
+const IN_LPM_HOME: WithheldReason = "inside LPM's own directory";
+const UNAPPROVED: WithheldReason = "the script runs without an approval";
+const UNCHECKABLE: WithheldReason = "where it lives can't be checked";
+const INSIDE_SECRETS: WithheldReason = "inside the project in a folder that holds secrets";
+const HOME_UNKNOWN: WithheldReason = "outside the project, and the home directory is unknown";
+const OUTSIDE_PROTECTED: WithheldReason = "outside the project and in a protected place";
+const OUTSIDE_NO_MANIFEST: WithheldReason = "outside the project and has no package.json";
+
 impl WorkspaceFolders {
-    /// The folders of the workspace `project_dir` belongs to.
-    pub(super) fn of_project(project_dir: &Path) -> Self {
+    /// The folders of the workspace `project_dir` belongs to, for a script
+    /// run with `lpm_home` as LPM's own directory.
+    pub(super) fn of_project(project_dir: &Path, lpm_home: &Path) -> Self {
+        let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
         Self {
-            project_dir: Some(project_dir.to_path_buf()),
-            folders: std::sync::OnceLock::new(),
+            project_dir: Some(canonical(project_dir)),
+            home: dirs::home_dir().map(|home| canonical(&home)),
+            lpm_home: Some(canonical(lpm_home)),
+            ..Self::default()
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn from_folders(folders: HashMap<PathBuf, PathBuf>) -> Self {
         Self {
-            project_dir: None,
             folders: std::sync::OnceLock::from(folders),
+            declared_links: std::sync::OnceLock::from(HashSet::new()),
+            tree_root: std::sync::OnceLock::from(None),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_declared_links(
+        folders: HashMap<PathBuf, PathBuf>,
+        declared_links: HashSet<PathBuf>,
+        project_dir: PathBuf,
+        tree_root: PathBuf,
+        home: Option<PathBuf>,
+        lpm_home: PathBuf,
+    ) -> Self {
+        Self {
+            project_dir: Some(project_dir),
+            folders: std::sync::OnceLock::from(folders),
+            declared_links: std::sync::OnceLock::from(declared_links),
+            tree_root: std::sync::OnceLock::from(Some(tree_root)),
+            home,
+            lpm_home: Some(lpm_home),
+            places: std::sync::OnceLock::new(),
+            reported: std::sync::Mutex::default(),
+        }
+    }
+
+    fn tree_root(&self) -> Option<&Path> {
+        self.tree_root
+            .get_or_init(|| {
+                let project_dir = self.project_dir.as_deref()?;
+                let root = crate::workspace_discovery_cache::discover_workspace(project_dir)
+                    .ok()
+                    .flatten()
+                    .map_or_else(
+                        || project_dir.to_path_buf(),
+                        |workspace| workspace.root.clone(),
+                    );
+                Some(std::fs::canonicalize(&root).unwrap_or(root))
+            })
+            .as_deref()
+    }
+
+    fn places(&self) -> &ProtectedPlaces {
+        self.places.get_or_init(|| ProtectedPlaces {
+            tree_root: self.tree_root().and_then(identity_chain),
+            project_dir: self.project_dir.as_deref().and_then(identity_chain),
+            home: self.home.as_deref().and_then(identity_chain),
+            lpm_home: self.lpm_home.as_deref().and_then(identity_chain),
+        })
+    }
+
+    /// Whether a script may read the canonical `link:` folder `dir`, which
+    /// is no workspace project's, and below which of its ancestors its path
+    /// must hold no withheld name; or why not.
+    ///
+    /// The project or a workspace project must declare the link itself: a
+    /// link only a copied folder declares grants nothing. No folder is, or
+    /// holds, the project tree, the project, the home directory or LPM's
+    /// own directory, or lies in LPM's own directory, and only a script run
+    /// under an explicit approval (`approved`) reads one. Each place is
+    /// judged by directory identity, so no other name of it gets through.
+    ///
+    /// Inside the project tree, the folder is judged by its path below the
+    /// tree's root, and below the home directory when that lies inside the
+    /// tree. Outside it, the folder must be a package (a folder with a
+    /// `package.json`) that isn't in a dot-directory below the home, the
+    /// home's `Library` or `AppData`, or a directory the sandbox withholds
+    /// by name below the folder's common ancestor with the tree; a checkout
+    /// two or more levels into the home reaches its siblings, judged below
+    /// that common ancestor. Without a known home, nothing outside the tree
+    /// is read.
+    pub(super) fn link_folder_access(
+        &self,
+        dir: &Path,
+        approved: bool,
+    ) -> Result<PathBuf, WithheldReason> {
+        let declared = self.declared_links.get_or_init(|| {
+            self.project_dir
+                .as_deref()
+                .map(crate::commands::install::declared_link_folders)
+                .unwrap_or_default()
+                .iter()
+                .map(|folder| without_data_volume_prefix(folder).into_owned())
+                .collect()
+        });
+        if !declared.contains(dir) {
+            return Err(NOT_DECLARED);
+        }
+        let places = self.places();
+        let (Some(tree), Some(chain)) = (places.tree_root.as_deref(), identity_chain(dir)) else {
+            return Err(UNCHECKABLE);
+        };
+        let holds = |place: Option<&Vec<lpm_workspace::DirectoryIdentity>>| {
+            place.is_some_and(|place| place.contains(&chain[0]))
+        };
+        if [
+            places.tree_root.as_ref(),
+            places.project_dir.as_ref(),
+            places.home.as_ref(),
+            places.lpm_home.as_ref(),
+        ]
+        .into_iter()
+        .any(holds)
+        {
+            return Err(HOLDS_PROTECTED);
+        }
+        // `chain[at]` is the identity of `ancestors[at]`.
+        let ancestors: Vec<&Path> = dir.ancestors().collect();
+        let position = |place: Option<&Vec<lpm_workspace::DirectoryIdentity>>| {
+            let place = place?.first()?;
+            chain.iter().position(|identity| identity == place)
+        };
+        if position(places.lpm_home.as_ref()).is_some() {
+            return Err(IN_LPM_HOME);
+        }
+        if !approved {
+            return Err(UNAPPROVED);
+        }
+        let home_at = position(places.home.as_ref());
+        if let Some(tree_at) = position(places.tree_root.as_ref()) {
+            let tree_root = ancestors[tree_at];
+            if lpm_sandbox::read_root_is_withheld(dir, tree_root) {
+                return Err(INSIDE_SECRETS);
+            }
+            // A home inside the tree keeps its hiding places.
+            if let Some(home_at) = home_at.filter(|home_at| *home_at < tree_at)
+                && in_home_hiding_place(dir, ancestors[home_at], true)
+            {
+                return Err(OUTSIDE_PROTECTED);
+            }
+            return Ok(tree_root.to_path_buf());
+        }
+        if places.home.is_none() {
+            return Err(HOME_UNKNOWN);
+        }
+        // The deepest ancestor the folder shares with the tree; the root of
+        // its path when it shares none.
+        let common_at = chain
+            .iter()
+            .position(|identity| tree.contains(identity))
+            .unwrap_or(ancestors.len() - 1);
+        let common = ancestors[common_at];
+        let hidden = home_at.is_some_and(|home_at| {
+            if home_at >= common_at + 2 {
+                in_home_hiding_place(dir, common, false)
+            } else {
+                in_home_hiding_place(dir, ancestors[home_at], true)
+            }
+        });
+        if hidden || lpm_sandbox::read_root_is_withheld(dir, common) {
+            return Err(OUTSIDE_PROTECTED);
+        }
+        if !dir.join("package.json").is_file() {
+            return Err(OUTSIDE_NO_MANIFEST);
+        }
+        Ok(common.to_path_buf())
+    }
+
+    /// LPM's own directory, spelled below the granted folder `dir`, when it
+    /// lies inside it: a script reads what it needs of LPM's store through
+    /// grants of its own.
+    fn lpm_home_inside(&self, dir: &Path) -> Option<PathBuf> {
+        let lpm_home = self.lpm_home.as_deref()?;
+        let lpm_home_chain = self.places().lpm_home.as_deref()?;
+        let identity = lpm_workspace::directory_identity(dir)?;
+        let at = lpm_home_chain
+            .iter()
+            .position(|ancestor| *ancestor == identity)?;
+        let holder = lpm_home.ancestors().nth(at)?;
+        Some(dir.join(lpm_home.strip_prefix(holder).ok()?))
+    }
+
+    /// Say once per run that scripts can't read the linked folder `dir`,
+    /// and why.
+    pub(super) fn report_withheld(&self, dir: &Path, reason: WithheldReason) {
+        let first = self
+            .reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dir.to_path_buf());
+        if first {
+            crate::output::warn(&format!(
+                "lifecycle scripts can't read the linked folder {}: {reason}",
+                lpm_common::sanitize_terminal_inline(&dir.display().to_string())
+            ));
         }
     }
 
@@ -161,6 +397,23 @@ impl WorkspaceFolders {
     /// directory is the canonical `dir`.
     fn project_of(&self, dir: &Path) -> Option<&PathBuf> {
         self.folders().get(dir)
+    }
+
+    /// Whether a script may read the canonical linked folder `dir`: the
+    /// project it resolves its dependencies in, and below which of its
+    /// ancestors its path must hold no withheld name; or why not. A
+    /// workspace project's folder is read as the project's; any other by
+    /// [`Self::link_folder_access`].
+    fn linked_folder_access(
+        &self,
+        dir: &Path,
+        approved: bool,
+    ) -> Result<(PathBuf, PathBuf), WithheldReason> {
+        if let Some(project) = self.project_of(dir) {
+            return Ok((project.clone(), dir.to_path_buf()));
+        }
+        self.link_folder_access(dir, approved)
+            .map(|names_checked_below| (dir.to_path_buf(), names_checked_below))
     }
 
     /// The package directories of the projects nested in `folder`, sorted.
@@ -194,6 +447,16 @@ pub(super) struct LifecycleTools {
     /// npm's own `node-gyp`, when the script may need one and no installed
     /// package supplies it.
     pub(super) node_gyp: Option<OfferedNodeGyp>,
+    /// The linked folders the package's dependencies lead to that the script
+    /// may not read, each with why.
+    pub(super) withheld_links: Vec<(PathBuf, WithheldReason)>,
+    /// The links the script resolves on its way to the dependencies it may
+    /// read: each one's link in its dependent's store entry, and the link
+    /// of a read linked folder's store entry, including one a linked
+    /// folder's own install reaches another through. Node takes the real
+    /// path of every module it loads, which reads each link on the way. A
+    /// link to a folder the script may not read adds nothing.
+    pub(super) dependency_links: Vec<PathBuf>,
 }
 
 /// npm's own `node-gyp` as a script gets it: a command in a directory of
@@ -237,6 +500,8 @@ impl LifecycleTools {
             has_nested_dependency: false,
             project_bins: matches!(scope, ToolScope::Dependencies),
             node_gyp: None,
+            withheld_links: Vec::new(),
+            dependency_links: Vec::new(),
         };
         // An approved script may start `node-gyp` from anywhere in what it
         // runs. A script that runs on its green tier starts only the tools
@@ -263,7 +528,13 @@ impl LifecycleTools {
         let mut queue = vec![(package_dir.clone(), metadata)];
         let mut visited = HashSet::new();
         visited.insert(package_dir.clone());
-        let mut granted_folders: Vec<PathBuf> = Vec::new();
+        // Each granted folder with the ancestor below which its path holds
+        // no withheld name.
+        let mut granted_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Each linked folder a read linked folder's install reaches through
+        // a linked store entry, with the entry's link.
+        let mut entries_between_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let approved = matches!(scope, ToolScope::Dependencies);
         if let ToolScope::GreenTools {
             registry_packages,
             project_publishers,
@@ -302,29 +573,77 @@ impl LifecycleTools {
             metadata.deps.sort_unstable_by(|a, b| a.local.cmp(&b.local));
             for edge in &metadata.deps {
                 let slot = dependency_slot(&directory, &metadata.name, edge)?;
-                let (provider, provider_meta) = match linked_member_provider(&slot, &root)? {
-                    Some(member) => member,
-                    None => {
+                let matches_edge = |meta: &LinkMeta| {
+                    meta.graph_key_digest_hex == edge.target_graph_key
+                        && meta.name == edge.target_name
+                        && meta.version == edge.target_version
+                };
+                let mismatch = || {
+                    format!(
+                        "lifecycle dependency {} does not match its installed graph",
+                        edge.local
+                    )
+                };
+                let mut entry_link = None;
+                let mut slot_is_link = true;
+                let (provider, provider_meta) = match linked_folder_provider(&slot, &root)? {
+                    LinkedProvider::Folder(folder, meta, link) => {
+                        entry_link = Some(link);
+                        (without_data_volume_prefix(&folder).into_owned(), meta)
+                    }
+                    // A link to a folder that doesn't exist yet: nothing to
+                    // read and no command to run.
+                    LinkedProvider::Missing(meta) => {
+                        if !matches_edge(&meta) {
+                            return Err(mismatch());
+                        }
+                        tools.record_identity(&slot, &meta);
+                        continue;
+                    }
+                    LinkedProvider::Stored { link, entry } => {
+                        slot_is_link = link;
                         let provider = slot.canonicalize().map_err(|error| {
                             format!(
                                 "cannot resolve lifecycle dependency {}: {error}",
                                 edge.local
                             )
                         })?;
-                        let provider_meta = read_graph(&provider, &root)?;
+                        let provider_meta = match entry {
+                            Some((entry, meta)) if entry == provider => meta,
+                            _ => read_graph(&provider, &root)?,
+                        };
                         (provider, provider_meta)
                     }
                 };
-                if provider_meta.graph_key_digest_hex != edge.target_graph_key
-                    || provider_meta.name != edge.target_name
-                    || provider_meta.version != edge.target_version
-                {
-                    return Err(format!(
-                        "lifecycle dependency {} does not match its installed graph",
-                        edge.local
-                    ));
+                if !matches_edge(&provider_meta) {
+                    return Err(mismatch());
                 }
-                if directory == package_dir {
+                // The project a linked folder resolves its dependencies in,
+                // and below where its path holds no withheld name, when the
+                // script may read it.
+                let linked_project =
+                    provider_meta.linked_directory.then(|| {
+                        match workspace_folders.linked_folder_access(&provider, approved) {
+                            Ok(access) => Some(access),
+                            Err(reason) => {
+                                tools.withheld_links.push((provider.clone(), reason));
+                                None
+                            }
+                        }
+                    });
+                let unreadable_link = matches!(linked_project, Some(None));
+                if !unreadable_link {
+                    // A dependency named like its package is linked inside
+                    // the package's own folder, whose grant reaches its links.
+                    if edge.local != metadata.name && slot_is_link {
+                        tools.dependency_links.push(slot.clone());
+                    }
+                    tools.dependency_links.extend(entry_link);
+                }
+                if directory == package_dir
+                    && !unreadable_link
+                    && (!provider_meta.linked_directory || provider.join("package.json").is_file())
+                {
                     let except = match &scope {
                         ToolScope::Dependencies => Some(Vec::new()),
                         ToolScope::GreenTools {
@@ -347,40 +666,64 @@ impl LifecycleTools {
                 if !visited.insert(provider.clone()) {
                     continue;
                 }
-                if !provider_meta.linked_directory {
+                let Some(linked_project) = linked_project else {
                     tools.record_dependency(&provider, &provider_meta);
                     queue.push((provider, provider_meta));
                     continue;
-                }
-                let Some(project) = workspace_folders.project_of(&provider) else {
-                    return Err(format!(
-                        "lifecycle dependency {} links a folder outside the workspace",
-                        edge.local
-                    ));
                 };
                 tools.record_identity(&provider, &provider_meta);
-                granted_folders.push(provider.clone());
-                // A member's code reads what its own install linked into
-                // its project's folder: store packages, and the workspace
-                // projects it links. Nothing else there is the install's.
-                let mut projects = vec![(provider.clone(), project.clone())];
+                // A link the script may not read grants nothing; the script
+                // still runs.
+                let Some((project, names_checked_below)) = linked_project else {
+                    continue;
+                };
+                granted_folders.push((provider.clone(), names_checked_below));
+                // A linked folder's code reads what its own install linked
+                // into its project's folder: store packages, the workspace
+                // projects it links, and the folders it links through
+                // linked store entries, each read or withheld as an edge to
+                // it would be. Nothing else there is the install's, and it
+                // stays unvisited for an edge that reaches it to decide.
+                let mut projects = vec![(provider.clone(), project)];
                 while let Some((folder, project)) = projects.pop() {
                     // Node finds a publish directory's dependencies in its
                     // project's `node_modules`, outside the folder.
                     if folder != project {
                         tools.read_dirs.push(project.join("node_modules"));
                     }
-                    for dependency in installed_dependency_dirs(&project) {
+                    for (installed, dependency) in installed_dependencies(&project) {
+                        if dependency.starts_with(&root) {
+                            if visited.insert(dependency.clone()) {
+                                let dependency_meta = read_graph(&dependency, &root)?;
+                                tools.record_dependency(&dependency, &dependency_meta);
+                                queue.push((dependency, dependency_meta));
+                            }
+                            continue;
+                        }
+                        let (dependency, entry_meta) =
+                            match linked_folder_provider(&installed, &root) {
+                                Ok(LinkedProvider::Folder(folder, meta, link)) => {
+                                    let folder = without_data_volume_prefix(&folder).into_owned();
+                                    entries_between_folders.push((folder.clone(), link));
+                                    (folder, Some(meta))
+                                }
+                                _ if workspace_folders.project_of(&dependency).is_some() => {
+                                    (dependency, None)
+                                }
+                                _ => continue,
+                            };
                         if !visited.insert(dependency.clone()) {
                             continue;
                         }
-                        if dependency.starts_with(&root) {
-                            let dependency_meta = read_graph(&dependency, &root)?;
-                            tools.record_dependency(&dependency, &dependency_meta);
-                            queue.push((dependency, dependency_meta));
-                        } else if let Some(linked) = workspace_folders.project_of(&dependency) {
-                            granted_folders.push(dependency.clone());
-                            projects.push((dependency, linked.clone()));
+                        if let Some(meta) = &entry_meta {
+                            tools.record_identity(&dependency, meta);
+                        }
+                        match workspace_folders.linked_folder_access(&dependency, approved) {
+                            Ok((linked, names_checked_below)) => {
+                                granted_folders.push((dependency.clone(), names_checked_below));
+                                projects.push((dependency, linked));
+                            }
+                            Err(reason) => tools.withheld_links.push((dependency, reason)),
                         }
                     }
                 }
@@ -413,18 +756,40 @@ impl LifecycleTools {
         tools.read_dirs.sort_unstable();
         tools.read_dirs.dedup();
         granted_folders.sort_unstable();
-        granted_folders.dedup();
+        granted_folders.dedup_by(|left, right| left.0 == right.0);
+        tools
+            .dependency_links
+            .extend(
+                entries_between_folders
+                    .into_iter()
+                    .filter_map(|(folder, link)| {
+                        granted_folders
+                            .binary_search_by(|(granted, _)| granted.cmp(&folder))
+                            .is_ok()
+                            .then_some(link)
+                    }),
+            );
+        tools.dependency_links.sort_unstable();
+        tools.dependency_links.dedup();
+        tools.withheld_links.sort_unstable();
+        tools.withheld_links.dedup();
         // A project nested in a granted folder is withheld from it unless
         // it is granted itself, as its own folder with its own walk.
         tools.workspace_read_dirs = granted_folders
             .iter()
-            .map(|dir| lpm_sandbox::WorkspaceReadDir {
+            .map(|(dir, names_checked_below)| lpm_sandbox::WorkspaceReadDir {
                 excluded: workspace_folders
                     .nested_in(dir)
                     .into_iter()
-                    .filter(|nested| granted_folders.binary_search(nested).is_err())
+                    .filter(|nested| {
+                        granted_folders
+                            .binary_search_by(|(granted, _)| granted.cmp(nested))
+                            .is_err()
+                    })
+                    .chain(workspace_folders.lpm_home_inside(dir))
                     .collect(),
                 dir: dir.clone(),
+                names_checked_below: names_checked_below.clone(),
             })
             .collect();
         tools.graph_identities.sort_unstable();
@@ -500,7 +865,10 @@ impl LifecycleTools {
     /// given.
     pub(super) fn sandbox_read_dirs(&self) -> Vec<PathBuf> {
         let offered = self.node_gyp.iter().flat_map(|offered| &offered.read_dirs);
-        self.read_dirs.iter().chain(offered).cloned().collect()
+        let mut dirs: Vec<PathBuf> = self.read_dirs.iter().chain(offered).cloned().collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        dirs
     }
 
     fn record_dependency(&mut self, directory: &Path, metadata: &LinkMeta) {
@@ -716,59 +1084,116 @@ fn graph_node_modules(directory: &Path) -> Result<&Path, String> {
         .ok_or_else(|| "lifecycle package has no dependency directory".to_string())
 }
 
-/// The folder of the workspace member a dependency `slot` leads to through
-/// the member's store entry, and that entry's metadata; `None` when the slot
-/// leads to a package stored in the virtual store. The slot is read one link
-/// at a time, so the only link followed out of the store is the entry's own.
-fn linked_member_provider(
-    slot: &Path,
-    links_root: &Path,
-) -> Result<Option<(PathBuf, LinkMeta)>, String> {
+/// Where a dependency `slot` leads.
+enum LinkedProvider {
+    /// To a package stored in the virtual store. `link` says whether the
+    /// slot is a link, and `entry` is the store entry the link leads to,
+    /// with its metadata, when the lookup read it.
+    Stored {
+        link: bool,
+        entry: Option<(PathBuf, LinkMeta)>,
+    },
+    /// Through a linked store entry to this folder, with the entry's
+    /// metadata and its link.
+    Folder(PathBuf, LinkMeta, PathBuf),
+    /// Through a linked store entry to a folder that doesn't exist yet.
+    Missing(LinkMeta),
+}
+
+/// Where a dependency `slot` leads: through a linked store entry to the
+/// folder it links (a workspace member's or a `link:` folder), or to a
+/// package stored in the virtual store. The slot is read one link at a
+/// time, so the only link followed out of the store is the entry's own.
+fn linked_folder_provider(slot: &Path, links_root: &Path) -> Result<LinkedProvider, String> {
+    let stored = |entry| LinkedProvider::Stored { link: true, entry };
     let Ok(target) = std::fs::read_link(slot) else {
-        return Ok(None);
+        return Ok(LinkedProvider::Stored {
+            link: false,
+            entry: None,
+        });
     };
     let target = if target.is_absolute() {
         target
     } else {
         match slot.parent() {
             Some(parent) => parent.join(target),
-            None => return Ok(None),
+            None => return Ok(stored(None)),
         }
     };
     let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) else {
-        return Ok(None);
+        return Ok(stored(None));
     };
-    let Ok(mut entry_package_dir) = parent.canonicalize() else {
-        return Ok(None);
+    let Ok(link_holder) = parent.canonicalize() else {
+        return Ok(stored(None));
     };
-    entry_package_dir.push(leaf);
+    let entry_package_dir = link_holder.join(leaf);
     if !entry_package_dir.starts_with(links_root) {
-        return Ok(None);
+        return Ok(stored(None));
     }
     let meta = read_graph(&entry_package_dir, links_root)?;
     if !meta.linked_directory {
-        return Ok(None);
+        return Ok(stored(Some((entry_package_dir, meta))));
     }
     let is_link = std::fs::symlink_metadata(&entry_package_dir)
         .is_ok_and(|metadata| lpm_common::is_symlink_or_junction(&metadata));
     if !is_link {
-        return Err("a linked member's store entry holds files instead of a link".into());
+        return Err("a linked folder's store entry holds files instead of a link".into());
     }
-    let folder = entry_package_dir.canonicalize().map_err(|error| {
-        format!(
-            "cannot resolve the workspace member {} a lifecycle dependency links: {error}",
+    match entry_package_dir.canonicalize() {
+        Ok(folder) => Ok(LinkedProvider::Folder(folder, meta, entry_package_dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(LinkedProvider::Missing(meta))
+        }
+        Err(error) => Err(format!(
+            "cannot resolve the linked folder {} a lifecycle dependency leads to: {error}",
             meta.name
-        )
-    })?;
-    Ok(Some((folder, meta)))
+        )),
+    }
 }
 
-/// The packages a project's install linked into `project_dir/node_modules`,
-/// by their real directories.
-fn installed_dependency_dirs(project_dir: &Path) -> Vec<PathBuf> {
+/// `path` without the macOS data volume's own prefix when the shorter name
+/// is the same directory, so a grant names a folder as the kernel checks
+/// it.
+fn without_data_volume_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(target_os = "macos")]
+    if let Ok(rest) = path.strip_prefix("/System/Volumes/Data") {
+        let short = Path::new("/").join(rest);
+        if lpm_workspace::is_same_directory(path, &short) {
+            return std::borrow::Cow::Owned(short);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Whether `dir` lies in a hiding place of the home: a directory below
+/// `from` whose name starts with a dot, or, when `from` is the home itself
+/// (`from_home`), its `Library` or `AppData`.
+fn in_home_hiding_place(dir: &Path, from: &Path, from_home: bool) -> bool {
+    let Ok(rest) = dir.strip_prefix(from) else {
+        return true;
+    };
+    let first_is_app_data = from_home
+        && rest.components().next().is_some_and(|first| {
+            ["Library", "AppData"]
+                .iter()
+                .any(|name| first.as_os_str().eq_ignore_ascii_case(name))
+        });
+    first_is_app_data
+        || rest
+            .components()
+            .any(|component| component.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
+}
+
+/// The packages a project's install linked into `project_dir/node_modules`:
+/// each one's entry there, with its real directory.
+fn installed_dependencies(project_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     let node_modules = project_dir.join("node_modules");
     let Ok(entries) = std::fs::read_dir(&node_modules) else {
         return Vec::new();
+    };
+    let with_real_dir = |path: PathBuf| {
+        let dir = path.canonicalize().ok()?;
+        Some((path, dir))
     };
     let mut dirs = Vec::new();
     for entry in entries.flatten() {
@@ -787,13 +1212,13 @@ fn installed_dependency_dirs(project_dir: &Path) -> Vec<PathBuf> {
             dirs.extend(
                 scoped
                     .flatten()
-                    .filter_map(|entry| entry.path().canonicalize().ok()),
+                    .filter_map(|entry| with_real_dir(entry.path())),
             );
-        } else if let Ok(dir) = path.canonicalize() {
-            dirs.push(dir);
+        } else {
+            dirs.extend(with_real_dir(path));
         }
     }
-    dirs.retain(|dir| dir.is_dir());
+    dirs.retain(|(_, dir)| dir.is_dir());
     dirs
 }
 

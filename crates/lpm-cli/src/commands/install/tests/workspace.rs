@@ -1593,3 +1593,143 @@ fn member_copy_registrations_ending_out_of_order_keep_the_live_one_and_leave_non
         "nothing registered stays behind once both end"
     );
 }
+
+#[test]
+fn under_the_virtual_store_only_a_member_the_graph_roots_at_the_project_is_linked_there() {
+    let project = tempfile::tempdir().unwrap();
+    let lib_dir = project.path().join("packages/lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::write(
+        lib_dir.join("package.json"),
+        r#"{"name":"lib","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let lib = WorkspaceMemberLink {
+        name: "lib".to_string(),
+        link_name: "lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: lib_dir.clone(),
+        source_dir: lib_dir,
+        optional: false,
+    };
+    let mut reached = fake_pkg("lib", "1.0.0", false);
+    reached.source = "directory+packages/lib".to_string();
+    reached.root_link_names = Some(Vec::new());
+
+    let mut linked = Vec::new();
+    append_workspace_links_from_local_packages(
+        project.path(),
+        std::slice::from_ref(&reached),
+        &mut linked,
+        std::slice::from_ref(&lib),
+        &[],
+        true,
+    );
+    assert!(
+        linked.is_empty(),
+        "a member only a package reaches is linked from that package's entry"
+    );
+
+    append_workspace_links_from_local_packages(
+        project.path(),
+        std::slice::from_ref(&reached),
+        &mut linked,
+        std::slice::from_ref(&lib),
+        &[],
+        false,
+    );
+    assert_eq!(
+        linked.len(),
+        1,
+        "store v1's copies find the members their graph holds at the root"
+    );
+    linked.clear();
+
+    reached.root_link_names = Some(vec!["lib".to_string()]);
+    append_workspace_links_from_local_packages(
+        project.path(),
+        std::slice::from_ref(&reached),
+        &mut linked,
+        std::slice::from_ref(&lib),
+        &[],
+        true,
+    );
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].link_name, "lib");
+}
+
+#[test]
+fn linked_copy_warnings_name_one_directory_or_several_and_where_to_install() {
+    let one = LinkedFolderCopies {
+        links: vec!["tool".to_string()],
+        links_with_dependencies: vec![("tool".to_string(), PathBuf::from("/work/vendor/tool"))],
+        ..LinkedFolderCopies::default()
+    };
+    let messages = linked_folder_copy_messages(&one);
+    assert!(messages[0].contains("as a copy, which this install links to its directory instead"));
+    assert!(messages[1].contains("run `lpm install` in /work/vendor/tool"));
+
+    let several = LinkedFolderCopies {
+        members: vec!["a".to_string(), "b".to_string()],
+        links_locked_without_manifest: vec!["later".to_string()],
+        ..LinkedFolderCopies::default()
+    };
+    let messages = linked_folder_copy_messages(&several);
+    assert!(
+        messages[0].contains("as copies, which this install links to their directories instead")
+    );
+    assert!(
+        messages[1].contains("`link:` dependency later from before its folder held a package.json")
+    );
+}
+
+#[test]
+fn a_link_folder_a_project_declares_through_a_catalog_is_declared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"],
+            "catalogs":{"default":{"tool":"link:../../vendor/tool"},
+                        "named":{"gen":"link:../../vendor/gen"}}}"#,
+    )
+    .unwrap();
+    let member_dir = root.join("packages/app");
+    std::fs::create_dir_all(&member_dir).unwrap();
+    std::fs::write(
+        member_dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0",
+            "dependencies":{"tool":"catalog:"},"devDependencies":{"gen":"catalog:named"}}"#,
+    )
+    .unwrap();
+    for folder in ["vendor/tool", "vendor/gen"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+
+    let declared = declared_link_folders(&member_dir);
+
+    assert_eq!(
+        declared,
+        HashSet::from([root.join("vendor/tool"), root.join("vendor/gen")])
+    );
+}
+
+#[test]
+fn a_link_folder_a_lone_project_declares_through_its_own_catalog_is_declared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = root.join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"tool":"catalog:"},
+            "catalogs":{"default":{"tool":"link:../vendor/tool"}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("vendor/tool")).unwrap();
+
+    assert_eq!(
+        declared_link_folders(&project),
+        HashSet::from([root.join("vendor/tool")])
+    );
+}

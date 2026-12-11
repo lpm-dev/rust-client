@@ -113,6 +113,8 @@ struct PackageExecutionResult {
     completed_scripts: usize,
     built_packages: Vec<RebuildPackageIdentity>,
     build_cache: BuildCacheMetrics,
+    /// The linked folders the package's scripts ran without, each with why.
+    withheld_links: Vec<(PathBuf, lifecycle_tools::WithheldReason)>,
 }
 
 fn elapsed_millis(duration: Duration) -> u64 {
@@ -406,7 +408,8 @@ async fn run_under_store_lock(
         lifecycle_tools::project_tool_publishers(&lockfile, |instance_id| {
             Some(instance_baselines.get(&instance_id)?.package_dir.clone())
         });
-    let workspace_folders = lifecycle_tools::WorkspaceFolders::of_project(project_dir);
+    let workspace_folders =
+        lifecycle_tools::WorkspaceFolders::of_project(project_dir, lpm_root.root());
 
     // Collect packages that have lifecycle scripts.
     // When specific package names are requested, inspect only matching packages
@@ -1000,6 +1003,7 @@ async fn run_under_store_lock(
     let mut completed_scripts = 0usize;
     let mut build_cache_metrics = BuildCacheMetrics::default();
     let mut built_packages = Vec::with_capacity(to_build.len());
+    let mut withheld_links = Vec::new();
     let package_label_width = to_build
         .iter()
         .map(|pkg| rebuild_package_label(pkg).len())
@@ -1137,6 +1141,7 @@ async fn run_under_store_lock(
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: extra_write_dirs.clone(),
         };
@@ -1179,6 +1184,7 @@ async fn run_under_store_lock(
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         };
@@ -1610,6 +1616,15 @@ async fn run_under_store_lock(
         let mut package_sandbox_options = sandbox_options.clone();
         package_sandbox_options.build_cache_isolation = build_key.is_some();
 
+        // The scripts run now: say which linked folders they can't read.
+        if json_output {
+            result.withheld_links.clone_from(&tools.withheld_links);
+        } else {
+            for (folder, reason) in &tools.withheld_links {
+                workspace_folders.report_withheld(folder, reason);
+            }
+        }
+
         let lifecycle_start = std::time::Instant::now();
         let mut prepared_scripts: Option<PreparedPackageScripts> = None;
         for phase in EXECUTED_INSTALL_PHASES {
@@ -1739,6 +1754,7 @@ async fn run_under_store_lock(
             completed_scripts += result.completed_scripts;
             built_packages.extend(result.built_packages);
             build_cache_metrics.merge(result.build_cache);
+            withheld_links.extend(result.withheld_links);
         }
         previous_layer_dirs.extend(layer.iter().map(|package| package.store_path.clone()));
         previous_layer_dirs.extend(active_layer_directories);
@@ -1753,12 +1769,22 @@ async fn run_under_store_lock(
 
     // Summary
     if json_output {
-        let json = rebuild_summary_envelope(
+        withheld_links.sort_unstable();
+        withheld_links.dedup();
+        let mut json = rebuild_summary_envelope(
             successes,
             &failures,
             force_security_floor,
             &build_cache_metrics,
         );
+        if !withheld_links.is_empty() {
+            json["withheld_links"] = withheld_links
+                .iter()
+                .map(|(folder, reason)| {
+                    serde_json::json!({ "folder": folder.display().to_string(), "reason": reason })
+                })
+                .collect();
+        }
         if emit_summary {
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         }

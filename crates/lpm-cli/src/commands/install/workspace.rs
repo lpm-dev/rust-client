@@ -97,6 +97,9 @@ pub(super) fn prepare_workspace_install_context(
         ),
         _ => MemberCopies::default(),
     };
+    if omit_policy.dev {
+        leave_out_dev_member_links(pkg, &mut workspace_member_deps);
+    }
     own_workspace_peers.store_names = copies
         .direct
         .iter()
@@ -329,7 +332,7 @@ fn reached_member_copy_folders(
                 || package.optional_dependencies.contains_key(name)
         });
         let Ok(WorkspaceMemberLinks {
-            member_deps,
+            mut member_deps,
             own_peers,
             ..
         }) = extract_workspace_member_links(
@@ -347,6 +350,7 @@ fn reached_member_copy_folders(
         else {
             continue;
         };
+        leave_out_dev_member_links(package, &mut member_deps);
         let member_injection =
             lpm_workspace::WorkspaceInjection::new(&workspace.root_package, package);
         queue.extend(
@@ -566,14 +570,6 @@ pub(super) fn extract_workspace_member_links(
         member.optional = pkg.optional_dependencies.contains_key(&member.link_name)
             && !required_peer_selects(member);
     }
-    // A member only a dev dependency declares stays out of an install that
-    // omits dev dependencies, as the packages the resolver finds do.
-    if omit_policy.dev {
-        workspace_member_deps.retain(|member| {
-            pkg.dependencies.contains_key(&member.link_name)
-                || pkg.optional_dependencies.contains_key(&member.link_name)
-        });
-    }
     let own_peers = match workspace {
         Some(workspace) => {
             let (links, warnings) = if pkg.peer_dependencies.is_empty() {
@@ -595,6 +591,21 @@ pub(super) fn extract_workspace_member_links(
         own_peers,
         catalog_resolutions,
     })
+}
+
+/// Leave out of the linked members `member_deps` of the project whose
+/// manifest is `pkg` those only a dev dependency declares, for an install
+/// that omits dev dependencies, as the packages the resolver finds are. A
+/// member the install copies is no linked member: its copy stays in the
+/// lockfile, and the omit filters leave it out of what is installed.
+pub(super) fn leave_out_dev_member_links(
+    pkg: &lpm_workspace::PackageJson,
+    member_deps: &mut Vec<WorkspaceMemberLink>,
+) {
+    member_deps.retain(|member| {
+        pkg.dependencies.contains_key(&member.link_name)
+            || pkg.optional_dependencies.contains_key(&member.link_name)
+    });
 }
 
 /// The canonical directories, package and publish, of every workspace
@@ -636,6 +647,45 @@ pub(crate) fn workspace_project_folders(project_dir: &Path) -> HashMap<PathBuf, 
             folders.insert(canonicalize(&member.source_dir), package_dir.clone());
         }
         folders.insert(package_dir.clone(), package_dir);
+    }
+    folders
+}
+
+/// The canonical folders the project at `project_dir`, and every project of
+/// its workspace, declare as `link:` dependencies, in any dependency map,
+/// directly or through a catalog.
+pub(crate) fn declared_link_folders(project_dir: &Path) -> HashSet<PathBuf> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten();
+    let mut folders = HashSet::new();
+    let mut add = |package: &lpm_workspace::PackageJson, dir: &Path| {
+        let catalogs = workspace.as_deref().map_or(&package.catalogs, |workspace| {
+            &workspace.root_package.catalogs
+        });
+        for (name, spec) in package
+            .dependencies
+            .iter()
+            .chain(&package.dev_dependencies)
+            .chain(&package.optional_dependencies)
+            .chain(&package.peer_dependencies)
+        {
+            let spec = lpm_workspace::resolve_catalog_reference(name, spec, catalogs)
+                .ok()
+                .flatten()
+                .unwrap_or(spec);
+            if let Some(path) = spec.strip_prefix("link:") {
+                folders.insert(link_folder_path(&dir.join(path)));
+            }
+        }
+    };
+    if let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) {
+        add(&package, project_dir);
+    }
+    if let Some(workspace) = workspace.as_deref() {
+        for (package, dir) in linkable_workspace_packages(workspace) {
+            add(package, dir);
+        }
     }
     folders
 }
@@ -685,31 +735,58 @@ pub(super) fn linked_member_dirs_for_packages(
     project_linked_member_dirs(project_dir)
 }
 
-/// Report that `lpm.lock` records `members` as copies, which an install that
-/// replays it links to their directories instead.
-pub(super) fn report_linked_member_copies(members: &[String], json_output: bool) {
-    report_workspace_link_warning(
-        format!(
-            "lpm.lock records workspace {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
-            if members.len() == 1 {
-                "member"
-            } else {
-                "members"
-            },
-            members.join(", "),
-            if members.len() == 1 {
-                "a copy"
-            } else {
-                "copies"
-            },
-            if members.len() == 1 {
-                "its directory"
-            } else {
-                "their directories"
-            },
+/// Report that `lpm.lock` records the local folders `copies` as copies,
+/// which an install that replays it links to their directories instead, or
+/// records links from before their folders held a `package.json`.
+pub(super) fn report_linked_member_copies(copies: &LinkedFolderCopies, json_output: bool) {
+    for message in linked_folder_copy_messages(copies) {
+        report_workspace_link_warning(message, json_output);
+    }
+}
+
+/// The warnings [`report_linked_member_copies`] gives for `copies`.
+pub(super) fn linked_folder_copy_messages(copies: &LinkedFolderCopies) -> Vec<String> {
+    let mut messages = Vec::new();
+    for (names, kind) in [
+        (&copies.members, ("workspace member", "workspace members")),
+        (
+            &copies.links,
+            ("`link:` dependency", "`link:` dependencies"),
         ),
-        json_output,
-    );
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let one = names.len() == 1;
+        messages.push(format!(
+            "lpm.lock records {} {} as {}, which this install links to {} instead; run `lpm install` and commit lpm.lock",
+            if one { kind.0 } else { kind.1 },
+            names.join(", "),
+            if one { "a copy" } else { "copies" },
+            if one { "its directory" } else { "their directories" },
+        ));
+    }
+    for (name, folder) in &copies.links_with_dependencies {
+        messages.push(format!(
+            "`link:` dependency {name} now runs with its folder's own dependencies: run `lpm install` in {} if its node_modules doesn't hold them",
+            lpm_common::sanitize_terminal_inline(&folder.display().to_string()),
+        ));
+    }
+    let unnamed = &copies.links_locked_without_manifest;
+    if !unnamed.is_empty() {
+        let one = unnamed.len() == 1;
+        messages.push(format!(
+            "lpm.lock records {} {} from before {} held a package.json; run `lpm install` and commit lpm.lock",
+            if one {
+                "`link:` dependency"
+            } else {
+                "`link:` dependencies"
+            },
+            unnamed.join(", "),
+            if one { "its folder" } else { "their folders" },
+        ));
+    }
+    messages
 }
 
 /// The versions of the workspace members the project declares and links,
@@ -1724,21 +1801,28 @@ pub(super) fn rewrite_workspace_resolved_sources(
     Ok(())
 }
 
+/// Add to `workspace_member_deps` the workspace members the graph
+/// `packages` links at the project's root. Under the virtual store
+/// (`virtual_store`), a member only a package reaches is linked from that
+/// package's own entry, not at the root; store v1's copied folders find
+/// every member their graph holds through the project's root.
 pub(super) fn append_workspace_links_from_local_packages(
     project_dir: &Path,
     packages: &[InstallPackage],
     workspace_member_deps: &mut Vec<WorkspaceMemberLink>,
     all_workspace_members: &[WorkspaceMemberLink],
     skip_workspace_members: &[WorkspaceMemberLink],
+    virtual_store: bool,
 ) {
-    if all_workspace_members.is_empty()
-        || !packages.iter().any(|package| {
-            matches!(
-                package.source_kind(),
-                Ok(lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. })
-            )
-        })
-    {
+    let rooted_local_folder = |package: &InstallPackage| {
+        package.local_folder_source_path().is_some()
+            && (!virtual_store
+                || package
+                    .root_link_names
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty()))
+    };
+    if all_workspace_members.is_empty() || !packages.iter().any(rooted_local_folder) {
         return;
     }
     let canonicalize_path = crate::workspace_discovery_cache::canonicalize_or_original;
@@ -1770,7 +1854,11 @@ pub(super) fn append_workspace_links_from_local_packages(
     let reached_outside_copies = (!copies.is_empty())
         .then(|| packages_reached_outside_copies(project_dir, packages, &copies.all));
 
-    for (index, package) in packages.iter().enumerate() {
+    for (index, package) in packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| rooted_local_folder(package))
+    {
         let Some(candidates) =
             members_by_identity.get(&(package.name.as_str(), package.version.as_str()))
         else {

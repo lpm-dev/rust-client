@@ -16,7 +16,7 @@
 
 use super::*;
 use crate::helper_protocol::IdentityOwner;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -46,6 +46,9 @@ pub(super) struct RunAccess {
     /// Directories the identity may pass through to reach its trees.
     #[serde(default)]
     pub(super) traversed: Vec<PathBuf>,
+    /// Links the identity may resolve on its way to what it reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) links: Vec<PathBuf>,
     /// Secrets the identity is denied reading.
     #[serde(default)]
     pub(super) denied: Vec<PathBuf>,
@@ -58,33 +61,56 @@ pub(super) struct RunAccess {
 
 impl RunAccess {
     fn is_empty(&self) -> bool {
-        self.traversed.is_empty() && self.denied.is_empty() && self.jobs.is_empty()
+        self.traversed.is_empty()
+            && self.links.is_empty()
+            && self.denied.is_empty()
+            && self.jobs.is_empty()
     }
 
     /// Names `other`'s entries too, each once.
     fn add(&mut self, other: &Self) {
-        fn add<T: Clone + PartialEq>(held: &mut Vec<T>, more: &[T]) {
-            for entry in more {
-                if !held.contains(entry) {
-                    held.push(entry.clone());
-                }
-            }
+        fn add<T: Clone + Eq + std::hash::Hash>(held: &mut Vec<T>, more: &[T]) {
+            let mut named: HashSet<&T> = held.iter().collect();
+            let fresh: Vec<T> = more
+                .iter()
+                .filter(|entry| named.insert(*entry))
+                .cloned()
+                .collect();
+            held.extend(fresh);
         }
         add(&mut self.traversed, &other.traversed);
+        add(&mut self.links, &other.links);
         add(&mut self.denied, &other.denied);
         add(&mut self.jobs, &other.jobs);
     }
 
     /// Stops naming `other`'s entries.
     fn remove(&mut self, other: &Self) {
-        self.traversed
-            .retain(|path| !other.traversed.contains(path));
-        self.denied.retain(|path| !other.denied.contains(path));
-        self.jobs.retain(|name| !other.jobs.contains(name));
+        fn remove<T: Eq + std::hash::Hash>(held: &mut Vec<T>, gone: &[T]) {
+            let gone: HashSet<&T> = gone.iter().collect();
+            held.retain(|entry| !gone.contains(entry));
+        }
+        remove(&mut self.traversed, &other.traversed);
+        remove(&mut self.links, &other.links);
+        remove(&mut self.denied, &other.denied);
+        remove(&mut self.jobs, &other.jobs);
     }
 }
 
 const TREE_RECORD_VERSION: u32 = 1;
+
+/// The version of a record that names links a run holds. An earlier
+/// release doesn't know them, and would write the record back without
+/// them, leaving their access set for good, so it must refuse the record
+/// rather than read it as one of its own.
+const TREE_RECORD_WITH_LINKS_VERSION: u32 = 2;
+
+fn is_readable_version(version: u32) -> bool {
+    matches!(
+        version,
+        TREE_RECORD_VERSION | TREE_RECORD_WITH_LINKS_VERSION
+    )
+}
 
 impl TreeRecord {
     fn naming(trees: Vec<PathBuf>, run: RunAccess) -> Self {
@@ -106,7 +132,7 @@ impl TreeRecord {
 fn read_record(path: &Path) -> TreeRecord {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<TreeRecord>(&bytes) {
-            Ok(record) if record.version == TREE_RECORD_VERSION => record,
+            Ok(record) if is_readable_version(record.version) => record,
             Ok(record) => {
                 tracing::warn!(
                     target: "lpm_sandbox::helper_appcontainer",
@@ -158,7 +184,7 @@ fn read_record_strictly(path: &Path) -> Result<TreeRecord, AppContainerError> {
         Err(error) => return Err(unreadable(error)),
     };
     match serde_json::from_slice::<TreeRecord>(&bytes) {
-        Ok(record) if record.version == TREE_RECORD_VERSION => Ok(record),
+        Ok(record) if is_readable_version(record.version) => Ok(record),
         Ok(record) => Err(unreadable(std::io::Error::other(format!(
             "written by another release (version {})",
             record.version
@@ -167,8 +193,29 @@ fn read_record_strictly(path: &Path) -> Result<TreeRecord, AppContainerError> {
     }
 }
 
+/// Writes `record` to `path`, as version 2 while it names links a run
+/// holds and version 1 otherwise.
 fn write_record(path: &Path, record: &TreeRecord) -> Result<(), AppContainerError> {
-    let bytes = serde_json::to_vec_pretty(record).expect("a tree record serializes");
+    #[derive(serde::Serialize)]
+    struct Written<'a> {
+        version: u32,
+        trees: &'a [PathBuf],
+        #[serde(skip_serializing_if = "holds_nothing")]
+        run: &'a RunAccess,
+    }
+    fn holds_nothing(run: &&RunAccess) -> bool {
+        run.is_empty()
+    }
+    let written = Written {
+        version: if record.run.links.is_empty() {
+            TREE_RECORD_VERSION
+        } else {
+            TREE_RECORD_WITH_LINKS_VERSION
+        },
+        trees: &record.trees,
+        run: &record.run,
+    };
+    let bytes = serde_json::to_vec_pretty(&written).expect("a tree record serializes");
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -187,15 +234,25 @@ fn comparable(path: &Path) -> String {
     text.trim_end_matches('\\').to_owned()
 }
 
-/// Whether `path` is one of `trees` or inside one of them.
-fn is_covered(path: &Path, trees: &[String]) -> bool {
+/// `trees` as [`is_covered`] looks them up.
+fn covering(trees: &[PathBuf]) -> HashSet<String> {
+    trees.iter().map(|tree| comparable(tree)).collect()
+}
+
+/// Whether `path` is one of `trees` or inside one of them, each tree as
+/// [`comparable`] spells it: whether it or one of its ancestors is.
+fn is_covered(path: &Path, trees: &HashSet<String>) -> bool {
     let path = comparable(path);
-    trees.iter().any(|tree| {
-        path == *tree
-            || path
-                .strip_prefix(tree.as_str())
-                .is_some_and(|rest| rest.starts_with('\\'))
-    })
+    let mut ancestor = path.as_str();
+    loop {
+        if trees.contains(ancestor) {
+            return true;
+        }
+        match ancestor.rfind('\\') {
+            Some(end) => ancestor = &ancestor[..end],
+            None => return false,
+        }
+    }
 }
 
 /// The project and package an identity belongs to, kept beside its grant
@@ -384,7 +441,7 @@ pub(super) fn revoke_stale_grants(
     sid: PSID,
 ) -> Result<(), AppContainerError> {
     let previous = read_record_strictly(record)?;
-    let covering: Vec<String> = current.iter().map(|tree| comparable(tree)).collect();
+    let covering = covering(current);
     let stale: Vec<PathBuf> = previous
         .trees
         .iter()
@@ -529,9 +586,10 @@ fn end_what_stopped_runs_left_running(
     Ok(held)
 }
 
-/// Removes the identity's traversal of each directory `access` names and
-/// its read denial on each secret. An entry that is gone, or became a
-/// link, holds neither. Says what it couldn't take back, and the first
+/// Removes the identity's traversal of each directory `access` names, its
+/// access to each link, and its read denial on each secret. An entry that
+/// is gone, or became a link or stopped being one, holds none of it
+/// ([`left_the_tree`]). Says what it couldn't take back, and the first
 /// reason. `held_jobs` are those of `access` that something still holds.
 fn take_back(
     access: &RunAccess,
@@ -561,6 +619,13 @@ fn take_back(
             Ok(_) => {}
             Err(error) if left_the_tree(&error) => {}
             Err(error) => keep(&mut left.traversed, path, error),
+        }
+    }
+    for path in &access.links {
+        match setup::remove_allowed_link_aces_where(path, granted) {
+            Ok(_) => {}
+            Err(error) if left_the_tree(&error) => {}
+            Err(error) => keep(&mut left.links, path, error),
         }
     }
     for path in &access.denied {
@@ -645,9 +710,11 @@ fn revoke_tree(root: &Path, sid: PSID, every_entry: bool) -> Result<(), AppConta
     setup::remove_allowed_aces_where(root, granted)?;
     if metadata.is_dir() {
         let failed = Mutex::new(None);
-        let unvisited = visit_entries_below(root, &|path| match setup::remove_allowed_aces_where(
-            path, granted,
-        ) {
+        let unvisited = visit_entries_below(root, &|path, link| match if link {
+            setup::remove_allowed_link_aces_where(path, granted)
+        } else {
+            setup::remove_allowed_aces_where(path, granted)
+        } {
             Ok(_) => {}
             Err(error) if every_entry && !left_the_tree(&error) => {
                 failed
@@ -669,11 +736,11 @@ fn revoke_tree(root: &Path, sid: PSID, every_entry: bool) -> Result<(), AppConta
     Ok(())
 }
 
-/// Whether `error` says an entry is gone or became a link since it was
-/// listed, so it holds no grant of the identity.
-fn left_the_tree(error: &AppContainerError) -> bool {
+/// Whether `error` says an entry is gone, became a link or stopped being
+/// one since it was listed, so it holds no grant of the identity.
+pub(super) fn left_the_tree(error: &AppContainerError) -> bool {
     match error {
-        AppContainerError::ReparsePointRoot { .. } => true,
+        AppContainerError::ReparsePointRoot { .. } | AppContainerError::NotALink { .. } => true,
         AppContainerError::ReadDacl { win32_error, .. }
         | AppContainerError::WriteDacl { win32_error, .. } => {
             matches!(*win32_error, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
@@ -695,7 +762,7 @@ pub(super) fn sweep_dead_grants(
 ) -> Result<(), AppContainerError> {
     let _lock = setup::lock_named(r"Global\LpmSandboxSweep")?;
     let mut swept = read_record(record).trees;
-    let covering: Vec<String> = swept.iter().map(|tree| comparable(tree)).collect();
+    let covering = covering(&swept);
     let pending: Vec<&PathBuf> = trees
         .iter()
         .filter(|tree| !is_covered(tree, &covering))
@@ -724,14 +791,18 @@ fn sweep_tree(root: &Path, liveness: &Liveness) {
     if is_link(&metadata) {
         return;
     }
-    let sweep = |path: &Path| {
-        if let Err(error) =
-            setup::remove_allowed_aces_where(path, |sid| liveness.is_dead_package(sid))
-        {
+    let sweep = |path: &Path, link: bool| {
+        let dead = |sid| liveness.is_dead_package(sid);
+        let swept = if link {
+            setup::remove_allowed_link_aces_where(path, dead)
+        } else {
+            setup::remove_allowed_aces_where(path, dead)
+        };
+        if let Err(error) = swept {
             tracing::debug!(path = %path.display(), "skip DACL sweep: {error}");
         }
     };
-    sweep(root);
+    sweep(root, false);
     if metadata.is_dir() {
         visit_entries_below(root, &sweep);
     }
@@ -906,6 +977,77 @@ mod tests {
         assert!(!grants(&dropped, sid.0));
         assert!(!grants(&dropped.join("inner").join("file.txt"), sid.0));
         delete_profile(&name);
+    }
+
+    /// A tree below `root` named `name`, and its link `inner\dependency` to
+    /// a folder outside it.
+    fn tree_with_a_link(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let tree = tree_with_a_file(root, name);
+        let elsewhere = root.join(format!("{name}-elsewhere"));
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = tree.join("inner").join("dependency");
+        super::super::tests::make_junction(&link, &elsewhere);
+        (tree, link)
+    }
+
+    #[test]
+    fn revoking_a_tree_takes_the_access_off_the_links_inside_it_too() {
+        let name = unique_name("LpmIdentityLinks");
+        let sid = create_or_reuse_appcontainer_sid(&name).unwrap();
+        let _profile = Profile(name);
+        let root = tempfile::tempdir().unwrap();
+        let (tree, link) = tree_with_a_link(root.path(), "dropped");
+        grant_dacl_ace_to_tree(&tree, None, sid.0, FILE_GENERIC_READ, true).unwrap();
+        assert!(setup::link_grants(&link, sid.0, setup::LINK_ACCESS));
+        let record = root.path().join("grants.json");
+        record_grants(&record, std::slice::from_ref(&tree)).unwrap();
+
+        revoke_stale_grants(&record, &[], sid.0).unwrap();
+
+        assert!(!setup::link_grants(&link, sid.0, setup::LINK_ACCESS));
+        assert!(!grants(&tree, sid.0));
+    }
+
+    #[test]
+    fn granting_and_revoking_a_tree_leaves_each_dacl_in_it_as_stored_when_each_folder_hands_down_the_same_entries()
+     {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let root = tempfile::tempdir().unwrap();
+        let (tree, link) = tree_with_a_link(root.path(), "kept");
+        let inner = tree.join("inner");
+        let file = inner.join("file.txt");
+        let paths = [root.path(), &tree, &inner, &file, &link];
+        keep_from_before_auto_inheritance(&paths);
+        let stored = || paths.map(stored_dacl);
+        let before = stored();
+        let sid = derive_appcontainer_sid("LpmIdentityKeptTreeTest").unwrap();
+
+        grant_dacl_ace_to_tree(&tree, None, sid.0, FILE_GENERIC_READ, true).unwrap();
+        let granted = stored();
+        revoke_tree(&tree, sid.0, true).unwrap();
+
+        assert_eq!(stored(), before, "while granted: {granted:#?}");
+    }
+
+    #[test]
+    fn a_sweep_takes_a_dead_profiles_access_off_the_links_inside_a_tree_too() {
+        let live_name = unique_name("LpmSweepLinkLive");
+        let live = create_or_reuse_appcontainer_sid(&live_name).unwrap();
+        let _profile = Profile(live_name);
+        let dead = derive_appcontainer_sid(&unique_name("LpmSweepLinkDead")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (tree, link) = tree_with_a_link(root.path(), "swept");
+        grant_dacl_ace_to_tree(&tree, None, dead.0, FILE_GENERIC_READ, true).unwrap();
+        assert!(setup::link_grants(&link, dead.0, setup::LINK_ACCESS));
+
+        sweep_dead_grants(
+            &root.path().join("swept.json"),
+            std::slice::from_ref(&tree),
+            live.0,
+        )
+        .unwrap();
+
+        assert!(!setup::link_grants(&link, dead.0, setup::LINK_ACCESS));
     }
 
     #[test]
@@ -1199,7 +1341,7 @@ mod tests {
         std::fs::create_dir(&beside).unwrap();
         let mut passable = false;
         let stopped_above = without_privileges(|| {
-            setup::prepare(&reading(&beside), &sid, |_| {
+            setup::prepare(&reading(&beside), &sid, |_, _| {
                 passable = true;
                 Err(AppContainerError::Setup {
                     reason: "ended before anything is set".into(),
@@ -1215,7 +1357,7 @@ mod tests {
         let mut recorded = false;
 
         let stopped = without_privileges(|| {
-            setup::prepare(&reading(&project), &sid, |_| {
+            setup::prepare(&reading(&project), &sid, |_, _| {
                 recorded = true;
                 Ok(())
             })
@@ -1454,7 +1596,7 @@ mod tests {
 
     #[test]
     fn a_tree_covers_itself_and_what_is_inside_it_in_any_spelling() {
-        let trees = vec![comparable(Path::new(r"C:\Users\Me\project\node_modules"))];
+        let trees = covering(&[PathBuf::from(r"C:\Users\Me\project\node_modules")]);
         for path in [
             r"C:\Users\Me\project\node_modules",
             r"c:/users/me/project/node_modules/",
@@ -1475,6 +1617,7 @@ mod tests {
         let trees = vec![PathBuf::from(r"C:\one"), PathBuf::from(r"C:\two")];
         let run = RunAccess {
             traversed: vec![PathBuf::from(r"C:\")],
+            links: vec![PathBuf::from(r"C:\store\one\node_modules\dependency")],
             denied: vec![PathBuf::from(r"C:\one\.env")],
             jobs: vec![r"Global\LpmSandboxRun-1".to_owned()],
         };
@@ -1484,6 +1627,41 @@ mod tests {
         std::fs::write(&record, b"not json").unwrap();
         let read = read_record(&record);
         assert!(read.trees.is_empty() && read.run.is_empty());
+    }
+
+    #[test]
+    fn a_record_is_one_an_earlier_release_refuses_only_while_it_names_links_a_run_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("grants.json");
+        let version = || {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&record).unwrap())
+                .unwrap()["version"]
+                .as_u64()
+        };
+        let holding_links = RunAccess {
+            links: vec![PathBuf::from(r"C:\store\one\node_modules\dependency")],
+            ..RunAccess::default()
+        };
+        record_grants(&record, &[PathBuf::from(r"C:\tree")]).unwrap();
+        let without_links = version();
+
+        record_run_access(&record, &holding_links).unwrap();
+        let with_links = version();
+        let read_back = read_record_strictly(&record).unwrap().run;
+        forget_run_access(&record, &holding_links).unwrap();
+
+        assert_eq!(
+            without_links,
+            Some(1),
+            "an earlier release reads it as before"
+        );
+        assert_eq!(
+            with_links,
+            Some(2),
+            "an earlier release would write it back without the links, and their access would stay set"
+        );
+        assert_eq!(read_back, holding_links);
+        assert_eq!(version(), Some(1), "once the links are taken back");
     }
 
     #[test]
@@ -1538,6 +1716,7 @@ mod tests {
     fn stopped_run(record: &Path, passed: &Path, secret: &Path, sid: PSID) -> RunAccess {
         let access = RunAccess {
             traversed: vec![passed.to_path_buf()],
+            links: Vec::new(),
             denied: vec![secret.to_path_buf()],
             jobs: Vec::new(),
         };
@@ -1568,6 +1747,33 @@ mod tests {
         assert!(read.run.is_empty());
         assert_eq!(read.trees, [tree], "the identity's trees stay recorded");
         delete_profile(&name);
+    }
+
+    #[test]
+    fn the_next_run_takes_back_the_links_a_stopped_run_resolved() {
+        let name = unique_name("LpmIdentityStoppedLinks");
+        let sid = derive_appcontainer_sid(&name).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (_, link) = tree_with_a_link(root.path(), "entry");
+        let record = root.path().join("grants.json");
+        record_run_access(
+            &record,
+            &RunAccess {
+                links: vec![link.clone()],
+                ..RunAccess::default()
+            },
+        )
+        .unwrap();
+        setup::resolve_link(&link, sid.0).unwrap();
+        assert!(setup::link_grants(&link, sid.0, setup::LINK_ACCESS));
+
+        take_back_run_access(&record, sid.0).unwrap();
+
+        assert!(
+            !setup::link_grants(&link, sid.0, setup::LINK_ACCESS),
+            "a stopped run's access to a link comes off before the next run starts"
+        );
+        assert!(read_record(&record).run.is_empty());
     }
 
     #[test]
@@ -1701,6 +1907,7 @@ mod tests {
         record_grants(&record, &[kept.clone(), dropped]).unwrap();
         let left = RunAccess {
             traversed: vec![root.path().to_path_buf()],
+            links: Vec::new(),
             denied: vec![root.path().join(".env")],
             jobs: Vec::new(),
         };
@@ -1711,17 +1918,81 @@ mod tests {
         assert_eq!(read_record(&record).run, left);
     }
 
+    /// `count` links shaped like a store's, one in each package's entry.
+    fn store_links(count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|index| {
+                PathBuf::from(format!(
+                    r"C:\Users\someone\.lpm\store\v2\links\package-{index:05}@1.0.0+0123456789abcdef\node_modules\dependency-{index:05}"
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "times the helper on a runner of its own; release verification runs it"]
+    fn a_run_record_names_and_forgets_thousands_of_links_in_time_linear_in_their_number() {
+        let access = RunAccess {
+            links: store_links(5_000),
+            ..RunAccess::default()
+        };
+        let mut recorded = RunAccess::default();
+
+        let started = std::time::Instant::now();
+        recorded.add(&access);
+        let added = started.elapsed();
+        let named = recorded.links.len();
+        let started = std::time::Instant::now();
+        recorded.remove(&access);
+        let removed = started.elapsed();
+
+        eprintln!("5,000 links: named in {added:?}, forgotten in {removed:?}");
+        assert_eq!(named, 5_000);
+        assert!(recorded.is_empty());
+        // A few milliseconds when each link is looked up once; seconds when
+        // each is compared with every other.
+        assert!(
+            added + removed < std::time::Duration::from_millis(250),
+            "naming 5,000 links took {added:?}, forgetting them {removed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "times the helper on a runner of its own; release verification runs it"]
+    fn a_run_finds_its_stale_trees_among_thousands_in_time_linear_in_their_number() {
+        let sid = derive_appcontainer_sid(&unique_name("LpmIdentityManyTrees")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("grants.json");
+        let trees = store_links(20_000);
+        record_grants(&record, &trees).unwrap();
+
+        let started = std::time::Instant::now();
+        revoke_stale_grants(&record, &trees, sid.0).unwrap();
+        let elapsed = started.elapsed();
+
+        eprintln!("20,000 trees checked in {elapsed:?}");
+        assert_eq!(read_record(&record).trees, trees, "none is stale");
+        // A few milliseconds when each tree's ancestors are looked up once;
+        // seconds when each tree is compared with every other.
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "finding the stale trees among 20,000 took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn a_run_that_ends_forgets_what_it_took_back_and_keeps_the_rest() {
         let directory = tempfile::tempdir().unwrap();
         let record = directory.path().join("grants.json");
         let kept = RunAccess {
             traversed: vec![PathBuf::from(r"C:\kept")],
+            links: Vec::new(),
             denied: Vec::new(),
             jobs: Vec::new(),
         };
         let ended = RunAccess {
             traversed: vec![PathBuf::from(r"C:\Users")],
+            links: Vec::new(),
             denied: vec![PathBuf::from(r"C:\Users\me\.env")],
             jobs: Vec::new(),
         };
@@ -1746,6 +2017,7 @@ mod tests {
             &record,
             &RunAccess {
                 traversed: vec![root.path().join("removed")],
+                links: Vec::new(),
                 denied: vec![root.path().join("removed").join(".env")],
                 jobs: Vec::new(),
             },

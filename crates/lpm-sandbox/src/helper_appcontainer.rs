@@ -72,8 +72,8 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS,
+    SetEntriesInAclW, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -206,13 +206,12 @@ pub enum AppContainerError {
         /// `GetLastError` reading.
         last_error: u32,
     },
-    /// Reading the existing DACL via `GetNamedSecurityInfoW` failed.
+    /// Opening a path for its DACL, or reading the DACL, failed.
     #[error("cannot read permissions for {path}: Win32 error {win32_error}")]
     ReadDacl {
         /// Path whose DACL we tried to read.
         path: PathBuf,
-        /// `WIN32_ERROR` returned by the call (NOT GetLastError —
-        /// `GetNamedSecurityInfoW` returns the error directly).
+        /// The `WIN32_ERROR` the open or the read failed with.
         win32_error: u32,
     },
     /// `SetEntriesInAclW` failed merging the AppContainer ACE.
@@ -276,6 +275,12 @@ pub enum AppContainerError {
     )]
     ReparsePointRoot {
         /// Path that resolved to a reparse point.
+        path: PathBuf,
+    },
+    /// A path a run was to resolve as a link is no longer one.
+    #[error("{path} is no longer a link")]
+    NotALink {
+        /// The path.
         path: PathBuf,
     },
     /// `InitializeProcThreadAttributeList` failed sizing or
@@ -743,7 +748,7 @@ pub fn run_appcontainer_spawn(args: HelperArgs) -> Result<i32, AppContainerError
     // secret that doesn't exist yet is named too: one that appears while
     // the trees are granted is still denied.
     refuse_secrets_that_cannot_be_denied(&args.secret_read_denied_paths)?;
-    let mut prepared_access = setup::prepare(&args, &sid, |traversed| {
+    let mut prepared_access = setup::prepare(&args, &sid, |traversed, links| {
         let Some(record) = &args.grant_record else {
             return Ok(());
         };
@@ -751,6 +756,7 @@ pub fn run_appcontainer_spawn(args: HelperArgs) -> Result<i32, AppContainerError
             record,
             &identity::RunAccess {
                 traversed: traversed.to_vec(),
+                links: links.to_vec(),
                 denied: args.secret_read_denied_paths.clone(),
                 // A Job the caller holds keeps the script running after
                 // this helper is stopped, so whoever takes this run's
@@ -952,8 +958,10 @@ pub fn run_appcontainer_spawn(args: HelperArgs) -> Result<i32, AppContainerError
     for denial in secret_denials.iter_mut().rev() {
         denial.remove()?;
     }
+    let (traversed, links) = prepared_access.release();
     let taken_back = identity::RunAccess {
-        traversed: prepared_access.release(),
+        traversed,
+        links,
         denied: args.secret_read_denied_paths.clone(),
         jobs: args.job.iter().cloned().collect(),
     };
@@ -1413,6 +1421,10 @@ fn build_capability_attr(
 /// `SET_ACCESS` replaces prior explicit entries for this SID while
 /// preserving every other trustee's ACL entries.
 ///
+/// A link inside the tree gets [`setup::LINK_ACCESS`] on the link itself,
+/// so a script can stat it and read where it leads, and nothing on what it
+/// leads to.
+///
 /// A best-effort root it can't grant isn't an error: why comes back for
 /// the caller to report if the script fails. A link, or a path through
 /// one, is skipped silently.
@@ -1518,8 +1530,13 @@ fn grant_dacl_ace_to_tree(
     if tree.is_directory() {
         // The SID remains owned by the caller until the walk completes.
         let sid_address = sid as usize;
-        visit_entries_below(root, &|path| {
-            if let Err(error) = tree.grant_entry(path, sid_address as PSID, grant) {
+        visit_entries_below(root, &|path, link| {
+            let granted = if link {
+                tree.grant_link(path, sid_address as PSID)
+            } else {
+                tree.grant_entry(path, sid_address as PSID, grant)
+            };
+            if let Err(error) = granted {
                 tracing::debug!(path = %path.display(), "skip DACL grant: {error}");
             }
         });
@@ -1562,7 +1579,7 @@ fn outermost_writable_ancestor<'a>(root: &Path, writable: &'a [PathBuf]) -> Opti
         .min_by_key(|base| base.components().count())
 }
 
-/// Calls `visit` on every entry below `root` that isn't a reparse point,
+/// Calls `visit` on every entry below `root`, with whether it is a link,
 /// descending into its directories but not through a link, a few
 /// directories' entries at a time in parallel. The listing goes by path,
 /// so a name may lead elsewhere by the time `visit` sees it: `visit` must
@@ -1572,7 +1589,7 @@ fn outermost_writable_ancestor<'a>(root: &Path, writable: &'a [PathBuf]) -> Opti
 /// gone since it was listed isn't among them.
 fn visit_entries_below(
     root: &Path,
-    visit: &(dyn Fn(&Path) + Sync),
+    visit: &(dyn Fn(&Path, bool) + Sync),
 ) -> Vec<(PathBuf, std::io::Error)> {
     use rayon::prelude::*;
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
@@ -1597,9 +1614,10 @@ fn visit_entries_below(
             }
         };
         if is_link(&metadata) {
+            visit(&path, true);
             return None;
         }
-        visit(&path);
+        visit(&path, false);
         metadata.is_dir().then_some(path)
     };
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -2614,7 +2632,7 @@ mod tests {
         })
     }
 
-    fn make_junction(link: &Path, target: &Path) {
+    pub(super) fn make_junction(link: &Path, target: &Path) {
         let output = std::process::Command::new("cmd.exe")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(link)
@@ -2622,6 +2640,143 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    /// `path`, a link as itself, opened for `access` to its permissions.
+    fn open_as_itself(path: &Path, access: u32) -> HandleGuard {
+        let wide = to_wide_with_nul(path.as_os_str());
+        // SAFETY: the path is NUL-terminated and no handle is inherited.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE, "open {}", path.display());
+        HandleGuard(raw)
+    }
+
+    /// `path`'s DACL as stored, a link's its own, in SDDL with the flags
+    /// that say how it inherits. Where `GetSecurityInfo` shows a DACL kept
+    /// from before automatic inheritance as automatic inheritance would
+    /// have made it, this shows it as it is.
+    pub(super) fn stored_dacl(path: &Path) -> String {
+        use windows_sys::Win32::Security::GetKernelObjectSecurity;
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+        let handle = open_as_itself(path, READ_CONTROL);
+        let mut length = 0;
+        // SAFETY: the sizing call supplies a null buffer of length zero.
+        unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                0,
+                &mut length,
+            );
+        }
+        let mut descriptor = vec![0u32; (length as usize).div_ceil(std::mem::size_of::<u32>())];
+        // SAFETY: the aligned buffer holds at least `length` bytes.
+        let read = unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        };
+        assert_ne!(read, 0, "read the DACL of {}", path.display());
+        dacl_sddl(descriptor.as_mut_ptr().cast(), path)
+    }
+
+    /// The DACL of `descriptor`, `path`'s, as Windows writes it in SDDL.
+    fn dacl_sddl(
+        descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+        path: &Path,
+    ) -> String {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let mut text = ptr::null_mut();
+        // SAFETY: the descriptor is live for the synchronous conversion.
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(converted, 0, "write the DACL of {} as SDDL", path.display());
+        let _text = LocalAllocGuard(text.cast());
+        // SAFETY: the string is NUL-terminated, and the units before the NUL
+        // are initialized.
+        unsafe {
+            let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+        }
+    }
+
+    /// Stores, as each of `paths`' DACL, the one a CI runner's temporary
+    /// folders hold: full access for SYSTEM, the administrators and this
+    /// user, each passed on to what is made inside a folder, as entries of
+    /// its own. A parent given it hands down the very entries its children
+    /// then hold of their own, as a DACL kept from before automatic
+    /// inheritance does.
+    pub(super) fn keep_from_before_auto_inheritance(paths: &[&Path]) {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::SetKernelObjectSecurity;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, READ_CONTROL, WRITE_DAC,
+        };
+        let user = setup::current_user_sid().unwrap();
+        for path in paths {
+            let attributes = std::fs::symlink_metadata(path).unwrap().file_attributes();
+            // What a folder passes on to a file holds no inheritance of its own.
+            let passed_on = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                "OICI"
+            } else {
+                ""
+            };
+            let sddl = format!(
+                "D:(A;{passed_on};FA;;;SY)(A;{passed_on};FA;;;BA)(A;{passed_on};FA;;;{user})"
+            );
+            let wide = to_wide_with_nul(OsStr::new(&sddl));
+            let mut descriptor = ptr::null_mut();
+            // SAFETY: the SDDL is NUL-terminated and the descriptor is an output.
+            let made = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(made, 0, "{sddl}");
+            let _descriptor = LocalAllocGuard(descriptor);
+            // Windows writes some SIDs by name, the built-in administrator
+            // as `LA` for one, so what is stored is compared with how it
+            // writes this descriptor.
+            let expected = dacl_sddl(descriptor, path);
+            let handle = open_as_itself(path, READ_CONTROL | WRITE_DAC);
+            // SAFETY: the handle is open for WRITE_DAC and the descriptor is
+            // live; it asks for no automatic inheritance, so it is stored as it is.
+            let written = unsafe {
+                SetKernelObjectSecurity(handle.as_raw(), DACL_SECURITY_INFORMATION, descriptor)
+            };
+            assert_ne!(written, 0, "store the DACL of {}", path.display());
+            assert_eq!(stored_dacl(path), expected, "{}", path.display());
+        }
     }
 
     #[test]
@@ -3324,6 +3479,38 @@ mod tests {
         );
 
         assert!(matches!(granted, Ok(None)), "{granted:?}");
+    }
+
+    #[test]
+    fn a_tree_grant_lets_a_link_inside_be_resolved_without_granting_what_it_leads_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(tree.join("node_modules")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = tree.join("node_modules").join("dependency");
+        make_junction(&link, &outside);
+        let outside_before = security_descriptor(&outside);
+        let sid = create_or_reuse_appcontainer_sid("LpmHelperLinkInTreeTest").unwrap();
+
+        grant_dacl_ace_to_tree(
+            &tree,
+            None,
+            sid.0,
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            setup::link_grants(&link, sid.0, setup::LINK_ACCESS),
+            "Node stats a link and reads where it leads before it reads through it"
+        );
+        assert_eq!(
+            security_descriptor(&outside),
+            outside_before,
+            "the grant stops at the link"
+        );
     }
 
     /// Reparse-point roots must honor `strict_root` too: a junction

@@ -20,6 +20,16 @@ pub(super) struct Target {
     pub(super) handle: HandleGuard,
     pub(super) identity: Identity,
     pub(super) directory: bool,
+    /// Whether the entry is a link, opened as the link itself.
+    pub(super) link: bool,
+}
+
+/// What an opened name must be.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Plain,
+    Link,
+    Either,
 }
 
 impl Target {
@@ -47,7 +57,7 @@ impl Target {
         }
         // The object manager uses \??\ for the Win32 extended-path prefix.
         name[1] = b'?' as u16;
-        Self::open_name(ptr::null_mut(), name, path, write, pin, write)
+        Self::open_name(ptr::null_mut(), name, path, write, pin, write, Kind::Plain)
     }
 
     /// Opens `relative`, a path of plain names below this directory, by a
@@ -57,6 +67,37 @@ impl Target {
     /// a permission update without denying delete sharing, and may have
     /// several hard links.
     pub(super) fn below(&self, relative: &Path, path: &Path) -> Result<Self, AppContainerError> {
+        Self::open_name(
+            self.handle.as_raw(),
+            Self::relative_name(relative, path)?,
+            path,
+            true,
+            false,
+            false,
+            Kind::Plain,
+        )
+    }
+
+    /// Opens `relative`, a link below this directory, as the link itself,
+    /// by the same lookup as [`Target::below`]: no component on the way may
+    /// be a reparse point, and the entry must be a link.
+    pub(super) fn link_below(
+        &self,
+        relative: &Path,
+        path: &Path,
+    ) -> Result<Self, AppContainerError> {
+        Self::open_name(
+            self.handle.as_raw(),
+            Self::relative_name(relative, path)?,
+            path,
+            true,
+            false,
+            false,
+            Kind::Link,
+        )
+    }
+
+    fn relative_name(relative: &Path, path: &Path) -> Result<Vec<u16>, AppContainerError> {
         let mut name = Vec::new();
         for component in relative.components() {
             let std::path::Component::Normal(part) = component else {
@@ -73,7 +114,7 @@ impl Target {
         if name.is_empty() {
             return Err(failure("a sandbox grant entry needs a name below its root"));
         }
-        Self::open_name(self.handle.as_raw(), name, path, true, false, false)
+        Ok(name)
     }
 
     pub(super) fn canonical_directory(&self) -> Result<PathBuf, AppContainerError> {
@@ -105,6 +146,8 @@ impl Target {
         }
     }
 
+    /// Opens the entry `name` of this directory, a link as the link itself,
+    /// and says in [`Target::link`] which it is.
     fn child(
         &self,
         name: &OsStr,
@@ -124,9 +167,12 @@ impl Target {
             true,
             true,
             single_link,
+            Kind::Either,
         )
     }
 
+    /// Opens `name` below `parent` without following a reparse point in
+    /// any component; the entry must be what `kind` says.
     fn open_name(
         parent: HANDLE,
         mut name: Vec<u16>,
@@ -134,6 +180,7 @@ impl Target {
         write: bool,
         pin: bool,
         single_link: bool,
+        kind: Kind,
     ) -> Result<Self, AppContainerError> {
         let length = name
             .len()
@@ -202,13 +249,22 @@ impl Target {
         if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
             return Err(last_error("inspect a sandbox setup target"));
         }
-        if opened_link(raw, info.dwFileAttributes) {
-            return Err(AppContainerError::ReparsePointRoot {
-                path: path.to_path_buf(),
-            });
+        let link = opened_link(raw, info.dwFileAttributes);
+        match (link, kind) {
+            (true, Kind::Plain) => {
+                return Err(AppContainerError::ReparsePointRoot {
+                    path: path.to_path_buf(),
+                });
+            }
+            (false, Kind::Link) => {
+                return Err(AppContainerError::NotALink {
+                    path: path.to_path_buf(),
+                });
+            }
+            _ => {}
         }
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        if single_link && !directory && info.nNumberOfLinks > 1 {
+        if single_link && !link && !directory && info.nNumberOfLinks > 1 {
             return Err(failure(format!(
                 "{} has multiple hard links; approve a tool copy without hard links",
                 path.display()
@@ -221,6 +277,7 @@ impl Target {
                 index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
             },
             directory,
+            link,
         })
     }
 }
@@ -364,14 +421,25 @@ pub(super) fn children_saving(
         // a grant can't widen access, so a removal passes it.
         let child = match target.child(&name, &child_path, value.is_some()) {
             Ok(child) => child,
-            Err(AppContainerError::ReparsePointRoot { .. }) => continue,
+            // Gone since it was listed: it holds nothing to change.
+            Err(error) if identity::left_the_tree(&error) => continue,
             Err(error) => return Err(error),
         };
-        match (value, journal.as_deref_mut()) {
+        // A link gets what resolving it takes, on the link itself, and the
+        // walk doesn't follow it.
+        let grant = if child.link {
+            value.map(|_| (LINK_ACCESS, 0))
+        } else {
+            value
+        };
+        match (grant, journal.as_deref_mut()) {
             (None, Some(journal)) => {
                 remove_pinned_ace_saving(&child.handle, &child_path, sid, journal)?;
             }
-            _ => update_pinned_ace(&child.handle, &child_path, sid, value)?,
+            _ => update_pinned_ace(&child.handle, &child_path, sid, grant)?,
+        }
+        if child.link {
+            continue;
         }
         if child.directory {
             stack.push(Frame {

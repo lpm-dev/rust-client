@@ -998,10 +998,12 @@ pub(super) fn source_analysis_caches_are_current(
         .map(|_| super::workspace::linked_member_dirs_for_packages(project_dir, packages))
         .unwrap_or_default();
     for package in packages {
-        // A linked workspace member has no store object to analyze.
-        if package
-            .linked_member_dir(project_dir, &linked_member_dirs)
-            .is_some()
+        // A `link:` folder or a linked workspace member has no store object
+        // to analyze.
+        if (store_v2.is_some() && package.is_link_source())
+            || package
+                .linked_member_dir(project_dir, &linked_member_dirs)
+                .is_some()
         {
             continue;
         }

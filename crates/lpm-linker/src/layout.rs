@@ -474,23 +474,39 @@ impl<'a> LayoutPaths<'a> {
                     continue;
                 };
                 for scoped_entry in scoped.flatten() {
-                    let scoped_path = scoped_entry.path();
-                    if let Ok(canonical) = std::fs::canonicalize(&scoped_path)
-                        && canonical.starts_with(&canonical_links_root)
-                    {
+                    if leads_into(&scoped_entry.path(), &canonical_links_root) {
                         return true;
                     }
                 }
                 continue;
             }
-            if let Ok(canonical) = std::fs::canonicalize(&path)
-                && canonical.starts_with(&canonical_links_root)
-            {
+            if leads_into(&path, &canonical_links_root) {
                 return true;
             }
         }
         false
     }
+}
+
+/// Whether the entry at `path` leads into `links_root` (canonical): its
+/// resolved path does, or its own link's target does, as a link entry
+/// whose package folder links a folder outside the store (a `link:` folder,
+/// which may not exist yet) is reached.
+fn leads_into(path: &Path, links_root: &Path) -> bool {
+    if std::fs::canonicalize(path).is_ok_and(|canonical| canonical.starts_with(links_root)) {
+        return true;
+    }
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    let target = match path.parent() {
+        Some(parent) if target.is_relative() => parent.join(target),
+        _ => target,
+    };
+    let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    std::fs::canonicalize(parent).is_ok_and(|parent| parent.join(leaf).starts_with(links_root))
 }
 
 /// Returns `true` iff the path exists, is a directory, and contains
@@ -1187,6 +1203,33 @@ mod tests {
             !layout.is_v2_install(&links_root),
             "workspace-member symlinks resolve inside the project tree, not the v2 links root"
         );
+    }
+
+    /// A `link:` folder's root link leads to a link entry whose package
+    /// folder links the folder itself, outside the store, or nowhere yet.
+    #[test]
+    #[cfg(unix)]
+    fn is_v2_install_recognizes_root_links_to_linked_folder_entries() {
+        for folder_exists in [true, false] {
+            let dir = tmp_project();
+            let links_root = dir.path().join("store/v2/links");
+            let entry_node_modules = links_root.join("tool@1.0.0+abcd/node_modules");
+            fs::create_dir_all(&entry_node_modules).unwrap();
+            let folder = dir.path().join("vendor/tool");
+            if folder_exists {
+                fs::create_dir_all(&folder).unwrap();
+            }
+            std::os::unix::fs::symlink(&folder, entry_node_modules.join("tool")).unwrap();
+            let project = dir.path().join("project");
+            let nm = project.join("node_modules");
+            fs::create_dir_all(&nm).unwrap();
+            std::os::unix::fs::symlink(entry_node_modules.join("tool"), nm.join("tool")).unwrap();
+
+            assert!(
+                LayoutPaths::for_project(&project).is_v2_install(&links_root),
+                "folder exists: {folder_exists}"
+            );
+        }
     }
 
     /// Scoped-package directory under v2 — `<project>/node_modules/@scope/`

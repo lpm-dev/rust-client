@@ -14,15 +14,14 @@
 //! large) is withheld, never granted, and never fails the run.
 
 use crate::SandboxSpec;
-use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS, SECRET_SUBPATH_DIRS};
+use crate::secret_paths::{SECRET_FILE_EXTENSIONS, SECRET_LITERAL_PATHS};
 use crate::workspace_folders::{
     BUILD_CACHE_NAMES, GIT_NAME, STATE_NAMES, TOP_LEVEL_BUILD_CACHE_NAMES, WorkspaceFolders,
-    canonical_or_given,
+    canonical_or_given, ends_with_components, folded, is_any, is_secret_dir,
 };
-use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// How deep a workspace folder is walked; deeper trees are withheld.
 const MAX_DEPTH: usize = 64;
@@ -64,7 +63,11 @@ pub(crate) fn workspace_reads(spec: &SandboxSpec) -> WorkspaceReads {
 /// The walk, with `budget` entries for each folder: one large folder
 /// doesn't take the entries of the others.
 fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
-    let WorkspaceFolders { folders, excluded } = WorkspaceFolders::of(spec);
+    let WorkspaceFolders {
+        folders,
+        excluded,
+        names_checked_below,
+    } = WorkspaceFolders::of(spec);
     let mut walk = Walk {
         allowed: spec
             .secret_read_allow
@@ -73,6 +76,7 @@ fn walk_workspace_folders(spec: &SandboxSpec, budget: usize) -> WorkspaceReads {
             .collect(),
         excluded: excluded.into_iter().collect(),
         folders: folders.iter().cloned().collect(),
+        names_checked_below,
         folder_budget: budget,
         budget,
         cut: false,
@@ -125,6 +129,9 @@ struct Walk {
     excluded: HashSet<PathBuf>,
     /// The spec's folders.
     folders: HashSet<PathBuf>,
+    /// Each folder's ancestor below which its names are checked, where that
+    /// isn't the folder itself.
+    names_checked_below: HashMap<PathBuf, PathBuf>,
     /// The entries each folder's walk may visit.
     folder_budget: usize,
     /// The entries left to visit in the folder being walked.
@@ -168,7 +175,15 @@ impl Walk {
     fn readable_in_folder(&mut self, folder: &Path) -> Readable {
         let outer_budget = std::mem::replace(&mut self.budget, self.folder_budget);
         let outer_cut = std::mem::replace(&mut self.cut, false);
-        let readable = self.readable_under(folder, folder, 0, true);
+        // A name is matched with the folder's own path below where its names
+        // are checked: `.config` granted from its parent still withholds
+        // `gcloud` inside it.
+        let names_root = self
+            .names_checked_below
+            .get(folder)
+            .cloned()
+            .unwrap_or_else(|| folder.to_path_buf());
+        let readable = self.readable_under(&names_root, folder, 0, true);
         if self.cut {
             tracing::warn!(
                 "workspace folder {} is too large or too deep to check in full; \
@@ -324,52 +339,12 @@ fn name_is_portable(name: &OsStr) -> bool {
             .is_some_and(|name| !name.chars().any(char::is_control))
 }
 
-/// `name` folded as a filesystem that folds names resolves it, to compare
-/// with `eq_ignore_ascii_case`.
-fn folded(name: &OsStr) -> Cow<'_, [u8]> {
-    match name.to_str() {
-        Some(text) if !text.is_ascii() => {
-            Cow::Owned(lpm_common::names::fold_name(text).as_bytes().to_vec())
-        }
-        _ => Cow::Borrowed(name.as_encoded_bytes()),
-    }
-}
-
-fn is_any(folded_name: &[u8], names: &[&str]) -> bool {
-    names
-        .iter()
-        .any(|candidate| folded_name.eq_ignore_ascii_case(candidate.as_bytes()))
-}
-
 /// Whether a folder withholds an entry named `folded_name` whatever it is:
 /// `at_top` says the entry is in the folder's own directory.
 fn is_withheld_name(folded_name: &[u8], at_top: bool) -> bool {
     is_any(folded_name, STATE_NAMES)
         || is_any(folded_name, BUILD_CACHE_NAMES)
         || (at_top && is_any(folded_name, TOP_LEVEL_BUILD_CACHE_NAMES))
-}
-
-/// Whether `relative`'s last components are those of `suffix`, compared as
-/// a folding filesystem compares names.
-fn ends_with_components(relative: &Path, suffix: &str) -> bool {
-    let mut names = relative
-        .components()
-        .rev()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        });
-    suffix.rsplit('/').all(|wanted| {
-        names
-            .next()
-            .is_some_and(|name| folded(name).eq_ignore_ascii_case(wanted.as_bytes()))
-    })
-}
-
-fn is_secret_dir(relative: &Path) -> bool {
-    SECRET_SUBPATH_DIRS
-        .iter()
-        .any(|secret| ends_with_components(relative, secret))
 }
 
 fn is_secret_file(folded_name: &[u8], relative: &Path) -> bool {
@@ -404,6 +379,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: allow,
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: folders,
             extra_write_dirs: Vec::new(),
         }
@@ -419,6 +395,14 @@ mod tests {
         WorkspaceReadDir {
             dir: dir.to_path_buf(),
             excluded: Vec::new(),
+            names_checked_below: PathBuf::from("/"),
+        }
+    }
+
+    fn folder_checked_below(dir: &Path, names_checked_below: &Path) -> WorkspaceReadDir {
+        WorkspaceReadDir {
+            names_checked_below: names_checked_below.to_path_buf(),
+            ..folder(dir)
         }
     }
 
@@ -440,6 +424,7 @@ mod tests {
             allowed: HashSet::new(),
             excluded: HashSet::new(),
             folders: HashSet::new(),
+            names_checked_below: HashMap::new(),
             folder_budget: budget,
             budget,
             cut: false,
@@ -457,6 +442,105 @@ mod tests {
             .readable
             .iter()
             .any(|granted| path.starts_with(granted))
+    }
+
+    #[test]
+    fn a_folder_that_is_or_lies_in_a_withheld_directory_is_not_granted_at_all() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            ".aws/credentials",
+            "work/secrets/tool/token.js",
+            "repo/.git/hooks/run.js",
+            "home/.config/gcloud/credentials.db",
+            "plain/index.js",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(
+            [
+                ".aws",
+                "work/secrets/tool",
+                "repo/.git/hooks",
+                "home/.config/gcloud",
+                "plain",
+            ]
+            .into_iter()
+            .map(|dir| folder(&root.join(dir)))
+            .collect(),
+        );
+
+        assert_eq!(reads.readable, vec![root.join("plain")]);
+        for withheld in [
+            ".aws",
+            "work/secrets/tool",
+            "repo/.git/hooks",
+            "home/.config/gcloud",
+        ] {
+            assert!(
+                !readable(&reads, &root.join(withheld).join("x")),
+                "{withheld} is withheld whole: {reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_granted_from_its_parent_withholds_secrets_named_from_there() {
+        let (_temp, root) = temp_folder();
+        for file in ["ws/.config/gcloud/creds.json", "ws/.config/other.txt"] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![folder_checked_below(
+            &root.join("ws/.config"),
+            &root.join("ws"),
+        )]);
+
+        assert!(
+            !readable(&reads, &root.join("ws/.config/gcloud/creds.json")),
+            "{reads:?}"
+        );
+        assert!(
+            readable(&reads, &root.join("ws/.config/other.txt")),
+            "{reads:?}"
+        );
+    }
+
+    #[test]
+    fn names_above_where_a_folders_path_is_checked_do_not_withhold_it() {
+        let (_temp, root) = temp_folder();
+        for file in [
+            "secrets/ws/packages/lib/index.js",
+            "ws/packages/secrets/index.js",
+            "ws/secrets/tool/index.js",
+        ] {
+            write(&root, file);
+        }
+
+        let reads = walk(vec![
+            folder_checked_below(
+                &root.join("secrets/ws/packages/lib"),
+                &root.join("secrets/ws"),
+            ),
+            folder_checked_below(
+                &root.join("ws/packages/secrets"),
+                &root.join("ws/packages/secrets"),
+            ),
+            folder_checked_below(&root.join("ws/secrets/tool"), &root.join("ws")),
+        ]);
+
+        assert!(
+            readable(&reads, &root.join("secrets/ws/packages/lib/index.js")),
+            "{reads:?}"
+        );
+        assert!(
+            readable(&reads, &root.join("ws/packages/secrets/index.js")),
+            "{reads:?}"
+        );
+        assert!(
+            !readable(&reads, &root.join("ws/secrets/tool/index.js")),
+            "{reads:?}"
+        );
     }
 
     #[test]
@@ -590,6 +674,7 @@ mod tests {
         let reads = walk(vec![WorkspaceReadDir {
             dir: root.clone(),
             excluded: vec![root.join("packages/billing"), root.join("packages/app")],
+            names_checked_below: root.clone(),
         }]);
 
         assert!(reads.readable.contains(&root.join("index.js")));
@@ -855,7 +940,8 @@ mod tests {
 
         let reads = walk(vec![
             WorkspaceReadDir {
-                dir: root,
+                dir: root.clone(),
+                names_checked_below: root,
                 excluded: vec![helper.clone()],
             },
             folder(&helper.join("dist")),

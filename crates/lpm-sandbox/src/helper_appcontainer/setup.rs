@@ -5,11 +5,12 @@ use super::*;
 mod walk;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::Security::{
-    CopySid, DeriveCapabilitySidsFromName, GetLengthSid, GetSecurityDescriptorControl,
-    GetTokenInformation, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+    CopySid, DeriveCapabilitySidsFromName, GetKernelObjectSecurity, GetLengthSid,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+    SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
     SECURITY_DESCRIPTOR_CONTROL, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
     TokenUser,
 };
@@ -21,6 +22,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(super) const METADATA_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+/// What a granted tree gives a link inside it, on the link itself: its
+/// attributes, and a handle to read where it leads, as resolving a real
+/// path takes. What the link leads to is granted, or not, on its own.
+pub(super) const LINK_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 /// Listing a directory, and nothing inside it, granted for a run without
 /// inheritance: a workspace directory whose entries are granted one by one.
 pub(super) const LIST_ACCESS: u32 =
@@ -68,6 +73,11 @@ pub struct Grant {
     pub permission: Permission,
     /// Whether the root currently carries the expected capability grant.
     pub configured: bool,
+    /// For a tool tree whose root carries its grant: whether a link inside
+    /// lacks the capability's [`LINK_ACCESS`], as an approval by an earlier
+    /// release, which skipped links, leaves it, so the tree needs applying
+    /// again. Such a tree isn't [`configured`](Self::configured).
+    pub links_need_apply: bool,
     #[serde(skip)]
     identity: Identity,
     #[serde(skip)]
@@ -262,6 +272,21 @@ fn open_permissions(
     path: &Path,
     write: bool,
 ) -> Result<(HandleGuard, Identity), AppContainerError> {
+    open_object_permissions(path, write, false)?.ok_or_else(|| {
+        AppContainerError::ReparsePointRoot {
+            path: path.to_path_buf(),
+        }
+    })
+}
+
+/// Opens `path` for its permissions without following its final component;
+/// `None` when it is a link and `link` says it isn't, or the other way
+/// round.
+fn open_object_permissions(
+    path: &Path,
+    write: bool,
+    link: bool,
+) -> Result<Option<(HandleGuard, Identity)>, AppContainerError> {
     let path_wide = to_wide_with_nul(path.as_os_str());
     // SAFETY: no handle is inherited; the final component is opened without following links.
     let raw = unsafe {
@@ -290,18 +315,25 @@ fn open_permissions(
     if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
         return Err(last_error("inspect a sandbox permission target"));
     }
-    if opened_link(raw, info.dwFileAttributes) {
-        return Err(AppContainerError::ReparsePointRoot {
-            path: path.to_path_buf(),
-        });
+    if opened_link(raw, info.dwFileAttributes) != link {
+        return Ok(None);
     }
-    Ok((
+    Ok(Some((
         handle,
         Identity {
             volume: info.dwVolumeSerialNumber,
             index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
         },
-    ))
+    )))
+}
+
+/// Whether `path`, a link, gives `sid` `mask` on the link itself.
+#[cfg(test)]
+pub(super) fn link_grants(path: &Path, sid: PSID, mask: u32) -> bool {
+    match open_object_permissions(path, false, true) {
+        Ok(Some((handle, _))) => has_grant(&handle, path, sid, mask, 0).unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn grant_for(
@@ -339,6 +371,7 @@ fn grant_for(
         path,
         permission,
         configured,
+        links_need_apply: false,
         identity,
         capability_name,
     })
@@ -389,7 +422,12 @@ pub fn preview_paths(
     }
     let mut grants = Vec::new();
     for (path, permission) in paths {
-        let grant = grant_for(&path, permission, &user_sid)?;
+        let mut grant = grant_for(&path, permission, &user_sid)?;
+        if permission == Permission::ToolReadExecute && grant.configured {
+            let sid = capability_sid(&grant.capability_name)?;
+            grant.links_need_apply = holds_link_without(&grant.path, sid.raw())?;
+            grant.configured = !grant.links_need_apply;
+        }
         // A sandboxed run needs nothing on an ancestor every AppContainer
         // may traverse already, as `C:\Program Files` lets them, and such
         // a directory is often one administrators can't change.
@@ -402,6 +440,36 @@ pub fn preview_paths(
         grants.push(grant);
     }
     Ok(Plan { user_sid, grants })
+}
+
+/// Whether the tool tree `root` holds a link, anywhere below it and not
+/// through another link, that doesn't give `sid` [`LINK_ACCESS`]. It only
+/// reads, so a link swapped in meanwhile can't lead it to change anything.
+fn holds_link_without(root: &Path, sid: PSID) -> Result<bool, AppContainerError> {
+    let unreadable = |path: &Path, source| AppContainerError::InspectDaclPath {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).map_err(|error| unreadable(&directory, error))? {
+            let entry = entry.map_err(|error| unreadable(&directory, error))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|error| unreadable(&path, error))?;
+            if kind.is_symlink() {
+                if let Some((handle, _)) = open_object_permissions(&path, false, true)?
+                    && !has_grant(&handle, &path, sid, LINK_ACCESS, 0)?
+                {
+                    return Ok(true);
+                }
+            } else if kind.is_dir() {
+                directories.push(path);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every AppContainer may already read `path`'s metadata and
@@ -437,38 +505,73 @@ pub fn required_metadata_setup(roots: &[PathBuf]) -> Result<Vec<PathBuf>, AppCon
     Ok(missing)
 }
 
+/// A security descriptor as its object stores it.
+struct StoredDescriptor(Vec<u32>);
+
+impl StoredDescriptor {
+    fn as_raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+/// The object's DACL as it stores it, inside the descriptor holding it.
+///
+/// Not as `GetSecurityInfo` gives it: that shows a DACL kept from before
+/// automatic inheritance as automatic inheritance would have made it, the
+/// entries its parent hands down marked inherited, or the whole list
+/// protected when it lacks one of them. Written back, that is what would
+/// be stored.
 fn read_dacl(
     handle: &HandleGuard,
     path: &Path,
-) -> Result<(*mut ACL, LocalAllocGuard), AppContainerError> {
-    let mut acl = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: the live handle has READ_CONTROL and all out parameters are initialized.
-    let error = unsafe {
-        GetSecurityInfo(
-            handle.as_raw(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut acl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
+) -> Result<(*mut ACL, StoredDescriptor), AppContainerError> {
+    let failed = |win32_error| AppContainerError::ReadDacl {
+        path: path.to_path_buf(),
+        win32_error,
     };
-    if error != ERROR_SUCCESS {
-        return Err(AppContainerError::ReadDacl {
-            path: path.to_path_buf(),
-            win32_error: error,
-        });
+    let mut descriptor = StoredDescriptor(vec![0; 128]);
+    loop {
+        let length = (descriptor.0.len() * std::mem::size_of::<u32>()) as u32;
+        let mut needed = 0;
+        // SAFETY: the live handle has READ_CONTROL and the buffer holds `length` bytes.
+        if unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_raw(),
+                length,
+                &mut needed,
+            )
+        } != 0
+        {
+            break;
+        }
+        // SAFETY: reads this thread's last error.
+        let error = unsafe { GetLastError() };
+        if error != ERROR_INSUFFICIENT_BUFFER || needed <= length {
+            return Err(failed(error));
+        }
+        descriptor
+            .0
+            .resize((needed as usize).div_ceil(std::mem::size_of::<u32>()), 0);
     }
-    let guard = LocalAllocGuard(descriptor.cast());
-    if acl.is_null() {
+    let (mut present, mut defaulted) = (0, 0);
+    let mut acl = ptr::null_mut();
+    // SAFETY: the buffer holds the self-relative descriptor just read, and
+    // every output is initialized.
+    if unsafe {
+        GetSecurityDescriptorDacl(descriptor.as_raw(), &mut present, &mut acl, &mut defaulted)
+    } == 0
+    {
+        // SAFETY: reads this thread's last error.
+        return Err(failed(unsafe { GetLastError() }));
+    }
+    if present == 0 || acl.is_null() {
         return Err(AppContainerError::NullDacl {
             path: path.to_path_buf(),
         });
     }
-    Ok((acl, guard))
+    Ok((acl, descriptor))
 }
 
 fn has_grant(
@@ -529,11 +632,13 @@ impl DaclInheritance {
     const BITS: SECURITY_DESCRIPTOR_CONTROL = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
 
     /// What the descriptor [`read_dacl`] returned says of its object.
-    fn of(descriptor: &LocalAllocGuard) -> Result<Self, AppContainerError> {
+    fn of(descriptor: &StoredDescriptor) -> Result<Self, AppContainerError> {
         let mut control = 0;
         let mut revision = 0;
         // SAFETY: the descriptor is live and both outputs are correctly typed.
-        if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+        if unsafe { GetSecurityDescriptorControl(descriptor.as_raw(), &mut control, &mut revision) }
+            == 0
+        {
             return Err(last_error("read how a sandbox permission target inherits"));
         }
         Ok(Self(control & Self::BITS))
@@ -749,6 +854,16 @@ pub(super) fn remove_allowed_aces_where(
     remove_aces_where(path, super::ACCESS_ALLOWED_ACE_TYPE, drops)
 }
 
+/// [`remove_allowed_aces_where`] on `path` itself, a link, which a granted
+/// tree gives [`LINK_ACCESS`]. An entry that is no longer a link holds
+/// none of that access.
+pub(super) fn remove_allowed_link_aces_where(
+    path: &Path,
+    drops: impl Fn(PSID) -> bool,
+) -> Result<usize, AppContainerError> {
+    remove_object_aces_where(path, true, super::ACCESS_ALLOWED_ACE_TYPE, drops)
+}
+
 /// [`remove_allowed_aces_where`] for the ACEs of `ace_type`, an allow or
 /// a deny type.
 fn remove_aces_where(
@@ -756,15 +871,38 @@ fn remove_aces_where(
     ace_type: u8,
     drops: impl Fn(PSID) -> bool,
 ) -> Result<usize, AppContainerError> {
-    let (handle, identity) = match open_permissions(path, true) {
-        Ok(opened) => opened,
+    remove_object_aces_where(path, false, ace_type, drops)
+}
+
+/// [`remove_aces_where`] on `path` when it is a link exactly when `link`
+/// says.
+fn remove_object_aces_where(
+    path: &Path,
+    link: bool,
+    ace_type: u8,
+    drops: impl Fn(PSID) -> bool,
+) -> Result<usize, AppContainerError> {
+    let not_the_entry = || {
+        if link {
+            Ok(0)
+        } else {
+            Err(AppContainerError::ReparsePointRoot {
+                path: path.to_path_buf(),
+            })
+        }
+    };
+    let (handle, identity) = match open_object_permissions(path, true, link) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return not_the_entry(),
         Err(
             error @ AppContainerError::WriteDacl {
                 win32_error: ERROR_ACCESS_DENIED,
                 ..
             },
         ) => {
-            let (handle, _) = open_permissions(path, false)?;
+            let Some((handle, _)) = open_object_permissions(path, false, link)? else {
+                return not_the_entry();
+            };
             let (old, _descriptor) = read_dacl(&handle, path)?;
             let held = super::dacl_without_aces_where(path, old, ace_type, &drops)?.removed;
             return if held == 0 { Ok(0) } else { Err(error) };
@@ -924,6 +1062,7 @@ impl GrantTree {
                 handle,
                 identity,
                 directory: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+                link: false,
             },
             path: path.to_path_buf(),
         })
@@ -945,6 +1084,7 @@ impl GrantTree {
             handle,
             identity,
             directory: true,
+            link: false,
         };
         Ok(Self {
             root: base.below(relative, path)?,
@@ -968,15 +1108,26 @@ impl GrantTree {
         sid: PSID,
         grant: (u32, u32),
     ) -> Result<(), AppContainerError> {
-        let relative = path.strip_prefix(&self.path).map_err(|_| {
+        let entry = self.root.below(self.relative(path)?, path)?;
+        update_pinned_ace(&entry.handle, path, sid, Some(grant))
+    }
+
+    /// Gives `sid` [`LINK_ACCESS`] on `path`, a link below the root, opened
+    /// as the link itself without passing through a reparse point on the
+    /// way. Nothing is set on what the link leads to.
+    pub(super) fn grant_link(&self, path: &Path, sid: PSID) -> Result<(), AppContainerError> {
+        let link = self.root.link_below(self.relative(path)?, path)?;
+        update_pinned_ace(&link.handle, path, sid, Some((LINK_ACCESS, 0)))
+    }
+
+    fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, AppContainerError> {
+        path.strip_prefix(&self.path).map_err(|_| {
             failure(format!(
                 "{} is outside the sandbox grant root {}",
                 path.display(),
                 self.path.display()
             ))
-        })?;
-        let entry = self.root.below(relative, path)?;
-        update_pinned_ace(&entry.handle, path, sid, Some(grant))
+        })
     }
 }
 
@@ -1333,13 +1484,69 @@ pub(super) struct PreparedAccess<'a> {
     pub(super) capabilities: Vec<CapabilitySid>,
     pub(super) configured_tools: HashSet<PathBuf>,
     temporary: Vec<PathBuf>,
+    /// The links the run's identity may resolve until the run ends.
+    links: Vec<PathBuf>,
     invocation: &'a SidGuard,
 }
 
-impl PreparedAccess<'_> {
-    /// Takes back the traversal this run set on directories outside its
-    /// trees, and says which it took back. One it couldn't is logged.
-    pub(super) fn release(&mut self) -> Vec<PathBuf> {
+impl<'a> PreparedAccess<'a> {
+    fn new(invocation: &'a SidGuard) -> Self {
+        Self {
+            capabilities: Vec::new(),
+            configured_tools: HashSet::new(),
+            temporary: Vec::new(),
+            links: Vec::new(),
+            invocation,
+        }
+    }
+
+    /// Lets the run's identity resolve each of `links` until the run ends
+    /// (see [`resolve_link`]). One that is gone, or is no longer a link,
+    /// gets nothing, as it holds nothing to take back.
+    /// Each parent is opened once for the links in it, which sit together
+    /// in a sorted list.
+    fn resolve_links(&mut self, links: &[PathBuf]) -> Result<(), AppContainerError> {
+        for in_one_folder in links.chunk_by(|left, right| left.parent() == right.parent()) {
+            let Some(parent) = in_one_folder[0].parent() else {
+                continue;
+            };
+            let parent = match open_link_parent(parent) {
+                Ok(parent) => parent,
+                Err(error) if identity::left_the_tree(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            for link in in_one_folder {
+                match resolve_link_in(&parent, link, self.invocation.0) {
+                    Ok(()) => self.links.push(link.clone()),
+                    Err(error) if identity::left_the_tree(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes back what this run set outside its trees, and says what it
+    /// took back: the directories it passed through, then the links it
+    /// resolved. A link that is gone, or is no longer a link, holds nothing
+    /// of the run. What it couldn't take back is logged.
+    pub(super) fn release(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let sid = self.invocation.0;
+        let mut released_links = Vec::with_capacity(self.links.len());
+        for link in std::mem::take(&mut self.links).into_iter().rev() {
+            // SAFETY: both SIDs are valid for the comparison.
+            match remove_allowed_link_aces_where(&link, |ace| unsafe { EqualSid(ace, sid) != 0 }) {
+                Ok(_) => released_links.push(link),
+                Err(error) if identity::left_the_tree(&error) => released_links.push(link),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "lpm_sandbox::helper_appcontainer",
+                        "couldn't take back this run's access to the link {}: {error}",
+                        link.display(),
+                    );
+                }
+            }
+        }
         let mut released = Vec::with_capacity(self.temporary.len());
         for path in std::mem::take(&mut self.temporary).into_iter().rev() {
             match update_ace(&path, self.invocation.0, None) {
@@ -1353,7 +1560,182 @@ impl PreparedAccess<'_> {
                 }
             }
         }
-        released
+        (released, released_links)
+    }
+}
+
+/// Opens `parent`, the directory a listed link is in, to open its links
+/// from.
+fn open_link_parent(parent: &Path) -> Result<walk::Target, AppContainerError> {
+    let (handle, identity) = open_permissions(parent, false)?;
+    Ok(walk::Target {
+        handle,
+        identity,
+        directory: true,
+        link: false,
+    })
+}
+
+/// Gives `sid` [`LINK_ACCESS`] on `link`, an entry of `parent`, itself, and
+/// nothing on what it leads to. The link is opened from `parent` by a
+/// lookup that passes through no reparse point, and refused
+/// ([`AppContainerError::NotALink`]) unless it is a link.
+fn resolve_link_in(parent: &walk::Target, link: &Path, sid: PSID) -> Result<(), AppContainerError> {
+    let Some(name) = link.file_name() else {
+        return Err(AppContainerError::NotALink {
+            path: link.to_path_buf(),
+        });
+    };
+    let opened = parent.link_below(Path::new(name), link)?;
+    update_pinned_ace(&opened.handle, link, sid, Some((LINK_ACCESS, 0)))
+}
+
+/// [`resolve_link_in`] for `link` alone, as a stopped run would have left
+/// it resolvable.
+#[cfg(test)]
+pub(super) fn resolve_link(link: &Path, sid: PSID) -> Result<(), AppContainerError> {
+    let parent = link.parent().ok_or_else(|| AppContainerError::NotALink {
+        path: link.to_path_buf(),
+    })?;
+    resolve_link_in(&open_link_parent(parent)?, link, sid)
+}
+
+/// What a run lets its identity reach outside its trees for as long as it
+/// lasts.
+struct RunWay {
+    /// The directories it passes through, or lists, outermost first.
+    traversed: Vec<PathBuf>,
+    /// Those of `traversed` it lists.
+    listable: std::collections::BTreeSet<PathBuf>,
+    /// The links it resolves.
+    links: Vec<PathBuf>,
+}
+
+impl RunWay {
+    /// The way `args`'s run takes, for `user_sid`. A directory the sandbox
+    /// setup lets every run pass through isn't on it; its capability goes
+    /// into `capabilities` instead.
+    fn of(
+        args: &HelperArgs,
+        user_sid: &str,
+        capabilities: &mut Vec<CapabilitySid>,
+    ) -> Result<Self, AppContainerError> {
+        // A granted file needs its directories stat-able as much as a
+        // granted directory does: a workspace folder granted entry by entry
+        // holds files whose parent isn't granted itself.
+        let granted: Vec<(PathBuf, bool)> = args
+            .readable_dirs
+            .iter()
+            .chain(&args.writable_dirs)
+            .chain(&args.best_effort_readable_dirs)
+            .filter_map(|path| {
+                let metadata = std::fs::symlink_metadata(path).ok()?;
+                if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                    return None;
+                }
+                Some((path.canonicalize().ok()?, metadata.is_dir()))
+            })
+            .collect();
+        let trees: HashSet<&Path> = granted
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(path, _)| path.as_path())
+            .collect();
+        // The directories outside every tree on the way to a granted path.
+        // Each collected one has every ancestor outside the trees collected
+        // too, so a climb stops at the first it meets, and a path whose
+        // parent is collected lies outside the trees unless it is one.
+        let mut ancestors = std::collections::BTreeSet::<PathBuf>::new();
+        let collect = |directory: &Path, ancestors: &mut std::collections::BTreeSet<PathBuf>| {
+            let fresh = directory
+                .ancestors()
+                .take_while(|ancestor| !ancestors.contains(*ancestor))
+                .count();
+            // Those at or below the outermost tree among them are inside it.
+            let outside_from = directory
+                .ancestors()
+                .take(fresh)
+                .enumerate()
+                .filter(|(_, ancestor)| trees.contains(ancestor))
+                .last()
+                .map_or(0, |(at, _)| at + 1);
+            for ancestor in directory.ancestors().take(fresh).skip(outside_from) {
+                ancestors.insert(ancestor.to_path_buf());
+            }
+        };
+        let outside_trees = |path: &Path, ancestors: &std::collections::BTreeSet<PathBuf>| {
+            !trees.contains(path)
+                && path
+                    .parent()
+                    .is_none_or(|parent| ancestors.contains(parent))
+        };
+        for (path, _) in &granted {
+            if let Some(parent) = path.parent() {
+                collect(parent, &mut ancestors);
+            }
+        }
+        // A directory inside a granted tree can list itself already.
+        let mut listable = std::collections::BTreeSet::new();
+        for path in &args.listable_dirs {
+            let Ok(metadata) = std::fs::symlink_metadata(path) else {
+                continue;
+            };
+            if is_link(&metadata) || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if let Some(parent) = path.parent() {
+                collect(parent, &mut ancestors);
+            }
+            if outside_trees(&path, &ancestors) {
+                listable.insert(path);
+            }
+        }
+        // A link inside a granted tree is the tree's to grant, and one that
+        // is gone gets nothing when the run comes to it. The link itself is
+        // never made canonical: that would follow it. Its parent is, once
+        // for all the links in it.
+        let mut parents: HashMap<&Path, Option<PathBuf>> = HashMap::new();
+        let mut links = std::collections::BTreeSet::new();
+        for link in &args.readable_links {
+            let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+                continue;
+            };
+            let parent = parents.entry(parent).or_insert_with(|| {
+                let parent = parent.canonicalize().ok()?;
+                collect(&parent, &mut ancestors);
+                ancestors.contains(&parent).then_some(parent)
+            });
+            if let Some(parent) = parent {
+                let link = parent.join(name);
+                if !trees.contains(link.as_path()) {
+                    links.insert(link);
+                }
+            }
+        }
+        let links: Vec<PathBuf> = links.into_iter().collect();
+        let mut traversed = Vec::new();
+        for path in ancestors {
+            if listable.contains(&path) {
+                continue;
+            }
+            let entry = grant_for(&path, Permission::Metadata, user_sid)?;
+            if entry.configured {
+                capabilities.push(capability_sid(&entry.capability_name)?);
+            } else if !packages_can_traverse(&path)? {
+                traversed.push(path);
+            }
+        }
+        // The listing is the run's own, whatever passing through the
+        // directory takes, and comes off with the run's other access.
+        traversed.extend(listable.iter().cloned());
+        Ok(Self {
+            traversed,
+            listable,
+            links,
+        })
     }
 }
 
@@ -1364,89 +1746,29 @@ impl Drop for PreparedAccess<'_> {
 }
 
 /// Works out what a run's AppContainer needs beyond its trees and sets it.
-/// `before_traversal` gets the directories outside those trees the run is
-/// about to let its identity pass through, before any is changed.
+/// `before_run_access` gets the directories outside those trees the run is
+/// about to let its identity pass through, and the links it is about to
+/// let it resolve, before any is changed.
 pub(super) fn prepare<'a>(
     args: &HelperArgs,
     invocation: &'a SidGuard,
-    before_traversal: impl FnOnce(&[PathBuf]) -> Result<(), AppContainerError>,
+    before_run_access: impl FnOnce(&[PathBuf], &[PathBuf]) -> Result<(), AppContainerError>,
 ) -> Result<PreparedAccess<'a>, AppContainerError> {
     let user_sid = current_user_sid()?;
-    let mut access = PreparedAccess {
-        capabilities: Vec::new(),
-        configured_tools: HashSet::new(),
-        temporary: Vec::new(),
-        invocation,
-    };
-    // A granted file needs its directories stat-able as much as a granted
-    // directory does: a workspace folder granted entry by entry holds
-    // files whose parent isn't granted itself.
-    let granted: Vec<(PathBuf, bool)> = args
-        .readable_dirs
-        .iter()
-        .chain(&args.writable_dirs)
-        .chain(&args.best_effort_readable_dirs)
-        .filter_map(|path| {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
-                return None;
-            }
-            Some((path.canonicalize().ok()?, metadata.is_dir()))
-        })
-        .collect();
-    let roots: Vec<&PathBuf> = granted
-        .iter()
-        .filter(|(_, is_dir)| *is_dir)
-        .map(|(path, _)| path)
-        .collect();
-    let outside_trees = |path: &Path| !roots.iter().any(|root| path.starts_with(root));
-    // A directory inside a granted tree can list itself already.
-    let listable: std::collections::BTreeSet<PathBuf> = args
-        .listable_dirs
-        .iter()
-        .filter_map(|path| {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            if is_link(&metadata) || !metadata.is_dir() {
-                return None;
-            }
-            path.canonicalize().ok()
-        })
-        .filter(|path| outside_trees(path))
-        .collect();
-    let mut ancestors = std::collections::BTreeSet::new();
-    for path in granted.iter().map(|(path, _)| path).chain(&listable) {
-        ancestors.extend(
-            path.ancestors()
-                .skip(1)
-                .filter(|ancestor| outside_trees(ancestor))
-                .map(Path::to_path_buf),
-        );
-    }
-    let mut traversed = Vec::new();
-    for path in ancestors {
-        if listable.contains(&path) {
-            continue;
-        }
-        let entry = grant_for(&path, Permission::Metadata, &user_sid)?;
-        if entry.configured {
-            access
-                .capabilities
-                .push(capability_sid(&entry.capability_name)?);
-        } else if !packages_can_traverse(&path)? {
-            traversed.push(path);
-        }
-    }
-    // The listing is the run's own, whatever passing through the
-    // directory takes, and comes off with the run's other access.
-    traversed.extend(listable.iter().cloned());
+    let mut access = PreparedAccess::new(invocation);
+    let way = RunWay::of(args, &user_sid, &mut access.capabilities)?;
     // A directory this user can't change stops the run before anything
     // is recorded or set, so the record names exactly what is then set.
-    if let Some(path) = traversed.iter().find(|path| !can_change_permissions(path)) {
+    if let Some(path) = way
+        .traversed
+        .iter()
+        .find(|path| !can_change_permissions(path))
+    {
         return Err(AppContainerError::SetupRequired { path: path.clone() });
     }
-    before_traversal(&traversed)?;
-    for path in traversed {
-        let access_mask = if listable.contains(&path) {
+    before_run_access(&way.traversed, &way.links)?;
+    for path in way.traversed {
+        let access_mask = if way.listable.contains(&path) {
             LIST_ACCESS
         } else {
             METADATA_ACCESS
@@ -1455,6 +1777,7 @@ pub(super) fn prepare<'a>(
             .map_err(|_| AppContainerError::SetupRequired { path: path.clone() })?;
         access.temporary.push(path);
     }
+    access.resolve_links(&way.links)?;
     let protected_paths: Vec<_> = args
         .secret_read_denied_paths
         .iter()
@@ -1527,7 +1850,11 @@ mod tests {
         // SAFETY: the descriptor is live and both out parameters are correctly typed.
         assert_ne!(
             unsafe {
-                GetSecurityDescriptorControl(old_descriptor.0, &mut old_control, &mut revision)
+                GetSecurityDescriptorControl(
+                    old_descriptor.as_raw(),
+                    &mut old_control,
+                    &mut revision,
+                )
             },
             0
         );
@@ -1546,13 +1873,397 @@ mod tests {
         // SAFETY: the descriptor is live and both out parameters are correctly typed.
         assert_ne!(
             unsafe {
-                GetSecurityDescriptorControl(new_descriptor.0, &mut new_control, &mut revision)
+                GetSecurityDescriptorControl(
+                    new_descriptor.as_raw(),
+                    &mut new_control,
+                    &mut revision,
+                )
             },
             0
         );
         assert_eq!(
             old_control & SE_DACL_PROTECTED,
             new_control & SE_DACL_PROTECTED
+        );
+    }
+
+    /// A store entry's dependency link `entry\node_modules\@scope\dependency`
+    /// below `root`, and the folder beside the entry it leads to.
+    fn store_link(root: &Path) -> (PathBuf, PathBuf) {
+        let target = root.join("dependency");
+        let scope = root.join("entry").join("node_modules").join("@scope");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(target.join("index.js"), "module.exports = 1;").unwrap();
+        let link = scope.join("dependency");
+        super::super::tests::make_junction(&link, &target);
+        (link, target)
+    }
+
+    /// Makes `link` a junction to `target`, the directory `target` names,
+    /// without starting a process, for tests that need thousands.
+    fn junction(link: &Path, target: &Path) {
+        std::fs::create_dir(link).unwrap();
+        let mut substitute: Vec<u16> = target
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        substitute[1] = b'?' as u16;
+        let mut data = Vec::with_capacity(20 + substitute.len() * 2);
+        data.extend_from_slice(&0xa000_0003u32.to_le_bytes());
+        data.extend_from_slice(&((8 + (substitute.len() + 2) * 2) as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        for value in [
+            0,
+            (substitute.len() * 2) as u16,
+            ((substitute.len() + 1) * 2) as u16,
+            0,
+        ] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for unit in substitute {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        let wide = to_wide_with_nul(link.as_os_str());
+        // SAFETY: the path is terminated and no handle is inherited.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE, "{}", link.display());
+        let handle = HandleGuard(raw);
+        let mut returned = 0;
+        // SAFETY: the reparse buffer and the output count live through the call.
+        let set = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                handle.as_raw(),
+                0x000900a4,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(set, 0, "{}", link.display());
+    }
+
+    #[test]
+    #[ignore = "times the helper on a runner of its own; release verification runs it"]
+    fn a_run_finds_its_way_to_thousands_of_links_in_one_folder_in_time_linear_in_their_number() {
+        let root = tempfile::tempdir().unwrap();
+        let (first, target) = store_link(root.path());
+        let folder = first.parent().unwrap().to_path_buf();
+        let mut links = vec![first];
+        for index in 1..10_000 {
+            let link = folder.join(format!("dependency-{index:05}"));
+            junction(&link, &target);
+            links.push(link);
+        }
+        let mut args = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version",
+                &crate::helper_protocol::PROTOCOL_VERSION.to_string(),
+                "--appcontainer-name",
+                "LpmRunWayManyTest",
+                "--stdio-stdin",
+                "null",
+                "--stdio-stdout",
+                "null",
+                "--stdio-stderr",
+                "null",
+                "--",
+                "cmd.exe",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        args.readable_links = links;
+        let user = current_user_sid().unwrap();
+
+        let started = std::time::Instant::now();
+        let way = RunWay::of(&args, &user, &mut Vec::new()).unwrap();
+        let elapsed = started.elapsed();
+
+        eprintln!("10,000 links in one folder: the run's way found in {elapsed:?}");
+        assert_eq!(way.links.len(), 10_000);
+        // Tens of milliseconds when the folder is looked at once; seconds
+        // when each link climbs the folder's ancestors again.
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "finding the way to 10,000 links in one folder took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_records_the_links_it_will_resolve_before_it_grants_any() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let mut args = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version",
+                &crate::helper_protocol::PROTOCOL_VERSION.to_string(),
+                "--appcontainer-name",
+                "LpmRunLinkOrderTest",
+                "--stdio-stdin",
+                "null",
+                "--stdio-stdout",
+                "null",
+                "--stdio-stderr",
+                "null",
+                "--",
+                "cmd.exe",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        args.readable_links = vec![link.clone()];
+        let sid = derive_appcontainer_sid("LpmRunLinkOrderTest").unwrap();
+        let mut recorded = None;
+
+        let prepared = prepare(&args, &sid, |_, links| {
+            recorded = Some((links.to_vec(), link_grants(&link, sid.0, LINK_ACCESS)));
+            Err(AppContainerError::Setup {
+                reason: "the record can't be written".into(),
+            })
+        });
+
+        if let (Err(AppContainerError::SetupRequired { path }), None) = (&prepared, &recorded) {
+            eprintln!(
+                "skipping: without the sandbox setup this account can't pass through {}",
+                path.display()
+            );
+            return;
+        }
+        assert!(
+            matches!(prepared, Err(AppContainerError::Setup { .. })),
+            "a run that can't record its access sets none"
+        );
+        let canonical = link
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join("dependency");
+        assert_eq!(
+            recorded,
+            Some((vec![canonical], false)),
+            "the link is named before it is granted"
+        );
+        assert!(!link_grants(&link, sid.0, LINK_ACCESS));
+    }
+
+    #[test]
+    fn a_run_leaves_a_link_s_dacl_as_stored_when_its_folder_hands_down_the_same_entries() {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        keep_from_before_auto_inheritance(&[link.parent().unwrap(), &link]);
+        let before = stored_dacl(&link);
+        let sid = derive_appcontainer_sid("LpmRunKeptLinkTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+
+        access.resolve_links(std::slice::from_ref(&link)).unwrap();
+        let resolvable = stored_dacl(&link);
+        access.release();
+
+        assert_eq!(stored_dacl(&link), before, "while resolvable: {resolvable}");
+    }
+
+    #[test]
+    fn a_run_leaves_a_directory_it_passes_through_or_lists_as_stored_when_its_parent_hands_down_the_same_entries()
+     {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let sid = derive_appcontainer_sid("LpmRunKeptDirectoryTest").unwrap();
+        for access in [METADATA_ACCESS, LIST_ACCESS] {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("passed");
+            std::fs::create_dir(&directory).unwrap();
+            keep_from_before_auto_inheritance(&[root.path(), &directory]);
+            let before = stored_dacl(&directory);
+
+            update_ace(&directory, sid.0, Some((access, 0))).unwrap();
+            let open = stored_dacl(&directory);
+            update_ace(&directory, sid.0, None).unwrap();
+
+            assert_eq!(
+                stored_dacl(&directory),
+                before,
+                "access {access:#x}, while open: {open}"
+            );
+        }
+    }
+
+    #[test]
+    fn denying_a_secret_and_taking_the_denial_back_leaves_its_dacl_as_stored_when_its_folder_hands_down_the_same_entries()
+     {
+        use super::super::tests::{keep_from_before_auto_inheritance, stored_dacl};
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join(".env");
+        std::fs::write(&secret, "TOKEN=1").unwrap();
+        keep_from_before_auto_inheritance(&[root.path(), &secret]);
+        let before = stored_dacl(&secret);
+        let sid = derive_appcontainer_sid("LpmRunKeptSecretTest").unwrap();
+
+        deny_appcontainer_read(&secret, sid.0).unwrap();
+        let denied = stored_dacl(&secret);
+        remove_appcontainer_read_deny(&secret, sid.0).unwrap();
+
+        assert_eq!(stored_dacl(&secret), before, "while denied: {denied}");
+    }
+
+    #[test]
+    fn a_listed_link_is_resolvable_for_the_run_and_what_it_leads_to_gets_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, target) = store_link(root.path());
+        let target_before = (aces(&target), aces(&target.join("index.js")));
+        let sid = derive_appcontainer_sid("LpmRunLinkTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+
+        access.resolve_links(std::slice::from_ref(&link)).unwrap();
+
+        assert!(
+            link_grants(&link, sid.0, LINK_ACCESS),
+            "Node stats a link and reads where it leads before it reads through it"
+        );
+        assert_eq!(
+            (aces(&target), aces(&target.join("index.js"))),
+            target_before,
+            "the grant stops at the link"
+        );
+    }
+
+    #[test]
+    fn a_run_passes_over_a_listed_link_that_is_gone_or_no_longer_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let (first, target) = store_link(root.path());
+        let second = first.with_file_name("second");
+        super::super::tests::make_junction(&second, &target);
+        let plain = first.with_file_name("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let plain_before = aces(&plain);
+        let gone = first.with_file_name("gone");
+        let sid = derive_appcontainer_sid("LpmRunNoLinkTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+
+        let resolved = access.resolve_links(&[first.clone(), gone, plain.clone(), second.clone()]);
+
+        assert!(resolved.is_ok(), "{resolved:?}");
+        assert!(
+            link_grants(&first, sid.0, LINK_ACCESS) && link_grants(&second, sid.0, LINK_ACCESS)
+        );
+        assert_eq!(aces(&plain), plain_before, "what isn't a link gets nothing");
+        assert_eq!(access.release(), (Vec::new(), vec![second, first]));
+    }
+
+    #[test]
+    fn a_run_that_ends_counts_a_link_that_is_gone_as_taken_back() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let sid = derive_appcontainer_sid("LpmRunLinkGoneTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+        resolve_link(&link, sid.0).unwrap();
+        access.links.push(link.clone());
+        std::fs::remove_dir(&link).unwrap();
+
+        let (_, released) = access.release();
+
+        assert_eq!(
+            released,
+            [link],
+            "a link that is gone holds nothing of the run, so its record can go"
+        );
+    }
+
+    #[test]
+    fn a_run_that_ends_takes_its_access_off_the_links_it_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, _) = store_link(root.path());
+        let sid = derive_appcontainer_sid("LpmRunLinkEndTest").unwrap();
+        let mut access = PreparedAccess::new(&sid);
+        resolve_link(&link, sid.0).unwrap();
+        access.links.push(link.clone());
+        assert!(link_grants(&link, sid.0, LINK_ACCESS));
+
+        let (_, released) = access.release();
+
+        assert!(
+            !link_grants(&link, sid.0, LINK_ACCESS),
+            "the run's access to the link comes off when it ends"
+        );
+        assert_eq!(released, [link]);
+    }
+
+    #[test]
+    fn a_run_passes_through_the_directories_above_a_listed_link_that_no_tree_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, target) = store_link(root.path());
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(tree.join("node_modules")).unwrap();
+        let inside = tree.join("node_modules").join("dependency");
+        super::super::tests::make_junction(&inside, &target);
+        let mut args = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version",
+                &crate::helper_protocol::PROTOCOL_VERSION.to_string(),
+                "--appcontainer-name",
+                "LpmRunWayTest",
+                "--stdio-stdin",
+                "null",
+                "--stdio-stdout",
+                "null",
+                "--stdio-stderr",
+                "null",
+                "--readable-dir",
+                tree.to_str().unwrap(),
+                "--",
+                "cmd.exe",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        args.readable_links = vec![
+            link.clone(),
+            inside,
+            root.path().join("gone").join("dependency"),
+        ];
+
+        let way = RunWay::of(&args, &current_user_sid().unwrap(), &mut Vec::new()).unwrap();
+
+        let scope = link.parent().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            way.links,
+            [scope.join("dependency")],
+            "a link inside a tree is the tree's to grant, and one whose folder is gone needs nothing"
+        );
+        let node_modules = scope.parent().unwrap();
+        for directory in [&scope, node_modules, node_modules.parent().unwrap()] {
+            assert!(
+                way.traversed.iter().any(|traversed| traversed == directory),
+                "{} is on the way to the link: {:?}",
+                directory.display(),
+                way.traversed
+            );
+        }
+        assert!(
+            !way.traversed
+                .contains(&tree.canonicalize().unwrap().join("node_modules")),
+            "{:?}",
+            way.traversed
         );
     }
 
@@ -1930,7 +2641,9 @@ mod tests {
     /// DACL's protected and auto-inherited flags.
     #[test]
     fn a_removal_leaves_a_hard_linked_file_it_never_granted_untouched() {
-        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+        };
 
         let temporary = tempfile::tempdir().unwrap();
         let tool = temporary.path().join("tool");
@@ -2066,6 +2779,156 @@ mod tests {
         let error = walk::children(&root_target, &entry.path, sid.raw(), Some((TOOL_ACCESS, 0)))
             .unwrap_err();
         assert!(error.to_string().contains("multiple hard links"), "{error}");
+    }
+
+    #[test]
+    fn a_tool_walk_lets_a_link_inside_be_resolved_without_reaching_what_it_leads_to() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tool");
+        let outside = temporary.path().join("outside");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let module = outside.join("index.js");
+        std::fs::write(&module, "module.exports = 1;").unwrap();
+        let link = root.join("node_modules").join("inner");
+        super::super::tests::make_junction(&link, &outside);
+        let outside_before = (aces(&outside), aces(&module));
+        let entry = grant_for(
+            &root,
+            Permission::ToolReadExecute,
+            &current_user_sid().unwrap(),
+        )
+        .unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, target) = pin_grant(&entry).unwrap();
+
+        walk::children(
+            &target,
+            &entry.path,
+            sid.raw(),
+            Some((TOOL_ACCESS, entry.permission.inheritance())),
+        )
+        .unwrap();
+
+        assert!(
+            link_grants(&link, sid.raw(), LINK_ACCESS),
+            "Node stats a link and reads where it leads before it reads through it"
+        );
+        assert_eq!(
+            (aces(&outside), aces(&module)),
+            outside_before,
+            "the walk stops at the link"
+        );
+        // A removal saves what it replaces, as `--remove` does, to put it
+        // back if a later step fails.
+        let mut journal = Vec::new();
+        walk::children_saving(&target, &entry.path, sid.raw(), None, Some(&mut journal)).unwrap();
+        assert!(
+            !link_grants(&link, sid.raw(), LINK_ACCESS),
+            "removing the tool's access takes it off the link too"
+        );
+        restore_saved(journal).unwrap();
+        assert!(
+            link_grants(&link, sid.raw(), LINK_ACCESS),
+            "undoing the removal puts the link's entry back"
+        );
+    }
+
+    /// Makes the link `path` itself one the test process can read but not
+    /// change while it runs `without_privileges`, as
+    /// `lock_directory_for_test` does a directory.
+    fn lock_link_for_test(path: &Path) {
+        let user = current_user_sid().unwrap();
+        let icacls = |args: &[&str]| {
+            let output = std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(args)
+                .arg("/L")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        icacls(&["/inheritance:d"]);
+        icacls(&[
+            "/remove:g",
+            "*S-1-5-32-544",
+            "*S-1-5-18",
+            &format!("*{user}"),
+        ]);
+        icacls(&["/grant", &format!("*{user}:(RX)"), "*S-1-3-4:(RX)"]);
+    }
+
+    #[test]
+    fn a_tool_walk_that_cannot_change_a_link_inside_says_so() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tool");
+        let outside = temporary.path().join("outside");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = root.join("node_modules").join("inner");
+        super::super::tests::make_junction(&link, &outside);
+        let entry = grant_for(
+            &root,
+            Permission::ToolReadExecute,
+            &current_user_sid().unwrap(),
+        )
+        .unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, target) = pin_grant(&entry).unwrap();
+        walk::children(
+            &target,
+            &entry.path,
+            sid.raw(),
+            Some((TOOL_ACCESS, entry.permission.inheritance())),
+        )
+        .unwrap();
+        lock_link_for_test(&link);
+
+        let removed = without_privileges(|| walk::children(&target, &entry.path, sid.raw(), None));
+
+        assert!(
+            matches!(removed, Err(AppContainerError::WriteDacl { .. })),
+            "a removal that leaves the tool's entry on a link mustn't report success: {removed:?}"
+        );
+        assert!(link_grants(&link, sid.raw(), LINK_ACCESS));
+    }
+
+    #[test]
+    fn a_tool_approved_before_its_links_could_be_resolved_needs_applying_again() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tool");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        let link = root.join("node_modules").join("inner");
+        super::super::tests::make_junction(&link, &root.join("real"));
+        let user = current_user_sid().unwrap();
+        let entry = grant_for(&root, Permission::ToolReadExecute, &user).unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, target) = pin_grant(&entry).unwrap();
+        let tool_grant = Some((TOOL_ACCESS, entry.permission.inheritance()));
+        walk::children(&target, &entry.path, sid.raw(), tool_grant).unwrap();
+        update_pinned_ace(&target.handle, &entry.path, sid.raw(), tool_grant).unwrap();
+        let tool = || {
+            preview_paths(&[], std::slice::from_ref(&root), Some(&user))
+                .unwrap()
+                .grants
+                .into_iter()
+                .find(|grant| grant.permission == Permission::ToolReadExecute)
+                .unwrap()
+        };
+        let applied = tool();
+        // An earlier release's approval skipped every link.
+        // SAFETY: both SIDs are valid for the comparison.
+        remove_allowed_link_aces_where(&link, |ace| unsafe { EqualSid(ace, sid.raw()) != 0 })
+            .unwrap();
+
+        let earlier = tool();
+
+        assert!(applied.configured && !applied.links_need_apply);
+        assert!(
+            !earlier.configured && earlier.links_need_apply,
+            "a link inside can't be resolved until the tool is applied again"
+        );
     }
 
     #[test]

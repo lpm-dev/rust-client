@@ -76,11 +76,12 @@ fn sandbox_setup_preview_identifies_the_user_and_exact_grants_without_applying_t
         assert_eq!(grant["permission"], "metadata");
         assert!(grant["path"].is_string());
         assert!(grant["configured"].is_boolean());
+        assert_eq!(grant["links_need_apply"], false, "{grant}");
     }
     assert_eq!(value["apply_args"][0], "doctor");
     insta::assert_json_snapshot!(serde_json::json!({
         "success": value["success"], "supported": value["supported"],
-        "operation": value["operation"], "grant_fields": ["path", "permission", "configured"],
+        "operation": value["operation"], "grant_fields": ["path", "permission", "configured", "links_need_apply"],
         "has_apply_args": value["apply_args"].is_array(),
     }), @r#"
     {
@@ -90,7 +91,8 @@ fn sandbox_setup_preview_identifies_the_user_and_exact_grants_without_applying_t
       "grant_fields": [
         "path",
         "permission",
-        "configured"
+        "configured",
+        "links_need_apply"
       ],
       "has_apply_args": true
     }

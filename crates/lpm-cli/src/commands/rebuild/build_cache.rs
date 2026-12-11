@@ -2587,6 +2587,7 @@ mod tests {
         let member = lpm_sandbox::WorkspaceReadDir {
             dir: temp.path().join("packages/helper"),
             excluded: Vec::new(),
+            names_checked_below: temp.path().join("packages/helper"),
         };
 
         assert!(esbuild_key(&invocation, &package, &project, vec![member]).is_none());

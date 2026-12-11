@@ -10191,7 +10191,7 @@ async fn install_missing_root_optional_dependency_replays_frozen_and_offline() {
 }
 
 #[test]
-fn install_skips_missing_optional_file_and_link_roots() {
+fn install_skips_a_missing_optional_file_root_and_links_a_missing_optional_link_root() {
     let project = TempProject::empty(
         r#"{
             "name": "missing-optional-local-roots",
@@ -10210,12 +10210,20 @@ fn install_skips_missing_optional_file_and_link_roots() {
 
     assert!(
         output.status.success(),
-        "missing optional file/link roots must be skipped\nstdout: {}\nstderr: {}",
+        "missing optional file/link roots must not fail the install\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
     assert!(!project.path().join("node_modules/missing-file").exists());
-    assert!(!project.path().join("node_modules/missing-link").exists());
+    // A `link:` folder is linked before it exists, as pnpm links it.
+    #[cfg(unix)]
+    assert!(
+        project
+            .path()
+            .join("node_modules/missing-link")
+            .symlink_metadata()
+            .is_ok()
+    );
 }
 
 #[tokio::test]

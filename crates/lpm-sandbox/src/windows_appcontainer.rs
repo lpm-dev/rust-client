@@ -301,7 +301,7 @@ struct StartedRun {
     job_name: String,
     job: ScriptJob,
     /// Held until the run is over, then removed.
-    _workspace_lists: WorkspaceReadLists,
+    _path_lists: PathLists,
 }
 
 /// Runs by their helper's PID. An entry holds the helper's process open,
@@ -655,9 +655,11 @@ impl AppContainerSandbox {
                 })?;
                 helper_cmd.arg("--grant-record").arg(&record);
                 helper_cmd.arg("--job").arg(&job_name);
-                let workspace_lists = WorkspaceReadLists::write(
+                let path_lists = PathLists::write(
                     &records,
+                    &self.spec,
                     &crate::workspace_reads::workspace_reads(&self.spec),
+                    &secret_read_denied_paths,
                     &mut helper_cmd,
                 )?;
                 Some(StartedRun {
@@ -666,14 +668,19 @@ impl AppContainerSandbox {
                     record,
                     job_name,
                     job,
-                    _workspace_lists: workspace_lists,
+                    _path_lists: path_lists,
                 })
             }
+            // Without the LPM home there is no store either, so a script
+            // has no dependency to read.
             None => {
-                if !self.spec.workspace_read_dirs.is_empty() {
+                if !self.spec.workspace_read_dirs.is_empty()
+                    || !self.spec.dependency_read_dirs.is_empty()
+                    || !self.spec.dependency_links.is_empty()
+                {
                     tracing::warn!(
-                        "the LPM home can't be found, so the sandbox can't pass the workspace \
-                         folders a lifecycle script reads; it reads none of them"
+                        "the LPM home can't be found, so the sandbox can't pass the dependencies \
+                         and workspace folders a lifecycle script reads; it reads none of them"
                     );
                 }
                 None
@@ -718,8 +725,12 @@ impl AppContainerSandbox {
         for dir in writable_allow_set(&self.spec) {
             helper_cmd.arg("--writable-dir").arg(dir);
         }
-        for path in secret_read_denied_paths {
-            helper_cmd.arg("--secret-read-deny").arg(path);
+        // Without the records there is nowhere to write a list no script
+        // can change, and a denial is never left out.
+        if started.is_none() {
+            for path in secret_read_denied_paths {
+                helper_cmd.arg("--secret-read-deny").arg(path);
+            }
         }
 
         if let Some(dir) = &cmd.current_dir {
@@ -897,56 +908,77 @@ fn stdio_for_argv(s: SandboxStdio) -> StdioMode {
 ///
 /// The writable directories in the project ([`writable_allow_set`]) are
 /// granted after these; DACLs are additive, so an overlap keeps write
-/// access.
+/// access. The dependency directories go to the helper in a file
+/// ([`PathLists`]), as there can be more than a command line holds.
 pub(crate) fn readable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(2);
     out.extend(crate::project_reads::allowed_project_reads(spec));
-    out.extend(spec.dependency_read_dirs.iter().cloned());
     let nvm = spec.home_dir.join(".nvm").join("versions");
     out.push(nvm);
     out
 }
 
-/// The files that pass a run's workspace reads to its helper
-/// ([`crate::workspace_reads`]): the paths it grants, which can be more
-/// than a command line holds, and the directories granted entry by entry,
-/// which it lets the script list. They are written in the directory of the
-/// identity records, which no sandboxed child can write: a child that could
-/// change a file before the helper, which runs with the user's token, reads
-/// it would grant itself whatever it named there. The helper removes them
-/// once read; these remove them when the run is over or never starts.
+/// The files that pass a run's dependency and workspace reads to its
+/// helper ([`crate::workspace_reads`]): the paths it grants, which can be
+/// more than a command line holds, the directories granted entry by entry,
+/// which it lets the script list, the links it lets the script resolve, and
+/// the project's secrets it denies the script reading. They hold paths and
+/// never a secret's contents. They are written in the directory of the
+/// identity records, which no
+/// sandboxed child can write: a child that could change a file before the
+/// helper, which runs with the user's token, reads it would grant itself
+/// whatever it named there. The helper removes them once read; these remove
+/// them when the run is over or never starts.
 #[derive(Default)]
-struct WorkspaceReadLists {
+struct PathLists {
     files: Vec<PathBuf>,
 }
 
-impl WorkspaceReadLists {
-    /// Writes the files for `reads` in `records` and names them on
-    /// `helper`, the helper's command.
+impl PathLists {
+    /// Writes the files for `spec`'s dependency reads and links, its
+    /// workspace reads `reads` and the project's `secrets` in `records`,
+    /// and names them on `helper`, the helper's command.
     fn write(
         records: &Path,
+        spec: &SandboxSpec,
         reads: &crate::workspace_reads::WorkspaceReads,
+        secrets: &[PathBuf],
         helper: &mut Command,
     ) -> Result<Self, SandboxError> {
+        let readable: Vec<&Path> = spec
+            .dependency_read_dirs
+            .iter()
+            .chain(&reads.readable)
+            .map(PathBuf::as_path)
+            .collect();
+        let listable: Vec<&Path> = reads
+            .split_dirs
+            .iter()
+            .map(|split| split.path.as_path())
+            .collect();
+        let links: Vec<&Path> = spec.dependency_links.iter().map(PathBuf::as_path).collect();
+        let denied: Vec<&Path> = secrets.iter().map(PathBuf::as_path).collect();
         let mut lists = Self::default();
-        if reads.readable.is_empty() && reads.split_dirs.is_empty() {
+        if readable.is_empty() && listable.is_empty() && links.is_empty() && denied.is_empty() {
             return Ok(lists);
         }
         std::fs::create_dir_all(records).map_err(|error| SandboxError::InvalidSpec {
             reason: format!(
-                "cannot make {} for the workspace read lists: {error}",
+                "cannot make {} for the read lists: {error}",
                 records.display()
             ),
         })?;
         static SWEPT: std::sync::Once = std::sync::Once::new();
         sweep_stale_path_lists_once(&SWEPT, records);
-        if !reads.readable.is_empty() {
-            let paths = reads.readable.iter().map(PathBuf::as_path);
-            lists.add(records, "--readable-dirs-file", paths, helper)?;
-        }
-        if !reads.split_dirs.is_empty() {
-            let paths = reads.split_dirs.iter().map(|split| split.path.as_path());
-            lists.add(records, "--listable-dirs-file", paths, helper)?;
+        for (flag, paths) in [
+            ("--readable-dirs-file", readable),
+            ("--listable-dirs-file", listable),
+            ("--readable-links-file", links),
+            ("--secret-read-deny-file", denied),
+        ] {
+            if !paths.is_empty() {
+                lists.add(records, flag, paths.into_iter(), helper)?;
+            }
         }
         Ok(lists)
     }
@@ -955,7 +987,7 @@ impl WorkspaceReadLists {
         &mut self,
         directory: &Path,
         flag: &str,
-        paths: impl Iterator<Item = &'a Path>,
+        paths: impl Iterator<Item = &'a Path> + Clone,
         helper: &mut Command,
     ) -> Result<(), SandboxError> {
         let file = write_path_list(directory, paths)?;
@@ -965,7 +997,7 @@ impl WorkspaceReadLists {
     }
 }
 
-impl Drop for WorkspaceReadLists {
+impl Drop for PathLists {
     fn drop(&mut self) {
         for file in &self.files {
             let _ = std::fs::remove_file(file);
@@ -973,30 +1005,39 @@ impl Drop for WorkspaceReadLists {
     }
 }
 
-/// Writes `paths`, one per line, to a new file in `directory` whose name no
-/// other process can guess, and returns the file. A path the helper
-/// couldn't read back as one line of text, one that isn't valid Unicode or
-/// holds a control character such as a line break, is left out, so it
-/// isn't granted.
+/// Writes `paths` to a new file in `directory` whose name no other process
+/// can guess, and returns the file. Each path is its UTF-16 units,
+/// little-endian, ended by a NUL, which no Windows path holds, so every
+/// name Windows allows reads back as it was, valid Unicode or not. A path
+/// holding a NUL names no file, and would read back as two: it is left out,
+/// so it isn't granted.
 fn write_path_list<'a>(
     directory: &Path,
-    paths: impl Iterator<Item = &'a Path>,
+    paths: impl Iterator<Item = &'a Path> + Clone,
 ) -> Result<PathBuf, SandboxError> {
     use std::hash::{BuildHasher as _, Hasher as _};
     use std::io::Write as _;
-    let mut text = String::new();
+    use std::os::windows::ffi::OsStrExt as _;
+    // A path has no more UTF-16 units than bytes in its OS string.
+    let capacity = paths
+        .clone()
+        .map(|path| (path.as_os_str().len() + 1) * 2)
+        .sum();
+    let mut list = Vec::with_capacity(capacity);
+    let mut units = Vec::new();
     for path in paths {
-        if let Some(path) = path
-            .to_str()
-            .filter(|path| !path.chars().any(char::is_control))
-        {
-            text.push_str(path);
-            text.push('\n');
+        units.clear();
+        units.extend(path.as_os_str().encode_wide());
+        if units.contains(&0) {
+            continue;
+        }
+        for unit in units.iter().chain([&0]) {
+            list.extend_from_slice(&unit.to_le_bytes());
         }
     }
     let unable = |error: std::io::Error| SandboxError::InvalidSpec {
         reason: format!(
-            "cannot write a workspace read list in {}: {error}",
+            "cannot write a read list in {}: {error}",
             directory.display()
         ),
     };
@@ -1014,7 +1055,7 @@ fn write_path_list<'a>(
             .open(&file)
         {
             Ok(mut handle) => {
-                if let Err(error) = handle.write_all(text.as_bytes()) {
+                if let Err(error) = handle.write_all(&list) {
                     drop(handle);
                     let _ = std::fs::remove_file(&file);
                     return Err(unable(error));
@@ -1027,10 +1068,13 @@ fn write_path_list<'a>(
     }
 }
 
-const PATH_LIST_PREFIX: &str = "workspace-paths-";
+const PATH_LIST_PREFIX: &str = "run-paths-";
+/// What the files of paths were named when they held only workspace paths,
+/// which a sweep still takes.
+const EARLIER_PATH_LIST_PREFIX: &str = "workspace-paths-";
 const PATH_LIST_SUFFIX: &str = ".txt";
 
-/// How old a file of workspace paths is before a later run takes it for one
+/// How old a file of a run's paths is before a later run takes it for one
 /// no helper will read, whatever wrote it. A helper reads its files as it
 /// starts.
 const STALE_PATH_LIST_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -1041,7 +1085,7 @@ fn sweep_stale_path_lists_once(swept: &std::sync::Once, records: &Path) {
     swept.call_once(|| sweep_stale_path_lists(records));
 }
 
-/// Removes the files of workspace paths in `records` that runs left behind,
+/// Removes the files of paths in `records` that runs left behind,
 /// as a parent killed between writing them and its helper reading them
 /// does. Nothing else in the directory is touched.
 fn sweep_stale_path_lists(records: &Path) {
@@ -1065,7 +1109,7 @@ fn sweep_stale_path_lists(records: &Path) {
 }
 
 /// Which of `files`, names in the records directory with when each was
-/// written, are files of workspace paths no helper will read: those
+/// written, are files of paths no helper will read: those
 /// written by a process other than this one, `own`, that `is_running` says
 /// no longer runs, and those [`STALE_PATH_LIST_AGE`] old. This process's
 /// own may be waiting for a helper that is still starting.
@@ -1090,11 +1134,12 @@ fn stale_path_lists(
         .collect()
 }
 
-/// The process that wrote the file of workspace paths named `name`, or
-/// `None` for a name [`write_path_list`] doesn't give.
+/// The process that wrote the file of paths named `name`, or `None` for a
+/// name [`write_path_list`] doesn't give, nor gave before.
 fn path_list_writer(name: &str) -> Option<u32> {
     let (writer, unguessed) = name
-        .strip_prefix(PATH_LIST_PREFIX)?
+        .strip_prefix(PATH_LIST_PREFIX)
+        .or_else(|| name.strip_prefix(EARLIER_PATH_LIST_PREFIX))?
         .strip_suffix(PATH_LIST_SUFFIX)?
         .split_once('-')?;
     let named = !writer.is_empty()
@@ -1768,6 +1813,7 @@ mod tests {
             read_project_full: false,
             secret_read_allow: Vec::new(),
             dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
             workspace_read_dirs: Vec::new(),
             extra_write_dirs: Vec::new(),
         }
@@ -1923,7 +1969,7 @@ mod tests {
                 record: record_path,
                 job_name,
                 job,
-                _workspace_lists: WorkspaceReadLists::default(),
+                _path_lists: PathLists::default(),
             },
         )
         .expect("keep the run");
@@ -1969,7 +2015,7 @@ mod tests {
             record: record.clone(),
             job: ScriptJob::create(Some(&job_name)).expect("make the run's Job"),
             job_name,
-            _workspace_lists: WorkspaceReadLists::default(),
+            _path_lists: PathLists::default(),
         };
         let stopped_at_the_record = started(run_job_name());
         let ran_a_script = started(run_job_name());
@@ -2414,7 +2460,7 @@ mod tests {
                 record: folder.path().join("grants.json"),
                 job: ScriptJob::create(Some(&job_name)).expect("make the run's Job"),
                 job_name: job_name.clone(),
-                _workspace_lists: WorkspaceReadLists::default(),
+                _path_lists: PathLists::default(),
             },
         )
         .expect("keep the run");
@@ -2446,6 +2492,7 @@ mod tests {
         spec.workspace_read_dirs = vec![crate::WorkspaceReadDir {
             dir: member.to_path_buf(),
             excluded: Vec::new(),
+            names_checked_below: member.to_path_buf(),
         }];
         spec
     }
@@ -2457,28 +2504,40 @@ mod tests {
         args.next().map(PathBuf::from)
     }
 
+    /// The paths in the file of paths `file` ([`write_path_list`]).
+    fn read_list(file: &Path) -> Vec<PathBuf> {
+        use std::os::windows::ffi::OsStringExt as _;
+        let bytes = std::fs::read(file).unwrap();
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        units
+            .split(|unit| *unit == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(OsString::from_wide(path)))
+            .collect()
+    }
+
     #[test]
     fn the_workspace_read_lists_name_a_folders_entries_and_split_directories_in_the_records() {
         let member = tempfile::tempdir().unwrap();
         let records = tempfile::tempdir().unwrap();
         std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
         std::fs::write(member.path().join(".env"), "SECRET=1").unwrap();
-        let reads = crate::workspace_reads::workspace_reads(&workspace_spec(member.path()));
+        let spec = workspace_spec(member.path());
+        let reads = crate::workspace_reads::workspace_reads(&spec);
         let mut helper = Command::new("helper.exe");
 
-        let lists = WorkspaceReadLists::write(records.path(), &reads, &mut helper).unwrap();
+        let lists = PathLists::write(records.path(), &spec, &reads, &[], &mut helper).unwrap();
 
         let member = member.path().canonicalize().unwrap();
         let readable = flag_value(&helper, "--readable-dirs-file").unwrap();
         let listable = flag_value(&helper, "--listable-dirs-file").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&readable).unwrap(),
-            format!("{}\n", member.join("index.js").display())
-        );
-        assert_eq!(
-            std::fs::read_to_string(&listable).unwrap(),
-            format!("{}\n", member.display())
-        );
+        assert_eq!(read_list(&readable), [member.join("index.js")]);
+        assert_eq!(read_list(&listable), [member]);
         for file in [&readable, &listable] {
             assert_eq!(file.parent(), Some(records.path()), "{}", file.display());
         }
@@ -2486,6 +2545,51 @@ mod tests {
         assert!(
             !readable.exists() && !listable.exists(),
             "a finished run's lists go"
+        );
+    }
+
+    #[test]
+    fn every_path_a_run_passes_in_a_file_reaches_the_helper_as_it_was() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let records = tempfile::tempdir().unwrap();
+        let lone_surrogate: Vec<u16> = r"C:\ws\half-"
+            .encode_utf16()
+            .chain([0xD800])
+            .chain(".js".encode_utf16())
+            .collect();
+        let paths = [
+            PathBuf::from(r"C:\ws\plain.js"),
+            PathBuf::from("C:\\ws\\next\u{85}line.js"),
+            PathBuf::from(OsString::from_wide(&lone_surrogate)),
+            PathBuf::from("C:\\ws\\tab\tname.js"),
+        ];
+
+        let list = write_path_list(records.path(), paths.iter().map(PathBuf::as_path)).unwrap();
+        let parsed = crate::helper_protocol::parse_argv(
+            [
+                "--protocol-version".into(),
+                PROTOCOL_VERSION.to_string().into(),
+                "--appcontainer-name".into(),
+                "LpmPathListTest".into(),
+                "--stdio-stdin".into(),
+                "null".into(),
+                "--stdio-stdout".into(),
+                "null".into(),
+                "--stdio-stderr".into(),
+                "null".into(),
+                "--readable-dirs-file".into(),
+                list.into_os_string(),
+                "--".into(),
+                "cmd.exe".into(),
+            ]
+            .into_iter()
+            .map(|argument: OsString| argument),
+        )
+        .unwrap();
+
+        assert_eq!(
+            parsed.readable_dirs, paths,
+            "a legal Windows name that isn't valid Unicode, or holds a control character, is still granted"
         );
     }
 
@@ -2501,29 +2605,31 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_path_with_a_control_character_is_left_out_of_its_list() {
+    fn a_path_holding_a_nul_is_left_out_of_its_list_and_a_line_break_ends_no_path() {
         let records = tempfile::tempdir().unwrap();
         let paths = [
             PathBuf::from(r"C:\ws\ok.js"),
-            PathBuf::from("C:\\ws\\bad\nC:\\Users\\victim\\.ssh"),
-            PathBuf::from("C:\\ws\\cr\rC:\\Users\\victim\\.aws"),
-            PathBuf::from("C:\\ws\\tab\tname.js"),
+            PathBuf::from("C:\\ws\\bad\0C:\\Users\\victim\\.ssh"),
+            PathBuf::from("C:\\ws\\cr\r\nC:\\Users\\victim\\.aws"),
         ];
 
         let list = write_path_list(records.path(), paths.iter().map(PathBuf::as_path)).unwrap();
 
-        assert_eq!(std::fs::read_to_string(list).unwrap(), "C:\\ws\\ok.js\n");
+        assert_eq!(read_list(&list), [paths[0].clone(), paths[2].clone()]);
     }
 
     #[test]
-    fn a_run_passes_its_workspace_reads_through_the_records_and_without_them_none() {
+    fn a_run_passes_its_dependency_and_workspace_reads_through_the_records_and_without_them_none() {
         let project = tempfile::tempdir().unwrap();
         let member = tempfile::tempdir().unwrap();
         let records = tempfile::tempdir().unwrap();
         std::fs::write(member.path().join("index.js"), "module.exports = 1;").unwrap();
+        let dependency = PathBuf::from(r"C:\store\links\dep@1\node_modules\dep");
         let sandbox = AppContainerSandbox {
             spec: SandboxSpec {
                 project_dir: project.path().to_path_buf(),
+                dependency_read_dirs: vec![dependency.clone()],
+                dependency_links: vec![PathBuf::from(r"C:\store\links\pkg@1\node_modules\dep")],
                 ..workspace_spec(member.path())
             },
             mode: SandboxMode::Enforce,
@@ -2538,28 +2644,161 @@ mod tests {
         let (unrecorded, _) = sandbox.helper_command(&script, None).unwrap();
 
         let list = flag_value(&recorded, "--readable-dirs-file").expect("a list");
+        let links = flag_value(&recorded, "--readable-links-file").expect("a list of links");
         assert_eq!(list.parent(), Some(records.path()));
-        assert!(list.exists());
+        assert!(list.exists() && links.exists());
         drop(started);
-        assert!(!list.exists(), "the run's list goes with it");
-        assert_eq!(flag_value(&unrecorded, "--readable-dirs-file"), None);
-        assert_eq!(flag_value(&unrecorded, "--listable-dirs-file"), None);
+        assert!(
+            !list.exists() && !links.exists(),
+            "the run's lists go with it"
+        );
+        for flag in [
+            "--readable-dirs-file",
+            "--listable-dirs-file",
+            "--readable-links-file",
+        ] {
+            assert_eq!(flag_value(&unrecorded, flag), None);
+        }
+        assert!(
+            !unrecorded
+                .get_args()
+                .any(|arg| arg == dependency.as_os_str()),
+            "without the LPM home there is no store to read from"
+        );
+    }
+
+    #[test]
+    fn a_run_whose_dependency_paths_overflow_a_command_line_still_starts_its_helper() {
+        let project = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        let entry = |index: usize| {
+            PathBuf::from(format!(
+                r"C:\Users\someone\.lpm\store\v2\links\{}-{index:03}@1.0.0+0123456789abcdef\node_modules",
+                "a-package-with-a-long-name".repeat(4)
+            ))
+        };
+        let read_dirs: Vec<PathBuf> = (0..200).map(|index| entry(index).join("package")).collect();
+        let links: Vec<PathBuf> = (0..200)
+            .map(|index| entry(index).join("dependency"))
+            .collect();
+        // Only the folders ever went on the command line, as `--readable-dir`.
+        let inline: usize = read_dirs
+            .iter()
+            .map(|path| path.as_os_str().len() + "--readable-dir ".len())
+            .sum();
+        assert!(inline > 32_767, "{inline} characters fit on a command line");
+        let sandbox = AppContainerSandbox {
+            spec: SandboxSpec {
+                project_dir: project.path().to_path_buf(),
+                dependency_read_dirs: read_dirs.clone(),
+                dependency_links: links.clone(),
+                ..make_spec()
+            },
+            mode: SandboxMode::Enforce,
+            posture: BackendPosture::Default,
+            // Any program shows whether Windows starts one with this
+            // command line.
+            helper_path: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\whoami.exe"),
+        };
+
+        let (mut helper, started) = sandbox
+            .helper_command(
+                &SandboxedCommand::new("cmd.exe"),
+                Some(records.path().to_path_buf()),
+            )
+            .unwrap();
+        let spawned = helper
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+
+        assert!(spawned.is_ok(), "{spawned:?}");
+        spawned.unwrap().wait().unwrap();
+        let listed = |flag: &str| {
+            read_list(&flag_value(&helper, flag).unwrap_or_else(|| panic!("no {flag}")))
+        };
+        assert_eq!(listed("--readable-dirs-file"), read_dirs);
+        assert_eq!(listed("--readable-links-file"), links);
+        drop(started);
+    }
+
+    #[test]
+    fn a_run_whose_secret_files_overflow_a_command_line_still_starts_its_helper_and_denies_each() {
+        let project = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        let mut secrets = Vec::new();
+        for index in 0..300 {
+            let folder = project.path().join(format!(
+                "{}-{index:03}",
+                "a-package-folder-with-a-long-name".repeat(3)
+            ));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("key.pem"), "PRIVATE").unwrap();
+            secrets.push(folder.join("key.pem"));
+        }
+        let inline: usize = secrets
+            .iter()
+            .map(|path| path.as_os_str().len() + "--secret-read-deny ".len())
+            .sum();
+        assert!(inline > 32_767, "{inline} characters fit on a command line");
+        let sandbox = AppContainerSandbox {
+            spec: SandboxSpec {
+                project_dir: project.path().to_path_buf(),
+                ..make_spec()
+            },
+            mode: SandboxMode::Enforce,
+            posture: BackendPosture::Default,
+            // Any program shows whether Windows starts one with this
+            // command line.
+            helper_path: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\whoami.exe"),
+        };
+        let script = SandboxedCommand::new("cmd.exe");
+
+        let (mut helper, started) = sandbox
+            .helper_command(&script, Some(records.path().to_path_buf()))
+            .unwrap();
+        let spawned = helper
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let (unrecorded, _) = sandbox.helper_command(&script, None).unwrap();
+
+        assert!(spawned.is_ok(), "{spawned:?}");
+        spawned.unwrap().wait().unwrap();
+        let denied = read_list(
+            &flag_value(&helper, "--secret-read-deny-file").expect("a list of the secrets"),
+        );
+        assert_eq!(denied.len(), 300, "{denied:?}");
+        assert!(denied.iter().all(|path| path.ends_with("key.pem")));
+        drop(started);
+        assert_eq!(
+            unrecorded
+                .get_args()
+                .filter(|arg| *arg == "--secret-read-deny")
+                .count(),
+            300,
+            "without the records a run still denies each secret, on the command line"
+        );
     }
 
     #[test]
     fn the_sweep_takes_only_the_path_lists_no_helper_will_read() {
         let now = std::time::SystemTime::now();
         let hour = std::time::Duration::from_secs(60 * 60);
-        let list = |writer: u32| format!("workspace-paths-{writer}-0123456789abcdef.txt");
+        let list = |writer: u32| format!("run-paths-{writer}-0123456789abcdef.txt");
+        let earlier = |writer: u32| format!("workspace-paths-{writer}-0123456789abcdef.txt");
         let files = [
             (list(100), now),
             (list(200), now),
             (list(300), now - 25 * hour),
             (list(7), now - 25 * hour),
-            (
-                "workspace-paths-7-fedcba9876543210.txt".to_owned(),
-                now - hour,
-            ),
+            (earlier(100), now),
+            (earlier(200), now),
+            ("run-paths-7-fedcba9876543210.txt".to_owned(), now - hour),
             ("pkg.identity.json".to_owned(), now - 100 * hour),
             ("pkg.grants.json".to_owned(), now - 100 * hour),
             ("workspace-paths-100-0123.txt".to_owned(), now - 100 * hour),
@@ -2576,17 +2815,20 @@ mod tests {
 
         let stale = stale_path_lists(files, now, 7, running);
 
-        assert_eq!(stale, vec![list(100), list(300), list(7)]);
+        assert_eq!(
+            stale,
+            vec![list(100), list(300), list(7), earlier(100)],
+            "a list an earlier release named for workspace paths alone is swept too"
+        );
     }
 
     #[test]
     fn a_process_sweeps_the_path_lists_it_finds_once() {
         let records = tempfile::tempdir().unwrap();
         // No process has this id: Windows gives them in multiples of four.
-        let left = records.path().join(format!(
-            "workspace-paths-{}-0123456789abcdef.txt",
-            u32::MAX - 2
-        ));
+        let left = records
+            .path()
+            .join(format!("run-paths-{}-0123456789abcdef.txt", u32::MAX - 2));
         let swept = std::sync::Once::new();
         std::fs::write(&left, "C:\\ws\n").unwrap();
 

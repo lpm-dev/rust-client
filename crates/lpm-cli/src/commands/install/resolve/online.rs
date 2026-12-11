@@ -1019,9 +1019,20 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     dedupe_install_packages_by_identity(&mut packages)?;
     // A workspace member a package reaches is linked to its directory, where
-    // its own install provides its dependencies.
-    let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
-    leave_linked_members_bare(&mut packages, project_dir, &linked_member_dirs);
+    // its own install provides its dependencies. A replayed graph is already
+    // left so, unless the workspace's own packages joined it.
+    if !used_lockfile
+        || (requested_v2_mode && !v2_workspace_root_pre_resolve.install_pkgs.is_empty())
+    {
+        let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
+        leave_linked_members_bare(
+            &mut packages,
+            project_dir,
+            &linked_member_dirs,
+            &mut LinkedManifestCache::default(),
+            &HashSet::new(),
+        );
+    }
 
     let declared_dependencies: HashSet<&str> = pkg
         .dependencies
@@ -1073,6 +1084,25 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         },
         &ambient_peer_installs_for_lockfile,
     );
+    if !requested_v2_mode {
+        leave_out_missing_optional_link_folders(&mut packages, project_dir)?;
+    }
+    if used_lockfile && store_v2_handle.is_none() {
+        let mut replayed = replayed_root_symlink_member_links(
+            project_dir,
+            &packages,
+            all_workspace_members,
+            auto_install_peers,
+        )?;
+        if omit_policy.optional {
+            filter_optional_workspace_member_links(&mut replayed);
+        }
+        enforce_required_workspace_member_engines(
+            &mut replayed,
+            dependency_engine_policy.as_ref(),
+        )?;
+        merge_workspace_member_links(workspace_member_deps, replayed);
+    }
     if strict_integrity {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
     }
