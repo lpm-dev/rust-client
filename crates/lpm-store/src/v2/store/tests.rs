@@ -3445,6 +3445,10 @@ fn a_sweep_never_removes_a_staging_dir_another_store_is_still_making() {
     while !sweeper.is_finished() && std::time::Instant::now() < sweep_deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(
+        !sweeper.is_finished(),
+        "a sweep waits for a staging dir that is being made, under the cleanup lock"
+    );
     resume.wait();
 
     let made = maker.join().unwrap().unwrap();
@@ -3507,6 +3511,56 @@ fn a_stream_staging_sweep_removes_stray_locks_but_keeps_held_and_foreign_ones() 
         "a file the store didn't make is left alone"
     );
     assert!(locks_root.join(STREAM_STAGING_CLEANUP_LOCK).exists());
+}
+
+#[test]
+fn staging_dirs_made_after_a_stores_first_sweep_never_wait_for_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let arrived = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let (hook_arrived, hook_resume) = (Arc::clone(&arrived), Arc::clone(&resume));
+    let pausing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause = Arc::clone(&pausing);
+    let making = Store::at(dir.path()).with_stream_staging_hooks(StreamStagingHooks {
+        made: Some(Arc::new(move |_: &Path| {
+            if pause.load(std::sync::atomic::Ordering::SeqCst) {
+                hook_arrived.wait();
+                hook_resume.wait();
+            }
+        })),
+        ..StreamStagingHooks::default()
+    });
+    drop(making.create_stream_object_staging_dir().unwrap());
+    let other = Store::at(dir.path());
+    drop(other.create_stream_object_staging_dir().unwrap());
+    pausing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let maker = std::thread::spawn(move || making.create_stream_object_staging_dir().is_ok());
+    arrived.wait();
+
+    let made_meanwhile = other.create_stream_object_staging_dir();
+
+    resume.wait();
+    assert!(maker.join().unwrap());
+    assert!(
+        made_meanwhile.is_ok_and(|staging| staging.path.is_dir()),
+        "a staging dir is made while another store makes one"
+    );
+}
+
+#[test]
+fn a_stores_first_sweep_removes_staging_an_earlier_sweep_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let trash = store
+        .paths()
+        .objects_root()
+        .join(".stream-trash.tmp.00000000000000a5");
+    std::fs::create_dir_all(trash.join("package")).unwrap();
+    std::fs::write(trash.join("package/index.js"), b"left behind").unwrap();
+
+    let _staging = store.create_stream_object_staging_dir().unwrap();
+
+    assert!(!trash.exists());
 }
 
 #[test]
