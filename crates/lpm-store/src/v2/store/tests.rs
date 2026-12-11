@@ -3537,14 +3537,50 @@ fn staging_dirs_made_after_a_stores_first_sweep_never_wait_for_each_other() {
     let maker = std::thread::spawn(move || making.create_stream_object_staging_dir().is_ok());
     arrived.wait();
 
-    let made_meanwhile = other.create_stream_object_staging_dir();
+    let (made, made_meanwhile) = std::sync::mpsc::channel();
+    let meanwhile = std::thread::spawn(move || {
+        let staging = other.create_stream_object_staging_dir();
+        let made_dir = staging.as_ref().is_ok_and(|staging| staging.path.is_dir());
+        made.send(made_dir).unwrap();
+        drop(staging);
+    });
+    let made_meanwhile = made_meanwhile.recv_timeout(std::time::Duration::from_secs(10));
 
     resume.wait();
     assert!(maker.join().unwrap());
-    assert!(
-        made_meanwhile.is_ok_and(|staging| staging.path.is_dir()),
+    meanwhile.join().unwrap();
+    assert_eq!(
+        made_meanwhile,
+        Ok(true),
         "a staging dir is made while another store makes one"
     );
+}
+
+#[test]
+fn a_first_sweep_finding_the_cleanup_lock_busy_waits_for_no_one_and_sweeps_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let stale = store
+        .paths()
+        .objects_root()
+        .join(".stream.tmp.00000000000000a6");
+    std::fs::create_dir_all(&stale).unwrap();
+    let cleanup_lock = store
+        .paths()
+        .root()
+        .join(STREAM_STAGING_LOCKS_DIR)
+        .join(STREAM_STAGING_CLEANUP_LOCK);
+    std::fs::create_dir_all(cleanup_lock.parent().unwrap()).unwrap();
+    let creator = lpm_common::acquire_single_file_shared_lock(&cleanup_lock).unwrap();
+
+    let staging = store.create_stream_object_staging_dir().unwrap();
+
+    assert!(staging.path.is_dir());
+    assert!(stale.exists(), "the sweep waited for no creator");
+    drop(staging);
+    drop(creator);
+    let _later = store.create_stream_object_staging_dir().unwrap();
+    assert!(!stale.exists(), "a later staging dir sweeps it");
 }
 
 #[test]

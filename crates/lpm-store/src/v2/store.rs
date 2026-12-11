@@ -1870,25 +1870,33 @@ impl Store {
         // A staging directory and its lock are made under the cleanup lock,
         // which creators share and a sweep holds alone, so a sweep never finds
         // a directory before its lock is held.
-        if self
+        if !self
             .stream_staging_swept
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            let _cleanup = lpm_common::acquire_single_file_shared_lock(&cleanup_lock)?;
-            return self.make_stream_staging(&objects_root, &locks_root);
+            // This store's first streamed object also sweeps what processes
+            // that ended without cleaning up left. The scan and the removal
+            // run outside the cleanup lock, which only covers setting
+            // abandoned directories aside. The lock is taken only if it is
+            // free at once: a sweep waiting for creators could wait as long
+            // as they keep coming, so a busy lock leaves it for a later one.
+            let found = scan_stream_staging(&objects_root, &locks_root);
+            let cleanup = lpm_common::open_lock_file_nofollow(&cleanup_lock)
+                .map_err(LpmError::Io)
+                .and_then(lpm_common::try_acquire_single_file_exclusive_lock_from_file)?;
+            if let Some(cleanup) = cleanup {
+                let trash =
+                    self.set_aside_abandoned_stream_staging(&objects_root, &locks_root, found);
+                let staging = self.make_stream_staging(&objects_root, &locks_root);
+                drop(cleanup);
+                remove_stream_staging_trash(&trash);
+                return staging;
+            }
+            self.stream_staging_swept
+                .store(false, std::sync::atomic::Ordering::Release);
         }
-        // This store's first streamed object also sweeps what processes that
-        // ended without cleaning up left. The scan and the removal run outside
-        // the cleanup lock, which only covers setting abandoned directories
-        // aside.
-        let found = scan_stream_staging(&objects_root, &locks_root);
-        let (staging, trash) = {
-            let _cleanup = lpm_common::acquire_single_file_exclusive_lock(&cleanup_lock)?;
-            let trash = self.set_aside_abandoned_stream_staging(&objects_root, &locks_root, found);
-            (self.make_stream_staging(&objects_root, &locks_root), trash)
-        };
-        remove_stream_staging_trash(&trash);
-        staging
+        let _cleanup = lpm_common::acquire_single_file_shared_lock(&cleanup_lock)?;
+        self.make_stream_staging(&objects_root, &locks_root)
     }
 
     /// Makes a new staging directory under `objects_root`, lock first. The
