@@ -483,14 +483,9 @@ fn unbuilt_member_bins_record_path(project_dir: &Path) -> PathBuf {
 /// none, which a project without left-out bins pays one failed open for.
 /// Leaves `path` naming the record.
 fn read_unbuilt_member_bins_record(path: &mut PathBuf) -> Option<String> {
-    use std::io::Read as _;
-
     let file = lpm_common::open_nofollow(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file()
-        || lpm_common::is_symlink_or_junction(&metadata)
-        || metadata.len() > lpm_common::STATE_FILE_SIZE_CAP_BYTES
-    {
+    if !metadata.is_file() || lpm_common::is_symlink_or_junction(&metadata) {
         return None;
     }
     // Only the project's own state counts, so neither its `node_modules`
@@ -504,11 +499,13 @@ fn read_unbuilt_member_bins_record(path: &mut PathBuf) -> Option<String> {
     if !state_dir_is_real || !node_modules_is_real {
         return None;
     }
-    let mut content = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    file.take(lpm_common::STATE_FILE_SIZE_CAP_BYTES)
-        .read_to_string(&mut content)
-        .ok()?;
-    Some(content)
+    lpm_common::read_text_file_capped_from_open_file(
+        file,
+        path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()
+    .map(|(content, _)| content)
 }
 
 /// The script `bin_rel_path` of the member linked as `link_name`, as the
