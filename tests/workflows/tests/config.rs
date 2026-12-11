@@ -3008,14 +3008,29 @@ fn signature_environment_falls_back_only_when_the_boolean_is_invalid() {
 }
 
 #[test]
-fn zero_or_invalid_blocking_thread_cap_does_not_panic() {
-    for raw in ["0", "invalid", "", "-1", "1"] {
+fn zero_or_invalid_blocking_thread_cap_warns_and_does_not_panic() {
+    for (raw, warns) in [
+        ("0", true),
+        ("invalid", true),
+        ("", true),
+        ("-1", true),
+        ("4097", true),
+        (" 4 ", false),
+        ("1", false),
+    ] {
         let project = TempProject::empty(r#"{"name":"runtime-cap","version":"1.0.0"}"#);
-        lpm(&project)
+        let output = lpm(&project)
             .env("LPM_MAX_BLOCKING_THREADS", raw)
             .args(["config", "list", "--json"])
-            .assert()
-            .success();
+            .output()
+            .expect("run lpm config list");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{raw:?}: {stderr}");
+        assert_eq!(
+            stderr.contains("LPM_MAX_BLOCKING_THREADS="),
+            warns,
+            "{raw:?}: {stderr}"
+        );
     }
 }
 

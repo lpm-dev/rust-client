@@ -9,9 +9,10 @@ const ENV_V2_LINK_TASKS: &str = "LPM_V2_LINK_TASKS";
 
 pub(super) fn v2_cache_check_concurrency(candidate_count: usize) -> usize {
     let parallelism = lpm_common::resources::effective_cpu_count();
-    parallelism
-        .clamp(1, V2_CACHE_CHECK_MAX_CONCURRENCY)
-        .min(candidate_count.max(1))
+    lpm_common::resources::blocking_pool_batch_workers(
+        parallelism.clamp(1, V2_CACHE_CHECK_MAX_CONCURRENCY),
+    )
+    .min(candidate_count.max(1))
 }
 
 pub(super) fn v2_link_task_concurrency(target_count: usize) -> usize {
@@ -31,7 +32,8 @@ fn v2_link_task_concurrency_with_limit(target_count: usize, limit: usize) -> usi
         return configured.min(target_count.max(1));
     }
     let parallelism = lpm_common::resources::effective_cpu_count();
-    parallelism.clamp(1, limit).min(target_count.max(1))
+    lpm_common::resources::blocking_pool_batch_workers(parallelism.clamp(1, limit))
+        .min(target_count.max(1))
 }
 
 pub(super) struct V2ReusablePrevalidation {

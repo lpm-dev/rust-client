@@ -110,13 +110,41 @@ pub fn default_max_concurrent_downloads_for_os(memory_limit: Option<u64>, is_mac
     }
 }
 
+/// Blocking-pool threads kept free of batch workers, for the file reads, DNS
+/// lookups and parses other work needs while a batch runs.
+const BLOCKING_POOL_RESERVE: usize = 4;
+
+static MAX_BLOCKING_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Records the cap the runtime's blocking pool was built with.
+pub fn record_max_blocking_threads(threads: usize) {
+    let _ = MAX_BLOCKING_THREADS.set(threads);
+}
+
+/// How many of `wanted` batch workers, each holding a blocking-pool thread
+/// until its shared queue runs dry, to start: enough to leave the pool room for
+/// other blocking work.
+pub fn blocking_pool_batch_workers(wanted: usize) -> usize {
+    batch_workers_under_cap(wanted, MAX_BLOCKING_THREADS.get().copied())
+}
+
+fn batch_workers_under_cap(wanted: usize, max_blocking_threads: Option<usize>) -> usize {
+    max_blocking_threads.map_or(wanted, |cap| {
+        wanted.min(cap.saturating_sub(BLOCKING_POOL_RESERVE).max(1))
+    })
+}
+
 /// Default Tokio `max_blocking_threads` cap when `LPM_MAX_BLOCKING_THREADS` is unset.
+///
+/// The floor of 16 lets file I/O, DNS lookups and metadata parses run side
+/// by side on two- and four-core machines, where `cpus * 2 + 4` alone would
+/// queue them; at 1 GiB or less, fewer thread stacks matter more.
 pub fn default_max_blocking_threads(cpus: usize, memory_limit: Option<u64>) -> usize {
-    let base = cpus.saturating_mul(2).saturating_add(4).clamp(6, 32);
+    let wanted = cpus.saturating_mul(2).saturating_add(4);
     if memory_limit.is_some_and(|bytes| bytes <= GIB) {
-        base.min(12)
+        wanted.clamp(8, 12)
     } else {
-        base
+        wanted.clamp(16, 32)
     }
 }
 
@@ -788,7 +816,8 @@ mod tests {
         );
         assert_eq!(default_max_concurrent_downloads(Some(512 * MIB)), 8);
         assert_eq!(default_max_concurrent_downloads(Some(GIB)), 12);
-        assert_eq!(default_max_blocking_threads(1, Some(512 * MIB)), 6);
+        assert_eq!(default_max_blocking_threads(1, Some(512 * MIB)), 8);
+        assert_eq!(default_max_blocking_threads(3, Some(GIB)), 10);
         assert_eq!(default_max_blocking_threads(8, Some(GIB)), 12);
         assert_eq!(default_tree_walk_helper_cap(1), 0);
 
@@ -799,6 +828,9 @@ mod tests {
         );
         assert_eq!(large_metadata_parse_permits(4, Some(4 * GIB)), 2);
         assert_eq!(large_metadata_parse_permits(2, Some(4 * GIB)), 2);
+        assert_eq!(default_max_blocking_threads(2, Some(4 * GIB)), 16);
+        assert_eq!(default_max_blocking_threads(4, None), 16);
+        assert_eq!(default_max_blocking_threads(8, Some(4 * GIB)), 20);
 
         // Large host (16 vCPU, 32 GiB)
         assert_eq!(extract_memory_budget_bytes(Some(32 * GIB)), GIB);
@@ -822,6 +854,16 @@ mod tests {
         );
         assert_eq!(default_max_blocking_threads(16, Some(32 * GIB)), 32);
         assert_eq!(default_tree_walk_helper_cap(16), 3);
+    }
+
+    #[test]
+    fn batch_workers_leave_room_under_the_blocking_pool_cap() {
+        assert_eq!(batch_workers_under_cap(16, Some(12)), 8);
+        assert_eq!(batch_workers_under_cap(16, Some(32)), 16);
+        assert_eq!(batch_workers_under_cap(4, Some(16)), 4);
+        assert_eq!(batch_workers_under_cap(16, Some(4)), 1);
+        assert_eq!(batch_workers_under_cap(16, Some(1)), 1);
+        assert_eq!(batch_workers_under_cap(16, None), 16);
     }
 
     #[test]
