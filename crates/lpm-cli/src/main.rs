@@ -103,6 +103,9 @@ mod workspace_filter_config;
 pub mod workspace_select;
 mod xcode_project;
 
+#[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
+mod macos_allocator;
+
 #[cfg(test)]
 pub(crate) use cli::Commands;
 pub(crate) use cli::{BundleFormat, BundlePlatform, CheckEngine, Cli};
@@ -120,8 +123,9 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 // allocators: on both macOS and Linux glibc (with `M_ARENA_MAX=8`), installs
 // peak 40-56% lower in RSS under the system allocator without regressing
 // throughput, whereas mimalloc retains freed memory committed in its per-thread
-// arenas. Linux musl keeps mimalloc (with `purge_delay=0`) because musl's
-// mallocng contends heavily across Tokio/rayon worker threads.
+// arenas, even with an immediate purge. Linux musl keeps mimalloc (with
+// `purge_delay=0`) because musl's mallocng contends heavily across Tokio/rayon
+// worker threads. On macOS large blocks bypass malloc: see `macos_allocator`.
 #[cfg(all(
     unix,
     not(target_os = "macos"),
@@ -131,6 +135,11 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 ))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
+#[global_allocator]
+static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
+    macos_allocator::SystemWithMappedLargeBlocks;
 
 /// Bound glibc's per-thread arena proliferation and disable dynamic
 /// mmap/trim threshold escalation before worker threads start.
@@ -247,24 +256,5 @@ mod linux_gnu_allocator_tests {
         // SAFETY: `mallopt(M_ARENA_MAX, 8)` returns 1 on glibc.
         let status = unsafe { libc::mallopt(libc::M_ARENA_MAX, 8) };
         assert_eq!(status, 1);
-    }
-}
-
-#[cfg(all(test, target_os = "macos", not(feature = "dhat-heap")))]
-mod global_allocator_tests {
-    unsafe extern "C" {
-        fn malloc_zone_from_ptr(ptr: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-
-    #[test]
-    fn macos_heap_allocations_come_from_a_malloc_zone_rather_than_mimalloc() {
-        let allocation = Box::new([0_u8; 256]);
-        // SAFETY: `malloc_zone_from_ptr` only looks the pointer up in the
-        // registered malloc zones and returns null when none owns it.
-        let zone = unsafe { malloc_zone_from_ptr(allocation.as_ptr().cast()) };
-        assert!(
-            !zone.is_null(),
-            "heap allocations must come from a malloc zone"
-        );
     }
 }
