@@ -1765,9 +1765,12 @@ impl RegistryClient {
             if let Some(bearer) = bearer {
                 req = req.bearer_auth(bearer);
             }
-            let req = self.apply_worker_metadata_http_version(req, &url);
-            let response = self.send_package_metadata_request(req).await?;
-            Ok((response.into_response(), cache_principal))
+            let req = self
+                .apply_worker_metadata_http_version(req, &url)
+                .build()
+                .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
+            let response = self.send_built_package_metadata_request(req, None).await?;
+            Ok((response, cache_principal))
         })
         .await
     }
@@ -5646,11 +5649,12 @@ impl RegistryClient {
         // unauthenticated metadata disk cache. Process-memory caching plus the
         // per-key flight guard coalesces concurrent fetches within one run.
         let request = Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+        let replay = MetadataReplay::of(self, &request, MetadataRoute::Package { auth });
         let response = match self
             .send_request_with_retry_and_npmrc_auth(request, None, auth)
             .await
         {
-            Ok(response) => response,
+            Ok(response) => MetadataResponse::new(response, replay),
             Err(error) if error.is_not_found() => {
                 let empty: Arc<[RegistrySigningKey]> = Arc::from(Vec::new());
                 let mut cache = self

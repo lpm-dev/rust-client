@@ -145,9 +145,17 @@ impl ScriptedHttpServer {
         self.requests.lock().unwrap()[index].to_ascii_lowercase()
     }
 
-    /// Waits until every scripted response has been served.
+    /// Waits until every scripted response has been served, and fails the
+    /// test when the client stops asking first.
     async fn finish(&mut self) {
-        (&mut self.task).await.unwrap();
+        let scripted = std::time::Duration::from_secs(10);
+        match tokio::time::timeout(scripted, &mut self.task).await {
+            Ok(served) => served.unwrap(),
+            Err(_) => panic!(
+                "the client made {} requests and stopped before the server's script ended",
+                self.served()
+            ),
+        }
     }
 }
 

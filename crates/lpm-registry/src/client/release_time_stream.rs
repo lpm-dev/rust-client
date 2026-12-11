@@ -1346,7 +1346,7 @@ pub(super) async fn parse_streaming_release_time_metadata_with_timing<'c>(
             Err(ReleaseTimeStreamFailure::Answer(error)) => return Err(error),
             Err(ReleaseTimeStreamFailure::BodyBrokeOff(error)) => error,
         };
-        response = match retry.after_broken_body(&error).await {
+        response = match retry.after_broken_body(&error).await? {
             Some(response) => response,
             None => return Err(error),
         };

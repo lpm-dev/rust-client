@@ -127,15 +127,42 @@ fn try_reserve_multiplexed_bytes(
     }
 }
 
+/// Why a metadata body couldn't be read.
+pub(super) enum MetadataBodyFailure {
+    /// The body itself: too large, or broken off with no read left.
+    Body(lpm_http::ResponseBodyError),
+    /// The request sent again after the body broke off.
+    Replay(LpmError),
+}
+
+impl MetadataBodyFailure {
+    pub(super) fn into_error(self, context: &str) -> LpmError {
+        match self {
+            Self::Body(error) => capped_body_error(context, &error),
+            Self::Replay(error) => error,
+        }
+    }
+
+    fn cap_exceeded(&self) -> bool {
+        matches!(
+            self,
+            Self::Body(
+                lpm_http::ResponseBodyError::DeclaredTooLarge { .. }
+                    | lpm_http::ResponseBodyError::StreamedTooLarge { .. }
+            )
+        )
+    }
+}
+
 /// Reads a metadata body into `body`. A body that breaks off is requested
 /// again while the answer's [`MetadataBodyRetry`] allows; otherwise the read
-/// ends with the body's own failure.
+/// ends with the body's own failure, or the replay's.
 async fn read_metadata_body(
     response: MetadataResponse<'_>,
     cap: usize,
     body: &mut Vec<u8>,
 ) -> (
-    Result<(), lpm_http::ResponseBodyError>,
+    Result<(), MetadataBodyFailure>,
     Option<LargeMetadataMemoryGuard>,
 ) {
     let (mut response, mut retry) = response.into_parts();
@@ -148,15 +175,20 @@ async fn read_metadata_body(
             metadata_body_memory_budget(),
         )
         .await;
-        let Err(lpm_http::ResponseBodyError::Read(error)) = &read else {
-            return (read, guard);
+        let error = match read {
+            Ok(()) => return (Ok(()), guard),
+            Err(error @ lpm_http::ResponseBodyError::Read(_)) => error,
+            Err(error) => return (Err(MetadataBodyFailure::Body(error)), guard),
         };
+        // The budget no longer covers what was read, so neither may the
+        // allocation while the replay waits.
         drop(guard);
-        let Some(next) = retry.after_broken_body(error).await else {
-            return (read, None);
+        *body = Vec::new();
+        response = match retry.after_broken_body(&error).await {
+            Ok(Some(response)) => response,
+            Ok(None) => return (Err(MetadataBodyFailure::Body(error)), None),
+            Err(replay) => return (Err(MetadataBodyFailure::Replay(replay)), None),
         };
-        body.clear();
-        response = next;
     }
 }
 
@@ -397,7 +429,7 @@ pub(super) async fn parse_capped_metadata<'c, T: serde::de::DeserializeOwned + S
 ) -> Result<T, LpmError> {
     let mut buf = Vec::new();
     let (read, guard) = read_metadata_body(response.into(), MAX_METADATA_BYTES, &mut buf).await;
-    read.map_err(|error| capped_body_error(context, &error))?;
+    read.map_err(|error| error.into_error(context))?;
     if buf.len() < BLOCKING_METADATA_PARSE_THRESHOLD {
         return parse_metadata_buffer(&buf, context);
     }
@@ -514,14 +546,10 @@ where
     let mut timings = MetadataBodyTimings {
         body_read_ms: body_start.elapsed().as_millis(),
         body_bytes: buf.len() as u64,
-        cap_exceeded: matches!(
-            read,
-            Err(lpm_http::ResponseBodyError::DeclaredTooLarge { .. }
-                | lpm_http::ResponseBodyError::StreamedTooLarge { .. })
-        ),
+        cap_exceeded: read.as_ref().is_err_and(MetadataBodyFailure::cap_exceeded),
         ..MetadataBodyTimings::default()
     };
-    let read = read.map_err(|error| capped_body_error(context, &error));
+    let read = read.map_err(|error| error.into_error(context));
     if let Err(error) = read {
         drop(buf);
         drop(guard);

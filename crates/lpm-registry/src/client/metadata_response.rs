@@ -20,10 +20,14 @@ impl<'c> MetadataResponse<'c> {
     }
 
     pub(super) fn into_parts(self) -> (reqwest::Response, MetadataBodyRetry<'c>) {
+        let replay = self.replay.map(|replay| {
+            let document = DocumentHeaders::of(self.response.headers());
+            (replay, document)
+        });
         (
             self.response,
             MetadataBodyRetry {
-                replay: self.replay,
+                replay,
                 failures: 0,
             },
         )
@@ -53,7 +57,8 @@ impl std::ops::Deref for MetadataResponse<'_> {
 /// The copy asks for the whole, current document: no cache validator, since
 /// the first answer already showed the cached copy is stale and a `304` can't
 /// stand in for a body, and no range, since only whole-document readers
-/// replay.
+/// replay. It goes out on the default transport, never HTTP/3, whose broken
+/// bodies are what the replay recovers from when it is opted into.
 pub(super) struct MetadataReplay<'c> {
     client: &'c RegistryClient,
     request: reqwest::Request,
@@ -76,25 +81,37 @@ impl<'c> MetadataReplay<'c> {
         request: &reqwest::Request,
         route: MetadataRoute<'c>,
     ) -> Option<Self> {
-        let mut request = request.try_clone()?;
-        let headers = request.headers_mut();
-        headers.remove(reqwest::header::IF_NONE_MATCH);
-        headers.remove(reqwest::header::IF_MODIFIED_SINCE);
-        headers.remove(reqwest::header::RANGE);
-        headers.remove(reqwest::header::IF_RANGE);
         Some(Self {
             client,
-            request,
+            request: request.try_clone()?,
             route,
         })
     }
 
-    /// Sends the request again. Only a success answers: anything else means
-    /// the registry no longer serves what the first answer started to.
-    pub(super) async fn send(&self) -> Result<reqwest::Response, LpmError> {
-        let request = self.request.try_clone().ok_or_else(|| {
+    /// The request a replay sends.
+    fn request(&self) -> Result<reqwest::Request, LpmError> {
+        let mut request = self.request.try_clone().ok_or_else(|| {
             LpmError::Network("request body cannot be retried (not cloneable)".into())
         })?;
+        if request.version() == reqwest::Version::HTTP_3 {
+            *request.version_mut() = reqwest::Version::default();
+        }
+        let headers = request.headers_mut();
+        for name in [
+            reqwest::header::IF_NONE_MATCH,
+            reqwest::header::IF_MODIFIED_SINCE,
+            reqwest::header::RANGE,
+            reqwest::header::IF_RANGE,
+        ] {
+            headers.remove(name);
+        }
+        Ok(request)
+    }
+
+    /// Sends the request again. Only a success answers: a refusal comes back
+    /// as the registry's error, anything else as a network error.
+    async fn send(&self) -> Result<reqwest::Response, LpmError> {
+        let request = self.request()?;
         let response = match self.route {
             MetadataRoute::Package { auth } => {
                 self.client
@@ -117,39 +134,74 @@ impl<'c> MetadataReplay<'c> {
     }
 }
 
+/// The headers a reader's caller takes from the first answer and stores its
+/// body under: the validator and the caching rules. A replay that answers
+/// with others is another document, or the same one under other rules, and
+/// its body can't be stored as the first answer's.
+struct DocumentHeaders {
+    etag: Option<reqwest::header::HeaderValue>,
+    cache_control: Vec<reqwest::header::HeaderValue>,
+}
+
+impl DocumentHeaders {
+    fn of(headers: &reqwest::header::HeaderMap) -> Self {
+        Self {
+            etag: headers.get(reqwest::header::ETAG).cloned(),
+            cache_control: headers
+                .get_all(reqwest::header::CACHE_CONTROL)
+                .iter()
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn match_answer(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        headers.get(reqwest::header::ETAG) == self.etag.as_ref()
+            && headers
+                .get_all(reqwest::header::CACHE_CONTROL)
+                .iter()
+                .eq(self.cache_control.iter())
+    }
+}
+
 /// The reads left for one metadata answer whose body can break off.
 pub(super) struct MetadataBodyRetry<'c> {
-    replay: Option<MetadataReplay<'c>>,
+    replay: Option<(MetadataReplay<'c>, DocumentHeaders)>,
     failures: u32,
 }
 
 impl MetadataBodyRetry<'_> {
     /// Called after a body broke off with `error`: waits out the backoff and
-    /// returns the answer requested again. `None` when the answer can't be
-    /// replayed, its [`BODY_READ_ATTEMPTS`] reads are spent, or the new
-    /// request failed; the caller then fails with `error`.
+    /// returns the first answer's document requested again. A replay that
+    /// answers another document is a read spent. `Ok(None)` when the answer
+    /// can't be replayed or its [`BODY_READ_ATTEMPTS`] reads are spent, so the
+    /// caller fails with `error`; `Err` with the replay's own failure.
     pub(super) async fn after_broken_body(
         &mut self,
         error: &(dyn std::fmt::Display + Sync),
-    ) -> Option<reqwest::Response> {
-        let replay = self.replay.as_ref()?;
-        self.failures += 1;
-        if self.failures >= BODY_READ_ATTEMPTS {
-            return None;
-        }
-        let delay = body_retry_delay(self.failures);
-        tracing::debug!(
-            failures = self.failures,
-            delay_ms = delay.as_millis() as u64,
-            "requesting metadata again after its body broke off: {error}"
-        );
-        tokio::time::sleep(delay).await;
-        match replay.send().await {
-            Ok(response) => Some(response),
-            Err(replay_error) => {
-                tracing::debug!("requesting metadata again failed: {replay_error}");
-                None
+    ) -> Result<Option<reqwest::Response>, LpmError> {
+        let Some((replay, document)) = self.replay.as_ref() else {
+            return Ok(None);
+        };
+        loop {
+            self.failures += 1;
+            if self.failures >= BODY_READ_ATTEMPTS {
+                return Ok(None);
             }
+            let delay = body_retry_delay(self.failures);
+            tracing::debug!(
+                failures = self.failures,
+                delay_ms = delay.as_millis() as u64,
+                "requesting metadata again after its body broke off: {error}"
+            );
+            tokio::time::sleep(delay).await;
+            let response = replay.send().await?;
+            if document.match_answer(response.headers()) {
+                return Ok(Some(response));
+            }
+            tracing::debug!(
+                "the metadata requested again answered another document than the one whose body broke off"
+            );
         }
     }
 }
@@ -159,9 +211,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_replay_asks_for_the_whole_current_document_with_the_same_other_headers() {
+    fn a_replay_asks_for_the_whole_current_document_on_the_default_transport() {
         let client = RegistryClient::new();
-        let request = reqwest::Client::new()
+        let mut request = reqwest::Client::new()
             .get("https://registry.example/pkg")
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::IF_NONE_MATCH, "\"v1\"")
@@ -173,15 +225,40 @@ mod tests {
             .header(reqwest::header::IF_RANGE, "\"v1\"")
             .build()
             .unwrap();
+        *request.version_mut() = reqwest::Version::HTTP_3;
 
-        let replay = MetadataReplay::of(&client, &request, MetadataRoute::PolicyLane(0)).unwrap();
+        let replayed = MetadataReplay::of(&client, &request, MetadataRoute::PolicyLane(0))
+            .unwrap()
+            .request()
+            .unwrap();
 
-        let headers = replay.request.headers();
+        let headers = replayed.headers();
         assert_eq!(headers.len(), 1, "{headers:?}");
         assert_eq!(headers[reqwest::header::ACCEPT], "application/json");
-        assert_eq!(
-            replay.request.url().as_str(),
-            "https://registry.example/pkg"
-        );
+        assert_eq!(replayed.url().as_str(), "https://registry.example/pkg");
+        assert_ne!(replayed.version(), reqwest::Version::HTTP_3);
+    }
+
+    #[test]
+    fn an_answer_is_the_same_document_only_with_the_same_validator_and_caching_rules() {
+        let headers = |etag: Option<&str>, cache_control: &[&str]| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(etag) = etag {
+                headers.insert(reqwest::header::ETAG, etag.parse().unwrap());
+            }
+            for value in cache_control {
+                headers.append(reqwest::header::CACHE_CONTROL, value.parse().unwrap());
+            }
+            headers.insert(reqwest::header::AGE, "120".parse().unwrap());
+            headers
+        };
+        let first = DocumentHeaders::of(&headers(Some("\"v2\""), &["max-age=300"]));
+
+        assert!(first.match_answer(&headers(Some("\"v2\""), &["max-age=300"])));
+        assert!(!first.match_answer(&headers(Some("\"v1\""), &["max-age=300"])));
+        assert!(!first.match_answer(&headers(None, &["max-age=300"])));
+        assert!(!first.match_answer(&headers(Some("\"v2\""), &["no-store"])));
+        assert!(!first.match_answer(&headers(Some("\"v2\""), &["max-age=300", "no-store"])));
+        assert!(DocumentHeaders::of(&headers(None, &[])).match_answer(&headers(None, &[])));
     }
 }
