@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use lpm_common::LpmError;
 #[cfg(any(not(target_os = "linux"), test))]
 use lpm_common::is_symlink_or_junction;
-use lpm_extractor::ExtractedFileDigest;
+use lpm_extractor::{ExtractedDirStamp, ExtractedFileDigest, ExtractedFileStamp, ExtractedTree};
 use sha2::{Digest, Sha256};
 
 use super::integrity::{OBJECT_INTEGRITY_FILENAME, TREE_SNAPSHOT_FILENAME};
@@ -310,6 +310,128 @@ impl StreamedTreeBuilder {
     pub(crate) fn finish(mut self, dir: &Path) -> Result<TreeIntegrities, LpmError> {
         compute_entry_digest_tree_integrities_with_digests(dir, &mut self.file_digests)
     }
+}
+
+/// The integrities [`StreamedTreeBuilder::finish`] computes by walking the
+/// extracted tree, computed instead from what extraction recorded as it
+/// ended: each file's stamp and BLAKE3 digest, and each directory's stamp.
+///
+/// `None` when the records can't stand in for the walk: no directory stamps,
+/// a file without a stamp, a path that isn't a plain relative path, two
+/// records for one path, or a file inside a root directory named like store
+/// metadata. Walk the tree then.
+pub(crate) fn extracted_tree_integrities(tree: &ExtractedTree) -> Option<TreeIntegrities> {
+    enum Entry<'a> {
+        Directory(&'a ExtractedDirStamp),
+        File(&'a ExtractedFileDigest, &'a ExtractedFileStamp),
+    }
+
+    let directories = tree.directories.as_deref()?;
+    let mut entries: Vec<(&Path, Entry<'_>)> =
+        Vec::with_capacity(tree.files.len() + directories.len());
+    for directory in directories {
+        if !starts_with_object_metadata_name(&directory.relative_path) {
+            entries.push((&directory.relative_path, Entry::Directory(directory)));
+        }
+    }
+    for file in &tree.files {
+        if starts_with_object_metadata_name(&file.relative_path) {
+            // A root file with such a name is store metadata to the walk too;
+            // a file below a root directory with one fails the walk.
+            if file.relative_path.components().nth(1).is_some() {
+                return None;
+            }
+            continue;
+        }
+        entries.push((
+            &file.relative_path,
+            Entry::File(file, file.source_stamp.as_ref()?),
+        ));
+    }
+    // The walk visits each directory's entries in name order, depth first:
+    // the order of their relative paths compared component by component.
+    entries.sort_unstable_by_key(|(path, _)| *path);
+    if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+
+    let mut content_root = Sha256::new();
+    content_root.update(b"lpm-tree-entry-digest-v2\0");
+    let mut metadata_hasher = TreeMetadataHasher::new();
+    let mut stats = ObjectTreeStats::default();
+    let mut relative = Vec::with_capacity(128);
+    for (path, entry) in entries {
+        relative.clear();
+        for component in path.components() {
+            let std::path::Component::Normal(name) = component else {
+                return None;
+            };
+            if !relative.is_empty() {
+                relative.push(b'/');
+            }
+            push_os_str_bytes(&mut relative, name);
+        }
+        match entry {
+            Entry::Directory(directory) => {
+                stats.dir_count = stats.dir_count.saturating_add(1);
+                hash_entry_digest_record(
+                    &mut content_root,
+                    b"dir",
+                    &relative,
+                    directory.mode,
+                    0,
+                    None,
+                );
+                metadata_hasher.update_fields(
+                    b"dir",
+                    &relative,
+                    directory.mode,
+                    directory.size,
+                    i128::from(directory.mtime_ns),
+                    i128::from(directory.ctime_ns),
+                    &[],
+                );
+            }
+            Entry::File(file, stamp) => {
+                stats.file_count = stats.file_count.saturating_add(1);
+                stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(stamp.size);
+                hash_entry_digest_record(
+                    &mut content_root,
+                    b"file",
+                    &relative,
+                    stamp.mode,
+                    stamp.size,
+                    Some(&file.blake3_digest),
+                );
+                metadata_hasher.update_fields(
+                    b"file",
+                    &relative,
+                    stamp.mode,
+                    stamp.size,
+                    i128::from(stamp.mtime_ns),
+                    i128::from(stamp.ctime_ns),
+                    &[],
+                );
+            }
+        }
+    }
+    let metadata = metadata_hasher.finish();
+    Some(TreeIntegrities {
+        content: format!("sha256-{}", hex::encode(content_root.finalize())),
+        metadata: metadata.metadata,
+        metadata_no_ctime: metadata.metadata_no_ctime,
+        stats,
+        content_schema: TreeContentSchema::EntryDigestV2,
+    })
+}
+
+/// Whether `relative` is, or is inside, an object-root entry named like
+/// store metadata, which the walk leaves out with everything beneath it.
+fn starts_with_object_metadata_name(relative: &Path) -> bool {
+    matches!(
+        relative.components().next(),
+        Some(std::path::Component::Normal(first)) if is_object_metadata_sidecar_file_name(first)
+    )
 }
 
 pub(crate) fn compute_object_tree_integrities(dir: &Path) -> Result<TreeIntegrities, LpmError> {
@@ -1744,6 +1866,110 @@ pub(crate) fn is_object_metadata_sidecar_file_name(name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gzipped npm-style tarball: each entry is a path under `package/`,
+    /// its contents (`None` for a directory entry) and its mode.
+    #[cfg(unix)]
+    fn npm_tarball(entries: &[(&str, Option<&[u8]>, u32)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (path, contents, mode) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(*mode);
+            match contents {
+                Some(bytes) => {
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(bytes.len() as u64);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, format!("package/{path}"), *bytes)
+                        .unwrap();
+                }
+                None => {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_size(0);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, format!("package/{path}/"), std::io::empty())
+                        .unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integrities_from_extraction_records_match_the_walk_of_the_extracted_tree() {
+        let tarball = npm_tarball(&[
+            ("package.json", Some(b"{\"name\":\"fixture\"}"), 0o644),
+            ("a", None, 0o755),
+            ("a/b.js", Some(b"b"), 0o644),
+            ("a-b.js", Some(b"a-b"), 0o644),
+            ("a.b/c.js", Some(b"c"), 0o644),
+            ("z/y/x.js", Some(b"x"), 0o644),
+            ("bin/run", Some(b"#!/bin/sh\n"), 0o755),
+            ("empty", None, 0o755),
+            (
+                ".integrity",
+                Some(b"a package file named like store metadata"),
+                0o644,
+            ),
+            ("nested/.integrity", Some(b"nested"), 0o644),
+            ("\u{fc}n\u{ef}code/\u{f1}.js", Some(b"utf8"), 0o644),
+            ("deep/a/b/c/d/e.txt", Some(b"deep"), 0o644),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let object = root.path().join("object");
+        let tree = lpm_extractor::extract_tarball_digests(&tarball, &object).unwrap();
+
+        let recorded =
+            extracted_tree_integrities(&tree).expect("the records stand in for the walk");
+        let walked = StreamedTreeBuilder::from_extraction(tree.files)
+            .finish(&object)
+            .unwrap();
+
+        assert_eq!(recorded.content, walked.content);
+        assert_eq!(recorded.metadata, walked.metadata);
+        assert_eq!(recorded.metadata_no_ctime, walked.metadata_no_ctime);
+        assert_eq!(recorded.content_schema, walked.content_schema);
+        assert_eq!(recorded.stats.file_count, walked.stats.file_count);
+        assert_eq!(recorded.stats.dir_count, walked.stats.dir_count);
+        assert_eq!(recorded.stats.symlink_count, walked.stats.symlink_count);
+        assert_eq!(recorded.stats.unpacked_bytes, walked.stats.unpacked_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_records_leave_the_tree_to_the_walk_without_every_stamp() {
+        let tarball = npm_tarball(&[("a/b.js", Some(b"b"), 0o644), ("c.js", Some(b"c"), 0o644)]);
+        let root = tempfile::tempdir().unwrap();
+        let mut tree =
+            lpm_extractor::extract_tarball_digests(&tarball, &root.path().join("object")).unwrap();
+        assert!(extracted_tree_integrities(&tree).is_some());
+
+        let directories = tree.directories.take();
+        assert!(extracted_tree_integrities(&tree).is_none());
+        tree.directories = directories;
+        tree.files[0].source_stamp = None;
+        assert!(extracted_tree_integrities(&tree).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_inside_a_root_directory_named_like_store_metadata_goes_to_the_walk() {
+        let tarball = npm_tarball(&[
+            ("package.json", Some(b"{}"), 0o644),
+            (".lpm-security.json/inner.js", Some(b"inner"), 0o644),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let tree =
+            lpm_extractor::extract_tarball_digests(&tarball, &root.path().join("object")).unwrap();
+
+        assert!(extracted_tree_integrities(&tree).is_none());
+    }
 
     fn fixture_file(path: &str, content: &[u8]) -> ExtractedFileDigest {
         ExtractedFileDigest {

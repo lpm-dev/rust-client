@@ -1,4 +1,4 @@
-use crate::{ExtractedFileStamp, ExtractionRecord, PathLedgerBudget};
+use crate::{ExtractedDirStamp, ExtractedFileStamp, ExtractionRecord, PathLedgerBudget};
 use lpm_common::LpmError;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -433,23 +433,37 @@ impl OutputTree {
         Ok(current)
     }
 
-    pub(crate) fn validate(&mut self) -> Result<(), LpmError> {
+    /// Checks every directory the extraction created is still the one it
+    /// created, and returns each one's stamp from that check; `None` when a
+    /// stamp can't represent one of them.
+    pub(crate) fn validate(&mut self) -> Result<Option<Vec<ExtractedDirStamp>>, LpmError> {
         self.parent = None;
         self.recent_parents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.validate_root()?;
+        let mut stamps = Some(Vec::with_capacity(self.directories.len()));
         for (path, record) in &self.directories {
-            if let Some((directory, _)) = open_known_parent(&self.root, path)? {
-                if Identity::from_metadata(&directory.metadata()?) != record.identity {
+            let metadata = if let Some((directory, _)) = open_known_parent(&self.root, path)? {
+                let metadata = directory.metadata()?;
+                if Identity::from_metadata(&metadata) != record.identity {
                     return Err(changed_directory(path));
                 }
+                Some(metadata)
             } else {
-                self.open_recorded_directory(path)?;
+                self.open_recorded_directory(path)?
+                    .map(|directory| directory.metadata())
+                    .transpose()?
+            };
+            if let (Some(list), Some(metadata)) = (stamps.as_mut(), metadata) {
+                match dir_stamp_from_metadata(path, &metadata) {
+                    Some(stamp) => list.push(stamp),
+                    None => stamps = None,
+                }
             }
         }
-        Ok(())
+        Ok(stamps)
     }
 
     pub(crate) fn accepted_file_identity(&self, path: &Path) -> Result<Identity, LpmError> {
@@ -602,6 +616,16 @@ fn unix_timespec_to_ns(secs: i64, nsec: i64) -> Option<u64> {
         .ok()?
         .checked_mul(1_000_000_000)?
         .checked_add(u64::try_from(nsec).ok()?)
+}
+
+fn dir_stamp_from_metadata(path: &Path, meta: &Metadata) -> Option<ExtractedDirStamp> {
+    Some(ExtractedDirStamp {
+        relative_path: path.to_path_buf(),
+        size: meta.len(),
+        mode: meta.mode() & 0o7777,
+        mtime_ns: unix_timespec_to_ns(meta.mtime(), meta.mtime_nsec())?,
+        ctime_ns: unix_timespec_to_ns(meta.ctime(), meta.ctime_nsec())?,
+    })
 }
 
 fn unix_stamp_from_metadata(meta: &Metadata) -> Option<ExtractedFileStamp> {

@@ -242,7 +242,7 @@ pub(super) fn extract(
     target_dir: &Path,
     limits: ExtractionLimits,
     cancel_input: impl FnOnce(),
-) -> Result<Vec<ExtractedFileDigest>, LpmError> {
+) -> Result<crate::Extraction<ExtractedFileDigest>, LpmError> {
     extract_stream(
         reader,
         target_dir,
@@ -260,7 +260,7 @@ pub(super) fn extract_with_inspector<P, I>(
     buffer_predicate: P,
     inspector: I,
     cancel_input: impl FnOnce(),
-) -> Result<Vec<ExtractedFileDigest>, LpmError>
+) -> Result<crate::Extraction<ExtractedFileDigest>, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(super::EntryInfo<'a>),
@@ -298,7 +298,7 @@ pub(super) fn extract_stream<E: ExtractionRecord>(
     format: StreamFormat,
     compute_blake3: bool,
     cancel_input: impl FnOnce(),
-) -> Result<Vec<E>, LpmError> {
+) -> Result<crate::Extraction<E>, LpmError> {
     with_decoder(reader, format, limits, cancel_input, |decoded| {
         let writer_setup = decoded.writer_failure_signal().map_or(
             crate::writers::WriterSetup::Disabled,
@@ -482,7 +482,7 @@ mod tests {
                 assert!(result.is_err());
                 assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
             } else {
-                assert_eq!(result.unwrap().len(), 1);
+                assert_eq!(result.unwrap().records.len(), 1);
                 assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"content");
             }
         }
@@ -561,12 +561,13 @@ mod tests {
                             DEFAULT_EXTRACTION_LIMITS,
                             || {},
                         )
+                        .map(crate::ExtractedTree::from)
                     } else {
                         crate::extract_tarball_digests(&archive, root.path())
                     }
                 })
                 .unwrap();
-            assert_eq!(files.len(), 1);
+            assert_eq!(files.files.len(), 1);
             assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"content");
             let trace = trace.lock().unwrap();
             assert_eq!(trace.created, 1, "pipelined={pipelined}");
@@ -606,7 +607,7 @@ mod tests {
             || cancelled.set(true),
         )
         .unwrap();
-        for (file, (name, bytes)) in files.iter().zip([
+        for (file, (name, bytes)) in files.records.iter().zip([
             ("large.bin", large.as_slice()),
             ("empty", b"".as_slice()),
             ("small", b"final".as_slice()),
@@ -615,7 +616,7 @@ mod tests {
             assert_eq!(file.blake3_digest, *blake3::hash(bytes).as_bytes());
             assert_eq!(std::fs::read(root.path().join(name)).unwrap(), bytes);
         }
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.records.len(), 3);
         assert!(!cancelled.get());
     }
 
@@ -996,7 +997,7 @@ mod tests {
             || {},
         )
         .unwrap();
-        assert_eq!(files, [Path::new("a.js")]);
+        assert_eq!(files.records, [Path::new("a.js")]);
     }
 
     #[test]
@@ -1102,7 +1103,7 @@ mod tests {
             || {},
         )
         .unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.files.len(), 3);
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].0, Path::new("a.js"));
         assert_eq!(seen[0].1.as_deref(), Some(b"console.log('a');".as_slice()));
@@ -1110,7 +1111,7 @@ mod tests {
         assert!(seen[1].1.is_none());
         assert_eq!(seen[2].0, Path::new("nested/c.js"));
         assert_eq!(seen[2].1.as_deref(), Some(b"console.log('c');".as_slice()));
-        for (file, (_, _, digest)) in files.iter().zip(&seen) {
+        for (file, (_, _, digest)) in files.files.iter().zip(&seen) {
             assert_eq!(Some(file.blake3_digest), *digest);
         }
     }

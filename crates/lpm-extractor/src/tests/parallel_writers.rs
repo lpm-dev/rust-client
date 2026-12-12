@@ -81,6 +81,7 @@ fn extract_with_pool(
         },
         crate::writers::WriterSetup::Ready(pool),
     )
+    .map(|extraction| extraction.records)
 }
 
 fn extract(
@@ -107,6 +108,7 @@ fn extract(
             crate::writers::WriterSetup::Ready(WriterPool::new(count)?)
         },
     )
+    .map(|extraction| extraction.records)
 }
 
 #[test]
@@ -144,7 +146,8 @@ fn ineligible_tails_do_not_start_writer_pools() {
                 },
             },
         )
-        .unwrap();
+        .unwrap()
+        .records;
         assert!(!result.is_empty());
         assert_eq!(exits.load(Ordering::Relaxed), 0, "duplicate={duplicate}");
     }
@@ -209,7 +212,8 @@ fn worker_spawn_failure_preserves_serial_extraction() {
                 },
             },
         )
-        .unwrap();
+        .unwrap()
+        .records;
         if crate::writers::writer_pool_capacity() > 0 {
             assert_eq!(attempts.load(Ordering::Relaxed), fail_at + 1);
             assert_eq!(exits.load(Ordering::Relaxed), fail_at);
@@ -553,7 +557,8 @@ fn terminal_input_failure_rolls_back_committed_worker_files() {
             Err(io::Error::other("injected terminal input failure").into())
         },
         crate::writers::WriterSetup::Ready(WriterPool::new(2).unwrap()),
-    );
+    )
+    .map(|extraction| extraction.records);
     assert!(
         result
             .unwrap_err()
@@ -614,7 +619,8 @@ fn many_file_archives_start_writers_after_the_serial_prefix() {
                 hooks,
             },
         )
-        .unwrap();
+        .unwrap()
+        .records;
         assert_eq!(digest_summary(&actual), digest_summary(&expected));
         #[cfg(any(unix, windows))]
         assert!(actual.iter().all(|f| f.source_stamp.is_some()));

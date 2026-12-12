@@ -988,6 +988,44 @@ pub struct ExtractedFileDigest {
     pub source_stamp: Option<ExtractedFileStamp>,
 }
 
+/// A directory an extraction created, as it stood once extraction ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtractedDirStamp {
+    /// Path relative to the extraction root.
+    pub relative_path: PathBuf,
+    pub size: u64,
+    /// Permission bits, `mode & 0o7777`.
+    pub mode: u32,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+}
+
+/// The files an extraction wrote and the directories it created.
+#[derive(Debug)]
+pub struct ExtractedTree {
+    pub files: Vec<ExtractedFileDigest>,
+    /// Every directory the extraction created below its root, stamped as it
+    /// stood once extraction ended; `None` where that isn't recorded (off
+    /// Unix, or a time a stamp can't hold).
+    pub directories: Option<Vec<ExtractedDirStamp>>,
+}
+
+/// What one tar walk extracted.
+#[derive(Debug, Eq, PartialEq)]
+struct Extraction<E> {
+    records: Vec<E>,
+    directories: Option<Vec<ExtractedDirStamp>>,
+}
+
+impl From<Extraction<ExtractedFileDigest>> for ExtractedTree {
+    fn from(extraction: Extraction<ExtractedFileDigest>) -> Self {
+        Self {
+            files: extraction.records,
+            directories: extraction.directories,
+        }
+    }
+}
+
 trait ExtractionRecord: Sized {
     const RETAIN_DUPLICATE_PATHS: bool;
 
@@ -1083,6 +1121,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(|extraction| extraction.records)
 }
 
 /// Bounded-memory variant that always uses streaming gzip decompression.
@@ -1109,6 +1148,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(|extraction| extraction.records)
 }
 
 /// Bounded-memory file-backed extraction that buffers only small archives.
@@ -1135,6 +1175,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(|extraction| extraction.records)
 }
 
 /// Extract a tarball from a reader while computing a BLAKE3 digest for every
@@ -1144,7 +1185,7 @@ pub fn extract_tarball_from_reader_with_entry_digests<P, I>(
     target_dir: &Path,
     buffer_predicate: P,
     inspector: I,
-) -> Result<Vec<ExtractedFileDigest>, LpmError>
+) -> Result<ExtractedTree, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1158,6 +1199,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Digest-enabled bounded-memory variant that always streams gzip input.
@@ -1166,7 +1208,7 @@ pub fn extract_tarball_from_reader_streaming_with_entry_digests<P, I>(
     target_dir: &Path,
     buffer_predicate: P,
     inspector: I,
-) -> Result<Vec<ExtractedFileDigest>, LpmError>
+) -> Result<ExtractedTree, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1184,6 +1226,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Digest-enabled file-backed extraction that buffers only small archives.
@@ -1192,7 +1235,7 @@ pub fn extract_tarball_from_reader_hybrid_with_entry_digests<P, I>(
     target_dir: &Path,
     buffer_predicate: P,
     inspector: I,
-) -> Result<Vec<ExtractedFileDigest>, LpmError>
+) -> Result<ExtractedTree, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1210,16 +1253,14 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Extract an in-memory tarball and compute one BLAKE3 digest per output file.
 ///
 /// This entry point has no per-file callback, so it avoids callback-boundary
 /// pathname validation while retaining final extraction-tree validation.
-pub fn extract_tarball_digests(
-    data: &[u8],
-    target_dir: &Path,
-) -> Result<Vec<ExtractedFileDigest>, LpmError> {
+pub fn extract_tarball_digests(data: &[u8], target_dir: &Path) -> Result<ExtractedTree, LpmError> {
     extract_tarball_from_slice_with_inspector_with_limits(
         data,
         target_dir,
@@ -1229,6 +1270,7 @@ pub fn extract_tarball_digests(
         |_| {},
         InspectionMode::WithoutCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Digest-enabled bounded-memory extraction that always streams gzip input and
@@ -1236,7 +1278,7 @@ pub fn extract_tarball_digests(
 pub fn extract_tarball_from_reader_streaming_digests(
     reader: impl std::io::Read,
     target_dir: &Path,
-) -> Result<Vec<ExtractedFileDigest>, LpmError> {
+) -> Result<ExtractedTree, LpmError> {
     let limits = ExtractionLimits {
         max_buffered_compressed_size: 0,
         ..DEFAULT_EXTRACTION_LIMITS
@@ -1250,6 +1292,7 @@ pub fn extract_tarball_from_reader_streaming_digests(
         |_| {},
         InspectionMode::WithoutCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Decode gzip ahead of file extraction using at most 1 MiB of decode buffers.
@@ -1261,8 +1304,9 @@ pub fn extract_tarball_from_reader_pipelined_digests(
     reader: impl Read + Send,
     target_dir: &Path,
     cancel_input: impl FnOnce(),
-) -> Result<Vec<ExtractedFileDigest>, LpmError> {
+) -> Result<ExtractedTree, LpmError> {
     pipeline::extract(reader, target_dir, DEFAULT_EXTRACTION_LIMITS, cancel_input)
+        .map(ExtractedTree::from)
 }
 
 /// Decode gzip ahead of file extraction while still running an ordered
@@ -1273,7 +1317,7 @@ pub fn extract_tarball_from_reader_pipelined_with_entry_digests<P, I>(
     buffer_predicate: P,
     inspector: I,
     cancel_input: impl FnOnce(),
-) -> Result<Vec<ExtractedFileDigest>, LpmError>
+) -> Result<ExtractedTree, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1286,6 +1330,7 @@ where
         inspector,
         cancel_input,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Extract an uncompressed tar stream, reading it on a separate thread so the
@@ -1317,6 +1362,7 @@ pub fn extract_tar_from_reader_pipelined(
         false,
         cancel_input,
     )
+    .map(|extraction| extraction.records)
 }
 
 /// Digest-enabled file-backed extraction that buffers only small archives and
@@ -1324,7 +1370,7 @@ pub fn extract_tar_from_reader_pipelined(
 pub fn extract_tarball_from_reader_hybrid_digests(
     reader: impl std::io::Read,
     target_dir: &Path,
-) -> Result<Vec<ExtractedFileDigest>, LpmError> {
+) -> Result<ExtractedTree, LpmError> {
     let limits = ExtractionLimits {
         max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
         ..DEFAULT_EXTRACTION_LIMITS
@@ -1338,6 +1384,7 @@ pub fn extract_tarball_from_reader_hybrid_digests(
         |_| {},
         InspectionMode::WithoutCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 /// Extract an in-memory tarball while inspecting regular file entries.
@@ -1364,6 +1411,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(|extraction| extraction.records)
 }
 
 /// Extract an in-memory tarball while computing a BLAKE3 digest for every
@@ -1373,7 +1421,7 @@ pub fn extract_tarball_with_entry_digests<P, I>(
     target_dir: &Path,
     buffer_predicate: P,
     inspector: I,
-) -> Result<Vec<ExtractedFileDigest>, LpmError>
+) -> Result<ExtractedTree, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1387,6 +1435,7 @@ where
         inspector,
         InspectionMode::WithCallback,
     )
+    .map(ExtractedTree::from)
 }
 
 fn extract_tarball_from_reader_with_inspector_with_limits<R, P, I, E>(
@@ -1397,7 +1446,7 @@ fn extract_tarball_from_reader_with_inspector_with_limits<R, P, I, E>(
     buffer_predicate: P,
     inspector: I,
     inspection_mode: InspectionMode,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
@@ -1450,7 +1499,7 @@ fn extract_tarball_from_slice_with_inspector_with_limits<P, I, E>(
     buffer_predicate: P,
     inspector: I,
     inspection_mode: InspectionMode,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1494,7 +1543,7 @@ fn extract_buffered_gzip_tarball<P, I, E>(
     buffer_predicate: P,
     inspector: I,
     inspection_mode: InspectionMode,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
@@ -1638,7 +1687,7 @@ fn extract_streaming_gzip_tarball<R, P, I, E>(
     buffer_predicate: P,
     inspector: I,
     inspection_mode: InspectionMode,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
@@ -1732,7 +1781,7 @@ fn extract_tar_archive_with_inspector<R, P, I, D, E>(
     inspector: I,
     inspection_mode: InspectionMode,
     drain_after_entries: D,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
@@ -1777,7 +1826,7 @@ fn extract_tar_archive_with_writers<R, P, I, D, E>(
     inspection_mode: InspectionMode,
     drain_after_entries: D,
     writer_setup: writers::WriterSetup,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
@@ -1820,7 +1869,7 @@ fn extract_tar_archive_until<R, P, I, D, E>(
     drain_after_entries: D,
     mut writer_setup: writers::WriterSetup,
     end: ArchiveEnd,
-) -> Result<Vec<E>, LpmError>
+) -> Result<Extraction<E>, LpmError>
 where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
@@ -2043,12 +2092,16 @@ where
         .and(visit_result)
         .and_then(|(inner, _)| drain_after_entries(inner))
         .and_then(|()| output.validate());
-    if let Err(error) = result {
-        output.cleanup(&extracted_files, &accepted_identities);
-        return Err(error);
+    match result {
+        Ok(directories) => Ok(Extraction {
+            records: extracted_files,
+            directories,
+        }),
+        Err(error) => {
+            output.cleanup(&extracted_files, &accepted_identities);
+            Err(error)
+        }
     }
-
-    Ok(extracted_files)
 }
 
 enum EntryBytes<'a> {
@@ -2752,7 +2805,8 @@ mod tests {
             },
             InspectionMode::WithCallback,
         )
-        .unwrap();
+        .unwrap()
+        .records;
         assert!(inspected);
         assert_eq!(files, [PathBuf::from("payload.bin")]);
         assert_eq!(*budget.lock_available(), PARALLEL_EXTRACT_BUDGET_BYTES);
@@ -2781,7 +2835,8 @@ mod tests {
             },
             InspectionMode::WithCallback,
         )
-        .unwrap();
+        .unwrap()
+        .records;
         assert!(inspected);
         assert_eq!(*budget.lock_available(), PARALLEL_EXTRACT_BUDGET_BYTES);
     }
@@ -2829,7 +2884,8 @@ mod tests {
             },
             InspectionMode::WithCallback,
         )
-        .unwrap();
+        .unwrap()
+        .records;
 
         assert_eq!(files, [PathBuf::from("payload.bin")]);
         assert_eq!(
@@ -2865,8 +2921,8 @@ mod tests {
         .unwrap();
 
         for (file, name, bytes) in [
-            (&files[0], "first.js", first),
-            (&files[1], "second.bin", second),
+            (&files.files[0], "first.js", first),
+            (&files.files[1], "second.bin", second),
         ] {
             assert_eq!(file.relative_path, Path::new(name));
             assert_eq!(file.blake3_digest, *blake3::hash(&bytes).as_bytes());
@@ -3016,6 +3072,7 @@ mod tests {
         )
         .unwrap();
         let returned = extracted
+            .files
             .into_iter()
             .map(|entry| (entry.relative_path, entry.blake3_digest))
             .collect::<Vec<_>>();
@@ -3054,7 +3111,8 @@ mod tests {
             |_| {},
             InspectionMode::WithCallback,
         )
-        .unwrap();
+        .unwrap()
+        .records;
 
         assert_eq!(files, [PathBuf::from("index.js")]);
         assert_eq!(std::fs::read(dir.path().join("index.js")).unwrap(), payload);
@@ -3080,7 +3138,8 @@ mod tests {
             |_| {},
             InspectionMode::WithCallback,
         )
-        .unwrap();
+        .unwrap()
+        .records;
 
         assert_eq!(files, [PathBuf::from("index.js")]);
         assert_eq!(std::fs::read(dir.path().join("index.js")).unwrap(), payload);
@@ -3729,7 +3788,7 @@ mod tests {
                 )
             };
 
-            assert_eq!(extract(LIMIT).unwrap().len(), LIMIT);
+            assert_eq!(extract(LIMIT).unwrap().records.len(), LIMIT);
             let error = extract(LIMIT + 1).unwrap_err().to_string();
             assert!(
                 error.contains("too many files"),
@@ -3979,8 +4038,11 @@ mod tests {
         std::fs::write(archive.path(), &tarball).unwrap();
         let mut expected: Vec<PathBuf> = entries.iter().map(|(path, _)| path.into()).collect();
         expected.sort();
-        let digest_paths = |files: Vec<ExtractedFileDigest>| -> Vec<PathBuf> {
-            files.into_iter().map(|file| file.relative_path).collect()
+        let digest_paths = |tree: ExtractedTree| -> Vec<PathBuf> {
+            tree.files
+                .into_iter()
+                .map(|file| file.relative_path)
+                .collect()
         };
 
         type Route<'a> = Box<dyn Fn(&Path) -> Result<Vec<PathBuf>, LpmError> + 'a>;
@@ -4133,7 +4195,7 @@ mod tests {
             ..DEFAULT_EXTRACTION_LIMITS
         };
 
-        let result: Result<Vec<PathBuf>, LpmError> =
+        let result: Result<Extraction<PathBuf>, LpmError> =
             extract_tarball_from_slice_with_inspector_with_limits(
                 &tgz,
                 dir.path(),
@@ -4163,7 +4225,7 @@ mod tests {
             ..DEFAULT_EXTRACTION_LIMITS
         };
 
-        let result: Result<Vec<PathBuf>, LpmError> =
+        let result: Result<Extraction<PathBuf>, LpmError> =
             extract_tarball_from_slice_with_inspector_with_limits(
                 &tgz,
                 dir.path(),

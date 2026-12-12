@@ -70,8 +70,8 @@ fn public_digest_routes_complete_with_a_low_descriptor_limit() {
             _ => unreachable!(),
         }
         .unwrap_or_else(|error| panic!("{route}: {error}"));
-        assert_eq!(files.len(), entries.len(), "{route}");
-        for file in files {
+        assert_eq!(files.files.len(), entries.len(), "{route}");
+        for file in files.files {
             assert_eq!(
                 std::fs::read(target.path().join(file.relative_path)).unwrap(),
                 b"data"
@@ -171,8 +171,8 @@ fn public_routes_preserve_contents_with_supported_writer_activation() {
                 ),
                 "{route}"
             );
-            assert_eq!(files.len(), entries.len(), "{route}");
-            for (file, name) in files.iter().zip(&names) {
+            assert_eq!(files.files.len(), entries.len(), "{route}");
+            for (file, name) in files.files.iter().zip(&names) {
                 assert_eq!(&file.relative_path, std::path::Path::new(name), "{route}");
                 let bytes = std::fs::read(target.path().join(&file.relative_path)).unwrap();
                 assert_eq!(bytes, b"content", "{route}");

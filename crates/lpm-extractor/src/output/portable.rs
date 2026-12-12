@@ -422,12 +422,15 @@ impl OutputTree {
         Ok(current)
     }
 
-    pub(crate) fn validate(&mut self) -> Result<(), LpmError> {
+    /// Checks every directory the extraction created is still the one it
+    /// created. Directory stamps are Unix-only: this backend's file modes and
+    /// change times differ from what the store's tree walk hashes.
+    pub(crate) fn validate(&mut self) -> Result<Option<Vec<crate::ExtractedDirStamp>>, LpmError> {
         self.parent = None;
         self.recent_parents.clear();
         self.validate_root()?;
         if self.directories.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Sort lexicographically so every recorded ancestor precedes its
         // descendants, allowing each directory to be opened once from an
@@ -472,7 +475,7 @@ impl OutputTree {
             };
             stack.push((path, opened));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn accepted_file_identity(&self, path: &Path) -> Result<Identity, LpmError> {
