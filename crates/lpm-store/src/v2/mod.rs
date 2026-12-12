@@ -47,6 +47,7 @@ pub mod link_meta;
 #[cfg(unix)]
 pub(crate) mod link_preclone;
 pub(crate) mod local_source;
+pub(crate) mod object_record;
 pub mod platform;
 pub mod store;
 pub(crate) mod tree_hash;

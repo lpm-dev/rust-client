@@ -586,6 +586,12 @@ fn apply_plan(
         );
         remove_orphaned_build_locks_in(v2_store, directory)?;
         remove_orphaned_build_entry_locks_in(v2_store, directory, &summary.live_graph_keys)?;
+        // Only ever removes what sits beside an object that is gone, so it
+        // runs whatever the project registry says.
+        add_removed_bytes(
+            &mut summary.bytes_freed_or_eligible,
+            v2_store.sweep_orphan_object_metadata()?,
+        );
 
         // Sweep deferred global-uninstall tombstones. Errors are
         // surfaced via `summary.tombstone_sweep_error` (and a

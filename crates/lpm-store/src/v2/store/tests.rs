@@ -10,15 +10,19 @@ use crate::v2::fs_util::{
 use crate::v2::fs_util::{materialize_into_portable_with_integrity, tmp_sibling};
 use crate::v2::graph_key::{GraphKeyInputs, LinkerModeTag, PeerEntry};
 use crate::v2::integrity::{
-    OBJECT_INTEGRITY_FILENAME, TREE_SNAPSHOT_FILENAME, has_local_source_sentinel,
-    is_complete_object_dir, is_verified_object_dir, local_source_sentinel_path,
-    read_object_integrity, read_tree_snapshot, remove_unusable_object_dir, source_object_integrity,
-    valid_sha256_integrity, write_source_object_integrity, write_tree_object_integrity,
-    write_tree_snapshot,
+    OBJECT_INTEGRITY_FILENAME, OBJECT_METADATA_DIR, TREE_SNAPSHOT_FILENAME, TreeSnapshot,
+    has_local_source_sentinel, is_complete_object_dir, is_verified_object_dir,
+    local_source_sentinel_path, read_object_integrity, read_object_source_sri,
+    read_object_tree_snapshot, read_tree_snapshot, remove_unusable_object_dir,
+    source_object_integrity, valid_sha256_integrity, write_source_object_integrity,
+    write_tree_object_integrity, write_tree_snapshot,
 };
 use crate::v2::link_meta::LinkMetaPlatform;
 #[cfg(unix)]
 use crate::v2::local_source::local_source_fingerprint_path;
+use crate::v2::object_record::{
+    ObjectRecord, object_record_path, read_object_record, replace_object_record,
+};
 use crate::v2::platform::PlatformTuple;
 #[cfg(target_os = "macos")]
 use crate::v2::tree_hash::metadata_hash_implementations_match_for_test;
@@ -27,6 +31,38 @@ use crate::v2::tree_hash::{
 };
 
 const LOCK_RELEASE_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn object_source_sri(object_dir: &Path) -> String {
+    read_object_source_sri(object_dir)
+        .unwrap()
+        .expect("the object records its source SRI")
+}
+
+/// Rewrite an object published with a record the way earlier releases wrote
+/// every object: its identity in its own tree and no record beside it.
+fn move_object_identity_into_tree(object_dir: &Path) {
+    let record = read_object_record(object_dir).expect("the object has a record");
+    std::fs::write(object_dir.join(".integrity"), &record.source_sri).unwrap();
+    std::fs::write(
+        object_dir.join(OBJECT_INTEGRITY_FILENAME),
+        format!("{}\n", record.object_integrity),
+    )
+    .unwrap();
+    std::fs::write(
+        object_dir.join(TREE_SNAPSHOT_FILENAME),
+        serde_json::to_vec(&record.tree_snapshot).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(object_record_path(object_dir).unwrap()).unwrap();
+}
+
+/// Entries of the objects root other than the store's metadata dir.
+fn object_entry_count(store: &Store) -> usize {
+    std::fs::read_dir(store.paths().objects_root())
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_name() != OBJECT_METADATA_DIR)
+        .count()
+}
 
 fn macos_arm64() -> PlatformTuple {
     PlatformTuple::new("darwin", "arm64", None)
@@ -2632,10 +2668,7 @@ fn extract_object_from_file_preserves_integrity_and_security_contract() {
         .extract_object_from_file(file.path(), &integrity)
         .unwrap();
 
-    assert_eq!(
-        std::fs::read_to_string(object.join(".integrity")).unwrap(),
-        integrity
-    );
+    assert_eq!(object_source_sri(&object), integrity);
     assert!(object.join(".lpm-security.json").is_file());
 }
 
@@ -2771,10 +2804,7 @@ fn streamed_object_accepts_declared_integrity_algorithms_and_uses_sha512_identit
             object.path,
             store.paths().object_dir(&canonical_sri).unwrap()
         );
-        assert_eq!(
-            std::fs::read_to_string(object.path.join(".integrity")).unwrap(),
-            canonical_sri
-        );
+        assert_eq!(object_source_sri(&object.path), canonical_sri);
     }
 }
 
@@ -2851,10 +2881,7 @@ fn known_sha512_stream_preserves_declared_algorithms_and_trailing_byte_identity(
                     std::fs::read(object.path.join("package.json")).unwrap(),
                     b"{}"
                 );
-                assert_eq!(
-                    std::fs::read_to_string(object.path.join(".integrity")).unwrap(),
-                    canonical
-                );
+                assert_eq!(object_source_sri(&object.path), canonical);
             }
         }
     }
@@ -4581,8 +4608,8 @@ fn extract_object_from_bytes_populates_object_dir() {
     // End-to-end round trip from raw bytes through SRI
     // computation, extraction, security analysis, and atomic
     // rename. The install pipeline's v2 entry point must produce a
-    // complete object dir (package.json + .integrity +
-    // .lpm-security.json all present).
+    // complete object: package.json and .lpm-security.json in its tree,
+    // its identity in a record beside it.
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let tarball =
@@ -4593,8 +4620,18 @@ fn extract_object_from_bytes_populates_object_dir() {
     assert!(sri.starts_with("sha512-"));
     assert!(obj_dir.is_dir());
     assert!(obj_dir.join("package.json").is_file());
-    assert!(obj_dir.join(".integrity").is_file());
-    assert!(obj_dir.join(OBJECT_INTEGRITY_FILENAME).is_file());
+    assert_eq!(object_source_sri(&obj_dir), sri);
+    assert!(is_complete_object_dir(&obj_dir));
+    for in_tree in [
+        ".integrity",
+        OBJECT_INTEGRITY_FILENAME,
+        TREE_SNAPSHOT_FILENAME,
+    ] {
+        assert!(
+            !obj_dir.join(in_tree).exists(),
+            "{in_tree} lives in the record, not the tree"
+        );
+    }
     // Security cache lives next to the object.
     assert!(
         obj_dir.join(".lpm-security.json").is_file(),
@@ -4734,13 +4771,411 @@ fn extract_object_from_bytes_repairs_malformed_object_tree_sidecar() {
     let (repaired_dir, _sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
 
     assert_eq!(repaired_dir, obj_dir);
-    assert_eq!(
-        std::fs::read_to_string(repaired_dir.join(OBJECT_INTEGRITY_FILENAME))
-            .unwrap()
-            .trim()
-            .len(),
-        "sha256-".len() + 64
+    assert!(valid_sha256_integrity(
+        &read_object_integrity(&repaired_dir).unwrap()
+    ));
+    assert!(!repaired_dir.join(OBJECT_INTEGRITY_FILENAME).exists());
+}
+
+#[test]
+fn a_package_cannot_supply_root_files_named_like_store_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
     );
+    let forged_identity = format!("{}\n", source_object_integrity("sha512-forged"));
+    let tarball = build_test_tarball(&[
+        ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+        (".lpm-object-integrity", forged_identity.as_bytes()),
+        (".Integrity", b"sha512-forged"),
+        (".lpm-security.json", b"{\"schema_version\":1}"),
+        (".LPM-Tree-Snapshot.json", b"{}"),
+        ("lib/.integrity", b"a package file below the root"),
+    ]);
+
+    let (object, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+
+    let names: Vec<_> = std::fs::read_dir(&object)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        names.len(),
+        2,
+        "only package.json and lib/ remain: {names:?}"
+    );
+    assert_eq!(
+        std::fs::read(object.join("lib/.integrity")).unwrap(),
+        b"a package file below the root"
+    );
+    assert_eq!(object_source_sri(&object), sri);
+    let reused = store.reusable_object(&sri).unwrap();
+    assert_eq!(
+        reused.map(|object| object.path),
+        Some(object),
+        "the object is reused, not extracted again"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_package_cannot_supply_a_root_file_whose_name_the_volume_folds_to_a_store_name() {
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::write(probe.path().join(".lpm-\u{17f}ecurity.json"), b"{}").unwrap();
+    if std::fs::symlink_metadata(probe.path().join(".lpm-security.json")).is_err() {
+        return;
+    }
+    for policy in [
+        crate::SecurityAnalysisPolicy::Disabled,
+        crate::SecurityAnalysisPolicy::Enabled,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at_with_policies(dir.path(), ObjectIntegrityPolicy::Source, policy);
+        let tarball = build_test_tarball(&[
+            ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+            ("index.js", b"eval('x')"),
+            (".lpm-\u{17f}ecurity.json", b"{\"shipped\":true}"),
+            (".lpm-tree-\u{17f}napshot.json", b"{}"),
+        ]);
+
+        let (object, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+
+        let names: Vec<_> = std::fs::read_dir(&object)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let expected = if policy.is_enabled() { 3 } else { 2 };
+        assert_eq!(names.len(), expected, "{policy:?}: {names:?}");
+        assert!(!object.join(".lpm-tree-snapshot.json").exists());
+        let key = arc_key("x", "1.0.0");
+        for _ in 0..2 {
+            store
+                .populate_link_entry(LinkEntryRequest {
+                    graph_key: Arc::clone(&key),
+                    source_sri: sri.clone(),
+                    object_dir: object.clone(),
+                    deps: vec![],
+                    platform: Arc::new(sample_meta_platform()),
+                })
+                .unwrap();
+        }
+        let reused = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&key),
+                source_sri: sri.clone(),
+                object_dir: object.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(!reused.freshly_populated, "{policy:?}: the link is reused");
+    }
+}
+
+#[test]
+fn a_tarball_spelling_one_store_name_entry_twice_for_the_volume_is_refused() {
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::write(probe.path().join(".lpm-\u{17f}ecurity.json"), b"{}").unwrap();
+    if std::fs::symlink_metadata(probe.path().join(".lpm-security.json")).is_err() {
+        return;
+    }
+    // Stripping a store name removes one entry and forgets one recorded root,
+    // which holds only while no entry is recorded under two spellings.
+    for entries in [
+        [
+            (".LPM-SECURITY.JSON", "1"),
+            (".lpm-\u{17f}ecurity.json", "2"),
+        ],
+        [
+            (".LPM-SECURITY.JSON/one.js", "1"),
+            (".lpm-\u{17f}ecurity.json/two.js", "2"),
+        ],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+        let tarball = build_test_tarball(&[
+            ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+            (entries[0].0, entries[0].1.as_bytes()),
+            (entries[1].0, entries[1].1.as_bytes()),
+        ]);
+
+        let extracted = store.extract_object_from_bytes_with_policy(
+            &tarball,
+            None,
+            ObjectIntegrityPolicy::Source,
+        );
+
+        let error = extracted.unwrap_err().to_string();
+        assert!(
+            error.contains("aliases") || error.contains("exists"),
+            "{entries:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn an_object_an_earlier_release_rewrote_in_its_tree_is_read_from_its_tree_not_a_stale_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+    let tarball = build_test_tarball(&[
+        ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let record = read_object_record(&object.path).unwrap();
+    move_object_identity_into_tree(&object.path);
+    replace_object_record(
+        &object.path,
+        &ObjectRecord::new(
+            &record.source_sri,
+            format!("sha256-{}", "0".repeat(64)),
+            record.tree_snapshot,
+        ),
+    )
+    .unwrap();
+
+    let reused = store.reusable_object(&sri).unwrap();
+
+    assert_eq!(reused.map(|reused| reused.path), Some(object.path.clone()));
+    assert_eq!(
+        read_object_integrity(&object.path).unwrap(),
+        source_object_integrity(&sri)
+    );
+}
+
+#[test]
+fn a_publish_that_replaces_an_unusable_object_republishes_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let arrived = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let store = Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source)
+        .with_object_publish_barriers(Arc::clone(&arrived), Arc::clone(&resume));
+    let tarball = build_test_tarball(&[
+        ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let object_dir = store.paths().object_dir(&sri).unwrap();
+    let extract = std::thread::spawn(move || store.extract_object_from_bytes(&tarball, None));
+
+    arrived.wait();
+    std::fs::create_dir_all(&object_dir).unwrap();
+    std::fs::write(object_dir.join("package.json"), b"{}").unwrap();
+    std::fs::write(
+        object_dir.join(OBJECT_INTEGRITY_FILENAME),
+        b"sha256-not-hex\n",
+    )
+    .unwrap();
+    resume.wait();
+    let (published, _, _) = extract.join().unwrap().unwrap();
+
+    assert_eq!(published, object_dir);
+    assert!(!published.join(OBJECT_INTEGRITY_FILENAME).exists());
+    assert_eq!(object_source_sri(&published), sri);
+    let checker = Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+    assert!(checker.reusable_object(&sri).unwrap().is_some());
+}
+
+#[test]
+fn an_object_published_while_another_publisher_waits_keeps_its_own_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let barriers = || {
+        (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::Barrier::new(2)),
+        )
+    };
+    let (arrived_first, resume_first) = barriers();
+    let (arrived_second, resume_second) = barriers();
+    let publisher = |arrived: &Arc<std::sync::Barrier>, resume: &Arc<std::sync::Barrier>| {
+        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source)
+            .with_object_publish_barriers(Arc::clone(arrived), Arc::clone(resume))
+    };
+    let first = publisher(&arrived_first, &resume_first);
+    let second = publisher(&arrived_second, &resume_second);
+    let tarball = build_test_tarball(&[
+        ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let second_tarball = tarball.clone();
+
+    let first_publish = std::thread::spawn(move || first.extract_object_from_bytes(&tarball, None));
+    arrived_first.wait();
+    let second_publish =
+        std::thread::spawn(move || second.extract_object_from_bytes(&second_tarball, None));
+    arrived_second.wait();
+    resume_first.wait();
+    let (published, _, _) = first_publish.join().unwrap().unwrap();
+    resume_second.wait();
+    let (reused, _, _) = second_publish.join().unwrap().unwrap();
+
+    assert_eq!(reused, published);
+    assert_eq!(
+        read_object_record(&published)
+            .unwrap()
+            .tree_snapshot
+            .metadata_integrity,
+        compute_tree_metadata_integrity(&published).unwrap(),
+        "the record describes the tree that won the rename"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn object_records_are_never_read_or_removed_through_a_redirected_metadata_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let (object, sri, _) = store
+        .extract_object_from_bytes(&build_test_tarball(&[("package.json", b"{}")]), None)
+        .unwrap();
+    let record = object_record_path(&object).unwrap();
+    let metadata_dir = record.parent().unwrap().to_path_buf();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::rename(&record, outside.join(record.file_name().unwrap())).unwrap();
+    let outside_object_metadata = outside.join(object.file_name().unwrap());
+    std::fs::create_dir(&outside_object_metadata).unwrap();
+    std::fs::write(outside_object_metadata.join("kept"), b"").unwrap();
+    std::fs::remove_dir_all(&metadata_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, &metadata_dir).unwrap();
+    let fresh_process = Store::at(dir.path());
+
+    assert!(read_object_record(&object).is_none());
+    assert!(fresh_process.reusable_object(&sri).unwrap().is_none());
+    assert!(
+        outside.join(record.file_name().unwrap()).exists(),
+        "removing the object leaves the redirected record alone"
+    );
+    assert!(
+        outside_object_metadata.join("kept").exists(),
+        "removing the object leaves a directory beneath the redirected metadata dir alone"
+    );
+}
+
+#[test]
+fn a_published_object_keeps_its_record_when_another_process_removes_an_object_mid_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let arrived = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let store = Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source)
+        .with_object_publish_barriers(Arc::clone(&arrived), Arc::clone(&resume));
+    let tarball = build_test_tarball(&[
+        ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let object_dir = store.paths().object_dir(&sri).unwrap();
+    let extract = std::thread::spawn(move || store.extract_object_from_bytes(&tarball, None));
+
+    arrived.wait();
+    std::fs::create_dir_all(&object_dir).unwrap();
+    std::fs::write(object_dir.join("package.json"), b"{}").unwrap();
+    remove_unusable_object_dir(&object_dir, "by another process").unwrap();
+    resume.wait();
+    let (published, _, _) = extract.join().unwrap().unwrap();
+
+    assert_eq!(published, object_dir);
+    assert_eq!(object_source_sri(&published), sri);
+    let checker = Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+    assert!(checker.reusable_object(&sri).unwrap().is_some());
+}
+
+#[test]
+fn sweeping_object_metadata_keeps_what_present_objects_use_and_removes_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let (kept, kept_sri, _) = store
+        .extract_object_from_bytes(
+            &build_test_tarball(&[("package.json", b"{\"name\":\"kept\"}")]),
+            None,
+        )
+        .unwrap();
+    let (gone, _, _) = store
+        .extract_object_from_bytes(
+            &build_test_tarball(&[("package.json", b"{\"name\":\"gone\"}")]),
+            None,
+        )
+        .unwrap();
+    let kept_sentinel = local_source_sentinel_path(&kept).unwrap();
+    let gone_sentinel = local_source_sentinel_path(&gone).unwrap();
+    for sentinel in [&kept_sentinel, &gone_sentinel] {
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(sentinel, b"1").unwrap();
+    }
+    std::fs::remove_dir_all(&gone).unwrap();
+    let metadata_root = store.paths().objects_root().join(OBJECT_METADATA_DIR);
+    let interrupted_write = metadata_root.join(".lpm-AbCdEfGhIjKlMnOp");
+    std::fs::write(&interrupted_write, b"{").unwrap();
+    let unrelated = metadata_root.join("notes.txt");
+    std::fs::write(&unrelated, b"not the store's").unwrap();
+
+    let freed = store.sweep_orphan_object_metadata().unwrap();
+
+    assert!(freed > 0);
+    assert!(!object_record_path(&gone).unwrap().exists());
+    assert!(!gone_sentinel.parent().unwrap().exists());
+    assert!(!interrupted_write.exists());
+    assert!(read_object_record(&kept).is_some());
+    assert!(kept_sentinel.exists());
+    assert!(unrelated.exists());
+    assert!(store.reusable_object(&kept_sri).unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn sweeping_object_metadata_goes_on_past_an_orphan_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let (gone, _, _) = store
+        .extract_object_from_bytes(
+            &build_test_tarball(&[("package.json", b"{\"name\":\"gone\"}")]),
+            None,
+        )
+        .unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let metadata_root = store.paths().objects_root().join(OBJECT_METADATA_DIR);
+    let stuck = metadata_root.join("sha512-stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("fingerprint"), b"1").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::remove_file(stuck.join("fingerprint")).is_ok() {
+        // Running with privileges that ignore permissions.
+        return;
+    }
+
+    let swept = store.sweep_orphan_object_metadata();
+
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+    swept.unwrap();
+    assert!(!object_record_path(&gone).unwrap().exists());
+    assert!(stuck.join("fingerprint").exists());
+}
+
+#[test]
+fn extract_object_from_bytes_repairs_malformed_object_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+
+    let (obj_dir, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+    std::fs::write(object_record_path(&obj_dir).unwrap(), b"{\"schema\":1").unwrap();
+    assert!(store.reusable_object(&sri).unwrap().is_none());
+
+    let (repaired_dir, _, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+
+    assert_eq!(repaired_dir, obj_dir);
+    assert_eq!(object_source_sri(&repaired_dir), sri);
+    assert!(store.reusable_object(&sri).unwrap().is_some());
 }
 
 #[test]
@@ -4831,7 +5266,7 @@ fn extract_object_from_bytes_source_policy_writes_source_integrity() {
         read_object_integrity(&object.path).unwrap(),
         source_object_integrity(&sri)
     );
-    assert_eq!(read_tree_snapshot(&object.path).unwrap().schema, 2);
+    assert_eq!(read_object_tree_snapshot(&object.path).unwrap().schema, 2);
     assert_eq!(timings.file_count, 2);
     assert_eq!(timings.dir_count, 1);
     assert_eq!(
@@ -4851,7 +5286,8 @@ fn streamed_tree_policy_recreates_a_missing_versioned_snapshot() {
     let (object, sri, _) = store
         .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Tree)
         .unwrap();
-    assert_eq!(read_tree_snapshot(&object.path).unwrap().schema, 2);
+    assert_eq!(read_object_tree_snapshot(&object.path).unwrap().schema, 2);
+    move_object_identity_into_tree(&object.path);
     std::fs::remove_file(object.path.join(TREE_SNAPSHOT_FILENAME)).unwrap();
 
     let reusable = store
@@ -4860,7 +5296,7 @@ fn streamed_tree_policy_recreates_a_missing_versioned_snapshot() {
         .unwrap();
 
     assert_eq!(reusable.path, object.path);
-    assert_eq!(read_tree_snapshot(&reusable.path).unwrap().schema, 2);
+    assert_eq!(read_object_tree_snapshot(&reusable.path).unwrap().schema, 2);
 }
 
 #[test]
@@ -5081,10 +5517,8 @@ fn reusable_object_tree_policy_treats_tampered_snapshotless_source_object_as_mis
     let (object, sri, _) = store
         .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
         .unwrap();
-    let snapshot_path = object.path.join(TREE_SNAPSHOT_FILENAME);
-    if snapshot_path.exists() {
-        std::fs::remove_file(&snapshot_path).unwrap();
-    }
+    move_object_identity_into_tree(&object.path);
+    std::fs::remove_file(object.path.join(TREE_SNAPSHOT_FILENAME)).unwrap();
     std::fs::write(object.path.join("index.js"), b"module.exports = 2;\n").unwrap();
 
     let reusable = store
@@ -5099,8 +5533,9 @@ fn reusable_object_tree_policy_treats_tampered_snapshotless_source_object_as_mis
     );
 }
 
-#[test]
-fn reusable_object_tree_policy_rejects_tampered_source_object_with_matching_snapshot_metadata() {
+fn assert_tree_policy_rejects_tampered_source_object_with_matching_snapshot_metadata(
+    identity_in_tree: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let tarball = build_test_tarball(&[
@@ -5110,21 +5545,33 @@ fn reusable_object_tree_policy_rejects_tampered_source_object_with_matching_snap
     let (object, sri, _) = store
         .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
         .unwrap();
-    let original_snapshot = read_tree_snapshot(&object.path).unwrap();
+    if identity_in_tree {
+        move_object_identity_into_tree(&object.path);
+    }
+    let original_snapshot = read_object_tree_snapshot(&object.path).unwrap();
     std::fs::write(object.path.join("index.js"), b"module.exports = 2;\n").unwrap();
     let current_metadata = compute_tree_metadata_integrity(&object.path).unwrap();
-    write_tree_snapshot(
-        &object.path,
-        &TreeIntegrities {
-            content: original_snapshot.content_integrity,
-            metadata: current_metadata.clone(),
-            metadata_no_ctime: current_metadata,
-            stats: ObjectTreeStats::default(),
-            content_schema: TreeContentSchema::from_snapshot_schema(original_snapshot.schema)
-                .unwrap(),
-        },
-    )
-    .unwrap();
+    let forged = TreeIntegrities {
+        content: original_snapshot.content_integrity,
+        metadata: current_metadata.clone(),
+        metadata_no_ctime: current_metadata,
+        stats: ObjectTreeStats::default(),
+        content_schema: TreeContentSchema::from_snapshot_schema(original_snapshot.schema).unwrap(),
+    };
+    if identity_in_tree {
+        write_tree_snapshot(&object.path, &forged).unwrap();
+    } else {
+        let record = read_object_record(&object.path).unwrap();
+        replace_object_record(
+            &object.path,
+            &ObjectRecord::new(
+                &record.source_sri,
+                record.object_integrity,
+                TreeSnapshot::of_object_tree(&forged),
+            ),
+        )
+        .unwrap();
+    }
 
     let reusable = store
         .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Tree)
@@ -5132,6 +5579,17 @@ fn reusable_object_tree_policy_rejects_tampered_source_object_with_matching_snap
 
     assert!(reusable.is_none());
     assert!(!object.path.exists());
+}
+
+#[test]
+fn reusable_object_tree_policy_rejects_tampered_source_object_with_matching_record_metadata() {
+    assert_tree_policy_rejects_tampered_source_object_with_matching_snapshot_metadata(false);
+}
+
+#[test]
+fn reusable_object_tree_policy_rejects_tampered_source_object_with_matching_in_tree_snapshot_metadata()
+ {
+    assert_tree_policy_rejects_tampered_source_object_with_matching_snapshot_metadata(true);
 }
 
 #[test]
@@ -5175,6 +5633,7 @@ fn extract_object_tree_policy_repairs_snapshotless_source_object_from_fresh_tarb
     let (object, sri, _) = store
         .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
         .unwrap();
+    move_object_identity_into_tree(&object.path);
     std::fs::remove_file(object.path.join(TREE_SNAPSHOT_FILENAME)).unwrap();
 
     let (repaired, repaired_sri, _) = store
@@ -5187,7 +5646,11 @@ fn extract_object_tree_policy_repairs_snapshotless_source_object_from_fresh_tarb
         read_object_integrity(&object.path).unwrap(),
         source_object_integrity(&sri)
     );
-    assert!(object.path.join(TREE_SNAPSHOT_FILENAME).is_file());
+    assert!(read_object_tree_snapshot(&object.path).is_some());
+    assert!(
+        read_object_record(&object.path).is_some(),
+        "the repaired object is published with a record"
+    );
 }
 
 #[test]
@@ -5469,7 +5932,7 @@ fn disabled_source_analysis_skips_fresh_v2_cache_creation() {
     let (path, _, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
 
     assert!(!path.join(".lpm-security.json").exists());
-    assert!(path.join(".integrity").exists());
+    assert!(read_object_source_sri(&path).unwrap().is_some());
 }
 
 #[test]
@@ -6945,12 +7408,7 @@ fn pipelined_object_reuse_still_requires_successful_raw_eof() {
             .contains("injected response-body failure")
     );
     assert!(object.path.join("package.json").exists());
-    assert_eq!(
-        std::fs::read_dir(store.paths().objects_root())
-            .unwrap()
-            .count(),
-        1
-    );
+    assert_eq!(object_entry_count(&store), 1);
 }
 
 #[test]
@@ -7087,10 +7545,7 @@ fn large_file_streaming_preserves_both_inspection_modes_and_fresh_identity() {
                     .len(),
                 lpm_extractor::MAX_HYBRID_BUFFERED_COMPRESSED_SIZE + 1024
             );
-            assert_eq!(
-                std::fs::read_to_string(object.join(".integrity")).unwrap(),
-                sri
-            );
+            assert_eq!(object_source_sri(&object), sri);
             assert_eq!(
                 object.join(".lpm-security.json").is_file(),
                 policy.is_enabled()
@@ -7648,7 +8103,7 @@ fn link_entry_reuses_and_heals_snapshot_after_ctime_change_without_recreating_lo
     // Tampering object_dir without updating its snapshot must invalidate the
     // object snapshot baseline so stale object snapshots are never trusted.
     std::fs::write(object.path.join("index.js"), b"tampered-object").unwrap();
-    let obj_snapshot = read_tree_snapshot(&object.path).unwrap();
+    let obj_snapshot = read_object_tree_snapshot(&object.path).unwrap();
     assert!(
         !object_snapshot_matches_live_object(&object.path, &sri, &obj_snapshot).unwrap(),
         "stale object snapshot must not match a modified live object tree"
@@ -7953,6 +8408,8 @@ fn local_source_object_ignores_trust_restored_store_and_object_snapshot_refuses_
     let (object, sri, _) = store
         .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
         .unwrap();
+    // Local-source objects keep their identity in their tree.
+    move_object_identity_into_tree(&object.path);
     // Mark the object as local-source (forces Tree integrity even under Source policy).
     let local_sentinel = crate::v2::integrity::local_source_sentinel_path(&object.path).unwrap();
     std::fs::create_dir_all(local_sentinel.parent().unwrap()).unwrap();

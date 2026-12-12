@@ -11,6 +11,7 @@ description = "Content-addressable package store for LPM"
 lpm-common = { workspace = true }
 lpm-extractor = { workspace = true }
 lpm-security = { workspace = true }
+cap-std = "4.0.2"
 sha2 = { workspace = true }
 sha1 = { workspace = true }
 # Phase 66 Phase 4a: graph-key hashing for the v2 store layout

@@ -6615,6 +6615,37 @@ async fn install_source_policy_migrates_legacy_tree_link_entry_without_stale_war
     assertions::assert_in_node_modules(project.path(), "is-number");
 }
 
+/// The record a v2 object keeps beside its tree in `objects/.lpm-object-meta/`.
+fn object_record_path(object_dir: &std::path::Path) -> std::path::PathBuf {
+    let name = object_dir.file_name().unwrap().to_str().unwrap();
+    object_dir
+        .parent()
+        .unwrap()
+        .join(".lpm-object-meta")
+        .join(format!("{name}.json"))
+}
+
+fn object_record(object_dir: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(object_record_path(object_dir)).unwrap()).unwrap()
+}
+
+/// Rewrite a v2 object the way releases before tree snapshots wrote it: its
+/// identity in its own tree, no snapshot, no record.
+fn move_object_identity_into_tree_without_snapshot(object_dir: &std::path::Path) {
+    let record = object_record(object_dir);
+    std::fs::write(
+        object_dir.join(".integrity"),
+        record["source_sri"].as_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        object_dir.join(".lpm-object-integrity"),
+        format!("{}\n", record["object_integrity"].as_str().unwrap()),
+    )
+    .unwrap();
+    std::fs::remove_file(object_record_path(object_dir)).unwrap();
+}
+
 #[tokio::test]
 async fn install_tree_policy_migrates_snapshotful_source_object_without_refetch_or_stale_warning() {
     let mock = MockRegistry::start().await;
@@ -6654,13 +6685,12 @@ async fn install_tree_policy_migrates_snapshotful_source_object_without_refetch_
         lpm_store::v2::ObjectIntegrityPolicy::Source,
     );
     let object_dir = v2_store.paths().object_dir(&sri).unwrap();
-    let object_snapshot = object_dir.join(".lpm-tree-snapshot.json");
     assert!(
         v2_store.reusable_object(&sri).unwrap().is_some(),
         "seeded source-mode object must be reusable before tree-policy migration"
     );
     assert!(
-        object_snapshot.is_file(),
+        object_record(&object_dir)["tree_snapshot"]["content_integrity"].is_string(),
         "source-mode objects must carry a tree baseline for later tree-policy migration"
     );
 
@@ -6739,7 +6769,7 @@ async fn install_tree_policy_refetches_snapshotless_source_object_without_stale_
     );
     let object_dir = v2_store.paths().object_dir(&sri).unwrap();
     let object_snapshot = object_dir.join(".lpm-tree-snapshot.json");
-    std::fs::remove_file(&object_snapshot).unwrap();
+    move_object_identity_into_tree_without_snapshot(&object_dir);
     assert!(
         v2_store.reusable_object(&sri).unwrap().is_some(),
         "seeded snapshotless source-mode object must still satisfy source policy"
@@ -6783,8 +6813,12 @@ async fn install_tree_policy_refetches_snapshotless_source_object_without_stale_
     }
     assertions::assert_in_node_modules(project.path(), "is-number");
     assert!(
-        object_snapshot.is_file(),
+        object_record(&object_dir)["tree_snapshot"]["content_integrity"].is_string(),
         "fresh repair must restore the tree snapshot baseline"
+    );
+    assert!(
+        !object_snapshot.exists() && !object_dir.join(".lpm-object-integrity").exists(),
+        "the repaired object keeps its identity in its record"
     );
 }
 
