@@ -187,6 +187,63 @@ fn bench_throughput(c: &mut Criterion) {
         });
     });
     shared_group.finish();
+
+    // Open-string-control regression benchmark (stray 0x9e / unterminated OSC
+    // followed by 1 MiB of matching log lines).
+    let open_ps = PatternSet::build(&[SecretInput::value("DB_USER", "postgres")]);
+    let pg_line =
+        b"2026-12-12T15:00:00Z INFO db::pool connection opened user=postgres db=app status=ok\n";
+    let mut open_osc = Vec::with_capacity(CORPUS_BYTES + pg_line.len());
+    open_osc.extend_from_slice(b"\x1b]0;unterminated ");
+    while open_osc.len() < CORPUS_BYTES {
+        open_osc.extend_from_slice(pg_line);
+    }
+    open_osc.truncate(CORPUS_BYTES);
+
+    let mut open_group = c.benchmark_group("secret_mask/open_string_control");
+    open_group.throughput(Throughput::Bytes(CORPUS_BYTES as u64));
+    open_group.bench_function("unterminated_osc_64k", |b| {
+        let mut out = Vec::with_capacity(CORPUS_BYTES + 1024);
+        b.iter(|| {
+            out.clear();
+            let mut masker = Masker::new(Arc::clone(&open_ps));
+            for chunk in open_osc.chunks(64 * 1024) {
+                masker.feed(black_box(chunk), &mut out);
+            }
+            masker.finish(&mut out);
+            black_box(out.len())
+        });
+    });
+    open_group.finish();
+
+    // Repeated diverging-region regression benchmark (secrets swallowing PM openers).
+    let div_ps = PatternSet::build(&[
+        SecretInput::value("K0", "ABCDEFGHIJKL"),
+        SecretInput::value("K1", "fwylPN0v4DF"),
+    ]);
+    let div_unit = b"ABCDEF\x1b^x\x9cGHIJKL0 ";
+    let div_bytes = 128 * 1024;
+    let mut div_corpus = Vec::with_capacity(div_bytes + div_unit.len());
+    while div_corpus.len() < div_bytes {
+        div_corpus.extend_from_slice(div_unit);
+    }
+    div_corpus.truncate(div_bytes);
+
+    let mut div_group = c.benchmark_group("secret_mask/diverging_regions");
+    div_group.throughput(Throughput::Bytes(div_bytes as u64));
+    div_group.bench_function("repeated_pm_64b", |b| {
+        let mut out = Vec::with_capacity(div_bytes + 1024);
+        b.iter(|| {
+            out.clear();
+            let mut masker = Masker::new(Arc::clone(&div_ps));
+            for chunk in div_corpus.chunks(64) {
+                masker.feed(black_box(chunk), &mut out);
+            }
+            masker.finish(&mut out);
+            black_box(out.len())
+        });
+    });
+    div_group.finish();
 }
 
 criterion_group!(benches, bench_build, bench_throughput);
