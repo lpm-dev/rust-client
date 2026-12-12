@@ -74,6 +74,34 @@ const SECRET_QUERY_PARAM_SEGMENTS: &[&str] = &[
     "auth",
     "apikey",
     "code",
+    "jwt",
+    "session",
+    "bearer",
+];
+
+/// Mundane structural/identifier keys in YAML or dotenv blobs whose short
+/// values (such as `- name: admin` or `namespace: default`) are not standalone
+/// secrets.
+const MUNDANE_KV_KEYS: &[&str] = &[
+    "name",
+    "cluster",
+    "server",
+    "namespace",
+    "context",
+    "current-context",
+    "user",
+    "kind",
+    "apiversion",
+    "host",
+    "hostname",
+    "region",
+    "env",
+    "environment",
+    "stage",
+    "mode",
+    "level",
+    "log_level",
+    "port",
 ];
 
 /// Classification of an input secret fed into [`super::PatternSet::build`].
@@ -376,10 +404,11 @@ fn json_escape(
 }
 
 fn is_json_public_metadata_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
     JSON_PUBLIC_METADATA_KEYS
         .iter()
         .any(|candidate| key.eq_ignore_ascii_case(candidate))
-        || key.len() >= 9 && key[key.len() - 9..].eq_ignore_ascii_case("_cert_url")
+        || (bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"_cert_url"))
 }
 
 fn collect_json_secret_leaves(
@@ -398,6 +427,12 @@ fn collect_json_secret_leaves(
                     serde_json::Value::String(s) => {
                         out.push(Zeroizing::new(s.as_bytes().to_vec()));
                     }
+                    serde_json::Value::Number(n) => {
+                        let s = n.to_string();
+                        if !is_setting_shaped_bytes(s.as_bytes()) {
+                            out.push(Zeroizing::new(s.into_bytes()));
+                        }
+                    }
                     _ => collect_json_secret_leaves(v, out, has_metadata_key),
                 }
             }
@@ -407,6 +442,12 @@ fn collect_json_secret_leaves(
                 match item {
                     serde_json::Value::String(s) => {
                         out.push(Zeroizing::new(s.as_bytes().to_vec()));
+                    }
+                    serde_json::Value::Number(n) => {
+                        let s = n.to_string();
+                        if !is_setting_shaped_bytes(s.as_bytes()) {
+                            out.push(Zeroizing::new(s.into_bytes()));
+                        }
                     }
                     _ => collect_json_secret_leaves(item, out, has_metadata_key),
                 }
@@ -464,9 +505,20 @@ fn is_kv_identifier(bytes: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Extracts `(key, value)` from a trimmed `KEY=VALUE` or YAML `key: value` line.
+fn is_mundane_kv_key(key: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(key) else {
+        return false;
+    };
+    MUNDANE_KV_KEYS
+        .iter()
+        .any(|candidate| s.eq_ignore_ascii_case(candidate))
+}
+
+/// Extracts `(key, value)` from a trimmed `KEY=VALUE`, `export KEY=VALUE`, or
+/// YAML `key: value` line.
 fn extract_kv_line(trimmed: &[u8]) -> Option<(&[u8], &[u8])> {
     let line = trimmed.strip_prefix(b"- ").map_or(trimmed, trim_ascii);
+    let line = line.strip_prefix(b"export ").map_or(line, trim_ascii);
     if let Some(eq) = line.iter().position(|&b| b == b'=') {
         let key = trim_ascii(&line[..eq]);
         if is_kv_identifier(key) {
@@ -506,9 +558,12 @@ fn is_ignorable_multiline_line(line: &[u8]) -> bool {
     if alnum < MIN_PATTERN_BYTES {
         return true;
     }
-    // Skip `KEY=VALUE` or `key: value` lines whose value is short or setting-shaped.
-    if let Some((_, val)) = extract_kv_line(trimmed)
-        && (val.len() < MIN_PATTERN_BYTES || is_setting_shaped_bytes(val))
+    // Skip `KEY=VALUE` or `key: value` lines whose value is short, setting-shaped,
+    // or a mundane identifier (such as `- name: admin`).
+    if let Some((key, val)) = extract_kv_line(trimmed)
+        && (val.len() < MIN_PATTERN_BYTES
+            || is_setting_shaped_bytes(val)
+            || (is_mundane_kv_key(key) && !val.windows(3).any(|w| w == b"://")))
     {
         return true;
     }
@@ -561,6 +616,7 @@ fn extract_url_credentials(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
         if !host_part.is_empty()
             && !host_part.bytes().any(|b| b.is_ascii_whitespace())
             && let Some(colon) = before_at.find(':')
+            && colon < auth_end
         {
             let user = &before_at[..colon];
             let first_after_colon = &rest[colon + 1..auth_end];
@@ -992,10 +1048,19 @@ impl BuilderCtx<'_> {
             return;
         }
         if let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(value) {
+            let mut any_leaf_qualified = false;
             for leaf in &leaves {
+                if leaf.len() >= MIN_PATTERN_BYTES
+                    && (force_secret || !is_setting_shaped_bytes(leaf))
+                {
+                    any_leaf_qualified = true;
+                }
                 self.index_raw_value(key, leaf, force_secret);
+                for cred in extract_url_credentials(leaf) {
+                    self.index_raw_value(key, &cred, force_secret);
+                }
             }
-            if value.len() <= MAX_PATTERN_BYTES && (leaves.is_empty() || !has_metadata_key) {
+            if value.len() <= MAX_PATTERN_BYTES && (!any_leaf_qualified || !has_metadata_key) {
                 self.push_direct(
                     key,
                     needs_word_boundary(value),
@@ -1071,16 +1136,37 @@ impl BuilderCtx<'_> {
             return;
         }
 
-        // JSON objects/arrays fail closed: collect every string leaf except
-        // known public metadata keys, and also keep whole-blob variants unless
-        // the object contains public metadata keys with qualifying secret leaves.
+        // JSON objects/arrays fail closed: collect every non-metadata string
+        // and long numeric leaf, extract embedded URL credentials, and fall
+        // back to whole-blob variants whenever no leaf qualified or no public
+        // metadata keys are present.
         if depth == 0
             && let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(value)
         {
+            let mut any_leaf_qualified = false;
             for leaf in &leaves {
+                if leaf.len() >= MIN_PATTERN_BYTES
+                    && (force_secret || !is_setting_shaped_bytes(leaf))
+                {
+                    any_leaf_qualified = true;
+                }
                 self.index_value(key, leaf, force_secret, 1);
+                for cred in extract_url_credentials(leaf) {
+                    self.index_value(key, &cred, force_secret, 1);
+                    let decoded = percent_decode(&cred);
+                    if decoded.as_slice() != cred.as_slice() {
+                        self.index_value(key, &decoded, force_secret, 1);
+                    }
+                }
+                for query_val in url_secret_query_values(leaf) {
+                    self.index_value(key, &query_val, force_secret, 1);
+                    let decoded = percent_decode(&query_val);
+                    if decoded.as_slice() != query_val.as_slice() {
+                        self.index_value(key, &decoded, force_secret, 1);
+                    }
+                }
             }
-            if value.len() <= MAX_PATTERN_BYTES && (leaves.is_empty() || !has_metadata_key) {
+            if value.len() <= MAX_PATTERN_BYTES && (!any_leaf_qualified || !has_metadata_key) {
                 self.push_exact_and_json(key, value, needs_word_boundary(value));
             }
             return;

@@ -768,9 +768,15 @@ struct MaskerState {
     masked_upto: usize,
     tail_masked_active: bool,
     masked_non_ground_end: Option<usize>,
+    /// Exact `(buf_offset, out_states, diverged)` recorded whenever a region or
+    /// tail mask is emitted, persisted across calls so a later trim resets each
+    /// reading's carried state accurately even after `already_covered`.
+    last_emitted_mask: Option<(usize, [EscapeState; 3], bool)>,
     left: LeftTail,
     min_hold: usize,
     slots: [EscapeSlot; 3],
+    /// Reusable escape view for post-region Ground gap scans.
+    ground_view: EscapeView,
     /// Exact terminal escape states of the bytes already written to `out` up to
     /// `self.emitted` across all three readings.
     out_states: [EscapeState; 3],
@@ -825,6 +831,7 @@ impl Masker {
                 masked_upto: 0,
                 tail_masked_active: false,
                 masked_non_ground_end: None,
+                last_emitted_mask: None,
                 left: LeftTail::default(),
                 min_hold: 0,
                 slots: [
@@ -832,6 +839,7 @@ impl Masker {
                     EscapeSlot::new(true, false),
                     EscapeSlot::new(true, true),
                 ],
+                ground_view: EscapeView::default(),
                 out_states: [
                     EscapeState::reading(false, false),
                     EscapeState::reading(true, false),
@@ -940,6 +948,7 @@ impl Masker {
         self.state.masked_upto = 0;
         self.state.tail_masked_active = false;
         self.state.masked_non_ground_end = None;
+        self.state.last_emitted_mask = None;
         self.state.left.clear();
         self.state.out_states = [
             EscapeState::reading(false, false),
@@ -952,6 +961,8 @@ impl Masker {
             slot.view.text.zeroize();
             slot.view.shrink_if_oversized();
         }
+        self.state.ground_view.text.zeroize();
+        self.state.ground_view.shrink_if_oversized();
     }
 
     fn process(&mut self, release: Option<Release>, eof: bool, out: &mut Vec<u8>) {
@@ -988,6 +999,14 @@ impl Masker {
         let synced_1_with_0 = slot1_initial.same_mode_as(&slot0_initial) && !needs_reading[1];
         let synced_2_with_1 = slot2_initial.same_mode_as(&slot1_initial) && !needs_reading[2];
         let mut any_slot_mid_escape_at_end = false;
+
+        // Defer applying stalled escape-slot holds (`slot_partial_raw_end < len`)
+        // until after initial regions are built, so an unterminated string control
+        // in one reading cannot stall `emit_hold` behind a region another reading
+        // has already completely matched.
+        let mut deferred_slot_holds: [(usize, usize, usize, usize, bool); 3] =
+            [(0, 0, 0, 0, false); 3];
+        let mut deferred_slot_hold_count = 0usize;
 
         for (idx, slot) in st.slots.iter_mut().enumerate() {
             slot.live = false;
@@ -1056,11 +1075,23 @@ impl Masker {
             // the stream. If the held visible partial is >= 4 bytes, mask its
             // visible prefix instead of releasing it raw.
             if len.saturating_sub(slot_mask_hold) <= max_escape_raw_hold {
-                mask_hold = mask_hold.min(slot_mask_hold);
-                emit_hold = emit_hold.min(slot_emit_hold);
-                max_text_partial = max_text_partial.max(slot_text_partial);
-                if raw_slot_text_partial > 0 {
-                    max_slot_partial_raw_end = max_slot_partial_raw_end.max(slot_partial_raw_end);
+                if !flush && raw_slot_text_partial > 0 && slot_partial_raw_end < len {
+                    deferred_slot_holds[deferred_slot_hold_count] = (
+                        slot_emit_hold,
+                        slot_mask_hold,
+                        slot_text_partial,
+                        slot_partial_raw_end,
+                        true,
+                    );
+                    deferred_slot_hold_count += 1;
+                } else {
+                    mask_hold = mask_hold.min(slot_mask_hold);
+                    emit_hold = emit_hold.min(slot_emit_hold);
+                    max_text_partial = max_text_partial.max(slot_text_partial);
+                    if raw_slot_text_partial > 0 {
+                        max_slot_partial_raw_end =
+                            max_slot_partial_raw_end.max(slot_partial_raw_end);
+                    }
                 }
             } else if slot_text_partial >= MIN_PATTERN_BYTES
                 && slot_partial_raw_end > slot_mask_hold
@@ -1081,6 +1112,51 @@ impl Masker {
             }
         }
 
+        st.all_commits.clear();
+        st.all_commits.extend_from_slice(&st.raw_commits);
+        for slot in &st.slots {
+            st.all_commits.extend_from_slice(&slot.commits);
+        }
+        st.all_commits.extend_from_slice(&cap_commits);
+
+        let any_escape_activity = esc_present
+            || needs_reading[1]
+            || needs_reading[2]
+            || st.slots.iter().any(|s| s.carried_state.is_some())
+            || st.out_states.iter().any(|s| !s.is_ground())
+            || st.masked_non_ground_end.is_some()
+            || st.last_emitted_mask.is_some();
+
+        rebuild_regions(
+            &st.buf,
+            st.emitted,
+            &mut st.all_commits,
+            &mut st.regions,
+            &st.slots,
+            synced_1_with_0,
+            synced_2_with_1,
+            any_escape_activity,
+        );
+
+        for &(s_emit, s_mask, s_text_partial, s_raw_end, _) in
+            &deferred_slot_holds[..deferred_slot_hold_count]
+        {
+            let superseded_by_region = st
+                .regions
+                .iter()
+                .any(|r| r.start <= s_mask && s_raw_end <= r.end && r.end < len);
+            if !superseded_by_region {
+                mask_hold = mask_hold.min(s_mask);
+                emit_hold = emit_hold.min(s_emit);
+                max_text_partial = max_text_partial.max(s_text_partial);
+                max_slot_partial_raw_end = max_slot_partial_raw_end.max(s_raw_end);
+            }
+        }
+
+        // Preserve the true partial-match start for `trim_anchor` before
+        // `min_hold` overrides `emit_hold`, so short keystrokes and public URL
+        // schemes are echoed immediately without discarding match context.
+        let context_hold = emit_hold;
         if !flush && st.min_hold > 0 && max_text_partial < st.min_hold {
             emit_hold = len;
             mask_hold = len;
@@ -1096,189 +1172,246 @@ impl Masker {
             emit_hold -= 1;
         }
 
-        st.all_commits.clear();
-        st.all_commits.extend_from_slice(&st.raw_commits);
-        for slot in &st.slots {
-            st.all_commits.extend_from_slice(&slot.commits);
-        }
-        st.all_commits.extend_from_slice(&cap_commits);
-
-        let any_escape_activity = esc_present
-            || needs_reading[1]
-            || needs_reading[2]
-            || st.slots.iter().any(|s| s.carried_state.is_some())
-            || st.out_states.iter().any(|s| !s.is_ground())
-            || st.masked_non_ground_end.is_some();
-
-        rebuild_regions(
-            &st.buf,
-            st.emitted,
-            &mut st.all_commits,
-            &mut st.regions,
-            &st.slots,
-            synced_1_with_0,
-            synced_2_with_1,
-            any_escape_activity,
-        );
-
         // Whenever a masked region (or an earlier masked tail) leaves any
-        // reading in a non-Ground input state at its end, the actual output
-        // after `[hidden:...]` is in Ground in all three readings. Rescan the
-        // tail from Ground across all needed readings until a fixpoint.
-        let mut ground_sgr_layers: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+        // reading in a non-Ground input state while the actual emitted output
+        // is in Ground, scan the inter-region gaps linearly in O(N) across all
+        // needed readings. Skipping already-committed regions avoids re-parsing
+        // escape openers those regions already removed and prevents O(R * N)
+        // rescanning when many secrets swallow openers in one buffer.
+        let mut ground_sgr_segs: Vec<(u32, u32)> = Vec::new();
         let mut last_diverged_ground_end: Option<usize> = None;
         if any_escape_activity {
-            let mut last_ground_from: Option<usize> = None;
-            let mut checked_up_to: usize = 0;
-            let mut seeded = st.masked_non_ground_end.filter(|&p| p < len);
-            let mut ground_view = EscapeView::default();
-
-            for _ in 0..64 {
-                let next_rescan = if let Some(s) = seeded.take() {
-                    Some(s)
-                } else {
+            let ground_view = &mut st.ground_view;
+            for _ in 0..4 {
+                let first_div = st.masked_non_ground_end.filter(|&p| p < len).or_else(|| {
                     st.regions
                         .iter()
                         .find(|r| {
-                            r.end > checked_up_to
-                                && r.end < len
+                            r.end < len
                                 && region_diverged_to_ground(
                                     &st.buf,
                                     &st.slots,
                                     synced_1_with_0,
                                     synced_2_with_1,
-                                    last_ground_from,
                                     r.start,
                                     r.end,
                                 )
                         })
                         .map(|r| r.end)
-                };
-
-                let Some(rescan_from) = next_rescan else {
+                });
+                let Some(start_pos) = first_div else {
                     break;
                 };
-                checked_up_to = rescan_from;
-                last_ground_from = Some(rescan_from);
-                last_diverged_ground_end = Some(rescan_from);
-
-                let tail = &st.buf[rescan_from..];
-                let tail_esc = has_esc(tail);
-                let tail_utf8_c1 = has_utf8_c1(tail);
-                let tail_raw_c1 = has_raw_c1(tail);
-                if !tail_esc && !tail_utf8_c1 && !tail_raw_c1 {
-                    continue;
-                }
+                last_diverged_ground_end = Some(start_pos);
 
                 let mut extra_all: Vec<Commit> = Vec::new();
-                let mut best_sgr_segs: Option<Vec<(u32, u32)>> = None;
-                let modes = [
-                    (false, false, tail_esc),
-                    (true, false, tail_utf8_c1),
-                    (true, true, tail_raw_c1),
+                let mut gap_states = [
+                    EscapeState::reading(false, false),
+                    EscapeState::reading(true, false),
+                    EscapeState::reading(true, true),
                 ];
-                let mut left_at_rescan = LeftTail::default();
-                left_at_rescan.update_from_slice(b"]");
+                let mut gap_start = start_pos;
+                let mut reg_idx = st.regions.partition_point(|r| r.end <= gap_start);
+                let mut left_at_gap = LeftTail::default();
+                left_at_gap.update_from_slice(b"]");
 
-                for (utf8_c1, raw_c1, active) in modes {
-                    if !active {
-                        continue;
-                    }
-                    ground_view.build(tail, EscapeState::reading(utf8_c1, raw_c1));
-                    if ground_view.segs.is_empty() {
-                        continue;
-                    }
-                    if !ground_view
-                        .state_at(tail, EscapeState::reading(utf8_c1, raw_c1), tail.len())
-                        .is_ground()
-                    {
-                        any_slot_mid_escape_at_end = true;
-                    }
-                    let mut extra = Vec::new();
-                    let outcome = ps.collect_commits(
-                        &ground_view.text,
-                        left_at_rescan,
-                        flush,
-                        true,
-                        &mut extra,
-                    );
-                    let map = &ground_view.map;
-                    let extra_emit = if outcome.emit_hold >= map.len() {
-                        len
-                    } else {
-                        rescan_from + map[outcome.emit_hold] as usize
-                    };
-                    let extra_mask = if outcome.mask_hold >= map.len() {
-                        len
-                    } else {
-                        rescan_from + map[outcome.mask_hold] as usize
-                    };
-                    let raw_extra_partial =
-                        ground_view.text.len().saturating_sub(outcome.mask_hold);
-                    let extra_partial = if raw_extra_partial > 0
-                        && ps.is_public_scheme_only(&ground_view.text[outcome.mask_hold..])
-                    {
-                        0
-                    } else {
-                        raw_extra_partial
-                    };
-                    let extra_partial_raw_end = if raw_extra_partial > 0 && !map.is_empty() {
-                        rescan_from + map[ground_view.text.len() - 1] as usize + 1
-                    } else {
-                        0
-                    };
-                    if len.saturating_sub(extra_mask) <= max_escape_raw_hold {
-                        emit_hold = emit_hold.min(extra_emit);
-                        mask_hold = mask_hold.min(extra_mask);
-                        max_text_partial = max_text_partial.max(extra_partial);
-                        if raw_extra_partial > 0 {
-                            max_slot_partial_raw_end =
-                                max_slot_partial_raw_end.max(extra_partial_raw_end);
+                loop {
+                    let next_region = st.regions.get(reg_idx).copied();
+                    let gap_end = next_region.map_or(len, |r| r.start.min(len));
+                    let is_final_gap = next_region.is_none() || gap_end >= len;
+
+                    if gap_start < gap_end {
+                        let gap = &st.buf[gap_start..gap_end];
+                        let gap_esc = has_esc(gap);
+                        let gap_utf8 = has_utf8_c1(gap);
+                        let gap_raw = has_raw_c1(gap);
+                        let all_ground = gap_states.iter().all(|s| s.is_mode_ground());
+
+                        if !all_ground || gap_esc || gap_utf8 || gap_raw {
+                            let sync1 = gap_states[1].same_mode_as(&gap_states[0]) && !gap_utf8;
+                            let sync2 = gap_states[2].same_mode_as(&gap_states[1]) && !gap_raw;
+                            let run_flags = [
+                                gap_esc || !gap_states[0].is_mode_ground(),
+                                !sync1
+                                    && (gap_utf8
+                                        || !gap_states[1].is_mode_ground()
+                                        || (!gap_states[1].same_mode_as(&gap_states[0])
+                                            && gap_esc)),
+                                !sync2
+                                    && (gap_raw
+                                        || !gap_states[2].is_mode_ground()
+                                        || (!gap_states[2].same_mode_as(&gap_states[1])
+                                            && (gap_esc || gap_utf8))),
+                            ];
+                            let mut next_gap_states = gap_states;
+                            for mode_idx in 0..3 {
+                                if !run_flags[mode_idx] {
+                                    continue;
+                                }
+                                let initial = gap_states[mode_idx];
+                                ground_view.build(gap, initial);
+                                next_gap_states[mode_idx] =
+                                    ground_view.state_at(gap, initial, gap.len());
+                                if ground_view.segs.is_empty() && initial.is_mode_ground() {
+                                    continue;
+                                }
+                                if is_final_gap && !next_gap_states[mode_idx].is_mode_ground() {
+                                    any_slot_mid_escape_at_end = true;
+                                }
+                                let mut extra = Vec::new();
+                                let outcome = ps.collect_commits(
+                                    &ground_view.text,
+                                    left_at_gap,
+                                    flush || !is_final_gap,
+                                    true,
+                                    &mut extra,
+                                );
+                                let map = &ground_view.map;
+                                if is_final_gap {
+                                    let extra_emit = if outcome.emit_hold >= map.len() {
+                                        len
+                                    } else {
+                                        gap_start + map[outcome.emit_hold] as usize
+                                    };
+                                    let extra_mask = if outcome.mask_hold >= map.len() {
+                                        len
+                                    } else {
+                                        gap_start + map[outcome.mask_hold] as usize
+                                    };
+                                    let raw_extra_partial =
+                                        ground_view.text.len().saturating_sub(outcome.mask_hold);
+                                    let extra_partial = if raw_extra_partial > 0
+                                        && ps.is_public_scheme_only(
+                                            &ground_view.text[outcome.mask_hold..],
+                                        ) {
+                                        0
+                                    } else {
+                                        raw_extra_partial
+                                    };
+                                    let extra_partial_raw_end =
+                                        if raw_extra_partial > 0 && !map.is_empty() {
+                                            gap_start + map[ground_view.text.len() - 1] as usize + 1
+                                        } else {
+                                            0
+                                        };
+                                    if len.saturating_sub(extra_mask) <= max_escape_raw_hold {
+                                        emit_hold = emit_hold.min(extra_emit);
+                                        mask_hold = mask_hold.min(extra_mask);
+                                        max_text_partial = max_text_partial.max(extra_partial);
+                                        if raw_extra_partial > 0 {
+                                            max_slot_partial_raw_end =
+                                                max_slot_partial_raw_end.max(extra_partial_raw_end);
+                                        }
+                                    } else if extra_partial >= MIN_PATTERN_BYTES
+                                        && extra_partial_raw_end > extra_mask
+                                    {
+                                        extra_all.push(Commit {
+                                            start: extra_mask,
+                                            end: extra_partial_raw_end,
+                                            win_end: extra_partial_raw_end,
+                                            key: GENERIC_MASK_KEY,
+                                            is_direct: false,
+                                        });
+                                    }
+                                }
+                                for mut c in extra {
+                                    c.start = gap_start + map[c.start] as usize;
+                                    c.end = gap_start + map[c.end - 1] as usize + 1;
+                                    c.win_end = c.end;
+                                    extra_all.push(c);
+                                }
+                                if mode_idx == 0 && !ground_view.segs.is_empty() {
+                                    let shift = gap_start as u32;
+                                    ground_sgr_segs.extend(
+                                        ground_view
+                                            .segs
+                                            .iter()
+                                            .map(|&(s, e)| (s + shift, e + shift)),
+                                    );
+                                }
+                            }
+                            if sync1 {
+                                next_gap_states[1] = next_gap_states[0].with_flags(true, false);
+                            }
+                            if sync2 {
+                                next_gap_states[2] = next_gap_states[1].with_flags(true, true);
+                            }
+                            gap_states = next_gap_states;
                         }
-                    } else if extra_partial >= MIN_PATTERN_BYTES
-                        && extra_partial_raw_end > extra_mask
-                    {
-                        extra_all.push(Commit {
-                            start: extra_mask,
-                            end: extra_partial_raw_end,
-                            win_end: extra_partial_raw_end,
-                            key: GENERIC_MASK_KEY,
-                            is_direct: false,
-                        });
                     }
-                    for mut c in extra {
-                        c.start = rescan_from + map[c.start] as usize;
-                        c.end = rescan_from + map[c.end - 1] as usize + 1;
-                        c.win_end = c.end;
-                        extra_all.push(c);
+
+                    let Some(reg) = next_region else {
+                        break;
+                    };
+                    if reg.end >= len {
+                        break;
                     }
-                    if !raw_c1 {
-                        let shift = rescan_from as u32;
-                        best_sgr_segs = Some(
-                            ground_view
-                                .segs
-                                .iter()
-                                .map(|&(s, e)| (s + shift, e + shift))
-                                .collect(),
-                        );
-                    }
-                }
-                if let Some(segs) = best_sgr_segs {
-                    ground_sgr_layers.push((rescan_from, segs));
-                }
-                if !extra_all.is_empty() {
-                    st.all_commits.extend_from_slice(&extra_all);
-                    rebuild_regions(
+                    // Step over `reg` according to what emitting `[hidden:...]`
+                    // leaves in `gap_states`.
+                    let forces_st = needs_ground_reset_before_mask(
+                        &gap_states,
                         &st.buf,
-                        st.emitted,
-                        &mut st.all_commits,
-                        &mut st.regions,
                         &st.slots,
                         synced_1_with_0,
                         synced_2_with_1,
-                        any_escape_activity,
+                        reg.end,
                     );
+                    if forces_st {
+                        gap_states = [
+                            EscapeState::reading(false, false),
+                            EscapeState::reading(true, false),
+                            EscapeState::reading(true, true),
+                        ];
+                    } else {
+                        for state in &mut gap_states {
+                            if state.is_mode_ground() {
+                                *state =
+                                    EscapeState::reading(state.is_utf8_c1(), state.is_raw_c1());
+                            }
+                        }
+                    }
+                    if gap_states.iter().all(|s| s.is_mode_ground())
+                        && !all_readings_ground_at(
+                            &st.buf,
+                            &st.slots,
+                            synced_1_with_0,
+                            synced_2_with_1,
+                            reg.end,
+                        )
+                    {
+                        last_diverged_ground_end = Some(reg.end);
+                    }
+                    gap_start = reg.end;
+                    reg_idx += 1;
+                    left_at_gap.clear();
+                    left_at_gap.update_from_slice(b"]");
                 }
+
+                if extra_all.is_empty() {
+                    break;
+                }
+                let prev_region_count = st.regions.len();
+                let prev_total_covered: usize = st.regions.iter().map(|r| r.end - r.start).sum();
+                st.all_commits.extend_from_slice(&extra_all);
+                rebuild_regions(
+                    &st.buf,
+                    st.emitted,
+                    &mut st.all_commits,
+                    &mut st.regions,
+                    &st.slots,
+                    synced_1_with_0,
+                    synced_2_with_1,
+                    any_escape_activity,
+                );
+                let new_total_covered: usize = st.regions.iter().map(|r| r.end - r.start).sum();
+                if st.regions.len() == prev_region_count && new_total_covered == prev_total_covered
+                {
+                    break;
+                }
+            }
+            if !ground_sgr_segs.is_empty() {
+                ground_sgr_segs.sort_unstable();
+                ground_sgr_segs.dedup();
             }
         }
 
@@ -1319,7 +1452,7 @@ impl Masker {
             }
         }
 
-        let trim_anchor = emit_hold.min(emit_boundary);
+        let trim_anchor = context_hold.min(emit_hold).min(emit_boundary);
         let emit_boundary = emit_boundary.max(st.emitted).min(len);
         let mask_boundary = mask_boundary.max(emit_boundary).min(len);
 
@@ -1353,7 +1486,6 @@ impl Masker {
         let mut pos = st.emitted;
         let mut tail_masked = false;
         let mut tail_masked_end: usize = 0;
-        let mut last_ground_mask_end: Option<usize> = None;
         // When no bytes currently in `st.buf` have been masked (`st.masked_upto == 0`),
         // every byte in `st.buf[..pos]` was emitted verbatim, so `st.out_states`
         // matches `reading_state_at(..., pos)` in O(log segs) with zero extra scan.
@@ -1373,7 +1505,7 @@ impl Masker {
                     &st.slots,
                     synced_1_with_0,
                     synced_2_with_1,
-                    &ground_sgr_layers,
+                    &ground_sgr_segs,
                     st.emitted,
                     pos,
                     region.start,
@@ -1402,7 +1534,8 @@ impl Masker {
             }
             out_synced_with_slots = false;
             let already_covered = region.start < st.emitted && st.masked_upto >= st.emitted;
-            let covered_by_tail = tail_masked && region.start >= mask_boundary;
+            let covered_by_tail =
+                tail_masked && region.start >= mask_boundary && region.end <= tail_mask_limit;
             let out_before = out.len();
             if !already_covered && !covered_by_tail {
                 if any_escape_activity
@@ -1431,17 +1564,22 @@ impl Masker {
             // Re-emit strictly validated CSI SGR sequences inside the masked
             // range so terminal colours survive without ever exposing string
             // control payloads in any reading.
-            reemit_validated_sgr(
-                &st.buf,
-                &st.slots,
-                &ground_sgr_layers,
-                from,
-                region.end,
-                out,
-            );
+            reemit_validated_sgr(&st.buf, &st.slots, &ground_sgr_segs, from, region.end, out);
             step_out_states(&mut st.out_states, &out[out_before..], any_escape_activity);
-            if st.out_states.iter().all(|s| s.is_ground()) {
-                last_ground_mask_end = Some(region.end);
+            if any_escape_activity {
+                let diverged = last_diverged_ground_end == Some(region.end)
+                    || region_diverged_to_ground(
+                        &st.buf,
+                        &st.slots,
+                        synced_1_with_0,
+                        synced_2_with_1,
+                        region.start,
+                        region.end,
+                    );
+                st.last_emitted_mask = Some((region.end, st.out_states, diverged));
+                if st.out_states.iter().all(|s| s.is_mode_ground()) && diverged {
+                    st.masked_non_ground_end = Some(region.end);
+                }
             }
 
             st.masked_upto = st.masked_upto.max(region.end);
@@ -1455,7 +1593,7 @@ impl Masker {
                 &st.slots,
                 synced_1_with_0,
                 synced_2_with_1,
-                &ground_sgr_layers,
+                &ground_sgr_segs,
                 st.emitted,
                 pos,
                 end,
@@ -1486,17 +1624,18 @@ impl Masker {
             let masked_to = tail_masked_end.max(mask_boundary).min(end);
             st.masked_upto = st.masked_upto.max(masked_to);
             st.tail_masked_active = true;
-            if any_escape_activity
-                && !all_readings_ground_at(
+            if any_escape_activity {
+                let diverged = !all_readings_ground_at(
                     &st.buf,
                     &st.slots,
                     synced_1_with_0,
                     synced_2_with_1,
-                    None,
                     masked_to,
-                )
-            {
-                st.masked_non_ground_end = Some(masked_to);
+                );
+                st.last_emitted_mask = Some((masked_to, st.out_states, diverged));
+                if diverged {
+                    st.masked_non_ground_end = Some(masked_to);
+                }
             }
         }
 
@@ -1511,40 +1650,31 @@ impl Masker {
         {
             cut -= 1;
         }
-        // Never leave already-masked region bytes at the front of `st.buf`:
-        // their raw escape bytes were replaced by `[hidden:...]` and must not
-        // be re-parsed on the next chunk.
-        for region in &st.regions {
-            if region.start < cut && cut < region.end && region.end <= st.emitted {
-                cut = region.end;
+        // Only advance `cut` past an already-masked escape region when doing so
+        // stays within `anchor`, so overlapping plain matches never lose tail
+        // context bytes.
+        if any_escape_activity {
+            for region in &st.regions {
+                if region.start < cut
+                    && cut < region.end
+                    && region.end <= anchor
+                    && region.end <= st.emitted
+                {
+                    cut = region.end;
+                }
             }
         }
         if cut > 0 {
             let cut_u32 = cut as u32;
-            let mut last_reset_at = last_ground_mask_end.filter(|&e| e <= cut);
-            if let Some(mng) = st.masked_non_ground_end
-                && mng <= cut
-            {
-                last_reset_at = Some(last_reset_at.map_or(mng, |prev| prev.max(mng)));
-            }
+            let persisted_reset = st
+                .last_emitted_mask
+                .filter(|&(reset_at, _, _)| reset_at <= cut);
 
-            if let Some(reset_at) = last_reset_at {
-                let diverged_at_reset = last_diverged_ground_end == Some(reset_at)
-                    || (any_escape_activity
-                        && !all_readings_ground_at(
-                            &st.buf,
-                            &st.slots,
-                            synced_1_with_0,
-                            synced_2_with_1,
-                            None,
-                            reset_at,
-                        ));
-                // Every Ground-ending mask leaves all three readings in Ground.
-                // Step plain bytes after `reset_at` up to `cut` for the exact
-                // post-cut escape state. When the mask replaced a non-Ground
-                // escape opener, use `]` as the post-mask left context so
-                // chunked runs match the one-shot Ground rescan.
-                for slot in &mut st.slots {
+            if let Some((reset_at, reset_states, diverged_at_reset)) = persisted_reset {
+                // Step plain bytes after the last emitted mask up to `cut` from
+                // the exact per-reading output states recorded when that mask
+                // was written, even if a later call saw `already_covered`.
+                for (idx, slot) in st.slots.iter_mut().enumerate() {
                     if diverged_at_reset {
                         slot.left.clear();
                         slot.left.update_from_slice(b"]");
@@ -1556,7 +1686,7 @@ impl Masker {
                     } else {
                         slot.left.update_from_slice(&st.buf[..cut]);
                     }
-                    let mut next = EscapeState::reading(slot.utf8_c1, slot.raw_c1);
+                    let mut next = reset_states[idx];
                     if cut > reset_at {
                         let mut resolved = false;
                         for &byte in &st.buf[reset_at..cut] {
@@ -1620,6 +1750,11 @@ impl Masker {
             st.masked_non_ground_end = st
                 .masked_non_ground_end
                 .and_then(|pos| pos.checked_sub(cut).filter(|&p| p > 0));
+            st.last_emitted_mask = st.last_emitted_mask.and_then(|(pos, states, div)| {
+                pos.checked_sub(cut)
+                    .filter(|&p| p > 0)
+                    .map(|p| (p, states, div))
+            });
             if st.buf.len() <= 4096 && st.buf.capacity() > MAX_RETAINED_BUF_CAP {
                 st.buf.shrink_to(TARGET_RETAINED_BUF_CAP);
             }
@@ -1664,18 +1799,18 @@ fn sync_out_states_from_slots(
     synced_2_with_1: bool,
     pos: usize,
 ) {
-    let s0 = reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, None, 0, pos);
+    let s0 = reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, 0, pos);
     out_states[0] = s0.with_flags(false, false);
     let s1 = if synced_1_with_0 {
         s0
     } else {
-        reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, None, 1, pos)
+        reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, 1, pos)
     };
     out_states[1] = s1.with_flags(true, false);
     let s2 = if synced_2_with_1 {
         s1
     } else {
-        reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, None, 2, pos)
+        reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, 2, pos)
     };
     out_states[2] = s2.with_flags(true, true);
 }
@@ -1683,6 +1818,18 @@ fn sync_out_states_from_slots(
 #[inline]
 fn step_out_states(states: &mut [EscapeState; 3], bytes: &[u8], any_escape_activity: bool) {
     if !any_escape_activity || bytes.is_empty() {
+        return;
+    }
+    // Fast path: when no reading is in an escape header or mid-UTF-8/C2
+    // sequence and `bytes` is pure printable ASCII / newline / tab, neither
+    // Ground nor StringControl state can change.
+    if states
+        .iter()
+        .all(|s| !s.is_in_escape_header() && s.is_clean_byte_boundary())
+        && bytes
+            .iter()
+            .all(|&b| (0x20..0x7f).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+    {
         return;
     }
     let mut resolved = false;
@@ -1713,25 +1860,9 @@ fn reading_state_at(
     slots: &[EscapeSlot; 3],
     synced_1_with_0: bool,
     synced_2_with_1: bool,
-    ground_from: Option<usize>,
     idx: usize,
     pos: usize,
 ) -> EscapeState {
-    if let Some(gf) = ground_from
-        && pos >= gf
-    {
-        let (u, r) = match idx {
-            0 => (false, false),
-            1 => (true, false),
-            _ => (true, true),
-        };
-        let mut st = EscapeState::reading(u, r);
-        let mut resolved = false;
-        for &byte in &buf[gf..pos] {
-            st.step(byte, &mut resolved);
-        }
-        return st;
-    }
     let src = effective_slot_idx(idx, synced_1_with_0, synced_2_with_1);
     let slot = &slots[src];
     if slot.live {
@@ -1742,14 +1873,14 @@ fn reading_state_at(
 }
 
 /// Returns `true` when replacing `buf[start..end]` with `[hidden:...]` (plus an
-/// optional `\x1b\\` Ground reset) leaves at least one reading in Ground in the
-/// output even though the raw input left that reading in a non-Ground state.
+/// optional `\x1b\\` Ground reset) leaves at least one reading in Ground mode
+/// in the output even though the raw input left that reading in a non-Ground
+/// mode.
 fn region_diverged_to_ground(
     buf: &[u8],
     slots: &[EscapeSlot; 3],
     synced_1_with_0: bool,
     synced_2_with_1: bool,
-    ground_from: Option<usize>,
     start: usize,
     end: usize,
 ) -> bool {
@@ -1757,24 +1888,8 @@ fn region_diverged_to_ground(
     let mut end_states = [EscapeState::reading(false, false); 3];
     let mut any_forces_st = false;
     for idx in 0..3 {
-        let s = reading_state_at(
-            buf,
-            slots,
-            synced_1_with_0,
-            synced_2_with_1,
-            ground_from,
-            idx,
-            start,
-        );
-        let e = reading_state_at(
-            buf,
-            slots,
-            synced_1_with_0,
-            synced_2_with_1,
-            ground_from,
-            idx,
-            end,
-        );
+        let s = reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, idx, start);
+        let e = reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, idx, end);
         if s.is_in_escape_header() || (s.is_in_string_control() && !e.is_in_string_control()) {
             any_forces_st = true;
         }
@@ -1782,8 +1897,8 @@ fn region_diverged_to_ground(
         end_states[idx] = e;
     }
     for idx in 0..3 {
-        let out_is_ground = any_forces_st || start_states[idx].is_ground();
-        if out_is_ground && !end_states[idx].is_ground() {
+        let out_is_ground = any_forces_st || start_states[idx].is_mode_ground();
+        if out_is_ground && !end_states[idx].is_mode_ground() {
             return true;
         }
     }
@@ -1795,20 +1910,10 @@ fn all_readings_ground_at(
     slots: &[EscapeSlot; 3],
     synced_1_with_0: bool,
     synced_2_with_1: bool,
-    ground_from: Option<usize>,
     pos: usize,
 ) -> bool {
     (0..3).all(|idx| {
-        reading_state_at(
-            buf,
-            slots,
-            synced_1_with_0,
-            synced_2_with_1,
-            ground_from,
-            idx,
-            pos,
-        )
-        .is_ground()
+        reading_state_at(buf, slots, synced_1_with_0, synced_2_with_1, idx, pos).is_mode_ground()
     })
 }
 
@@ -1843,7 +1948,6 @@ fn rebuild_regions(
                     slots,
                     synced_1_with_0,
                     synced_2_with_1,
-                    None,
                     region.start - 1,
                 )
             {
@@ -1866,59 +1970,60 @@ fn rebuild_regions(
     }
 }
 
-/// Re-emits strictly validated CSI SGR sequences (`ESC [ ... m` or
-/// `\xc2\x9b ... m`) wholly contained in `buf[from..to]`.
+/// Re-emits strictly validated 7-bit CSI SGR sequences (`ESC [ ... m`) wholly
+/// contained in `buf[from..to]`.
 fn reemit_validated_sgr(
     buf: &[u8],
     slots: &[EscapeSlot; 3],
-    ground_sgr_layers: &[(usize, Vec<(u32, u32)>)],
+    ground_sgr_segs: &[(u32, u32)],
     from: usize,
     to: usize,
     out: &mut Vec<u8>,
 ) {
-    let emit_from_segs = |segs: &[(u32, u32)], lo: usize, hi: usize, out: &mut Vec<u8>| {
-        if lo >= hi {
-            return;
-        }
-        let first = segs.partition_point(|&(s, _)| (s as usize) < lo);
-        for &(seg_start, seg_end) in &segs[first..] {
-            let (seg_start, seg_end) = (seg_start as usize, seg_end as usize);
-            if seg_start >= hi {
-                break;
-            }
-            if seg_end <= hi && is_validated_csi_sgr(&buf[seg_start..seg_end]) {
-                out.extend_from_slice(&buf[seg_start..seg_end]);
-            }
-        }
-    };
-
-    // Prefer slot 1 when live (covers both ESC and UTF-8 C1 SGR), else slot 0.
-    let slot_segs: Option<&[(u32, u32)]> = if slots[1].live {
-        Some(&slots[1].view.segs)
+    let a: &[(u32, u32)] = if slots[1].live {
+        &slots[1].view.segs
     } else if slots[0].live {
-        Some(&slots[0].view.segs)
+        &slots[0].view.segs
     } else {
-        None
+        &[]
     };
+    let b = ground_sgr_segs;
 
-    if ground_sgr_layers.is_empty() {
-        if let Some(segs) = slot_segs {
-            emit_from_segs(segs, from, to, out);
+    let mut ia = a.partition_point(|&(s, _)| (s as usize) < from);
+    let mut ib = b.partition_point(|&(s, _)| (s as usize) < from);
+    let mut last_end = from;
+
+    loop {
+        let next_a = a.get(ia).copied().filter(|&(s, _)| (s as usize) < to);
+        let next_b = b.get(ib).copied().filter(|&(s, _)| (s as usize) < to);
+        let (seg_start, seg_end) = match (next_a, next_b) {
+            (Some(sa), Some(sb)) => {
+                if sa <= sb {
+                    ia += 1;
+                    if sa == sb {
+                        ib += 1;
+                    }
+                    sa
+                } else {
+                    ib += 1;
+                    sb
+                }
+            }
+            (Some(sa), None) => {
+                ia += 1;
+                sa
+            }
+            (None, Some(sb)) => {
+                ib += 1;
+                sb
+            }
+            (None, None) => break,
+        };
+        let (s, e) = (seg_start as usize, seg_end as usize);
+        if s >= last_end && e <= to && is_validated_csi_sgr(&buf[s..e]) {
+            out.extend_from_slice(&buf[s..e]);
+            last_end = e;
         }
-        return;
-    }
-
-    let first_layer_from = ground_sgr_layers[0].0;
-    if let Some(segs) = slot_segs {
-        emit_from_segs(segs, from, to.min(first_layer_from), out);
-    }
-    for (idx, (layer_from, segs)) in ground_sgr_layers.iter().enumerate() {
-        let next_from = ground_sgr_layers
-            .get(idx + 1)
-            .map_or(to, |(nf, _)| (*nf).min(to));
-        let lo = from.max(*layer_from);
-        let hi = to.min(next_from);
-        emit_from_segs(segs, lo, hi, out);
     }
 }
 
@@ -1928,7 +2033,7 @@ fn emit_plain(
     slots: &[EscapeSlot; 3],
     synced_1_with_0: bool,
     synced_2_with_1: bool,
-    ground_sgr_layers: &[(usize, Vec<(u32, u32)>)],
+    ground_sgr_segs: &[(u32, u32)],
     emitted: usize,
     start: usize,
     end: usize,
@@ -1972,17 +2077,28 @@ fn emit_plain(
         *out_synced_with_slots = false;
         let out_before = out.len();
         if !*tail_masked {
+            let needs_reset = any_escape_activity
+                && needs_ground_reset_before_mask(
+                    out_states,
+                    buf,
+                    slots,
+                    synced_1_with_0,
+                    synced_2_with_1,
+                    mask_to,
+                );
             if !(continuing_masked_tail && start <= emitted) {
-                if any_escape_activity && out_states.iter().any(|s| s.is_in_escape_header()) {
+                if needs_reset {
                     out.extend_from_slice(b"\x1b\\");
                 }
                 out.extend_from_slice(GENERIC_HIDDEN_MASK.as_bytes());
+            } else if needs_reset {
+                out.extend_from_slice(b"\x1b\\");
             }
             *tail_masked = true;
         }
         // Preserve trailing validated SGR sequences (such as `\x1b[0m`) inside the
         // masked tail so colour state does not bleed.
-        reemit_validated_sgr(buf, slots, ground_sgr_layers, mask_from, mask_to, out);
+        reemit_validated_sgr(buf, slots, ground_sgr_segs, mask_from, mask_to, out);
         step_out_states(out_states, &out[out_before..], any_escape_activity);
         *tail_masked_end = (*tail_masked_end).max(mask_to);
     }
