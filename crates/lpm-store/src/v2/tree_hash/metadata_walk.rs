@@ -417,6 +417,18 @@ pub(super) fn tree_metadata_integrity(
     tree_metadata_integrity_with_helpers(root, reader).map(|(digest, _)| digest)
 }
 
+pub(super) fn tree_clone_check(
+    root: &Path,
+    reader: MetadataReader,
+    with_strict: bool,
+    with_restored: bool,
+) -> Result<CloneCheck, LpmError> {
+    let Collected { mut dirs, .. } = collect(root, reader)?;
+    let mut hasher = TreeMetadataHasher::for_clone_check(with_strict, with_restored);
+    hash_collected(&mut dirs, 0, reader, &mut Vec::new(), &mut hasher)?;
+    Ok(hasher.finish_clone_check())
+}
+
 fn tree_metadata_integrities_with_helpers(
     root: &Path,
     reader: MetadataReader,
