@@ -2103,6 +2103,193 @@ async fn recursive_json_timing_reports_workspace_union_expansion_and_fallback_co
 }
 
 #[tokio::test]
+async fn a_filtered_ci_cold_replay_does_not_wait_for_packages_only_unselected_members_use() {
+    let mock = MockRegistry::start().await;
+    let packages = [
+        ("shared-one", "1.0.0"),
+        ("web-only", "2.0.0"),
+        ("slow-only", "1.0.0"),
+    ];
+    mount_registry_packages(&mock, &packages).await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "filtered-replay-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    let members: [(&str, &[&str]); 3] = [
+        ("core", &["shared-one"]),
+        ("web", &["shared-one", "web-only"]),
+        ("api", &["slow-only"]),
+    ];
+    for (member, dependencies) in members {
+        let dependencies = dependencies
+            .iter()
+            .map(|name| format!(r#""{name}": "*""#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{"name": "@fixture/{member}", "version": "1.0.0", "private": true, "dependencies": {{ {dependencies} }}}}"#
+            ),
+        );
+    }
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run the first recursive install");
+    assert_install_succeeded(&first, "the first recursive install");
+    for (member, _) in members {
+        let _ = std::fs::remove_dir_all(
+            project
+                .path()
+                .join("packages")
+                .join(member)
+                .join("node_modules"),
+        );
+    }
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    std::fs::remove_dir_all(project.home().join(".lpm").join("store")).unwrap();
+    let slow = std::time::Duration::from_secs(30);
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path(MockRegistry::tarball_path(
+            "slow-only",
+            "1.0.0",
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(make_tarball("slow-only", "1.0.0"))
+                .set_delay(slow),
+        )
+        .with_priority(1)
+        .mount(mock.server())
+        .await;
+
+    async fn requests_for(mock: &MockRegistry, path: &str) -> usize {
+        mock.server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == path)
+            .count()
+    }
+    let slow_tarball = MockRegistry::tarball_path("slow-only", "1.0.0");
+    let before_replay = requests_for(&mock, &slow_tarball).await;
+    let started = std::time::Instant::now();
+    let replay = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--recursive",
+            "--filter",
+            "@fixture/core",
+            "--filter",
+            "@fixture/web",
+            // The prefetch's stats are reported only for complete runs, so
+            // asking for them must not make a filtered run wait either.
+            "--json",
+            "--timing",
+        ])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run the filtered CI-cold replay");
+    let elapsed = started.elapsed();
+
+    assert_install_succeeded(&replay, "the filtered CI-cold replay");
+    assert!(
+        elapsed < slow / 2,
+        "the replay of core and web waited {elapsed:?} for a tarball only api uses"
+    );
+    assert!(
+        requests_for(&mock, &slow_tarball).await > before_replay,
+        "the replay's prefetch must have started fetching the tarball only api uses"
+    );
+}
+
+#[tokio::test]
+async fn a_ci_cold_workspace_replay_reports_the_extractions_its_prefetch_did() {
+    let mock = MockRegistry::start().await;
+    let packages = [
+        ("shared-one", "1.0.0"),
+        ("shared-two", "1.2.0"),
+        ("core-only", "3.0.0"),
+        ("web-only", "2.0.0"),
+        ("api-only", "1.1.0"),
+    ];
+    mount_registry_packages(&mock, &packages).await;
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-prefetch-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    let members: [(&str, &[&str]); 3] = [
+        ("core", &["shared-one", "core-only"]),
+        ("web", &["shared-one", "shared-two", "web-only"]),
+        ("api", &["shared-two", "api-only"]),
+    ];
+    for (member, dependencies) in members {
+        let dependencies = dependencies
+            .iter()
+            .map(|name| format!(r#""{name}": "*""#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        project.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{"name": "@fixture/{member}", "version": "1.0.0", "private": true, "dependencies": {{ {dependencies} }}}}"#
+            ),
+        );
+    }
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--recursive"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run the first recursive install");
+    assert_install_succeeded(&first, "the first recursive install");
+    // A CI-cold replay: the lockfile, but no store and no node_modules.
+    for (member, _) in members {
+        let _ = std::fs::remove_dir_all(
+            project
+                .path()
+                .join("packages")
+                .join(member)
+                .join("node_modules"),
+        );
+    }
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    std::fs::remove_dir_all(project.home().join(".lpm").join("store")).unwrap();
+
+    let replay = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--recursive", "--json", "--timing"])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run the CI-cold recursive replay");
+    assert_install_succeeded(&replay, "the CI-cold recursive replay");
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&replay.stdout).expect("the replay must emit JSON");
+    let prefetch = &report["timing"]["workspace_replay_prefetch"];
+    assert_eq!(prefetch["kind"], "workspace_replay_prefetch", "{report:#}");
+    assert_eq!(prefetch["scope"], "recursive_command", "{prefetch:#}");
+    assert_eq!(prefetch["completed_count"], 5, "{prefetch:#}");
+    assert_eq!(
+        prefetch["breakdown"]["task_count"], 5,
+        "every extraction the prefetch did must show in its breakdown: {prefetch:#}"
+    );
+    assert!(
+        prefetch["breakdown"]["extract"]["sum_ms"].is_u64(),
+        "{prefetch:#}"
+    );
+}
+
+#[tokio::test]
 async fn recursive_install_writes_one_root_lockfile_with_importer_projections() {
     let mock = MockRegistry::start().await;
     mount_registry_packages(&mock, &[("shared-dep", "1.0.0"), ("web-only-dep", "2.0.0")]).await;
