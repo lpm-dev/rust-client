@@ -714,6 +714,9 @@ jobs:
       - name: Env backup passphrase fuzz smoke
         run: cargo +nightly fuzz run env_backup_passphrase -- -runs=2000
 
+      - name: Secret masker stream fuzz smoke
+        run: cargo +nightly fuzz run secret_mask_stream -- -runs=2000
+
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
 
