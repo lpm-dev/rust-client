@@ -9,6 +9,10 @@ const BEL: u8 = 0x07;
 const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
 const ESC: u8 = 0x1b;
+const DEL: u8 = 0x7f;
+
+const MAX_RETAINED_VIEW_CAP: usize = 32 * 1024;
+const TARGET_RETAINED_VIEW_CAP: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum ParserMode {
@@ -30,6 +34,9 @@ pub(crate) struct EscapeState {
     mode: ParserMode,
     utf8_need: u8,
     pending_c2: bool,
+    /// `true` when the pending `0xC2` arrived in `Esc` or `EscIntermediate`,
+    /// where a non-C1 second byte breaks the escape sequence and emits text.
+    pending_c2_breaks_esc: bool,
     utf8_c1: bool,
     raw_c1: bool,
 }
@@ -68,6 +75,7 @@ impl EscapeState {
             mode: ParserMode::Ground,
             utf8_need: 0,
             pending_c2: false,
+            pending_c2_breaks_esc: false,
             utf8_c1,
             raw_c1,
         }
@@ -76,6 +84,46 @@ impl EscapeState {
     #[inline]
     pub(crate) const fn is_ground(&self) -> bool {
         matches!(self.mode, ParserMode::Ground) && !self.pending_c2
+    }
+
+    /// Returns a copy of this state with different C1 reading flags, used when
+    /// a C1 reading activates lazily after an ESC-only state was already
+    /// carried across a buffer trim.
+    #[inline]
+    pub(crate) const fn with_flags(self, utf8_c1: bool, raw_c1: bool) -> Self {
+        Self {
+            utf8_c1,
+            raw_c1,
+            ..self
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn same_mode_as(&self, other: &Self) -> bool {
+        matches!(
+            (self.mode, other.mode),
+            (ParserMode::Ground, ParserMode::Ground)
+                | (ParserMode::Esc, ParserMode::Esc)
+                | (ParserMode::EscIntermediate, ParserMode::EscIntermediate)
+                | (ParserMode::Csi, ParserMode::Csi)
+                | (
+                    ParserMode::StringControl(true),
+                    ParserMode::StringControl(true)
+                )
+                | (
+                    ParserMode::StringControl(false),
+                    ParserMode::StringControl(false)
+                )
+                | (
+                    ParserMode::StringEscape(true),
+                    ParserMode::StringEscape(true)
+                )
+                | (
+                    ParserMode::StringEscape(false),
+                    ParserMode::StringEscape(false)
+                )
+        ) && self.pending_c2 == other.pending_c2
+            && self.utf8_need == other.utf8_need
     }
 
     #[inline]
@@ -106,7 +154,7 @@ impl EscapeState {
                 self.mode = ParserMode::StringControl(false);
                 ByteClass::Seq
             }
-            ESC => ByteClass::Seq,
+            ESC | DEL => ByteClass::Seq,
             0x20..=0x2f => {
                 self.mode = ParserMode::EscIntermediate;
                 ByteClass::Seq
@@ -121,6 +169,17 @@ impl EscapeState {
             }
             0x00..=0x1f => ByteClass::Text,
             _ => {
+                if self.raw_c1
+                    && let Some(next) = c1_start(byte)
+                {
+                    self.mode = next;
+                    return ByteClass::Seq;
+                }
+                if byte == 0xc2 && self.utf8_c1 {
+                    self.pending_c2 = true;
+                    self.pending_c2_breaks_esc = true;
+                    return ByteClass::PendingC2;
+                }
                 self.mode = ParserMode::Ground;
                 self.utf8_need = utf8_continuations(byte);
                 ByteClass::Text
@@ -132,7 +191,9 @@ impl EscapeState {
     pub(crate) fn step(&mut self, byte: u8, resolved_c1: &mut bool) -> ByteClass {
         *resolved_c1 = false;
         if self.pending_c2 {
+            let breaks_esc = self.pending_c2_breaks_esc;
             self.pending_c2 = false;
+            self.pending_c2_breaks_esc = false;
             if let Some(next) = c1_start(byte) {
                 *resolved_c1 = true;
                 self.utf8_need = 0;
@@ -147,7 +208,13 @@ impl EscapeState {
             }
             if (0x80..=0xbf).contains(&byte) {
                 self.utf8_need = 0;
+                if breaks_esc {
+                    self.mode = ParserMode::Ground;
+                }
                 return self.in_state_class();
+            }
+            if breaks_esc {
+                self.mode = ParserMode::Ground;
             }
             self.utf8_need = 0;
         }
@@ -179,7 +246,7 @@ impl EscapeState {
             }
             ParserMode::Esc => self.after_esc(byte),
             ParserMode::EscIntermediate => match byte {
-                0x20..=0x2f => ByteClass::Seq,
+                0x20..=0x2f | DEL => ByteClass::Seq,
                 0x30..=0x7e => {
                     self.mode = ParserMode::Ground;
                     ByteClass::Seq
@@ -194,6 +261,17 @@ impl EscapeState {
                 }
                 0x00..=0x1f => ByteClass::Text,
                 _ => {
+                    if self.raw_c1
+                        && let Some(next) = c1_start(byte)
+                    {
+                        self.mode = next;
+                        return ByteClass::Seq;
+                    }
+                    if byte == 0xc2 && self.utf8_c1 {
+                        self.pending_c2 = true;
+                        self.pending_c2_breaks_esc = true;
+                        return ByteClass::PendingC2;
+                    }
                     self.mode = ParserMode::Ground;
                     self.utf8_need = utf8_continuations(byte);
                     ByteClass::Text
@@ -204,7 +282,7 @@ impl EscapeState {
                     self.mode = ParserMode::Ground;
                     ByteClass::Seq
                 }
-                0x20..=0x3f | 0x7f => ByteClass::Seq,
+                0x20..=0x3f | DEL => ByteClass::Seq,
                 ESC => {
                     self.mode = ParserMode::Esc;
                     ByteClass::Seq
@@ -219,6 +297,8 @@ impl EscapeState {
                         && let Some(next) = c1_start(byte)
                     {
                         self.mode = next;
+                    } else if byte == 0xc2 && self.utf8_c1 {
+                        self.pending_c2 = true;
                     }
                     ByteClass::Seq
                 }
@@ -245,6 +325,12 @@ impl EscapeState {
                     ByteClass::Seq
                 }
                 _ => {
+                    if self.raw_c1
+                        && let Some(next) = c1_start(byte)
+                    {
+                        self.mode = next;
+                        return ByteClass::Seq;
+                    }
                     self.utf8_need = utf8_continuations(byte);
                     ByteClass::Seq
                 }
@@ -301,6 +387,9 @@ impl EscapeView {
                         self.seg_state.push(initial.fresh());
                     }
                 } else {
+                    if let Some(start) = open_seg.take() {
+                        self.segs.push((start, c2_pos));
+                    }
                     self.text.push(0xc2);
                     self.map.push(c2_pos);
                 }
@@ -372,6 +461,46 @@ impl EscapeView {
         }
         initial.fresh()
     }
+
+    pub(crate) fn shrink_if_oversized(&mut self) {
+        if self.text.capacity() > MAX_RETAINED_VIEW_CAP {
+            self.text.clear();
+            self.text.shrink_to(TARGET_RETAINED_VIEW_CAP);
+        }
+        if self.map.capacity() > MAX_RETAINED_VIEW_CAP {
+            self.map.clear();
+            self.map.shrink_to(TARGET_RETAINED_VIEW_CAP);
+        }
+        if self.segs.capacity() > 1024 {
+            self.segs.clear();
+            self.segs.shrink_to(256);
+        }
+        if self.seg_state.capacity() > 1024 {
+            self.seg_state.clear();
+            self.seg_state.shrink_to(256);
+        }
+    }
+}
+
+/// Returns `true` strictly for self-contained CSI SGR colour/style sequences
+/// (`ESC [ <params> m` or `\xc2\x9b <params> m`) that carry no payload text
+/// and cannot open or terminate a string control in any reading.
+#[inline]
+pub(crate) fn is_validated_csi_sgr(seq: &[u8]) -> bool {
+    let params = if let Some(rest) = seq.strip_prefix(b"\x1b[") {
+        rest
+    } else if let Some(rest) = seq.strip_prefix(b"\xc2\x9b") {
+        rest
+    } else {
+        return false;
+    };
+    let Some(params) = params.strip_suffix(b"m") else {
+        return false;
+    };
+    params.len() <= 64
+        && params
+            .iter()
+            .all(|&b| b.is_ascii_digit() || b == b';' || b == b':')
 }
 
 /// Returns `true` when `buf` contains an ASCII ESC introducer (`0x1b`).
@@ -396,8 +525,9 @@ pub(crate) fn has_utf8_c1(buf: &[u8]) -> bool {
     false
 }
 
-/// Returns `true` when `buf` contains a raw 8-bit C1 introducer (`0x90`,
-/// `0x98`, `0x9b`, `0x9d`, `0x9e`, `0x9f`) outside a valid UTF-8 sequence.
+/// Returns `true` when `buf` contains a raw 8-bit C1 introducer or terminator
+/// (`0x90`, `0x98`, `0x9b`, `0x9c`, `0x9d`, `0x9e`, `0x9f`) outside valid
+/// UTF-8.
 ///
 /// Validates only the 2–4 byte UTF-8 window around each matching byte instead
 /// of re-scanning the whole buffer so non-ASCII UTF-8 text stays fast.
@@ -405,12 +535,26 @@ pub(crate) fn has_utf8_c1(buf: &[u8]) -> bool {
 pub(crate) fn has_raw_c1(buf: &[u8]) -> bool {
     has_unpaired_raw_c1_in_set(buf, 0x9b, 0x9d, 0x90)
         || has_unpaired_raw_c1_in_set(buf, 0x98, 0x9e, 0x9f)
+        || has_unpaired_raw_c1_byte(buf, 0x9c)
 }
 
 #[inline]
 fn has_unpaired_raw_c1_in_set(buf: &[u8], a: u8, b: u8, c: u8) -> bool {
     let mut at = 0;
     while let Some(rel) = memchr::memchr3(a, b, c, &buf[at..]) {
+        let idx = at + rel;
+        if !is_valid_utf8_continuation(buf, idx) {
+            return true;
+        }
+        at = idx + 1;
+    }
+    false
+}
+
+#[inline]
+fn has_unpaired_raw_c1_byte(buf: &[u8], needle: u8) -> bool {
+    let mut at = 0;
+    while let Some(rel) = memchr::memchr(needle, &buf[at..]) {
         let idx = at + rel;
         if !is_valid_utf8_continuation(buf, idx) {
             return true;
@@ -441,8 +585,6 @@ fn is_valid_utf8_continuation(buf: &[u8], idx: usize) -> bool {
             if let Some(slice) = buf.get(start..end) {
                 return std::str::from_utf8(slice).is_ok();
             }
-            // Trailing truncated UTF-8 sequence at the end of a chunk: check
-            // whether the prefix seen so far is valid.
             return match std::str::from_utf8(&buf[start..]) {
                 Ok(_) => true,
                 Err(err) => err.error_len().is_none(),

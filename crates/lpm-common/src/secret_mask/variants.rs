@@ -1,13 +1,15 @@
 //! Pattern variant expansion and caps for streaming secret masking.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::display::{
     SESSION_TOKEN_MASK, format_generic_mask, is_setting_shaped_bytes, known_key_prefix,
+    username_looks_like_secret,
 };
 
 /// Maximum length of a single automaton pattern. Longer variants are split into
@@ -35,10 +37,47 @@ const MIN_PREFIX_SECRET_BYTES: usize = 12;
 /// prefix.
 const MIN_UNPREFIXED_TOKEN_LEN: usize = 17;
 
+/// Upper bounds on compiled pattern-set size to prevent pathological huge
+/// secrets from blowing up automaton build time or RAM.
+const MAX_TOTAL_PATTERNS: usize = 4_096;
+const MAX_TOTAL_PATTERN_BYTES: usize = 256 * 1024;
+const MAX_PATTERN_BYTES_PER_SECRET: usize = 64 * 1024;
+const MAX_LINES_PER_SECRET: usize = 256;
+
 /// Private leaf field names extracted from JSON credential blobs such as
 /// service-account files. Non-secret metadata fields (`type`, `project_id`,
-/// `client_email`, etc.) are left unindexed.
-const JSON_PRIVATE_LEAF_KEYS: &[&str] = &["private_key", "private_key_id", "client_secret"];
+/// `client_email`, `token_uri`, etc.) are left unindexed.
+const JSON_PRIVATE_LEAF_KEYS: &[&str] = &[
+    "private_key",
+    "private_key_id",
+    "client_secret",
+    "refresh_token",
+    "access_token",
+    "password",
+    "api_key",
+    "token",
+    "secret",
+];
+
+/// Exact URL query parameter names treated as secrets. Substring matches such
+/// as `authSource` or `keyspace` are intentionally excluded.
+const SECRET_QUERY_PARAM_NAMES: &[&str] = &[
+    "token",
+    "key",
+    "secret",
+    "password",
+    "pass",
+    "pwd",
+    "passwd",
+    "sig",
+    "signature",
+    "auth",
+    "apikey",
+    "api_key",
+    "access_token",
+    "client_secret",
+    "private_key",
+];
 
 /// Classification of an input secret fed into [`super::PatternSet::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +165,7 @@ pub(crate) struct PatternInfo {
 
 #[derive(Default)]
 pub(crate) struct BuiltPatterns {
-    pub(crate) patterns: Vec<Vec<u8>>,
+    pub(crate) patterns: Vec<Zeroizing<Vec<u8>>>,
     pub(crate) infos: Vec<PatternInfo>,
     pub(crate) masks: Vec<Vec<u8>>,
     pub(crate) prefix_pool: Vec<PrefixTarget>,
@@ -152,9 +191,9 @@ pub(crate) fn is_any_b64_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_')
 }
 
-fn b64_encode(data: &[u8], url: bool, pad: bool) -> Vec<u8> {
+fn b64_encode(data: &[u8], url: bool, pad: bool) -> Zeroizing<Vec<u8>> {
     let alpha = if url { B64_URL } else { B64_STD };
-    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    let mut out = Zeroizing::new(Vec::with_capacity(data.len().div_ceil(3) * 4));
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
         let b1 = *chunk.get(1).unwrap_or(&0);
@@ -203,7 +242,7 @@ fn b64_decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 
 /// Extracts the base64 core of `value` when positioned `align` bytes into a
 /// 3-byte group: only characters whose 6 bits come strictly from `value`.
-fn b64_core(value: &[u8], align: usize, url: bool) -> (Vec<u8>, u8, u8, u8) {
+fn b64_core(value: &[u8], align: usize, url: bool) -> (Zeroizing<Vec<u8>>, u8, u8, u8) {
     let mut data = Zeroizing::new(Vec::with_capacity(align + value.len()));
     data.resize(align, 0);
     data.extend_from_slice(value);
@@ -212,42 +251,58 @@ fn b64_core(value: &[u8], align: usize, url: bool) -> (Vec<u8>, u8, u8, u8) {
     let end_bit = 8 * (align + value.len());
     let first = start_bit.div_ceil(6);
     let last = end_bit / 6;
-    let core = encoded[first..last].to_vec();
+    let core = Zeroizing::new(encoded[first..last].to_vec());
     let left_widen = u8::from(!start_bit.is_multiple_of(6));
     let rem = (align + value.len()) % 3;
     let right_widen = u8::from(!end_bit.is_multiple_of(6));
-    let pad = if url || rem == 0 { 0 } else { (3 - rem) as u8 };
+    let pad = if rem == 0 { 0 } else { (3 - rem) as u8 };
     (core, left_widen, right_widen, pad)
 }
 
-fn push_hex_escape(out: &mut Vec<u8>, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+fn push_hex_escape(out: &mut Vec<u8>, byte: u8, lowercase: bool) {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if lowercase { HEX_LOWER } else { HEX_UPPER };
     out.push(b'%');
-    out.push(HEX[(byte >> 4) as usize]);
-    out.push(HEX[(byte & 0x0f) as usize]);
+    out.push(hex[(byte >> 4) as usize]);
+    out.push(hex[(byte & 0x0f) as usize]);
 }
 
-fn url_component_encode(value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len().saturating_mul(3));
+fn url_component_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
             out.push(byte);
         } else {
-            push_hex_escape(&mut out, byte);
+            push_hex_escape(&mut out, byte, lowercase);
         }
     }
     out
 }
 
-fn url_form_encode(value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len().saturating_mul(3));
+/// Strict RFC 3986 percent-encoding (Python `urllib.parse.quote(safe='')`,
+/// PHP `rawurlencode`).
+fn url_rfc3986_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
+    for &byte in value {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte);
+        } else {
+            push_hex_escape(&mut out, byte, lowercase);
+        }
+    }
+    out
+}
+
+fn url_form_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
         if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) {
             out.push(byte);
         } else if byte == b' ' {
             out.push(b'+');
         } else {
-            push_hex_escape(&mut out, byte);
+            push_hex_escape(&mut out, byte, lowercase);
         }
     }
     out
@@ -280,8 +335,13 @@ fn percent_decode(value: &[u8]) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn json_escape(value: &[u8], escape_slash: bool, escape_non_ascii: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len() + 8);
+fn json_escape(
+    value: &[u8],
+    escape_slash: bool,
+    escape_non_ascii: bool,
+    escape_html: bool,
+) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len() + 8));
     let text = String::from_utf8_lossy(value);
     for ch in text.chars() {
         match ch {
@@ -293,6 +353,11 @@ fn json_escape(value: &[u8], escape_slash: bool, escape_non_ascii: bool) -> Vec<
             '\u{8}' => out.extend_from_slice(b"\\b"),
             '\u{c}' => out.extend_from_slice(b"\\f"),
             '/' if escape_slash => out.extend_from_slice(b"\\/"),
+            '&' if escape_html => out.extend_from_slice(b"\\u0026"),
+            '<' if escape_html => out.extend_from_slice(b"\\u003c"),
+            '>' if escape_html => out.extend_from_slice(b"\\u003e"),
+            '\u{2028}' if escape_html => out.extend_from_slice(b"\\u2028"),
+            '\u{2029}' if escape_html => out.extend_from_slice(b"\\u2029"),
             c if (c as u32) < 0x20 => {
                 out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
             }
@@ -336,17 +401,17 @@ fn collect_json_private_leaves(json: &serde_json::Value, out: &mut Vec<Zeroizing
     }
 }
 
-fn json_private_leaves(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+/// Parses `value` as JSON and returns `Some(private_leaves)` if `value` is a
+/// valid JSON object or array, or `None` if it is not JSON.
+fn parse_json_private_leaves(value: &[u8]) -> Option<Vec<Zeroizing<Vec<u8>>>> {
     let trimmed = trim_ascii(value);
     if !matches!(trimmed.first(), Some(b'{' | b'[')) {
-        return Vec::new();
+        return None;
     }
-    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
+    let parsed = serde_json::from_slice::<serde_json::Value>(trimmed).ok()?;
     let mut leaves = Vec::new();
     collect_json_private_leaves(&parsed, &mut leaves);
-    leaves
+    Some(leaves)
 }
 
 fn char_count(value: &[u8]) -> usize {
@@ -364,6 +429,35 @@ fn is_pem_armor(line: &[u8]) -> bool {
     line.starts_with(b"-----BEGIN ") || line.starts_with(b"-----END ")
 }
 
+fn is_ignorable_multiline_line(line: &[u8]) -> bool {
+    let trimmed = trim_ascii(line);
+    if trimmed.len() < MIN_PATTERN_BYTES
+        || is_pem_armor(trimmed)
+        || is_setting_shaped_bytes(trimmed)
+    {
+        return true;
+    }
+    // Skip structural lines such as `},`, `],`, or `----`.
+    let alnum = trimmed.iter().filter(|b| b.is_ascii_alphanumeric()).count();
+    if alnum < MIN_PATTERN_BYTES {
+        return true;
+    }
+    // Skip `KEY=VALUE` lines whose value is an ordinary setting.
+    if let Some(eq) = trimmed.iter().position(|&b| b == b'=') {
+        let key = &trimmed[..eq];
+        let val = &trimmed[eq + 1..];
+        if !key.is_empty()
+            && key
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && is_setting_shaped_bytes(val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn trim_ascii(value: &[u8]) -> &[u8] {
     let start = value
         .iter()
@@ -376,16 +470,54 @@ fn trim_ascii(value: &[u8]) -> &[u8] {
     &value[start..end]
 }
 
-fn url_password(value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    let s = std::str::from_utf8(value).ok()?;
-    let rest = &s[s.find("://")? + 3..];
+fn extract_url_credentials(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let Ok(s) = std::str::from_utf8(value) else {
+        return Vec::new();
+    };
+    let Some(scheme_pos) = s.find("://") else {
+        return Vec::new();
+    };
+    let rest = &s[scheme_pos + 3..];
+    let mut out = Vec::new();
+
+    // Standard authority slice (before first `/`, `?`, `#`).
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let auth = &rest[..auth_end];
-    let at = auth.rfind('@')?;
-    let userinfo = &auth[..at];
-    let colon = userinfo.find(':')?;
-    let password = &userinfo[colon + 1..];
-    (!password.is_empty()).then(|| Zeroizing::new(password.as_bytes().to_vec()))
+    if let Some(at) = rest[..auth_end].rfind('@') {
+        collect_userinfo_credentials(&rest[..at], &mut out);
+    }
+
+    // Last-`@` reading handles passwords containing unencoded `/`, `?`, or `#`
+    // (for example `postgresql://user:pa/ssWord99zz@host/db`).
+    if let Some(last_at) = rest.rfind('@')
+        && last_at >= auth_end
+    {
+        collect_userinfo_credentials(&rest[..last_at], &mut out);
+    }
+
+    out
+}
+
+fn collect_userinfo_credentials(userinfo: &str, out: &mut Vec<Zeroizing<Vec<u8>>>) {
+    if let Some(colon) = userinfo.find(':') {
+        let user = &userinfo[..colon];
+        let password = &userinfo[colon + 1..];
+        if !password.is_empty() {
+            out.push(Zeroizing::new(password.as_bytes().to_vec()));
+        }
+        if !user.is_empty() && username_looks_like_secret(user) {
+            out.push(Zeroizing::new(user.as_bytes().to_vec()));
+        }
+    } else if !userinfo.is_empty() {
+        // Username with no password: index when it looks like a token/secret
+        // (such as `https://ghp_...@github.com/...` or `redis://token@host`).
+        let is_mundane_user = matches!(
+            userinfo.to_ascii_lowercase().as_str(),
+            "git" | "root" | "admin" | "postgres" | "mysql" | "user" | "default" | "anonymous"
+        );
+        if username_looks_like_secret(userinfo) || (!is_mundane_user && userinfo.len() >= 12) {
+            out.push(Zeroizing::new(userinfo.as_bytes().to_vec()));
+        }
+    }
 }
 
 fn url_secret_query_values(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
@@ -401,23 +533,10 @@ fn url_secret_query_values(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
     let mut out = Vec::new();
     for pair in s[q + 1..].split(['&', '#']) {
         if let Some((k, val)) = pair.split_once('=') {
-            let k_lower = k.to_ascii_lowercase();
-            let looks_secret = [
-                "token",
-                "key",
-                "secret",
-                "password",
-                "pass",
-                "sig",
-                "signature",
-                "auth",
-                "apikey",
-                "api_key",
-                "access_token",
-            ]
-            .iter()
-            .any(|needle| k_lower.contains(needle));
-            if looks_secret && val.len() >= MIN_PATTERN_BYTES {
+            let is_secret_param = SECRET_QUERY_PARAM_NAMES
+                .iter()
+                .any(|allowed| k.eq_ignore_ascii_case(allowed));
+            if is_secret_param && val.len() >= MIN_PATTERN_BYTES {
                 out.push(Zeroizing::new(val.as_bytes().to_vec()));
             }
         }
@@ -425,55 +544,151 @@ fn url_secret_query_values(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
     out
 }
 
-/// Computes the `(trigger_bytes, full_extension_target)` for truncated-value
+/// Returns `true` when `prefix` looks like a high-entropy secret token prefix
+/// rather than a common identifier, email, hostname, path, or JWT header.
+fn looks_high_entropy_prefix(prefix: &[u8]) -> bool {
+    if prefix.len() < MIN_PREFIX_SECRET_BYTES {
+        return false;
+    }
+    if prefix.starts_with(b"eyJ") {
+        return false;
+    }
+    if prefix.iter().any(|&b| {
+        matches!(b, b'@' | b'.' | b'/' | b':' | b'\\') || b.is_ascii_whitespace() || b < 0x20
+    }) {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    for &b in prefix {
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+        }
+        has_upper |= b.is_ascii_uppercase();
+        has_lower |= b.is_ascii_lowercase();
+        has_digit |= b.is_ascii_digit();
+    }
+    let classes = usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit);
+    distinct >= 8 && classes >= 2
+}
+
+/// Computes `(trigger_bytes, full_extension_target)` pairs for truncated-value
 /// prefix masking when `value` is eligible.
-fn prefix_trigger_and_target(value: &[u8]) -> Option<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+type PrefixTriggerEntry = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
+fn prefix_triggers_for_value(value: &[u8]) -> Vec<PrefixTriggerEntry> {
     if value.contains(&b'\n')
         || value.contains(&b'\r')
         || value.iter().any(|b| b.is_ascii_whitespace() || *b < 0x20)
     {
-        return None;
+        return Vec::new();
     }
     if value.windows(3).any(|w| w == b"://")
         || matches!(value.first(), Some(b'{' | b'['))
         || is_pem_armor(value)
     {
-        return None;
+        return Vec::new();
     }
-    let max_len = value.len().min(MAX_PATTERN_BYTES);
-    if let Ok(text) = std::str::from_utf8(value)
-        && let Some(prefix) = known_key_prefix(text)
-    {
-        let trigger_len = prefix.len() + MIN_PREFIX_SECRET_BYTES;
-        if value.len() > trigger_len && trigger_len <= MAX_PATTERN_BYTES {
-            return Some((
-                value[..trigger_len].to_vec(),
-                Zeroizing::new(value[..max_len].to_vec()),
+    if value.len() <= MAX_PATTERN_BYTES {
+        if let Ok(text) = std::str::from_utf8(value)
+            && let Some(prefix) = known_key_prefix(text)
+        {
+            let trigger_len = prefix.len() + MIN_PREFIX_SECRET_BYTES;
+            if value.len() > trigger_len && trigger_len <= MAX_PATTERN_BYTES {
+                return vec![(
+                    Zeroizing::new(value[..trigger_len].to_vec()),
+                    Zeroizing::new(value.to_vec()),
+                )];
+            }
+            return Vec::new();
+        }
+        if value.len() >= MIN_UNPREFIXED_TOKEN_LEN
+            && !value
+                .iter()
+                .any(|&b| matches!(b, b'@' | b'.' | b'/' | b':'))
+            && looks_high_entropy_prefix(&value[..MIN_PREFIX_SECRET_BYTES])
+        {
+            return vec![(
+                Zeroizing::new(value[..MIN_PREFIX_SECRET_BYTES].to_vec()),
+                Zeroizing::new(value.to_vec()),
+            )];
+        }
+        return Vec::new();
+    }
+
+    // Long single-line token (> MAX_PATTERN_BYTES): attach a prefix trigger at
+    // every segment boundary so truncations at any offset past byte 512 still
+    // mask the trailing partial segment.
+    let eligible_long = !value.starts_with(b"eyJ")
+        && !value
+            .iter()
+            .any(|&b| matches!(b, b'@' | b'.' | b'/' | b':'))
+        && looks_high_entropy_prefix(&value[..MIN_PREFIX_SECRET_BYTES]);
+    if !eligible_long {
+        return Vec::new();
+    }
+    let mut triggers = Vec::new();
+    let mut start = 0;
+    while start < value.len() {
+        let mut end = (start + SEGMENT_BYTES).min(value.len());
+        if value.len() - end < SEGMENT_BYTES / 2 {
+            end = value.len();
+        }
+        let seg = &value[start..end];
+        if seg.len() > MIN_PREFIX_SECRET_BYTES
+            && looks_high_entropy_prefix(&seg[..MIN_PREFIX_SECRET_BYTES])
+        {
+            triggers.push((
+                Zeroizing::new(seg[..MIN_PREFIX_SECRET_BYTES].to_vec()),
+                Zeroizing::new(seg.to_vec()),
             ));
         }
-        return None;
+        start = end;
     }
-    if value.len() >= MIN_UNPREFIXED_TOKEN_LEN {
-        return Some((
-            value[..MIN_PREFIX_SECRET_BYTES].to_vec(),
-            Zeroizing::new(value[..max_len].to_vec()),
-        ));
+    triggers
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct ZeroizedKey(Vec<u8>);
+
+impl Borrow<[u8]> for ZeroizedKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        &self.0
     }
-    None
+}
+
+impl Drop for ZeroizedKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 struct BuilderCtx<'a> {
     out: &'a mut BuiltPatterns,
-    seen: HashMap<Vec<u8>, usize>,
+    seen: HashMap<ZeroizedKey, usize>,
     pending_prefixes: Vec<Vec<PrefixTarget>>,
+    total_pattern_bytes: usize,
+    secret_pattern_bytes: usize,
 }
 
 impl BuilderCtx<'_> {
+    #[inline]
+    fn within_budget(&self, added_bytes: usize) -> bool {
+        self.out.patterns.len() < MAX_TOTAL_PATTERNS
+            && self.total_pattern_bytes.saturating_add(added_bytes) <= MAX_TOTAL_PATTERN_BYTES
+            && self.secret_pattern_bytes.saturating_add(added_bytes) <= MAX_PATTERN_BYTES_PER_SECRET
+    }
+
     fn push_direct(
         &mut self,
         key: u32,
         word_boundary: bool,
-        pattern: Vec<u8>,
+        pattern: Zeroizing<Vec<u8>>,
         b64: Option<(u8, u8, u8, bool)>,
     ) {
         if pattern.len() < MIN_PATTERN_BYTES {
@@ -487,12 +702,17 @@ impl BuilderCtx<'_> {
                 if pattern.len() - end < SEGMENT_BYTES / 2 {
                     end = pattern.len();
                 }
-                self.push_direct(key, false, pattern[start..end].to_vec(), None);
+                self.push_direct(
+                    key,
+                    false,
+                    Zeroizing::new(pattern[start..end].to_vec()),
+                    None,
+                );
                 start = end;
             }
             return;
         }
-        if let Some(&existing_idx) = self.seen.get(&pattern) {
+        if let Some(&existing_idx) = self.seen.get(pattern.as_slice()) {
             let info = &mut self.out.infos[existing_idx];
             if !info.has_direct_match {
                 info.has_direct_match = true;
@@ -511,8 +731,13 @@ impl BuilderCtx<'_> {
             }
             return;
         }
+        if !self.within_budget(pattern.len()) {
+            return;
+        }
         let idx = self.out.patterns.len();
-        self.seen.insert(pattern.clone(), idx);
+        self.total_pattern_bytes += pattern.len();
+        self.secret_pattern_bytes += pattern.len();
+        self.seen.insert(ZeroizedKey(pattern.to_vec()), idx);
         let mut info = PatternInfo {
             key,
             has_direct_match: true,
@@ -534,15 +759,25 @@ impl BuilderCtx<'_> {
         self.pending_prefixes.push(Vec::new());
     }
 
-    fn push_prefix_trigger(&mut self, key: u32, trigger: Vec<u8>, full: Zeroizing<Vec<u8>>) {
+    fn push_prefix_trigger(
+        &mut self,
+        key: u32,
+        trigger: Zeroizing<Vec<u8>>,
+        full: Zeroizing<Vec<u8>>,
+    ) {
         if trigger.len() < MIN_PATTERN_BYTES || trigger.len() > MAX_PATTERN_BYTES {
             return;
         }
-        let idx = if let Some(&existing_idx) = self.seen.get(&trigger) {
+        let idx = if let Some(&existing_idx) = self.seen.get(trigger.as_slice()) {
             existing_idx
         } else {
+            if !self.within_budget(trigger.len()) {
+                return;
+            }
             let idx = self.out.patterns.len();
-            self.seen.insert(trigger.clone(), idx);
+            self.total_pattern_bytes += trigger.len();
+            self.secret_pattern_bytes += trigger.len();
+            self.seen.insert(ZeroizedKey(trigger.to_vec()), idx);
             self.out.patterns.push(trigger);
             self.out.infos.push(PatternInfo {
                 key,
@@ -561,12 +796,43 @@ impl BuilderCtx<'_> {
     }
 
     fn push_full_variants(&mut self, key: u32, value: &[u8], word_boundary: bool) {
-        self.push_direct(key, word_boundary, value.to_vec(), None);
-        self.push_direct(key, word_boundary, url_component_encode(value), None);
-        self.push_direct(key, word_boundary, url_form_encode(value), None);
-        self.push_direct(key, word_boundary, json_escape(value, false, false), None);
-        self.push_direct(key, word_boundary, json_escape(value, true, false), None);
-        self.push_direct(key, word_boundary, json_escape(value, false, true), None);
+        self.push_direct(key, word_boundary, Zeroizing::new(value.to_vec()), None);
+        self.push_direct(key, word_boundary, url_component_encode(value, false), None);
+        self.push_direct(key, word_boundary, url_component_encode(value, true), None);
+        self.push_direct(key, word_boundary, url_rfc3986_encode(value, false), None);
+        self.push_direct(key, word_boundary, url_rfc3986_encode(value, true), None);
+        self.push_direct(key, word_boundary, url_form_encode(value, false), None);
+        self.push_direct(key, word_boundary, url_form_encode(value, true), None);
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, false, false, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, true, false, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, false, true, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, true, true, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, false, false, true),
+            None,
+        );
         if value.len() >= MIN_BASE64_VALUE_BYTES {
             for url in [false, true] {
                 for align in 0..3 {
@@ -578,9 +844,25 @@ impl BuilderCtx<'_> {
     }
 
     fn push_exact_and_json(&mut self, key: u32, value: &[u8], word_boundary: bool) {
-        self.push_direct(key, word_boundary, value.to_vec(), None);
-        self.push_direct(key, word_boundary, json_escape(value, false, false), None);
-        self.push_direct(key, word_boundary, json_escape(value, true, false), None);
+        self.push_direct(key, word_boundary, Zeroizing::new(value.to_vec()), None);
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, false, false, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, true, false, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            json_escape(value, false, false, true),
+            None,
+        );
     }
 
     fn index_value(&mut self, key: u32, value: &[u8], force_secret: bool, depth: u8) {
@@ -590,6 +872,17 @@ impl BuilderCtx<'_> {
         }
         if !force_secret && is_setting_shaped_bytes(value) {
             self.out.skipped_setting += 1;
+            return;
+        }
+
+        // JSON credential documents (for example GCP service-account files):
+        // index only private leaves, never structural or metadata fields.
+        if depth == 0
+            && let Some(private_leaves) = parse_json_private_leaves(value)
+        {
+            for leaf in private_leaves {
+                self.index_value(key, &leaf, force_secret, 1);
+            }
             return;
         }
 
@@ -609,26 +902,33 @@ impl BuilderCtx<'_> {
             } else {
                 self.push_exact_and_json(key, value, false);
             }
-            if let Some((trigger, full)) = prefix_trigger_and_target(value) {
+            for (trigger, full) in prefix_triggers_for_value(value) {
                 self.push_prefix_trigger(key, trigger, full);
             }
         } else {
-            if value.len() <= MAX_PATTERN_BYTES {
-                if lines.len() <= 5 {
-                    self.push_full_variants(key, value, wb);
-                } else {
-                    self.push_exact_and_json(key, value, wb);
-                }
-            }
-            for line in &lines {
-                if is_pem_armor(line) || line.len() < MIN_PATTERN_BYTES {
+            let mut indexed_lines = 0usize;
+            for line in lines.iter().take(MAX_LINES_PER_SECRET) {
+                if is_ignorable_multiline_line(line) {
                     continue;
                 }
+                indexed_lines += 1;
                 let line_wb = needs_word_boundary(line);
                 if lines.len() > 5 {
                     self.push_exact_and_json(key, line, line_wb);
                 } else {
                     self.push_full_variants(key, line, line_wb);
+                }
+            }
+            // Index the whole multi-line value only if either no individual
+            // line qualified or the opening line is not ignorable structure,
+            // so structural prefixes like `  },` never trigger EOF masking.
+            if value.len() <= MAX_PATTERN_BYTES
+                && (indexed_lines == 0 || !is_ignorable_multiline_line(lines[0]))
+            {
+                if lines.len() <= 5 {
+                    self.push_full_variants(key, value, wb);
+                } else {
+                    self.push_exact_and_json(key, value, wb);
                 }
             }
         }
@@ -637,10 +937,10 @@ impl BuilderCtx<'_> {
             return;
         }
 
-        if let Some(password) = url_password(value) {
-            self.index_value(key, &password, force_secret, 1);
-            let decoded = percent_decode(&password);
-            if decoded.as_slice() != password.as_slice() {
+        for cred in extract_url_credentials(value) {
+            self.index_value(key, &cred, force_secret, 1);
+            let decoded = percent_decode(&cred);
+            if decoded.as_slice() != cred.as_slice() {
                 self.index_value(key, &decoded, force_secret, 1);
             }
         }
@@ -651,10 +951,6 @@ impl BuilderCtx<'_> {
             if decoded.as_slice() != query_val.as_slice() {
                 self.index_value(key, &decoded, force_secret, 1);
             }
-        }
-
-        for leaf in json_private_leaves(value) {
-            self.index_value(key, &leaf, force_secret, 1);
         }
 
         if value.windows(2).any(|w| w == b"\\n") && value.windows(11).any(|w| w == b"-----BEGIN ") {
@@ -676,9 +972,15 @@ impl BuilderCtx<'_> {
                 .filter(|&&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
                 .count();
             if decoded.len() >= 8 && printable * 10 >= decoded.len() * 9 {
-                self.index_value(key, &decoded, force_secret, 1);
-                for leaf in json_private_leaves(&decoded) {
-                    self.index_value(key, &leaf, force_secret, 1);
+                if let Some(leaves) = parse_json_private_leaves(&decoded) {
+                    if decoded.len() <= MAX_PATTERN_BYTES {
+                        self.push_exact_and_json(key, &decoded, needs_word_boundary(&decoded));
+                    }
+                    for leaf in leaves {
+                        self.index_value(key, &leaf, force_secret, 1);
+                    }
+                } else {
+                    self.index_value(key, &decoded, force_secret, 1);
                 }
             }
         }
@@ -693,8 +995,11 @@ pub(crate) fn build_variants(secrets: &[SecretInput]) -> BuiltPatterns {
             out: &mut built,
             seen: HashMap::with_capacity(secrets.len().saturating_mul(16)),
             pending_prefixes: Vec::new(),
+            total_pattern_bytes: 0,
+            secret_pattern_bytes: 0,
         };
         for secret in secrets {
+            ctx.secret_pattern_bytes = 0;
             let is_session = matches!(secret.kind, SecretKind::SessionToken);
             let force_secret = match secret.kind {
                 SecretKind::Value { force_secret } => force_secret,
@@ -719,8 +1024,15 @@ pub(crate) fn build_variants(secrets: &[SecretInput]) -> BuiltPatterns {
         ctx.pending_prefixes
     };
 
-    // Flatten per-pattern prefix targets into one contiguous pool.
-    for (info, targets) in built.infos.iter_mut().zip(pending_prefixes) {
+    // Sort targets per trigger lexicographically so prefix extension runs in
+    // O(log K + match_len) even when many secrets share a trigger.
+    for (info, mut targets) in built.infos.iter_mut().zip(pending_prefixes) {
+        targets.sort_unstable_by(|a, b| {
+            a.full
+                .as_slice()
+                .cmp(b.full.as_slice())
+                .then(a.key.cmp(&b.key))
+        });
         let start = built.prefix_pool.len() as u32;
         built.prefix_pool.extend(targets);
         let end = built.prefix_pool.len() as u32;
@@ -729,7 +1041,11 @@ pub(crate) fn build_variants(secrets: &[SecretInput]) -> BuiltPatterns {
 
     // Mark leaf patterns (those no other pattern extends as a proper prefix).
     let mut order: Vec<usize> = (0..built.patterns.len()).collect();
-    order.sort_unstable_by(|&a, &b| built.patterns[a].cmp(&built.patterns[b]));
+    order.sort_unstable_by(|&a, &b| {
+        built.patterns[a]
+            .as_slice()
+            .cmp(built.patterns[b].as_slice())
+    });
     for (pos, &idx) in order.iter().enumerate() {
         let leaf = match order.get(pos + 1) {
             Some(&next) => !built.patterns[next].starts_with(&built.patterns[idx]),

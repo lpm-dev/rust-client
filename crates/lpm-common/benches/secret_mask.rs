@@ -156,6 +156,37 @@ fn bench_throughput(c: &mut Criterion) {
         });
     }
     group.finish();
+
+    // Shared-prefix regression benchmark: 200 secrets sharing a known prefix
+    // against a stream rich in shared-prefix tokens.
+    let shared_prefix = format!("{}SharedPrefix12345_", concat!("sk_", "live_"));
+    let shared_secrets: Vec<SecretInput> = (0..200)
+        .map(|i| SecretInput::value(format!("SHARED_{i}"), format!("{shared_prefix}{i:04}_tail")))
+        .collect();
+    let shared_ps = PatternSet::build(&shared_secrets);
+    let shared_line = format!("token={shared_prefix}other_value_not_matching_any_secret\n");
+    let shared_line = shared_line.as_bytes();
+    let mut shared_corpus = Vec::with_capacity(CORPUS_BYTES + shared_line.len());
+    while shared_corpus.len() < CORPUS_BYTES {
+        shared_corpus.extend_from_slice(shared_line);
+    }
+    shared_corpus.truncate(CORPUS_BYTES);
+
+    let mut shared_group = c.benchmark_group("secret_mask/shared_prefix_200");
+    shared_group.throughput(Throughput::Bytes(CORPUS_BYTES as u64));
+    shared_group.bench_function("shared_prefix_hits", |b| {
+        let mut out = Vec::with_capacity(CORPUS_BYTES + 1024);
+        b.iter(|| {
+            out.clear();
+            let mut masker = Masker::new(Arc::clone(&shared_ps));
+            for chunk in shared_corpus.chunks(16 * 1024) {
+                masker.feed(black_box(chunk), &mut out);
+            }
+            masker.finish(&mut out);
+            black_box(out.len())
+        });
+    });
+    shared_group.finish();
 }
 
 criterion_group!(benches, bench_build, bench_throughput);

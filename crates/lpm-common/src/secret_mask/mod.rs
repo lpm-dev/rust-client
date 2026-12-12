@@ -1,9 +1,21 @@
 //! Streaming secret masking engine and hidden display forms.
 //!
-//! Masks raw values, common encodings (URL, form, JSON, 3-alignment base64 and
-//! base64url), multi-line PEM bodies, private JSON service-account leaves, URL
-//! passwords, and truncated prefixes across arbitrary read boundaries and
-//! terminal escape sequences.
+//! Masks raw values, common encodings (URL, RFC 3986, form, JSON including Go
+//! HTML-safe and PHP variants, and 3-alignment base64 / base64url), multi-line
+//! PEM bodies, private JSON service-account leaves, URL credentials, and
+//! truncated prefixes across arbitrary read boundaries and terminal escape
+//! sequences.
+//!
+//! Documented stream-masking limits:
+//! - Full-screen terminal programs that repaint wrapped values with cursor
+//!   addressing cannot be reconstructed at the byte-stream layer.
+//! - Invisible non-escape bytes (such as NUL or SO/SI) splitting a value are
+//!   not stripped, and 76-column line-wrapped base64 encodings are not joined.
+//! - At end of stream, an unresolved partial match of 4 or more visible text
+//!   bytes is emitted as `[hidden]`.
+//! - Base64 left-widening across alignment 1 or 2 is best-effort when a read
+//!   boundary falls immediately before the base64 core (at most 1 mixed base64
+//!   character may precede the mask).
 
 mod display;
 mod escape;
@@ -477,6 +489,488 @@ mod tests {
         assert!(!format!("{input:?}").contains(&secret));
         assert!(!format!("{ps:?}").contains(&secret));
         assert!(!format!("{masker:?}").contains(&secret));
+    }
+
+    #[test]
+    fn reemitted_escapes_never_leak_secret_text_in_any_reading() {
+        let secret = "Zq7XkP2mVb9LwR4tYc6NhJ3d";
+        let ps = PatternSet::build(&[SecretInput::value("K", secret)]);
+
+        // UTF-8 C1 ST inside an ESC-started OSC must not be re-emitted with secret text.
+        let mut utf8_case = Vec::new();
+        utf8_case.extend_from_slice(&secret.as_bytes()[..1]);
+        utf8_case.extend_from_slice(b"\x1b]0;\xc2\x9c");
+        utf8_case.extend_from_slice(&secret.as_bytes()[1..23]);
+        utf8_case.extend_from_slice(b"\x1b\\");
+        utf8_case.extend_from_slice(&secret.as_bytes()[23..]);
+        let out = mask_bytes(&ps, &utf8_case);
+        assert!(!out.windows(8).any(|w| w == b"q7XkP2mV"), "{out:?}");
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&out, u, r);
+            assert!(
+                !rendered.windows(8).any(|w| w == b"q7XkP2mV"),
+                "leaked in reading ({u}, {r}): {rendered:?}"
+            );
+        }
+
+        // Raw 0x9c ST ending an ESC-started OSC must activate raw C1 reading.
+        let mut raw_st_case = Vec::new();
+        raw_st_case.extend_from_slice(&secret.as_bytes()[..2]);
+        raw_st_case.extend_from_slice(b"\x1b]0;\x9c");
+        raw_st_case.extend_from_slice(&secret.as_bytes()[2..]);
+        raw_st_case.extend_from_slice(b"\x1b\\ tail\n");
+        let out_raw_st = mask_bytes(&ps, &raw_st_case);
+        let raw_rendered = text_in_reading(&out_raw_st, true, true);
+        assert!(
+            !raw_rendered.windows(8).any(|w| w == b"7XkP2mVb"),
+            "raw 0x9c bypass leaked: {raw_rendered:?}"
+        );
+    }
+
+    #[test]
+    fn unterminated_string_control_caps_hold_back_and_preserves_logs() {
+        let ps = PatternSet::build(&[SecretInput::value("DB_USER", "postgres")]);
+        for introducer in [b"\x1b]" as &[u8], b"\x9f", b"\x9e", b"\xc2\x9d"] {
+            let mut masker = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            let mut start = b"connecting as post".to_vec();
+            start.extend_from_slice(introducer);
+            masker.feed(&start, &mut out);
+            let line = b"2026-12-12 INFO normal log line payload=ok\n";
+            for _ in 0..400 {
+                masker.feed(line, &mut out);
+            }
+            assert!(
+                masker.pending() <= 8192,
+                "pending grew unbounded ({}) for {introducer:?}",
+                masker.pending()
+            );
+            masker.finish(&mut out);
+            assert!(
+                out.windows(line.len()).any(|w| w == line),
+                "logs were erased for {introducer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_boundary_survives_chunk_splits_inside_preceding_escapes() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("DB_USER", "postgres"),
+            SecretInput::value("DB_PASS", "hunter2x"),
+        ]);
+        for input in [
+            b"user= \x1b[38;2;255;128;0mpostgres\x1b[0m end" as &[u8],
+            b"k=\x1b[1;32mhunter2x \n",
+            b"\x1b]0;title\x07po\x1b(Bstgres\n",
+        ] {
+            let expected = mask_bytes(&ps, input);
+            assert!(
+                !expected
+                    .windows(8)
+                    .any(|w| w == b"postgres" || w == b"hunter2x"),
+                "one-shot leaked on {input:?}: {expected:?}"
+            );
+            for split in 1..input.len() {
+                let mut masker = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                masker.feed(&input[..split], &mut out);
+                masker.feed(&input[split..], &mut out);
+                masker.finish(&mut out);
+                assert_eq!(out, expected, "split at {split} diverged on {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn url_display_fails_closed_on_ambiguous_authorities_and_opaque_schemes() {
+        for (key, value) in [
+            ("DB1", "postgresql://user:p@ss/word@host/db"),
+            ("DB2", "postgresql://user:p@ss?word@host/db"),
+            ("DB3", "postgresql://user:1234/SECRETREST@host/db"),
+            ("DB4", "postgresql://admin:1234?xyz@db.example.com/app"),
+            ("WEB1", "https://user:8443/SECRETREST@host/x"),
+            ("WEB2", "https://admin:4321\\pw@example.com/api"),
+            ("OPAQUE", "p4ss://w0rd-secret-value"),
+        ] {
+            assert_eq!(
+                format_hidden_display(key, value),
+                format!("[hidden:{key}]"),
+                "URL display leaked for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn jwt_and_email_prefixes_do_not_overmask_or_taint_public_values() {
+        let service_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.REALsigAAAA123456";
+        let anon_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiJ9.PUBLICsigBBBB9876";
+        let ps = PatternSet::build(&[
+            SecretInput::value("SUPABASE_SERVICE_ROLE_KEY", service_jwt),
+            SecretInput::value("ADMIN_EMAIL", "admin@example-company.com"),
+        ]);
+        assert!(!ps.contains_secret(anon_jwt.as_bytes()));
+        assert_eq!(mask_str(&ps, anon_jwt), anon_jwt);
+        assert_eq!(
+            mask_str(&ps, "contact admin@example-org.net"),
+            "contact admin@example-org.net"
+        );
+    }
+
+    #[test]
+    fn vt500_del_and_c1_after_esc_do_not_bypass_masking() {
+        let secret = "Zq7XkP2mVb9LwR4tYc6NhJ3d";
+        let ps = PatternSet::build(&[SecretInput::value("K", secret)]);
+        for sep in [b"\x1b\x7f[31m" as &[u8], b"\x1b\x9b31m", b"\x1b\xc2\x9b31m"] {
+            let mut input = Vec::new();
+            input.extend_from_slice(&secret.as_bytes()[..3]);
+            input.extend_from_slice(sep);
+            input.extend_from_slice(&secret.as_bytes()[3..]);
+            let out = mask_bytes(&ps, &input);
+            assert!(
+                !out.windows(10).any(|w| w == &secret.as_bytes()[3..13]),
+                "bypassed with {sep:?}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_random_token_truncations_past_512_leak_no_long_runs() {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut tok = String::with_capacity(1500);
+        for _ in 0..1500 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            tok.push(alphabet[((state >> 33) as usize) % alphabet.len()] as char);
+        }
+        let ps = PatternSet::build(&[SecretInput::value("LONG_TOKEN", tok.as_bytes())]);
+        for cut in [300usize, 513, 600, 700, 760, 767, 1000] {
+            let line = format!("trunc={}...", &tok[..cut]);
+            let masked = mask_str(&ps, &line);
+            for offset in 0..cut.saturating_sub(12) {
+                assert!(
+                    !masked.contains(&tok[offset..offset + 12]),
+                    "leaked 12-byte run at offset {offset} for cut {cut}: {masked}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn masks_rfc3986_go_and_php_encoding_variants() {
+        let secret = "Ab3!def~ghi&jkl*mn/ö";
+        let ps = PatternSet::build(&[SecretInput::value("ENC", secret)]);
+        for encoded in [
+            "Ab3%21def~ghi%26jkl%2Amn%2F%C3%B6",
+            "Ab3%21def~ghi%26jkl%2amn%2f%c3%b6",
+            "Ab3!def~ghi\\u0026jkl*mn/ö",
+            "Ab3!def~ghi&jkl*mn\\/\\u00f6",
+        ] {
+            let out = mask_str(&ps, encoded);
+            assert_eq!(out, "[hidden:ENC]", "missed encoding {encoded}");
+        }
+    }
+
+    #[test]
+    fn json_and_query_heuristics_do_not_mask_ordinary_metadata_or_structure() {
+        let sa = r#"{
+  "type": "service_account",
+  "project_id": "acme-prod-12345",
+  "token_uri": "https://oauth2.googleapis.com/token",
+  "private_key_id": "keyid9f8e7d6c5b4a3210",
+  "client_email": "bot@acme-prod-12345.iam.gserviceaccount.com"
+}"#;
+        let mongo = "mongodb://app:s3cr3tP4ssW0rd@db.example.com/prod?authSource=admin&authMechanism=SCRAM-SHA-256&keyspace=main";
+        let yaml_blob = "  },\n  ],\nNODE_ENV=production\n----\nsecret_value=Zx9Qp3Lm7Kr2Nv8W\n";
+        let ps = PatternSet::build(&[
+            SecretInput::value("GCP_SA", sa),
+            SecretInput::value("MONGO_URL", mongo),
+            SecretInput::value("YAML_CFG", yaml_blob),
+        ]);
+        assert!(!ps.contains_secret(b"  \"type\": \"service_account\","));
+        assert!(!ps.contains_secret(b"\"token_uri\": \"https://oauth2.googleapis.com/token\""));
+        assert!(!ps.contains_secret(b"admin"));
+        assert_eq!(
+            mask_str(&ps, "Logged in as admin with SCRAM-SHA-256 in main"),
+            "Logged in as admin with SCRAM-SHA-256 in main"
+        );
+        assert_eq!(
+            mask_str(&ps, "  },\n  ],\nNODE_ENV=production\n----\n"),
+            "  },\n  ],\nNODE_ENV=production\n----\n"
+        );
+        assert!(mask_str(&ps, "secret_value=Zx9Qp3Lm7Kr2Nv8W").contains("[hidden:YAML_CFG]"));
+    }
+
+    #[test]
+    fn masks_url_secret_usernames_and_oddly_delimited_passwords() {
+        let gh = synthetic_github_token();
+        let ps = PatternSet::build(&[
+            SecretInput::value("GIT_URL", format!("https://{gh}@github.com/acme/repo.git")),
+            SecretInput::value(
+                "REDIS_URL",
+                "redis://tok3nAsUserNameSecret99@cache.example.com:6379",
+            ),
+            SecretInput::value("DB1", "postgresql://user:pa/ssWord99zz@host/db"),
+            SecretInput::value("DB2", "postgresql://user:pa#ssWord99yy@host/db"),
+        ]);
+        assert_eq!(mask_str(&ps, &gh), "[hidden:GIT_URL]");
+        assert_eq!(
+            mask_str(&ps, "tok3nAsUserNameSecret99"),
+            "[hidden:REDIS_URL]"
+        );
+        assert_eq!(mask_str(&ps, "pa/ssWord99zz"), "[hidden:DB1]");
+        assert_eq!(mask_str(&ps, "pa#ssWord99yy"), "[hidden:DB2]");
+    }
+
+    #[test]
+    fn short_secrets_adjacent_to_unicode_punctuation_are_masked() {
+        let ps = PatternSet::build(&[SecretInput::value("PIN", "hunter2")]);
+        for sample in [
+            "“hunter2”",
+            "hunter2…",
+            "→hunter2",
+            "「hunter2」",
+            "hunter2。",
+            "✓hunter2",
+        ] {
+            let masked = mask_str(&ps, sample);
+            assert!(
+                !masked.contains("hunter2"),
+                "failed to mask next to Unicode punctuation in {sample}: {masked}"
+            );
+        }
+    }
+
+    #[test]
+    fn lookbehind_and_escapes_never_corrupt_plain_or_coloured_tails() {
+        let key = synthetic_stripe_key();
+        let ps = PatternSet::build(&[
+            SecretInput::value("DB_USER", "postgres"),
+            SecretInput::value("STRIPE", key.as_bytes()),
+            SecretInput::value(
+                "WEBHOOK",
+                "https://hooks.slack.com/services/T0/B0/XYZ123456",
+            ),
+        ]);
+        // Separator `/` before a complete match must not be swallowed.
+        assert_eq!(mask_str(&ps, "host/postgres"), "host/[hidden:DB_USER]");
+        // CSI final byte `m` must not be swallowed into `[hidden]`.
+        assert_eq!(
+            mask_str(&ps, "\x1b[32mhttps://hooks.sl"),
+            "\x1b[32m[hidden]"
+        );
+        // Trailing SGR reset after a masked partial must be preserved.
+        assert_eq!(
+            mask_str(&ps, "\x1b[31mred sk_liv\x1b[0m"),
+            "\x1b[31mred [hidden]\x1b[0m"
+        );
+        // Short visible text wrapped in SGR must not count escape bytes toward partial_len.
+        let mut masker = Masker::new(Arc::clone(&ps));
+        masker.set_min_hold(MIN_PATTERN_BYTES);
+        let mut out = Vec::new();
+        masker.feed(b"\x1b[1ms\x1b[0m", &mut out);
+        assert_eq!(out, b"\x1b[1ms\x1b[0m");
+    }
+
+    #[test]
+    fn release_raw_enforces_four_byte_partial_ceiling() {
+        let key = synthetic_stripe_key();
+        let ps = PatternSet::build(&[SecretInput::value("STRIPE", key.as_bytes())]);
+        let mut masker = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        for &byte in key.as_bytes() {
+            masker.feed(&[byte], &mut out);
+            if masker.pending() > 0 {
+                masker.release(Release::Raw, &mut out);
+            }
+        }
+        masker.finish(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("sk_l"),
+            "raw release leaked >=4 bytes: {text}"
+        );
+    }
+
+    #[test]
+    fn pattern_set_caps_pathological_huge_secrets() {
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut huge_single = Vec::with_capacity(512 * 1024);
+        for _ in 0..(512 * 1024) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            huge_single.push(alpha[((state >> 33) as usize) % alpha.len()]);
+        }
+        let huge_lines = (0..10_000)
+            .map(|i| format!("line-{i:05}-secret-payload-value"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let normal_key = synthetic_stripe_key();
+        let ps = PatternSet::build(&[
+            SecretInput::value("HUGE_SINGLE", huge_single),
+            SecretInput::value("HUGE_LINES", huge_lines.as_bytes()),
+            SecretInput::value("STRIPE", normal_key.as_bytes()),
+        ]);
+        assert!(
+            ps.memory_usage() <= 6 * 1024 * 1024,
+            "pathological memory too high: {}",
+            ps.memory_usage()
+        );
+        assert_eq!(mask_str(&ps, &normal_key), "[hidden:STRIPE]");
+    }
+
+    #[test]
+    fn masker_shrinks_oversized_scratch_after_large_ansi_chunks() {
+        let key = synthetic_stripe_key();
+        let ps = PatternSet::build(&[SecretInput::value("STRIPE", key.as_bytes())]);
+        let mut masker = Masker::new(Arc::clone(&ps));
+        let mut big = Vec::with_capacity(200 * 1024);
+        for _ in 0..4_000 {
+            big.extend_from_slice(b"\x1b[32mordinary log output line\x1b[0m\n");
+        }
+        let mut out = Vec::new();
+        masker.feed(&big, &mut out);
+        assert_eq!(out, big);
+        assert!(
+            masker.retained_capacity() <= 256 * 1024,
+            "retained scratch capacity stayed oversized after drain: {}",
+            masker.retained_capacity()
+        );
+        masker.finish(&mut out);
+        assert!(
+            masker.retained_capacity() <= 256 * 1024,
+            "retained scratch capacity stayed oversized after finish: {}",
+            masker.retained_capacity()
+        );
+    }
+
+    #[test]
+    fn equal_span_matches_choose_deterministic_label_across_chunkings() {
+        let key = synthetic_stripe_key();
+        let ps = PatternSet::build(&[
+            SecretInput::value("K1", key.as_bytes()),
+            SecretInput::value("K2", format!("{key}_EXTRA")),
+            SecretInput::value("K3", key.as_bytes()),
+        ]);
+        let input = format!("token={key} tail\n");
+        let expected = "token=[hidden:K1] tail\n";
+        assert_eq!(mask_str(&ps, &input), expected);
+        for split in 1..input.len() {
+            let mut masker = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            masker.feed(&input.as_bytes()[..split], &mut out);
+            masker.feed(&input.as_bytes()[split..], &mut out);
+            masker.finish(&mut out);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected,
+                "label differed at split {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_alphabet_differential_finds_zero_leaks_or_chunk_divergences() {
+        // Exercises escape, C1, EOF-prefix, and word-boundary interactions
+        // across 1,500 random documents and varied chunking plans.
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let secret_alpha = b"abAB01_-+/xyz";
+        let doc_alpha = b"abAB01_-+/=%:\x1b[]m;\x07\\\xc2\x9b\x9c\x9d\x80 \n";
+
+        for case in 0..1_500 {
+            let num_secrets = ((next_u64() % 3) + 1) as usize;
+            let mut secrets = Vec::with_capacity(num_secrets);
+            for idx in 0..num_secrets {
+                let len = ((next_u64() % 18) + 4) as usize;
+                let mut val = Vec::with_capacity(len);
+                for _ in 0..len {
+                    val.push(secret_alpha[(next_u64() as usize) % secret_alpha.len()]);
+                }
+                secrets.push(SecretInput::value(format!("K{idx}"), val));
+            }
+            let ps = PatternSet::build(&secrets);
+
+            let doc_len = ((next_u64() % 140) + 10) as usize;
+            let mut doc = Vec::with_capacity(doc_len + 64);
+            while doc.len() < doc_len {
+                match next_u64() % 6 {
+                    0 => {
+                        let s = &secrets[(next_u64() as usize) % secrets.len()];
+                        doc.extend_from_slice(s.value.as_slice());
+                    }
+                    1 => {
+                        let s = &secrets[(next_u64() as usize) % secrets.len()];
+                        let v = s.value.as_slice();
+                        let cut = ((next_u64() as usize) % (v.len() - 1)) + 1;
+                        doc.extend_from_slice(&v[..cut]);
+                        doc.extend_from_slice(b"\x1b[31m");
+                        doc.extend_from_slice(&v[cut..]);
+                    }
+                    2 => {
+                        // Trailing partial prefix at EOF.
+                        let s = &secrets[(next_u64() as usize) % secrets.len()];
+                        let v = s.value.as_slice();
+                        let take = ((next_u64() as usize) % v.len()).max(1);
+                        doc.extend_from_slice(&v[..take]);
+                    }
+                    _ => {
+                        doc.push(doc_alpha[(next_u64() as usize) % doc_alpha.len()]);
+                    }
+                }
+            }
+
+            let oneshot = mask_bytes(&ps, &doc);
+            let step_a = ((next_u64() % 7) + 1) as usize;
+            let step_b = ((next_u64() % 19) + 1) as usize;
+            let chunked = stream_with_chunks(&ps, &doc, &[step_a, step_b, 1, 3]);
+
+            // Zero leaks in raw output and all three terminal readings for
+            // non-word-boundary secrets (> 8 chars) not setting-shaped.
+            for secret in &secrets {
+                let bytes = secret.value.as_slice();
+                if bytes.len() > WORD_BOUNDARY_MAX_CHARS && !is_setting_shaped_bytes(bytes) {
+                    for (label, output) in [("oneshot", &oneshot), ("chunked", &chunked)] {
+                        assert!(
+                            !output.windows(bytes.len()).any(|w| w == bytes),
+                            "case {case} {label} leaked raw secret {bytes:?}"
+                        );
+                        for (u, r) in [(false, false), (true, false), (true, true)] {
+                            let rendered = text_in_reading(output, u, r);
+                            assert!(
+                                !rendered.windows(bytes.len()).any(|w| w == bytes),
+                                "case {case} {label} leaked in reading ({u},{r}) secret {bytes:?}\ndoc={doc:?}\noneshot={oneshot:?}\nchunked={chunked:?}\nrendered={rendered:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // When all secrets are < 12 bytes (no base64 left-widening),
+            // chunked output must equal one-shot output byte for byte.
+            if secrets.iter().all(|s| s.value.len() < 12) {
+                assert_eq!(
+                    chunked,
+                    oneshot,
+                    "case {case} chunked diverged from oneshot\ndoc={doc:?}\nsecrets={:?}",
+                    secrets
+                        .iter()
+                        .map(|s| s.value.as_slice())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     proptest! {
