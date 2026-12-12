@@ -1,4 +1,6 @@
 name: Release
+# The runner retry tells nightly runs apart by this title.
+run-name: Release ${{ github.event_name == 'schedule' && 'nightly full (scheduled)' || format('{0} {1}{2}', inputs.channel, inputs.mode, inputs.version && format(' {0}', inputs.version) || '') }}
 
 on:
   schedule:
@@ -515,7 +517,10 @@ jobs:
     env:
       LPM_BUILD_VERSION: ${{ needs.release-metadata.outputs.version }}
       RUSTFLAGS: "-D warnings"
+    # A leg GitHub finds no runner for must not cancel the others mid-build:
+    # the runner retry reruns only jobs that never started.
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin
@@ -983,6 +988,7 @@ jobs:
       actions: read
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin

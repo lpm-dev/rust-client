@@ -1,0 +1,51 @@
+name: Release runner retry
+
+# GitHub's macOS arm64 pool runs short, and a job that waits 15 minutes for
+# a runner ends cancelled without running a step. This reruns such a Release
+# run's failed jobs and watches each new attempt; scripts/ci/release-runner-retry.py
+# describes when it reruns and when it leaves a run alone.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Release run to watch and rerun"
+        required: true
+
+permissions: {}
+
+# One watch per Release run: a later trigger for the same run waits, then
+# finds the run already handled.
+concurrency:
+  group: release-runner-retry-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Rerun jobs that found no runner
+    if: >-
+      github.repository == 'lpm-dev/rust-client' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - name: Rerun the jobs GitHub never started
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: python3 scripts/ci/release-runner-retry.py --run-id "$RUN_ID" --deadline-minutes 330

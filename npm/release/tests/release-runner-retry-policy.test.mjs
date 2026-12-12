@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const RETRY_WORKFLOW = ".github/workflows/release-runner-retry.yml";
+const RETRY_SCRIPT = "scripts/ci/release-runner-retry.py";
+
+function read(relative) {
+  return fs.readFileSync(path.join(repoRoot, relative), "utf8").replaceAll("\r\n", "\n");
+}
+
+function jobsOf(workflow) {
+  const jobs = workflow.slice(workflow.indexOf("\njobs:\n"));
+  const headers = [...jobs.matchAll(/^  ([A-Za-z0-9_-]+):\n/gm)];
+  return headers.map((header, index) => [
+    header[1],
+    jobs.slice(header.index, headers[index + 1]?.index ?? jobs.length),
+  ]);
+}
+
+function retryJob() {
+  const jobs = jobsOf(read(RETRY_WORKFLOW));
+  assert.deepEqual(jobs.map(([name]) => name), ["retry"]);
+  return jobs[0][1];
+}
+
+test("the runner retry watches only failed Release runs on main, one watch per run", () => {
+  const workflow = read(RETRY_WORKFLOW);
+  assert.match(
+    workflow,
+    /^on:\n  workflow_run:\n    workflows: \[Release\]\n    types: \[completed\]\n  workflow_dispatch:\n    inputs:\n      run_id:\n/m,
+  );
+  assert.match(
+    workflow,
+    /^concurrency:\n  group: release-runner-retry-\$\{\{ github\.event\.workflow_run\.id \|\| inputs\.run_id \}\}\n  cancel-in-progress: false$/m,
+    "a second trigger for the same run must wait for the first watch, not replace it",
+  );
+  const condition = retryJob().match(/^    if: >-\n((?:      .*\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
+  assert.equal(
+    condition,
+    "github.repository == 'lpm-dev/rust-client' && github.ref == 'refs/heads/main' && " +
+      "(github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && " +
+      "github.event.workflow_run.head_branch == 'main' && " +
+      "github.event.workflow_run.head_repository.full_name == github.repository))",
+  );
+  const script = read(RETRY_SCRIPT);
+  assert.match(script, /^RELEASE_WORKFLOW = '\.github\/workflows\/release\.yml'$/m);
+  assert.match(script, /if run\.get\('head_branch'\) != 'main':/, "a dispatched watch must refuse runs off main too");
+});
+
+test("the runner retry's token can rerun runs and start its own workflow, and write nothing else", () => {
+  const workflow = read(RETRY_WORKFLOW);
+  const job = retryJob();
+  assert.match(workflow, /^permissions: \{\}$/m);
+  assert.match(job, /^    permissions:\n      actions: write\n      checks: read\n      contents: read\n    steps:/m);
+  assert.match(job, /^          sparse-checkout: scripts\/ci\n          persist-credentials: false$/m,
+    "the token that can rerun release runs must not be left in .git/config");
+  assert.match(
+    job,
+    /^        run: python3 scripts\/ci\/release-runner-retry\.py --run-id "\$RUN_ID" --deadline-minutes 330$/m,
+  );
+  const timeout = Number(job.match(/^    timeout-minutes: (\d+)$/m)?.[1]);
+  assert.ok(timeout > 330 && timeout <= 360, "the watch hands off before GitHub's 6-hour job limit stops it");
+
+  const writes = [...read(RETRY_SCRIPT).matchAll(/self\.api\('(POST|PUT|PATCH|DELETE)', ([^,)]+)/g)].map(
+    ([, method, target]) => `${method} ${target.trim()}`,
+  );
+  assert.deepEqual(writes.sort(), [
+    "POST f'repos/{{repo}}/actions/runs/{self.run_id}/rerun-failed-jobs'",
+    "POST f'repos/{{repo}}/actions/workflows/{RETRY_WORKFLOW}/dispatches'",
+  ]);
+  assert.match(read(RETRY_SCRIPT), /^RETRY_WORKFLOW = 'release-runner-retry\.yml'$/m);
+});
+
+test("only the runner retry reruns runs automatically", () => {
+  const filesIn = (directory) =>
+    fs
+      .readdirSync(path.join(repoRoot, directory), { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => `${directory}/${entry.name}`);
+  const sources = [...filesIn(".github/workflows"), ...filesIn("scripts/ci")];
+  const rerunners = sources.filter((file) => /rerun-failed-jobs|\/rerun\b|gh run rerun/.test(read(file)));
+  assert.deepEqual(rerunners, [RETRY_SCRIPT]);
+});
+
+test("a release matrix leg GitHub finds no runner for can't cancel the legs that started", () => {
+  const workflow = read(".github/workflows/release.yml");
+  const matrices = jobsOf(workflow).filter(([, job]) => /^    strategy:\n/m.test(job));
+  assert.ok(matrices.length >= 6, "release.yml's matrix jobs were not found");
+  for (const [name, job] of matrices) {
+    assert.match(job, /^    strategy:\n      fail-fast: false\n/m, `${name} must not cancel its other legs`);
+  }
+});
+
+test("release runs are titled so the runner retry can tell nightly builds from other runs", () => {
+  const runName = read(".github/workflows/release.yml").match(/^run-name: (.*)$/m)?.[1];
+  assert.equal(
+    runName,
+    "Release ${{ github.event_name == 'schedule' && 'nightly full (scheduled)' || " +
+      "format('{0} {1}{2}', inputs.channel, inputs.mode, inputs.version && format(' {0}', inputs.version) || '') }}",
+  );
+  const pattern = read(RETRY_SCRIPT).match(/^NIGHTLY_TITLE = re\.compile\(r'(.*)'\)$/m)?.[1];
+  assert.equal(pattern, "^Release nightly full\\b");
+  const nightlyTitle = new RegExp(pattern);
+  for (const title of ["Release nightly full (scheduled)", "Release nightly full"]) {
+    assert.match(title, nightlyTitle);
+  }
+  for (const title of [
+    "Release stable candidate 0.91.0",
+    "Release stable promote 0.91.0",
+    "Release nightly npm-publish-only 0.91.0-nightly.20261212.306.dbf807b",
+    "Release nightly fuller",
+  ]) {
+    assert.doesNotMatch(title, nightlyTitle);
+  }
+});
