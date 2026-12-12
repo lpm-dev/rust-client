@@ -311,6 +311,7 @@ async fn run_selected_workspace_install(
                     options.timing,
                     timing_detail_mode,
                     setup_timing,
+                    None,
                     duration_ms(command_started.elapsed()),
                 );
             }
@@ -640,7 +641,7 @@ async fn run_selected_workspace_install(
             lockfile_coordinator_ms,
             replay_check_ms,
         };
-        let _workspace_replay_prefetch = maybe_spawn_workspace_replay_prefetch(
+        let workspace_replay_prefetch = maybe_spawn_workspace_replay_prefetch(
             lockfile_replay_ready,
             &targets,
             &workspace_root,
@@ -651,7 +652,7 @@ async fn run_selected_workspace_install(
             &workspace_lockfile_coordinator,
             &materialization_coordinator,
         );
-        let has_workspace_replay_prefetch = _workspace_replay_prefetch.is_some();
+        let has_workspace_replay_prefetch = workspace_replay_prefetch.is_some();
         let scheduler = async {
             if has_workspace_replay_prefetch {
                 // Let the deduplicated LPT prefetch task enqueue the largest tarballs
@@ -982,6 +983,27 @@ async fn run_selected_workspace_install(
                 ));
             }
         };
+        // The prefetch takes every package in the lockfile. When every
+        // member ran, each of them was one a target waited for, so it only
+        // has bookkeeping left; after a filtered run it can still be fetching
+        // for members nobody selected. Dropping it stops that work, so wait
+        // for it only when its stats are reported for a complete run.
+        let reports_replay_prefetch = options.emit_summary
+            && options.json_output
+            && options.timing
+            && selection.selects_everything();
+        let workspace_replay_prefetch_stats = match workspace_replay_prefetch {
+            Some(prefetch) if reports_replay_prefetch => {
+                prefetch.drain().await.ok().map(|drain| drain.stats)
+            }
+            // A `_` arm would leave the prefetch alive, still fetching, until
+            // the end of the function.
+            Some(prefetch) => {
+                drop(prefetch);
+                None
+            }
+            None => None,
+        };
         let required_importers = outcomes
             .iter()
             .map(|outcome| outcome.importer.clone())
@@ -1078,6 +1100,7 @@ async fn run_selected_workspace_install(
                     options.timing,
                     timing_detail_mode,
                     setup_timing,
+                    workspace_replay_prefetch_stats,
                     duration_ms(command_started.elapsed()),
                 );
             } else if !options.json_output {
@@ -2789,6 +2812,7 @@ fn emit_workspace_install_report(
     emit_timing: bool,
     timing_detail_mode: TimingDetailMode,
     setup_timing: RecursiveSetupTiming,
+    workspace_replay_prefetch: Option<super::timing::FetchOverlapStats>,
     duration_ms: u64,
 ) {
     if json_output {
@@ -2846,6 +2870,9 @@ fn emit_workspace_install_report(
             timing_detail_mode,
             setup_timing,
         );
+        if emit_timing && let Some(stats) = workspace_replay_prefetch {
+            report["timing"]["workspace_replay_prefetch"] = workspace_replay_prefetch_json(stats);
+        }
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
         output::success(&format!(
@@ -2855,6 +2882,16 @@ fn emit_workspace_install_report(
         ));
         crate::dependency_skills::print_report(dependency_skills);
     }
+}
+
+/// The workspace replay prefetch's fetches, which no target reports: it
+/// downloads and extracts the workspace's largest shared packages before
+/// the targets reach them.
+fn workspace_replay_prefetch_json(stats: super::timing::FetchOverlapStats) -> serde_json::Value {
+    let mut json = stats.to_json();
+    json["scope"] = serde_json::json!("recursive_command");
+    json["kind"] = serde_json::json!("workspace_replay_prefetch");
+    json
 }
 
 fn recursive_target_timing(source: &serde_json::Value) -> serde_json::Value {
