@@ -443,6 +443,12 @@ async fn run_selected_workspace_install(
             root_resolve_ahead_eligible: root_target_index
                 .is_some_and(|index| targets[index].resolve_ahead_eligible),
         };
+        // Decided from every target's planned scripts before any of them runs
+        // a pre-install hook that could rewrite its manifest. Each install
+        // pass also checks the whole workspace before it links.
+        if targets.iter().any(|target| target.lifecycle.has_scripts()) {
+            lpm_store::v2::distrust_clone_guards();
+        }
         let automatic_parallel_replay = automatic_policy.parallel_replay();
         let automatic_parallel_fresh = automatic_policy.parallel_fresh();
         let automatic_fresh_concurrency = automatic_policy.fresh_concurrency();
@@ -1370,7 +1376,7 @@ async fn run_workspace_target_install(
         workspace_lockfile::validate_active_frozen_preflight()?;
     }
     plan.lifecycle
-        .run_dev_preinstall(&plan.path, options.json_output)?;
+        .run_before_install(&plan.path, options.json_output)?;
     if plan.lifecycle.has_dev_preinstall() {
         any_script_ran.store(true, Ordering::Release);
         workspace_freshness_cache.invalidate();

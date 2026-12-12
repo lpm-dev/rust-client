@@ -1110,6 +1110,14 @@ async fn run_under_store_lock(
     );
 
     let lpm_root = lpm_common::paths::LpmRoot::from_env()?;
+    // Scripts that run without write containment can edit any package the
+    // project links below its root, so none keeps a guard a later install
+    // could take without walking it.
+    if !matches!(sandbox_mode, SandboxMode::Enforce) {
+        for package_dir in baseline_index.package_dirs() {
+            lpm_store::drop_v2_link_guard(package_dir, &lpm_root);
+        }
+    }
     let store_root = lpm_root.store_root();
     let home_dir = dirs::home_dir().ok_or_else(|| {
         LpmError::Sandbox(
@@ -1636,6 +1644,19 @@ async fn run_under_store_lock(
             }
         }
 
+        // The scripts write into the package in place, under the build-entry
+        // lock taken above: a failure partway can leave the package root as
+        // it was, so the next install must compare the package's content
+        // rather than trust its snapshot.
+        if pkg.graph_key_digest.is_some()
+            && let Err(error) = lpm_store::forget_v2_link_snapshot(&live_pkg_dir, &lpm_root)
+        {
+            result.failures.push(failed.package(
+                pkg,
+                &format_args!("failed to prepare package build state: {error}"),
+            ));
+            return result;
+        }
         let lifecycle_start = std::time::Instant::now();
         let mut prepared_scripts: Option<PreparedPackageScripts> = None;
         for phase in EXECUTED_INSTALL_PHASES {

@@ -336,6 +336,20 @@ pub(super) fn apply_patches_for_install(
                 layout: lpm_store::PackageBaselineLayout::V1,
             }
         };
+        // A patch writes into each link entry in place. Held until the last
+        // write, these locks keep other installs from checking the entries
+        // meanwhile, and the snapshots they remove make the next install
+        // compare content, so a patch that stops partway is repaired.
+        let link_writes = if uses_virtual_store {
+            Some(lpm_store::begin_v2_link_writes(
+                locations
+                    .iter()
+                    .map(|location| location.destination.as_path()),
+                lpm_root,
+            )?)
+        } else {
+            None
+        };
         let patch_file = project_dir.join(&artifact.relative_path);
         let applied = patch_engine::apply_patch_bytes_from_baseline(
             locations,
@@ -345,6 +359,7 @@ pub(super) fn apply_patches_for_install(
             name,
             version,
         )?;
+        drop(link_writes);
         tracing::debug!(
             "patch applied: {key} to {} locations",
             applied.locations_patched.len()

@@ -88,6 +88,35 @@ pub fn load_sandbox_options_with_mode(
     Ok(merge(project, global))
 }
 
+/// Whether dependency builds that take their sandbox from any of
+/// `project_dirs` may run without write containment: `--no-sandbox`, or a
+/// sandbox mode of `none` in the user's config or in one of their `lpm.toml`
+/// files, the only settings [`resolve_sandbox_mode_from_chain`] turns into no
+/// sandbox. An approved machine posture only allows that, so it isn't read.
+/// Reads only, and counts a setting it can't read as possibly `none`.
+pub fn dependency_builds_may_run_unsandboxed<'a>(
+    project_dirs: impl IntoIterator<Item = &'a Path>,
+    no_sandbox_flag: bool,
+    global_config: &crate::commands::config::GlobalConfig,
+) -> bool {
+    no_sandbox_flag
+        || sandbox_keys_may_turn_it_off(read_sandbox_keys_from_table(
+            global_config.table(),
+            "~/.lpm/config.toml",
+        ))
+        || project_dirs.into_iter().any(project_sandbox_may_be_off)
+}
+
+/// Whether the `lpm.toml` in `project_dir` may set the sandbox mode to
+/// `none`; see [`dependency_builds_may_run_unsandboxed`].
+pub fn project_sandbox_may_be_off(project_dir: &Path) -> bool {
+    sandbox_keys_may_turn_it_off(read_sandbox_keys_from_file(&project_dir.join("lpm.toml")))
+}
+
+fn sandbox_keys_may_turn_it_off(keys: Result<RawSandboxKeys, LpmError>) -> bool {
+    keys.map_or(true, |keys| keys.mode == Some(SandboxModeKey::None))
+}
+
 /// resolve the FULL precedence chain into a
 /// concrete sandbox mode. Highest priority first:
 ///
@@ -1347,6 +1376,85 @@ allow-degraded = "maybe"
         assert!(
             strict_banner_for_runtime(SandboxMode::LogOnly, ResolvedSandboxMode::None).is_none(),
         );
+    }
+
+    fn user_config(body: &str) -> crate::commands::config::GlobalConfig {
+        crate::commands::config::GlobalConfig::from_table(toml::from_str(body).unwrap())
+    }
+
+    const SANDBOX_OFF: &str = "[sandbox]\nmode = \"none\"\n";
+
+    #[test]
+    fn dependency_builds_stay_sandboxed_while_no_setting_turns_the_sandbox_off() {
+        let strict = fixture(Some("[sandbox]\nmode = \"strict\"\n"));
+        let unset = fixture(None);
+
+        assert!(!dependency_builds_may_run_unsandboxed(
+            [strict.project.as_path(), unset.project.as_path()],
+            false,
+            &user_config("[sandbox]\nmode = \"default\"\nallow-degraded = true\n"),
+        ));
+    }
+
+    #[test]
+    fn dependency_builds_may_run_unsandboxed_under_no_sandbox() {
+        let project = fixture(None);
+
+        assert!(dependency_builds_may_run_unsandboxed(
+            [project.project.as_path()],
+            true,
+            &crate::commands::config::GlobalConfig::empty(),
+        ));
+    }
+
+    #[test]
+    fn dependency_builds_may_run_unsandboxed_when_any_projects_lpm_toml_turns_the_sandbox_off() {
+        let sandboxed = fixture(None);
+        let off = fixture(Some(SANDBOX_OFF));
+
+        assert!(dependency_builds_may_run_unsandboxed(
+            [sandboxed.project.as_path(), off.project.as_path()],
+            false,
+            &crate::commands::config::GlobalConfig::empty(),
+        ));
+        assert!(project_sandbox_may_be_off(&off.project));
+        assert!(!project_sandbox_may_be_off(&sandboxed.project));
+    }
+
+    #[test]
+    fn dependency_builds_may_run_unsandboxed_when_the_users_config_turns_the_sandbox_off() {
+        let project = fixture(None);
+
+        assert!(dependency_builds_may_run_unsandboxed(
+            [project.project.as_path()],
+            false,
+            &user_config(SANDBOX_OFF),
+        ));
+    }
+
+    #[test]
+    fn dependency_builds_may_run_unsandboxed_when_a_projects_lpm_toml_cannot_be_read() {
+        let malformed = fixture(Some("[sandbox\nmode = \"strict\"\n"));
+        let unknown_mode = fixture(Some("[sandbox]\nmode = \"sometimes\"\n"));
+
+        for project in [&malformed, &unknown_mode] {
+            assert!(dependency_builds_may_run_unsandboxed(
+                [project.project.as_path()],
+                false,
+                &crate::commands::config::GlobalConfig::empty(),
+            ));
+        }
+    }
+
+    #[test]
+    fn dependency_builds_may_run_unsandboxed_when_the_users_sandbox_settings_cannot_be_read() {
+        let project = fixture(None);
+
+        assert!(dependency_builds_may_run_unsandboxed(
+            [project.project.as_path()],
+            false,
+            &user_config("sandbox = \"none\"\n"),
+        ));
     }
 
     fn needs(env: &Env, no_sandbox: bool) -> Vec<(Vec<String>, Option<String>)> {

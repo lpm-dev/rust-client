@@ -1301,7 +1301,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     } else {
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
-                        root_lifecycle.run_dev_preinstall(&cwd, cli.json)?;
+                        root_lifecycle.run_before_install(&cwd, cli.json)?;
 
                         commands::install::with_deferred_report(async {
                         let completion = commands::install::run_with_options(
@@ -3194,7 +3194,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 })
             } else {
                 let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
-                root_lifecycle.run_dev_preinstall(&cwd, cli.json)?;
+                root_lifecycle.run_before_install(&cwd, cli.json)?;
 
                 commands::install::with_deferred_report(async {
                     let completion = commands::install::run_with_options(

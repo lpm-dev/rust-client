@@ -793,6 +793,427 @@ async fn an_installs_failed_build_runs_again_when_the_command_is_run_again() {
     assert!(package.join(".lpm-built").exists());
 }
 
+/// A build that fails after editing one of its package's files in place
+/// leaves the package directory and `package.json` as they were. The next
+/// install restores the file from the store instead of keeping the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_builds_in_place_edit_is_undone_by_the_next_install() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE, "version": "1.0.0", "scripts": {"postinstall": "node probe.js"}
+            }),
+            &[
+                (
+                    "probe.js",
+                    br#"require('fs').writeFileSync('lib/index.js','partial');process.exit(4);"#,
+                ),
+                ("lib/index.js", b"module.exports = 'original';\n"),
+            ],
+        )
+        .await;
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "partial-build", "version": "1.0.0", "dependencies": {PACKAGE: "1.0.0"}
+        })
+        .to_string(),
+    );
+    write_signed_unlock(&project, &["scripts-allow"]);
+    let install = |policy: &str| {
+        support::lpm_with_registry(&project, &registry.url())
+            .args(["install", "--policy", policy, "--no-skills"])
+            .output()
+            .unwrap()
+    };
+    // Lock first, then build from an empty store, as a CI install does.
+    assert_success(&install("deny"));
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.store_dir()).unwrap();
+
+    let failed = install("allow");
+    assert!(
+        !failed.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let index = project
+        .path()
+        .join("node_modules")
+        .join(PACKAGE)
+        .join("lib/index.js");
+    assert_eq!(std::fs::read_to_string(&index).unwrap(), "partial");
+    let links_root = lpm_store::v2::Store::at(project.store_dir().join("v2"))
+        .paths()
+        .links_root();
+    let link = std::fs::read_dir(&links_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|link| link.join("node_modules").join(PACKAGE).is_dir())
+        .unwrap();
+    assert!(
+        !link.join(".lpm-tree-snapshot.json").exists(),
+        "the build removes the link's snapshot before its script writes"
+    );
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    assert_success(&install("deny"));
+    assert_eq!(
+        std::fs::read_to_string(&index).unwrap(),
+        "module.exports = 'original';\n"
+    );
+}
+
+/// The project's own install scripts run outside the sandbox, and one can
+/// edit a dependency's files in place, as `patch-package` does. Every relink
+/// gives that script the dependency as published, and once the script is gone
+/// a relink gives back the published package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_projects_own_install_script_edits_to_a_dependency_are_undone_by_every_relink() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({"name": PACKAGE, "version": "1.0.0"}),
+            &[("lib/index.js", b"module.exports = 'original';\n")],
+        )
+        .await;
+    let edit = format!(
+        "node -e \"require('fs').appendFileSync('node_modules/{PACKAGE}/lib/index.js','//patched\\n')\""
+    );
+    let manifest = |scripts: serde_json::Value| {
+        serde_json::json!({
+            "name": "root-edit", "version": "1.0.0",
+            "dependencies": {PACKAGE: "1.0.0"}, "scripts": scripts
+        })
+        .to_string()
+    };
+    let project = TempProject::empty(&manifest(serde_json::json!({ "postinstall": edit })));
+    let relink = || {
+        let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+        let output = support::lpm_with_registry(&project, &registry.url())
+            .args(["install", "--policy", "deny", "--no-skills"])
+            .output()
+            .unwrap();
+        assert_success(&output);
+    };
+    let edits = || {
+        std::fs::read_to_string(
+            project
+                .path()
+                .join("node_modules")
+                .join(PACKAGE)
+                .join("lib/index.js"),
+        )
+        .unwrap()
+        .matches("//patched")
+        .count()
+    };
+
+    // The first install has no lockfile; the later ones clone from it, as CI does.
+    for install in ["cold", "first relink", "second relink", "third relink"] {
+        relink();
+        assert_eq!(edits(), 1, "after the {install}");
+    }
+    // The links such an install clones record no guard a later install
+    // could take without walking them.
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = dependency_link_snapshot(&project, PACKAGE);
+        assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
+        assert!(
+            snapshot.get("package_dir_mtime_nanos").is_none(),
+            "{snapshot}"
+        );
+    }
+    std::fs::write(
+        project.path().join("package.json"),
+        manifest(serde_json::json!({})),
+    )
+    .unwrap();
+    relink();
+    assert_eq!(
+        edits(),
+        0,
+        "a relink without the script gives back the published package"
+    );
+}
+
+/// The tree snapshot of the store link entry that holds `package`.
+#[cfg(target_os = "macos")]
+fn dependency_link_snapshot(project: &TempProject, package: &str) -> serde_json::Value {
+    let links_root = lpm_store::v2::Store::at(project.store_dir().join("v2"))
+        .paths()
+        .links_root();
+    let link = std::fs::read_dir(&links_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|link| {
+            link.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{package}@")))
+        })
+        .unwrap();
+    serde_json::from_str(&std::fs::read_to_string(link.join(".lpm-tree-snapshot.json")).unwrap())
+        .unwrap()
+}
+
+/// A dependency's build that runs without the sandbox can edit another
+/// dependency in place. The next install, sandboxed again, gives that
+/// dependency back as published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsandboxed_builds_edit_to_another_dependency_is_undone_by_the_next_install() {
+    const SIBLING: &str = "lifecycle-sibling";
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({"name": SIBLING, "version": "1.0.0"}),
+            &[("lib/index.js", b"module.exports = 'original';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE, "version": "1.0.0",
+                "dependencies": {SIBLING: "1.0.0"},
+                "scripts": {"postinstall": "node probe.js"}
+            }),
+            &[(
+                "probe.js",
+                format!(
+                    "require('fs').appendFileSync(require.resolve('{SIBLING}/lib/index.js'),'//edited\\n');"
+                )
+                .as_bytes(),
+            )],
+        )
+        .await;
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "unsandboxed-build", "version": "1.0.0",
+            "dependencies": {PACKAGE: "1.0.0", SIBLING: "1.0.0"}
+        })
+        .to_string(),
+    );
+    write_signed_unlock(&project, &["scripts-allow", "sandbox-none"]);
+    let install = |args: &[&str]| {
+        let output = support::lpm_with_registry(&project, &registry.url())
+            .arg("install")
+            .args(args)
+            .args(["--no-skills"])
+            .output()
+            .unwrap();
+        assert_success(&output);
+    };
+    let sibling = project
+        .path()
+        .join("node_modules")
+        .join(SIBLING)
+        .join("lib/index.js");
+    // Lock first, then build from an empty store, as a CI install does.
+    install(&["--policy", "deny"]);
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.store_dir()).unwrap();
+
+    install(&["--policy", "allow", "--no-sandbox"]);
+    assert!(
+        std::fs::read_to_string(&sibling)
+            .unwrap()
+            .contains("//edited")
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = dependency_link_snapshot(&project, SIBLING);
+        assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
+        assert!(
+            snapshot.get("package_dir_mtime_nanos").is_none(),
+            "{snapshot}"
+        );
+    }
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    install(&["--policy", "deny"]);
+    assert_eq!(
+        std::fs::read_to_string(&sibling).unwrap(),
+        "module.exports = 'original';\n"
+    );
+}
+
+/// An explicit rebuild without the sandbox can edit any package the project
+/// links. The next install gives an edited package back as published, even
+/// one an earlier install had cloned and trusted. That install builds the
+/// approved package again inside the sandbox, which refuses the edit, so the
+/// probe ignores a refused write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsandboxed_rebuilds_edit_to_another_dependency_is_undone_by_the_next_install() {
+    const SIBLING: &str = "lifecycle-sibling";
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({"name": SIBLING, "version": "1.0.0"}),
+            &[("lib/index.js", b"module.exports = 'original';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": PACKAGE, "version": "1.0.0",
+                "dependencies": {SIBLING: "1.0.0"},
+                "scripts": {"postinstall": "node probe.js"}
+            }),
+            &[(
+                "probe.js",
+                format!(
+                    "try{{require('fs').appendFileSync(require.resolve('{SIBLING}/lib/index.js'),'//edited\\n')}}catch{{}}"
+                )
+                .as_bytes(),
+            )],
+        )
+        .await;
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "unsandboxed-rebuild", "version": "1.0.0",
+            "dependencies": {PACKAGE: "1.0.0", SIBLING: "1.0.0"}
+        })
+        .to_string(),
+    );
+    write_signed_unlock(
+        &project,
+        &[
+            "capability-widen",
+            "scripts-allow",
+            "trust-bulk-approve",
+            "sandbox-none",
+        ],
+    );
+    let run = |args: &[&str]| {
+        let output = support::lpm_with_registry(&project, &registry.url())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success(&output);
+    };
+    let sibling = project
+        .path()
+        .join("node_modules")
+        .join(SIBLING)
+        .join("lib/index.js");
+    // Lock first, then link from an empty store, as a CI install does.
+    run(&["install", "--policy", "deny", "--no-skills"]);
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.store_dir()).unwrap();
+    run(&["install", "--policy", "deny", "--no-skills"]);
+
+    run(&["approve-scripts", PACKAGE]);
+    run(&["rebuild", "--no-sandbox"]);
+    assert!(
+        std::fs::read_to_string(&sibling)
+            .unwrap()
+            .contains("//edited")
+    );
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    run(&["install", "--policy", "deny", "--no-skills"]);
+    assert_eq!(
+        std::fs::read_to_string(&sibling).unwrap(),
+        "module.exports = 'original';\n"
+    );
+}
+
+/// `lpm install` in one workspace member also installs the members its
+/// dependency graph reaches, after its own install linked its dependencies. A
+/// reached member's install script can edit one of those dependencies in
+/// place. A later install that reuses the dependency's store entry gets it as
+/// published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_members_install_script_edit_to_another_members_dependency_is_undone_by_the_next_install()
+ {
+    const SIBLING: &str = "lifecycle-sibling";
+    let registry = support::mock_registry::MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({"name": SIBLING, "version": "1.0.0"}),
+            &[("lib/index.js", b"module.exports = 'original';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "connector", "version": "1.0.0",
+                "dependencies": {"@fixture/helper": "^1.0.0"}
+            }),
+            &[("index.js", b"module.exports = 'connector';\n")],
+        )
+        .await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/app/package.json",
+        &serde_json::json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": {SIBLING: "1.0.0", "connector": "1.0.0"}
+        })
+        .to_string(),
+    );
+    project.write_file(
+        "packages/helper/package.json",
+        &serde_json::json!({
+            "name": "@fixture/helper", "version": "1.0.0",
+            "scripts": {"postinstall": format!(
+                "node -e \"require('fs').appendFileSync('../app/node_modules/{SIBLING}/lib/index.js','//edited\\n')\""
+            )}
+        })
+        .to_string(),
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        elsewhere.path().join("package.json"),
+        serde_json::json!({
+            "name": "elsewhere", "version": "1.0.0", "dependencies": {SIBLING: "1.0.0"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let install = |dir: &std::path::Path| {
+        let output = support::lpm_with_registry(&project, &registry.url())
+            .current_dir(dir)
+            .args(["install", "--policy", "deny", "--no-skills"])
+            .output()
+            .unwrap();
+        assert_success(&output);
+    };
+    let sibling_in = |dir: &std::path::Path| {
+        std::fs::read_to_string(dir.join("node_modules").join(SIBLING).join("lib/index.js"))
+            .unwrap()
+    };
+
+    // The dependency's store object, kept from another project's install
+    // without its links, so the member's first install clones the link from
+    // it instead of from a copy made while resolving.
+    install(elsewhere.path());
+    std::fs::remove_dir_all(elsewhere.path().join("node_modules")).unwrap();
+    std::fs::remove_dir_all(project.store_dir().join("v2/links")).unwrap();
+    let app = project.path().join("packages/app");
+    install(&app);
+    assert!(sibling_in(&app).contains("//edited"));
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = dependency_link_snapshot(&project, SIBLING);
+        assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
+        assert!(
+            snapshot.get("package_dir_mtime_nanos").is_none(),
+            "{snapshot}"
+        );
+    }
+
+    install(elsewhere.path());
+    assert_eq!(
+        sibling_in(elsewhere.path()),
+        "module.exports = 'original';\n"
+    );
+}
+
 #[test]
 fn no_sandbox_explicitly_allows_symlinked_project_directories() {
     let fixture = Fixture::new(

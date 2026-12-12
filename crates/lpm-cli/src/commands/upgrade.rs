@@ -727,7 +727,7 @@ pub async fn run(
                     .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
 
                 crate::commands::root_lifecycle::RootProjectLifecycle::load(project_dir)?
-                    .run_dev_preinstall(project_dir, json_output)?;
+                    .run_before_install(project_dir, json_output)?;
 
                 if !json_output {
                     install_ui::phase("Installing upgraded dependencies");
