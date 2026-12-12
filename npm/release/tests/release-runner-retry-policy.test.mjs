@@ -113,15 +113,17 @@ test("release runs are titled so the runner retry can tell nightly builds from o
   const runName = read(".github/workflows/release.yml").match(/^run-name: (.*)$/m)?.[1];
   assert.equal(
     runName,
-    "Release ${{ github.event_name == 'schedule' && 'nightly full (scheduled)' || " +
-      "format('{0} {1}{2}', inputs.channel, inputs.mode, inputs.version && format(' {0}', inputs.version) || '') }}",
+    "Release ${{ format('{0} {1}{2}', inputs.channel, inputs.mode, inputs.version && format(' {0}', inputs.version) || '') }}",
   );
   const pattern = read(RETRY_SCRIPT).match(/^NIGHTLY_TITLE = re\.compile\(r'(.*)'\)$/m)?.[1];
   assert.equal(pattern, "^Release nightly full\\b");
   const nightlyTitle = new RegExp(pattern);
-  for (const title of ["Release nightly full (scheduled)", "Release nightly full"]) {
-    assert.match(title, nightlyTitle);
-  }
+  assert.match("Release nightly full", nightlyTitle);
+  assert.equal(
+    read("npm/release/nightly-schedule.mjs").match(/^const NIGHTLY_TITLE = (\/.*\/);$/m)?.[1],
+    `/${pattern}/`,
+    "the nightly schedule and the runner retry must recognise the same runs",
+  );
   for (const title of [
     "Release stable candidate 0.91.0",
     "Release stable promote 0.91.0",
@@ -203,4 +205,35 @@ test("a rerun repeats no job that already did its work, except the read-only imm
   });
   const check = new Map(jobsOf(read(".github/workflows/release.yml"))).get("require-immutable-release");
   assert.match(check, /^    permissions:\n      contents: read\n/m, "the check a rerun can repeat must stay read-only");
+});
+
+test("the nightly starts only from nightly-schedule.yml, which can start a nightly and its retry and nothing else", () => {
+  const workflow = read(".github/workflows/nightly-schedule.yml");
+  assert.match(workflow, /^on:\n  schedule:\n    - cron: "17 \*\/2 \* \* \*"\n  workflow_dispatch:\n\n/m);
+  assert.match(workflow, /^permissions: \{\}$/m);
+  assert.match(workflow, /^concurrency:\n  group: nightly-schedule\n  cancel-in-progress: false$/m);
+  const jobs = jobsOf(workflow);
+  assert.deepEqual(jobs.map(([name]) => name), ["start"]);
+  const job = jobs[0][1];
+  assert.match(job, /^    if: github\.repository == 'lpm-dev\/rust-client' && github\.ref == 'refs\/heads\/main'$/m);
+  assert.match(job, /^    permissions:\n      actions: write\n      contents: read\n    steps:/m);
+  assert.match(job, /^          sparse-checkout: npm\/release\n          persist-credentials: false$/m);
+  assert.match(job, /^        run: node npm\/release\/nightly-schedule\.mjs --repository "\$GITHUB_REPOSITORY"$/m);
+
+  const script = read("npm/release/nightly-schedule.mjs");
+  const writes = [...script.matchAll(/await call\("(POST|PUT|PATCH|DELETE)", `([^`]+)`, \{([^}]*\{[^}]*\}[^}]*)\}/g)].map(
+    ([, method, target, body]) => `${method} ${target} ${body.replace(/\s+/g, " ").trim()}`,
+  );
+  assert.deepEqual(writes, [
+    'POST repos/${repository}/actions/workflows/${RELEASE_WORKFLOW}/dispatches ref: "main", inputs: { channel: "nightly", mode: "full" },',
+    'POST repos/${repository}/actions/workflows/${RETRY_WORKFLOW}/dispatches ref: "main", inputs: { run_id: String(started.id) },',
+  ]);
+  assert.equal(script.match(/await call\("(?:POST|PUT|PATCH|DELETE)"/g)?.length, 2);
+  assert.match(script, /^const RELEASE_WORKFLOW = "release\.yml";$/m);
+  assert.match(script, /^const RETRY_WORKFLOW = "release-runner-retry\.yml";$/m);
+  assert.match(script, /const tries = method === "GET" \? 3 : 1;/, "a dispatch must never be replayed");
+
+  const release = read(".github/workflows/release.yml");
+  assert.match(release, /^on:\n  workflow_dispatch:\n/m, "release.yml has no schedule of its own");
+  assert.doesNotMatch(release, /event_name == 'schedule'|"\$GITHUB_EVENT_NAME" = "schedule"/);
 });

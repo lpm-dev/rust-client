@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
-test("scheduled releases publish a separate acceptance-hook Linux artifact", () => {
+test("nightly releases publish a separate acceptance-hook Linux artifact", () => {
   const workflow = fs
     .readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8")
     .replaceAll("\r\n", "\n");
@@ -24,7 +24,7 @@ test("scheduled releases publish a separate acceptance-hook Linux artifact", () 
   assert.ok(acceptanceBuild < acceptanceUpload);
   assert.match(
     build,
-    /github\.event_name == 'schedule' && matrix\.target == 'x86_64-unknown-linux-gnu'/,
+    /needs\.release-metadata\.outputs\.channel == 'nightly' && matrix\.target == 'x86_64-unknown-linux-gnu'/,
   );
   assert.match(build, /--features portable-linux,acceptance-test-hooks/);
   assert.match(build, /name: lpm-linux-x64-acceptance/);

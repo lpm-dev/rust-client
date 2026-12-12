@@ -31,8 +31,8 @@ RETRY_WORKFLOW = 'release-runner-retry.yml'
 RETRY_REF = 'main'
 METADATA_JOB = 'Resolve release metadata'
 NOT_ACQUIRED = re.compile(r'not acquired by runner', re.IGNORECASE)
-# release.yml's run-name; scheduled runs from before it was set are titled
-# just "Release".
+# release.yml's run-name for a nightly full run; nightlies started by its old
+# schedule were titled just "Release".
 NIGHTLY_TITLE = re.compile(r'^Release nightly full\b')
 RUN_ID = re.compile(r'^[1-9][0-9]{0,18}$')
 
