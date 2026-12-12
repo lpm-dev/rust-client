@@ -1,8 +1,9 @@
 name: Release
+# The runner retry tells nightly runs apart by this title.
+run-name: Release ${{ format('{0} {1}{2}', inputs.channel, inputs.mode, inputs.version && format(' {0}', inputs.version) || '') }}
 
+# nightly-schedule.yml starts the nightly by dispatch during the UK night.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       channel:
@@ -33,7 +34,7 @@ on:
         required: false
 
 concurrency:
-  group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly') && 'nightly' || inputs.version || github.ref }}
+  group: release-${{ inputs.channel == 'nightly' && 'nightly' || inputs.version || github.ref }}
   cancel-in-progress: false
 
 # Jobs that publish, attest, or request an OIDC token grant those scopes locally.
@@ -94,17 +95,10 @@ jobs:
           NIGHTLY_VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0-nightly\.[0-9]{8}\.[1-9][0-9]*\.([0-9a-f]{7}|g0[0-9]{6})$'
 
           SHOULD_RELEASE=true
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            CHANNEL=nightly
-            MODE=full
-            VERSION=
-            SOURCE_RUN_ID=
-          else
-            CHANNEL="${INPUT_CHANNEL:-stable}"
-            MODE="${INPUT_MODE:-candidate}"
-            VERSION="${INPUT_VERSION:-}"
-            SOURCE_RUN_ID="${INPUT_SOURCE_RUN_ID:-}"
-          fi
+          CHANNEL="${INPUT_CHANNEL:-stable}"
+          MODE="${INPUT_MODE:-candidate}"
+          VERSION="${INPUT_VERSION:-}"
+          SOURCE_RUN_ID="${INPUT_SOURCE_RUN_ID:-}"
 
           case "$MODE" in
             candidate | promote | full | wrapper-only | windows-smoke-only | npm-publish-only) ;;
@@ -145,75 +139,74 @@ jobs:
                 exit 1
               fi
 
-              if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-                PACKAGES=(
-                  "@lpm-registry/cli"
-                  "@lpm-registry/cli-darwin-arm64"
-                  "@lpm-registry/cli-darwin-x64"
-                  "@lpm-registry/cli-linux-arm64"
-                  "@lpm-registry/cli-linux-x64"
-                  "@lpm-registry/cli-linux-x64-musl"
-                  "@lpm-registry/cli-win32-arm64"
-                  "@lpm-registry/cli-win32-x64"
-                )
-                STATE_ARGS=()
-                NPM_NIGHTLY=
-                for package in "${PACKAGES[@]}"; do
-                  package_version=$(npm view "$package" "dist-tags.nightly" --json --prefer-online |
-                    jq -er 'if type == "string" and length > 0 then . else error("missing nightly dist-tag") end')
-                  STATE_ARGS+=(--npm-version "${package}=${package_version}")
-                  if [ "$package" = "@lpm-registry/cli" ]; then
-                    NPM_NIGHTLY="$package_version"
-                  fi
-                done
-
-                if ! [[ "$NPM_NIGHTLY" =~ $NIGHTLY_VERSION_PATTERN ]]; then
-                  echo "::error::npm nightly dist-tag has an invalid version: '$NPM_NIGHTLY'."
-                  exit 1
+              # A nightly publishes only when main has moved past the last one.
+              PACKAGES=(
+                "@lpm-registry/cli"
+                "@lpm-registry/cli-darwin-arm64"
+                "@lpm-registry/cli-darwin-x64"
+                "@lpm-registry/cli-linux-arm64"
+                "@lpm-registry/cli-linux-x64"
+                "@lpm-registry/cli-linux-x64-musl"
+                "@lpm-registry/cli-win32-arm64"
+                "@lpm-registry/cli-win32-x64"
+              )
+              STATE_ARGS=()
+              NPM_NIGHTLY=
+              for package in "${PACKAGES[@]}"; do
+                package_version=$(npm view "$package" "dist-tags.nightly" --json --prefer-online |
+                  jq -er 'if type == "string" and length > 0 then . else error("missing nightly dist-tag") end')
+                STATE_ARGS+=(--npm-version "${package}=${package_version}")
+                if [ "$package" = "@lpm-registry/cli" ]; then
+                  NPM_NIGHTLY="$package_version"
                 fi
+              done
 
-                PREVIOUS_TAG="v${NPM_NIGHTLY}"
-                RELEASE_JSON="$RUNNER_TEMP/previous-nightly-release.json"
-                gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PREVIOUS_TAG}" > "$RELEASE_JSON"
-                GITHUB_TAG=$(jq -er '.tag_name | strings | select(length > 0)' "$RELEASE_JSON")
-                GITHUB_PRERELEASE=$(jq -er \
-                  'if (.prerelease | type) == "boolean" then (.prerelease | tostring) else error("invalid prerelease flag") end' \
-                  "$RELEASE_JSON")
-                GITHUB_DRAFT=$(jq -er \
-                  'if (.draft | type) == "boolean" then (.draft | tostring) else error("invalid draft flag") end' \
-                  "$RELEASE_JSON")
-                GITHUB_PUBLISHED_AT=$(jq -er \
-                  '.published_at | strings | select(length > 0)' "$RELEASE_JSON")
-
-                COMPARE_JSON="$RUNNER_TEMP/previous-nightly-comparison.json"
-                gh api \
-                  "repos/${GITHUB_REPOSITORY}/compare/${PREVIOUS_TAG}...${GITHUB_SHA}" \
-                  > "$COMPARE_JSON"
-                TAG_SHA=$(jq -er '.base_commit.sha | strings | select(length > 0)' "$COMPARE_JSON")
-                COMPARE_STATUS=$(jq -er '.status | strings | select(length > 0)' "$COMPARE_JSON")
-                case "$COMPARE_STATUS" in
-                  identical) RELATIONSHIP=same ;;
-                  ahead) RELATIONSHIP=ancestor ;;
-                  behind | diverged) RELATIONSHIP=diverged ;;
-                  *)
-                    echo "::error::GitHub returned unknown comparison status '$COMPARE_STATUS'."
-                    exit 1
-                    ;;
-                esac
-
-                STATE_JSON=$(node npm/release/nightly-release-state.mjs \
-                  --current-sha "$GITHUB_SHA" \
-                  --tag-sha "$TAG_SHA" \
-                  --github-tag "$GITHUB_TAG" \
-                  --github-prerelease "$GITHUB_PRERELEASE" \
-                  --github-draft "$GITHUB_DRAFT" \
-                  --github-published-at "$GITHUB_PUBLISHED_AT" \
-                  --relationship "$RELATIONSHIP" \
-                  "${STATE_ARGS[@]}")
-                SHOULD_RELEASE=$(printf '%s' "$STATE_JSON" | jq -r '.shouldRelease')
-                STATE_REASON=$(printf '%s' "$STATE_JSON" | jq -r '.reason')
-                echo "::notice::$STATE_REASON"
+              if ! [[ "$NPM_NIGHTLY" =~ $NIGHTLY_VERSION_PATTERN ]]; then
+                echo "::error::npm nightly dist-tag has an invalid version: '$NPM_NIGHTLY'."
+                exit 1
               fi
+
+              PREVIOUS_TAG="v${NPM_NIGHTLY}"
+              RELEASE_JSON="$RUNNER_TEMP/previous-nightly-release.json"
+              gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PREVIOUS_TAG}" > "$RELEASE_JSON"
+              GITHUB_TAG=$(jq -er '.tag_name | strings | select(length > 0)' "$RELEASE_JSON")
+              GITHUB_PRERELEASE=$(jq -er \
+                'if (.prerelease | type) == "boolean" then (.prerelease | tostring) else error("invalid prerelease flag") end' \
+                "$RELEASE_JSON")
+              GITHUB_DRAFT=$(jq -er \
+                'if (.draft | type) == "boolean" then (.draft | tostring) else error("invalid draft flag") end' \
+                "$RELEASE_JSON")
+              GITHUB_PUBLISHED_AT=$(jq -er \
+                '.published_at | strings | select(length > 0)' "$RELEASE_JSON")
+
+              COMPARE_JSON="$RUNNER_TEMP/previous-nightly-comparison.json"
+              gh api \
+                "repos/${GITHUB_REPOSITORY}/compare/${PREVIOUS_TAG}...${GITHUB_SHA}" \
+                > "$COMPARE_JSON"
+              TAG_SHA=$(jq -er '.base_commit.sha | strings | select(length > 0)' "$COMPARE_JSON")
+              COMPARE_STATUS=$(jq -er '.status | strings | select(length > 0)' "$COMPARE_JSON")
+              case "$COMPARE_STATUS" in
+                identical) RELATIONSHIP=same ;;
+                ahead) RELATIONSHIP=ancestor ;;
+                behind | diverged) RELATIONSHIP=diverged ;;
+                *)
+                  echo "::error::GitHub returned unknown comparison status '$COMPARE_STATUS'."
+                  exit 1
+                  ;;
+              esac
+
+              STATE_JSON=$(node npm/release/nightly-release-state.mjs \
+                --current-sha "$GITHUB_SHA" \
+                --tag-sha "$TAG_SHA" \
+                --github-tag "$GITHUB_TAG" \
+                --github-prerelease "$GITHUB_PRERELEASE" \
+                --github-draft "$GITHUB_DRAFT" \
+                --github-published-at "$GITHUB_PUBLISHED_AT" \
+                --relationship "$RELATIONSHIP" \
+                "${STATE_ARGS[@]}")
+              SHOULD_RELEASE=$(printf '%s' "$STATE_JSON" | jq -r '.shouldRelease')
+              STATE_REASON=$(printf '%s' "$STATE_JSON" | jq -r '.reason')
+              echo "::notice::$STATE_REASON"
 
               if [ "$SHOULD_RELEASE" = "true" ]; then
                 CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq '.created_at')
@@ -515,7 +508,10 @@ jobs:
     env:
       LPM_BUILD_VERSION: ${{ needs.release-metadata.outputs.version }}
       RUSTFLAGS: "-D warnings"
+    # A leg GitHub finds no runner for must not cancel the others mid-build:
+    # the runner retry reruns only jobs that never started.
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin
@@ -832,7 +828,7 @@ jobs:
           retention-days: 1
 
       - name: Build scheduled acceptance binary
-        if: github.event_name == 'schedule' && matrix.target == 'x86_64-unknown-linux-gnu'
+        if: needs.release-metadata.outputs.channel == 'nightly' && matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
@@ -917,7 +913,7 @@ jobs:
             /proc/vmstat
 
       - name: Upload scheduled acceptance artifact
-        if: github.event_name == 'schedule' && matrix.target == 'x86_64-unknown-linux-gnu'
+        if: needs.release-metadata.outputs.channel == 'nightly' && matrix.target == 'x86_64-unknown-linux-gnu'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lpm-linux-x64-acceptance
@@ -983,6 +979,7 @@ jobs:
       actions: read
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin
@@ -2800,6 +2797,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.release-metadata.outputs.channel == 'nightly'
+        with:
+          sparse-checkout: npm/release
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: needs.release-metadata.outputs.channel == 'nightly'
+        with:
+          node-version: "22"
+
+      - name: Require no newer nightly to be published
+        if: needs.release-metadata.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: node npm/release/require-newest-nightly.mjs --repository "$GITHUB_REPOSITORY" --version "$VERSION"
+
       - name: Create a token for release tags
         id: tag-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -2868,6 +2883,13 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Require no newer nightly to be published
+        if: needs.release-metadata.outputs.channel == 'nightly' && needs.release-metadata.outputs.mode == 'full'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: node npm/release/require-newest-nightly.mjs --repository "$GITHUB_REPOSITORY" --version "$VERSION"
 
       - name: Validate recovery source run
         id: source
@@ -3025,6 +3047,13 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Require no newer nightly to be published
+        if: needs.release-metadata.outputs.channel == 'nightly' && needs.release-metadata.outputs.mode == 'full'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: node npm/release/require-newest-nightly.mjs --repository "$GITHUB_REPOSITORY" --version "$VERSION"
 
       - name: Install pinned npm 11 (required for trusted publishers OIDC)
         run: |
