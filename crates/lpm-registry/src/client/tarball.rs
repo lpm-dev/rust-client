@@ -444,8 +444,7 @@ impl RegistryClient {
             .min(memory_cap as usize);
         let mut buffer = Vec::with_capacity(initial_cap);
         let mut compressed_size = 0u64;
-        let mut spilled: Option<(tempfile::NamedTempFile, CompressedTarballSpoolReservation)> =
-            None;
+        let mut spilled: Option<(TarballSpool, CompressedTarballSpoolReservation)> = None;
         let mut memory_permit = Some(memory_permit);
 
         while let Some(chunk) = response.chunk().await.map_err(|error| {
@@ -461,34 +460,23 @@ impl RegistryClient {
                 .into());
             }
             hasher.update(&chunk);
-            if let Some((temp_file, spool_reservation)) = spilled.as_mut() {
+            if let Some((spool, spool_reservation)) = spilled.as_mut() {
                 spool_reservation.ensure_size(compressed_size)?;
-                write_tarball_chunk(temp_file, &chunk)?;
+                spool.write(&chunk)?;
             } else if compressed_size <= memory_cap {
                 buffer.extend_from_slice(&chunk);
             } else {
                 let spool_reservation =
                     reserve_compressed_tarball_spool(content_length, max_compressed_size).await?;
                 spool_reservation.ensure_size(compressed_size)?;
-                let mut temp_file = tempfile::NamedTempFile::new().map_err(|error| {
-                    LpmError::Io(std::io::Error::other(format!(
-                        "failed to create temp file for tarball: {error}"
-                    )))
-                })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = temp_file
-                        .as_file()
-                        .set_permissions(std::fs::Permissions::from_mode(0o600));
-                }
+                let mut spool = TarballSpool::create()?;
                 if !buffer.is_empty() {
-                    write_tarball_chunk(&mut temp_file, &buffer)?;
+                    spool.write(&buffer)?;
                     buffer = Vec::new();
                 }
                 drop(memory_permit.take());
-                write_tarball_chunk(&mut temp_file, &chunk)?;
-                spilled = Some((temp_file, spool_reservation));
+                spool.write(&chunk)?;
+                spilled = Some((spool, spool_reservation));
             }
         }
 
@@ -496,10 +484,9 @@ impl RegistryClient {
             "sha512-{}",
             base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
         );
-        if let Some((mut temp_file, spool_reservation)) = spilled {
-            flush_tarball_file(&mut temp_file)?;
+        if let Some((spool, spool_reservation)) = spilled {
             return Ok(AdaptiveDownloadedTarball::File(DownloadedTarball::new(
-                temp_file,
+                spool.finish()?,
                 sri.clone(),
                 sri,
                 compressed_size,
@@ -537,19 +524,7 @@ impl RegistryClient {
         use sha2::{Digest, Sha512};
 
         let mut hasher = Sha512::new();
-        let mut temp_file = tempfile::NamedTempFile::new().map_err(|error| {
-            LpmError::Io(std::io::Error::other(format!(
-                "failed to create temp file for tarball: {error}"
-            )))
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = temp_file
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
+        let mut spool = TarballSpool::create()?;
 
         let mut compressed_size = 0;
         while let Some(chunk) = response.chunk().await.map_err(|error| {
@@ -567,9 +542,9 @@ impl RegistryClient {
             }
             spool_reservation.ensure_size(compressed_size)?;
             hasher.update(&chunk);
-            write_tarball_chunk(&mut temp_file, &chunk)?;
+            spool.write(&chunk)?;
         }
-        flush_tarball_file(&mut temp_file)?;
+        let temp_file = spool.finish()?;
 
         let sri = format!(
             "sha512-{}",
@@ -1066,6 +1041,46 @@ async fn verify_downloaded_tarball_integrity(
     .map_err(|error| LpmError::Internal(format!("tarball integrity task panicked: {error}")))?
 }
 
+/// Bytes a tarball spool buffers before it writes to its temp file.
+const TARBALL_SPOOL_BUFFER_BYTES: usize = 256 * 1024;
+
+/// A downloaded tarball on its way to a private temp file. Response chunks
+/// arrive about 16 KiB at a time on a tokio worker, so the spool buffers
+/// them rather than making a write syscall per chunk.
+struct TarballSpool {
+    writer: std::io::BufWriter<tempfile::NamedTempFile>,
+}
+
+impl TarballSpool {
+    /// `NamedTempFile` creates the file readable and writable by its owner
+    /// alone (0600 on Unix).
+    fn create() -> Result<Self, LpmError> {
+        let file = tempfile::NamedTempFile::new().map_err(|error| {
+            LpmError::Io(std::io::Error::other(format!(
+                "failed to create temp file for tarball: {error}"
+            )))
+        })?;
+        Ok(Self {
+            writer: std::io::BufWriter::with_capacity(TARBALL_SPOOL_BUFFER_BYTES, file),
+        })
+    }
+
+    fn write(&mut self, chunk: &[u8]) -> Result<(), LpmError> {
+        write_tarball_chunk(&mut self.writer, chunk)
+    }
+
+    /// The temp file with every byte written, or the write that failed.
+    fn finish(mut self) -> Result<tempfile::NamedTempFile, LpmError> {
+        flush_tarball_file(&mut self.writer)?;
+        self.writer.into_inner().map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.error().kind(),
+                format!("failed to flush tarball temp file: {}", error.error()),
+            ))
+        })
+    }
+}
+
 pub(super) fn write_tarball_chunk(
     writer: &mut impl std::io::Write,
     chunk: &[u8],
@@ -1090,6 +1105,28 @@ pub(super) fn flush_tarball_file(writer: &mut impl std::io::Write) -> Result<(),
 #[cfg(all(test, unix))]
 mod file_ownership_tests {
     use super::*;
+
+    #[test]
+    fn a_tarball_spool_stays_private_and_keeps_every_byte_past_its_buffer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let body: Vec<u8> = (0..3 * TARBALL_SPOOL_BUFFER_BYTES + 123)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut spool = TarballSpool::create().unwrap();
+        for chunk in body.chunks(16 * 1024) {
+            spool.write(chunk).unwrap();
+        }
+        let file = spool.finish().unwrap();
+
+        let mode = file.as_file().metadata().unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "another user could read a spooled tarball"
+        );
+        assert_eq!(std::fs::read(file.path()).unwrap(), body);
+    }
 
     #[tokio::test]
     async fn cancelled_integrity_verifier_retains_spool_until_file_read_finishes() {
