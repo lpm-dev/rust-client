@@ -9,17 +9,24 @@ extraction fails. Python's zipfile is used because runner images don't
 promise Info-ZIP's zipinfo and unzip: the Windows image dropped zipinfo with
 Git for Windows 2.56.1.windows.2.
 
+Unlike unzip, it restores no Unix file modes, and it refuses symlinks. No
+release job runs a file straight from an extracted artifact: binaries are
+copied and made executable, or served, or packed.
+
 usage: extract-verified-zip.py <archive> <new-output-directory>
 """
 import os
 import re
 import shutil
+import stat
 import sys
 import zipfile
 
 # A backslash, which Windows reads as a separator; a colon, a drive letter
-# or alternate data stream; control characters.
-UNSAFE_CHARACTER = re.compile(r'[\\:\x00-\x1f]')
+# or alternate data stream; the other characters Windows forbids in names;
+# control characters.
+UNSAFE_CHARACTER = re.compile(r'[\\:<>|"?*\x00-\x1f\x7f]')
+UNIX = 3
 # Windows opens these as devices, whatever their extension.
 RESERVED = re.compile(r'^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$', re.IGNORECASE)
 
@@ -64,6 +71,20 @@ def problems(names):
     return found
 
 
+def entry_problems(entries):
+    """Why entries must not be extracted beyond their names: a symlink or
+    other special file, or a name that zipfile reads differently from the
+    stored one the checks saw (a Unicode path field, since Python 3.14)."""
+    found = []
+    for entry in entries:
+        if entry.filename != entry.orig_filename:
+            found.append(f'the archive names {entry.orig_filename!r} two ways: also {entry.filename!r}')
+        kind = stat.S_IFMT(entry.external_attr >> 16) if entry.create_system == UNIX else 0
+        if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+            found.append(f'the archive holds {entry.orig_filename}, which is not a regular file or directory')
+    return found
+
+
 def extract(archive, entries, output):
     """Write each entry under `output`, never over an existing file, and
     remove `output` if anything fails."""
@@ -103,7 +124,7 @@ def main(arguments):
         entries = archive.infolist()
         # On Windows zipfile reads a backslash in a name as /, so the names
         # are checked as the archive stores them.
-        found = problems([entry.orig_filename for entry in entries])
+        found = problems([entry.orig_filename for entry in entries]) or entry_problems(entries)
         if found:
             print('\n'.join(found), file=sys.stderr)
             return 1

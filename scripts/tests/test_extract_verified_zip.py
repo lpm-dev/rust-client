@@ -1,6 +1,8 @@
 import contextlib
 import importlib.util
 import io
+import stat
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -49,6 +51,10 @@ class ProblemTests(unittest.TestCase):
                      'COM1', 'lpt9.log', 'aux', 'prn.txt', 'control\x01.txt', './value.txt', 'nested//value.txt', ''):
             self.assertNotEqual(extract.problems([name]), [], repr(name))
 
+    def test_characters_windows_forbids_in_names_are_refused(self):
+        for name in ('less<than.txt', 'more>than.txt', 'pipe|.txt', 'quote".txt', 'what?.txt', 'star*.txt', 'del\x7f.txt'):
+            self.assertNotEqual(extract.problems([name]), [], repr(name))
+
     def test_a_path_named_twice_is_refused(self):
         self.assertEqual(extract.problems(['same.txt', 'other.txt', 'same.txt']),
                          ['the archive names same.txt more than once'])
@@ -62,6 +68,28 @@ class ProblemTests(unittest.TestCase):
         self.assertEqual(extract.problems(['folder', 'folder/value.txt']),
                          ['the archive uses folder as both a file and a directory'])
         self.assertEqual(extract.problems(['folder/', 'folder/value.txt']), [])
+
+
+def entry(name, decoded=None, mode=0o100644, system=3):
+    return SimpleNamespace(orig_filename=name, filename=name if decoded is None else decoded,
+                           external_attr=mode << 16, create_system=system)
+
+
+class EntryProblemTests(unittest.TestCase):
+    def test_regular_files_and_directories_from_any_system_are_fine(self):
+        self.assertEqual(extract.entry_problems([entry('value.txt'), entry('nested/', mode=0o40755),
+                                                 entry('windows.txt', mode=0, system=0)]), [])
+
+    def test_symlinks_and_other_special_entries_are_refused(self):
+        for mode in (stat.S_IFLNK | 0o777, stat.S_IFIFO | 0o644, stat.S_IFCHR | 0o644):
+            self.assertEqual(extract.entry_problems([entry('special', mode=mode)]),
+                             ['the archive holds special, which is not a regular file or directory'], oct(mode))
+
+    def test_an_entry_whose_stored_and_decoded_names_differ_is_refused(self):
+        # Python 3.14 takes an entry's name from its Unicode path field when
+        # it has one, while the checks read the stored name.
+        self.assertEqual(extract.entry_problems([entry('innocent.txt', decoded='../escape.txt')]),
+                         ["the archive names 'innocent.txt' two ways: also '../escape.txt'"])
 
 
 class MainTests(unittest.TestCase):
@@ -92,6 +120,21 @@ class MainTests(unittest.TestCase):
                 status, errors = run(str(archive), str(output))
             self.assertEqual(status, 1)
             self.assertIn(repr('back\\slash.txt'), errors)
+            self.assertFalse(output.exists())
+
+    def test_an_archive_holding_a_symlink_is_refused_whole(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'artifact.zip')
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('value.txt', 'fine')
+                link = zipfile.ZipInfo('link')
+                link.create_system = 3
+                link.external_attr = (stat.S_IFLNK | 0o777) << 16
+                archive.writestr(link, '/etc/passwd')
+            output = Path(directory, 'output')
+            status, errors = run(str(path), str(output))
+            self.assertEqual(status, 1)
+            self.assertIn('link, which is not a regular file or directory', errors)
             self.assertFalse(output.exists())
 
     def test_an_archive_that_fails_while_extracting_leaves_nothing_behind(self):

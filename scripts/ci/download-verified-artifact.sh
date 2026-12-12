@@ -32,9 +32,10 @@ if [ "$actual_digest" != "$expected_digest" ]; then
   exit 1
 fi
 
-# Windows runners carry `python`, the others `python3`.
+# Windows runners carry `python`, the others `python3`. Isolated mode keeps
+# the environment and user site-packages out of the extraction.
 python=python3
-if ! "$python" -c '' >/dev/null 2>&1; then
+if ! "$python" -I -c '' >/dev/null 2>&1; then
   python=python
 fi
-"$python" "$(dirname "$0")/extract-verified-zip.py" "$archive" "$output_directory"
+"$python" -I "$(dirname "$0")/extract-verified-zip.py" "$archive" "$output_directory"

@@ -723,15 +723,19 @@ test("every ci.yml job that can run in the merge queue feeds the gate", () => {
   }
 });
 
-test("artifact downloads need no Info-ZIP, and the Windows image proves it on every pull request", () => {
+test("artifact downloads need no Info-ZIP, and both Windows architectures prove it before a release needs it", () => {
   const script = readRepoFile("scripts/ci/download-verified-artifact.sh");
   assert.doesNotMatch(script, /\b(?:zipinfo|unzip)\b/, "runner images don't promise Info-ZIP");
-  assert.match(script, /"\$python" "\$\(dirname "\$0"\)\/extract-verified-zip\.py" "\$archive" "\$output_directory"/);
+  assert.match(script, /"\$python" -I "\$\(dirname "\$0"\)\/extract-verified-zip\.py" "\$archive" "\$output_directory"/);
   const windows = ciJob(readCiWorkflow(), "windows-platform-backends");
   assert.ok(windows, "missing the Windows platform backend job");
   assert.match(
     ciStep(windows, "Fail-closed artifact downloads on Windows") ?? "",
     /^        shell: bash\n        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
+  );
+  assert.match(
+    ciStep(windows, "Archive extraction rules on Windows") ?? "",
+    /^        run: python -I -m unittest discover -s scripts\/tests -p test_extract_verified_zip\.py$/m,
   );
   assert.match(
     ciStep(ciJob(readCiWorkflow(), "lint"), "Test fail-closed artifact download lifecycle") ?? "",
