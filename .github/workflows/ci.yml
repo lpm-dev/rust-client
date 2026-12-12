@@ -195,6 +195,9 @@ jobs:
       - name: Test unlocked gnome-keyring helper
         run: bash scripts/ci/test-with-unlocked-gnome-keyring.sh
 
+      - name: Test fail-closed artifact download lifecycle
+        run: bash scripts/ci/test-download-verified-artifact.sh
+
       - name: Test immutable env engine exporter
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
@@ -810,6 +813,15 @@ jobs:
 
       - name: npm release artifact tests
         run: node --test npm/release/tests/*.test.mjs
+
+      # Release jobs download artifacts on this image, whose Git Bash is not
+      # promised to carry Info-ZIP.
+      - name: Fail-closed artifact downloads on Windows
+        shell: bash
+        run: bash scripts/ci/test-download-verified-artifact.sh
+
+      - name: Archive extraction rules on Windows
+        run: python -I -m unittest discover -s scripts/tests -p test_extract_verified_zip.py
 
       - name: Check standalone Windows keyring consumers
         run: |

@@ -612,7 +612,11 @@ test("every test run under the retrying profile annotates its retried tests", ()
   // another identity failed; the tests keep the shells they ran under before.
   const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
   const bash = [...gate.matchAll(/^      - name: (.*)\n((?:        (?!run:).*\n)*)        shell: bash$/gm)].map(([, name]) => name);
-  assert.deepEqual(bash.sort(), ["Windows source removal and recursive-add recovery", "Windows version transactions and Git recovery"]);
+  assert.deepEqual(bash.sort(), [
+    "Fail-closed artifact downloads",
+    "Windows source removal and recursive-add recovery",
+    "Windows version transactions and Git recovery",
+  ]);
   assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });
 
@@ -717,4 +721,30 @@ test("every ci.yml job that can run in the merge queue feeds the gate", () => {
     if (id === "gate" || id === "cancel-dead-groups" || needs.has(id)) continue;
     assert.ok(outsideQueue(job.match(/^    if: (.*)$/m)?.[1]), `${id} can run in the merge queue without the gate waiting for it`);
   }
+});
+
+test("artifact downloads need no Info-ZIP, and both Windows architectures prove it before a release needs it", () => {
+  const script = readRepoFile("scripts/ci/download-verified-artifact.sh");
+  assert.doesNotMatch(script, /\b(?:zipinfo|unzip)\b/, "runner images don't promise Info-ZIP");
+  assert.match(script, /"\$python" -I "\$\(dirname "\$0"\)\/extract-verified-zip\.py" "\$archive" "\$output_directory"/);
+  const windows = ciJob(readCiWorkflow(), "windows-platform-backends");
+  assert.ok(windows, "missing the Windows platform backend job");
+  assert.match(
+    ciStep(windows, "Fail-closed artifact downloads on Windows") ?? "",
+    /^        shell: bash\n        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
+  );
+  assert.match(
+    ciStep(windows, "Archive extraction rules on Windows") ?? "",
+    /^        run: python -I -m unittest discover -s scripts\/tests -p test_extract_verified_zip\.py$/m,
+  );
+  assert.match(
+    ciStep(ciJob(readCiWorkflow(), "lint"), "Test fail-closed artifact download lifecycle") ?? "",
+    /^        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
+  );
+  // The gate also runs on windows-11-arm in release verification, before
+  // any release job downloads there.
+  assert.match(
+    ciStep(ciJob(readWorkflow("windows-filesystem-gate.yml"), "verify"), "Fail-closed artifact downloads") ?? "",
+    /^        shell: bash\n        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
+  );
 });

@@ -13,3 +13,8 @@ crates/lpm-cli/tests/fixtures/sigstore_tuf/*.json -text
 # Lifecycle-script fixtures are the exact script bytes the static gate
 # classifies; a CRLF checkout would hand it a `\r` no package.json string has.
 crates/lpm-security/tests/fixtures/postinstall-scripts/scripts/*.txt -text
+
+# Git Bash runs these on Windows release jobs; a CRLF checkout must not break
+# them for a shell that doesn't skip carriage returns.
+scripts/ci/download-verified-artifact.sh text eol=lf
+scripts/ci/test-download-verified-artifact.sh text eol=lf

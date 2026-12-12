@@ -72,6 +72,11 @@ jobs:
         shell: pwsh
         run: target/debug/lpm-rs.exe doctor sandbox-setup --project . --tool-dir (Split-Path (Get-Command node).Source) --apply --yes --json
 
+      # Release jobs download artifacts on both Windows architectures.
+      - name: Fail-closed artifact downloads
+        shell: bash
+        run: bash scripts/ci/test-download-verified-artifact.sh
+
       - name: Windows sandbox setup CLI contracts
         run: python scripts/ci/nextest-run.py --locked -p lpm-workflows --test doctor_sandbox_setup --no-fail-fast
 
