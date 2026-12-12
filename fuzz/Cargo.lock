@@ -833,6 +833,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "lpm-common"
 version = "0.90.0"
 dependencies = [
+ "aho-corasick",
  "base64",
  "cap-fs-ext",
  "cap-std",
@@ -842,6 +843,7 @@ dependencies = [
  "glob",
  "libc",
  "lpm-env",
+ "memchr",
  "miette",
  "open",
  "serde",
@@ -913,6 +915,7 @@ name = "lpm-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "lpm-common",
  "lpm-env-backup",
  "lpm-extractor",
  "lpm-migrate",

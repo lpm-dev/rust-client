@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+lpm-common = { path = "../crates/lpm-common" }
 lpm-env-backup = { path = "../crates/lpm-env-backup" }
 lpm-extractor = { path = "../crates/lpm-extractor" }
 lpm-migrate = { path = "../crates/lpm-migrate" }
@@ -70,6 +71,13 @@ bench = false
 [[bin]]
 name = "env_backup_passphrase"
 path = "fuzz_targets/env_backup_passphrase.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_mask_stream"
+path = "fuzz_targets/secret_mask_stream.rs"
 test = false
 doc = false
 bench = false
