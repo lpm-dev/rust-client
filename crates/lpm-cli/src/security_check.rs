@@ -1037,7 +1037,7 @@ mod tests {
         let store = lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
         let object_dir = store.paths().object_dir(source_sri).unwrap();
         std::fs::create_dir_all(&object_dir).unwrap();
-        behavioral::write_cached_analysis(&object_dir, analysis).unwrap();
+        behavioral::write_cached_analysis(&object_dir, analysis, source_sri).unwrap();
         std::fs::write(
             object_dir.join("package.json"),
             r#"{"name":"duplicate","version":"1.0.0"}"#,
@@ -1136,7 +1136,9 @@ mod tests {
                 version,
                 Some(integrity),
             )
-            .and_then(|baseline| behavioral::read_cached_analysis(&baseline.pristine_dir))
+            .and_then(|baseline| {
+                behavioral::read_cached_analysis(&baseline.pristine_dir, &baseline.integrity)
+            })
             .unwrap();
             if analysis.source.eval {
                 observed_tags.insert("eval");

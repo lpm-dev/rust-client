@@ -6414,7 +6414,7 @@ async fn install_source_analysis_defaults_off_and_opt_in_backfills_cache_without
         initial_tarball_requests,
         "re-enabling source analysis must reuse extracted bytes"
     );
-    let analysis = lpm_security::behavioral::read_cached_analysis(&object_dir)
+    let analysis = lpm_security::behavioral::read_cached_analysis(&object_dir, &sri)
         .expect("re-enabled install must backfill a current cache");
     assert_eq!(analysis.version, lpm_security::behavioral::SCHEMA_VERSION);
     assert!(analysis.source.eval);
@@ -7314,18 +7314,16 @@ async fn install_security_summary_ignores_forged_store_analysis_sidecars() {
     );
 
     let store = lpm_store::v2::Store::at(project.home().join(".lpm/store/v2"));
-    let object_dir = store
-        .paths()
-        .object_dir(&compute_integrity(&tarball))
-        .unwrap();
-    let mut forged = lpm_security::behavioral::read_cached_analysis(&object_dir)
+    let sri = compute_integrity(&tarball);
+    let object_dir = store.paths().object_dir(&sri).unwrap();
+    let mut forged = lpm_security::behavioral::read_cached_analysis(&object_dir, &sri)
         .expect("install must create an analysis sidecar");
     assert!(
         forged.source.eval,
         "fixture sidecar must initially detect eval"
     );
     forged.source.eval = false;
-    lpm_security::behavioral::write_cached_analysis(&object_dir, &forged)
+    lpm_security::behavioral::write_cached_analysis(&object_dir, &forged, &sri)
         .expect("forge a current-schema clean sidecar");
     std::fs::remove_file(project.path().join(".lpm/install-hash"))
         .expect("force the warm lockfile path through the post-install summary");

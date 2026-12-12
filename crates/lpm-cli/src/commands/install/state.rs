@@ -992,7 +992,7 @@ pub(super) fn source_analysis_caches_are_current(
     let store_v2 = store_version
         .uses_virtual_store()
         .then(|| lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, store_version));
-    let mut checked = HashSet::with_capacity(packages.len());
+    let mut checked: HashMap<PathBuf, String> = HashMap::with_capacity(packages.len());
     let linked_member_dirs = store_v2
         .as_ref()
         .map(|_| super::workspace::linked_member_dirs_for_packages(project_dir, packages))
@@ -1007,7 +1007,7 @@ pub(super) fn source_analysis_caches_are_current(
         {
             continue;
         }
-        let package_dir = if let Some(store_v2) = store_v2.as_ref() {
+        let (package_dir, source_integrity) = if let Some(store_v2) = store_v2.as_ref() {
             let sri = match package.source_kind() {
                 Ok(lpm_lockfile::Source::Directory { .. })
                 | Ok(lpm_lockfile::Source::Link { .. }) => {
@@ -1031,7 +1031,7 @@ pub(super) fn source_analysis_caches_are_current(
                 }
             };
             match store_v2.paths().object_dir(sri.as_ref()) {
-                Ok(path) => path,
+                Ok(path) => (path, sri.into_owned()),
                 Err(_) => return false,
             }
         } else {
@@ -1039,30 +1039,37 @@ pub(super) fn source_analysis_caches_are_current(
                 Ok(lpm_lockfile::Source::Directory { .. })
                 | Ok(lpm_lockfile::Source::Link { .. }) => continue,
                 _ => match package.store_path_source_aware(&store_v1, project_dir, None) {
-                    Some(path) => path,
+                    // A v1 package's `.integrity` is the store's, written
+                    // over anything the package shipped.
+                    Some(path) => match lpm_store::read_recorded_source_integrity(&path) {
+                        Some(sri) => (path, sri),
+                        None => return false,
+                    },
                     None => return false,
                 },
             }
         };
-        checked.insert(package_dir);
+        checked.insert(package_dir, source_integrity);
     }
     all_analysis_caches_readable(checked)
 }
 
-/// Verify every store entry has a readable cached analysis. The reads
-/// are independent per-entry file loads, so large projects fan them
-/// out across threads — this runs on the up-to-date fast path where a
-/// sequential scan of hundreds of entries dominates the no-op install.
-fn all_analysis_caches_readable(package_dirs: HashSet<PathBuf>) -> bool {
+/// Verify every store entry has a readable cached analysis of the tarball
+/// it came from. The reads are independent per-entry file loads, so large
+/// projects fan them out across threads — this runs on the up-to-date fast
+/// path where a sequential scan of hundreds of entries dominates the no-op
+/// install.
+fn all_analysis_caches_readable(package_dirs: HashMap<PathBuf, String>) -> bool {
     const PARALLEL_THRESHOLD: usize = 64;
     const MAX_THREADS: usize = 8;
+    let readable = |(dir, source_integrity): &(PathBuf, String)| {
+        lpm_security::behavioral::read_cached_analysis(dir, source_integrity).is_some()
+    };
     if package_dirs.len() < PARALLEL_THRESHOLD {
-        return package_dirs
-            .iter()
-            .all(|dir| lpm_security::behavioral::read_cached_analysis(dir).is_some());
+        return package_dirs.into_iter().all(|entry| readable(&entry));
     }
 
-    let dirs: Vec<PathBuf> = package_dirs.into_iter().collect();
+    let dirs: Vec<(PathBuf, String)> = package_dirs.into_iter().collect();
     let threads = std::thread::available_parallelism()
         .map_or(4, |value| value.get())
         .clamp(1, MAX_THREADS);
@@ -1072,11 +1079,11 @@ fn all_analysis_caches_readable(package_dirs: HashSet<PathBuf>) -> bool {
         for chunk in dirs.chunks(chunk_size) {
             let missing = &missing;
             scope.spawn(move || {
-                for dir in chunk {
+                for entry in chunk {
                     if missing.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    if lpm_security::behavioral::read_cached_analysis(dir).is_none() {
+                    if !readable(entry) {
                         missing.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }

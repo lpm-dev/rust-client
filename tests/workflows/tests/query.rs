@@ -110,7 +110,7 @@ fn seed_v1_lpm_package(
     std::fs::write(package_dir.join("index.js"), source).unwrap();
     std::fs::write(package_dir.join(".integrity"), integrity).unwrap();
     let analysis = lpm_security::behavioral::analyze_package(&package_dir);
-    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis).unwrap();
+    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis, integrity).unwrap();
 }
 
 fn write_lpm_lockfile(project: &TempProject, packages: &[(&str, &str, &str)]) {
@@ -169,7 +169,7 @@ fn seed_v2_link(
     .unwrap();
     std::fs::write(package_dir.join("index.js"), source).unwrap();
     let analysis = lpm_security::behavioral::analyze_package(&package_dir);
-    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis).unwrap();
+    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis, integrity).unwrap();
 
     let store = lpm_store::v2::Store::at(&store_root);
     let object_dir = store.paths().object_dir(integrity).unwrap();
@@ -180,7 +180,7 @@ fn seed_v2_link(
     )
     .unwrap();
     std::fs::copy(package_dir.join("index.js"), object_dir.join("index.js")).unwrap();
-    lpm_security::behavioral::write_cached_analysis(&object_dir, &analysis).unwrap();
+    lpm_security::behavioral::write_cached_analysis(&object_dir, &analysis, integrity).unwrap();
 
     let digest = graph_suffix.repeat(4);
     std::fs::write(

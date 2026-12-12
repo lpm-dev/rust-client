@@ -69,6 +69,23 @@ pub fn read_stored_integrity(store_dir: &Path) -> Option<String> {
     std::fs::read_to_string(integrity_path).ok()
 }
 
+/// Far above the longest marker the store writes (a SHA-512 SRI is 95 bytes).
+const RECORDED_SOURCE_INTEGRITY_CAP_BYTES: u64 = 4096;
+
+/// The tarball integrity a v1 package directory records: its `.integrity`,
+/// read without following a link and within a small cap, trimmed, and only
+/// when it parses as an SRI string.
+pub fn read_recorded_source_integrity(store_dir: &Path) -> Option<String> {
+    let text = lpm_common::read_text_file_capped_nofollow(
+        &store_dir.join(".integrity"),
+        RECORDED_SOURCE_INTEGRITY_CAP_BYTES,
+    )
+    .ok()?;
+    let sri = text.trim();
+    lpm_common::integrity::Integrity::parse(sri).ok()?;
+    Some(sri.to_owned())
+}
+
 fn integrity_alias_path(store_root: &Path, stored: &str, sri: &str) -> Option<std::path::PathBuf> {
     use lpm_common::integrity::{HashAlgorithm, Integrity};
     let suffix = match Integrity::parse(sri).ok()?.algorithm {
@@ -179,6 +196,48 @@ mod tests {
             directory.path(),
             &alternate
         ));
+    }
+
+    #[test]
+    fn recorded_source_integrity_is_the_trimmed_marker_when_it_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let sri = compute_sri_hash(b"tarball");
+        std::fs::write(dir.path().join(".integrity"), format!("{sri}\n")).unwrap();
+        assert_eq!(read_recorded_source_integrity(dir.path()), Some(sri));
+    }
+
+    #[test]
+    fn recorded_source_integrity_rejects_a_marker_that_is_not_an_sri() {
+        let dir = tempfile::tempdir().unwrap();
+        for content in ["", "  \n", "sha512-not base64", "md5-AAAA"] {
+            std::fs::write(dir.path().join(".integrity"), content).unwrap();
+            assert_eq!(
+                read_recorded_source_integrity(dir.path()),
+                None,
+                "{content:?} must not be taken as a tarball integrity"
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_source_integrity_ignores_an_oversized_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let sri = compute_sri_hash(b"tarball");
+        let padded = format!("{sri}{}", " ".repeat(8192));
+        std::fs::write(dir.path().join(".integrity"), padded).unwrap();
+        assert_eq!(read_recorded_source_integrity(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_source_integrity_does_not_follow_a_linked_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, compute_sri_hash(b"tarball")).unwrap();
+        let package = dir.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, package.join(".integrity")).unwrap();
+        assert_eq!(read_recorded_source_integrity(&package), None);
     }
 
     #[test]

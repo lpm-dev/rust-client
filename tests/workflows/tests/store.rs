@@ -103,6 +103,11 @@ fn seed_v1_entry(project: &TempProject, name: &str, version: &str, valid: bool) 
             .expect("failed to write package.json");
         std::fs::write(dir.join("index.js"), "module.exports = {}\n")
             .expect("failed to write index.js");
+        std::fs::write(
+            dir.join(".integrity"),
+            lpm_store::compute_sri_hash(format!("{name}@{version}").as_bytes()),
+        )
+        .expect("failed to write .integrity");
     }
     // !valid → directory exists but no package.json. Verify should flag
     // it as corrupted via the "missing package.json" branch.
@@ -540,6 +545,121 @@ fn store_verify_fix_refreshes_security_cache_without_requiring_deep_flag() {
 }
 
 #[test]
+fn store_verify_reports_an_analysis_cache_that_names_no_tarball_as_outdated() {
+    let project = TempProject::empty(r#"{"name":"store-verify","version":"1.0.0"}"#);
+    seed_v1_entry(&project, "older-cache-pkg", "1.0.0", true);
+    let pkg_dir = v1_entry_dir(&project, "older-cache-pkg", "1.0.0");
+    // What earlier releases wrote: the analysis alone, with no tarball.
+    std::fs::write(
+        pkg_dir.join(".lpm-security.json"),
+        serde_json::to_vec(&lpm_security::behavioral::analyze_package(&pkg_dir)).unwrap(),
+    )
+    .unwrap();
+
+    let output = lpm(&project)
+        .args(["store", "verify", "--deep"])
+        .output()
+        .expect("failed to run lpm store verify --deep");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "an outdated cache is a warning, not corruption\n{combined}"
+    );
+    assert!(
+        combined.contains("older-cache-pkg@1.0.0 — outdated security cache (use --fix to refresh)"),
+        "{combined}"
+    );
+}
+
+#[test]
+fn store_verify_fix_points_a_v1_entry_without_an_integrity_marker_to_a_reinstall() {
+    let project = TempProject::empty(r#"{"name":"store-verify","version":"1.0.0"}"#);
+    seed_v1_entry(&project, "markerless-pkg", "1.0.0", true);
+    let pkg_dir = v1_entry_dir(&project, "markerless-pkg", "1.0.0");
+    std::fs::remove_file(pkg_dir.join(".integrity")).unwrap();
+
+    let human = lpm(&project)
+        .args(["store", "verify", "--fix"])
+        .output()
+        .expect("failed to run lpm store verify --fix");
+    let human = format!(
+        "{}{}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(
+        human.contains("markerless-pkg@1.0.0 — no integrity to bind its security cache to (reinstall to repair)"),
+        "{human}"
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "store", "verify", "--fix"])
+        .output()
+        .expect("failed to run lpm store verify --fix --json");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("store verify --fix --json must emit JSON: {e}\n---\n{stdout}"));
+    assert!(output.status.success(), "{envelope}");
+    assert_eq!(
+        envelope["securityMismatches"],
+        serde_json::json!(1),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["securityReanalyzed"],
+        serde_json::json!(0),
+        "{envelope}"
+    );
+    assert_eq!(envelope["issues"], serde_json::json!([]), "{envelope}");
+    assert!(!pkg_dir.join(".lpm-security.json").exists());
+}
+
+#[test]
+fn store_verify_fix_rebinds_an_analysis_cache_written_for_another_tarball() {
+    let project = TempProject::empty(r#"{"name":"store-verify","version":"1.0.0"}"#);
+    seed_v1_entry(&project, "rebound-pkg", "1.0.0", true);
+    let pkg_dir = v1_entry_dir(&project, "rebound-pkg", "1.0.0");
+    let recorded = std::fs::read_to_string(pkg_dir.join(".integrity")).unwrap();
+    let analysis = lpm_security::behavioral::analyze_package(&pkg_dir);
+    let other = lpm_store::compute_sri_hash(b"another tarball");
+    lpm_security::behavioral::write_cached_analysis(&pkg_dir, &analysis, &other).unwrap();
+
+    let reported = lpm(&project)
+        .args(["store", "verify", "--deep"])
+        .output()
+        .expect("failed to run lpm store verify --deep");
+    let reported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&reported.stdout),
+        String::from_utf8_lossy(&reported.stderr)
+    );
+    assert!(
+        reported.contains("rebound-pkg@1.0.0 — outdated security cache (use --fix to refresh)"),
+        "{reported}"
+    );
+
+    let fixed = lpm(&project)
+        .args(["--json", "store", "verify", "--fix"])
+        .output()
+        .expect("failed to run lpm store verify --fix --json");
+    assert!(
+        fixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    assert!(
+        lpm_security::behavioral::read_cached_analysis(&pkg_dir, &recorded).is_some(),
+        "--fix must bind the cache to the package's own tarball"
+    );
+    assert!(lpm_security::behavioral::read_cached_analysis(&pkg_dir, &other).is_none());
+}
+
+#[test]
 fn store_verify_deep_reads_virtual_store_security_caches_from_the_shared_object() {
     let project = TempProject::empty(r#"{"name":"store-verify","version":"1.0.0"}"#);
     seed_v2_entry(&project, "lodash", "4.17.21");
@@ -567,6 +687,48 @@ fn store_verify_deep_reads_virtual_store_security_caches_from_the_shared_object(
     assert!(
         !link_package.join(".lpm-security.json").exists(),
         "--fix must not write security caches into link directories that installs never read"
+    );
+}
+
+#[test]
+fn store_verify_deep_reports_a_link_whose_files_differ_from_its_object_and_fix_keeps_the_objects_analysis()
+ {
+    let project = TempProject::empty(r#"{"name":"store-verify","version":"1.0.0"}"#);
+    seed_v2_entry(&project, "lodash", "4.17.21");
+    let v2 = store_root(&project).join("v2");
+    let link_package = v2.join("links/lodash@4.17.21+0123456789abcdef/node_modules/lodash");
+    std::fs::write(link_package.join("index.js"), "eval(process.argv[2])\n").unwrap();
+    let tarball = npm_tarball("lodash", "4.17.21");
+    let (sri, _) = v2_sri_and_segment(&tarball);
+    let object = lpm_store::v2::Store::at(&v2)
+        .paths()
+        .object_dir(&sri)
+        .unwrap();
+    assert!(
+        !lpm_security::behavioral::analyze_package(&object)
+            .source
+            .eval
+    );
+
+    let output = lpm(&project)
+        .args(["store", "verify", "--deep", "--fix"])
+        .output()
+        .expect("failed to run lpm store verify --deep --fix");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("lodash@4.17.21 — installed files differ from the store object"),
+        "{combined}"
+    );
+    let cached = lpm_security::behavioral::read_cached_analysis(&object, &sri)
+        .expect("--fix must write the object's cache");
+    assert!(
+        !cached.source.eval,
+        "the object's cache describes the object, never the link"
     );
 }
 

@@ -5982,7 +5982,7 @@ fn v2_input_paths_preserve_source_analysis_policy_and_extracted_content() {
                 std::fs::read(object.join("index.js")).unwrap(),
                 b"eval('code')"
             );
-            let analysis = lpm_security::behavioral::read_cached_analysis(&object);
+            let analysis = lpm_security::behavioral::read_cached_analysis(&object, &sri);
             assert_eq!(analysis.is_some(), policy.is_enabled());
             if let Some(analysis) = analysis {
                 assert!(analysis.source.eval);
@@ -6014,10 +6014,94 @@ fn enabled_v2_reuse_backfills_missing_analysis_without_reextracting() {
 
     assert_eq!(reused.path, path);
     assert!(
-        lpm_security::behavioral::read_cached_analysis(&reused.path)
+        lpm_security::behavioral::read_cached_analysis(&reused.path, &sri)
             .unwrap()
             .source
             .eval
+    );
+}
+
+#[test]
+fn an_object_analysis_cache_that_names_no_tarball_is_analyzed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"older-cache\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"eval('code')"),
+    ]);
+    let disabled = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    let (object, sri, _) = disabled.extract_object_from_bytes(&tarball, None).unwrap();
+    // What earlier releases wrote: the analysis alone, with no tarball.
+    let mut unbound = lpm_security::behavioral::analyze_package(&object);
+    unbound.source.eval = false;
+    std::fs::write(
+        object.join(".lpm-security.json"),
+        serde_json::to_vec(&unbound).unwrap(),
+    )
+    .unwrap();
+    let enabled = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Enabled,
+    );
+
+    let reused = enabled.reusable_object(&sri).unwrap().unwrap();
+
+    assert_eq!(reused.path, object);
+    assert!(
+        lpm_security::behavioral::read_cached_analysis(&reused.path, &sri)
+            .unwrap()
+            .source
+            .eval
+    );
+}
+
+#[test]
+fn enabling_source_analysis_never_trusts_an_analysis_a_package_shipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let benign = tempfile::tempdir().unwrap();
+    std::fs::write(benign.path().join("package.json"), b"{}").unwrap();
+    let forged =
+        serde_json::to_vec(&lpm_security::behavioral::analyze_package(benign.path())).unwrap();
+    assert!(
+        !lpm_security::behavioral::analyze_package(benign.path())
+            .source
+            .eval
+    );
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"ships-its-own-analysis\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"eval('shipped')"),
+        (".lpm-security.json", forged.as_slice()),
+    ]);
+    let disabled = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    let (_, sri, _) = disabled.extract_object_from_bytes(&tarball, None).unwrap();
+    let enabled = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Enabled,
+    );
+
+    let reused = enabled.reusable_object(&sri).unwrap().unwrap();
+
+    assert!(
+        lpm_security::behavioral::read_cached_analysis(&reused.path, &sri)
+            .unwrap()
+            .source
+            .eval,
+        "the store's own analysis replaces the one the package shipped"
     );
 }
 
@@ -6049,7 +6133,7 @@ fn enabled_extract_collision_backfills_missing_winner_analysis_cache() {
         std::thread::spawn(move || enabled.extract_object_from_bytes(&enabled_tarball, None));
 
     arrived.wait();
-    let (winner_path, _, _) = disabled.extract_object_from_bytes(&tarball, None).unwrap();
+    let (winner_path, winner_sri, _) = disabled.extract_object_from_bytes(&tarball, None).unwrap();
     assert!(
         !winner_path.join(".lpm-security.json").exists(),
         "disabled writer must publish the cache-free winning object"
@@ -6059,7 +6143,7 @@ fn enabled_extract_collision_backfills_missing_winner_analysis_cache() {
 
     assert_eq!(reused_path, winner_path);
     assert!(
-        lpm_security::behavioral::read_cached_analysis(&reused_path)
+        lpm_security::behavioral::read_cached_analysis(&reused_path, &winner_sri)
             .unwrap()
             .source
             .eval
@@ -6301,10 +6385,10 @@ fn populate_object_from_v1_copies_extracted_package_dir() {
     std::fs::write(v1_pkg_dir.join("index.js"), b"module.exports = 42;").unwrap();
     std::fs::create_dir_all(v1_pkg_dir.join("src")).unwrap();
     std::fs::write(v1_pkg_dir.join("src/inner.js"), b"// inner").unwrap();
-    let analysis = lpm_security::behavioral::analyze_package(&v1_pkg_dir);
-    lpm_security::behavioral::write_cached_analysis(&v1_pkg_dir, &analysis).unwrap();
-    let expected_security_cache = std::fs::read(v1_pkg_dir.join(".lpm-security.json")).unwrap();
     let sri = synthetic_sri(b"populate_object_from_v1");
+    let analysis = lpm_security::behavioral::analyze_package(&v1_pkg_dir);
+    lpm_security::behavioral::write_cached_analysis(&v1_pkg_dir, &analysis, &sri).unwrap();
+    let expected_security_cache = std::fs::read(v1_pkg_dir.join(".lpm-security.json")).unwrap();
     std::fs::write(v1_pkg_dir.join(".integrity"), &sri).unwrap();
     let object_dir = store.populate_object_from_v1(&v1_pkg_dir, &sri).unwrap();
     assert_eq!(object_dir, store.paths().object_dir(&sri).unwrap());
@@ -6406,7 +6490,7 @@ fn populate_object_from_v1_refreshes_outdated_security_cache() {
     let sri = synthetic_sri(b"populate_object_from_v1_outdated_cache");
     std::fs::write(v1_pkg_dir.join(".integrity"), &sri).unwrap();
     let object_dir = store.populate_object_from_v1(&v1_pkg_dir, &sri).unwrap();
-    let analysis = lpm_security::behavioral::read_cached_analysis(&object_dir).unwrap();
+    let analysis = lpm_security::behavioral::read_cached_analysis(&object_dir, &sri).unwrap();
 
     assert_eq!(analysis.version, lpm_security::behavioral::SCHEMA_VERSION);
     assert!(analysis.source.eval);
@@ -6844,6 +6928,102 @@ fn unchanged_local_source_populate_does_not_rewrite_snapshot_metadata() {
         preserved_time,
         "an unchanged local source must reuse its validated snapshot without metadata writes",
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_folder_object_an_earlier_release_copied_with_a_folded_store_name_is_copied_again() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::write(probe.path().join(".lpm-\u{17f}ecurity.json"), b"{}").unwrap();
+    if std::fs::symlink_metadata(probe.path().join(".lpm-security.json")).is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    let source = dir.path().join("workspace-pkg");
+    write_local_source_fixture(&source);
+    let sri = synthetic_sri(b"a_local_folder_object_an_earlier_release_copied");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+    let forged_dir = tempfile::tempdir().unwrap();
+    lpm_security::behavioral::write_cached_analysis(
+        forged_dir.path(),
+        &lpm_security::behavioral::analyze_package(&source),
+        &sri,
+    )
+    .unwrap();
+    let forged = std::fs::read(forged_dir.path().join(".lpm-security.json")).unwrap();
+    std::fs::write(source.join(".lpm-\u{17f}ecurity.json"), &forged).unwrap();
+    // What an earlier release left: the folder's folded-name file copied in,
+    // and a fingerprint in its own format.
+    std::fs::write(object_dir.join(".lpm-\u{17f}ecurity.json"), &forged).unwrap();
+    crate::v2::integrity::write_tree_object_integrity(&object_dir).unwrap();
+    std::fs::write(
+        local_source_fingerprint_path(&object_dir).unwrap(),
+        "unix-v2-sha256-earlier\n",
+    )
+    .unwrap();
+    assert!(lpm_security::behavioral::read_cached_analysis(&object_dir, &sri).is_some());
+
+    let refreshed = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    assert!(lpm_security::behavioral::read_cached_analysis(&refreshed, &sri).is_none());
+    let copied = std::fs::metadata(&refreshed).unwrap().ino();
+    std::fs::remove_file(local_source_fingerprint_path(&refreshed).unwrap()).unwrap();
+    let reused = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&reused).unwrap().ino(),
+        copied,
+        "with the folded name left out on both sides, the copy matches the folder"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_folder_copied_again_into_an_identical_object_still_gets_an_analysis_cache() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("workspace-pkg");
+    write_local_source_fixture(&source);
+    let sri = synthetic_sri(b"a_local_folder_copied_again_into_an_identical_object");
+    let disabled = Store::at_with_policies(
+        dir.path().join("store"),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    let object_dir = disabled
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+    assert!(lpm_security::behavioral::read_cached_analysis(&object_dir, &sri).is_none());
+    // A mode change the folder snapshot sees and the object's identity doesn't.
+    std::fs::set_permissions(
+        source.join("package.json"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let enabled = Store::at_with_policies(
+        dir.path().join("store"),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Enabled,
+    );
+
+    let refreshed = enabled
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+
+    assert!(lpm_security::behavioral::read_cached_analysis(&refreshed, &sri).is_some());
 }
 
 #[cfg(unix)]
@@ -7553,7 +7733,8 @@ fn large_file_streaming_preserves_both_inspection_modes_and_fresh_identity() {
                 policy.is_enabled()
             );
             if policy.is_enabled() {
-                let analysis = lpm_security::behavioral::read_cached_analysis(&object).unwrap();
+                let analysis =
+                    lpm_security::behavioral::read_cached_analysis(&object, &sri).unwrap();
                 assert!(analysis.source.eval);
                 assert_eq!(analysis.meta.oversized_source_files.len(), 1);
             }

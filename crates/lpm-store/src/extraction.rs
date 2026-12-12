@@ -105,7 +105,9 @@ impl PackageStore {
         // cache is already present. Analysis failure is non-fatal (warn only).
         if self.security_analysis_policy().is_enabled() {
             let analysis = lpm_security::behavioral::analyze_package(&tmp_dir);
-            if let Err(e) = lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis) {
+            if let Err(e) =
+                lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis, &sri)
+            {
                 tracing::warn!("failed to write .lpm-security.json for {label}: {e}");
             } else {
                 tracing::debug!(
@@ -385,7 +387,9 @@ impl PackageStore {
 
         if source_analysis_enabled {
             let analysis = analyzer.into_inner().finalize(&tmp_dir);
-            if let Err(e) = lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis) {
+            if let Err(e) =
+                lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis, expected_sri)
+            {
                 tracing::warn!("failed to write .lpm-security.json for {label}: {e}");
             }
         }
@@ -622,7 +626,9 @@ impl PackageStore {
             let analyzer = analyzer.into_inner();
             timings.source_scan_ns = analyzer.source_scan_ns();
             let analysis = analyzer.finalize(&tmp_dir);
-            if let Err(e) = lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis) {
+            if let Err(e) =
+                lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis, &computed_sri)
+            {
                 tracing::warn!("failed to write .lpm-security.json for {name}@{version}: {e}");
             }
             timings.security_ms = security_start.elapsed().as_millis();
@@ -782,7 +788,9 @@ impl PackageStore {
             let (analysis, analysis_timings) =
                 lpm_security::behavioral::analyze_package_with_timings(&tmp_dir);
             timings.source_scan_ns = analysis_timings.source_scan_ns;
-            if let Err(e) = lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis) {
+            if let Err(e) =
+                lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis, sri)
+            {
                 tracing::warn!("failed to write .lpm-security.json for {label}: {e}");
             } else {
                 tracing::debug!(
@@ -1406,7 +1414,11 @@ mod tests {
         let enabled = PackageStore::at(dir.path());
         assert!(enabled.has_package("backfill", "1.0.0"));
 
-        let analysis = lpm_security::behavioral::read_cached_analysis(&path).unwrap();
+        let analysis = lpm_security::behavioral::read_cached_analysis(
+            &path,
+            read_stored_integrity(&path).unwrap().trim(),
+        )
+        .unwrap();
         assert!(analysis.source.eval);
     }
 
@@ -1430,7 +1442,11 @@ mod tests {
 
         assert!(store.has_package("outdated", "1.0.0"));
 
-        let analysis = lpm_security::behavioral::read_cached_analysis(&path).unwrap();
+        let analysis = lpm_security::behavioral::read_cached_analysis(
+            &path,
+            read_stored_integrity(&path).unwrap().trim(),
+        )
+        .unwrap();
         assert_eq!(analysis.version, lpm_security::behavioral::SCHEMA_VERSION);
     }
 
@@ -1471,7 +1487,10 @@ mod tests {
         let path2 = store.store_package("cached", "1.0.0", &tarball).unwrap();
         assert!(path2.join(".lpm-security.json").exists());
 
-        let analysis = lpm_security::behavioral::read_cached_analysis(&path2);
+        let analysis = lpm_security::behavioral::read_cached_analysis(
+            &path2,
+            read_stored_integrity(&path2).unwrap().trim(),
+        );
         assert!(analysis.is_some(), "cached analysis should be readable");
         assert!(analysis.unwrap().source.eval);
     }

@@ -383,7 +383,7 @@ fn note_object_metadata_root(relative: &Path, names: &mut Vec<OsString>, may_fol
 /// Windows volumes (also FAT, exFAT and SMB mounts elsewhere) drop a trailing
 /// dot or space and read `:` as a stream.
 #[inline]
-fn name_may_fold_to_another(name: &OsStr) -> bool {
+pub(crate) fn name_may_fold_to_another(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     !bytes.is_ascii() || bytes.ends_with(b".") || bytes.ends_with(b" ") || bytes.contains(&b':')
 }

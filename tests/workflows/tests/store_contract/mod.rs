@@ -305,6 +305,7 @@ async fn locked_install_downloads_the_object_when_only_an_unrelated_v1_coordinat
 fn deep_verify_does_not_claim_comparison_without_a_stored_marker() {
     let project = TempProject::empty(r#"{"name":"fixture","dependencies":{"legacy":"1.0.0"}}"#);
     seed_v1_entry(&project, "legacy", "1.0.0", true);
+    std::fs::remove_file(v1_entry_dir(&project, "legacy", "1.0.0").join(".integrity")).unwrap();
     let expected = v2_sri_and_segment(b"expected").0;
     let source = "registry+https://registry.npmjs.org";
     let mut lockfile = lpm_lockfile::Lockfile::new();

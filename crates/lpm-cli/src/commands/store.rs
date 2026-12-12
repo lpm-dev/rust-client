@@ -528,6 +528,7 @@ fn run_verify(
         corrupted: Vec<String>,
         passed: bool,
         security_cache_object_dir: Option<std::path::PathBuf>,
+        security_cache_source_sri: Option<String>,
     }
 
     let check_entry = |(entry_index, entry): (usize, &StoreVerifyEntry)| -> EntryStageOneOutcome {
@@ -551,6 +552,7 @@ fn run_verify(
             corrupted: Vec::new(),
             passed: false,
             security_cache_object_dir: None,
+            security_cache_source_sri: None,
         };
 
         if let Some(object_path) = object_path {
@@ -627,6 +629,7 @@ fn run_verify(
                 return outcome;
             }
             outcome.security_cache_object_dir = paths.object_dir(source_sri).ok();
+            outcome.security_cache_source_sri = Some(source_sri.to_owned());
         }
 
         if let Err(error) = maintenance::verify_directory_chain(&store_root, dir) {
@@ -790,14 +793,29 @@ fn run_verify(
         safe_name: String,
         safe_version: String,
         security_cache_dir: std::path::PathBuf,
+        source_integrity: Option<String>,
     }
     enum SecurityVerifyOutcome {
-        Matched,
         DirectoryChanged(String),
-        Mismatch {
-            missing_cache: bool,
-            fix_result: Option<Result<(), String>>,
+        Checked {
+            /// `None` when the cache matches a fresh analysis.
+            cache: Option<(SecurityCacheState, Option<Result<(), String>>)>,
+            /// A virtual-store link whose own files analyse differently from
+            /// the object its cache describes.
+            link_differs: bool,
         },
+    }
+    #[derive(Clone, Copy)]
+    enum SecurityCacheState {
+        Missing,
+        /// Present but unreadable, of an older schema, or not recorded for
+        /// this package's tarball (written by an earlier release, or shipped
+        /// in the package).
+        Outdated,
+        Differs,
+        /// No integrity to bind a cache to (a v1 entry without a usable
+        /// `.integrity`), so `--fix` can't write one; a reinstall can.
+        NoIntegrity,
     }
 
     let mut security_jobs = Vec::new();
@@ -822,6 +840,12 @@ fn run_verify(
             safe_name: outcome.safe_name.clone(),
             safe_version: outcome.safe_version.clone(),
             security_cache_dir: security_cache_dir.to_path_buf(),
+            // A v1 entry's `.integrity` is the store's, written over anything
+            // the package shipped.
+            source_integrity: outcome
+                .security_cache_source_sri
+                .clone()
+                .or_else(|| lpm_store::read_recorded_source_integrity(&entry.dir)),
         });
     }
 
@@ -829,41 +853,53 @@ fn run_verify(
         std::collections::HashMap::with_capacity(security_jobs.len());
     if deep && !security_jobs.is_empty() {
         let run_security_job = |job: SecurityVerifyJob| -> (usize, SecurityVerifyOutcome) {
-            let source_path = &packages[job.entry_index].dir;
-            let source_dir =
-                match maintenance::open_verified_directory_chain(&store_root, source_path) {
-                    Ok(dir) => dir,
-                    Err(error) => {
-                        return (
-                            job.entry_index,
-                            SecurityVerifyOutcome::DirectoryChanged(format!(
-                                "{}@{} — {error}",
-                                job.safe_name, job.safe_version
-                            )),
-                        );
-                    }
-                };
-            let cache_dir = if job.security_cache_dir == *source_path {
-                match source_dir.try_clone() {
-                    Ok(dir) => dir,
-                    Err(error) => {
-                        return (
-                            job.entry_index,
-                            SecurityVerifyOutcome::DirectoryChanged(format!(
-                                "{}@{} — cannot retain security cache directory: {}",
-                                job.safe_name,
-                                job.safe_version,
-                                sanitize_for_terminal(&error.to_string())
-                            )),
-                        );
-                    }
+            // The cache describes the directory that holds it (the shared
+            // object for a virtual-store link), so that directory is the one
+            // analyzed and repaired.
+            let cache_dir = match maintenance::open_verified_directory_chain(
+                &store_root,
+                &job.security_cache_dir,
+            ) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    return (
+                        job.entry_index,
+                        SecurityVerifyOutcome::DirectoryChanged(format!(
+                            "{}@{} — {error}",
+                            job.safe_name, job.safe_version
+                        )),
+                    );
                 }
+            };
+
+            let cached = job
+                .source_integrity
+                .as_deref()
+                .and_then(|source_integrity| {
+                    lpm_security::behavioral::read_cached_analysis_from_open_dir(
+                        &cache_dir,
+                        source_integrity,
+                    )
+                });
+            let fresh = lpm_security::behavioral::analyze_package_from_open_dir(
+                &cache_dir,
+                lpm_security::behavioral::PackageDirectory::Published,
+            );
+            // A link's own files are only compared, never written into the
+            // object's cache: a link edited to look clean must not make its
+            // object look clean.
+            let link_path = &packages[job.entry_index].dir;
+            let link_differs = if job.security_cache_dir == *link_path {
+                false
             } else {
-                match maintenance::open_verified_directory_chain(
-                    &store_root,
-                    &job.security_cache_dir,
-                ) {
-                    Ok(dir) => dir,
+                match maintenance::open_verified_directory_chain(&store_root, link_path) {
+                    Ok(link_dir) => !security_analysis_matches(
+                        &fresh,
+                        &lpm_security::behavioral::analyze_package_from_open_dir(
+                            &link_dir,
+                            lpm_security::behavioral::PackageDirectory::Published,
+                        ),
+                    ),
                     Err(error) => {
                         return (
                             job.entry_index,
@@ -875,39 +911,49 @@ fn run_verify(
                     }
                 }
             };
-
-            let cached = lpm_security::behavioral::read_cached_analysis_from_open_dir(&cache_dir);
-            let fresh = lpm_security::behavioral::analyze_package_from_open_dir(
-                &source_dir,
-                lpm_security::behavioral::PackageDirectory::Published,
-            );
 
             // Compare and (when --fix is active) repair through the pinned
             // directory handle immediately so both analyses drop before the
             // worker returns.
-            let outcome = match cached {
+            let cache = match cached {
                 Some(ref cached_analysis) if security_analysis_matches(cached_analysis, &fresh) => {
-                    SecurityVerifyOutcome::Matched
+                    None
                 }
                 cached_opt => {
-                    let missing_cache = cached_opt.is_none();
-                    let fix_result = if fix {
-                        Some(write_security_cache_for_verify_in_dir(
-                            &cache_dir,
-                            &fresh,
-                            &job.safe_name,
-                            &job.safe_version,
-                        ))
+                    let cache = if job.source_integrity.is_none() {
+                        SecurityCacheState::NoIntegrity
+                    } else if cached_opt.is_some() {
+                        SecurityCacheState::Differs
                     } else {
-                        None
+                        match cache_dir.symlink_metadata(".lpm-security.json") {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                SecurityCacheState::Missing
+                            }
+                            _ => SecurityCacheState::Outdated,
+                        }
                     };
-                    SecurityVerifyOutcome::Mismatch {
-                        missing_cache,
-                        fix_result,
-                    }
+                    let fix_result = match job.source_integrity.as_deref() {
+                        Some(source_integrity) if fix => {
+                            Some(write_security_cache_for_verify_in_dir(
+                                &cache_dir,
+                                &fresh,
+                                source_integrity,
+                                &job.safe_name,
+                                &job.safe_version,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    Some((cache, fix_result))
                 }
             };
-            (job.entry_index, outcome)
+            (
+                job.entry_index,
+                SecurityVerifyOutcome::Checked {
+                    cache,
+                    link_differs,
+                },
+            )
         };
 
         let results: Vec<_> = if security_jobs.len() >= 2 {
@@ -946,21 +992,32 @@ fn run_verify(
             let safe_name = &outcome.safe_name;
             let safe_version = &outcome.safe_version;
             match sec_outcome {
-                SecurityVerifyOutcome::Matched => {
-                    verified += 1;
-                }
                 SecurityVerifyOutcome::DirectoryChanged(issue) => {
                     corrupted.push(issue);
                 }
-                SecurityVerifyOutcome::Mismatch {
-                    missing_cache,
-                    fix_result,
+                SecurityVerifyOutcome::Checked {
+                    cache,
+                    link_differs,
                 } => {
-                    security_mismatches += 1;
-                    let label = if missing_cache {
-                        "missing security cache"
-                    } else {
-                        "security analysis mismatch"
+                    verified += 1;
+                    if cache.is_some() || link_differs {
+                        security_mismatches += 1;
+                    }
+                    if link_differs && !json_output {
+                        install_ui::warn_untrusted(&format!(
+                            "{safe_name}@{safe_version} — installed files differ from the store object (reinstall to repair)"
+                        ));
+                    }
+                    let Some((cache, fix_result)) = cache else {
+                        continue;
+                    };
+                    let label = match cache {
+                        SecurityCacheState::Missing => "missing security cache",
+                        SecurityCacheState::Outdated => "outdated security cache",
+                        SecurityCacheState::NoIntegrity => {
+                            "no integrity to bind its security cache to"
+                        }
+                        SecurityCacheState::Differs => "security analysis mismatch",
                     };
                     if let Some(fix_result) = fix_result {
                         let fixed = match fix_result {
@@ -982,14 +1039,15 @@ fn run_verify(
                             ));
                         }
                     } else if !json_output {
-                        let hint = if missing_cache {
-                            "use --fix to generate"
-                        } else {
-                            "use --fix to refresh"
+                        let hint = match cache {
+                            SecurityCacheState::Missing => "use --fix to generate",
+                            SecurityCacheState::Outdated | SecurityCacheState::Differs => {
+                                "use --fix to refresh"
+                            }
+                            SecurityCacheState::NoIntegrity => "reinstall to repair",
                         };
                         install_ui::warn_untrusted(&format!("{name}@{version} — {label} ({hint})"));
                     }
-                    verified += 1;
                 }
             }
         } else {
@@ -1422,15 +1480,17 @@ fn security_analysis_matches(
 fn write_security_cache_for_verify_in_dir(
     dir: &cap_std::fs::Dir,
     fresh: &lpm_security::behavioral::PackageAnalysis,
+    source_integrity: &str,
     safe_name: &str,
     safe_version: &str,
 ) -> Result<(), String> {
-    lpm_security::behavioral::write_cached_analysis_atomic_in_dir(dir, fresh).map_err(|e| {
-        format!(
-            "{safe_name}@{safe_version} — failed to write .lpm-security.json: {}",
-            sanitize_for_terminal(&e.to_string())
-        )
-    })
+    lpm_security::behavioral::write_cached_analysis_atomic_in_dir(dir, fresh, source_integrity)
+        .map_err(|e| {
+            format!(
+                "{safe_name}@{safe_version} — failed to write .lpm-security.json: {}",
+                sanitize_for_terminal(&e.to_string())
+            )
+        })
 }
 
 #[cfg(test)]
@@ -1566,10 +1626,12 @@ mod tests {
         )
         .unwrap();
         std::fs::write(pkg_dir.join("index.js"), "eval('hello')").unwrap();
+        let sri = lpm_store::compute_sri_hash(b"test-pkg@1.0.0");
+        std::fs::write(pkg_dir.join(".integrity"), &sri).unwrap();
 
         // Write a stale security cache with mismatched tags (eval=false when file has eval)
         let stale = make_test_analysis();
-        lpm_security::behavioral::write_cached_analysis(&pkg_dir, &stale).unwrap();
+        lpm_security::behavioral::write_cached_analysis(&pkg_dir, &stale, &sri).unwrap();
         let before = std::fs::read_to_string(pkg_dir.join(".lpm-security.json")).unwrap();
 
         // Verify without --fix: should NOT rewrite the cache
@@ -1595,10 +1657,12 @@ mod tests {
         )
         .unwrap();
         std::fs::write(pkg_dir.join("index.js"), "eval('hello')").unwrap();
+        let sri = lpm_store::compute_sri_hash(b"test-pkg@1.0.0");
+        std::fs::write(pkg_dir.join(".integrity"), &sri).unwrap();
 
         // Write a stale security cache with all-default tags
         let stale = make_test_analysis();
-        lpm_security::behavioral::write_cached_analysis(&pkg_dir, &stale).unwrap();
+        lpm_security::behavioral::write_cached_analysis(&pkg_dir, &stale, &sri).unwrap();
         let before = std::fs::read_to_string(pkg_dir.join(".lpm-security.json")).unwrap();
 
         // Verify WITH --fix: should rewrite the cache
@@ -1643,6 +1707,11 @@ mod tests {
         std::fs::write(
             pkg_dir.join("package.json"),
             r#"{"name":"test-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join(".integrity"),
+            lpm_store::compute_sri_hash(b"test-pkg@1.0.0"),
         )
         .unwrap();
 
