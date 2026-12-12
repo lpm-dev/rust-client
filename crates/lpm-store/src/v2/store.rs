@@ -68,7 +68,7 @@ use super::local_source::{
 use super::tree_hash::{
     ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema, TreeIntegrities,
     compute_object_tree_integrities, compute_object_tree_integrities_for_schema,
-    compute_tree_metadata_integrities, compute_tree_metadata_integrity,
+    compute_tree_metadata_integrities, compute_tree_metadata_integrity, extracted_tree_integrities,
 };
 use crate::extraction::{HashingReader, SizeLimitedReader, StreamingIntegrityReader};
 use crate::v2::graph_key::GraphKey;
@@ -2200,8 +2200,8 @@ impl Store {
                 ),
             }
         };
-        let extracted_files = match extract_result {
-            Ok(files) => files,
+        let extracted = match extract_result {
+            Ok(tree) => tree,
             Err(extract_err) => {
                 // Only drain bounded local files to distinguish tampered archives from
                 // gzip/tar decode failures. Never drain network/pipelined streams whose
@@ -2258,14 +2258,14 @@ impl Store {
         // integrity verification succeeds and before `StreamedTreeBuilder`
         // records final metadata integrities (hardlinking updates file ctimes).
         if let (Some(cas), Some(ingest)) = (self.file_cas.as_ref(), registry_cas_ingest.as_mut()) {
-            for extracted in &extracted_files {
+            for file in &extracted.files {
                 cas.ingest_registry_file(
                     ingest,
                     tmp_dir,
-                    &extracted.relative_path,
-                    Some(extracted.size),
-                    extracted.blake3_digest,
-                    extracted.source_stamp,
+                    &file.relative_path,
+                    Some(file.size),
+                    file.blake3_digest,
+                    file.source_stamp,
                 )?;
             }
         }
@@ -2276,8 +2276,17 @@ impl Store {
         timings.finalize_permit_wait_ms = finalize_permit_wait_start.elapsed().as_millis();
         tracing::event!(name: "tree_walk_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         let tree_integrity_start = std::time::Instant::now();
-        let streamed_integrities =
-            StreamedTreeBuilder::from_extraction(extracted_files).finish(tmp_dir);
+        // v3 hardlinks the files into its CAS above, which changes their
+        // change times after extraction recorded them, so it walks the tree.
+        let recorded_integrities = self
+            .file_cas
+            .is_none()
+            .then(|| extracted_tree_integrities(&extracted))
+            .flatten();
+        let streamed_integrities = match recorded_integrities {
+            Some(integrities) => Ok(integrities),
+            None => StreamedTreeBuilder::from_extraction(extracted.files).finish(tmp_dir),
+        };
         timings.finalize_tree_integrity_ms = tree_integrity_start.elapsed().as_millis();
         tracing::event!(name: "tree_walk_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = streamed_integrities.is_ok());
         drop(finalize_permit);

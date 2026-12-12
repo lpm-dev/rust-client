@@ -16,7 +16,7 @@ fn extraction_removes_a_partial_file_after_a_reader_error() {
     let tgz = create_test_tarball("lib/partial.txt", b"sixsix");
     let tar = decompress_gzip(&tgz).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         FailingReader(std::io::Cursor::new(tar)),
         dir.path(),
         DEFAULT_EXTRACTION_LIMITS,
@@ -74,7 +74,7 @@ fn extraction_chmod_does_not_follow_a_leaf_replaced_while_reading() {
         .set_permissions(std::fs::Permissions::from_mode(0o600))
         .unwrap();
     let target = dir.path().join("exec");
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         ReplacingReader {
             inner: std::io::Cursor::new(tar),
             target: &target,
@@ -154,7 +154,7 @@ fn extraction_rollback_does_not_follow_a_replaced_parent() {
         max_extraction_size: 5,
         ..DEFAULT_EXTRACTION_LIMITS
     };
-    let result: Result<Vec<PathBuf>, LpmError> =
+    let result: Result<crate::Extraction<PathBuf>, LpmError> =
         extract_tarball_from_slice_with_inspector_with_limits(
             &tgz,
             dir.path(),
@@ -310,7 +310,7 @@ fn partial_file_cleanup_preserves_a_replacement_leaf() {
     let tgz = create_test_tarball("partial", b"sixsix");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("partial");
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         ReplacingReader {
             inner: std::io::Cursor::new(decompress_gzip(&tgz).unwrap()),
             path: &path,
@@ -349,7 +349,7 @@ fn same_size_leaf_replacement_prevents_inspector_callback() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     let mut calls = 0;
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         ReplacingReader {
             inner: std::io::Cursor::new(decompress_gzip(&tgz).unwrap()),
             path: &path,
@@ -400,7 +400,7 @@ fn retargeted_root_symlink_prevents_inspector_callback() {
     let alias = container.path().join("root");
     symlink(&original, &alias).unwrap();
     let mut calls = 0;
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         RetargetingReader {
             inner: std::io::Cursor::new(decompress_gzip(&tgz).unwrap()),
             alias: &alias,
@@ -447,14 +447,14 @@ fn digest_only_routes_match_inspected_digests_and_contents() {
             .map(|f| (f.relative_path.as_path(), f.size, f.blake3_digest))
             .collect()
     }
-    assert_eq!(summary(&direct), summary(&inspected));
-    assert_eq!(summary(&streaming), summary(&inspected));
-    assert_eq!(summary(&hybrid), summary(&inspected));
+    assert_eq!(summary(&direct.files), summary(&inspected.files));
+    assert_eq!(summary(&streaming.files), summary(&inspected.files));
+    assert_eq!(summary(&hybrid.files), summary(&inspected.files));
     #[cfg(any(unix, windows))]
     for batch in [&inspected, &direct, &streaming, &hybrid] {
-        assert!(batch.iter().all(|f| f.source_stamp.is_some()));
+        assert!(batch.files.iter().all(|f| f.source_stamp.is_some()));
     }
-    for file in inspected {
+    for file in inspected.files {
         let expected = std::fs::read(inspected_dir.path().join(&file.relative_path)).unwrap();
         assert_eq!(
             std::fs::read(direct_dir.path().join(&file.relative_path)).unwrap(),
@@ -477,20 +477,21 @@ fn digest_only_route_retains_final_directory_validation() {
     let tgz = create_test_tarball("lib/file", b"content");
     let tar = decompress_gzip(&tgz).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let result: Result<Vec<ExtractedFileDigest>, LpmError> = extract_tar_archive_with_inspector(
-        std::io::Cursor::new(tar),
-        dir.path(),
-        DEFAULT_EXTRACTION_LIMITS,
-        true,
-        |_, _| false,
-        |_| panic!("digest-only extraction invoked a callback"),
-        InspectionMode::WithoutCallback,
-        |_| {
-            std::fs::rename(dir.path().join("lib"), dir.path().join("moved"))?;
-            std::fs::create_dir(dir.path().join("lib"))?;
-            Ok(())
-        },
-    );
+    let result: Result<crate::Extraction<ExtractedFileDigest>, LpmError> =
+        extract_tar_archive_with_inspector(
+            std::io::Cursor::new(tar),
+            dir.path(),
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            |_, _| false,
+            |_| panic!("digest-only extraction invoked a callback"),
+            InspectionMode::WithoutCallback,
+            |_| {
+                std::fs::rename(dir.path().join("lib"), dir.path().join("moved"))?;
+                std::fs::create_dir(dir.path().join("lib"))?;
+                Ok(())
+            },
+        );
     assert!(result.is_err());
 }
 
@@ -526,23 +527,24 @@ fn rollback_preserves_a_completed_leaf_replaced_by_a_later_reader() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
-        let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
-            FailingSecondPayload {
-                action_position: 1536,
-                inner: std::io::Cursor::new(tar.clone()),
-                before_failure: Some(|| {
-                    std::fs::rename(&first, dir.path().join("moved")).unwrap();
-                    std::fs::write(&first, b"replacement").unwrap();
-                }),
-            },
-            dir.path(),
-            DEFAULT_EXTRACTION_LIMITS,
-            false,
-            |_, _| false,
-            |_| {},
-            mode,
-            |_| Ok(()),
-        );
+        let result: Result<crate::Extraction<PathBuf>, LpmError> =
+            extract_tar_archive_with_inspector(
+                FailingSecondPayload {
+                    action_position: 1536,
+                    inner: std::io::Cursor::new(tar.clone()),
+                    before_failure: Some(|| {
+                        std::fs::rename(&first, dir.path().join("moved")).unwrap();
+                        std::fs::write(&first, b"replacement").unwrap();
+                    }),
+                },
+                dir.path(),
+                DEFAULT_EXTRACTION_LIMITS,
+                false,
+                |_, _| false,
+                |_| {},
+                mode,
+                |_| Ok(()),
+            );
         assert!(
             result
                 .unwrap_err()
@@ -562,7 +564,7 @@ fn rollback_removes_an_accepted_inspector_hardlink_without_removing_cached_bytes
     let blob = cache.path().join("blob");
     std::fs::write(&blob, b"first").unwrap();
     let first = dir.path().join("first");
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         FailingSecondPayload {
             action_position: 1536,
             inner: std::io::Cursor::new(decompress_gzip(&tgz).unwrap()),
@@ -597,7 +599,7 @@ fn rollback_preserves_a_leaf_replaced_before_digest_only_entry_acceptance() {
     let tar = decompress_gzip(&tgz).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first");
-    let result: Result<Vec<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
         FailingSecondPayload {
             action_position: 512,
             inner: std::io::Cursor::new(tar),
