@@ -4,9 +4,53 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use lpm_common::secret_mask::{
-    Masker, PatternSet, Release, SecretInput, WORD_BOUNDARY_MAX_CHARS, is_setting_shaped_bytes,
-    mask_bytes,
+    Masker, MIN_PATTERN_BYTES, PatternSet, Release, SecretInput, WORD_BOUNDARY_MAX_CHARS,
+    is_setting_shaped_bytes, mask_bytes, render_reading_text,
 };
+
+fn strip_mask_labels(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"[hidden")
+            && let Some(close) = bytes[i..].iter().position(|&b| b == b']')
+        {
+            out.push(0);
+            i += close + 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"[lpm-session]") {
+            out.push(0);
+            i += b"[lpm-session]".len();
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn assert_no_leaks(secrets: &[SecretInput], output: &[u8]) {
+    let raw_stripped = strip_mask_labels(output);
+    let readings = [
+        strip_mask_labels(&render_reading_text(output, false, false)),
+        strip_mask_labels(&render_reading_text(output, true, false)),
+        strip_mask_labels(&render_reading_text(output, true, true)),
+    ];
+    for secret in secrets {
+        let bytes = secret.value.as_slice();
+        let char_len = match std::str::from_utf8(bytes) {
+            Ok(s) => s.chars().count(),
+            Err(_) => bytes.len(),
+        };
+        if char_len > WORD_BOUNDARY_MAX_CHARS && !is_setting_shaped_bytes(bytes) {
+            assert!(!raw_stripped.windows(bytes.len()).any(|w| w == bytes));
+            for reading in &readings {
+                assert!(!reading.windows(bytes.len()).any(|w| w == bytes));
+            }
+        }
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 12 {
@@ -56,24 +100,8 @@ fuzz_target!(|data: &[u8]| {
     }
     masker.finish(&mut chunked);
 
-    // Every secret > 8 Unicode chars (not word-boundary gated, not
-    // setting-shaped, and not itself a substring of `[hidden:S0]`) must never
-    // appear verbatim in either output.
-    for (idx, secret) in secrets.iter().enumerate() {
-        let bytes = secret.value.as_slice();
-        let char_len = match std::str::from_utf8(bytes) {
-            Ok(s) => s.chars().count(),
-            Err(_) => bytes.len(),
-        };
-        let mask_label = format!("[hidden:S{idx}]");
-        if char_len > WORD_BOUNDARY_MAX_CHARS
-            && !is_setting_shaped_bytes(bytes)
-            && !mask_label.as_bytes().windows(bytes.len()).any(|w| w == bytes)
-        {
-            assert!(!oneshot.windows(bytes.len()).any(|w| w == bytes));
-            assert!(!chunked.windows(bytes.len()).any(|w| w == bytes));
-        }
-    }
+    assert_no_leaks(&secrets, &oneshot);
+    assert_no_leaks(&secrets, &chunked);
 
     // Without base64 left-widening (all secrets < 12 bytes), chunked output
     // must match one-shot output byte for byte.
@@ -81,7 +109,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(chunked, oneshot);
     }
 
-    // Exercise idle release paths and verify Release::Raw cannot leak a secret.
+    // Exercise idle release paths (`Release::Raw` and `Release::Masked`) and
+    // verify neither can leak a secret in raw output or any terminal reading.
     let mut masker_rel = Masker::new(Arc::clone(&ps));
     let mut rel_out = Vec::with_capacity(stream.len());
     let mut rpos = 0;
@@ -90,11 +119,33 @@ fuzz_target!(|data: &[u8]| {
         let step = chunk_plan[ridx % chunk_plan.len()];
         let end = (rpos + step).min(stream.len());
         masker_rel.feed(&stream[rpos..end], &mut rel_out);
-        if ridx % 2 == 0 && masker_rel.pending() > 0 {
-            masker_rel.release(Release::Raw, &mut rel_out);
+        if masker_rel.pending() > 0 {
+            let mode = if ridx % 3 == 0 {
+                Release::Masked
+            } else {
+                Release::Raw
+            };
+            masker_rel.release(mode, &mut rel_out);
         }
         rpos = end;
         ridx += 1;
     }
     masker_rel.finish(&mut rel_out);
+    assert_no_leaks(&secrets, &rel_out);
+
+    // Exercise interactive `min_hold` path.
+    let mut masker_min = Masker::new(Arc::clone(&ps));
+    masker_min.set_min_hold(MIN_PATTERN_BYTES);
+    let mut min_out = Vec::with_capacity(stream.len());
+    let mut mpos = 0;
+    let mut midx = 0;
+    while mpos < stream.len() {
+        let step = chunk_plan[midx % chunk_plan.len()];
+        let end = (mpos + step).min(stream.len());
+        masker_min.feed(&stream[mpos..end], &mut min_out);
+        mpos = end;
+        midx += 1;
+    }
+    masker_min.finish(&mut min_out);
+    assert_no_leaks(&secrets, &min_out);
 });

@@ -42,26 +42,26 @@ const MIN_UNPREFIXED_TOKEN_LEN: usize = 17;
 const MAX_TOTAL_PATTERNS: usize = 4_096;
 const MAX_TOTAL_PATTERN_BYTES: usize = 256 * 1024;
 const MAX_PATTERN_BYTES_PER_SECRET: usize = 64 * 1024;
-const MAX_LINES_PER_SECRET: usize = 256;
+const MAX_LINES_PER_SECRET: usize = 1_024;
+const MAX_LONG_VARIANT_BYTES: usize = 4_096;
 
-/// Private leaf field names extracted from JSON credential blobs such as
-/// service-account files. Non-secret metadata fields (`type`, `project_id`,
-/// `client_email`, `token_uri`, etc.) are left unindexed.
-const JSON_PRIVATE_LEAF_KEYS: &[&str] = &[
-    "private_key",
-    "private_key_id",
-    "client_secret",
-    "refresh_token",
-    "access_token",
-    "password",
-    "api_key",
-    "token",
-    "secret",
+/// Known public metadata keys inside JSON credential documents (such as GCP
+/// service-account files). All other string leaves are indexed fail-closed.
+const JSON_PUBLIC_METADATA_KEYS: &[&str] = &[
+    "type",
+    "project_id",
+    "client_email",
+    "client_id",
+    "auth_uri",
+    "token_uri",
+    "universe_domain",
 ];
 
-/// Exact URL query parameter names treated as secrets. Substring matches such
-/// as `authSource` or `keyspace` are intentionally excluded.
-const SECRET_QUERY_PARAM_NAMES: &[&str] = &[
+/// Final name segments of URL query parameters treated as secrets (split on
+/// `_`, `-`, and camelCase boundaries). Keeps `authSource`, `authMechanism`,
+/// and `keyspace` excluded while matching `auth_token`, `private_token`,
+/// `x-api-key`, `access-token`, `X-Amz-Signature`, and `code`.
+const SECRET_QUERY_PARAM_SEGMENTS: &[&str] = &[
     "token",
     "key",
     "secret",
@@ -73,10 +73,7 @@ const SECRET_QUERY_PARAM_NAMES: &[&str] = &[
     "signature",
     "auth",
     "apikey",
-    "api_key",
-    "access_token",
-    "client_secret",
-    "private_key",
+    "code",
 ];
 
 /// Classification of an input secret fed into [`super::PatternSet::build`].
@@ -171,6 +168,8 @@ pub(crate) struct BuiltPatterns {
     pub(crate) prefix_pool: Vec<PrefixTarget>,
     pub(crate) skipped_setting: usize,
     pub(crate) skipped_short: usize,
+    pub(crate) skipped_budget: usize,
+    pub(crate) truncated_secrets: usize,
 }
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -376,42 +375,60 @@ fn json_escape(
     out
 }
 
-fn collect_json_private_leaves(json: &serde_json::Value, out: &mut Vec<Zeroizing<Vec<u8>>>) {
+fn is_json_public_metadata_key(key: &str) -> bool {
+    JSON_PUBLIC_METADATA_KEYS
+        .iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+        || key.len() >= 9 && key[key.len() - 9..].eq_ignore_ascii_case("_cert_url")
+}
+
+fn collect_json_secret_leaves(
+    json: &serde_json::Value,
+    out: &mut Vec<Zeroizing<Vec<u8>>>,
+    has_metadata_key: &mut bool,
+) {
     match json {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
-                if JSON_PRIVATE_LEAF_KEYS
-                    .iter()
-                    .any(|candidate| k.eq_ignore_ascii_case(candidate))
-                {
-                    if let Some(s) = v.as_str() {
+                if is_json_public_metadata_key(k) {
+                    *has_metadata_key = true;
+                    continue;
+                }
+                match v {
+                    serde_json::Value::String(s) => {
                         out.push(Zeroizing::new(s.as_bytes().to_vec()));
                     }
-                } else {
-                    collect_json_private_leaves(v, out);
+                    _ => collect_json_secret_leaves(v, out, has_metadata_key),
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_json_private_leaves(item, out);
+                match item {
+                    serde_json::Value::String(s) => {
+                        out.push(Zeroizing::new(s.as_bytes().to_vec()));
+                    }
+                    _ => collect_json_secret_leaves(item, out, has_metadata_key),
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Parses `value` as JSON and returns `Some(private_leaves)` if `value` is a
-/// valid JSON object or array, or `None` if it is not JSON.
-fn parse_json_private_leaves(value: &[u8]) -> Option<Vec<Zeroizing<Vec<u8>>>> {
+/// Parses `value` as JSON and returns `Some((secret_leaves, has_metadata_key))`
+/// when `value` is a valid JSON object or array, failing closed by collecting
+/// every string leaf except known public metadata keys.
+fn parse_json_secret_leaves(value: &[u8]) -> Option<(Vec<Zeroizing<Vec<u8>>>, bool)> {
     let trimmed = trim_ascii(value);
     if !matches!(trimmed.first(), Some(b'{' | b'[')) {
         return None;
     }
     let parsed = serde_json::from_slice::<serde_json::Value>(trimmed).ok()?;
     let mut leaves = Vec::new();
-    collect_json_private_leaves(&parsed, &mut leaves);
-    Some(leaves)
+    let mut has_metadata_key = false;
+    collect_json_secret_leaves(&parsed, &mut leaves, &mut has_metadata_key);
+    Some((leaves, has_metadata_key))
 }
 
 fn char_count(value: &[u8]) -> usize {
@@ -429,6 +446,44 @@ fn is_pem_armor(line: &[u8]) -> bool {
     line.starts_with(b"-----BEGIN ") || line.starts_with(b"-----END ")
 }
 
+fn strip_optional_quotes(value: &[u8]) -> &[u8] {
+    if value.len() >= 2
+        && ((value[0] == b'"' && value[value.len() - 1] == b'"')
+            || (value[0] == b'\'' && value[value.len() - 1] == b'\''))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn is_kv_identifier(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Extracts `(key, value)` from a trimmed `KEY=VALUE` or YAML `key: value` line.
+fn extract_kv_line(trimmed: &[u8]) -> Option<(&[u8], &[u8])> {
+    let line = trimmed.strip_prefix(b"- ").map_or(trimmed, trim_ascii);
+    if let Some(eq) = line.iter().position(|&b| b == b'=') {
+        let key = trim_ascii(&line[..eq]);
+        if is_kv_identifier(key) {
+            let val = strip_optional_quotes(trim_ascii(&line[eq + 1..]));
+            return Some((key, val));
+        }
+    }
+    if let Some(colon) = line.windows(2).position(|w| w == b": ") {
+        let key = trim_ascii(&line[..colon]);
+        if is_kv_identifier(key) {
+            let val = strip_optional_quotes(trim_ascii(&line[colon + 2..]));
+            return Some((key, val));
+        }
+    }
+    None
+}
+
 fn is_ignorable_multiline_line(line: &[u8]) -> bool {
     let trimmed = trim_ascii(line);
     if trimmed.len() < MIN_PATTERN_BYTES
@@ -437,23 +492,25 @@ fn is_ignorable_multiline_line(line: &[u8]) -> bool {
     {
         return true;
     }
+    // Skip bare YAML section headers like `users:`, `clusters:`, or `- user:`.
+    if trimmed.ends_with(b":") {
+        let head = trimmed[..trimmed.len() - 1]
+            .strip_prefix(b"- ")
+            .map_or(&trimmed[..trimmed.len() - 1], trim_ascii);
+        if is_kv_identifier(head) {
+            return true;
+        }
+    }
     // Skip structural lines such as `},`, `],`, or `----`.
     let alnum = trimmed.iter().filter(|b| b.is_ascii_alphanumeric()).count();
     if alnum < MIN_PATTERN_BYTES {
         return true;
     }
-    // Skip `KEY=VALUE` lines whose value is an ordinary setting.
-    if let Some(eq) = trimmed.iter().position(|&b| b == b'=') {
-        let key = &trimmed[..eq];
-        let val = &trimmed[eq + 1..];
-        if !key.is_empty()
-            && key
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && is_setting_shaped_bytes(val)
-        {
-            return true;
-        }
+    // Skip `KEY=VALUE` or `key: value` lines whose value is short or setting-shaped.
+    if let Some((_, val)) = extract_kv_line(trimmed)
+        && (val.len() < MIN_PATTERN_BYTES || is_setting_shaped_bytes(val))
+    {
+        return true;
     }
     false
 }
@@ -482,16 +539,39 @@ fn extract_url_credentials(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
 
     // Standard authority slice (before first `/`, `?`, `#`).
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut found_standard = false;
     if let Some(at) = rest[..auth_end].rfind('@') {
         collect_userinfo_credentials(&rest[..at], &mut out);
+        found_standard = true;
     }
 
-    // Last-`@` reading handles passwords containing unencoded `/`, `?`, or `#`
-    // (for example `postgresql://user:pa/ssWord99zz@host/db`).
-    if let Some(last_at) = rest.rfind('@')
+    // Last-`@` fallback handles passwords containing unencoded `/`, `?`, or `#`
+    // (for example `postgresql://user:pa/ssWord99zz@host/db`), while rejecting
+    // `@` in path/query segments such as `https://host:443/@scope/pkg` or
+    // `http://localhost:3000/?contact=a@b.c`.
+    if !found_standard
+        && let Some(last_at) = rest.rfind('@')
         && last_at >= auth_end
+        && last_at > 0
+        && rest.as_bytes()[last_at - 1] != b'/'
     {
-        collect_userinfo_credentials(&rest[..last_at], &mut out);
+        let before_at = &rest[..last_at];
+        let after_at = &rest[last_at + 1..];
+        let host_part = &after_at[..after_at.find(['/', '?', '#']).unwrap_or(after_at.len())];
+        if !host_part.is_empty()
+            && !host_part.bytes().any(|b| b.is_ascii_whitespace())
+            && let Some(colon) = before_at.find(':')
+        {
+            let user = &before_at[..colon];
+            let first_after_colon = &rest[colon + 1..auth_end];
+            let looks_like_host_port = user.contains('.')
+                || user.eq_ignore_ascii_case("localhost")
+                || ((1..=5).contains(&first_after_colon.len())
+                    && first_after_colon.bytes().all(|b| b.is_ascii_digit()));
+            if !user.is_empty() && !user.contains(['/', '?', '#']) && !looks_like_host_port {
+                collect_userinfo_credentials(before_at, &mut out);
+            }
+        }
     }
 
     out
@@ -520,6 +600,26 @@ fn collect_userinfo_credentials(userinfo: &str, out: &mut Vec<Zeroizing<Vec<u8>>
     }
 }
 
+fn last_param_segment(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        if matches!(bytes[i - 1], b'_' | b'-')
+            || (bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase())
+        {
+            start = i;
+        }
+    }
+    &name[start..]
+}
+
+fn is_secret_query_param(name: &str) -> bool {
+    let seg = last_param_segment(name);
+    SECRET_QUERY_PARAM_SEGMENTS
+        .iter()
+        .any(|allowed| seg.eq_ignore_ascii_case(allowed))
+}
+
 fn url_secret_query_values(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
     let Ok(s) = std::str::from_utf8(value) else {
         return Vec::new();
@@ -532,13 +632,11 @@ fn url_secret_query_values(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
     };
     let mut out = Vec::new();
     for pair in s[q + 1..].split(['&', '#']) {
-        if let Some((k, val)) = pair.split_once('=') {
-            let is_secret_param = SECRET_QUERY_PARAM_NAMES
-                .iter()
-                .any(|allowed| k.eq_ignore_ascii_case(allowed));
-            if is_secret_param && val.len() >= MIN_PATTERN_BYTES {
-                out.push(Zeroizing::new(val.as_bytes().to_vec()));
-            }
+        if let Some((k, val)) = pair.split_once('=')
+            && is_secret_query_param(k)
+            && val.len() >= MIN_PATTERN_BYTES
+        {
+            out.push(Zeroizing::new(val.as_bytes().to_vec()));
         }
     }
     out
@@ -674,14 +772,31 @@ struct BuilderCtx<'a> {
     pending_prefixes: Vec<Vec<PrefixTarget>>,
     total_pattern_bytes: usize,
     secret_pattern_bytes: usize,
+    secret_truncated: bool,
+    raw_priority_pass: bool,
 }
 
 impl BuilderCtx<'_> {
     #[inline]
     fn within_budget(&self, added_bytes: usize) -> bool {
-        self.out.patterns.len() < MAX_TOTAL_PATTERNS
-            && self.total_pattern_bytes.saturating_add(added_bytes) <= MAX_TOTAL_PATTERN_BYTES
+        let global_cap = if self.raw_priority_pass {
+            MAX_TOTAL_PATTERN_BYTES.saturating_mul(2)
+        } else {
+            MAX_TOTAL_PATTERN_BYTES
+        };
+        let pattern_cap = if self.raw_priority_pass {
+            MAX_TOTAL_PATTERNS.saturating_mul(2)
+        } else {
+            MAX_TOTAL_PATTERNS
+        };
+        self.out.patterns.len() < pattern_cap
+            && self.total_pattern_bytes.saturating_add(added_bytes) <= global_cap
             && self.secret_pattern_bytes.saturating_add(added_bytes) <= MAX_PATTERN_BYTES_PER_SECRET
+    }
+
+    fn note_budget_skip(&mut self) {
+        self.out.skipped_budget += 1;
+        self.secret_truncated = true;
     }
 
     fn push_direct(
@@ -692,7 +807,9 @@ impl BuilderCtx<'_> {
         b64: Option<(u8, u8, u8, bool)>,
     ) {
         if pattern.len() < MIN_PATTERN_BYTES {
-            self.out.skipped_short += 1;
+            if !self.raw_priority_pass {
+                self.out.skipped_short += 1;
+            }
             return;
         }
         if pattern.len() > MAX_PATTERN_BYTES {
@@ -732,6 +849,7 @@ impl BuilderCtx<'_> {
             return;
         }
         if !self.within_budget(pattern.len()) {
+            self.note_budget_skip();
             return;
         }
         let idx = self.out.patterns.len();
@@ -772,6 +890,7 @@ impl BuilderCtx<'_> {
             existing_idx
         } else {
             if !self.within_budget(trigger.len()) {
+                self.note_budget_skip();
                 return;
             }
             let idx = self.out.patterns.len();
@@ -865,6 +984,83 @@ impl BuilderCtx<'_> {
         );
     }
 
+    fn index_raw_value(&mut self, key: u32, value: &[u8], force_secret: bool) {
+        if value.len() < MIN_PATTERN_BYTES {
+            return;
+        }
+        if !force_secret && is_setting_shaped_bytes(value) {
+            return;
+        }
+        if let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(value) {
+            for leaf in &leaves {
+                self.index_raw_value(key, leaf, force_secret);
+            }
+            if value.len() <= MAX_PATTERN_BYTES && (leaves.is_empty() || !has_metadata_key) {
+                self.push_direct(
+                    key,
+                    needs_word_boundary(value),
+                    Zeroizing::new(value.to_vec()),
+                    None,
+                );
+            }
+            return;
+        }
+        let mut lines: Vec<&[u8]> = value
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .collect();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() <= 1 {
+            self.push_direct(
+                key,
+                needs_word_boundary(value),
+                Zeroizing::new(value.to_vec()),
+                None,
+            );
+            return;
+        }
+        if lines.len() > MAX_LINES_PER_SECRET {
+            self.secret_truncated = true;
+        }
+        let mut indexed_lines = 0usize;
+        for line in lines.iter().take(MAX_LINES_PER_SECRET) {
+            let trimmed = trim_ascii(line);
+            if is_ignorable_multiline_line(trimmed) {
+                continue;
+            }
+            indexed_lines += 1;
+            self.push_direct(
+                key,
+                needs_word_boundary(trimmed),
+                Zeroizing::new(trimmed.to_vec()),
+                None,
+            );
+            if let Some((_, val)) = extract_kv_line(trimmed)
+                && val.len() >= MIN_PATTERN_BYTES
+                && (force_secret || !is_setting_shaped_bytes(val))
+            {
+                self.push_direct(
+                    key,
+                    needs_word_boundary(val),
+                    Zeroizing::new(val.to_vec()),
+                    None,
+                );
+            }
+        }
+        if value.len() <= MAX_PATTERN_BYTES
+            && (indexed_lines == 0 || !is_ignorable_multiline_line(trim_ascii(lines[0])))
+        {
+            self.push_direct(
+                key,
+                needs_word_boundary(value),
+                Zeroizing::new(value.to_vec()),
+                None,
+            );
+        }
+    }
+
     fn index_value(&mut self, key: u32, value: &[u8], force_secret: bool, depth: u8) {
         if value.len() < MIN_PATTERN_BYTES {
             self.out.skipped_short += 1;
@@ -875,13 +1071,17 @@ impl BuilderCtx<'_> {
             return;
         }
 
-        // JSON credential documents (for example GCP service-account files):
-        // index only private leaves, never structural or metadata fields.
+        // JSON objects/arrays fail closed: collect every string leaf except
+        // known public metadata keys, and also keep whole-blob variants unless
+        // the object contains public metadata keys with qualifying secret leaves.
         if depth == 0
-            && let Some(private_leaves) = parse_json_private_leaves(value)
+            && let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(value)
         {
-            for leaf in private_leaves {
-                self.index_value(key, &leaf, force_secret, 1);
+            for leaf in &leaves {
+                self.index_value(key, leaf, force_secret, 1);
+            }
+            if value.len() <= MAX_PATTERN_BYTES && (leaves.is_empty() || !has_metadata_key) {
+                self.push_exact_and_json(key, value, needs_word_boundary(value));
             }
             return;
         }
@@ -901,29 +1101,48 @@ impl BuilderCtx<'_> {
                 self.push_full_variants(key, value, wb);
             } else {
                 self.push_exact_and_json(key, value, false);
+                if value.len() <= MAX_LONG_VARIANT_BYTES {
+                    self.push_direct(key, false, url_component_encode(value, false), None);
+                    self.push_direct(key, false, url_rfc3986_encode(value, false), None);
+                    for url in [false, true] {
+                        for align in 0..3 {
+                            let (core, _, _, _) = b64_core(value, align, url);
+                            self.push_direct(key, false, core, None);
+                        }
+                    }
+                }
             }
             for (trigger, full) in prefix_triggers_for_value(value) {
                 self.push_prefix_trigger(key, trigger, full);
             }
         } else {
+            if lines.len() > MAX_LINES_PER_SECRET {
+                self.secret_truncated = true;
+            }
             let mut indexed_lines = 0usize;
             for line in lines.iter().take(MAX_LINES_PER_SECRET) {
-                if is_ignorable_multiline_line(line) {
+                let trimmed = trim_ascii(line);
+                if is_ignorable_multiline_line(trimmed) {
                     continue;
                 }
                 indexed_lines += 1;
-                let line_wb = needs_word_boundary(line);
+                let line_wb = needs_word_boundary(trimmed);
                 if lines.len() > 5 {
-                    self.push_exact_and_json(key, line, line_wb);
+                    self.push_exact_and_json(key, trimmed, line_wb);
                 } else {
-                    self.push_full_variants(key, line, line_wb);
+                    self.push_full_variants(key, trimmed, line_wb);
+                }
+                if depth == 0
+                    && let Some((_, val)) = extract_kv_line(trimmed)
+                {
+                    self.index_value(key, val, force_secret, 1);
                 }
             }
             // Index the whole multi-line value only if either no individual
             // line qualified or the opening line is not ignorable structure,
             // so structural prefixes like `  },` never trigger EOF masking.
             if value.len() <= MAX_PATTERN_BYTES
-                && (indexed_lines == 0 || !is_ignorable_multiline_line(lines[0]))
+                && (indexed_lines == 0 || !is_ignorable_multiline_line(trim_ascii(lines[0])))
             {
                 if lines.len() <= 5 {
                     self.push_full_variants(key, value, wb);
@@ -972,8 +1191,10 @@ impl BuilderCtx<'_> {
                 .filter(|&&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
                 .count();
             if decoded.len() >= 8 && printable * 10 >= decoded.len() * 9 {
-                if let Some(leaves) = parse_json_private_leaves(&decoded) {
-                    if decoded.len() <= MAX_PATTERN_BYTES {
+                if let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(&decoded) {
+                    if decoded.len() <= MAX_PATTERN_BYTES
+                        && (leaves.is_empty() || !has_metadata_key)
+                    {
                         self.push_exact_and_json(key, &decoded, needs_word_boundary(&decoded));
                     }
                     for leaf in leaves {
@@ -990,6 +1211,30 @@ impl BuilderCtx<'_> {
 pub(crate) fn build_variants(secrets: &[SecretInput]) -> BuiltPatterns {
     let mut built = BuiltPatterns::default();
     let mut key_ids: HashMap<(&str, bool), u32> = HashMap::with_capacity(secrets.len());
+    let mut secret_meta: Vec<(u32, bool)> = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+        let is_session = matches!(secret.kind, SecretKind::SessionToken);
+        let force_secret = match secret.kind {
+            SecretKind::Value { force_secret } => force_secret,
+            SecretKind::SessionToken => true,
+        };
+        let key_slot = (
+            if is_session { "" } else { secret.key.as_str() },
+            is_session,
+        );
+        let id = *key_ids.entry(key_slot).or_insert_with(|| {
+            let id = built.masks.len() as u32;
+            let mask = if is_session {
+                SESSION_TOKEN_MASK.as_bytes().to_vec()
+            } else {
+                format_generic_mask(&secret.key).into_bytes()
+            };
+            built.masks.push(mask);
+            id
+        });
+        secret_meta.push((id, force_secret));
+    }
+
     let pending_prefixes = {
         let mut ctx = BuilderCtx {
             out: &mut built,
@@ -997,30 +1242,35 @@ pub(crate) fn build_variants(secrets: &[SecretInput]) -> BuiltPatterns {
             pending_prefixes: Vec::new(),
             total_pattern_bytes: 0,
             secret_pattern_bytes: 0,
+            secret_truncated: false,
+            raw_priority_pass: true,
         };
-        for secret in secrets {
+        let mut truncated_flags = vec![false; secrets.len()];
+
+        // Pass 1: index every secret's raw primary patterns first so large
+        // values or variant expansion cannot starve later secrets.
+        for (idx, (secret, &(id, force_secret))) in secrets.iter().zip(&secret_meta).enumerate() {
             ctx.secret_pattern_bytes = 0;
-            let is_session = matches!(secret.kind, SecretKind::SessionToken);
-            let force_secret = match secret.kind {
-                SecretKind::Value { force_secret } => force_secret,
-                SecretKind::SessionToken => true,
-            };
-            let key_slot = (
-                if is_session { "" } else { secret.key.as_str() },
-                is_session,
-            );
-            let id = *key_ids.entry(key_slot).or_insert_with(|| {
-                let id = ctx.out.masks.len() as u32;
-                let mask = if is_session {
-                    SESSION_TOKEN_MASK.as_bytes().to_vec()
-                } else {
-                    format_generic_mask(&secret.key).into_bytes()
-                };
-                ctx.out.masks.push(mask);
-                id
-            });
-            ctx.index_value(id, &secret.value, force_secret, 0);
+            ctx.secret_truncated = false;
+            ctx.index_raw_value(id, &secret.value, force_secret);
+            if ctx.secret_truncated {
+                truncated_flags[idx] = true;
+            }
         }
+
+        // Pass 2: spend the remaining budget on encodings, prefix triggers,
+        // URL credentials, query parameters, and decoded payloads.
+        ctx.raw_priority_pass = false;
+        for (idx, (secret, &(id, force_secret))) in secrets.iter().zip(&secret_meta).enumerate() {
+            ctx.secret_pattern_bytes = 0;
+            ctx.secret_truncated = false;
+            ctx.index_value(id, &secret.value, force_secret, 0);
+            if ctx.secret_truncated {
+                truncated_flags[idx] = true;
+            }
+        }
+
+        ctx.out.truncated_secrets = truncated_flags.into_iter().filter(|&t| t).count();
         ctx.pending_prefixes
     };
 
