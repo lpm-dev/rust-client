@@ -395,7 +395,7 @@ pub(super) fn config_value_to_json(value: &toml::Value) -> serde_json::Value {
 }
 
 pub(crate) fn redact_config_json_value(key: &str, value: serde_json::Value) -> serde_json::Value {
-    if config_key_is_sensitive(key) {
+    if config_key_is_sensitive(key) && !is_firewall_policy_action(key, &value) {
         return serde_json::Value::String("[REDACTED]".to_string());
     }
     match value {
@@ -426,6 +426,19 @@ pub(crate) fn redact_config_json_value(key: &str, value: serde_json::Value) -> s
         ),
         value => value,
     }
+}
+
+/// Whether `value` is an action of a `[firewall.npm.policies]` key. Some of
+/// those keys read like a secret's name, such as
+/// `lpm_ai_malware_credential_exfiltration`, but an action is never a secret.
+fn is_firewall_policy_action(key: &str, value: &serde_json::Value) -> bool {
+    key.strip_prefix("firewall.npm.policies.")
+        .and_then(lpm_registry::client::NpmFirewallPolicyKey::parse)
+        .is_some()
+        && value
+            .as_str()
+            .and_then(lpm_registry::client::NpmFirewallPolicyAction::parse)
+            .is_some()
 }
 
 fn config_key_is_sensitive(key: &str) -> bool {
@@ -781,6 +794,32 @@ fn authorize_force_floor_removal() -> Result<(), LpmError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_firewall_policy_action_shows_even_when_its_key_names_credentials() {
+        for key in [
+            "firewall.npm.policies.lpm_ai_malware_credential_exfiltration",
+            "firewall.npm.policies.lpm_policy_credential_to_publisher",
+        ] {
+            assert_eq!(
+                super::redact_config_json_value(key, serde_json::json!("warn")),
+                "warn",
+                "{key}"
+            );
+            assert_eq!(
+                super::redact_config_json_value(key, serde_json::json!("npm_SECRETVALUE")),
+                "[REDACTED]",
+                "{key}"
+            );
+        }
+        assert_eq!(
+            super::redact_config_json_value(
+                "firewall.npm.policies.future_credential",
+                serde_json::json!("warn")
+            ),
+            "[REDACTED]"
+        );
+    }
+
     #[test]
     fn command_redaction_handles_url_values_in_flag_assignments() {
         assert_eq!(

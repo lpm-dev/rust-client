@@ -5,7 +5,7 @@ expression: snapshot
 {
   "success": true,
   "action": "list",
-  "count": 39,
+  "count": 57,
   "entries": [
     {
       "key": "save-prefix",
@@ -123,6 +123,114 @@ expression: snapshot
     },
     {
       "key": "firewall.npm.policies.lpm_ai_confirmed_malware",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_remote_code_execution",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_remote_payload_execution",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_credential_exfiltration",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_data_exfiltration",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_install_hook_abuse",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_protestware",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_crypto_miner",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_typosquat",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_persistence",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_destructive_action",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_dependency_confusion",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_ai_malware_other",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_policy_blocks",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_policy_credential_to_publisher",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_policy_unreviewed_code",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_policy_acts_for_publisher",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_policy_sends_user_data",
+      "value": "block",
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "firewall.npm.policies.lpm_policy_review_rule",
       "value": "block",
       "source": "built-in default",
       "group": "Supply-chain security"

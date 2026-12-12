@@ -1589,14 +1589,28 @@ fn push_block_class_lines(
 ) {
     for package in &blocked.packages {
         match package.block_class.as_deref() {
-            Some("malware") => push_untrusted_detail(
-                lines,
-                "malware",
-                &format!(
-                    "{} is flagged as malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)",
-                    package.coordinate()
+            Some("malware") => match package
+                .policy_group
+                .as_deref()
+                .and_then(crate::npm_firewall_config::policy_block_description)
+            {
+                Some(policy_block) => push_untrusted_detail(
+                    lines,
+                    "policy",
+                    &format!(
+                        "{} is {policy_block}, not malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)",
+                        package.coordinate()
+                    ),
                 ),
-            ),
+                None => push_untrusted_detail(
+                    lines,
+                    "malware",
+                    &format!(
+                        "{} is flagged as malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)",
+                        package.coordinate()
+                    ),
+                ),
+            },
             Some("server_review") => push_untrusted_detail(
                 lines,
                 "held",
@@ -2285,6 +2299,54 @@ mod tests {
                 bypass_unavailable_reason: None,
             },
         ))
+    }
+
+    fn malicious_block_in(group: &str) -> lpm_common::NpmFirewallBlockedErrorContext {
+        lpm_common::NpmFirewallBlockedErrorContext::registry(
+            lpm_common::NpmFirewallBlockedPackage {
+                name: "hijacked".into(),
+                version: Some("1.0.0".into()),
+                verdict: "malicious".into(),
+                reason: "client policy maps lpm_ai_confirmed_malware to block".into(),
+                decision_id: Some("req:1".into()),
+                match_source: Some("package".into()),
+                policy_group: Some(group.into()),
+                summary: None,
+                report_url: None,
+                block_class: Some("malware".into()),
+                bypassable: false,
+            },
+        )
+    }
+
+    #[test]
+    fn block_detail_lines_call_a_policy_block_a_policy_block_and_not_malware() {
+        let plain = |group: &str| {
+            npm_firewall_block_detail_lines(&malicious_block_in(group), false)
+                .iter()
+                .map(|line| console::strip_ansi_codes(line).into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            plain("lpm_policy_credential_to_publisher"),
+            [
+                "  policy hijacked@1.0.0 is a policy block (Policy · Credential sent to publisher), not malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)"
+            ]
+        );
+        for malware_group in [
+            "lpm_ai_malware_typosquat",
+            "lpm_ai_confirmed_malware",
+            "lpm_policy_blocks",
+        ] {
+            assert_eq!(
+                plain(malware_group),
+                [
+                    "  malware hijacked@1.0.0 is flagged as malware; read its report first (`lpm firewall bypass add --help` explains `--allow-malware`)"
+                ],
+                "{malware_group}"
+            );
+        }
     }
 
     #[test]

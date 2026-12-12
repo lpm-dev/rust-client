@@ -818,7 +818,7 @@ async fn npm_firewall_batch_verdicts_sends_policy_profile_when_configured() {
 }
 
 #[test]
-fn npm_firewall_policy_profile_default_serializes_every_policy_group() {
+fn npm_firewall_policy_profile_default_sends_only_the_groups_that_predate_categories() {
     assert_eq!(
         serde_json::to_value(NpmFirewallPolicyProfile::default()).unwrap(),
         serde_json::json!({
@@ -831,6 +831,94 @@ fn npm_firewall_policy_profile_default_serializes_every_policy_group() {
             "criticalVulnerability": "warn",
         })
     );
+}
+
+#[tokio::test]
+async fn npm_firewall_batch_verdicts_sends_only_the_categories_the_profile_sets() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let client = RegistryClient::new().with_base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/api/registry/-/npm-firewall/verdicts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .append_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "requestId": "req-categories",
+                    "policyMode": "product_default",
+                    "summary": {
+                        "total": 1,
+                        "allow": 0,
+                        "warn": 1,
+                        "block": 0,
+                        "unknown": 0,
+                        "matched": 1
+                    },
+                    "decisions": [{
+                        "decisionId": "req-categories:1",
+                        "name": "lookalike",
+                        "version": "1.0.0",
+                        "action": "warn",
+                        "verdict": "malicious",
+                        "reason": "client policy maps lpm_ai_malware_typosquat to warn",
+                        "matchSource": "package",
+                        "matchedKey": "fw:npm:v1:lookalike@1.0.0",
+                        "policyMode": "product_default",
+                        "policy": {
+                            "key": "typosquat",
+                            "group": "lpm_ai_malware_typosquat",
+                            "intent": "malware",
+                            "defaultAction": "block"
+                        }
+                    }]
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = client
+        .npm_firewall_batch_verdicts_with_posture_and_policy(
+            &[NpmFirewallBatchPackage {
+                name: "lookalike".to_string(),
+                version: "1.0.0".to_string(),
+                integrity: None,
+                published_at: None,
+            }],
+            AuthPosture::AnonymousPreferred,
+            Some(NpmFirewallPolicyProfile {
+                lpm_policy_blocks: Some(NpmFirewallPolicyAction::Allow),
+                lpm_ai_malware_typosquat: Some(NpmFirewallPolicyAction::Warn),
+                ..NpmFirewallPolicyProfile::default()
+            }),
+        )
+        .await
+        .expect("firewall verdict request should succeed");
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body["policyProfile"]["policies"],
+        serde_json::json!({
+            "trustedPublicMaliciousAdvisories": "block",
+            "lpmAiConfirmedMalware": "block",
+            "lpmAiDependencyScriptPolicy": "block",
+            "lpmAiAgentControlSurface": "warn",
+            "lpmAiTelemetry": "warn",
+            "lpmAiSuspicious": "warn",
+            "criticalVulnerability": "warn",
+            "lpmPolicyBlocks": "allow",
+            "lpmAiMalwareTyposquat": "warn",
+        })
+    );
+    let policy = result.decisions[0]
+        .policy
+        .as_ref()
+        .expect("decision keeps its policy");
+    assert_eq!(policy.group, "lpm_ai_malware_typosquat");
 }
 
 #[tokio::test]

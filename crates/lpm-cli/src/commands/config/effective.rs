@@ -10,8 +10,10 @@ use crate::install_ui;
 use crate::npm_firewall_config::TelemetryPolicyOrigin;
 use crate::precedence::{PolicyTier, PurePolicyKnob};
 use crate::security_approval::{EffectiveAuthorizedPosture, PostureSourceKind};
+use lpm_registry::client::{NpmFirewallPolicyAction, NpmFirewallPolicyKey};
 
 const DEFAULT_SOURCE: &str = "built-in default";
+const INHERITED_SOURCE_PREFIX: &str = "inherited from ";
 const DEFAULT_USER_SOURCE: &str = "~/.lpm/config.toml";
 const PROJECT_TOML_SOURCE: &str = "lpm.toml";
 const PACKAGE_JSON_SOURCE: &str = "package.json > lpm";
@@ -26,7 +28,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 38;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 56;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -965,21 +967,13 @@ fn add_firewall_policy_entries(
             DEFAULT_SOURCE
         }
     };
-    for key in [
-        crate::npm_firewall_config::TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY,
-        crate::npm_firewall_config::LPM_AI_CONFIRMED_MALWARE_POLICY_KEY,
-        crate::npm_firewall_config::LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY,
-        crate::npm_firewall_config::LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY,
-        crate::npm_firewall_config::LPM_AI_TELEMETRY_POLICY_KEY,
-        crate::npm_firewall_config::CRITICAL_VULNERABILITY_POLICY_KEY,
-        crate::npm_firewall_config::LPM_AI_SUSPICIOUS_POLICY_KEY,
-    ] {
-        let Some(approved_action) = crate::npm_firewall_config::policy_action(&approved, key)
-        else {
-            continue;
-        };
+    // Each key's shown action and source, for the keys that follow it.
+    let mut shown: BTreeMap<NpmFirewallPolicyKey, (NpmFirewallPolicyAction, String)> =
+        BTreeMap::new();
+    for key in crate::npm_firewall_config::POLICY_DISPLAY_ORDER {
+        let approved_action = approved.effective_action(key);
         let config_source: Cow<'_, str> = match key {
-            crate::npm_firewall_config::LPM_AI_SUSPICIOUS_POLICY_KEY
+            NpmFirewallPolicyKey::LpmAiSuspicious
                 if policies.is_some_and(|policies| {
                     policies.contains_key(
                         crate::npm_firewall_config::LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY,
@@ -988,7 +982,7 @@ fn add_firewall_policy_entries(
             {
                 Cow::Borrowed(user_source)
             }
-            crate::npm_firewall_config::LPM_AI_TELEMETRY_POLICY_KEY => {
+            NpmFirewallPolicyKey::LpmAiTelemetry => {
                 match crate::npm_firewall_config::telemetry_policy_origin(policies) {
                     TelemetryPolicyOrigin::Config => Cow::Borrowed(user_source),
                     TelemetryPolicyOrigin::InheritedFromAiSuspicious => Cow::Owned(format!(
@@ -998,26 +992,35 @@ fn add_firewall_policy_entries(
                     TelemetryPolicyOrigin::Default => Cow::Borrowed(DEFAULT_SOURCE),
                 }
             }
-            _ => Cow::Borrowed(policy_source(key)),
+            _ => Cow::Borrowed(policy_source(key.as_str())),
         };
-        // Only a group the table names is a request; the rest run as they
+        // Only a key the table names is a request; the rest run as they
         // would without a table.
         let named = config_source.as_ref() != DEFAULT_SOURCE;
         let literal = requested
             .as_ref()
             .filter(|_| named)
-            .and_then(|requested| crate::npm_firewall_config::policy_action(requested, key));
+            .map(|requested| requested.effective_action(key));
         let sent = runtime_requested
             .as_ref()
-            .and_then(|requested| crate::npm_firewall_config::policy_action(requested, key));
-        let (value, source) = match literal {
+            .map(|requested| requested.effective_action(key));
+        // A category installs leave unset follows its parent's shown action.
+        let followed_parent = key.parent().filter(|_| {
+            literal.is_none()
+                && runtime_requested
+                    .as_ref()
+                    .unwrap_or(&tableless)
+                    .action(key)
+                    .is_none()
+        });
+        let (value, source) = match (literal, followed_parent) {
             // Telemetry following `lpm_ai_suspicious` holds at a stricter
             // approved action; installs send that, and the posture set it.
-            Some(action) if sent.is_some_and(|sent| sent != action) => (
+            (Some(action), _) if sent.is_some_and(|sent| sent != action) => (
                 sent.unwrap_or(action),
                 posture_source(posture.sources.firewall_policies).to_string(),
             ),
-            Some(action) => select_security_value(
+            (Some(action), _) => select_security_value(
                 action,
                 &config_source,
                 approved_action,
@@ -1031,10 +1034,27 @@ fn add_firewall_policy_entries(
                     )
                 },
             ),
+            (None, Some(parent)) => {
+                let (action, parent_source) = shown
+                    .get(&parent)
+                    .cloned()
+                    .expect("a key is shown after the key it follows");
+                let source = if parent_source == DEFAULT_SOURCE
+                    || parent_source.starts_with(INHERITED_SOURCE_PREFIX)
+                {
+                    parent_source
+                } else {
+                    format!(
+                        "{INHERITED_SOURCE_PREFIX}{} ({parent_source})",
+                        parent.as_str()
+                    )
+                };
+                (action, source)
+            }
             // Without a table installs run `tableless` as resolved: the
             // default, raised to any stricter approved action.
-            None => match crate::npm_firewall_config::policy_action(&tableless, key) {
-                Some(action) if action != approved_action => (action, DEFAULT_SOURCE.to_string()),
+            (None, None) => match tableless.effective_action(key) {
+                action if action != approved_action => (action, DEFAULT_SOURCE.to_string()),
                 _ => (
                     approved_action,
                     posture_source(posture.sources.firewall_policies).to_string(),
@@ -1042,11 +1062,12 @@ fn add_firewall_policy_entries(
             },
         };
         entries.push(EffectiveConfigEntry::new(
-            format!("firewall.npm.policies.{key}"),
+            format!("firewall.npm.policies.{}", key.as_str()),
             value.as_str(),
-            source,
+            source.clone(),
             GROUP_SECURITY,
         ));
+        shown.insert(key, (value, source));
     }
     Ok(())
 }

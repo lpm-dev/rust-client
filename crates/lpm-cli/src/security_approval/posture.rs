@@ -288,22 +288,23 @@ fn active_runtime_overrides(
     Ok(overrides)
 }
 
-/// The groups the table changes from what installs run without it, a
-/// group it leaves out never counting as config's doing, that also differ
-/// from the approved action.
+/// The keys the table changes from what installs run without it, a key it
+/// leaves out never counting as config's doing, that also differ from the
+/// approved action. A category the request leaves to its parent is the
+/// parent's doing, so only its parent is listed.
 fn changed_policy_entries(
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
     tableless: &lpm_registry::client::NpmFirewallPolicyProfile,
     approved: &lpm_registry::client::NpmFirewallPolicyProfile,
 ) -> String {
-    use crate::npm_firewall_config::policy_action;
     crate::npm_firewall_config::POLICY_KEYS
         .iter()
+        .filter(|key| requested.action(**key).is_some())
         .filter_map(|key| {
-            let action = policy_action(requested, key)?;
-            (Some(action) != policy_action(tableless, key)
-                && Some(action) != policy_action(approved, key))
-            .then(|| format!("{key}={}", action.as_str()))
+            let action = requested.effective_action(*key);
+            (action != tableless.effective_action(*key)
+                && action != approved.effective_action(*key))
+            .then(|| format!("{}={}", key.as_str(), action.as_str()))
         })
         .collect::<Vec<_>>()
         .join(",")
