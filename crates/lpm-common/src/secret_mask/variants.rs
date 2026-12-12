@@ -319,6 +319,19 @@ fn url_rfc3986_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
     out
 }
 
+/// Python `urllib.parse.quote(s)` default encoding (keeps `/` unescaped).
+fn url_python_quote_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
+    for &byte in value {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            out.push(byte);
+        } else {
+            push_hex_escape(&mut out, byte, lowercase);
+        }
+    }
+    out
+}
+
 fn url_form_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
     let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
@@ -365,9 +378,11 @@ fn json_escape(
     escape_slash: bool,
     escape_non_ascii: bool,
     escape_html: bool,
-) -> Zeroizing<Vec<u8>> {
+    escape_dotnet_extra: bool,
+    uppercase_hex: bool,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let text = std::str::from_utf8(value).ok()?;
     let mut out = Zeroizing::new(Vec::with_capacity(value.len() + 8));
-    let text = String::from_utf8_lossy(value);
     for ch in text.chars() {
         match ch {
             '"' => out.extend_from_slice(b"\\\""),
@@ -379,17 +394,39 @@ fn json_escape(
             '\u{c}' => out.extend_from_slice(b"\\f"),
             '/' if escape_slash => out.extend_from_slice(b"\\/"),
             '&' if escape_html => out.extend_from_slice(b"\\u0026"),
-            '<' if escape_html => out.extend_from_slice(b"\\u003c"),
-            '>' if escape_html => out.extend_from_slice(b"\\u003e"),
+            '<' if escape_html => out.extend_from_slice(if uppercase_hex {
+                b"\\u003C"
+            } else {
+                b"\\u003c"
+            }),
+            '>' if escape_html => out.extend_from_slice(if uppercase_hex {
+                b"\\u003E"
+            } else {
+                b"\\u003e"
+            }),
+            '+' if escape_dotnet_extra => out.extend_from_slice(if uppercase_hex {
+                b"\\u002B"
+            } else {
+                b"\\u002b"
+            }),
+            '\'' if escape_dotnet_extra => out.extend_from_slice(b"\\u0027"),
             '\u{2028}' if escape_html => out.extend_from_slice(b"\\u2028"),
             '\u{2029}' if escape_html => out.extend_from_slice(b"\\u2029"),
             c if (c as u32) < 0x20 => {
-                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+                if uppercase_hex {
+                    out.extend_from_slice(format!("\\u{:04X}", c as u32).as_bytes());
+                } else {
+                    out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+                }
             }
             c if escape_non_ascii && (c as u32) > 0x7e => {
                 let mut utf16 = [0u16; 2];
                 for unit in c.encode_utf16(&mut utf16) {
-                    out.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+                    if uppercase_hex {
+                        out.extend_from_slice(format!("\\u{unit:04X}").as_bytes());
+                    } else {
+                        out.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+                    }
                 }
             }
             c => {
@@ -398,7 +435,7 @@ fn json_escape(
             }
         }
     }
-    out
+    Some(out)
 }
 
 fn is_json_public_metadata_key(key: &str) -> bool {
@@ -541,15 +578,21 @@ fn extract_kv_line(trimmed: &[u8]) -> Option<(&[u8], &[u8])> {
     if let Some(eq) = line.iter().position(|&b| b == b'=') {
         let key = trim_ascii(&line[..eq]);
         let raw_val = trim_ascii(&line[eq + 1..]);
-        // Base64 / PEM final lines ending in `==` or alphanumeric `=` padding
+        // Base64 / PEM final lines ending in `==` or single `=` padding
+        // (total length a multiple of 4, mixed case or digits, no KV separators)
         // are secret payload lines, not `KEY=VALUE` assignments.
+        let has_upper = key.iter().any(u8::is_ascii_uppercase);
+        let has_lower = key.iter().any(u8::is_ascii_lowercase);
+        let has_digit = key.iter().any(u8::is_ascii_digit);
         let is_b64_padding = raw_val == b"="
             || (raw_val.is_empty()
-                && key.len() >= 12
                 && !key.contains(&b'_')
                 && !key.contains(&b'.')
                 && !key.contains(&b'-')
-                && (key.iter().any(u8::is_ascii_lowercase) || key.iter().any(u8::is_ascii_digit)));
+                && ((key.len() >= 12 && (has_lower || has_digit))
+                    || (key.len() >= 3
+                        && (key.len() + 1).is_multiple_of(4)
+                        && ((has_upper && (has_lower || has_digit)) || (has_lower && has_digit)))));
         if !is_b64_padding && is_kv_identifier(key) {
             let val = strip_optional_quotes(raw_val);
             return Some((key, val));
@@ -730,14 +773,21 @@ fn url_secret_query_values(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
 /// Returns `true` when `prefix` looks like a high-entropy secret token prefix
 /// rather than a common identifier, email, hostname, path, or JWT header.
 fn looks_high_entropy_prefix(prefix: &[u8]) -> bool {
+    looks_high_entropy_prefix_inner(prefix, false)
+}
+
+fn looks_high_entropy_prefix_inner(prefix: &[u8], allow_slash: bool) -> bool {
     if prefix.len() < MIN_PREFIX_SECRET_BYTES {
         return false;
     }
-    if prefix.starts_with(b"eyJ") {
+    if prefix.starts_with(b"eyJ") || prefix.starts_with(b"/") {
         return false;
     }
     if prefix.iter().any(|&b| {
-        matches!(b, b'@' | b'.' | b'/' | b':' | b'\\') || b.is_ascii_whitespace() || b < 0x20
+        matches!(b, b'@' | b'.' | b':' | b'\\')
+            || (!allow_slash && b == b'/')
+            || b.is_ascii_whitespace()
+            || b < 0x20
     }) {
         return false;
     }
@@ -756,7 +806,30 @@ fn looks_high_entropy_prefix(prefix: &[u8]) -> bool {
         has_digit |= b.is_ascii_digit();
     }
     let classes = usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit);
-    distinct >= 8 && classes >= 2
+    let min_classes = if allow_slash && prefix.contains(&b'/') {
+        3
+    } else {
+        2
+    };
+    distinct >= 8 && classes >= min_classes
+}
+
+fn is_path_like_slash_value(value: &[u8]) -> bool {
+    value.starts_with(b"/") || value.starts_with(b"./") || value.starts_with(b"../")
+}
+
+/// Snaps `end` forward past UTF-8 continuation bytes when `bytes` is valid
+/// UTF-8 so 256-byte segmentation never cuts a multi-byte character in half.
+fn snap_segment_end(bytes: &[u8], is_utf8: bool, mut end: usize) -> usize {
+    if is_utf8 {
+        while end < bytes.len() && (0x80..=0xbf).contains(&bytes[end]) {
+            end += 1;
+        }
+    }
+    if bytes.len().saturating_sub(end) < SEGMENT_BYTES / 2 {
+        end = bytes.len();
+    }
+    end
 }
 
 /// Computes `(trigger_bytes, full_extension_target)` pairs for truncated-value
@@ -789,11 +862,18 @@ fn prefix_triggers_for_value(value: &[u8]) -> Vec<PrefixTriggerEntry> {
             }
             return Vec::new();
         }
+        let has_slash = value.contains(&b'/');
+        let slash_token_ok = !has_slash
+            || (!is_path_like_slash_value(value)
+                && value.iter().any(u8::is_ascii_uppercase)
+                && value.iter().any(u8::is_ascii_lowercase)
+                && value.iter().any(u8::is_ascii_digit));
         if value.len() >= MIN_UNPREFIXED_TOKEN_LEN
+            && slash_token_ok
             && !value
                 .iter()
-                .any(|&b| matches!(b, b'@' | b'.' | b'/' | b':'))
-            && looks_high_entropy_prefix(&value[..MIN_PREFIX_SECRET_BYTES])
+                .any(|&b| matches!(b, b'@' | b'.' | b':' | b'\\'))
+            && looks_high_entropy_prefix_inner(&value[..MIN_PREFIX_SECRET_BYTES], has_slash)
         {
             return vec![(
                 Zeroizing::new(value[..MIN_PREFIX_SECRET_BYTES].to_vec()),
@@ -814,13 +894,11 @@ fn prefix_triggers_for_value(value: &[u8]) -> Vec<PrefixTriggerEntry> {
     if !eligible_long {
         return Vec::new();
     }
+    let is_utf8 = std::str::from_utf8(value).is_ok();
     let mut triggers = Vec::new();
     let mut start = 0;
     while start < value.len() {
-        let mut end = (start + SEGMENT_BYTES).min(value.len());
-        if value.len() - end < SEGMENT_BYTES / 2 {
-            end = value.len();
-        }
+        let end = snap_segment_end(value, is_utf8, (start + SEGMENT_BYTES).min(value.len()));
         let seg = &value[start..end];
         if seg.len() > MIN_PREFIX_SECRET_BYTES
             && looks_high_entropy_prefix(&seg[..MIN_PREFIX_SECRET_BYTES])
@@ -898,12 +976,14 @@ impl BuilderCtx<'_> {
             return;
         }
         if pattern.len() > MAX_PATTERN_BYTES {
+            let is_utf8 = std::str::from_utf8(pattern.as_slice()).is_ok();
             let mut start = 0;
             while start < pattern.len() {
-                let mut end = (start + SEGMENT_BYTES).min(pattern.len());
-                if pattern.len() - end < SEGMENT_BYTES / 2 {
-                    end = pattern.len();
-                }
+                let end = snap_segment_end(
+                    pattern.as_slice(),
+                    is_utf8,
+                    (start + SEGMENT_BYTES).min(pattern.len()),
+                );
                 self.push_direct(
                     key,
                     false,
@@ -1006,44 +1086,63 @@ impl BuilderCtx<'_> {
         }
     }
 
+    fn push_json_variants(
+        &mut self,
+        key: u32,
+        value: &[u8],
+        word_boundary: bool,
+        include_non_ascii: bool,
+    ) {
+        let Some(std_json) = json_escape(value, false, false, false, false, false) else {
+            return;
+        };
+        self.push_direct(key, word_boundary, std_json, None);
+        if let Some(v) = json_escape(value, true, false, false, false, false) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if include_non_ascii {
+            if let Some(v) = json_escape(value, false, true, false, false, false) {
+                self.push_direct(key, word_boundary, v, None);
+            }
+            if let Some(v) = json_escape(value, true, true, false, false, false) {
+                self.push_direct(key, word_boundary, v, None);
+            }
+            if let Some(v) = json_escape(value, false, true, false, false, true) {
+                self.push_direct(key, word_boundary, v, None);
+            }
+            if let Some(v) = json_escape(value, false, true, true, true, true) {
+                self.push_direct(key, word_boundary, v, None);
+            }
+        }
+        if let Some(v) = json_escape(value, false, false, true, false, false) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = json_escape(value, false, false, true, true, true) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+    }
+
     fn push_full_variants(&mut self, key: u32, value: &[u8], word_boundary: bool) {
         self.push_direct(key, word_boundary, Zeroizing::new(value.to_vec()), None);
         self.push_direct(key, word_boundary, url_component_encode(value, false), None);
         self.push_direct(key, word_boundary, url_component_encode(value, true), None);
         self.push_direct(key, word_boundary, url_rfc3986_encode(value, false), None);
         self.push_direct(key, word_boundary, url_rfc3986_encode(value, true), None);
+        self.push_direct(
+            key,
+            word_boundary,
+            url_python_quote_encode(value, false),
+            None,
+        );
+        self.push_direct(
+            key,
+            word_boundary,
+            url_python_quote_encode(value, true),
+            None,
+        );
         self.push_direct(key, word_boundary, url_form_encode(value, false), None);
         self.push_direct(key, word_boundary, url_form_encode(value, true), None);
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, false, false, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, true, false, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, false, true, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, true, true, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, false, false, true),
-            None,
-        );
+        self.push_json_variants(key, value, word_boundary, true);
         if value.len() >= MIN_BASE64_VALUE_BYTES {
             for url in [false, true] {
                 for align in 0..3 {
@@ -1056,24 +1155,7 @@ impl BuilderCtx<'_> {
 
     fn push_exact_and_json(&mut self, key: u32, value: &[u8], word_boundary: bool) {
         self.push_direct(key, word_boundary, Zeroizing::new(value.to_vec()), None);
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, false, false, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, true, false, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            json_escape(value, false, false, true),
-            None,
-        );
+        self.push_json_variants(key, value, word_boundary, false);
     }
 
     fn index_raw_value(&mut self, key: u32, value: &[u8], force_secret: bool) {
@@ -1122,6 +1204,18 @@ impl BuilderCtx<'_> {
                     key,
                     needs_word_boundary(effective),
                     Zeroizing::new(effective.to_vec()),
+                    None,
+                );
+            }
+            let cleaned = trim_ascii(strip_optional_quotes(trim_ascii(effective)));
+            if cleaned != effective
+                && cleaned.len() >= MIN_PATTERN_BYTES
+                && (force_secret || !is_setting_shaped_bytes(cleaned))
+            {
+                self.push_direct(
+                    key,
+                    needs_word_boundary(cleaned),
+                    Zeroizing::new(cleaned.to_vec()),
                     None,
                 );
             }
@@ -1265,6 +1359,15 @@ impl BuilderCtx<'_> {
             }
             for (trigger, full) in prefix_triggers_for_value(effective) {
                 self.push_prefix_trigger(key, trigger, full);
+            }
+            if depth < 2 {
+                let cleaned = trim_ascii(strip_optional_quotes(trim_ascii(effective)));
+                if cleaned != effective
+                    && cleaned.len() >= MIN_PATTERN_BYTES
+                    && (force_secret || !is_setting_shaped_bytes(cleaned))
+                {
+                    self.index_value(key, cleaned, force_secret, depth + 1);
+                }
             }
         } else {
             if lines.len() > MAX_LINES_PER_SECRET {

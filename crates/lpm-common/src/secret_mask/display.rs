@@ -222,7 +222,12 @@ fn format_url_hidden_display(value: &str) -> Option<String> {
         }
         let path = parsed.path();
         if !path.is_empty() && path != "/" {
-            out.push_str(path);
+            let seg = &path[1..];
+            if is_safe_db_name_segment(seg) {
+                out.push_str(path);
+            } else {
+                out.push_str("/[hidden]");
+            }
         }
         if let Some(query) = parsed.query() {
             let mut kept_any = false;
@@ -269,17 +274,35 @@ fn format_url_hidden_display(value: &str) -> Option<String> {
     Some(out)
 }
 
+fn is_safe_db_name_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && !seg.contains('/')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && known_key_prefix(seg).is_none()
+        && !username_looks_like_secret(seg)
+}
+
 pub(crate) fn username_looks_like_secret(user: &str) -> bool {
     if known_key_prefix(user).is_some() {
         return true;
     }
-    // High-entropy token-like usernames (e.g. API keys placed in the user slot)
-    // are hidden rather than echoed.
+    // High-entropy token-like usernames (e.g. API keys or 24+ char hex tokens
+    // placed in the user slot) are hidden rather than echoed.
     if user.len() >= 16 && !user.contains('.') && !user.contains('@') {
         let has_upper = user.bytes().any(|b| b.is_ascii_uppercase());
         let has_lower = user.bytes().any(|b| b.is_ascii_lowercase());
         let has_digit = user.bytes().any(|b| b.is_ascii_digit());
         if has_upper && has_lower && has_digit {
+            return true;
+        }
+        if user.len() >= 24
+            && has_digit
+            && (has_lower || has_upper)
+            && user.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return true;
         }
     }

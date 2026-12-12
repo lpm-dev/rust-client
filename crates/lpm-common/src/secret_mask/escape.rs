@@ -58,7 +58,7 @@ pub(crate) enum ByteClass {
 }
 
 #[inline]
-fn c1_start(byte: u8) -> Option<ParserMode> {
+const fn c1_start(byte: u8) -> Option<ParserMode> {
     match byte {
         0x9b => Some(ParserMode::Csi),
         0x9d => Some(ParserMode::StringControl(true)),
@@ -135,6 +135,18 @@ impl EscapeState {
     }
 
     #[inline]
+    pub(crate) const fn has_pending_c2(&self) -> bool {
+        self.pending_c2
+    }
+
+    #[inline]
+    pub(crate) const fn resolves_pending_c2_to_c1(&self, byte: u8) -> bool {
+        self.pending_c2
+            && (c1_start(byte).is_some()
+                || (byte == 0x9c && matches!(self.mode, ParserMode::StringControl(_))))
+    }
+
+    #[inline]
     pub(crate) const fn is_clean_byte_boundary(&self) -> bool {
         !self.pending_c2 && self.utf8_need == 0
     }
@@ -190,7 +202,7 @@ impl EscapeState {
     }
 
     #[inline]
-    const fn fresh(&self) -> Self {
+    pub(crate) const fn fresh(&self) -> Self {
         Self::reading(self.utf8_c1, self.raw_c1)
     }
 
@@ -662,6 +674,18 @@ impl EscapeView {
     #[inline]
     pub(crate) const fn prefix_len(&self) -> usize {
         self.prefix_len
+    }
+
+    /// Returns the raw start offset of the trailing open escape segment if one
+    /// reaches the end of `raw`.
+    #[inline]
+    pub(crate) fn last_open_seg_start(&self) -> Option<usize> {
+        let last_flags = *self.seg_flags.last()?;
+        if (last_flags & SEG_OPEN_AT_EOF) != 0 {
+            Some(self.segs.last()?.0 as usize)
+        } else {
+            None
+        }
     }
 
     /// Maps an index in `self.text` back to its byte offset in `raw` (returning

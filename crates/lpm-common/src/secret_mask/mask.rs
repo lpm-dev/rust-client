@@ -42,6 +42,8 @@ const FEED_CHUNK_BYTES: usize = 16 * 1024;
 
 const MAX_RETAINED_BUF_CAP: usize = 24 * 1024;
 const TARGET_RETAINED_BUF_CAP: usize = 16 * 1024 + 64;
+const MAX_RETAINED_SCRATCH_CAP: usize = 256;
+const TARGET_RETAINED_SCRATCH_CAP: usize = 64;
 
 /// Sentinel commit key emitted as generic `[hidden]` (used when an escape hold
 /// cap forces masking an unresolved partial prefix).
@@ -278,6 +280,8 @@ impl PatternSet {
                         || (pat.starts_with(stem)
                             && (pat[stem.len()..].starts_with(b"%3A%2F%2F")
                                 || pat[stem.len()..].starts_with(b"%3a%2f%2f")
+                                || pat[stem.len()..].starts_with(b"%3A//")
+                                || pat[stem.len()..].starts_with(b"%3a//")
                                 || pat[stem.len()..].starts_with(b":\\/\\/")))
                 })
             });
@@ -794,11 +798,10 @@ struct EscapeSlot {
     view: EscapeView,
     carried_state: Option<EscapeState>,
     left: LeftTail,
-    /// Up to 3 visible text bytes retained when a `< 4`-byte partial match is
-    /// followed by a `> max_escape_raw_hold` escape payload, so completion
-    /// after the escape closes still masks without buffering unbounded payloads.
-    carried_prefix: [u8; 3],
-    carried_prefix_len: u8,
+    /// Visible text prefix bytes retained when a partial match precedes a
+    /// `> max_escape_raw_hold` escape payload, so completion after the escape
+    /// closes still masks without buffering unbounded payloads.
+    carried_prefix: Vec<u8>,
     utf8_c1: bool,
     raw_c1: bool,
     live: bool,
@@ -811,8 +814,7 @@ impl EscapeSlot {
             view: EscapeView::default(),
             carried_state: None,
             left: LeftTail::default(),
-            carried_prefix: [0; 3],
-            carried_prefix_len: 0,
+            carried_prefix: Vec::new(),
             utf8_c1,
             raw_c1,
             live: false,
@@ -827,17 +829,39 @@ impl EscapeSlot {
     }
 
     #[inline]
-    fn set_carried_prefix(&mut self, prefix: &[u8]) {
-        let n = prefix.len().min(3);
-        self.carried_prefix[..n].copy_from_slice(&prefix[..n]);
-        self.carried_prefix_len = n as u8;
+    fn set_carried_prefix(&mut self, prefix: &[u8], max_len: usize) {
+        let cap = max_len.max(1);
+        let tail = if prefix.len() > cap {
+            &prefix[prefix.len() - cap..]
+        } else {
+            prefix
+        };
+        self.carried_prefix.zeroize();
+        self.carried_prefix.clear();
+        self.carried_prefix.extend_from_slice(tail);
     }
 
     #[inline]
     fn clear_carried_prefix(&mut self) {
-        if self.carried_prefix_len > 0 {
+        if !self.carried_prefix.is_empty() {
             self.carried_prefix.zeroize();
-            self.carried_prefix_len = 0;
+            self.carried_prefix.clear();
+        }
+        if self.carried_prefix.capacity() > TARGET_RETAINED_SCRATCH_CAP {
+            self.carried_prefix.shrink_to(0);
+        }
+    }
+
+    #[inline]
+    fn shrink_scratch_if_oversized(&mut self) {
+        if self.commits.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            self.commits.clear();
+            self.commits.shrink_to(TARGET_RETAINED_SCRATCH_CAP);
+        }
+        if self.carried_prefix.is_empty()
+            && self.carried_prefix.capacity() > TARGET_RETAINED_SCRATCH_CAP
+        {
+            self.carried_prefix.shrink_to(0);
         }
     }
 }
@@ -852,12 +876,12 @@ struct PlannedRegion {
     diverged: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct EmittedDivAnchor {
     pos: usize,
     states: [EscapeState; 3],
     lefts: [LeftTail; 3],
-    prefixes: [([u8; 3], u8); 3],
+    prefixes: [Vec<u8>; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -874,7 +898,9 @@ struct SlotHold {
 struct SegmentScan {
     synced_1_with_0: bool,
     synced_2_with_1: bool,
-    any_slot_mid_escape_at_end: bool,
+    any_slot_in_escape_header_at_end: bool,
+    any_slot_in_string_control_at_end: bool,
+    min_trailing_header_start: usize,
     slot_holds: [Option<SlotHold>; 3],
 }
 
@@ -916,9 +942,9 @@ impl Drop for MaskerState {
             for left in &mut anchor.lefts {
                 left.clear();
             }
-            for (pfx, len) in &mut anchor.prefixes {
+            for pfx in &mut anchor.prefixes {
                 pfx.zeroize();
-                *len = 0;
+                pfx.clear();
             }
         }
         for slot in &mut self.slots {
@@ -1008,9 +1034,14 @@ impl Masker {
 
     #[cfg(test)]
     pub(crate) fn retained_capacity(&self) -> usize {
-        let mut total = self.state.buf.capacity();
+        let mut total = self.state.buf.capacity()
+            + self.state.raw_commits.capacity() * std::mem::size_of::<Commit>()
+            + self.state.all_commits.capacity() * std::mem::size_of::<Commit>()
+            + self.state.regions.capacity() * std::mem::size_of::<PlannedRegion>();
         for slot in &self.state.slots {
-            total += slot.view.retained_capacity();
+            total += slot.view.retained_capacity()
+                + slot.commits.capacity() * std::mem::size_of::<Commit>()
+                + slot.carried_prefix.capacity();
         }
         total
     }
@@ -1089,6 +1120,24 @@ impl Masker {
             slot.clear_carried_prefix();
             slot.view.text.zeroize();
             slot.view.shrink_if_oversized();
+            slot.commits.clear();
+            slot.shrink_scratch_if_oversized();
+        }
+        self.state.raw_commits.clear();
+        if self.state.raw_commits.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            self.state
+                .raw_commits
+                .shrink_to(TARGET_RETAINED_SCRATCH_CAP);
+        }
+        self.state.all_commits.clear();
+        if self.state.all_commits.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            self.state
+                .all_commits
+                .shrink_to(TARGET_RETAINED_SCRATCH_CAP);
+        }
+        self.state.regions.clear();
+        if self.state.regions.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            self.state.regions.shrink_to(TARGET_RETAINED_SCRATCH_CAP);
         }
     }
 
@@ -1115,13 +1164,22 @@ impl Masker {
             };
         let max_escape_raw_hold = ps.max_len + MAX_ESCAPE_HOLD_BYTES;
 
+        let raw_split_utf8 = st
+            .raw_commits
+            .iter()
+            .any(|c| c.end < len && (0x80..=0xbf).contains(&st.buf[c.end]))
+            || (release == Some(Release::Masked)
+                && raw_outcome.mask_hold < len
+                && st.buf[raw_outcome.mask_hold..]
+                    .iter()
+                    .any(|&b| (0x80..=0xbf).contains(&b)));
         let any_escape_activity = has_esc(&st.buf)
             || has_utf8_c1(&st.buf)
             || has_raw_c1(&st.buf)
-            || st
-                .slots
-                .iter()
-                .any(|s| s.carried_state.is_some() || s.carried_prefix_len > 0)
+            || raw_split_utf8
+            || st.slots.iter().any(|s| {
+                s.carried_state.is_some() || !s.carried_prefix.is_empty() || s.left != st.left
+            })
             || st.out_states.iter().any(|s| !s.is_ground())
             || st.emitted_div_anchor.is_some();
 
@@ -1135,8 +1193,11 @@ impl Masker {
             len
         };
         let mut max_slot_partial_raw_end = 0usize;
-        let mut any_slot_mid_escape_at_end = false;
-        let mut next_carried_prefixes: [Option<([u8; 3], u8)>; 3] = [None; 3];
+        let mut any_slot_in_escape_header_at_end = false;
+        let mut any_slot_in_string_control_at_end = false;
+        let mut min_trailing_header_start = len;
+        let mut final_slot_holds: [Option<SlotHold>; 3] = [None; 3];
+        let mut carry_from_text: [Option<usize>; 3] = [None; 3];
 
         let mut final_seg_start = 0usize;
         let mut final_seg_states = [
@@ -1167,8 +1228,13 @@ impl Masker {
             }
         } else {
             let (mut seg_start, mut seg_states, mut seg_lefts, mut seg_prefixes) =
-                if let Some(anchor) = st.emitted_div_anchor {
-                    (anchor.pos, anchor.states, anchor.lefts, anchor.prefixes)
+                if let Some(anchor) = &st.emitted_div_anchor {
+                    (
+                        anchor.pos,
+                        anchor.states,
+                        anchor.lefts,
+                        anchor.prefixes.clone(),
+                    )
                 } else {
                     (
                         0,
@@ -1179,15 +1245,16 @@ impl Masker {
                         ],
                         [st.slots[0].left, st.slots[1].left, st.slots[2].left],
                         [
-                            (st.slots[0].carried_prefix, st.slots[0].carried_prefix_len),
-                            (st.slots[1].carried_prefix, st.slots[1].carried_prefix_len),
-                            (st.slots[2].carried_prefix, st.slots[2].carried_prefix_len),
+                            st.slots[0].carried_prefix.clone(),
+                            st.slots[1].carried_prefix.clone(),
+                            st.slots[2].carried_prefix.clone(),
                         ],
                     )
                 };
 
             let mut restarts = 0usize;
             let mut probe_window = 0usize;
+            let mut last_advance = 0usize;
             loop {
                 let scan_end = if restarts < 2 && probe_window == 0 {
                     len
@@ -1205,10 +1272,9 @@ impl Masker {
                             .min(len)
                     } else if let Some(next_end) = next_raw_end {
                         next_end.min(len)
-                    } else if restarts >= 4 {
-                        seg_start.saturating_add(512).min(len)
                     } else {
-                        len
+                        let adaptive = last_advance.saturating_mul(2).clamp(64, 512);
+                        seg_start.saturating_add(adaptive).min(len)
                     }
                 };
                 let is_full_suffix = scan_end == len;
@@ -1218,9 +1284,10 @@ impl Masker {
                     &st.buf,
                     seg_start,
                     scan_end,
+                    st.left,
                     seg_states,
                     seg_lefts,
-                    seg_prefixes,
+                    &seg_prefixes,
                     flush && is_full_suffix,
                     &mut st.slots,
                 );
@@ -1300,10 +1367,14 @@ impl Masker {
                         final_seg_lefts = seg_lefts;
                         final_synced_1_with_0 = scan.synced_1_with_0;
                         final_synced_2_with_1 = scan.synced_2_with_1;
-                        any_slot_mid_escape_at_end = scan.any_slot_mid_escape_at_end;
+                        any_slot_in_escape_header_at_end = scan.any_slot_in_escape_header_at_end;
+                        any_slot_in_string_control_at_end = scan.any_slot_in_string_control_at_end;
+                        min_trailing_header_start = scan.min_trailing_header_start;
+                        final_slot_holds = scan.slot_holds;
                         apply_final_slot_holds(
-                            &st.slots,
                             &scan.slot_holds,
+                            scan.synced_1_with_0,
+                            scan.synced_2_with_1,
                             len,
                             max_escape_raw_hold,
                             &mut emit_hold,
@@ -1311,7 +1382,7 @@ impl Masker {
                             &mut mask_hold_4plus,
                             &mut max_text_partial,
                             &mut max_slot_partial_raw_end,
-                            &mut next_carried_prefixes,
+                            &mut carry_from_text,
                         );
                         break;
                     }
@@ -1343,8 +1414,9 @@ impl Masker {
                             false
                         } else {
                             let raw_holds = raw_outcome.emit_hold < region.commit.end;
-                            let trailing_esc_holds =
-                                region.commit.end == len && len > 0 && st.buf[len - 1] == 0x1b;
+                            let trailing_esc_holds = region.commit.end == scan_end
+                                && scan_end > 0
+                                && matches!(st.buf[scan_end - 1], 0x1b | 0xc2);
                             let slot_holds_region = (0..3).any(|m| {
                                 let src = effective_slot_idx(
                                     m,
@@ -1359,6 +1431,17 @@ impl Masker {
                                 }
                                 if hold.emit_hold < region.commit.start
                                     || (!diverged_mask[m] && hold.emit_hold < region.commit.end)
+                                {
+                                    return true;
+                                }
+                                // When `region` ended inside an escape header
+                                // (such as `ESC` or a C0 byte inside CSI/ESC)
+                                // and this reading still has an active partial
+                                // starting before `region.commit.end`, hold
+                                // `region` so a longer match continuing past
+                                // the escape header is not truncated.
+                                if hold.emit_hold < region.commit.end
+                                    && region.raw_end_states[m].is_in_escape_header()
                                 {
                                     return true;
                                 }
@@ -1392,7 +1475,7 @@ impl Masker {
                         if causal_partial_holds_region {
                             if !is_full_suffix {
                                 probe_window = if probe_window == 0 {
-                                    (scan_end - seg_start).saturating_mul(2).max(512)
+                                    (scan_end - seg_start).saturating_mul(2).max(128)
                                 } else {
                                     probe_window.saturating_mul(2)
                                 };
@@ -1405,10 +1488,16 @@ impl Masker {
                             final_seg_lefts = seg_lefts;
                             final_synced_1_with_0 = scan.synced_1_with_0;
                             final_synced_2_with_1 = scan.synced_2_with_1;
-                            any_slot_mid_escape_at_end = scan.any_slot_mid_escape_at_end;
+                            any_slot_in_escape_header_at_end =
+                                scan.any_slot_in_escape_header_at_end;
+                            any_slot_in_string_control_at_end =
+                                scan.any_slot_in_string_control_at_end;
+                            min_trailing_header_start = scan.min_trailing_header_start;
+                            final_slot_holds = scan.slot_holds;
                             apply_final_slot_holds(
-                                &st.slots,
                                 &scan.slot_holds,
+                                scan.synced_1_with_0,
+                                scan.synced_2_with_1,
                                 len,
                                 max_escape_raw_hold,
                                 &mut emit_hold,
@@ -1416,7 +1505,7 @@ impl Masker {
                                 &mut mask_hold_4plus,
                                 &mut max_text_partial,
                                 &mut max_slot_partial_raw_end,
-                                &mut next_carried_prefixes,
+                                &mut carry_from_text,
                             );
                             break;
                         }
@@ -1428,7 +1517,7 @@ impl Masker {
 
                         let next_start = region.commit.end;
                         let mut next_lefts = [LeftTail::default(); 3];
-                        let mut next_prefixes = [([0u8; 3], 0u8); 3];
+                        let mut next_prefixes: [Vec<u8>; 3] = Default::default();
                         for m in 0..3 {
                             if region.out_end_states[m].is_mode_ground()
                                 && !region.raw_end_states[m].is_mode_ground()
@@ -1459,14 +1548,18 @@ impl Masker {
                                 );
                                 next_lefts[m] = left_at_start;
                                 if !saw_raw_text {
-                                    next_prefixes[m] = seg_prefixes[m];
+                                    next_prefixes[m] = std::mem::take(&mut seg_prefixes[m]);
                                 }
                             }
                         }
 
+                        last_advance = next_start.saturating_sub(seg_start);
                         seg_start = next_start;
                         seg_states = region.out_end_states;
                         seg_lefts = next_lefts;
+                        for pfx in &mut seg_prefixes {
+                            pfx.zeroize();
+                        }
                         seg_prefixes = next_prefixes;
                         restarts += 1;
                         probe_window = 0;
@@ -1485,11 +1578,20 @@ impl Masker {
                             final_synced_2_with_1 = seg_states[2].same_mode_as(&seg_states[1])
                                 && seg_lefts[2] == seg_lefts[1]
                                 && seg_prefixes[2] == seg_prefixes[1];
-                            any_slot_mid_escape_at_end = seg_states.iter().any(|s| !s.is_ground());
+                            any_slot_in_escape_header_at_end = seg_states
+                                .iter()
+                                .any(|s| s.is_in_escape_header() || s.has_pending_c2());
+                            any_slot_in_string_control_at_end =
+                                seg_states.iter().any(|s| s.is_in_string_control());
+                            min_trailing_header_start = len;
+                            final_slot_holds = [None; 3];
                             break;
                         }
                     }
                 }
+            }
+            for pfx in &mut seg_prefixes {
+                pfx.zeroize();
             }
         }
 
@@ -1502,14 +1604,16 @@ impl Masker {
             mask_hold = len;
             mask_hold_4plus = len;
         }
-        // Never split right after a trailing `ESC` byte: holding that single
-        // byte until the next byte arrives keeps `ESC`-prefixed matches and
-        // escape boundaries identical across chunkings and prevents emitting a
-        // stray `ESC` immediately before `[hidden]`.
-        if !flush && st.buf.last() == Some(&0x1b) {
+        // Never split right after a trailing `ESC` or `0xc2` byte: holding that
+        // single byte until the next byte arrives keeps `ESC`/`0xc2`-prefixed
+        // matches and escape boundaries identical across chunkings.
+        if !flush && matches!(st.buf.last(), Some(0x1b | 0xc2)) {
             emit_hold = emit_hold.min(len - 1);
         }
-        if !flush && emit_hold < len && emit_hold > final_seg_start && st.buf[emit_hold - 1] == 0x1b
+        if !flush
+            && emit_hold < len
+            && emit_hold > final_seg_start
+            && matches!(st.buf[emit_hold - 1], 0x1b | 0xc2)
         {
             emit_hold -= 1;
             context_hold = context_hold.min(emit_hold);
@@ -1576,23 +1680,48 @@ impl Masker {
         let emit_boundary = emit_boundary.max(st.emitted).min(len);
         let mask_boundary = mask_boundary.max(emit_boundary).min(len);
 
-        // When a masked release fires purely because an escape reading held a
-        // partial before a trailing escape/string-control, stop masking right
-        // after the partial's visible text so incomplete CSI sequences are not
-        // sliced on idle release and ordinary text after an unterminated
-        // string control is not erased at EOF.
+        // On non-EOF masked release, avoid slicing an incomplete UTF-8
+        // character or trailing escape header, and keep an open string-control
+        // payload unmasked past the partial's visible text so idle release
+        // makes progress without losing pre-escape partial context.
         let mut end = if flush { len } else { emit_boundary };
         let mut tail_mask_limit = end;
-        if release == Some(Release::Masked)
-            && !raw_has_partial
-            && mask_boundary < len
-            && max_slot_partial_raw_end >= mask_boundary
-            && max_slot_partial_raw_end < len
-        {
-            if !eof && any_slot_mid_escape_at_end {
-                end = max_slot_partial_raw_end.max(st.emitted);
+        if release == Some(Release::Masked) {
+            if !eof {
+                let utf8_safe = utf8_complete_prefix_len(&st.buf).max(st.emitted);
+                end = end.min(utf8_safe);
                 tail_mask_limit = end;
-            } else if eof {
+            }
+            if !eof
+                && any_slot_in_escape_header_at_end
+                && len.saturating_sub(min_trailing_header_start) <= MAX_ESCAPE_HOLD_BYTES
+            {
+                let header_cut = if max_slot_partial_raw_end > 0 {
+                    max_slot_partial_raw_end.min(min_trailing_header_start)
+                } else {
+                    min_trailing_header_start
+                }
+                .max(st.emitted)
+                .min(end);
+                let raw_started_before_header =
+                    raw_has_partial && raw_outcome.mask_hold < min_trailing_header_start;
+                if !raw_started_before_header {
+                    end = header_cut;
+                    tail_mask_limit = end;
+                }
+            } else if any_slot_in_string_control_at_end
+                && !any_slot_in_escape_header_at_end
+                && max_slot_partial_raw_end > 0
+                && max_slot_partial_raw_end < end
+                && raw_text_partial < MIN_PATTERN_BYTES
+            {
+                tail_mask_limit = max_slot_partial_raw_end.max(st.emitted).min(end);
+            } else if eof
+                && !raw_has_partial
+                && mask_boundary < len
+                && max_slot_partial_raw_end >= mask_boundary
+                && max_slot_partial_raw_end < len
+            {
                 tail_mask_limit = max_slot_partial_raw_end;
             }
         }
@@ -1605,7 +1734,7 @@ impl Masker {
 
         let mut pos = st.emitted;
         let mut tail_masked = false;
-        let mut latest_div_anchor = st.emitted_div_anchor;
+        let mut latest_div_anchor = st.emitted_div_anchor.take();
         // When no bytes in `st.buf` have been masked yet and the causal scan
         // stayed in segment 0, every emitted plain byte matches the segment's
         // `EscapeView`, avoiding redundant 3-reading byte stepping on ANSI/UTF-8
@@ -1625,10 +1754,12 @@ impl Masker {
             if region.start > pos {
                 emit_plain(
                     &st.buf,
+                    ps.max_len,
                     final_seg_start,
                     final_seg_states,
                     final_seg_lefts,
                     &st.slots,
+                    &final_slot_holds,
                     final_synced_1_with_0,
                     final_synced_2_with_1,
                     st.emitted,
@@ -1692,7 +1823,9 @@ impl Masker {
             reemit_validated_sgr(&st.buf, st.out_states[0], from, region.end, out);
             step_out_states(&mut st.out_states, &out[sgr_before..], any_escape_activity);
 
-            if any_escape_activity && planned.diverged {
+            let actual_diverged = planned.diverged
+                || (0..3).any(|m| !st.out_states[m].same_mode_as(&planned.raw_end_states[m]));
+            if any_escape_activity && actual_diverged {
                 let mut anchor_lefts = [LeftTail::default(); 3];
                 for (m, left) in anchor_lefts.iter_mut().enumerate() {
                     if st.out_states[m].is_mode_ground()
@@ -1724,7 +1857,7 @@ impl Masker {
                     pos: region.end,
                     states: st.out_states,
                     lefts: anchor_lefts,
-                    prefixes: [([0; 3], 0); 3],
+                    prefixes: Default::default(),
                 });
             }
 
@@ -1736,10 +1869,12 @@ impl Masker {
         if pos < end {
             emit_plain(
                 &st.buf,
+                ps.max_len,
                 final_seg_start,
                 final_seg_states,
                 final_seg_lefts,
                 &st.slots,
+                &final_slot_holds,
                 final_synced_1_with_0,
                 final_synced_2_with_1,
                 st.emitted,
@@ -1812,6 +1947,7 @@ impl Masker {
         if cut > 0 {
             trim_buffer(
                 st,
+                ps.max_len,
                 cut,
                 any_escape_activity,
                 final_seg_start,
@@ -1819,8 +1955,23 @@ impl Masker {
                 final_seg_lefts,
                 final_synced_1_with_0,
                 final_synced_2_with_1,
-                &next_carried_prefixes,
+                &carry_from_text,
             );
+        }
+        if st.raw_commits.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            st.raw_commits.clear();
+            st.raw_commits.shrink_to(TARGET_RETAINED_SCRATCH_CAP);
+        }
+        if st.all_commits.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            st.all_commits.clear();
+            st.all_commits.shrink_to(TARGET_RETAINED_SCRATCH_CAP);
+        }
+        if st.regions.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            st.regions.clear();
+            st.regions.shrink_to(TARGET_RETAINED_SCRATCH_CAP);
+        }
+        for slot in &mut st.slots {
+            slot.shrink_scratch_if_oversized();
         }
     }
 }
@@ -1831,9 +1982,10 @@ fn scan_segment(
     buf: &[u8],
     seg_start: usize,
     scan_end: usize,
+    raw_left: LeftTail,
     seg_states: [EscapeState; 3],
     seg_lefts: [LeftTail; 3],
-    seg_prefixes: [([u8; 3], u8); 3],
+    seg_prefixes: &[Vec<u8>; 3],
     flush: bool,
     slots: &mut [EscapeSlot; 3],
 ) -> SegmentScan {
@@ -1851,7 +2003,9 @@ fn scan_segment(
         && seg_prefixes[2] == seg_prefixes[1]
         && !needs_reading[2];
 
-    let mut any_slot_mid_escape_at_end = false;
+    let mut any_slot_in_escape_header_at_end = false;
+    let mut any_slot_in_string_control_at_end = false;
+    let mut min_trailing_header_start = scan_end;
     let mut slot_holds: [Option<SlotHold>; 3] = [None; 3];
 
     for (idx, slot) in slots.iter_mut().enumerate() {
@@ -1874,34 +2028,55 @@ fn scan_segment(
                     || seg_prefixes[2] != seg_prefixes[1]
             }
         };
-        let prefix_len = usize::from(seg_prefixes[idx].1);
+        let left_differs_from_raw = seg_start == 0 && seg_lefts[idx] != raw_left;
+        let prefix_len = seg_prefixes[idx].len();
         let should_run = match idx {
-            0 => needs_reading[0] || !initial.is_ground() || prefix_len > 0 || seg_start > 0,
+            0 => {
+                needs_reading[0]
+                    || !initial.is_ground()
+                    || prefix_len > 0
+                    || seg_start > 0
+                    || left_differs_from_raw
+            }
             1 => {
                 needs_reading[1]
                     || !initial.is_ground()
                     || prefix_len > 0
-                    || (mode_differs && (esc_present || seg_start > 0))
+                    || (mode_differs && (esc_present || seg_start > 0 || left_differs_from_raw))
             }
             _ => {
                 needs_reading[2]
                     || !initial.is_ground()
                     || prefix_len > 0
-                    || (mode_differs && (esc_present || needs_reading[1] || seg_start > 0))
+                    || (mode_differs
+                        && (esc_present
+                            || needs_reading[1]
+                            || seg_start > 0
+                            || left_differs_from_raw))
             }
         };
         if !should_run {
             continue;
         }
         slot.view
-            .build_with_prefix(slice, initial, &seg_prefixes[idx].0[..prefix_len]);
-        if slot.view.segs.is_empty() && !mode_differs && prefix_len == 0 && seg_start == 0 {
+            .build_with_prefix(slice, initial, &seg_prefixes[idx]);
+        if slot.view.segs.is_empty()
+            && !mode_differs
+            && !left_differs_from_raw
+            && prefix_len == 0
+            && seg_start == 0
+        {
             continue;
         }
         slot.live = true;
         let end_state = slot.view.state_at(slice, initial, slice_len);
-        if !end_state.is_ground() {
-            any_slot_mid_escape_at_end = true;
+        if end_state.is_in_escape_header() || end_state.has_pending_c2() {
+            any_slot_in_escape_header_at_end = true;
+            if let Some(open_start) = slot.view.last_open_seg_start() {
+                min_trailing_header_start = min_trailing_header_start.min(seg_start + open_start);
+            }
+        } else if end_state.is_in_string_control() {
+            any_slot_in_string_control_at_end = true;
         }
         let text_outcome = ps.collect_commits(
             &slot.view.text,
@@ -1980,15 +2155,18 @@ fn scan_segment(
     SegmentScan {
         synced_1_with_0,
         synced_2_with_1,
-        any_slot_mid_escape_at_end,
+        any_slot_in_escape_header_at_end,
+        any_slot_in_string_control_at_end,
+        min_trailing_header_start,
         slot_holds,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_final_slot_holds(
-    slots: &[EscapeSlot; 3],
     slot_holds: &[Option<SlotHold>; 3],
+    synced_1_with_0: bool,
+    synced_2_with_1: bool,
     len: usize,
     max_escape_raw_hold: usize,
     emit_hold: &mut usize,
@@ -1996,31 +2174,28 @@ fn apply_final_slot_holds(
     mask_hold_4plus: &mut usize,
     max_text_partial: &mut usize,
     max_slot_partial_raw_end: &mut usize,
-    next_carried_prefixes: &mut [Option<([u8; 3], u8)>; 3],
+    carry_from_text: &mut [Option<usize>; 3],
 ) {
-    for (idx, maybe_hold) in slot_holds.iter().enumerate() {
-        let Some(hold) = *maybe_hold else {
+    for (idx, carry_slot) in carry_from_text.iter_mut().enumerate() {
+        let src = effective_slot_idx(idx, synced_1_with_0, synced_2_with_1);
+        let Some(hold) = slot_holds[src] else {
             continue;
         };
         if len.saturating_sub(hold.mask_hold) <= max_escape_raw_hold {
-            *mask_hold = (*mask_hold).min(hold.mask_hold);
-            if hold.text_partial >= MIN_PATTERN_BYTES {
-                *mask_hold_4plus = (*mask_hold_4plus).min(hold.mask_hold);
+            if src == idx {
+                *mask_hold = (*mask_hold).min(hold.mask_hold);
+                if hold.text_partial >= MIN_PATTERN_BYTES {
+                    *mask_hold_4plus = (*mask_hold_4plus).min(hold.mask_hold);
+                }
+                *emit_hold = (*emit_hold).min(hold.emit_hold);
+                *max_text_partial = (*max_text_partial).max(hold.text_partial);
+                if hold.raw_text_partial > 0 {
+                    *max_slot_partial_raw_end =
+                        (*max_slot_partial_raw_end).max(hold.partial_raw_end);
+                }
             }
-            *emit_hold = (*emit_hold).min(hold.emit_hold);
-            *max_text_partial = (*max_text_partial).max(hold.text_partial);
-            if hold.raw_text_partial > 0 {
-                *max_slot_partial_raw_end = (*max_slot_partial_raw_end).max(hold.partial_raw_end);
-            }
-        } else if hold.text_partial > 0
-            && hold.text_partial < MIN_PATTERN_BYTES
-            && !hold.end_state.is_mode_ground()
-        {
-            let mut saved = [0u8; 3];
-            let slice = &slots[idx].view.text[hold.text_mask_hold..];
-            let n = slice.len().min(3);
-            saved[..n].copy_from_slice(&slice[..n]);
-            next_carried_prefixes[idx] = Some((saved, n as u8));
+        } else if hold.raw_text_partial > 0 && !hold.end_state.is_mode_ground() {
+            *carry_slot = Some(hold.text_mask_hold);
         }
     }
 }
@@ -2255,6 +2430,21 @@ fn coalesce_commits_with_esc_absorb(
                 region.start -= 1;
                 absorbed = true;
             }
+        } else if r_start > prev_end && buf[r_start - 1] == 0xc2 && r_start < buf.len() {
+            let c2_state = seg_reading_state_at(
+                buf,
+                seg_start,
+                seg_states,
+                slots,
+                synced_1_with_0,
+                synced_2_with_1,
+                1,
+                r_start,
+            );
+            if c2_state.resolves_pending_c2_to_c1(buf[r_start]) {
+                region.start -= 1;
+                absorbed = true;
+            }
         }
         prev_end = prev_end.max(r_end);
     }
@@ -2350,171 +2540,198 @@ fn find_first_diverging_region(
         seg_commits,
     );
 
-    let any_commit_diverges = seg_commits.iter().any(|c| {
-        let (_, _, div) = compute_region_transition(
-            buf,
-            seg_start,
-            seg_states,
-            slots,
-            synced_1_with_0,
-            synced_2_with_1,
-            c.start,
-            c.end,
-        );
-        div.iter().any(|&b| b)
-    });
-    let mut planned_all = Vec::with_capacity(merged_all.len());
-    let mut any_region_diverges = false;
-    for &commit in &merged_all {
-        let (raw_end_states, out_end_states, div) = compute_region_transition(
-            buf,
-            seg_start,
-            seg_states,
-            slots,
-            synced_1_with_0,
-            synced_2_with_1,
-            commit.start,
-            commit.end,
-        );
-        let diverged = div.iter().any(|&b| b);
-        any_region_diverges |= diverged;
-        planned_all.push(PlannedRegion {
-            commit,
-            raw_end_states,
-            out_end_states,
-            diverged,
-        });
-    }
-    if !any_commit_diverges && !any_region_diverges {
-        return SegmentDecision::AllNonDiverging(planned_all);
-    }
+    let mut safe_before: Vec<PlannedRegion> = Vec::with_capacity(merged_all.len());
+    let mut commit_cursor = 0usize;
+    let mut ends: Vec<usize> = Vec::new();
+    let mut subset: Vec<Commit> = Vec::new();
+    let mut causal_ext: Vec<Commit> = Vec::new();
 
-    // Causal discovery: inspect distinct commit endpoints in ascending order so
-    // an earlier diverging commit is evaluated before any stale post-divergence
-    // commit can merge into it.
-    let mut ends: Vec<usize> = seg_commits.iter().map(|c| c.end).collect();
-    ends.sort_unstable();
-    ends.dedup();
-
-    let mut min_search_end = 0usize;
-    let mut subset: Vec<Commit> = Vec::with_capacity(seg_commits.len());
-
-    for &cutoff_end in &ends {
-        if cutoff_end <= min_search_end {
-            continue;
+    for &mr in &merged_all {
+        let comp_lo = commit_cursor;
+        while commit_cursor < seg_commits.len() && seg_commits[commit_cursor].start < mr.end {
+            commit_cursor += 1;
         }
-        subset.clear();
-        subset.extend(seg_commits.iter().copied().filter(|c| c.end <= cutoff_end));
-        let pre_regions = coalesce_commits_with_esc_absorb(
+        let comp_commits = &seg_commits[comp_lo..commit_cursor];
+        let (mr_raw, mr_out, mr_div) = compute_region_transition(
             buf,
-            prev_floor,
             seg_start,
             seg_states,
             slots,
             synced_1_with_0,
             synced_2_with_1,
-            &mut subset,
+            mr.start,
+            mr.end,
         );
-
-        let mut div_idx = None;
-        for (i, r) in pre_regions.iter().enumerate() {
-            if r.end <= min_search_end {
-                continue;
-            }
-            let (_, _, div) = compute_region_transition(
-                buf,
-                seg_start,
-                seg_states,
-                slots,
-                synced_1_with_0,
-                synced_2_with_1,
-                r.start,
-                r.end,
-            );
-            if div.iter().any(|&b| b) {
-                div_idx = Some(i);
-                break;
-            }
-        }
-        let Some(first_idx) = div_idx else {
-            continue;
-        };
-
-        // Expand `R` to a causal fixed point by absorbing only overlapping
-        // commits that do not rely on a reading that diverged at `R`.
-        let mut active_commits: Vec<Commit> = seg_commits
-            .iter()
-            .copied()
-            .filter(|c| c.end <= cutoff_end)
-            .collect();
-        let mut cur_regions = pre_regions;
-        let mut cur_idx = first_idx;
-        let healed = loop {
-            let r = cur_regions[cur_idx];
-            let (raw_end_states, out_end_states, diverged_mask) = compute_region_transition(
-                buf,
-                seg_start,
-                seg_states,
-                slots,
-                synced_1_with_0,
-                synced_2_with_1,
-                r.start,
-                r.end,
-            );
-            if !diverged_mask.iter().any(|&b| b) {
-                min_search_end = min_search_end.max(r.end);
-                break true;
-            }
-
-            let mut min_ext_end = usize::MAX;
-            let mut truncated_left = false;
-            for &other in seg_commits.iter() {
-                if other.start >= r.end || other.end <= r.end {
-                    continue;
-                }
-                let is_causal = if other.source_mode == 3
-                    || (other.source_mode < 3 && !diverged_mask[other.source_mode as usize])
-                {
-                    true
-                } else if other.start < r.start {
-                    let (partial_at_r_end, eff_r_start) = reading_partial_start_at(
-                        ps,
+        let mr_diverged = mr_div.iter().any(|&b| b);
+        let any_sub_suspect = mr_diverged
+            || (comp_commits.len() > 1
+                && comp_commits.iter().any(|c| {
+                    let (c_raw, _, c_div) = compute_region_transition(
+                        buf,
                         seg_start,
-                        seg_lefts,
+                        seg_states,
                         slots,
                         synced_1_with_0,
                         synced_2_with_1,
-                        other.source_mode as usize,
-                        r.start,
-                        r.end,
+                        c.start,
+                        c.end,
                     );
-                    if partial_at_r_end < eff_r_start {
-                        true
-                    } else {
-                        // A merged commit from a diverged reading started before
-                        // `r.start`, but its active partial at `r.end` no longer
-                        // reaches before the effective region start: include its
-                        // pre-`r.end` prefix without extending past `r.end`.
-                        active_commits.push(Commit {
-                            end: r.end,
-                            win_end: r.end,
-                            ..other
-                        });
-                        truncated_left = true;
-                        false
-                    }
-                } else {
-                    false
-                };
-                if is_causal {
-                    min_ext_end = min_ext_end.min(other.end);
+                    c_div.iter().any(|&b| b) || !c_raw.iter().all(|s| s.is_mode_ground())
+                }));
+
+        if !any_sub_suspect {
+            safe_before.push(PlannedRegion {
+                commit: mr,
+                raw_end_states: mr_raw,
+                out_end_states: mr_out,
+                diverged: false,
+            });
+            continue;
+        }
+
+        // Causal discovery scoped strictly to this connected component so
+        // earlier non-diverging regions stay O(1) and later components are
+        // never touched once the first diverging region is found.
+        let comp_prev_floor = safe_before.last().map_or(prev_floor, |r| r.commit.end);
+        ends.clear();
+        ends.extend(comp_commits.iter().map(|c| c.end));
+        ends.sort_unstable();
+        ends.dedup();
+
+        let mut min_search_end = 0usize;
+        let mut comp_idx = 0usize;
+        while comp_idx < ends.len() {
+            let cutoff_end = ends[comp_idx];
+            comp_idx += 1;
+            if cutoff_end <= min_search_end {
+                continue;
+            }
+            subset.clear();
+            subset.extend(comp_commits.iter().copied().filter(|c| c.end <= cutoff_end));
+            let pre_regions = coalesce_commits_with_esc_absorb(
+                buf,
+                comp_prev_floor,
+                seg_start,
+                seg_states,
+                slots,
+                synced_1_with_0,
+                synced_2_with_1,
+                &mut subset,
+            );
+
+            let mut div_idx = None;
+            for (i, r) in pre_regions.iter().enumerate() {
+                if r.end <= min_search_end {
+                    continue;
+                }
+                let (_, _, div) = compute_region_transition(
+                    buf,
+                    seg_start,
+                    seg_states,
+                    slots,
+                    synced_1_with_0,
+                    synced_2_with_1,
+                    r.start,
+                    r.end,
+                );
+                if div.iter().any(|&b| b) {
+                    div_idx = Some(i);
+                    break;
                 }
             }
-            let extended = min_ext_end != usize::MAX;
-            if !extended && !truncated_left {
-                let before = cur_regions[..cur_idx]
-                    .iter()
-                    .map(|&commit| {
+            let Some(first_idx) = div_idx else {
+                min_search_end = cutoff_end;
+                continue;
+            };
+
+            // Expand `R` to a causal fixed point by absorbing only overlapping
+            // commits that do not rely on a reading that diverged at `R`.
+            let mut active_commits: Vec<Commit> = comp_commits
+                .iter()
+                .copied()
+                .filter(|c| c.end <= cutoff_end)
+                .collect();
+            let mut cur_regions = pre_regions;
+            let mut cur_idx = first_idx;
+            let healed = loop {
+                let r = cur_regions[cur_idx];
+                let (raw_end_states, out_end_states, diverged_mask) = compute_region_transition(
+                    buf,
+                    seg_start,
+                    seg_states,
+                    slots,
+                    synced_1_with_0,
+                    synced_2_with_1,
+                    r.start,
+                    r.end,
+                );
+                if !diverged_mask.iter().any(|&b| b) {
+                    min_search_end = min_search_end.max(r.end);
+                    break true;
+                }
+
+                let mut min_ext_end = usize::MAX;
+                let mut truncated_left = false;
+                causal_ext.clear();
+                for &other in comp_commits.iter() {
+                    if other.start >= r.end || other.end <= r.end {
+                        continue;
+                    }
+                    let is_causal = if other.source_mode == 3
+                        || (other.source_mode < 3 && !diverged_mask[other.source_mode as usize])
+                    {
+                        true
+                    } else if other.start < r.start {
+                        let (partial_at_r_end, eff_r_start) = reading_partial_start_at(
+                            ps,
+                            seg_start,
+                            seg_lefts,
+                            slots,
+                            synced_1_with_0,
+                            synced_2_with_1,
+                            other.source_mode as usize,
+                            r.start,
+                            r.end,
+                        );
+                        if partial_at_r_end < eff_r_start {
+                            true
+                        } else {
+                            // A merged commit from a diverged reading started before
+                            // `r.start`, but its active partial at `r.end` no longer
+                            // reaches before the effective region start: include its
+                            // pre-`r.end` prefix without extending past `r.end`.
+                            active_commits.push(Commit {
+                                end: r.end,
+                                win_end: r.end,
+                                ..other
+                            });
+                            truncated_left = true;
+                            false
+                        }
+                    } else if raw_end_states[other.source_mode as usize].is_in_escape_header() {
+                        let (partial_at_r_end, _) = reading_partial_start_at(
+                            ps,
+                            seg_start,
+                            seg_lefts,
+                            slots,
+                            synced_1_with_0,
+                            synced_2_with_1,
+                            other.source_mode as usize,
+                            r.start,
+                            r.end,
+                        );
+                        partial_at_r_end <= other.start
+                    } else {
+                        false
+                    };
+                    if is_causal {
+                        min_ext_end = min_ext_end.min(other.end);
+                        causal_ext.push(other);
+                    }
+                }
+                let extended = min_ext_end != usize::MAX;
+                if !extended && !truncated_left {
+                    for &commit in &cur_regions[..cur_idx] {
                         let (re, oe, _) = compute_region_transition(
                             buf,
                             seg_start,
@@ -2525,68 +2742,71 @@ fn find_first_diverging_region(
                             commit.start,
                             commit.end,
                         );
-                        PlannedRegion {
+                        safe_before.push(PlannedRegion {
                             commit,
                             raw_end_states: re,
                             out_end_states: oe,
                             diverged: false,
-                        }
-                    })
-                    .collect();
-                return SegmentDecision::Diverged {
-                    before,
-                    region: PlannedRegion {
-                        commit: r,
-                        raw_end_states,
-                        out_end_states,
-                        diverged: true,
-                    },
-                    diverged_mask,
-                };
-            }
+                        });
+                    }
+                    return SegmentDecision::Diverged {
+                        before: safe_before,
+                        region: PlannedRegion {
+                            commit: r,
+                            raw_end_states,
+                            out_end_states,
+                            diverged: true,
+                        },
+                        diverged_mask,
+                    };
+                }
 
-            // Advance only to the earliest causal extension endpoint `min_ext_end`
-            // so intermediate divergence points are never leaped over.
-            let target_end = if extended { min_ext_end } else { r.end };
-            if extended {
-                for &other in seg_commits.iter() {
-                    if other.end > r.end && other.end <= target_end {
-                        let is_causal = other.source_mode == 3
-                            || other.start < r.start
-                            || (other.source_mode < 3
-                                && !diverged_mask[other.source_mode as usize]);
-                        if is_causal {
+                // Advance only to the earliest causal extension endpoint
+                // `min_ext_end` so intermediate divergence points are never
+                // leaped over, reusing the exact causal set computed above.
+                let target_end = if extended { min_ext_end } else { r.end };
+                if extended {
+                    for &other in &causal_ext {
+                        if other.end <= target_end {
                             active_commits.push(other);
                         }
                     }
                 }
+                cur_regions = coalesce_commits_with_esc_absorb(
+                    buf,
+                    comp_prev_floor,
+                    seg_start,
+                    seg_states,
+                    slots,
+                    synced_1_with_0,
+                    synced_2_with_1,
+                    &mut active_commits,
+                );
+                cur_idx = cur_regions
+                    .iter()
+                    .position(|cr| cr.end >= target_end)
+                    .unwrap_or(cur_regions.len() - 1);
+            };
+            if healed {
+                continue;
             }
-            cur_regions = coalesce_commits_with_esc_absorb(
-                buf,
-                prev_floor,
-                seg_start,
-                seg_states,
-                slots,
-                synced_1_with_0,
-                synced_2_with_1,
-                &mut active_commits,
-            );
-            cur_idx = cur_regions
-                .iter()
-                .position(|cr| cr.end >= target_end)
-                .unwrap_or(cur_regions.len() - 1);
-        };
-        if healed {
-            continue;
         }
+
+        safe_before.push(PlannedRegion {
+            commit: mr,
+            raw_end_states: mr_raw,
+            out_end_states: mr_out,
+            diverged: false,
+        });
     }
 
-    SegmentDecision::AllNonDiverging(planned_all)
+    SegmentDecision::AllNonDiverging(safe_before)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn trim_buffer(
     st: &mut MaskerState,
+    max_pattern_len: usize,
     cut: usize,
     any_escape_activity: bool,
     final_seg_start: usize,
@@ -2594,7 +2814,7 @@ fn trim_buffer(
     final_seg_lefts: [LeftTail; 3],
     final_synced_1_with_0: bool,
     final_synced_2_with_1: bool,
-    next_carried_prefixes: &[Option<([u8; 3], u8)>; 3],
+    carry_from_text: &[Option<usize>; 3],
 ) {
     if !any_escape_activity {
         let trailing_high = cut > st.masked_upto && st.buf[cut - 1] >= 0x80;
@@ -2621,11 +2841,13 @@ fn trim_buffer(
     } else if cut >= final_seg_start
         && st
             .emitted_div_anchor
+            .as_ref()
             .is_none_or(|a| a.pos <= final_seg_start)
     {
         let mut next_states = [EscapeState::reading(false, false); 3];
         let mut next_lefts = [LeftTail::default(); 3];
         let mut saw_raw = [false; 3];
+        let mut carried_data: [Option<(Vec<u8>, LeftTail)>; 3] = Default::default();
         for idx in 0..3 {
             next_states[idx] = seg_reading_state_at(
                 &st.buf,
@@ -2649,36 +2871,77 @@ fn trim_buffer(
             );
             next_lefts[idx] = nl;
             saw_raw[idx] = sr;
+            if let Some(text_from) = carry_from_text[idx] {
+                let src = effective_slot_idx(idx, final_synced_1_with_0, final_synced_2_with_1);
+                let slot = &st.slots[src];
+                if slot.live {
+                    let pfx = slot.view.prefix_len();
+                    let text_before_cut = pfx
+                        + slot
+                            .view
+                            .raw_text_before_cut(cut.saturating_sub(final_seg_start));
+                    if text_from < text_before_cut {
+                        let slice = &slot.view.text[text_from..text_before_cut];
+                        let mut left_before = final_seg_lefts[idx];
+                        if text_from > pfx {
+                            left_before.update_from_slice(&slot.view.text[pfx..text_from]);
+                        }
+                        carried_data[idx] = Some((slice.to_vec(), left_before));
+                    }
+                }
+            }
         }
         for (idx, slot) in st.slots.iter_mut().enumerate() {
             slot.carried_state = (!next_states[idx].is_ground()).then_some(next_states[idx]);
-            slot.left = next_lefts[idx];
-            if let Some((saved, n)) = next_carried_prefixes[idx] {
-                slot.set_carried_prefix(&saved[..usize::from(n)]);
-            } else if saw_raw[idx] || final_seg_start > 0 {
-                slot.clear_carried_prefix();
+            if let Some((mut saved, left_before)) = carried_data[idx].take() {
+                slot.left = left_before;
+                slot.set_carried_prefix(&saved, max_pattern_len);
+                saved.zeroize();
+            } else {
+                slot.left = next_lefts[idx];
+                if saw_raw[idx] || final_seg_start > 0 {
+                    slot.clear_carried_prefix();
+                }
             }
             slot.view.shrink_if_oversized();
         }
         st.emitted_div_anchor = None;
-    } else if let Some(anchor) = st.emitted_div_anchor {
+    } else if let Some(anchor) = st.emitted_div_anchor.take() {
         if cut >= anchor.pos {
+            let mut anchor_prefixes = anchor.prefixes;
             for (idx, slot) in st.slots.iter_mut().enumerate() {
                 let mut next = anchor.states[idx];
                 let mut left = anchor.lefts[idx];
                 let mut resolved = false;
+                let mut pending_c2 = next.has_pending_c2();
+                let mut saw_text = false;
                 for &byte in &st.buf[anchor.pos..cut] {
-                    if matches!(next.step(byte, &mut resolved), ByteClass::Text) {
-                        left.update_from_slice(&[byte]);
+                    let had_c2 = pending_c2;
+                    pending_c2 = false;
+                    let class = next.step(byte, &mut resolved);
+                    if had_c2 && !resolved {
+                        left.update_from_slice(&[0xc2]);
+                        saw_text = true;
+                    }
+                    match class {
+                        ByteClass::Text => {
+                            left.update_from_slice(&[byte]);
+                            saw_text = true;
+                        }
+                        ByteClass::PendingC2 => {
+                            pending_c2 = true;
+                        }
+                        ByteClass::Seq => {}
                     }
                 }
                 slot.carried_state = (!next.is_ground()).then_some(next);
                 slot.left = left;
-                if let Some((saved, n)) = next_carried_prefixes[idx] {
-                    slot.set_carried_prefix(&saved[..usize::from(n)]);
+                if !saw_text && !anchor_prefixes[idx].is_empty() {
+                    slot.set_carried_prefix(&anchor_prefixes[idx], max_pattern_len);
                 } else {
                     slot.clear_carried_prefix();
                 }
+                anchor_prefixes[idx].zeroize();
                 slot.view.shrink_if_oversized();
             }
             st.emitted_div_anchor = None;
@@ -2692,20 +2955,32 @@ fn trim_buffer(
             }
         }
     } else {
-        for (idx, slot) in st.slots.iter_mut().enumerate() {
+        for slot in st.slots.iter_mut() {
             let mut next = slot.initial_state();
             let mut resolved = false;
+            let mut pending_c2 = next.has_pending_c2();
             let mut saw_text = false;
             for &byte in &st.buf[..cut] {
-                if matches!(next.step(byte, &mut resolved), ByteClass::Text) {
-                    slot.left.update_from_slice(&[byte]);
+                let had_c2 = pending_c2;
+                pending_c2 = false;
+                let class = next.step(byte, &mut resolved);
+                if had_c2 && !resolved {
+                    slot.left.update_from_slice(&[0xc2]);
                     saw_text = true;
+                }
+                match class {
+                    ByteClass::Text => {
+                        slot.left.update_from_slice(&[byte]);
+                        saw_text = true;
+                    }
+                    ByteClass::PendingC2 => {
+                        pending_c2 = true;
+                    }
+                    ByteClass::Seq => {}
                 }
             }
             slot.carried_state = (!next.is_ground()).then_some(next);
-            if let Some((saved, n)) = next_carried_prefixes[idx] {
-                slot.set_carried_prefix(&saved[..usize::from(n)]);
-            } else if saw_text {
+            if saw_text {
                 slot.clear_carried_prefix();
             }
             slot.view.shrink_if_oversized();
@@ -2721,6 +2996,29 @@ fn trim_buffer(
     }
 }
 
+/// Returns the length of `bytes` excluding any trailing incomplete valid UTF-8
+/// sequence (1–3 bytes), so non-EOF idle releases never split a multi-byte
+/// UTF-8 character across the mask boundary.
+#[inline]
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut cont = 0usize;
+    while cont < 3 && cont < len && (0x80..=0xbf).contains(&bytes[len - 1 - cont]) {
+        cont += 1;
+    }
+    if cont >= len {
+        return len;
+    }
+    let lead_idx = len - 1 - cont;
+    let need = match bytes[lead_idx] {
+        0xc2..=0xdf => 1,
+        0xe0..=0xef => 2,
+        0xf0..=0xf4 => 3,
+        _ => 0,
+    };
+    if need > cont { lead_idx } else { len }
+}
+
 /// Steps only trailing UTF-8 / `0xc2` continuity on a slice already known to
 /// contain no escape sequences, backing up past continuation bytes so a raw-C1
 /// byte in the middle of a valid UTF-8 sequence cannot falsely enter a string
@@ -2728,8 +3026,11 @@ fn trim_buffer(
 #[inline]
 fn step_plain_utf8_tail(initial: EscapeState, bytes: &[u8]) -> EscapeState {
     let len = bytes.len();
-    if len == 0 || bytes[len - 1] < 0x80 {
+    if len == 0 {
         return initial;
+    }
+    if bytes[len - 1] < 0x80 {
+        return initial.fresh();
     }
     let mut start = len.saturating_sub(3);
     while start > 0 && (0x80..=0xbf).contains(&bytes[start]) && len - start < 6 {
@@ -2895,10 +3196,12 @@ fn sync_out_states_from_seg(
 #[allow(clippy::too_many_arguments)]
 fn emit_plain(
     buf: &[u8],
+    max_pattern_len: usize,
     final_seg_start: usize,
     final_seg_states: [EscapeState; 3],
     final_seg_lefts: [LeftTail; 3],
     slots: &[EscapeSlot; 3],
+    slot_holds: &[Option<SlotHold>; 3],
     synced_1_with_0: bool,
     synced_2_with_1: bool,
     emitted: usize,
@@ -2999,9 +3302,40 @@ fn emit_plain(
             let diverged = (0..3).any(|i| !out_states[i].same_mode_as(&raw_end_states[i]));
             if diverged {
                 let mut anchor_lefts = [LeftTail::default(); 3];
-                for (m, left) in anchor_lefts.iter_mut().enumerate() {
+                let mut anchor_prefixes: [Vec<u8>; 3] = Default::default();
+                let cap = max_pattern_len.max(1);
+                for m in 0..3 {
+                    let src = effective_slot_idx(m, synced_1_with_0, synced_2_with_1);
+                    if let Some(hold) = slot_holds[src]
+                        && hold.raw_text_partial > 0
+                        && slots[src].live
+                        && mask_to >= final_seg_start
+                    {
+                        let slot = &slots[src];
+                        let pfx = slot.view.prefix_len();
+                        let text_before_to = pfx
+                            + slot
+                                .view
+                                .raw_text_before_cut(mask_to.saturating_sub(final_seg_start));
+                        if hold.text_mask_hold < text_before_to {
+                            let slice = &slot.view.text[hold.text_mask_hold..text_before_to];
+                            let tail = if slice.len() > cap {
+                                &slice[slice.len() - cap..]
+                            } else {
+                                slice
+                            };
+                            anchor_prefixes[m].extend_from_slice(tail);
+                            let mut left_before = final_seg_lefts[m];
+                            if hold.text_mask_hold > pfx {
+                                left_before
+                                    .update_from_slice(&slot.view.text[pfx..hold.text_mask_hold]);
+                            }
+                            anchor_lefts[m] = left_before;
+                            continue;
+                        }
+                    }
                     if out_states[m].is_mode_ground() {
-                        left.update_from_slice(b"]");
+                        anchor_lefts[m].update_from_slice(b"]");
                     } else if mask_from >= final_seg_start {
                         let (l, _) = seg_reading_left_at(
                             buf,
@@ -3013,16 +3347,16 @@ fn emit_plain(
                             m,
                             mask_from,
                         );
-                        *left = l;
+                        anchor_lefts[m] = l;
                     } else {
-                        left.update_from_slice(b"]");
+                        anchor_lefts[m].update_from_slice(b"]");
                     }
                 }
                 *latest_div_anchor = Some(EmittedDivAnchor {
                     pos: mask_to,
                     states: *out_states,
                     lefts: anchor_lefts,
-                    prefixes: [([0; 3], 0); 3],
+                    prefixes: anchor_prefixes,
                 });
             }
         }

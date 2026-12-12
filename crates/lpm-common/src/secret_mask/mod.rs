@@ -2306,15 +2306,15 @@ mod tests {
             assert_eq!(out, oneshot, "split={split}");
         }
 
-        // Merged slot commit starting before a diverging ESC run truncates at
-        // the diverging end so the following ESC final byte stays plain text.
+        // Merged slot commit across a C0-in-ESC run masks the entire run
+        // identically across all chunk boundaries without leaking a single byte.
         let mut merged_doc = vec![0x00; 8];
         merged_doc.push(0x1b);
         merged_doc.extend_from_slice(&[0x00; 20]);
         merged_doc.push(b'u');
         merged_doc.extend_from_slice(&[0x00; 7]);
         let oneshot_merged = mask_bytes(&ps, &merged_doc);
-        assert_eq!(oneshot_merged, b"[hidden:S0]u[hidden:S0]");
+        assert_eq!(oneshot_merged, b"[hidden:S0]");
         assert_eq!(stream_with_chunks(&ps, &merged_doc, &[1]), oneshot_merged);
         for split in 1..merged_doc.len() {
             let mut out = Vec::new();
@@ -3647,6 +3647,756 @@ mod tests {
         let oneshot = mask_bytes(&ps, doc);
         assert_eq!(stream_with_chunks(&ps, doc, &[2, 14, 3]), oneshot);
         assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+    }
+
+    #[test]
+    fn idle_release_mid_escape_and_open_osc_never_leak_post_escape_tail() {
+        // Case A1: idle release mid-CSI with raw bytes inside CSI starting another secret.
+        {
+            let s0 = "s3cr3tValue99abcXYZ";
+            let s1 = "31415926535abcdef";
+            let ps =
+                PatternSet::build(&[SecretInput::value("K0", s0), SecretInput::value("K1", s1)]);
+            for mode in [Release::Raw, Release::Masked] {
+                let mut m = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                m.feed(b"pw=s3cr3tV\x1b[3", &mut out);
+                m.release(mode, &mut out);
+                m.feed(b"1malue99abcXYZ\x1b[0m\n", &mut out);
+                m.finish(&mut out);
+                assert!(
+                    !out.windows(6).any(|w| w == b"alue99"),
+                    "mode={mode:?} leaked tail: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+            }
+        }
+
+        // Case A1b: 25-char secret split across CSI SGR with release mid-escape.
+        {
+            let s = "5UMM8U34BIAYK5KTNWHVNV7US";
+            let ps = PatternSet::build(&[SecretInput::value("S", s)]);
+            let doc = b"x 5UMM\x1b[31m8U34BIAYK5KTNWHVNV7US z";
+            for mode in [Release::Raw, Release::Masked] {
+                for split in 6..=11 {
+                    let mut m = Masker::new(Arc::clone(&ps));
+                    let mut out = Vec::new();
+                    m.feed(&doc[..split], &mut out);
+                    m.release(mode, &mut out);
+                    m.feed(&doc[split..], &mut out);
+                    m.finish(&mut out);
+                    assert!(
+                        !out.windows(8).any(|w| w == b"8U34BIAY"),
+                        "mode={mode:?} split={split} leaked: {:?}",
+                        String::from_utf8_lossy(&out)
+                    );
+                }
+            }
+        }
+
+        // Case A2: idle release mid-OSC title.
+        {
+            let s = "KWCIH1JLGTTJCB";
+            let ps = PatternSet::build(&[SecretInput::value("S", s)]);
+            let doc = b"mh KWCI\x1b]0;title\x07H1JLGTTJCB zz";
+            for mode in [Release::Raw, Release::Masked] {
+                for split in 7..=16 {
+                    let mut m = Masker::new(Arc::clone(&ps));
+                    let mut out = Vec::new();
+                    m.feed(&doc[..split], &mut out);
+                    m.release(mode, &mut out);
+                    m.feed(&doc[split..], &mut out);
+                    m.finish(&mut out);
+                    assert!(
+                        !out.windows(8).any(|w| w == b"H1JLGTTJ"),
+                        "mode={mode:?} split={split} leaked: {:?}",
+                        String::from_utf8_lossy(&out)
+                    );
+                }
+            }
+        }
+
+        // Case B: two releases with complete CSI then lone ESC before CSI tail.
+        {
+            let s = "s3cr3tValue99abcXYZ";
+            let ps = PatternSet::build(&[SecretInput::value("K0", s)]);
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(b"pw=s3cr3\x1b[2K", &mut out);
+            m.release(Release::Raw, &mut out);
+            m.feed(b"\x1b", &mut out);
+            m.release(Release::Raw, &mut out);
+            m.feed(b"[1GtValue99abcXYZ\n", &mut out);
+            m.finish(&mut out);
+            assert!(
+                !out.windows(8).any(|w| w == b"tValue99"),
+                "Case B leaked: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+
+        // Case C: masked release inside UTF-8 C1 APC opener before secret tail.
+        {
+            let s = "s3cr3tValue99abcXYZ";
+            let ps = PatternSet::build(&[SecretInput::value("K0", s)]);
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(b"\xc2\x9fs3cr3tV\x1b", &mut out);
+            m.release(Release::Masked, &mut out);
+            m.feed(b"\\alue99abcXYZ\n", &mut out);
+            m.finish(&mut out);
+            for (u, r) in [(false, false), (true, false), (true, true)] {
+                let rendered = text_in_reading(&out, u, r);
+                assert!(
+                    !rendered.windows(8).any(|w| w == b"alue99ab"),
+                    "Case C reading ({u},{r}) leaked: {:?}",
+                    String::from_utf8_lossy(&rendered)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn actual_output_divergence_after_release_records_anchor_and_never_leaks() {
+        let s0: &[u8] = b"]\x98A^\xe2\x07B\x9d\t0";
+        let ps = PatternSet::build(&[SecretInput::value("S0", s0)]);
+        let stream: &[u8] = &[
+            66, 157, 128, 27, 226, 93, 152, 65, 94, 226, 27, 94, 120, 156, 7, 66, 157, 9, 48, 240,
+            80, 159, 157, 93, 152, 65, 94, 226, 7, 66, 157, 9, 48, 91, 9, 155, 0, 49, 194, 65, 240,
+            93, 152, 65, 94, 226, 7, 66, 157, 9, 48, 157, 93, 152, 65, 94, 226, 7, 66, 27, 93, 48,
+            59, 120, 7, 157, 9, 48, 65, 93, 152, 65,
+        ];
+        let mut m = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        for (step, chunk) in stream.chunks(5).enumerate() {
+            if step % 3 == 1 {
+                m.set_min_hold(if step % 2 == 0 { 4 } else { 0 });
+            }
+            m.feed(chunk, &mut out);
+            if step % 3 == 0 && m.pending() > 0 {
+                m.release(Release::Raw, &mut out);
+            }
+        }
+        m.finish(&mut out);
+        assert!(!out.windows(s0.len()).any(|w| w == s0), "raw leaked");
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&out, u, r);
+            assert!(
+                !rendered.windows(s0.len()).any(|w| w == s0),
+                "reading ({u},{r}) leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn masked_raw_c1_opener_in_retained_context_never_reenters_apc() {
+        let s0: &[u8] = &[226, 128, 49, 49, 127, 0, 156, 91, 94, 94, 26, 240];
+        let s1: &[u8] = &[
+            7, 194, 92, 27, 26, 155, 164, 0, 157, 144, 152, 157, 182, 7, 80, 95, 159, 27, 164, 109,
+            182, 159, 93, 182,
+        ];
+        let ps = PatternSet::build(&[SecretInput::value("S0", s0), SecretInput::value("S1", s1)]);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(s1);
+        stream.extend_from_slice(&s0[..6]);
+        stream.extend_from_slice(b"\x9b31m");
+        stream.extend_from_slice(&s0[6..]);
+
+        let mut m = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        for (idx, chunk) in stream.chunks(6).enumerate() {
+            m.feed(chunk, &mut out);
+            if idx % 2 == 1 && m.pending() > 0 {
+                let mode = if idx % 4 == 1 {
+                    Release::Masked
+                } else {
+                    Release::Raw
+                };
+                m.release(mode, &mut out);
+            }
+        }
+        m.finish(&mut out);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&out, u, r);
+            assert!(
+                !rendered.windows(s0.len()).any(|w| w == s0),
+                "reading ({u},{r}) leaked s0: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_release_mid_utf8_in_colored_output_never_leaks_tail() {
+        let pw = "passw\u{00f6}rd_super_secret_key_999";
+        let ps = PatternSet::build(&[SecretInput::value("PW", pw)]);
+        let mut m = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        m.feed(b"\x1b[32mpassw\xc3", &mut out);
+        m.release(Release::Raw, &mut out);
+        m.feed(b"\xb6rd_\x1b[0msuper_secret_key_999", &mut out);
+        m.finish(&mut out);
+        assert!(
+            !out.windows(b"super_secret_key_999".len())
+                .any(|w| w == b"super_secret_key_999"),
+            "leaked tail: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn utf8_c1_second_byte_mask_absorbs_preceding_c2_lead() {
+        let s0: &[u8] = b"\x9fA\\[1_[\t\xc2";
+        let ps = PatternSet::build(&[SecretInput::value("S0", s0)]);
+        let doc: &[u8] = b"\x9f\x1b_\xc2\x9cA\\[1_[\t\xc2\x9fA\\[1_[\t\xc2";
+        let oneshot = mask_bytes(&ps, doc);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&oneshot, u, r);
+            assert!(
+                !rendered.windows(s0.len()).any(|w| w == s0),
+                "one-shot reading ({u},{r}) leaked s0: {rendered:?}"
+            );
+        }
+        for split in 1..doc.len() {
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(&doc[..split], &mut out);
+            m.feed(&doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+    }
+
+    #[test]
+    fn long_escape_payload_beyond_hold_cap_preserves_long_prefix_synced_slots_schemes_and_left_context()
+     {
+        // 1. 4+ byte prefix before >2 KiB OSC 8 hyperlink.
+        {
+            let s = "KWCIH1JLGTTJCBQRZ";
+            let ps = PatternSet::build(&[SecretInput::value("S", s)]);
+            let mut doc = Vec::new();
+            doc.extend_from_slice(b"KWCI\x1b]8;;");
+            doc.extend(std::iter::repeat_n(b'x', 3000));
+            doc.extend_from_slice(b"\x1b\\H1JLGTTJCBQRZ\n");
+            for chunk_size in [512, 64, 1] {
+                let out = stream_with_chunks(&ps, &doc, &[chunk_size]);
+                assert!(
+                    !out.windows(8).any(|w| w == b"H1JLGTTJ"),
+                    "chunk_size={chunk_size} leaked post-OSC tail"
+                );
+            }
+        }
+
+        // 2. Synced C1 readings carry prefix across >2 KiB OSC closed with UTF-8/raw C1 ST.
+        {
+            let s = "abcDEFGHIJKLMNO";
+            let ps = PatternSet::build(&[SecretInput::value("S", s)]);
+            for st in [b"\xc2\x9c".as_slice(), b"\x9c".as_slice()] {
+                let mut doc = Vec::new();
+                doc.extend_from_slice(b"abc\x1b]0;");
+                doc.extend(std::iter::repeat_n(b'A', 4000));
+                doc.extend_from_slice(st);
+                doc.extend_from_slice(b"DEFGHIJKLMNO\n");
+                let out = stream_with_chunks(&ps, &doc, &[512]);
+                assert!(
+                    !out.windows(8).any(|w| w == b"DEFGHIJK"),
+                    "st={st:?} leaked tail"
+                );
+            }
+        }
+
+        // 3. Public URL scheme before >2 KiB OSC still masks webhook remainder.
+        {
+            let hook = "https://hooks.slack.com/services/T0/B0/Secret999";
+            let ps = PatternSet::build(&[SecretInput::value("HOOK", hook)]);
+            let mut doc = Vec::new();
+            doc.extend_from_slice(b"https://\x1b]0;");
+            doc.extend(std::iter::repeat_n(b'A', 4000));
+            doc.extend_from_slice(b"\x07hooks.slack.com/services/T0/B0/Secret999\n");
+            let out = stream_with_chunks(&ps, &doc, &[512]);
+            assert!(
+                !out.windows(b"Secret999".len()).any(|w| w == b"Secret999"),
+                "leaked webhook after >2 KiB OSC"
+            );
+        }
+
+        // 4. Post-cut text byte must not be duplicated into carried_prefix.
+        {
+            let s = "abcdefghijkl";
+            let ps = PatternSet::build(&[SecretInput::value("S", s)]);
+            let mut chunk1 = Vec::new();
+            chunk1.extend_from_slice(b"a\x1b]0;");
+            chunk1.extend(std::iter::repeat_n(b'A', 2600));
+            chunk1.extend_from_slice(b"\x07b\x1b]");
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(&chunk1, &mut out);
+            m.feed(b"\x07cdefghijkl\n", &mut out);
+            m.finish(&mut out);
+            assert!(
+                !out.windows(b"cdefghijkl".len()).any(|w| w == b"cdefghijkl"),
+                "duplicated post-cut byte leaked tail"
+            );
+        }
+
+        // 5. Carried prefix preserves word-boundary left context before the prefix.
+        {
+            let ps = PatternSet::build(&[SecretInput::value("DB_USER", "postgres")]);
+            let mut doc = Vec::new();
+            doc.extend_from_slice(b"user= pos\x1b]0;");
+            doc.extend(std::iter::repeat_n(b'A', 4000));
+            doc.extend_from_slice(b"\x07tgres end\n");
+            let out = stream_with_chunks(&ps, &doc, &[512]);
+            assert!(
+                !out.windows(b"tgres".len()).any(|w| w == b"tgres"),
+                "word-boundary left context poisoned across >2 KiB OSC"
+            );
+        }
+    }
+
+    #[test]
+    fn shorter_secret_ending_in_c0_inside_csi_does_not_drop_longer_secret() {
+        for (s0, s1, doc) in [
+            (
+                "AAA\t",
+                "AAA\tSUPER_SECRET_TAIL_999",
+                b"AAA\x1b[31\t1mSUPER_SECRET_TAIL_999".as_slice(),
+            ),
+            (
+                "AAxxxx\t",
+                "xxxx\tSUPER_SECRET_TAIL_999",
+                b"AAxxxx\x1b[31\t1mSUPER_SECRET_TAIL_999".as_slice(),
+            ),
+        ] {
+            let ps =
+                PatternSet::build(&[SecretInput::value("S0", s0), SecretInput::value("S1", s1)]);
+            let oneshot = mask_bytes(&ps, doc);
+            assert!(
+                !oneshot
+                    .windows(b"SUPER_SECRET_TAIL_999".len())
+                    .any(|w| w == b"SUPER_SECRET_TAIL_999"),
+                "one-shot leaked tail for s0={s0:?}: {:?}",
+                String::from_utf8_lossy(&oneshot)
+            );
+            for split in 1..doc.len() {
+                let mut m = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "split={split} s0={s0:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn slot_zero_left_context_divergence_matches_single_pass() {
+        // Case 1: word-boundary secret after masked divergence across readings.
+        {
+            let s0: &[u8] = b"\xc3mm\tP";
+            let ps = PatternSet::build(&[SecretInput::value("S0", s0)]);
+            let doc: &[u8] = &[
+                195, 109, 109, 9, 80, 182, 92, 195, 109, 155, 51, 49, 109, 109, 9, 80, 95, 157,
+                195, 109, 109, 9, 80, 26, 195, 109, 109, 9, 27, 95, 194, 156, 80, 195, 109, 109, 9,
+                80, 0, 155, 127, 240, 49, 144, 92,
+            ];
+            let oneshot = mask_bytes(&ps, doc);
+            assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+            for split in 1..doc.len() {
+                let mut m = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "split={split}");
+            }
+        }
+
+        // Case 2: word-boundary secret right after diverging escape mask.
+        {
+            let ps = PatternSet::build(&[
+                SecretInput::value("K0", "s3cr3tValue99abcXYZ"),
+                SecretInput::value("K1", "hunter2"),
+            ]);
+            let doc = b"x=s3cr3tV\x1b[\x9dmalue99abcXYZhunter2 \x07 ok";
+            let oneshot = mask_bytes(&ps, doc);
+            for split in 1..doc.len() {
+                let mut m = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_non_diverging_before_diverging_and_dense_diverging_stay_linear() {
+        // Case 1: 1,820 non-diverging matches followed by 1 diverging match in 16 KiB.
+        {
+            let ps = PatternSet::build(&[
+                SecretInput::value("S0", "AAAA"),
+                SecretInput::value("S1", "ABCDEFGHIJKL"),
+            ]);
+            let mut chunk = Vec::with_capacity(16 * 1024 + 64);
+            for _ in 0..1820 {
+                chunk.extend_from_slice(b"AAAA\x1b[0m ");
+            }
+            chunk.extend_from_slice(b"ABCDEF\x1b^x\x9cGHIJKL");
+
+            let start = std::time::Instant::now();
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::with_capacity(chunk.len());
+            m.feed(&chunk, &mut out);
+            m.finish(&mut out);
+            let elapsed = start.elapsed();
+            assert!(!out.windows(6).any(|w| w == b"GHIJKL"));
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "16 KiB chunk with 1,820 non-diverging + 1 diverging region took {elapsed:?} (quadratic)"
+            );
+        }
+
+        // Case 2: 16 KiB of dense 15-byte diverging escape-slot regions.
+        {
+            let ps = PatternSet::build(&[SecretInput::value("S", "abcdefghi")]);
+            let unit = b"abcd\x1b[\x9dmefghi";
+            let mut chunk = Vec::with_capacity(16 * 1024);
+            while chunk.len() + unit.len() <= 16 * 1024 {
+                chunk.extend_from_slice(unit);
+            }
+            let start = std::time::Instant::now();
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::with_capacity(chunk.len());
+            m.feed(&chunk, &mut out);
+            m.finish(&mut out);
+            let elapsed = start.elapsed();
+            assert!(!out.windows(5).any(|w| w == b"efghi"));
+            assert!(
+                elapsed < std::time::Duration::from_millis(100),
+                "16 KiB dense diverging regions took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_release_after_partial_before_unterminated_string_control_makes_progress() {
+        let ps = PatternSet::build(&[SecretInput::value("K", "Zq7XkP2mVb9LwR4tYc6NhJ3d")]);
+        let mut m = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        m.feed(b"user Zq7Xk\x9eEnter password: ", &mut out);
+        m.release(Release::Masked, &mut out);
+        assert_eq!(
+            m.pending(),
+            0,
+            "stalled with pending={} after Release::Masked",
+            m.pending()
+        );
+        assert_eq!(out, b"user [hidden]\x9eEnter password: ");
+        // If the secret actually completes after ST, it still gets masked.
+        m.feed(b"\x9cP2mVb9LwR4tYc6NhJ3d\n", &mut out);
+        m.finish(&mut out);
+        assert!(
+            !out.windows(8).any(|w| w == b"P2mVb9Lw"),
+            "leaked tail after ST: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn mid_utf8_secret_masking_and_long_utf8_segmentation_preserve_raw_c1_state() {
+        // Case 1: secret ending on UTF-8 lead byte before 0x9d continuation byte.
+        {
+            let ps = PatternSet::build(&[
+                SecretInput::value("S0", b"ABCD\xe2"),
+                SecretInput::value("S1", b"XYZ\x0712"),
+            ]);
+            let doc = b"ABCD\xe2\x9d\xa4    XYZ\x0712\x1b[0m";
+            let oneshot = mask_bytes(&ps, doc);
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(&doc[..11], &mut out);
+            m.feed(&doc[11..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot);
+        }
+
+        // Case 2: idle release after UTF-8 lead byte must not expose raw-C1 continuation.
+        {
+            let ps = PatternSet::build(&[
+                SecretInput::value("S0", "ABCD\u{2764}EFGH"),
+                SecretInput::value("S1", "XYZ\x0712"),
+            ]);
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(b"ABCD\xe2", &mut out);
+            m.release(Release::Masked, &mut out);
+            m.feed(b"\x9d\xa4    XYZ\x0712 normal_text", &mut out);
+            m.finish(&mut out);
+            assert!(
+                out.windows(b"normal_text".len())
+                    .any(|w| w == b"normal_text"),
+                "unexpectedly swallowed normal text: {out:?}"
+            );
+            assert!(
+                !out.windows(b"EFGH".len()).any(|w| w == b"EFGH"),
+                "unexpectedly leaked"
+            );
+        }
+
+        // Case 3: >512-byte UTF-8 secret with multi-byte char straddling byte 256.
+        {
+            let mut secret = "A".repeat(255);
+            secret.push('\u{2764}');
+            secret.push_str(&"B".repeat(300));
+            let ps = PatternSet::build(&[SecretInput::value("LONG_UTF8", secret.as_str())]);
+            let doc = format!("before {secret} after");
+            let masked = mask_bytes(&ps, doc.as_bytes());
+            assert!(
+                !masked.windows(16).any(|w| w == b"AAAAAAAAAAAAAAAA"),
+                "leaked first segment"
+            );
+            assert!(
+                !masked.windows(16).any(|w| w == b"BBBBBBBBBBBBBBBB"),
+                "leaked second segment"
+            );
+            assert!(
+                !masked.contains(&0x9d),
+                "split heart emoji exposed raw 0x9d byte: {masked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_ground_subcommit_inside_non_diverging_merged_region_matches_chunked() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("S0", b"AAAA!"),
+            SecretInput::value("S1", b"x\x1b\\AA!X\x1b^z"),
+            SecretInput::value("S2", b"XYYY"),
+        ]);
+        let doc = b"AA\x1b^x\x1b\\AA!X\x1b^zqq\x1b\\YYY ";
+        let oneshot = mask_bytes(&ps, doc);
+        let mut m = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        m.feed(&doc[..14], &mut out);
+        m.feed(&doc[14..], &mut out);
+        m.finish(&mut out);
+        assert_eq!(out, oneshot);
+    }
+
+    #[test]
+    fn json_dotnet_jackson_python_quote_and_non_utf8_variants_behave_accurately() {
+        let secret = "a+b'c<d>e/f\u{00e9}g";
+        let ps = PatternSet::build(&[SecretInput::value("K", secret)]);
+        // .NET System.Text.Json (escapes +, ', <, >, uppercase hex)
+        assert_eq!(
+            mask_str(&ps, r#"{"k":"a\u002Bb\u0027c\u003Cd\u003Ee/f\u00E9g"}"#),
+            r#"{"k":"[hidden:K]"}"#
+        );
+        // Jackson/Gson uppercase hex non-ASCII
+        assert_eq!(
+            mask_str(&ps, r#"{"k":"a+b'c<d>e/f\u00E9g"}"#),
+            r#"{"k":"[hidden:K]"}"#
+        );
+        // Python urllib.parse.quote default (keeps `/` unescaped)
+        assert_eq!(
+            mask_str(&ps, "v=a%2Bb%27c%3Cd%3Ee/f%C3%A9g ok"),
+            "v=[hidden:K] ok"
+        );
+        // Non-UTF-8 secret must not index lossy U+FFFD replacement JSON variant.
+        let non_utf8 = PatternSet::build(&[SecretInput::value("BIN", b"abcd\xffefgh")]);
+        assert_eq!(mask_str(&non_utf8, "abcd\u{fffd}efgh"), "abcd\u{fffd}efgh");
+    }
+
+    #[test]
+    fn single_line_trimmed_and_unquoted_secret_values_are_masked() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("QUOTED", "\"superSecretToken99\""),
+            SecretInput::value("PADDED", "  anotherSecretValue88  "),
+        ]);
+        assert_eq!(
+            mask_str(&ps, "tok=superSecretToken99"),
+            "tok=[hidden:QUOTED]"
+        );
+        assert_eq!(
+            mask_str(&ps, "val=anotherSecretValue88"),
+            "val=[hidden:PADDED]"
+        );
+    }
+
+    #[test]
+    fn retained_capacity_stays_bounded_after_dense_match_burst() {
+        let ps = PatternSet::build(&[SecretInput::value("S", "AAAA")]);
+        let mut masker = Masker::new(Arc::clone(&ps));
+        let mut out = Vec::new();
+        let burst = b"AAAA ".repeat(4000);
+        masker.feed(&burst, &mut out);
+        assert!(
+            masker.retained_capacity() <= 64 * 1024,
+            "steady retained capacity grew to {} bytes",
+            masker.retained_capacity()
+        );
+        masker.finish(&mut out);
+        assert!(
+            masker.retained_capacity() <= 64 * 1024,
+            "post-finish retained capacity grew to {} bytes",
+            masker.retained_capacity()
+        );
+    }
+
+    #[test]
+    fn short_final_base64_pem_lines_with_single_equals_are_masked() {
+        let pem = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7\n",
+            "Qx3AbCd=\n",
+            "-----END PRIVATE KEY-----\n",
+        );
+        let pem2 = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7\n",
+            "Qx3AbCdEfGh=\n",
+            "-----END PRIVATE KEY-----\n",
+        );
+        let ps = PatternSet::build(&[
+            SecretInput::value("PEM1", pem),
+            SecretInput::value("PEM2", pem2),
+        ]);
+        assert_eq!(mask_str(&ps, "line=Qx3AbCd= end"), "line=[hidden:PEM1] end");
+        assert_eq!(
+            mask_str(&ps, "line=Qx3AbCdEfGh= end"),
+            "line=[hidden:PEM2] end"
+        );
+    }
+
+    #[test]
+    fn db_url_display_hides_multi_segment_or_secret_paths_and_hex_usernames() {
+        assert_eq!(
+            format_hidden_display(
+                "DB",
+                "postgresql://user:pass@host:5432/db/secret_path_segment"
+            ),
+            "postgresql://user:[hidden]@host:5432/[hidden]"
+        );
+        assert_eq!(
+            format_hidden_display(
+                "DB",
+                &format!(
+                    "postgresql://user:pass@host:5432/{}",
+                    synthetic_stripe_key()
+                )
+            ),
+            "postgresql://user:[hidden]@host:5432/[hidden]"
+        );
+        assert_eq!(
+            format_hidden_display(
+                "DB",
+                "postgresql://deadbeef0123456789abcdef:pass@host:5432/app"
+            ),
+            "postgresql://[hidden]:[hidden]@host:5432/app"
+        );
+        assert_eq!(
+            format_hidden_display("DB", "postgresql://postgres:pass@host:5432/my_app_db"),
+            "postgresql://postgres:[hidden]@host:5432/my_app_db"
+        );
+    }
+
+    #[test]
+    fn trim_buffer_preserves_resolved_c2_left_context_for_word_boundary() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("DB", "postgres"),
+            SecretInput::value("TOK", "abcdef123456"),
+        ]);
+        // `µ` is `\xc2\xb5` (non-C1 UTF-8 letter, word char). When trimmed
+        // across a diverging anchor boundary, `µpostgres` must match one-shot.
+        let doc = "x=\x1b^abcdef123456 \u{00b5}postgres end\n";
+        let oneshot = mask_bytes(&ps, doc.as_bytes());
+        for split in 1..doc.len() {
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(&doc.as_bytes()[..split], &mut out);
+            m.feed(&doc.as_bytes()[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+    }
+
+    #[test]
+    fn aws_style_slash_secret_gets_truncated_prefix_masking() {
+        let aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYz9k3QmLp7v";
+        let ps = PatternSet::build(&[SecretInput::value("AWS_SECRET", aws_secret)]);
+        let truncated = format!("key={}...", &aws_secret[..20]);
+        let masked = mask_str(&ps, &truncated);
+        assert!(
+            !masked.contains("wJalrXUtnFEMI"),
+            "truncated AWS-style key with '/' leaked: {masked}"
+        );
+        // Normal file path still must NOT trigger prefix masking.
+        let path_secret = "/Users/alice/projects/secret/credentials.json";
+        let path_ps = PatternSet::build(&[SecretInput::value("PATH", path_secret)]);
+        assert_eq!(
+            mask_str(&path_ps, "/Users/alice/projects/other"),
+            "/Users/alice/projects/other"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn disjoint_alphabet_idle_release_across_escapes_never_leaks_secret_runs(
+            split_in_secret in 4usize..14,
+            esc_kind in 0u8..4,
+            release_offset_delta in 0usize..10,
+            use_raw_release in any::<bool>(),
+        ) {
+            let secret = "Q7Z9X2M4K8W5V3N6P1R0";
+            let ps = PatternSet::build(&[
+                SecretInput::value("S", secret),
+                SecretInput::value("N", "31415926535abcdef"),
+            ]);
+            let esc: &[u8] = match esc_kind {
+                0 => b"\x1b[31m",
+                1 => b"\x1b]0;title\x07",
+                2 => b"\x1bP1$r\x1b\\",
+                _ => b"\x9b1;32m",
+            };
+            let mut doc = Vec::new();
+            doc.extend_from_slice(b"pre=");
+            doc.extend_from_slice(&secret.as_bytes()[..split_in_secret]);
+            doc.extend_from_slice(esc);
+            doc.extend_from_slice(&secret.as_bytes()[split_in_secret..]);
+            doc.extend_from_slice(b" post\n");
+
+            let rel_pos = (4 + split_in_secret + release_offset_delta).min(doc.len() - 1);
+            let mut m = Masker::new(Arc::clone(&ps));
+            let mut out = Vec::new();
+            m.feed(&doc[..rel_pos], &mut out);
+            m.release(
+                if use_raw_release {
+                    Release::Raw
+                } else {
+                    Release::Masked
+                },
+                &mut out,
+            );
+            m.feed(&doc[rel_pos..], &mut out);
+            m.finish(&mut out);
+
+            for (u, r) in [(false, false), (true, false), (true, true)] {
+                let rendered = text_in_reading(&out, u, r);
+                for win in secret.as_bytes().windows(5) {
+                    prop_assert!(
+                        !rendered.windows(win.len()).any(|w| w == win),
+                        "leaked 5-byte run {:?} at rel_pos={} esc_kind={} reading=({u},{r}) out={:?}",
+                        String::from_utf8_lossy(win),
+                        rel_pos,
+                        esc_kind,
+                        String::from_utf8_lossy(&rendered)
+                    );
+                }
+            }
+        }
     }
 
     proptest! {

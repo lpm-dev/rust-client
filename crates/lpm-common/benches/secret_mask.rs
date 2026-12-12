@@ -243,6 +243,53 @@ fn bench_throughput(c: &mut Criterion) {
             black_box(out.len())
         });
     });
+
+    let non_div_ps = PatternSet::build(&[
+        SecretInput::value("S0", "AAAA"),
+        SecretInput::value("S1", "ABCDEFGHIJKL"),
+    ]);
+    let mut non_div_chunk = Vec::with_capacity(16 * 1024 + 64);
+    for _ in 0..1820 {
+        non_div_chunk.extend_from_slice(b"AAAA\x1b[0m ");
+    }
+    non_div_chunk.extend_from_slice(b"ABCDEF\x1b^x\x9cGHIJKL");
+    let mut non_div_corpus = Vec::with_capacity(div_bytes + non_div_chunk.len());
+    while non_div_corpus.len() < div_bytes {
+        non_div_corpus.extend_from_slice(&non_div_chunk);
+    }
+    non_div_corpus.truncate(div_bytes);
+    div_group.bench_function("non_diverging_before_diverging_16k", |b| {
+        let mut out = Vec::with_capacity(div_bytes + 1024);
+        b.iter(|| {
+            out.clear();
+            let mut masker = Masker::new(Arc::clone(&non_div_ps));
+            for chunk in non_div_corpus.chunks(non_div_chunk.len()) {
+                masker.feed(black_box(chunk), &mut out);
+            }
+            masker.finish(&mut out);
+            black_box(out.len())
+        });
+    });
+
+    let esc_div_ps = PatternSet::build(&[SecretInput::value("S", "abcdefghi")]);
+    let esc_div_unit = b"abcd\x1b[\x9dmefghi";
+    let mut esc_div_corpus = Vec::with_capacity(div_bytes + esc_div_unit.len());
+    while esc_div_corpus.len() < div_bytes {
+        esc_div_corpus.extend_from_slice(esc_div_unit);
+    }
+    esc_div_corpus.truncate(div_bytes);
+    div_group.bench_function("dense_diverging_escape_slot_16k", |b| {
+        let mut out = Vec::with_capacity(div_bytes + 1024);
+        b.iter(|| {
+            out.clear();
+            let mut masker = Masker::new(Arc::clone(&esc_div_ps));
+            for chunk in esc_div_corpus.chunks(16 * 1024) {
+                masker.feed(black_box(chunk), &mut out);
+            }
+            masker.finish(&mut out);
+            black_box(out.len())
+        });
+    });
     div_group.finish();
 }
 

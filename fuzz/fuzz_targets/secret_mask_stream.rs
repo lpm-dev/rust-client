@@ -100,6 +100,7 @@ fn assert_no_leaks(
     secrets: &[SecretInput],
     raw_labels: &[Vec<u8>],
     labels: &[Vec<u8>],
+    stream_views: &[Vec<u8>; 4],
     oneshot_views: &[Vec<u8>; 4],
     output: &[u8],
     check_tail_window: bool,
@@ -114,9 +115,15 @@ fn assert_no_leaks(
             let active_labels = if idx == 0 { raw_labels } else { labels };
             assert!(!contains_outside_labels(view, active_labels, bytes));
         }
-        // Tail/window oracle: any 8-byte suffix masked in one-shot must not
-        // survive verbatim in streamed output.
-        if check_tail_window && bytes.len() >= 10 {
+        // Tail/window oracle: when a secret actually appeared in the input
+        // stream and its 8-byte suffix was masked in one-shot, that suffix must
+        // not survive verbatim in streamed/released output.
+        if check_tail_window
+            && bytes.len() >= 10
+            && stream_views
+                .iter()
+                .any(|sv| sv.windows(bytes.len()).any(|w| w == bytes))
+        {
             let tail = &bytes[bytes.len() - 8..];
             for (idx, view) in views.iter().enumerate() {
                 let active_labels = if idx == 0 { raw_labels } else { labels };
@@ -180,6 +187,7 @@ fuzz_target!(|data: &[u8]| {
     let labels = exact_mask_labels(secrets.len());
     let raw_labels = exact_raw_mask_labels(&labels);
     let ps = PatternSet::build(&secrets);
+    let stream_views = collect_views(stream);
     let oneshot = mask_bytes(&ps, stream);
     let oneshot_views = collect_views(&oneshot);
 
@@ -202,8 +210,24 @@ fuzz_target!(|data: &[u8]| {
     masker.finish(&mut reused);
     assert_eq!(reused, oneshot);
 
-    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &oneshot, false);
-    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &chunked, true);
+    assert_no_leaks(
+        &secrets,
+        &raw_labels,
+        &labels,
+        &stream_views,
+        &oneshot_views,
+        &oneshot,
+        false,
+    );
+    assert_no_leaks(
+        &secrets,
+        &raw_labels,
+        &labels,
+        &stream_views,
+        &oneshot_views,
+        &chunked,
+        true,
+    );
 
     // Without base64 left-widening (all secrets < 12 bytes) and within the
     // escape hold cap, chunked output matches one-shot output byte for byte.
@@ -234,7 +258,15 @@ fuzz_target!(|data: &[u8]| {
         ridx += 1;
     }
     masker_rel.finish(&mut rel_out);
-    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &rel_out, false);
+    assert_no_leaks(
+        &secrets,
+        &raw_labels,
+        &labels,
+        &stream_views,
+        &oneshot_views,
+        &rel_out,
+        true,
+    );
 
     // Exercise interactive `min_hold` combined with mid-stream toggles and
     // idle releases.
@@ -261,5 +293,67 @@ fuzz_target!(|data: &[u8]| {
         midx += 1;
     }
     masker_min.finish(&mut min_out);
-    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &min_out, false);
+    assert_no_leaks(
+        &secrets,
+        &raw_labels,
+        &labels,
+        &stream_views,
+        &oneshot_views,
+        &min_out,
+        true,
+    );
+
+    // Exercise >2 KiB escape-payload carry path and idle-release progress on
+    // open string controls when driven by the mode byte.
+    if (mode_byte & 0x40) != 0
+        && let Some(first) = secrets.first()
+        && is_always_masked_single_line(first.value.as_slice())
+        && first.value.len() >= 10
+        && !first.value.iter().any(|&b| b == 0x1b || b == 0x07 || b >= 0x80)
+    {
+        let s = first.value.as_slice();
+        let split = (schedule_bits as usize % (s.len() - 4)) + 2;
+        let st: &[u8] = match mode_byte & 0x03 {
+            0 => b"\x07",
+            1 => b"\x1b\\",
+            2 => b"\xc2\x9c",
+            _ => b"\x9c",
+        };
+        let mut long_doc = Vec::with_capacity(s.len() + 2600);
+        long_doc.extend_from_slice(b" ");
+        long_doc.extend_from_slice(&s[..split]);
+        long_doc.extend_from_slice(b"\x1b]0;");
+        long_doc.extend(std::iter::repeat_n(b'x', 2500));
+        long_doc.extend_from_slice(st);
+        long_doc.extend_from_slice(&s[split..]);
+        long_doc.extend_from_slice(b" \n");
+
+        let long_stream_views = collect_views(&long_doc);
+        let long_oneshot = mask_bytes(&ps, &long_doc);
+        let long_oneshot_views = collect_views(&long_oneshot);
+        let mut m_long = Masker::new(Arc::clone(&ps));
+        let mut long_out = Vec::with_capacity(long_doc.len());
+        for chunk in long_doc.chunks(512) {
+            m_long.feed(chunk, &mut long_out);
+        }
+        m_long.finish(&mut long_out);
+        assert_no_leaks(
+            &secrets[..1],
+            &raw_labels,
+            &labels,
+            &long_stream_views,
+            &long_oneshot_views,
+            &long_out,
+            true,
+        );
+
+        let mut m_prog = Masker::new(Arc::clone(&ps));
+        let mut prog_out = Vec::new();
+        m_prog.feed(b"u ", &mut prog_out);
+        m_prog.feed(&s[..split.max(4)], &mut prog_out);
+        m_prog.feed(b"\x9eEnter prompt: ", &mut prog_out);
+        m_prog.release(Release::Masked, &mut prog_out);
+        assert_eq!(m_prog.pending(), 0);
+        m_prog.finish(&mut prog_out);
+    }
 });
