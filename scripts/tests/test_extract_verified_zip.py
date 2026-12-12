@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import stat
 from types import SimpleNamespace
 from pathlib import Path
@@ -57,16 +58,16 @@ class ProblemTests(unittest.TestCase):
 
     def test_a_path_named_twice_is_refused(self):
         self.assertEqual(extract.problems(['same.txt', 'other.txt', 'same.txt']),
-                         ['the archive names same.txt more than once'])
+                         ["the archive names 'same.txt' more than once"])
 
     def test_names_differing_only_in_case_are_one_path_on_macos_and_windows(self):
         self.assertEqual(extract.problems(['value.txt', 'VALUE.txt']),
-                         ['the archive names VALUE.txt and value.txt, one path on a disk that ignores case'])
+                         ["the archive names 'VALUE.txt' and 'value.txt', one path on a disk that ignores case"])
         self.assertNotEqual(extract.problems(['nested/value.txt', 'NESTED/other.txt', 'nested']), [])
 
     def test_a_path_used_as_both_file_and_directory_is_refused(self):
         self.assertEqual(extract.problems(['folder', 'folder/value.txt']),
-                         ['the archive uses folder as both a file and a directory'])
+                         ["the archive uses 'folder' as both a file and a directory"])
         self.assertEqual(extract.problems(['folder/', 'folder/value.txt']), [])
 
 
@@ -83,7 +84,7 @@ class EntryProblemTests(unittest.TestCase):
     def test_symlinks_and_other_special_entries_are_refused(self):
         for mode in (stat.S_IFLNK | 0o777, stat.S_IFIFO | 0o644, stat.S_IFCHR | 0o644):
             self.assertEqual(extract.entry_problems([entry('special', mode=mode)]),
-                             ['the archive holds special, which is not a regular file or directory'], oct(mode))
+                             ["the archive holds 'special', which is not a regular file or directory"], oct(mode))
 
     def test_an_entry_whose_stored_and_decoded_names_differ_is_refused(self):
         # Python 3.14 takes an entry's name from its Unicode path field when
@@ -107,7 +108,7 @@ class MainTests(unittest.TestCase):
             output = Path(directory, 'output')
             status, errors = run(str(archive), str(output))
             self.assertEqual(status, 1)
-            self.assertIn('../escape.txt', errors)
+            self.assertIn(repr('../escape.txt'), errors)
             self.assertFalse(output.exists())
             self.assertFalse(Path(directory, 'escape.txt').exists())
 
@@ -134,7 +135,7 @@ class MainTests(unittest.TestCase):
             output = Path(directory, 'output')
             status, errors = run(str(path), str(output))
             self.assertEqual(status, 1)
-            self.assertIn('link, which is not a regular file or directory', errors)
+            self.assertIn("'link', which is not a regular file or directory", errors)
             self.assertFalse(output.exists())
 
     def test_an_archive_that_fails_while_extracting_leaves_nothing_behind(self):
@@ -150,6 +151,34 @@ class MainTests(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertIn('second.txt', errors)
             self.assertFalse(output.exists(), 'a failed extraction must not block the next try')
+
+    def test_an_empty_archive_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = archive_with(directory)
+            output = Path(directory, 'output')
+            self.assertEqual(run(str(archive), str(output)), (1, 'the archive holds nothing\n'))
+            self.assertFalse(output.exists())
+
+    def test_a_newline_in_a_name_cannot_start_a_line_in_the_log(self):
+        for names in (['bad\n::error::forged'], ['dup\n::warning::x', 'dup\n::warning::x']):
+            for problem in extract.problems(names):
+                self.assertNotIn('\n', problem, names)
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows keeps no Unix permission bits')
+    def test_permission_bits_come_back_as_unzip_restored_them_but_never_setuid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'artifact.zip')
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, mode in (('tool', 0o755), ('state.json', 0o600), ('setuid', 0o4755), ('plain.txt', 0)):
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.external_attr = ((stat.S_IFREG | mode) << 16) if mode else 0
+                    archive.writestr(info, 'x')
+            output = Path(directory, 'output')
+            self.assertEqual(run(str(path), str(output)), (0, ''))
+            modes = {name: stat.S_IMODE(os.stat(output / name).st_mode) for name in ('tool', 'state.json', 'setuid')}
+            self.assertEqual(modes, {'tool': 0o755, 'state.json': 0o600, 'setuid': 0o755})
+            self.assertFalse(os.stat(output / 'plain.txt').st_mode & 0o111, 'an entry without modes gets the default')
 
     def test_an_existing_output_directory_is_never_reused(self):
         with tempfile.TemporaryDirectory() as directory:

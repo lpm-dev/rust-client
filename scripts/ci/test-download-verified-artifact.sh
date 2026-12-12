@@ -37,7 +37,7 @@ import zipfile
 
 warnings.simplefilter('ignore')
 with zipfile.ZipFile(sys.argv[1], 'w') as archive:
-    for entry in sys.stdin.read().splitlines():
+    for entry in filter(None, sys.stdin.read().splitlines()):
         name, _, content = entry.partition('=')
         # Store the name exactly: on Windows zipfile would store \ as /.
         info = zipfile.ZipInfo(name)
@@ -84,9 +84,17 @@ expect_refusal() {
   fi
 }
 
+# expect_absent <path>: a refused download left nothing behind.
+expect_absent() {
+  if [ -e "$1" ]; then
+    echo "a refused download left $1 behind" >&2
+    exit 1
+  fi
+}
+
 expect_refusal "artifact digest mismatch" \
   download "$fixture/artifact.zip" "sha256:$(printf '0%.0s' {1..64})" "$fixture/mismatch"
-test ! -e "$fixture/mismatch"
+expect_absent "$fixture/mismatch"
 
 expect_refusal "artifact output directory already exists" \
   download "$fixture/artifact.zip" "$(digest_of "$fixture/artifact.zip")" "$fixture/output"
@@ -103,7 +111,11 @@ for entries in "../escape.txt=x" "/absolute.txt=x" "nested/../../escape.txt=x" '
   make_archive "$archive" $entries
   set +f
   expect_refusal "the archive " download "$archive" "$(digest_of "$archive")" "$fixture/unsafe-output-$case_number"
-  test ! -e "$fixture/unsafe-output-$case_number"
+  expect_absent "$fixture/unsafe-output-$case_number"
 done
+
+make_archive "$fixture/empty.zip"
+expect_refusal "the archive holds nothing" download "$fixture/empty.zip" "$(digest_of "$fixture/empty.zip")" "$fixture/empty-output"
+expect_absent "$fixture/empty-output"
 
 echo "verified artifact downloads pass"

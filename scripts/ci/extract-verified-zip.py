@@ -9,9 +9,8 @@ extraction fails. Python's zipfile is used because runner images don't
 promise Info-ZIP's zipinfo and unzip: the Windows image dropped zipinfo with
 Git for Windows 2.56.1.windows.2.
 
-Unlike unzip, it restores no Unix file modes, and it refuses symlinks. No
-release job runs a file straight from an extracted artifact: binaries are
-copied and made executable, or served, or packed.
+Like unzip, it restores the permission bits an entry recorded on Unix, but
+never setuid, setgid or sticky bits, and it refuses symlinks.
 
 usage: extract-verified-zip.py <archive> <new-output-directory>
 """
@@ -34,7 +33,7 @@ RESERVED = re.compile(r'^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$
 def name_problem(name):
     """Why one entry name is unsafe, or None."""
     if name.startswith('/'):
-        return f'the archive holds the absolute path {name}'
+        return f'the archive holds the absolute path {name!r}'
     if UNSAFE_CHARACTER.search(name):
         return f'the archive holds the unsafe path {name!r}'
     parts = name[:-1].split('/') if name.endswith('/') else name.split('/')
@@ -59,15 +58,15 @@ def problems(names):
         key = name.rstrip('/').casefold()
         if key in seen:
             first = seen[key]
-            found.append(f'the archive names {name} more than once' if first == name else
-                         f'the archive names {name} and {first}, one path on a disk that ignores case')
+            found.append(f'the archive names {name!r} more than once' if first == name else
+                         f'the archive names {name!r} and {first!r}, one path on a disk that ignores case')
             continue
         seen[key] = name
         parts = key.split('/')
         directories.update('/'.join(parts[:depth]) for depth in range(1, len(parts)))
         (directories if is_directory else files).add(key)
     for key in sorted(files & directories):
-        found.append(f'the archive uses {seen[key].rstrip("/")} as both a file and a directory')
+        found.append(f'the archive uses {seen[key].rstrip("/")!r} as both a file and a directory')
     return found
 
 
@@ -81,7 +80,7 @@ def entry_problems(entries):
             found.append(f'the archive names {entry.orig_filename!r} two ways: also {entry.filename!r}')
         kind = stat.S_IFMT(entry.external_attr >> 16) if entry.create_system == UNIX else 0
         if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
-            found.append(f'the archive holds {entry.orig_filename}, which is not a regular file or directory')
+            found.append(f'the archive holds {entry.orig_filename!r}, which is not a regular file or directory')
     return found
 
 
@@ -95,13 +94,16 @@ def extract(archive, entries, output):
             name = entry.orig_filename
             target = os.path.join(output, *name.rstrip('/').split('/'))
             if not os.path.realpath(target).startswith(root + os.sep):
-                raise ValueError(f'{name} would land outside {output}')
+                raise ValueError(f'{name!r} would land outside {output}')
             if name.endswith('/'):
                 os.makedirs(target, exist_ok=True)
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with archive.open(entry) as source, open(target, 'xb') as destination:
                 shutil.copyfileobj(source, destination, 1 << 20)
+            mode = stat.S_IMODE(entry.external_attr >> 16) & 0o777
+            if entry.create_system == UNIX and mode and os.name == 'posix':
+                os.chmod(target, mode)
     except BaseException:
         shutil.rmtree(output, ignore_errors=True)
         raise
@@ -122,6 +124,9 @@ def main(arguments):
         return 1
     with archive:
         entries = archive.infolist()
+        if not entries:
+            print('the archive holds nothing', file=sys.stderr)
+            return 1
         # On Windows zipfile reads a backslash in a name as /, so the names
         # are checked as the archive stores them.
         found = problems([entry.orig_filename for entry in entries]) or entry_problems(entries)
