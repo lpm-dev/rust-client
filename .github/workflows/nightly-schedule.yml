@@ -1,0 +1,40 @@
+name: Nightly schedule
+
+# GitHub delivers this repository's scheduled events many hours late, so a
+# nightly cron can't pick its hour. This fires every two hours instead; a
+# firing that lands in the UK night starts the nightly if none has run
+# tonight. npm/release/nightly-schedule.mjs decides.
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly-schedule
+  cancel-in-progress: false
+
+jobs:
+  start:
+    name: Start tonight's nightly
+    if: github.repository == 'lpm-dev/rust-client' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: npm/release
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Start the nightly when it is due
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node npm/release/nightly-schedule.mjs --repository "$GITHUB_REPOSITORY"
