@@ -5,48 +5,126 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 use lpm_common::secret_mask::{
     Masker, MIN_PATTERN_BYTES, PatternSet, Release, SecretInput, WORD_BOUNDARY_MAX_CHARS,
-    is_setting_shaped_bytes, mask_bytes, render_reading_text,
+    format_hidden_display, is_setting_shaped_bytes, mask_bytes, render_reading_text,
 };
 
-fn strip_mask_labels(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"[hidden")
-            && let Some(close) = bytes[i..].iter().position(|&b| b == b']')
-        {
-            out.push(0);
-            i += close + 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"[lpm-session]") {
-            out.push(0);
-            i += b"[lpm-session]".len();
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+fn exact_mask_labels(secret_count: usize) -> Vec<Vec<u8>> {
+    let mut labels = Vec::with_capacity(secret_count + 2);
+    labels.push(b"[hidden]".to_vec());
+    labels.push(b"[lpm-session]".to_vec());
+    for idx in 0..secret_count {
+        labels.push(format!("[hidden:S{idx}]").into_bytes());
     }
-    out
+    labels
 }
 
-fn assert_no_leaks(secrets: &[SecretInput], output: &[u8]) {
-    let raw_stripped = strip_mask_labels(output);
-    let readings = [
-        strip_mask_labels(&render_reading_text(output, false, false)),
-        strip_mask_labels(&render_reading_text(output, true, false)),
-        strip_mask_labels(&render_reading_text(output, true, true)),
-    ];
+/// Raw-byte mask tokens also include the engine's 2-byte ST ground reset
+/// (`\x1b\\`) when emitted immediately before a mask label so a secret ending
+/// in `\x1b` cannot be falsely synthesized by plain prefix bytes adjacent to a
+/// ground-reset mask. Rendered terminal views strip `\x1b\\` already and use
+/// `exact_mask_labels` directly.
+fn exact_raw_mask_labels(labels: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut raw = Vec::with_capacity(labels.len() * 2);
+    for label in labels {
+        let mut with_reset = Vec::with_capacity(2 + label.len());
+        with_reset.extend_from_slice(b"\x1b\\");
+        with_reset.extend_from_slice(label);
+        raw.push(with_reset);
+    }
+    raw.extend(labels.iter().cloned());
+    raw
+}
+
+/// Splits `bytes` around ONLY the exact mask labels this engine can emit so
+/// neither literal `[hidden ...]` spans in the input nor a synthetic sentinel
+/// byte can conceal a leak or fabricate a false match across a mask label.
+fn split_outside_exact_mask_labels<'a>(bytes: &'a [u8], labels: &[Vec<u8>]) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched_len = 0usize;
+        for label in labels {
+            if bytes[i..].starts_with(label) {
+                matched_len = label.len();
+                break;
+            }
+        }
+        if matched_len > 0 {
+            if i > seg_start {
+                parts.push(&bytes[seg_start..i]);
+            }
+            i += matched_len;
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        parts.push(&bytes[seg_start..]);
+    }
+    parts
+}
+
+fn contains_outside_labels(bytes: &[u8], labels: &[Vec<u8>], needle: &[u8]) -> bool {
+    split_outside_exact_mask_labels(bytes, labels)
+        .into_iter()
+        .any(|part| part.windows(needle.len()).any(|w| w == needle))
+}
+
+fn is_always_masked_single_line(bytes: &[u8]) -> bool {
+    if bytes.contains(&b'\n') {
+        return false;
+    }
+    let trimmed = bytes.trim_ascii();
+    if matches!(trimmed.first(), Some(b'{' | b'[')) {
+        return false;
+    }
+    let char_len = match std::str::from_utf8(bytes) {
+        Ok(s) => s.chars().count(),
+        Err(_) => bytes.len(),
+    };
+    char_len > WORD_BOUNDARY_MAX_CHARS && !is_setting_shaped_bytes(bytes)
+}
+
+fn collect_views(output: &[u8]) -> [Vec<u8>; 4] {
+    [
+        output.to_vec(),
+        render_reading_text(output, false, false),
+        render_reading_text(output, true, false),
+        render_reading_text(output, true, true),
+    ]
+}
+
+fn assert_no_leaks(
+    secrets: &[SecretInput],
+    raw_labels: &[Vec<u8>],
+    labels: &[Vec<u8>],
+    oneshot_views: &[Vec<u8>; 4],
+    output: &[u8],
+    check_tail_window: bool,
+) {
+    let views = collect_views(output);
     for secret in secrets {
         let bytes = secret.value.as_slice();
-        let char_len = match std::str::from_utf8(bytes) {
-            Ok(s) => s.chars().count(),
-            Err(_) => bytes.len(),
-        };
-        if char_len > WORD_BOUNDARY_MAX_CHARS && !is_setting_shaped_bytes(bytes) {
-            assert!(!raw_stripped.windows(bytes.len()).any(|w| w == bytes));
-            for reading in &readings {
-                assert!(!reading.windows(bytes.len()).any(|w| w == bytes));
+        if !is_always_masked_single_line(bytes) {
+            continue;
+        }
+        for (idx, view) in views.iter().enumerate() {
+            let active_labels = if idx == 0 { raw_labels } else { labels };
+            assert!(!contains_outside_labels(view, active_labels, bytes));
+        }
+        // Tail/window oracle: any 8-byte suffix masked in one-shot must not
+        // survive verbatim in streamed output.
+        if check_tail_window && bytes.len() >= 10 {
+            let tail = &bytes[bytes.len() - 8..];
+            for (idx, view) in views.iter().enumerate() {
+                let active_labels = if idx == 0 { raw_labels } else { labels };
+                let in_oneshot =
+                    contains_outside_labels(&oneshot_views[idx], active_labels, tail);
+                if !in_oneshot {
+                    assert!(!contains_outside_labels(view, active_labels, tail));
+                }
             }
         }
     }
@@ -56,7 +134,8 @@ fuzz_target!(|data: &[u8]| {
     if data.len() < 12 {
         return;
     }
-    let secret_count = (data[0] as usize % 4) + 1;
+    let mode_byte = data[0];
+    let secret_count = (mode_byte as usize % 4) + 1;
     let mut cursor = 1usize;
     let mut secrets = Vec::with_capacity(secret_count);
     for idx in 0..secret_count {
@@ -79,13 +158,30 @@ fuzz_target!(|data: &[u8]| {
         (data[cursor + 1] as usize % 29) + 1,
         (data[cursor + 2] as usize % 5) + 1,
     ];
-    let stream = &data[cursor + 3..];
+    let schedule_bits = data[cursor + 3];
+    let stream = &data[cursor + 4..];
     if stream.is_empty() {
         return;
     }
 
+    // Exercise panic freedom of `PatternSet::build` and `format_hidden_display`
+    // on structured URL/JSON/YAML wrappers derived from the fuzz input.
+    if (mode_byte & 0x80) != 0
+        && let Ok(text) = std::str::from_utf8(stream)
+    {
+        let _ = format_hidden_display("FUZZ_KEY", text);
+        let structured = [
+            SecretInput::value("U", format!("https://user:{text}@host.example/p?t={text}")),
+            SecretInput::value("J", format!(r#"{{"{text}":"{text}"}}"#)),
+        ];
+        let _ = PatternSet::build(&structured);
+    }
+
+    let labels = exact_mask_labels(secrets.len());
+    let raw_labels = exact_raw_mask_labels(&labels);
     let ps = PatternSet::build(&secrets);
     let oneshot = mask_bytes(&ps, stream);
+    let oneshot_views = collect_views(&oneshot);
 
     let mut masker = Masker::new(Arc::clone(&ps));
     let mut chunked = Vec::with_capacity(stream.len());
@@ -100,17 +196,23 @@ fuzz_target!(|data: &[u8]| {
     }
     masker.finish(&mut chunked);
 
-    assert_no_leaks(&secrets, &oneshot);
-    assert_no_leaks(&secrets, &chunked);
+    // Verify `Masker` reuse after `finish()` produces identical output.
+    let mut reused = Vec::with_capacity(stream.len());
+    masker.feed(stream, &mut reused);
+    masker.finish(&mut reused);
+    assert_eq!(reused, oneshot);
 
-    // Without base64 left-widening (all secrets < 12 bytes), chunked output
-    // must match one-shot output byte for byte.
-    if secrets.iter().all(|s| s.value.len() < 12) {
+    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &oneshot, false);
+    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &chunked, true);
+
+    // Without base64 left-widening (all secrets < 12 bytes) and within the
+    // escape hold cap, chunked output matches one-shot output byte for byte.
+    if secrets.iter().all(|s| s.value.len() < 12) && stream.len() < 2048 {
         assert_eq!(chunked, oneshot);
     }
 
-    // Exercise idle release paths (`Release::Raw` and `Release::Masked`) and
-    // verify neither can leak a secret in raw output or any terminal reading.
+    // Exercise idle release paths (`Release::Raw` and `Release::Masked`) driven
+    // by fuzz input bits.
     let mut masker_rel = Masker::new(Arc::clone(&ps));
     let mut rel_out = Vec::with_capacity(stream.len());
     let mut rpos = 0;
@@ -119,7 +221,8 @@ fuzz_target!(|data: &[u8]| {
         let step = chunk_plan[ridx % chunk_plan.len()];
         let end = (rpos + step).min(stream.len());
         masker_rel.feed(&stream[rpos..end], &mut rel_out);
-        if masker_rel.pending() > 0 {
+        let bit = (schedule_bits >> (ridx % 8)) & 1;
+        if bit == 1 && masker_rel.pending() > 0 {
             let mode = if ridx % 3 == 0 {
                 Release::Masked
             } else {
@@ -131,9 +234,10 @@ fuzz_target!(|data: &[u8]| {
         ridx += 1;
     }
     masker_rel.finish(&mut rel_out);
-    assert_no_leaks(&secrets, &rel_out);
+    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &rel_out, false);
 
-    // Exercise interactive `min_hold` path.
+    // Exercise interactive `min_hold` combined with mid-stream toggles and
+    // idle releases.
     let mut masker_min = Masker::new(Arc::clone(&ps));
     masker_min.set_min_hold(MIN_PATTERN_BYTES);
     let mut min_out = Vec::with_capacity(stream.len());
@@ -142,10 +246,20 @@ fuzz_target!(|data: &[u8]| {
     while mpos < stream.len() {
         let step = chunk_plan[midx % chunk_plan.len()];
         let end = (mpos + step).min(stream.len());
+        if midx > 0 && ((schedule_bits >> (midx % 8)) & 1) == 1 {
+            masker_min.set_min_hold(if midx % 2 == 0 {
+                MIN_PATTERN_BYTES
+            } else {
+                0
+            });
+        }
         masker_min.feed(&stream[mpos..end], &mut min_out);
+        if midx % 4 == 1 && masker_min.pending() > 0 {
+            masker_min.release(Release::Raw, &mut min_out);
+        }
         mpos = end;
         midx += 1;
     }
     masker_min.finish(&mut min_out);
-    assert_no_leaks(&secrets, &min_out);
+    assert_no_leaks(&secrets, &raw_labels, &labels, &oneshot_views, &min_out, false);
 });

@@ -182,6 +182,7 @@ pub(crate) struct PatternInfo {
     pub(crate) b64_left: u8,
     pub(crate) b64_right: u8,
     pub(crate) b64_pad: u8,
+    pub(crate) b64_std: bool,
     pub(crate) b64_url: bool,
     pub(crate) right_context: u8,
     pub(crate) leaf: bool,
@@ -204,13 +205,10 @@ const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 #[inline]
-pub(crate) fn is_b64_char(byte: u8, url: bool) -> bool {
+pub(crate) fn is_b64_char(byte: u8, std: bool, url: bool) -> bool {
     byte.is_ascii_alphanumeric()
-        || if url {
-            byte == b'-' || byte == b'_'
-        } else {
-            byte == b'+' || byte == b'/'
-        }
+        || (std && (byte == b'+' || byte == b'/'))
+        || (url && (byte == b'-' || byte == b'_'))
 }
 
 #[inline]
@@ -411,6 +409,18 @@ fn is_json_public_metadata_key(key: &str) -> bool {
         || (bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"_cert_url"))
 }
 
+fn is_secret_like_json_key(key: &str) -> bool {
+    if known_key_prefix(key).is_some() {
+        return true;
+    }
+    let bytes = key.as_bytes();
+    bytes.len() >= 20
+        && bytes.iter().any(u8::is_ascii_digit)
+        && bytes.iter().any(u8::is_ascii_uppercase)
+        && bytes.iter().any(u8::is_ascii_lowercase)
+        && looks_high_entropy_prefix(&bytes[..MIN_PREFIX_SECRET_BYTES])
+}
+
 fn collect_json_secret_leaves(
     json: &serde_json::Value,
     out: &mut Vec<Zeroizing<Vec<u8>>>,
@@ -419,8 +429,17 @@ fn collect_json_secret_leaves(
     match json {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
+                if is_secret_like_json_key(k) {
+                    out.push(Zeroizing::new(k.as_bytes().to_vec()));
+                }
                 if is_json_public_metadata_key(k) {
                     *has_metadata_key = true;
+                    if matches!(
+                        v,
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                    ) {
+                        collect_json_secret_leaves(v, out, has_metadata_key);
+                    }
                     continue;
                 }
                 match v {
@@ -521,8 +540,18 @@ fn extract_kv_line(trimmed: &[u8]) -> Option<(&[u8], &[u8])> {
     let line = line.strip_prefix(b"export ").map_or(line, trim_ascii);
     if let Some(eq) = line.iter().position(|&b| b == b'=') {
         let key = trim_ascii(&line[..eq]);
-        if is_kv_identifier(key) {
-            let val = strip_optional_quotes(trim_ascii(&line[eq + 1..]));
+        let raw_val = trim_ascii(&line[eq + 1..]);
+        // Base64 / PEM final lines ending in `==` or alphanumeric `=` padding
+        // are secret payload lines, not `KEY=VALUE` assignments.
+        let is_b64_padding = raw_val == b"="
+            || (raw_val.is_empty()
+                && key.len() >= 12
+                && !key.contains(&b'_')
+                && !key.contains(&b'.')
+                && !key.contains(&b'-')
+                && (key.iter().any(u8::is_ascii_lowercase) || key.iter().any(u8::is_ascii_digit)));
+        if !is_b64_padding && is_kv_identifier(key) {
+            let val = strip_optional_quotes(raw_val);
             return Some((key, val));
         }
     }
@@ -885,23 +914,28 @@ impl BuilderCtx<'_> {
             }
             return;
         }
+        let needs_right_wb = pattern_needs_right_wb(pattern.as_slice());
         if let Some(&existing_idx) = self.seen.get(pattern.as_slice()) {
             let info = &mut self.out.infos[existing_idx];
             if !info.has_direct_match {
                 info.has_direct_match = true;
                 info.key = key;
                 info.word_boundary = word_boundary;
-                if word_boundary {
-                    info.right_context = info.right_context.max(1);
-                }
-                if let Some((l, r, pad, url)) = b64 {
-                    info.b64_left = l;
-                    info.b64_right = r;
-                    info.b64_pad = pad;
-                    info.b64_url = url;
-                    info.right_context = info.right_context.max(r + pad);
+            } else {
+                info.word_boundary &= word_boundary;
+            }
+            if let Some((l, r, pad, url)) = b64 {
+                info.b64_left = info.b64_left.max(l);
+                info.b64_right = info.b64_right.max(r);
+                info.b64_pad = info.b64_pad.max(pad);
+                if url {
+                    info.b64_url = true;
+                } else {
+                    info.b64_std = true;
                 }
             }
+            info.right_context =
+                (info.b64_right + info.b64_pad).max(u8::from(info.word_boundary && needs_right_wb));
             return;
         }
         if !self.within_budget(pattern.len()) {
@@ -918,16 +952,18 @@ impl BuilderCtx<'_> {
             word_boundary,
             ..PatternInfo::default()
         };
-        if word_boundary {
-            info.right_context = 1;
-        }
         if let Some((l, r, pad, url)) = b64 {
             info.b64_left = l;
             info.b64_right = r;
             info.b64_pad = pad;
-            info.b64_url = url;
-            info.right_context = r + pad;
+            if url {
+                info.b64_url = true;
+            } else {
+                info.b64_std = true;
+            }
         }
+        info.right_context =
+            (info.b64_right + info.b64_pad).max(u8::from(word_boundary && needs_right_wb));
         self.out.patterns.push(pattern);
         self.out.infos.push(info);
         self.pending_prefixes.push(Vec::new());
@@ -1078,12 +1114,17 @@ impl BuilderCtx<'_> {
             lines.pop();
         }
         if lines.len() <= 1 {
-            self.push_direct(
-                key,
-                needs_word_boundary(value),
-                Zeroizing::new(value.to_vec()),
-                None,
-            );
+            let effective = lines.first().copied().unwrap_or(value);
+            if effective.len() >= MIN_PATTERN_BYTES
+                && (force_secret || !is_setting_shaped_bytes(effective))
+            {
+                self.push_direct(
+                    key,
+                    needs_word_boundary(effective),
+                    Zeroizing::new(effective.to_vec()),
+                    None,
+                );
+            }
             return;
         }
         if lines.len() > MAX_LINES_PER_SECRET {
@@ -1126,6 +1167,40 @@ impl BuilderCtx<'_> {
         }
     }
 
+    fn index_json_leaves(
+        &mut self,
+        key: u32,
+        value: &[u8],
+        leaves: &[Zeroizing<Vec<u8>>],
+        has_metadata_key: bool,
+        force_secret: bool,
+    ) {
+        let mut any_leaf_qualified = false;
+        for leaf in leaves {
+            if leaf.len() >= MIN_PATTERN_BYTES && (force_secret || !is_setting_shaped_bytes(leaf)) {
+                any_leaf_qualified = true;
+            }
+            self.index_value(key, leaf, force_secret, 1);
+            for cred in extract_url_credentials(leaf) {
+                self.index_value(key, &cred, force_secret, 2);
+                let decoded = percent_decode(&cred);
+                if decoded.as_slice() != cred.as_slice() {
+                    self.index_value(key, &decoded, force_secret, 2);
+                }
+            }
+            for query_val in url_secret_query_values(leaf) {
+                self.index_value(key, &query_val, force_secret, 2);
+                let decoded = percent_decode(&query_val);
+                if decoded.as_slice() != query_val.as_slice() {
+                    self.index_value(key, &decoded, force_secret, 2);
+                }
+            }
+        }
+        if value.len() <= MAX_PATTERN_BYTES && (!any_leaf_qualified || !has_metadata_key) {
+            self.push_exact_and_json(key, value, needs_word_boundary(value));
+        }
+    }
+
     fn index_value(&mut self, key: u32, value: &[u8], force_secret: bool, depth: u8) {
         if value.len() < MIN_PATTERN_BYTES {
             self.out.skipped_short += 1;
@@ -1143,36 +1218,10 @@ impl BuilderCtx<'_> {
         if depth == 0
             && let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(value)
         {
-            let mut any_leaf_qualified = false;
-            for leaf in &leaves {
-                if leaf.len() >= MIN_PATTERN_BYTES
-                    && (force_secret || !is_setting_shaped_bytes(leaf))
-                {
-                    any_leaf_qualified = true;
-                }
-                self.index_value(key, leaf, force_secret, 1);
-                for cred in extract_url_credentials(leaf) {
-                    self.index_value(key, &cred, force_secret, 1);
-                    let decoded = percent_decode(&cred);
-                    if decoded.as_slice() != cred.as_slice() {
-                        self.index_value(key, &decoded, force_secret, 1);
-                    }
-                }
-                for query_val in url_secret_query_values(leaf) {
-                    self.index_value(key, &query_val, force_secret, 1);
-                    let decoded = percent_decode(&query_val);
-                    if decoded.as_slice() != query_val.as_slice() {
-                        self.index_value(key, &decoded, force_secret, 1);
-                    }
-                }
-            }
-            if value.len() <= MAX_PATTERN_BYTES && (!any_leaf_qualified || !has_metadata_key) {
-                self.push_exact_and_json(key, value, needs_word_boundary(value));
-            }
+            self.index_json_leaves(key, value, &leaves, has_metadata_key, force_secret);
             return;
         }
 
-        let wb = needs_word_boundary(value);
         let mut lines: Vec<&[u8]> = value
             .split(|&b| b == b'\n')
             .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
@@ -1181,24 +1230,40 @@ impl BuilderCtx<'_> {
             lines.pop();
         }
         let multi_line = lines.len() > 1;
+        let effective = if !multi_line {
+            lines.first().copied().unwrap_or(value)
+        } else {
+            value
+        };
+        if !multi_line {
+            if effective.len() < MIN_PATTERN_BYTES {
+                self.out.skipped_short += 1;
+                return;
+            }
+            if !force_secret && is_setting_shaped_bytes(effective) {
+                self.out.skipped_setting += 1;
+                return;
+            }
+        }
+        let wb = needs_word_boundary(effective);
 
         if !multi_line {
-            if value.len() <= MAX_PATTERN_BYTES {
-                self.push_full_variants(key, value, wb);
+            if effective.len() <= MAX_PATTERN_BYTES {
+                self.push_full_variants(key, effective, wb);
             } else {
-                self.push_exact_and_json(key, value, false);
-                if value.len() <= MAX_LONG_VARIANT_BYTES {
-                    self.push_direct(key, false, url_component_encode(value, false), None);
-                    self.push_direct(key, false, url_rfc3986_encode(value, false), None);
+                self.push_exact_and_json(key, effective, false);
+                if effective.len() <= MAX_LONG_VARIANT_BYTES {
+                    self.push_direct(key, false, url_component_encode(effective, false), None);
+                    self.push_direct(key, false, url_rfc3986_encode(effective, false), None);
                     for url in [false, true] {
                         for align in 0..3 {
-                            let (core, _, _, _) = b64_core(value, align, url);
+                            let (core, _, _, _) = b64_core(effective, align, url);
                             self.push_direct(key, false, core, None);
                         }
                     }
                 }
             }
-            for (trigger, full) in prefix_triggers_for_value(value) {
+            for (trigger, full) in prefix_triggers_for_value(effective) {
                 self.push_prefix_trigger(key, trigger, full);
             }
         } else {
@@ -1238,39 +1303,43 @@ impl BuilderCtx<'_> {
             }
         }
 
+        if depth <= 1 {
+            for cred in extract_url_credentials(effective) {
+                self.index_value(key, &cred, force_secret, 2);
+                let decoded = percent_decode(&cred);
+                if decoded.as_slice() != cred.as_slice() {
+                    self.index_value(key, &decoded, force_secret, 2);
+                }
+            }
+
+            for query_val in url_secret_query_values(effective) {
+                self.index_value(key, &query_val, force_secret, 2);
+                let decoded = percent_decode(&query_val);
+                if decoded.as_slice() != query_val.as_slice() {
+                    self.index_value(key, &decoded, force_secret, 2);
+                }
+            }
+        }
+
         if depth > 0 {
             return;
         }
 
-        for cred in extract_url_credentials(value) {
-            self.index_value(key, &cred, force_secret, 1);
-            let decoded = percent_decode(&cred);
-            if decoded.as_slice() != cred.as_slice() {
-                self.index_value(key, &decoded, force_secret, 1);
-            }
-        }
-
-        for query_val in url_secret_query_values(value) {
-            self.index_value(key, &query_val, force_secret, 1);
-            let decoded = percent_decode(&query_val);
-            if decoded.as_slice() != query_val.as_slice() {
-                self.index_value(key, &decoded, force_secret, 1);
-            }
-        }
-
-        if value.windows(2).any(|w| w == b"\\n") && value.windows(11).any(|w| w == b"-----BEGIN ") {
+        if effective.windows(2).any(|w| w == b"\\n")
+            && effective.windows(11).any(|w| w == b"-----BEGIN ")
+        {
             let unescaped = Zeroizing::new(
-                String::from_utf8_lossy(value)
+                String::from_utf8_lossy(effective)
                     .replace("\\n", "\n")
                     .into_bytes(),
             );
             self.index_value(key, &unescaped, force_secret, 1);
         }
 
-        if value.len() >= 16
+        if effective.len() >= 16
             && !multi_line
-            && value.iter().all(|&b| is_any_b64_char(b) || b == b'=')
-            && let Some(decoded) = b64_decode(value)
+            && effective.iter().all(|&b| is_any_b64_char(b) || b == b'=')
+            && let Some(decoded) = b64_decode(effective)
         {
             let printable = decoded
                 .iter()
@@ -1278,14 +1347,7 @@ impl BuilderCtx<'_> {
                 .count();
             if decoded.len() >= 8 && printable * 10 >= decoded.len() * 9 {
                 if let Some((leaves, has_metadata_key)) = parse_json_secret_leaves(&decoded) {
-                    if decoded.len() <= MAX_PATTERN_BYTES
-                        && (leaves.is_empty() || !has_metadata_key)
-                    {
-                        self.push_exact_and_json(key, &decoded, needs_word_boundary(&decoded));
-                    }
-                    for leaf in leaves {
-                        self.index_value(key, &leaf, force_secret, 1);
-                    }
+                    self.index_json_leaves(key, &decoded, &leaves, has_metadata_key, force_secret);
                 } else {
                     self.index_value(key, &decoded, force_secret, 1);
                 }
@@ -1391,4 +1453,27 @@ pub(crate) fn build_variants(secrets: &[SecretInput]) -> BuiltPatterns {
     }
 
     built
+}
+
+#[inline]
+fn pattern_needs_right_wb(bytes: &[u8]) -> bool {
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    let last_char = if last < 0x80 {
+        Some(last as char)
+    } else {
+        let floor = bytes.len().saturating_sub(4);
+        let mut found = None;
+        for start in (floor..bytes.len()).rev() {
+            if !(0x80..=0xbf).contains(&bytes[start]) {
+                found = std::str::from_utf8(&bytes[start..])
+                    .ok()
+                    .and_then(|s| s.chars().next_back());
+                break;
+            }
+        }
+        found
+    };
+    last_char.is_none_or(|ch| ch.is_alphanumeric() || ch == '_')
 }

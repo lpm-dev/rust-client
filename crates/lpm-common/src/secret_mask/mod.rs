@@ -854,15 +854,28 @@ mod tests {
         masker.feed(&big, &mut out);
         assert_eq!(out, big);
         assert!(
-            masker.retained_capacity() <= 256 * 1024,
+            masker.retained_capacity() <= 80 * 1024,
             "retained scratch capacity stayed oversized after drain: {}",
             masker.retained_capacity()
         );
         masker.finish(&mut out);
         assert!(
-            masker.retained_capacity() <= 256 * 1024,
+            masker.retained_capacity() <= 80 * 1024,
             "retained scratch capacity stayed oversized after finish: {}",
             masker.retained_capacity()
+        );
+
+        // Steady-state 16 KiB ANSI chunks stay <= 64 KiB per stream so 20
+        // concurrent dev streams remain well under the 2 MiB budget.
+        let mut steady = Masker::new(Arc::clone(&ps));
+        let mut steady_out = Vec::new();
+        for chunk in big.chunks(16 * 1024) {
+            steady.feed(chunk, &mut steady_out);
+        }
+        assert!(
+            steady.retained_capacity() <= 64 * 1024,
+            "16 KiB ANSI stream retained {} bytes (> 64 KiB)",
+            steady.retained_capacity()
         );
     }
 
@@ -1261,26 +1274,40 @@ mod tests {
         assert_eq!(chunked, oneshot);
     }
 
-    fn strip_mask_labels_for_check(bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
+    fn contains_outside_exact_labels(bytes: &[u8], needle: &[u8]) -> bool {
+        const EXACT_LABELS: &[&[u8]] = &[
+            b"[hidden]",
+            b"[lpm-session]",
+            b"[hidden:K0]",
+            b"[hidden:K1]",
+            b"[hidden:K2]",
+            b"[hidden:K3]",
+            b"[hidden:S0]",
+            b"[hidden:S1]",
+            b"[hidden:S2]",
+            b"[hidden:S3]",
+        ];
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i..].starts_with(b"[hidden")
-                && let Some(close) = bytes[i..].iter().position(|&b| b == b']')
-            {
-                out.push(0);
-                i += close + 1;
+            if let Some(label) = EXACT_LABELS.iter().find(|l| bytes[i..].starts_with(l)) {
+                if i > seg_start
+                    && bytes[seg_start..i]
+                        .windows(needle.len())
+                        .any(|w| w == needle)
+                {
+                    return true;
+                }
+                i += label.len();
+                seg_start = i;
                 continue;
             }
-            if bytes[i..].starts_with(b"[lpm-session]") {
-                out.push(0);
-                i += b"[lpm-session]".len();
-                continue;
-            }
-            out.push(bytes[i]);
             i += 1;
         }
-        out
+        seg_start < bytes.len()
+            && bytes[seg_start..]
+                .windows(needle.len())
+                .any(|w| w == needle)
     }
 
     #[test]
@@ -1691,16 +1718,14 @@ mod tests {
                         ("release", &rel_out),
                         ("min_hold", &min_out),
                     ] {
-                        let stripped_raw = strip_mask_labels_for_check(output);
                         assert!(
-                            !stripped_raw.windows(bytes.len()).any(|w| w == bytes),
+                            !contains_outside_exact_labels(output, bytes),
                             "case {case} {label} leaked raw secret {bytes:?}\ndoc={doc:?}\noutput={output:?}"
                         );
                         for (u, r) in [(false, false), (true, false), (true, true)] {
                             let rendered = text_in_reading(output, u, r);
-                            let stripped = strip_mask_labels_for_check(&rendered);
                             assert!(
-                                !stripped.windows(bytes.len()).any(|w| w == bytes),
+                                !contains_outside_exact_labels(&rendered, bytes),
                                 "case {case} {label} leaked in reading ({u},{r}) secret {bytes:?}\ndoc={doc:?}\noutput={output:?}\nrendered={rendered:?}"
                             );
                         }
@@ -1722,6 +1747,1908 @@ mod tests {
         }
     }
 
+    #[test]
+    fn escape_view_state_at_and_raw_of_text_match_sequential_step_exhaustively() {
+        fn ref_step(raw: &[u8], initial: escape::EscapeState, pos: usize) -> escape::EscapeState {
+            let mut st = initial;
+            let mut resolved = false;
+            for &b in &raw[..pos] {
+                st.step(b, &mut resolved);
+            }
+            st
+        }
+
+        fn ref_text_and_map(raw: &[u8], initial: escape::EscapeState) -> (Vec<u8>, Vec<usize>) {
+            let mut st = initial;
+            let mut text = Vec::new();
+            let mut map = Vec::new();
+            let mut pending_c2: Option<usize> = None;
+            let mut resolved = false;
+            for (i, &b) in raw.iter().enumerate() {
+                let class = st.step(b, &mut resolved);
+                if let Some(c2_pos) = pending_c2.take()
+                    && !resolved
+                {
+                    text.push(0xc2);
+                    map.push(c2_pos);
+                }
+                match class {
+                    escape::ByteClass::PendingC2 => pending_c2 = Some(i),
+                    escape::ByteClass::Text => {
+                        text.push(b);
+                        map.push(i);
+                    }
+                    escape::ByteClass::Seq => {}
+                }
+            }
+            (text, map)
+        }
+
+        let targeted: &[&[u8]] = &[
+            b"abc\x1b\x9dxyz",
+            b"\x1b \x9d",
+            b"\x1bP\x1b\xffx",
+            b"\x1b\xc2\xa0",
+            b"\x1b\xc2\x1b[31m",
+            b"\x1b\nPq9x.K2mW7",
+            b"\x1b]0;\x1b\n\n\nabc",
+            b"\x1b]0;abc\x1b\\def",
+            b"\x1b\xe2\x80\x80abc",
+            b"a\x1b[31m\xc2\xa0",
+        ];
+        let mut view = escape::EscapeView::default();
+        for &buf in targeted {
+            for (u, r) in [(false, false), (true, false), (true, true)] {
+                let init = escape::EscapeState::reading(u, r);
+                view.build(buf, init);
+                let (exp_text, exp_map) = ref_text_and_map(buf, init);
+                assert_eq!(view.text, exp_text, "text mismatch on {buf:?} ({u},{r})");
+                for (ti, &ri) in exp_map.iter().enumerate() {
+                    assert_eq!(
+                        view.raw_of_text(ti),
+                        ri,
+                        "raw_of_text({ti}) mismatch on {buf:?} ({u},{r})"
+                    );
+                }
+                for pos in 0..=buf.len() {
+                    assert_eq!(
+                        view.state_at(buf, init, pos),
+                        ref_step(buf, init, pos),
+                        "state_at({pos}) mismatch on {buf:?} ({u},{r})"
+                    );
+                    assert_eq!(
+                        view.raw_text_before_cut(pos),
+                        exp_map.partition_point(|&rp| rp < pos),
+                        "raw_text_before_cut({pos}) mismatch on {buf:?} ({u},{r})"
+                    );
+                }
+            }
+        }
+
+        let alpha: &[u8] =
+            b"aP]X^_[m;0\x1b\n\r\x07\x18\x1a\x7f\\\xc2\x80\x90\x98\x9b\x9c\x9d\x9e\x9f\xa0\xe2\xff";
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..5_000 {
+            let (u, r) = match next() % 3 {
+                0 => (false, false),
+                1 => (true, false),
+                _ => (true, true),
+            };
+            let mut init = escape::EscapeState::reading(u, r);
+            let pre_len = (next() % 5) as usize;
+            let mut resolved = false;
+            for _ in 0..pre_len {
+                init.step(alpha[(next() as usize) % alpha.len()], &mut resolved);
+            }
+            let n = ((next() % 40) + 1) as usize;
+            let mut buf = Vec::with_capacity(n);
+            for _ in 0..n {
+                buf.push(alpha[(next() as usize) % alpha.len()]);
+            }
+            view.build(&buf, init);
+            let (exp_text, exp_map) = ref_text_and_map(&buf, init);
+            assert_eq!(view.text, exp_text);
+            for (ti, &ri) in exp_map.iter().enumerate() {
+                assert_eq!(view.raw_of_text(ti), ri);
+            }
+            for pos in 0..=buf.len() {
+                assert_eq!(
+                    view.state_at(&buf, init, pos),
+                    ref_step(&buf, init, pos),
+                    "state_at({pos}) mismatch init={init:?} buf={buf:?}"
+                );
+                assert_eq!(
+                    view.raw_text_before_cut(pos),
+                    exp_map.partition_point(|&rp| rp < pos)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escape_split_after_prefix_trigger_or_shorter_secret_never_leaks_tail() {
+        let tok = "Zq9xK2mW7pL4vR8tN3bYa";
+        let ps = PatternSet::build(&[SecretInput::value("TOK", tok)]);
+        for sep in [
+            &b"\x1b[31m"[..],
+            &b"\x1b[?25l"[..],
+            &b"\xc2\x9b31m"[..],
+            &b"\x9b31m"[..],
+            &b"\x1b]0;t\x07"[..],
+        ] {
+            let mut doc = b"log: ".to_vec();
+            doc.extend_from_slice(&tok.as_bytes()[..12]);
+            doc.extend_from_slice(sep);
+            doc.extend_from_slice(&tok.as_bytes()[12..]);
+            doc.extend_from_slice(b" end\n");
+            let oneshot = mask_bytes(&ps, &doc);
+            for split in 1..doc.len() {
+                let mut m = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "split {split} diverged for sep {sep:?}");
+                assert!(
+                    !out.windows(9).any(|w| w == &tok.as_bytes()[12..]),
+                    "tail leaked at split {split}"
+                );
+            }
+        }
+
+        // Shorter secret that is a prefix of a longer secret split by SGR.
+        let ps2 = PatternSet::build(&[
+            SecretInput::value("LONG", "Zq9x.K2mW7pL4vR8tN3bYa"),
+            SecretInput::value("SHORT", "Zq9x.K2mW7"),
+        ]);
+        let doc2 = b"v=Zq9x.K2mW7\x1b[0mpL4vR8tN3bYa\n";
+        let oneshot2 = mask_bytes(&ps2, doc2);
+        for split in 1..doc2.len() {
+            let mut m = Masker::new(Arc::clone(&ps2));
+            let mut out = Vec::new();
+            m.feed(&doc2[..split], &mut out);
+            m.feed(&doc2[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot2, "short/long split {split} diverged");
+        }
+    }
+
+    #[test]
+    fn esc_c0_before_string_opener_emits_reset_and_masks_later_secret() {
+        let tok = "Pq9x.K2mW7pL4vR8tN3bY";
+        let ps = PatternSet::build(&[SecretInput::value("TOK", tok)]);
+        for c0 in [b'\n', b'\r', 0x07] {
+            let mut doc = vec![0x1b, c0];
+            doc.extend_from_slice(tok.as_bytes());
+            doc.extend_from_slice(b" again ");
+            doc.extend_from_slice(&tok.as_bytes()[..6]);
+            doc.extend_from_slice(b"\x1b[31m");
+            doc.extend_from_slice(&tok.as_bytes()[6..]);
+            doc.extend_from_slice(b" end\n");
+            let oneshot = mask_bytes(&ps, &doc);
+            for split in 1..doc.len() {
+                let mut m = Masker::new(Arc::clone(&ps));
+                let mut out = Vec::new();
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "ESC+{c0:#x} split {split} diverged");
+            }
+        }
+
+        // C0 inside StringEscape (`\x1b]0;\x1b\n...`) + 1-byte streaming.
+        let ps2 = PatternSet::build(&[
+            SecretInput::value("K1", "Psecret123456"),
+            SecretInput::value("K2", "SECRETKEY999999"),
+        ]);
+        let mut m2 = Masker::new(Arc::clone(&ps2));
+        let mut out2 = Vec::new();
+        m2.feed(b"\x1b]0;\x1b\n\n\n\n\n", &mut out2);
+        m2.feed(b"aSECRETKEY\x1b[31m999999\n", &mut out2);
+        m2.finish(&mut out2);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            assert!(
+                !text_in_reading(&out2, u, r)
+                    .windows(15)
+                    .any(|w| w == b"SECRETKEY999999"),
+                "C0-in-StringEscape leaked in ({u},{r}): {out2:?}"
+            );
+        }
+
+        let stream3 = b"\x9eZZZZZZZZZZ\x1b\x07Psecret123456ZZZZZZZZZZSECRETKEY\x1b[31m999999\n";
+        let out3 = stream_with_chunks(&ps2, stream3, &[1]);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            assert!(
+                !text_in_reading(&out3, u, r)
+                    .windows(15)
+                    .any(|w| w == b"SECRETKEY999999"),
+                "1-byte ESC BEL P leaked in ({u},{r}): {out3:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn osc_to_non_osc_switch_and_stray_c2_trigger_divergence_rescan() {
+        // OSC (`StringControl(true)`) switching to PM (`StringControl(false)`) inside a region.
+        let ps1 = PatternSet::build(&[
+            SecretInput::value("S0", "ABCDEFGHIJKL"),
+            SecretInput::value("S1", "SECRETKEY999999"),
+        ]);
+        let out1 = mask_bytes(
+            &ps1,
+            b"\x1b]0;\x9cABCDEF\x1b^x\x9cGHIJKL\x07\x9eSECRETKEY\x1b[31m999999\n",
+        );
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            assert!(
+                !text_in_reading(&out1, u, r)
+                    .windows(15)
+                    .any(|w| w == b"SECRETKEY999999"),
+                "OSC->PM switch leaked in ({u},{r}): {out1:?}"
+            );
+        }
+
+        // Stray 0xC2 before a diverging masked region must not blind post-region rescan.
+        let ps2 = PatternSet::build(&[
+            SecretInput::value("S0", "ABCDEFGHIJKLMNOP"),
+            SecretInput::value("S1", "SECRETKEY999999"),
+        ]);
+        let out2 = mask_bytes(
+            &ps2,
+            b"\xc2ABCDEFGH\x1b[31\x9emIJKLMNOPSECRETKEY\x9b31m999999\n",
+        );
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            assert!(
+                !text_in_reading(&out2, u, r)
+                    .windows(15)
+                    .any(|w| w == b"SECRETKEY999999"),
+                "stray 0xC2 blinded divergence in ({u},{r}): {out2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_mask_never_clobbers_subsequent_region_reset_or_loses_continuation() {
+        // Case 1: Release::Masked emits tail mask before a diverging region.
+        let ps1 = PatternSet::build(&[
+            SecretInput::value("S0", "xxxx111122223333"),
+            SecretInput::value("S1", "11112222xxxx"),
+            SecretInput::value("S2", "SECRETKEY999999"),
+        ]);
+        let mut m1 = Masker::new(Arc::clone(&ps1));
+        let mut o1 = Vec::new();
+        m1.feed(b"xxxx1111\x1b^x\x9c2222xxxx", &mut o1);
+        m1.release(Release::Masked, &mut o1);
+        m1.feed(&vec![b'Z'; 2200], &mut o1);
+        m1.feed(b"\x9eSECRETKEY\x1b[31m999999\n", &mut o1);
+        m1.finish(&mut o1);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            assert!(
+                !text_in_reading(&o1, u, r)
+                    .windows(15)
+                    .any(|w| w == b"SECRETKEY999999"),
+                "tail mask clobbered region reset in ({u},{r})"
+            );
+        }
+
+        // Case 2: Masked release during diverged-region rescan keeps continuation.
+        let k0 = "]bX/X+Byy@ XXxb+0-ybb/1%x.]B1";
+        let k1 = "^ 1A@%]B+]%Xx=xA";
+        let ps2 = PatternSet::build(&[SecretInput::value("K0", k0), SecretInput::value("K1", k1)]);
+        let mut doc2 = vec![0x1b];
+        doc2.extend_from_slice(k0.as_bytes());
+        doc2.extend_from_slice(&k1.as_bytes()[..7]);
+        doc2.extend_from_slice(b"\x9d0;x\x9c");
+        doc2.extend_from_slice(&k1.as_bytes()[7..]);
+        doc2.extend_from_slice(b" end");
+        let mut m2 = Masker::new(Arc::clone(&ps2));
+        let mut o2 = Vec::new();
+        m2.feed(&doc2[..1], &mut o2);
+        m2.feed(&doc2[1..31], &mut o2);
+        m2.release(Release::Masked, &mut o2);
+        m2.feed(&doc2[31..], &mut o2);
+        m2.finish(&mut o2);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&o2, u, r);
+            assert!(
+                !rendered.windows(8).any(|w| w == &k1.as_bytes()[8..]),
+                "diverged rescan release leaked K1 in ({u},{r}): {o2:?} -> {rendered:?}"
+            );
+        }
+
+        // Case 3: already_covered region swallowing PM terminator still resets to Ground.
+        let ps3 = PatternSet::build(&[SecretInput::value("S0", "ABCDEFGHIJKL")]);
+        let mut m3 = Masker::new(Arc::clone(&ps3));
+        let mut o3 = Vec::new();
+        m3.feed(b"\x1b^xx\x9cABCDEF", &mut o3);
+        m3.release(Release::Masked, &mut o3);
+        m3.feed(b"\x1b\\GHIJKL visible_after_pm\n", &mut o3);
+        m3.finish(&mut o3);
+        assert!(
+            text_in_reading(&o3, false, false).ends_with(b" visible_after_pm\n"),
+            "already_covered region left PM open: {o3:?}"
+        );
+    }
+
+    #[test]
+    fn min_hold_raw_prefix_before_escape_and_long_osc_short_prefix_never_leak() {
+        // Short 1-3 byte prefix before a >2 KiB OSC followed by remainder in 512 B chunks.
+        let key = synthetic_stripe_key();
+        let ps = PatternSet::build(&[SecretInput::value("STRIPE", key.as_bytes())]);
+        let mut long_osc = key.as_bytes()[..3].to_vec();
+        long_osc.extend_from_slice(b"\x1b]0;");
+        long_osc.extend(std::iter::repeat_n(b'A', 3000));
+        long_osc.push(0x07);
+        long_osc.extend_from_slice(&key.as_bytes()[3..]);
+        long_osc.push(b'\n');
+        let out = stream_with_chunks(&ps, &long_osc, &[512]);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&out, u, r);
+            assert!(
+                !rendered
+                    .windows(key.len() - 3)
+                    .any(|w| w == &key.as_bytes()[3..]),
+                "3-byte prefix + >2 KiB OSC leaked in ({u},{r})"
+            );
+        }
+
+        // Interactive min_hold=4 with 1-byte echoed prefix before PM opener.
+        let ps2 = PatternSet::build(&[SecretInput::value("K0", "yy]AB0zAX")]);
+        let mut m2 = Masker::new(Arc::clone(&ps2));
+        m2.set_min_hold(MIN_PATTERN_BYTES);
+        let mut o2 = Vec::new();
+        m2.feed(b"y\x1b^x\x9cy]AB0zAX", &mut o2);
+        m2.release(Release::Raw, &mut o2);
+        m2.feed(b"\x1b[31\x9emy]AB0zAX\n", &mut o2);
+        m2.finish(&mut o2);
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            assert!(
+                !text_in_reading(&o2, u, r)
+                    .windows(9)
+                    .any(|w| w == b"yy]AB0zAX"),
+                "min_hold raw prefix leaked in ({u},{r}): {o2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diverging_gap_esc_backup_sgr_reemit_stale_bridge_and_dcs_absorption() {
+        // Gap-scan hold right after 0x1b stays chunk-invariant.
+        let ps1 = PatternSet::build(&[
+            SecretInput::value("S0", "ABCDEFGHIJKL"),
+            SecretInput::value("S1", "MNOPQRSTUVWX"),
+        ]);
+        let in1 = b"ABCDEF\x1b^x\x9cGHIJKL foo\x1bMNOPQRSTUVWX\n";
+        let one1 = mask_bytes(&ps1, in1);
+        let mut m1 = Masker::new(Arc::clone(&ps1));
+        let mut chk1 = Vec::new();
+        m1.feed(&in1[..26], &mut chk1);
+        m1.feed(&in1[26..], &mut chk1);
+        m1.finish(&mut chk1);
+        assert_eq!(chk1, one1, "gap-scan ESC backup diverged");
+
+        // Validated SGR inside a post-divergence region matches in one-shot and chunked.
+        let ps2 = PatternSet::build(&[SecretInput::value("K1", "1BaB]^/-ay")]);
+        let in2 = b"1BaB]^/\x1b^x\x9c-ay 1Ba\x1b[31mB]^/-ay\n";
+        assert_eq!(stream_with_chunks(&ps2, in2, &[1]), mask_bytes(&ps2, in2));
+
+        // Second DCS ESC absorption after a diverging first DCS matches in one-shot and chunked.
+        let ps3 = PatternSet::build(&[SecretInput::value("S0", "Pa]0")]);
+        let in3 = b"\x1bPa]0:[1\x8aP\x07\x00\x1bPa]0:[1\x8aa]0";
+        assert_eq!(
+            stream_with_chunks(&ps3, in3, &[3, 7, 1]),
+            mask_bytes(&ps3, in3)
+        );
+
+        // Stale Esc state after a region swallows `\x1b` must not produce phantom
+        // matches in one-shot that differ from chunked streaming.
+        let ps3b = PatternSet::build(&[SecretInput::value("S0", b"\0\0\0\0")]);
+        let in3b = b"\0\0\0\0\0\0\0\0\x1b\0\x05\0\0\0U\0U\0UU\0\0\0\0";
+        assert_eq!(
+            stream_with_chunks(&ps3b, in3b, &[5, 1, 1]),
+            mask_bytes(&ps3b, in3b)
+        );
+
+        // Short word-boundary secret after C1 escape survives chunk boundary right before it.
+        let ps4 = PatternSet::build(&[SecretInput::value("PIN", "b1a11011")]);
+        for c1 in [&b"\x9b31m"[..], &b"\xc2\x9b31m"[..]] {
+            let mut in4 = b"pin=".to_vec();
+            in4.extend_from_slice(c1);
+            in4.extend_from_slice(b"\x1b[0mb1a11011 ok");
+            let one4 = mask_bytes(&ps4, &in4);
+            for split in 1..in4.len() {
+                let mut m4 = Masker::new(Arc::clone(&ps4));
+                let mut out4 = Vec::new();
+                m4.feed(&in4[..split], &mut out4);
+                m4.feed(&in4[split..], &mut out4);
+                m4.finish(&mut out4);
+                assert_eq!(out4, one4, "C1 left-context split {split} diverged");
+            }
+        }
+
+        // Trickled 1-byte + SGR + Release::Raw does not repeat `[hidden:TOK]` per byte.
+        let tok = "Zq9xK2mW7pL4vR8tN3bYa";
+        let ps5 = PatternSet::build(&[SecretInput::value("TOK", tok)]);
+        let mut m5 = Masker::new(Arc::clone(&ps5));
+        let mut o5 = Vec::new();
+        for &b in tok.as_bytes() {
+            m5.feed(&[b, 0x1b, b'[', b'1', b'm'], &mut o5);
+            m5.release(Release::Raw, &mut o5);
+        }
+        m5.finish(&mut o5);
+        let label_count = o5
+            .windows(b"[hidden:TOK]".len())
+            .filter(|w| *w == b"[hidden:TOK]")
+            .count();
+        assert!(
+            label_count <= 1,
+            "trickled SGR repeated label {label_count} times: {o5:?}"
+        );
+    }
+
+    #[test]
+    fn pem_padding_trailing_newline_json_nested_keys_b64_url_and_dedup_variants() {
+        // PEM final line ending in `==` or `=` must be masked, not skipped as `KEY=VALUE`.
+        let pem = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7o4x2\n",
+            "Zx9qLp4ssW0rdAbCdEfGhIjKlMnOpQ==\n",
+            "-----END PRIVATE KEY-----\n"
+        );
+        let pem_single = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7o4x2\n",
+            "Zx9qLp4ssW0rdAbCdEfGhIjKlMnOpQ1=\n",
+            "-----END PRIVATE KEY-----\n"
+        );
+        let key = synthetic_stripe_key();
+        let b64_url_secret = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .encode("postgresql://app:p4ssW0rd-Zx9qL7@db.internal:5432/app")
+        };
+        let b64_json_secret = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(r#"{"DATABASE_URL":"postgres://app:JsonB64Pass99@db.internal/app"}"#)
+        };
+        let b64_json_fallback = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(r#"{"type":"basic","pin":"123456"}"#)
+        };
+        let json_key_map =
+            format!(r#"{{"{key}":true,"type":{{"private_key":"NestedUnderMetadata99"}}}}"#);
+
+        let ps = PatternSet::build(&[
+            SecretInput::value("TLS_KEY", pem),
+            SecretInput::value("TLS_KEY2", pem_single),
+            SecretInput::value("STRIPE_NL", format!("{key}\n")),
+            SecretInput::value("STRIPE_CRLF", format!("{key}_2\r\n")),
+            SecretInput::value("B64_URL", b64_url_secret),
+            SecretInput::value("B64_JSON", b64_json_secret),
+            SecretInput::value("B64_JSON_FB", b64_json_fallback),
+            SecretInput::value("JSON_MAP", json_key_map),
+            SecretInput::value("B64_DEDUP", "demoDemo12Z3c"),
+        ]);
+
+        assert_eq!(
+            mask_str(&ps, "Zx9qLp4ssW0rdAbCdEfGhIjKlMnOpQ=="),
+            "[hidden:TLS_KEY]"
+        );
+        assert_eq!(
+            mask_str(&ps, "Zx9qLp4ssW0rdAbCdEfGhIjKlMnOpQ1="),
+            "[hidden:TLS_KEY2]"
+        );
+        assert_eq!(
+            mask_str(&ps, &format!("Authorization: Bearer {key} status=401")),
+            "Authorization: Bearer [hidden:STRIPE_NL] status=401"
+        );
+        assert_eq!(
+            mask_str(&ps, &format!("token={key}_2 ok")),
+            "token=[hidden:STRIPE_CRLF] ok"
+        );
+        assert_eq!(
+            mask_str(&ps, "password authentication failed: p4ssW0rd-Zx9qL7"),
+            "password authentication failed: [hidden:B64_URL]"
+        );
+        assert_eq!(mask_str(&ps, "JsonB64Pass99"), "[hidden:B64_JSON]");
+        assert!(
+            mask_str(&ps, r#"{"type":"basic","pin":"123456"}"#).contains("[hidden:B64_JSON_FB]")
+        );
+        assert_eq!(mask_str(&ps, &key), "[hidden:STRIPE_NL]");
+        assert_eq!(mask_str(&ps, "NestedUnderMetadata99"), "[hidden:JSON_MAP]");
+
+        // Base64url widening masks the mixed `_` boundary char even when
+        // standard and URL-safe cores are identical, leaving only the unrelated
+        // `A=` suffix from the extra `0xf0` byte.
+        let b64url_sample = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE
+                .encode([b"demoDemo12Z3c".as_slice(), &[0xf0]].concat())
+        };
+        assert_eq!(mask_str(&ps, &b64url_sample), "[hidden:B64_DEDUP]A=");
+
+        // Deduplicated pattern takes the looser word_boundary flag regardless of input order.
+        let ps_ab = PatternSet::build(&[
+            SecretInput::value("A", "abcd/efg"),
+            SecretInput::value("B", "postgres://u:abcd%2Fefg@db.example.com/app"),
+        ]);
+        let ps_ba = PatternSet::build(&[
+            SecretInput::value("B", "postgres://u:abcd%2Fefg@db.example.com/app"),
+            SecretInput::value("A", "abcd/efg"),
+        ]);
+        assert_eq!(mask_str(&ps_ab, "pw=Xabcd%2FefgX"), "pw=X[hidden:A]X");
+        assert_eq!(mask_str(&ps_ba, "pw=Xabcd%2FefgX"), "pw=X[hidden:B]X");
+    }
+
+    #[test]
+    fn post_divergence_gap_scan_splits_when_escape_precedes_region() {
+        let ps = PatternSet::build(&[SecretInput::value("S0", b"\x00\x00\x00\x00")]);
+        let doc: &[u8] = &[
+            0x00, 0x00, 0x48, 0xff, 0xe3, 0x00, 0x1b, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x24,
+            0x00, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0xff, 0xe3, 0x00,
+            0x1b, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x24, 0x00, 0x1b, 0x00, 0x10, 0x30,
+        ];
+        let oneshot = mask_bytes(&ps, doc);
+        let by_one = stream_with_chunks(&ps, doc, &[1]);
+        assert_eq!(by_one, oneshot);
+        for split in 1..doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&doc[..split], &mut out);
+            m.feed(&doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+
+        // Merged slot commit starting before a diverging ESC run truncates at
+        // the diverging end so the following ESC final byte stays plain text.
+        let mut merged_doc = vec![0x00; 8];
+        merged_doc.push(0x1b);
+        merged_doc.extend_from_slice(&[0x00; 20]);
+        merged_doc.push(b'u');
+        merged_doc.extend_from_slice(&[0x00; 7]);
+        let oneshot_merged = mask_bytes(&ps, &merged_doc);
+        assert_eq!(oneshot_merged, b"[hidden:S0]u[hidden:S0]");
+        assert_eq!(stream_with_chunks(&ps, &merged_doc, &[1]), oneshot_merged);
+        for split in 1..merged_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&merged_doc[..split], &mut out);
+            m.feed(&merged_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_merged, "merged split={split}");
+        }
+
+        // UTF-8 lead byte after an ESC-ending match resyncs to Ground mode
+        // without splitting the following ESC-bridged match in one-shot mode.
+        let utf8_resync: &[u8] = &[
+            0x04, 0x00, 0x00, 0x1b, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x1b, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23,
+        ];
+        let oneshot_utf8 = mask_bytes(&ps, utf8_resync);
+        assert_eq!(stream_with_chunks(&ps, utf8_resync, &[1]), oneshot_utf8);
+        for split in 1..utf8_resync.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&utf8_resync[..split], &mut out);
+            m.feed(&utf8_resync[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_utf8, "utf8_resync split={split}");
+        }
+
+        // Stale pre-divergence DCS must not swallow a preceding word character
+        // and manufacture a spurious word-boundary match right where CSI resets
+        // that stale DCS back to Ground.
+        let ps_wb = PatternSet::build(&[SecretInput::value("S0", b"Pa]0")]);
+        let dcs_wb: &[u8] = b"\x1b\x00\x00Pa]0\x05\x07\x00o\x00\x00\xac\x000\x1b[1mPa]0 ";
+        let oneshot_dcs_wb = mask_bytes(&ps_wb, dcs_wb);
+        assert_eq!(
+            stream_with_chunks(&ps_wb, dcs_wb, &[1, 8, 1]),
+            oneshot_dcs_wb
+        );
+        for split in 1..dcs_wb.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_wb));
+            m.feed(&dcs_wb[..split], &mut out);
+            m.feed(&dcs_wb[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_dcs_wb, "dcs_wb split={split}");
+        }
+
+        // Chained ESC-ending matches inside a post-divergence gap must stop
+        // before emitting commits derived from the second match's stale ESC.
+        let chained_esc: &[u8] = b"\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00\x00U\x00U\x00U\x00UU\x00\x00\x00\x00\x04\x00";
+        let oneshot_chained = mask_bytes(&ps, chained_esc);
+        assert_eq!(stream_with_chunks(&ps, chained_esc, &[1]), oneshot_chained);
+        for split in 1..chained_esc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&chained_esc[..split], &mut out);
+            m.feed(&chained_esc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_chained, "chained_esc split={split}");
+        }
+
+        // Draining past an earlier diverging region while keeping a later
+        // diverging region's context bytes must advance `masked_non_ground_end`
+        // to the kept region's end rather than 0.
+        let ps_multi = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\xff\nU\x00\x00\x00\x00 \x00"),
+        ]);
+        let drained_doc: &[u8] =
+            b"\x00\x00\x00\x00\xb8\x00 \x00\x1b\x00\x04\x00\x00\x00\x00$\x00\x00\x00$\x00\x1b\x00\x04\x00\x00\x00\x00\x1b\x00\x00\x00\x00\x00\x00\x00";
+        let oneshot_drained = mask_bytes(&ps_multi, drained_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_multi, drained_doc, &[5, 1, 1]),
+            oneshot_drained
+        );
+        for split in 1..drained_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_multi));
+            m.feed(&drained_doc[..split], &mut out);
+            m.feed(&drained_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_drained, "drained split={split}");
+        }
+
+        // A region contained inside an active OSC (entering and leaving the
+        // same StringControl mode) must not split the post-divergence gap scan.
+        let osc_skip_doc: &[u8] = b"\x04\x00\x00\x00\x00\x00\x00]\x00\x00\x00\x00\x1b\x00\x05\x04\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_osc_skip = mask_bytes(&ps, osc_skip_doc);
+        assert_eq!(
+            stream_with_chunks(&ps, osc_skip_doc, &[1]),
+            oneshot_osc_skip
+        );
+
+        // Truncating a bridged slot commit at a diverging inner region must
+        // snap back to the last visible text byte rather than swallowing the
+        // inner NonText OSC region.
+        let ps_osc_inner = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+        ]);
+        let osc_inner_doc: &[u8] =
+            b"]\x00\x00\x00\x00\x1b\x00\x05\x04\x00\x00\x00\x00\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_osc_inner = mask_bytes(&ps_osc_inner, osc_inner_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_osc_inner, osc_inner_doc, &[1]),
+            oneshot_osc_inner
+        );
+
+        // Leading-ESC absorption must never steal an `0x1b` byte that already
+        // belongs to the end of the immediately preceding masked region.
+        let ps_esc_end = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"\x00\x00\x00\x1b"),
+        ]);
+        let esc_end_doc: &[u8] = b"\x00]\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x04\x00\x00]\x00\x00\x00\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_esc_end = mask_bytes(&ps_esc_end, esc_end_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_esc_end, esc_end_doc, &[1, 6, 5]),
+            oneshot_esc_end
+        );
+
+        // An inner commit covered by the current split region must not abort
+        // the post-divergence gap scan before it reaches subsequent gaps.
+        let ps_inner_div = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00o\x00\x00"),
+            SecretInput::value("S1", b"U]U\xff\xaeU\x04\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let inner_div_doc: &[u8] = b"\x05\x00\x1b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x00\xff\xff\xff\x1b\x00\x1b\x00\x05\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_inner_div = mask_bytes(&ps_inner_div, inner_div_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_inner_div, inner_div_doc, &[1, 5, 1]),
+            oneshot_inner_div
+        );
+
+        // A stale pre-divergence slot partial must not poison `mask_hold` /
+        // `max_text_partial` at EOF and erase subsequent distinct regions.
+        let ps_stale_hold = PatternSet::build(&[
+            SecretInput::value("S0", b"\xfe\xff<u"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00\x00\x04\x00\x00\x00"),
+            SecretInput::value("S2", b"\x1b\x00\x00]"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let stale_hold_doc: &[u8] = b"\x00\xff<uU\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\xd1\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\xd1\x00\x00\x00";
+        let oneshot_stale_hold = mask_bytes(&ps_stale_hold, stale_hold_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_stale_hold, stale_hold_doc, &[1, 1, 5]),
+            oneshot_stale_hold
+        );
+
+        // Truncating a bridged slot commit at an inner diverging region must
+        // revalidate the pre-divergence prefix rather than turning a 3-byte
+        // partial before the region into a fabricated mask.
+        let ps_reval = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\xff\xff\xff"),
+            SecretInput::value("S3", b"\xff\x00\x1b\x00"),
+        ]);
+        let reval_doc: &[u8] = b"\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00\x00U\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05";
+        let oneshot_reval = mask_bytes(&ps_reval, reval_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_reval, reval_doc, &[6, 1, 1]),
+            oneshot_reval
+        );
+
+        // A bridged commit spanning an OSC opened after an earlier diverging
+        // match must be truncated identically whether scanned in a live slot or
+        // in a post-divergence Ground gap scan, including when the OSC region
+        // reaches the end of the current buffer.
+        let ps_gap_bridge = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"UaX\x1b\x00\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x1b\x00\x05"),
+            SecretInput::value("S3", b"\x00\x00\x00\x1b"),
+        ]);
+        let gap_bridge_doc: &[u8] = b"\x00\x00Z\x00\x00\x00\x00\x1b\x00\x05\xfb\xff\xff\\\x00\x04\x00\x00]\x00\x00\x00\x17\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        for doc in [
+            gap_bridge_doc,
+            &gap_bridge_doc[..40],
+            &gap_bridge_doc[23..],
+            &gap_bridge_doc[23..40],
+        ] {
+            let oneshot = mask_bytes(&ps_gap_bridge, doc);
+            assert_eq!(stream_with_chunks(&ps_gap_bridge, doc, &[1]), oneshot);
+            for split in 1..doc.len() {
+                let mut out = Vec::new();
+                let mut m = Masker::new(Arc::clone(&ps_gap_bridge));
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "gap_bridge len={} split={split}", doc.len());
+            }
+        }
+
+        // A raw-C1 match that starts before an OSC opener (`0x9d`) and has no
+        // standalone match before an inner ESC-only commit must not be dropped
+        // by that inner commit.
+        let ps_raw_c1_span = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"R\x00\x00\x00"),
+        ]);
+        let raw_c1_span_doc: &[u8] = b"\xff\x00\x1b\x00\x00\x1b\x00\x00\x05\x00\x00:\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00]\x1b\x05\x00\x00U\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x05";
+        let oneshot_raw_c1_span = mask_bytes(&ps_raw_c1_span, raw_c1_span_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_raw_c1_span, raw_c1_span_doc, &[9, 24, 1]),
+            oneshot_raw_c1_span
+        );
+        for split in 1..raw_c1_span_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_raw_c1_span));
+            m.feed(&raw_c1_span_doc[..split], &mut out);
+            m.feed(&raw_c1_span_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_raw_c1_span, "raw_c1_span split={split}");
+        }
+
+        // A raw-C1 match starting before `0x9d` must also stay invariant under
+        // 1-byte chunking when an ESC-only match inside the OSC overlaps it.
+        let ps_raw_c1_1b = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00]\x00R"),
+        ]);
+        let raw_c1_1b_doc: &[u8] = b"\xff\xff\x00\xff\x00+\x00\x00\x1b\x00\x05\x00\x00:\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00(]\x1b\x05\x00\x00U\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x00\x05";
+        let oneshot_raw_c1_1b = mask_bytes(&ps_raw_c1_1b, raw_c1_1b_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_raw_c1_1b, raw_c1_1b_doc, &[1]),
+            oneshot_raw_c1_1b
+        );
+
+        // Soft-splitting a slot commit across a StringControl boundary must
+        // only happen when the pre-split match actually diverged to Ground.
+        let ps_non_div_pre = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00]\x00\x00"),
+        ]);
+        let non_div_pre_doc: &[u8] = b"\xff\x00\xff\x00+\x00\x00\x1b\x00\x05\x00\x00:\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00(]\x1b\x05\x00\x00U\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x00\x05";
+        let oneshot_non_div_pre = mask_bytes(&ps_non_div_pre, non_div_pre_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_non_div_pre, non_div_pre_doc, &[12, 1, 1]),
+            oneshot_non_div_pre
+        );
+
+        // Soft-splitting at a diverging inner region must also trigger when the
+        // inner region begins in `Esc` (right at the `]` OSC opener) and the
+        // pre-split match itself diverged into `Esc`.
+        let ps_esc_split = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x04\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x1b\x00\x05"),
+        ]);
+        let esc_split_doc: &[u8] =
+            b"\x00\x00\x00\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_esc_split = mask_bytes(&ps_esc_split, esc_split_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_esc_split, esc_split_doc, &[5, 1, 1]),
+            oneshot_esc_split
+        );
+        for split in 1..esc_split_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_esc_split));
+            m.feed(&esc_split_doc[..split], &mut out);
+            m.feed(&esc_split_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_esc_split, "esc_split split={split}");
+        }
+
+        // Soft-splitting must not chop off a visible text byte shared between
+        // an ESC-stripped commit and an overlapping raw commit that enters OSC
+        // on the following byte.
+        let ps_shared_text = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"\x00]\x00\x00"),
+            SecretInput::value("S2", b"\x00\xff\xff\xff"),
+            SecretInput::value("S3", b"\xff\x00\x1b\x00"),
+        ]);
+        let shared_text_doc: &[u8] = b"\x00\x1b\x00\x05\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00=\x00\x1b\x00\x05\x00\x00\x00U\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05";
+        let oneshot_shared_text = mask_bytes(&ps_shared_text, shared_text_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_shared_text, shared_text_doc, &[6, 1, 1]),
+            oneshot_shared_text
+        );
+        for split in 1..shared_text_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_shared_text));
+            m.feed(&shared_text_doc[..split], &mut out);
+            m.feed(&shared_text_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_shared_text, "shared_text split={split}");
+        }
+
+        // When an inner raw match merged a complete pre-exit OSC match with a
+        // later match in one-shot, a bridged slot commit whose pre-OSC prefix
+        // is not itself a match must still be dropped identically to chunked.
+        let merged_inner_doc: &[u8] =
+            b"\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_merged_inner = mask_bytes(&ps_esc_split, merged_inner_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_esc_split, merged_inner_doc, &[5, 1, 1]),
+            oneshot_merged_inner
+        );
+        for split in 1..merged_inner_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_esc_split));
+            m.feed(&merged_inner_doc[..split], &mut out);
+            m.feed(&merged_inner_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_merged_inner, "merged_inner split={split}");
+        }
+
+        // A region entered in CSI that closes back to Ground does not diverge
+        // from its post-mask Ground state and must not split the gap scan
+        // across adjacent regions.
+        let csi_ground_doc: &[u8] = b"\x1b\x05\x00\x1b\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00]\x1b[\x00\x00\x00]\x00\x00\x00\x00\x02\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_csi_ground = mask_bytes(&ps_inner_div, csi_ground_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_inner_div, csi_ground_doc, &[10, 1, 5]),
+            oneshot_csi_ground
+        );
+        for split in 1..csi_ground_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_inner_div));
+            m.feed(&csi_ground_doc[..split], &mut out);
+            m.feed(&csi_ground_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_csi_ground, "csi_ground split={split}");
+        }
+
+        // Overlapping ESC-stripped and raw matches separated across a chunk
+        // boundary must coalesce identically to one-shot.
+        let overlap_esc_raw_doc: &[u8] = b"\x00\x00\x10\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x05\x04\x00\x00]\x00\x00\x10\x00\x00\x00\x1b\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_overlap_esc_raw = mask_bytes(&ps_esc_split, overlap_esc_raw_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_esc_split, overlap_esc_raw_doc, &[5, 1, 1]),
+            oneshot_overlap_esc_raw
+        );
+        for split in 1..overlap_esc_raw_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_esc_split));
+            m.feed(&overlap_esc_raw_doc[..split], &mut out);
+            m.feed(&overlap_esc_raw_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(
+                out, oneshot_overlap_esc_raw,
+                "overlap_esc_raw split={split}"
+            );
+        }
+
+        // At EOF/flush, a stale slot partial that reaches into an earlier
+        // diverging region (which ends strictly before `len`) must be dropped
+        // so it cannot force `Release::Masked` and erase the post-region tail.
+        let ps_stale_eof = PatternSet::build(&[
+            SecretInput::value("S0", b"\xfe\xff<u"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00\x00\x04\x00\x00\x00"),
+            SecretInput::value("S2", b"\x1b\x00\x00]"),
+            SecretInput::value("S3", b"\x00\x00\x00U"),
+        ]);
+        let stale_eof_doc: &[u8] = b"\x00\x04\x00\x00\x00\x00\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\xd1\x1b\x00\x00]\x00\x00\x00\x00\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\xd1\x00\x00\x00";
+        let oneshot_stale_eof = mask_bytes(&ps_stale_eof, stale_eof_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_stale_eof, stale_eof_doc, &[1]),
+            oneshot_stale_eof
+        );
+        for split in 1..stale_eof_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_stale_eof));
+            m.feed(&stale_eof_doc[..split], &mut out);
+            m.feed(&stale_eof_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_stale_eof, "stale_eof split={split}");
+        }
+
+        // Raw-C1 APC (`0x9f`) containing a non-diverging raw match (`APC -> APC`)
+        // must not force-split a bridging raw-C1 commit when chunked by 1 byte.
+        let ps_apc_9f = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"U]UUUu:\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00UUu:\x00\x00\x00\x00"),
+        ]);
+        let apc_9f_doc: &[u8] =
+            b"\x00\x00\x04\x00\x00\x00\x00\x00\x9f\x00\x00\x00\x00\x00\x1b\x00UUUu:\x00\x00\x00\x00=\xff\xff\xff\xff\xff\xff\x00\x04\x00\x00";
+        let oneshot_apc_9f = mask_bytes(&ps_apc_9f, apc_9f_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_apc_9f, apc_9f_doc, &[1]),
+            oneshot_apc_9f
+        );
+        for split in 1..apc_9f_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_apc_9f));
+            m.feed(&apc_9f_doc[..split], &mut out);
+            m.feed(&apc_9f_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_apc_9f, "apc_9f split={split}");
+        }
+
+        // A raw-C1 commit whose tail past an overlapping inner raw match is
+        // plain identical text in both `Esc` and `Ground` must not be dropped
+        // when chunked before the inner raw match finishes growing.
+        let ps_plain_tail = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\xff\x00\x1b"),
+            SecretInput::value("S3", b"\x00\x1b\x00\x00"),
+        ]);
+        let plain_tail_doc: &[u8] = b"\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00\x00\x00\x00\x00 U\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x05";
+        let plain_tail_short_x: &[u8] = b"\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00x";
+        for doc in [plain_tail_doc, plain_tail_short_x] {
+            let oneshot = mask_bytes(&ps_plain_tail, doc);
+            assert_eq!(stream_with_chunks(&ps_plain_tail, doc, &[6, 1, 1]), oneshot);
+            for split in 1..doc.len() {
+                let mut out = Vec::new();
+                let mut m = Masker::new(Arc::clone(&ps_plain_tail));
+                m.feed(&doc[..split], &mut out);
+                m.feed(&doc[split..], &mut out);
+                m.finish(&mut out);
+                assert_eq!(out, oneshot, "plain_tail len={} split={split}", doc.len());
+            }
+        }
+
+        // A stray `0xc2` immediately after `ESC <C0>*` and before a masked
+        // region leaves the UTF-8 C1 reading in `Esc { pending_c2: true }` even
+        // when `has_utf8_c1` is false, so `\x1b\\` must still be emitted across
+        // chunkings.
+        let esc_c2_doc: &[u8] = b"\x00\x1b\x00\x05\x00\x00\x00\x00\x00_\x1b\x00\x00\x01\xc2\x00\x00\x00\x00\x00\x00 \x00\x00\xc8\x00\x00=\x00\x1b\x00\x05\x00\x00\x00U\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05";
+        let oneshot_esc_c2 = mask_bytes(&ps_shared_text, esc_c2_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_shared_text, esc_c2_doc, &[6, 1, 1]),
+            oneshot_esc_c2
+        );
+        for split in 1..esc_c2_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_shared_text));
+            m.feed(&esc_c2_doc[..split], &mut out);
+            m.feed(&esc_c2_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_esc_c2, "esc_c2 split={split}");
+        }
+
+        // An overlapping raw commit that starts on a visible text byte in `Esc`
+        // and immediately enters an OSC with a diverging raw subcommit must
+        // drop a bridged slot commit identically in one-shot and 1-byte chunks.
+        let ps_text_into_osc = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x1b\x00"),
+            SecretInput::value("S1", b"\x04\x00\x00\x10]\x1b\x00\x00\x04"),
+            SecretInput::value("S2", b"\x00]\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let text_into_osc_doc: &[u8] =
+            b"\x00\x05\x04\x00\x00\x10]\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_text_into_osc = mask_bytes(&ps_text_into_osc, text_into_osc_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_text_into_osc, text_into_osc_doc, &[1]),
+            oneshot_text_into_osc
+        );
+        for split in 1..text_into_osc_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_text_into_osc));
+            m.feed(&text_into_osc_doc[..split], &mut out);
+            m.feed(&text_into_osc_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_text_into_osc, "text_into_osc split={split}");
+        }
+
+        // An intermediate ESC-ending commit already wholly covered by an
+        // existing Ground->Ground region must not abort the post-divergence
+        // gap scan before it reaches later escape-spanning matches.
+        let ps_covered_inner = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x1b\x00\x055"),
+        ]);
+        let covered_inner_doc: &[u8] = b"]\x18\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00\x00\x00\x00\x1b\x00\x055\x04\x00\x00\x10]\x18\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_covered_inner = mask_bytes(&ps_covered_inner, covered_inner_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_covered_inner, covered_inner_doc, &[5, 1, 1]),
+            oneshot_covered_inner
+        );
+        for split in 1..covered_inner_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_covered_inner));
+            m.feed(&covered_inner_doc[..split], &mut out);
+            m.feed(&covered_inner_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_covered_inner, "covered_inner split={split}");
+        }
+
+        // Evaluating stale spans from right to left keeps an earlier inner span
+        // from over-truncating a plain middle segment once a later stale span
+        // has already trimmed the commit's non-plain tail.
+        let ps_rev_stale = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"U]U\xff\xaeU\x04\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"\x00\x00\x00\x1b"),
+        ]);
+        let rev_stale_doc: &[u8] = b"\x00]\x00\x00\x00\x00\x00\x00\x00%\x00\x00\x1b\x00\x05\x04\x00\x00]\x00\x00\x00\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00 \x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_rev_stale = mask_bytes(&ps_rev_stale, rev_stale_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_rev_stale, rev_stale_doc, &[1, 6, 5]),
+            oneshot_rev_stale
+        );
+        for split in 1..rev_stale_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_rev_stale));
+            m.feed(&rev_stale_doc[..split], &mut out);
+            m.feed(&rev_stale_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_rev_stale, "rev_stale split={split}");
+        }
+
+        // Post-divergence gap scans extend through trailing C0 text bytes after
+        // an Esc-ending split region so a cross-OSC raw-C1 match is not severed
+        // when chunked before the split region finishes growing.
+        let ps_c48 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\xff\x00\x1b"),
+            SecretInput::value("S3", b"\x00\x1b\x00\x00"),
+        ]);
+        let c48_doc: &[u8] = b"\x00\x00\x00\x00l\x01\x00\x1b\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00\x00\x00\x00\x00 T\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x05";
+        let oneshot_c48 = mask_bytes(&ps_c48, c48_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_c48, c48_doc, &[6, 1, 1]),
+            oneshot_c48
+        );
+        for split in 1..c48_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c48));
+            m.feed(&c48_doc[..split], &mut out);
+            m.feed(&c48_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c48, "c48 split={split}");
+        }
+
+        // A gap-scan commit starting inside a diverging ESC region and bridging
+        // into trailing C0 bytes must be dropped symmetrically with slot stale
+        // commit filtering so one-shot and chunked outputs match.
+        let ps_c49 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"U]U\x7f.U\x04\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"\x00\x00\x00\x1b"),
+        ]);
+        let c49_doc: &[u8] = b"\x00]\x00\x00U\x04\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x04\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00 \x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c49 = mask_bytes(&ps_c49, c49_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_c49, c49_doc, &[1, 6, 5]),
+            oneshot_c49
+        );
+        for split in 1..c49_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c49));
+            m.feed(&c49_doc[..split], &mut out);
+            m.feed(&c49_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c49, "c49 split={split}");
+        }
+
+        // When one reading discovers a new diverging commit during a gap scan,
+        // another reading whose state at that commit's end is non-Ground must
+        // not emit later commits from the same unsplit gap before the next pass
+        // resets to Ground at the diverging commit.
+        let ps_c50 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"R\x00\x1f\x00"),
+        ]);
+        let c50_doc: &[u8] = b"@\xff\x00\x1b\x00\x00\x1b\x00\x00\x05\x00\x00:\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x1b\x00\x00\x05\x00\x00]\x00U\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x00\x00\x05";
+        let oneshot_c50 = mask_bytes(&ps_c50, c50_doc);
+        assert_eq!(
+            stream_with_chunks(&ps_c50, c50_doc, &[1, 16, 16]),
+            oneshot_c50
+        );
+        for split in 1..c50_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c50));
+            m.feed(&c50_doc[..split], &mut out);
+            m.feed(&c50_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c50, "c50 split={split}");
+        }
+
+        let ps_c51 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\xff\xff\xff"),
+            SecretInput::value("S3", b"\xff\x00\x1b\x00"),
+        ]);
+        let c51_doc: &[u8] = b"\xff\xff\x00\xff\x00\x1b\x00\x05\x00\x00\x00\x00\x05\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00\x00U\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05";
+        let oneshot_c51 = mask_bytes(&ps_c51, c51_doc);
+        assert_eq!(stream_with_chunks(&ps_c51, c51_doc, &[1]), oneshot_c51);
+        for split in 1..c51_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c51));
+            m.feed(&c51_doc[..split], &mut out);
+            m.feed(&c51_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c51, "c51 split={split}");
+        }
+
+        let ps_c52 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"UaX\x1b\x00\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x1b\x00\x00"),
+            SecretInput::value("S3", b"\x1e\x00\x00\x00"),
+        ]);
+        let c52_doc: &[u8] = b"\xff\x00\x1b\x00\x00\x1b\x00\x00\x00\x00\x00\x00\xff\\\x00\x04\x00\x00]\x00\x00\x00\x17\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c52 = mask_bytes(&ps_c52, c52_doc);
+        for split in 1..c52_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c52));
+            m.feed(&c52_doc[..split], &mut out);
+            m.feed(&c52_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c52, "c52 split={split}");
+        }
+        assert_eq!(stream_with_chunks(&ps_c52, c52_doc, &[1]), oneshot_c52);
+
+        let ps_c53 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"UaX\x1b\x00\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x1b\x00\x00"),
+            SecretInput::value("S3", b"\x1e\x00\x00\x00"),
+        ]);
+        let c53_doc: &[u8] = b"\xff\x00N\x00\x00\x1b\x00\x00\x00\x00\x00\x00\xff\x00\x04\x00\\\x00]\x00\x00\x00\x17\x00\x00]\x00\x1b\x00\x00\x00\x00\x00@\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c53 = mask_bytes(&ps_c53, c53_doc);
+        for split in 1..c53_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c53));
+            m.feed(&c53_doc[..split], &mut out);
+            m.feed(&c53_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c53, "c53 split={split}");
+        }
+        assert_eq!(stream_with_chunks(&ps_c53, c53_doc, &[1]), oneshot_c53);
+
+        let ps_c54 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\xff\xff\xff"),
+            SecretInput::value("S3", b"!\x04\x00\x00"),
+        ]);
+        let c54_doc: &[u8] = b"]\x00\x00\x00\x00\x1b\x00\x05\x04\x00\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c54 = mask_bytes(&ps_c54, c54_doc);
+        for split in 1..c54_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c54));
+            m.feed(&c54_doc[..split], &mut out);
+            m.feed(&c54_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c54, "c54 split={split}");
+        }
+        assert_eq!(stream_with_chunks(&ps_c54, c54_doc, &[1]), oneshot_c54);
+
+        let ps_c55 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"Ua/X\x1b\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x1b\x00"),
+            SecretInput::value("S3", b"\x00\x1e\x00\x00"),
+        ]);
+        let c55_doc: &[u8] = b"\x00\x00\x00\x00H\x00\x1b\x00\x00\x00\x00\x00\x05UaX\x1b\x00\x00U\x00\x00\x00\x00\x1b\x00\x00\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00";
+        let oneshot_c55 = mask_bytes(&ps_c55, c55_doc);
+        for split in 1..c55_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c55));
+            m.feed(&c55_doc[..split], &mut out);
+            m.feed(&c55_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c55, "c55 split={split}");
+        }
+        assert_eq!(stream_with_chunks(&ps_c55, c55_doc, &[1]), oneshot_c55);
+
+        let ps_c56 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x1b\x00\x05\x00"),
+            SecretInput::value("S3", b"]\x1b[\x00"),
+        ]);
+        let c56_doc: &[u8] = b"]\x1b\x00]\x1b[\x00\x00\x05\x00\x00]\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c56 = mask_bytes(&ps_c56, c56_doc);
+        for split in 1..c56_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c56));
+            m.feed(&c56_doc[..split], &mut out);
+            m.feed(&c56_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c56, "c56 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c56, c56_doc, &[1, 6, 1]),
+            oneshot_c56
+        );
+
+        let ps_c57 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00'0"),
+            SecretInput::value("S1", b"\x00]\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\x1b\x00"),
+        ]);
+        let c57_doc: &[u8] = b"]\x1b\x00\x00\x00]\x00\x00\x00\x00\x1b\x00\x00\x00\x00\x00\x00j\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c57 = mask_bytes(&ps_c57, c57_doc);
+        for split in 1..c57_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c57));
+            m.feed(&c57_doc[..split], &mut out);
+            m.feed(&c57_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c57, "c57 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c57, c57_doc, &[6, 5, 1]),
+            oneshot_c57
+        );
+
+        let ps_c58 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"U]U\xff\xaeU\x04\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b" \x00\x00\x1b"),
+        ]);
+        let c58_doc: &[u8] = b"\x00\x00\x00\x05\x04\x00\x00]\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x90 \x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c58 = mask_bytes(&ps_c58, c58_doc);
+        for split in 1..c58_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c58));
+            m.feed(&c58_doc[..split], &mut out);
+            m.feed(&c58_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c58, "c58 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c58, c58_doc, &[1, 6, 5]),
+            oneshot_c58
+        );
+
+        let ps_c59 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x1b\x00\x05\x00"),
+            SecretInput::value("S3", b"]\x00\x1b\x00"),
+        ]);
+        let c59_doc: &[u8] = b"\x1b[\x00\x00\x05\x00\x00]\x1b\x00]\x1b\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c59 = mask_bytes(&ps_c59, c59_doc);
+        for split in 1..c59_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c59));
+            m.feed(&c59_doc[..split], &mut out);
+            m.feed(&c59_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c59, "c59 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c59, c59_doc, &[6, 1, 1]),
+            oneshot_c59
+        );
+
+        let ps_c60 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x04\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x10"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x1b\x00\x05"),
+        ]);
+        let c60_doc: &[u8] = b"\x00\x00\x10\x00\x00\x00\x1b\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x05\x04\x00\x00]\x00\x00\x10\x00\x00\x00\xe6\x09\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c60 = mask_bytes(&ps_c60, c60_doc);
+        for split in 1..c60_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c60));
+            m.feed(&c60_doc[..split], &mut out);
+            m.feed(&c60_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c60, "c60 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c60, c60_doc, &[5, 1, 1]),
+            oneshot_c60
+        );
+
+        let ps_c61 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"\x00\x00\x01\x09"),
+            SecretInput::value("S2", b"\x1b\x00\x05\x00"),
+            SecretInput::value("S3", b"]\x1b[\x00"),
+        ]);
+        let c61_doc: &[u8] = b"]\x1b\x00]\x1b[\x00\x00\x05\x00\x00]\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00]\x1b[\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c61 = mask_bytes(&ps_c61, c61_doc);
+        for split in 1..c61_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c61));
+            m.feed(&c61_doc[..split], &mut out);
+            m.feed(&c61_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c61, "c61 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c61, c61_doc, &[1, 6, 1]),
+            oneshot_c61
+        );
+
+        let ps_c62 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x1b\x00\x05\x00"),
+            SecretInput::value("S3", b"]\x1b[\x00"),
+        ]);
+        let c62_doc: &[u8] = b"]\x1b\x00]\x1b['\x00\x05\x00\x00]\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x1b\x00\x05\x00\x00";
+        let oneshot_c62 = mask_bytes(&ps_c62, c62_doc);
+        for split in 1..c62_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c62));
+            m.feed(&c62_doc[..split], &mut out);
+            m.feed(&c62_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c62, "c62 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c62, c62_doc, &[1, 6, 1]),
+            oneshot_c62
+        );
+
+        let ps_c63 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"]\x00\x00]"),
+            SecretInput::value("S3", b"R\x00\x00\x00"),
+        ]);
+        let c63_doc: &[u8] = b"\xff\x00\x1b\x00\x00\x1b\x00\x00\x05\x00\x00:\x00\x00\x00\x00]\x00\x9d\x00\xd8\x1b\x00\x00\x00]\xf2\x05\x00\x00U\x00\x00\x00\x00\x1e\x00\x00\x00\x00\x1b\x00\x05";
+        let oneshot_c63 = mask_bytes(&ps_c63, c63_doc);
+        for split in 1..c63_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c63));
+            m.feed(&c63_doc[..split], &mut out);
+            m.feed(&c63_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c63, "c63 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c63, c63_doc, &[16, 16, 16]),
+            oneshot_c63
+        );
+
+        let ps_c64 = PatternSet::build(&[SecretInput::value("S0", b"\x00\x00\x00\x00")]);
+        let c64_doc: &[u8] = b"\x00\x00\x00\x00\x00\x00\x01\t\x00\x1b\x00\x05\x00\x00]\x1b[\x00\x00\x05\x00\x00]\x00\x1b]\x00\x1b\x00[\x05\x00\x00]\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00\xffH]\x00\x00\x00]\x00\xff\x00\x1b\x00\x00\t[\x00";
+        let oneshot_c64 = mask_bytes(&ps_c64, c64_doc);
+        for split in 1..c64_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c64));
+            m.feed(&c64_doc[..split], &mut out);
+            m.feed(&c64_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c64, "c64 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c64, c64_doc, &[1, 5, 1]),
+            oneshot_c64
+        );
+
+        let ps_c65 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00@\x00\x00"),
+            SecretInput::value("S3", b"\x1b\x00\x055"),
+        ]);
+        let c65_doc: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00@\x00\x00\x00\x1b\x00\x055\x04\x00\x00\x10]\x18\x00\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00\x00\x00\x00\x1b\x00\x00";
+        let oneshot_c65 = mask_bytes(&ps_c65, c65_doc);
+        for split in 1..c65_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c65));
+            m.feed(&c65_doc[..split], &mut out);
+            m.feed(&c65_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c65, "c65 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c65, c65_doc, &[5, 1, 2]),
+            oneshot_c65
+        );
+
+        let ps_c66 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"UaX\x1b\x00\x1e\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x1b"),
+            SecretInput::value("S3", b"\x00\x00\x1e\x00"),
+        ]);
+        let c66_doc: &[u8] = b"\x00\x00\x00\x00\xff\x00N\x00\xe5\x00%\x1b\x00\x00\x00\x1b\x00\x1b\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c66 = mask_bytes(&ps_c66, c66_doc);
+        for split in 1..c66_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c66));
+            m.feed(&c66_doc[..split], &mut out);
+            m.feed(&c66_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c66, "c66 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c66, c66_doc, &[1, 1, 1]),
+            oneshot_c66
+        );
+
+        let ps_c67 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x1e"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00]"),
+            SecretInput::value("S3", b"R\x00\x00\x00"),
+        ]);
+        let c67_doc: &[u8] = b"\x00\xff\x00\x1b\x00\x01\x00\x00\x1b\x00\x00\x05\x00\x00:\x00\x00\x00\x00]\x00\x9d\x00\x00\x1b\x00\x00\x00\x00]\x05\x00\x00U\x00\x00\x00\x00\x00\x00\x00l\x01\x00\x1b\x00\x05";
+        let oneshot_c67 = mask_bytes(&ps_c67, c67_doc);
+        for split in 1..c67_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c67));
+            m.feed(&c67_doc[..split], &mut out);
+            m.feed(&c67_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c67, "c67 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c67, c67_doc, &[9, 24, 1]),
+            oneshot_c67
+        );
+
+        let ps_c68 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x05\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let c68_doc: &[u8] = b"]\x1b\x00\x00\x00\xff\x00\x00\x9b\x00\x00]\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c68 = mask_bytes(&ps_c68, c68_doc);
+        for split in 1..c68_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c68));
+            m.feed(&c68_doc[..split], &mut out);
+            m.feed(&c68_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c68, "c68 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c68, c68_doc, &[1, 1, 1]),
+            oneshot_c68
+        );
+
+        let ps_c69 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x05\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let c69_doc: &[u8] = b"]\x1b\x00\x00\x00\xff\x00\x00\x9b\xff\xff\xff\x00\x00\x00\x00\x1b]\x00_\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c69 = mask_bytes(&ps_c69, c69_doc);
+        for split in 1..c69_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c69));
+            m.feed(&c69_doc[..split], &mut out);
+            m.feed(&c69_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c69, "c69 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c69, c69_doc, &[1, 1, 1]),
+            oneshot_c69
+        );
+
+        let ps_c70 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x05\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let c70_doc: &[u8] = b"]\x1b\x00\x00\x00\xff\x00\x00\x9b\xff\xff\xff\x00\x00\x00\x00\x1b]\x00_\x00\x00\x9b\x00\x00]`\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c70 = mask_bytes(&ps_c70, c70_doc);
+        for split in 1..c70_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c70));
+            m.feed(&c70_doc[..split], &mut out);
+            m.feed(&c70_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c70, "c70 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c70, c70_doc, &[1, 1, 1]),
+            oneshot_c70
+        );
+
+        let ps_c71 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x05\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let c71_doc: &[u8] = b"]\x1b\x00\x00\x00\xff\x00\x00\x9b\x00\x00]\x1b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c71 = mask_bytes(&ps_c71, c71_doc);
+        for split in 1..c71_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c71));
+            m.feed(&c71_doc[..split], &mut out);
+            m.feed(&c71_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c71, "c71 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c71, c71_doc, &[1, 1, 1]),
+            oneshot_c71
+        );
+
+        let ps_c72 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00\x00\x9b\x00\x00v"),
+        ]);
+        let c72_doc: &[u8] = b"\x00\x00\x01\x00\x00]\x00\x1b\x00\x00\x00\xff\x00\x00\x9b\xff\xff\xff\x00\x1b\x00\x00\x00\x1b]\x00_\x00\x00\x9b\x00\x00\x00vv\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c72 = mask_bytes(&ps_c72, c72_doc);
+        for split in 1..c72_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c72));
+            m.feed(&c72_doc[..split], &mut out);
+            m.feed(&c72_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c72, "c72 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c72, c72_doc, &[2, 1, 1]),
+            oneshot_c72
+        );
+
+        let ps_c73 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"\x00]\x00\x00"),
+            SecretInput::value("S2", b"\x00k\x00\x05"),
+            SecretInput::value("S3", b"\xd0\xd0\xd0\xd0"),
+        ]);
+        let c73_doc: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x00]\x1b\x00\x00\x00\xff\x00\x00\x9b\xff\xff\xff\x00\x00\x00\x00\x1b}\x00_\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c73 = mask_bytes(&ps_c73, c73_doc);
+        for split in 1..c73_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c73));
+            m.feed(&c73_doc[..split], &mut out);
+            m.feed(&c73_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c73, "c73 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c73, c73_doc, &[1, 6, 4]),
+            oneshot_c73
+        );
+
+        let ps_c74 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x05\x00"),
+            SecretInput::value("S2", b"\x00\x00k\x00"),
+            SecretInput::value("S3", b"\x00\x00\x9b\x00\x00]`\x00\x00"),
+        ]);
+        let c74_doc: &[u8] = b"\x00\x00\x00\x00\x00\x1b\x00\xff\xff\x00\x00\x00\x00\x1b]\x00_\x00\x00\x9b\x00\x00]`\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x05\x00\x00";
+        let oneshot_c74 = mask_bytes(&ps_c74, c74_doc);
+        for split in 1..c74_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c74));
+            m.feed(&c74_doc[..split], &mut out);
+            m.feed(&c74_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c74, "c74 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c74, c74_doc, &[1, 1, 1]),
+            oneshot_c74
+        );
+
+        let ps_c75 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"UaX\x1b\x00\x00\x00\x10\x00"),
+            SecretInput::value("S2", b"\x00\x1b\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\xff\x00"),
+        ]);
+        let c75_doc: &[u8] = b"\x00\x00\x00\x00\x17\xcf\xcf\xcf\xcf\xcf\xcf\xcf\xcfX\x1b\x00\x00\x00\x10\x00\x00\x00\x1b\x00\x00\x00\x1b2\x00\x00\x00@\x00\x00\x00\x1b\x00\x05\x00:";
+        let oneshot_c75 = mask_bytes(&ps_c75, c75_doc);
+        for split in 1..c75_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c75));
+            m.feed(&c75_doc[..split], &mut out);
+            m.feed(&c75_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c75, "c75 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c75, c75_doc, &[7, 1, 1]),
+            oneshot_c75
+        );
+
+        let ps_c76 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x05\x00"),
+            SecretInput::value("S3", b"\x00(\x00\x00"),
+        ]);
+        let c76_doc: &[u8] = b"\x00]\x00\x00\x1b\x00\x00\xff\x9b\xff\xff\x00\x00\x00\x00\x00\x00\x00\x04\xff\x00\x00\x00\x00\x1b]\x00_\x00\x00\x9b\x00\x00]`\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot_c76 = mask_bytes(&ps_c76, c76_doc);
+        for split in 1..c76_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c76));
+            m.feed(&c76_doc[..split], &mut out);
+            m.feed(&c76_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c76, "c76 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c76, c76_doc, &[1, 1, 1]),
+            oneshot_c76
+        );
+
+        let ps_c77 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"X\x05UaX\x1b\x10\x00\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x1b\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\xff\x00\x13\x00"),
+        ]);
+        let c77_doc: &[u8] = b"\x00\x00\x17\xcf\xcf\xcf\xcf\xcf\xcf\xcf\xcfX\x1b\x00\x00\x00\x10\x00\x00\x00\x00\x10\x00\x00\x00\x1b\x00\x00\x00\x1b2\x00\x00\x00@\x00\x00:";
+        let oneshot_c77 = mask_bytes(&ps_c77, c77_doc);
+        for split in 1..c77_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c77));
+            m.feed(&c77_doc[..split], &mut out);
+            m.feed(&c77_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c77, "c77 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c77, c77_doc, &[1, 1, 1]),
+            oneshot_c77
+        );
+
+        let ps_c78 = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"k\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00\x00\x1b\x00\x05\x04"),
+        ]);
+        let c78_doc: &[u8] = b"\x1b\x00\x00\x06\x00\x00]\x00\x00\x00\x00\x00\x00\x00]\x00\x00\x00\x00\xff\xff\xff\x00\xff\x00\x1b\x00\x00\x1e\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let oneshot_c78 = mask_bytes(&ps_c78, c78_doc);
+        for split in 1..c78_doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps_c78));
+            m.feed(&c78_doc[..split], &mut out);
+            m.feed(&c78_doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot_c78, "c78 split={split}");
+        }
+        assert_eq!(
+            stream_with_chunks(&ps_c78, c78_doc, &[1, 1, 2]),
+            oneshot_c78
+        );
+    }
+
+    #[test]
+    fn min_hold_with_idle_release_and_apc_st_never_leaks_subsequent_secret() {
+        let secret = b"+1XbaX;-x/y";
+        let ps = PatternSet::build(&[SecretInput::value("S0", secret)]);
+        let stream: &[u8] =
+            b"+1Xba\x1b_\x9cX;-x/q\xe2+1\xff\xff\xff\xff\xffXb1XbaX;-\x1b_\x9cx/y\x98+1XbaX\x1bm;-x/y";
+        let chunk_plan = [4usize, 7, 5];
+        let schedule_bits = 1u8;
+
+        let mut masker = Masker::new(Arc::clone(&ps));
+        masker.set_min_hold(MIN_PATTERN_BYTES);
+        let mut out = Vec::new();
+        let mut pos = 0;
+        let mut idx = 0;
+        while pos < stream.len() {
+            let step = chunk_plan[idx % chunk_plan.len()];
+            let end = (pos + step).min(stream.len());
+            if idx > 0 && ((schedule_bits >> (idx % 8)) & 1) == 1 {
+                masker.set_min_hold(if idx % 2 == 0 { MIN_PATTERN_BYTES } else { 0 });
+            }
+            masker.feed(&stream[pos..end], &mut out);
+            if idx % 4 == 1 && masker.pending() > 0 {
+                masker.release(Release::Raw, &mut out);
+            }
+            pos = end;
+            idx += 1;
+        }
+        masker.finish(&mut out);
+
+        assert!(
+            !contains_outside_exact_labels(&out, secret),
+            "raw output leaked secret: {out:?}"
+        );
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&out, u, r);
+            assert!(
+                !contains_outside_exact_labels(&rendered, secret),
+                "reading ({u},{r}) leaked secret:\nout={out:?}\nrendered={rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ground_reset_before_eof_mask_preserves_chunk_invariance_and_clean_readings() {
+        let s3: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x1b";
+        let ps = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x01\x00\x00"),
+            SecretInput::value("S1", b"\x00\x00]\x00"),
+            SecretInput::value("S2", b"\x00\x00k\x00"),
+            SecretInput::value("S3", s3),
+        ]);
+        let stream: &[u8] = b"\x00\x00\x9b\x00\xff\xff\xff\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00_\x00\x00\x00\x00\x00";
+        let oneshot = mask_bytes(&ps, stream);
+        assert!(
+            oneshot.ends_with(b"\x1b\\[hidden]"),
+            "expected ST ground reset before EOF mask: {oneshot:?}"
+        );
+        assert_eq!(stream_with_chunks(&ps, stream, &[1]), oneshot);
+        for split in 1..stream.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&stream[..split], &mut out);
+            m.feed(&stream[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+        for (u, r) in [(false, false), (true, false), (true, true)] {
+            let rendered = text_in_reading(&oneshot, u, r);
+            assert!(
+                !contains_outside_exact_labels(&rendered, s3),
+                "oneshot reading ({u},{r}) leaked S3:\noneshot={oneshot:?}\nrendered={rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn causal_region_extension_stops_at_earliest_intermediate_divergence() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x1b\x00\x05\x00"),
+            SecretInput::value("S3", b"]\x00\x1b\x00"),
+        ]);
+        let doc: &[u8] = b"\x1b[\x00\x00\x05\x00\x00]\x1b\x00]\x1b\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00\x1b\x00\x00_\x00\x00\x00\x9b\x00\x00]\x00\x00\x00\x00\x00\x00\x00\x1b\x00\x05\x00\x00";
+        let oneshot = mask_bytes(&ps, doc);
+        assert_eq!(stream_with_chunks(&ps, doc, &[6, 1, 1]), oneshot);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+        for split in 1..doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&doc[..split], &mut out);
+            m.feed(&doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+    }
+
+    #[test]
+    fn utf8_lead_byte_across_chunk_boundary_preserves_continuation_for_raw_c1() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x00\x00"),
+            SecretInput::value("S1", b"]\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x1b\x00\x05"),
+        ]);
+        let doc: &[u8] = b"\x9b\x00]\x00\x00\xf9\x08\x00\x00\xe0\xe0\xe0\xe0\xe0\x9b\x00]\x00\x00\x00\x00\x00\x00\xe0\xe0\xe0\xe0\xe0\xe0\xe0\xe0\xe0\xe0\x00\x00k\x00\x052\x00\x00[3\x00\x00\x00";
+        let oneshot = mask_bytes(&ps, doc);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1, 1, 5]), oneshot);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+        for split in 1..doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&doc[..split], &mut out);
+            m.feed(&doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+    }
+
+    #[test]
+    fn merged_esc_commit_evaluates_partial_against_effective_start_at_divergence() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("S0", b"\xfe\xff<u"),
+            SecretInput::value("S1", b"\x00\x00\x00\x00\x00\x04\x00\x00\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x04"),
+            SecretInput::value("S3", b"\x00\x00\x00\x00"),
+        ]);
+        let doc: &[u8] = b"\x00\x00\x00\x1b\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x1b\x00\x00]\x00\x00\x00\x00\x00\x00\x1b\x9cx/*+1\x00\x00\xf6\xff";
+        let oneshot = mask_bytes(&ps, doc);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1, 1, 5]), oneshot);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+        for split in 1..doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&doc[..split], &mut out);
+            m.feed(&doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+    }
+
+    #[test]
+    fn non_utf8_ground_region_preserves_left_context_across_utf8_need_divergence() {
+        let ps = PatternSet::build(&[SecretInput::value("S0", b"\xca\xca\xca\xca")]);
+        let doc: &[u8] =
+            b"\xca\xca\xca\xca\x8a\xca\xca\xca\xca\xca\xca\xcaP1a] \x05\x07\x1bP\x00a]\x0cABCDEF\x070\x1b[1mP";
+        let oneshot = mask_bytes(&ps, doc);
+        assert_eq!(stream_with_chunks(&ps, doc, &[8, 29, 3]), oneshot);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+        for split in 1..doc.len() {
+            let mut out = Vec::new();
+            let mut m = Masker::new(Arc::clone(&ps));
+            m.feed(&doc[..split], &mut out);
+            m.feed(&doc[split..], &mut out);
+            m.finish(&mut out);
+            assert_eq!(out, oneshot, "split={split}");
+        }
+    }
+
+    #[test]
+    fn trailing_esc_before_eof_secret_absorbs_identically_across_chunks() {
+        let ps = PatternSet::build(&[
+            SecretInput::value("S0", b"\x00\x00\x04\x00"),
+            SecretInput::value("S1", b"]\x00\xf4\x00"),
+            SecretInput::value("S2", b"\x00\x00\x00\x00"),
+            SecretInput::value("S3", b"\x00\x00\x00\xde"),
+        ]);
+        let doc: &[u8] =
+            b"\xde\xde\x00\x00\x00\x00\x00\xde\xde\x9e\xde\xde\xde\xde\xde\xde\xde\xde\xde\x00]\x1b\x00\x00\x00\x00";
+        let oneshot = mask_bytes(&ps, doc);
+        assert_eq!(stream_with_chunks(&ps, doc, &[2, 14, 3]), oneshot);
+        assert_eq!(stream_with_chunks(&ps, doc, &[1]), oneshot);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -1730,7 +3657,7 @@ mod tests {
             prefix in "[a-zA-Z0-9 _:=/-]{0,20}",
             middle in "[a-zA-Z0-9 _:=/-]{0,20}",
             suffix in "[a-zA-Z0-9 _:=/-]{0,20}",
-            split_idx in 1usize..12,
+            split_idx in 1usize..31,
             escape_kind in 0u8..4,
             chunk_sizes in prop::collection::vec(1usize..17, 1..16),
         ) {

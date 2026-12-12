@@ -13,9 +13,15 @@ const SUB: u8 = 0x1a;
 const ESC: u8 = 0x1b;
 const DEL: u8 = 0x7f;
 
-const MAX_RETAINED_VIEW_CAP: usize = 32 * 1024;
+const MAX_RETAINED_VIEW_CAP: usize = 24 * 1024;
 const TARGET_RETAINED_VIEW_CAP: usize = 16 * 1024;
 const STATE_CHECKPOINT_STRIDE: u32 = 256;
+
+const SEG_SC_MASK: u8 = 0x03;
+const SEG_SC_NON_OSC: u8 = 1;
+const SEG_SC_OSC: u8 = 2;
+const SEG_OPEN_AT_EOF: u8 = 0x04;
+const SEG_INITIAL_SC: u8 = 0x08;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum ParserMode {
@@ -97,6 +103,13 @@ impl EscapeState {
         matches!(self.mode, ParserMode::Ground) && !self.pending_c2
     }
 
+    /// Returns `true` when emitting an ASCII byte (such as `[` in `[hidden]`)
+    /// from this state leaves the parser in `Ground` mode.
+    #[inline]
+    pub(crate) const fn is_ground_after_ascii_mask(&self) -> bool {
+        matches!(self.mode, ParserMode::Ground)
+    }
+
     #[inline]
     pub(crate) const fn is_in_escape_header(&self) -> bool {
         matches!(
@@ -106,6 +119,14 @@ impl EscapeState {
                 | ParserMode::Csi
                 | ParserMode::StringEscape(_)
         )
+    }
+
+    #[inline]
+    pub(crate) const fn string_control_kind(&self) -> Option<bool> {
+        match self.mode {
+            ParserMode::StringControl(is_osc) => Some(is_osc),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -119,12 +140,12 @@ impl EscapeState {
     }
 
     #[inline]
-    pub(crate) const fn is_utf8_c1(&self) -> bool {
+    pub(crate) const fn is_utf8_c1_flag(&self) -> bool {
         self.utf8_c1
     }
 
     #[inline]
-    pub(crate) const fn is_raw_c1(&self) -> bool {
+    pub(crate) const fn is_raw_c1_flag(&self) -> bool {
         self.raw_c1
     }
 
@@ -392,17 +413,46 @@ impl EscapeState {
     }
 }
 
-/// Escape-free projection of a raw byte buffer with a byte-exact reverse map.
+#[derive(Clone, Copy, Debug)]
+struct NonTextSpan {
+    start: u32,
+    end: u32,
+    text_before: u32,
+}
+
+#[inline]
+fn record_non_text(spans: &mut Vec<NonTextSpan>, offset: u32, text_before: u32) {
+    if let Some(last) = spans.last_mut()
+        && last.end == offset
+    {
+        last.end = offset + 1;
+        return;
+    }
+    spans.push(NonTextSpan {
+        start: offset,
+        end: offset + 1,
+        text_before,
+    });
+}
+
+/// Escape-free projection of a raw byte buffer with an O(log escapes) reverse
+/// offset map and exact `state_at` queries.
 #[derive(Default)]
 pub(crate) struct EscapeView {
     pub(crate) text: Vec<u8>,
-    pub(crate) map: Vec<u32>,
+    prefix_len: usize,
+    /// Maximal contiguous spans of non-text (escape/control) bytes in `raw`,
+    /// tagged with the count of `raw` text bytes emitted before each span.
+    non_text_spans: Vec<NonTextSpan>,
+    /// Closed/open non-Ground parser segments `(start, end)` where every closed
+    /// segment leaves the parser in `initial.fresh()` (`is_ground()`) at `end`.
     pub(crate) segs: Vec<(u32, u32)>,
     seg_state: Vec<EscapeState>,
-    /// Per-segment tag: `0` = mixed/non-string, `1` = uniform `StringControl(false)`,
-    /// `2` = uniform `StringControl(true)` after its 1–2 byte opener, allowing O(1)
-    /// `state_at` queries inside long open string controls.
-    seg_uniform_sc: Vec<u8>,
+    /// Per-segment bitfield: low 2 bits encode uniform `StringControl` kind
+    /// (`SEG_SC_NON_OSC` / `SEG_SC_OSC`), `SEG_OPEN_AT_EOF` marks an open final
+    /// segment, and `SEG_INITIAL_SC` marks a segment that started in string
+    /// control at offset 0.
+    seg_flags: Vec<u8>,
     /// Periodic `(offset, state_at_offset)` checkpoints recorded inside long
     /// open escape/string segments so `state_at` stays O(1) even inside a
     /// 64 KiB unterminated string control.
@@ -417,99 +467,142 @@ impl Drop for EscapeView {
 
 impl EscapeView {
     pub(crate) fn build(&mut self, raw: &[u8], initial: EscapeState) {
+        self.build_with_prefix(raw, initial, &[]);
+    }
+
+    pub(crate) fn build_with_prefix(
+        &mut self,
+        raw: &[u8],
+        initial: EscapeState,
+        carried_prefix: &[u8],
+    ) {
         self.text.clear();
-        self.map.clear();
+        self.prefix_len = carried_prefix.len();
+        self.non_text_spans.clear();
         self.segs.clear();
         self.seg_state.clear();
-        self.seg_uniform_sc.clear();
+        self.seg_flags.clear();
         self.checkpoints.clear();
-        self.text.reserve(raw.len());
-        self.map.reserve(raw.len());
+
+        let needed_text = if initial.is_in_string_control() {
+            self.prefix_len
+        } else {
+            raw.len().saturating_add(self.prefix_len)
+        };
+        if self.text.capacity() < needed_text {
+            self.text.reserve_exact(needed_text - self.text.len());
+        }
+        if !carried_prefix.is_empty() {
+            self.text.extend_from_slice(carried_prefix);
+        }
 
         let mut state = initial;
         let mut open_seg: Option<u32> = None;
         let mut cur_uniform_sc: u8 = 0;
+        let mut cur_initial_sc: u8 = 0;
         let mut last_cp: u32 = 0;
-        if !initial.is_mode_ground() {
+        if !initial.is_ground() {
             open_seg = Some(0);
             self.seg_state.push(initial);
-            cur_uniform_sc = match initial.mode {
-                ParserMode::StringControl(false) => 1,
-                ParserMode::StringControl(true) => 2,
-                _ => 0,
-            };
+            if initial.is_clean_byte_boundary() {
+                match initial.mode {
+                    ParserMode::StringControl(false) => {
+                        cur_uniform_sc = SEG_SC_NON_OSC;
+                        cur_initial_sc = SEG_INITIAL_SC;
+                    }
+                    ParserMode::StringControl(true) => {
+                        cur_uniform_sc = SEG_SC_OSC;
+                        cur_initial_sc = SEG_INITIAL_SC;
+                    }
+                    _ => {}
+                }
+            }
         }
-        let mut pending_c2: Option<u32> = None;
+        let mut pending_c2: Option<(u32, EscapeState)> = None;
         let mut resolved_c1 = false;
 
         for (index, &byte) in raw.iter().enumerate() {
             let offset = index as u32;
-            let was_ground = matches!(state.mode, ParserMode::Ground);
+            let prev_state = state;
             let class = state.step(byte, &mut resolved_c1);
 
-            if let Some(c2_pos) = pending_c2.take() {
+            if let Some((c2_pos, state_before_c2)) = pending_c2.take() {
+                let raw_text_len = (self.text.len() - self.prefix_len) as u32;
                 if resolved_c1 {
+                    record_non_text(&mut self.non_text_spans, c2_pos, raw_text_len);
                     if open_seg.is_none() {
                         open_seg = Some(c2_pos);
                         last_cp = c2_pos;
-                        self.seg_state.push(initial.fresh());
+                        self.seg_state.push(state_before_c2);
+                        cur_initial_sc = 0;
                         cur_uniform_sc = match state.mode {
-                            ParserMode::StringControl(false) => 1,
-                            ParserMode::StringControl(true) => 2,
+                            ParserMode::StringControl(false) => SEG_SC_NON_OSC,
+                            ParserMode::StringControl(true) => SEG_SC_OSC,
                             _ => 0,
                         };
-                    }
-                } else {
-                    if let Some(start) = open_seg.take() {
-                        self.segs.push((start, c2_pos));
-                        self.seg_uniform_sc.push(cur_uniform_sc);
+                    } else {
                         cur_uniform_sc = 0;
                     }
+                } else {
                     self.text.push(0xc2);
-                    self.map.push(c2_pos);
+                    if open_seg.is_some() {
+                        cur_uniform_sc = 0;
+                    }
                 }
             }
 
             match class {
                 ByteClass::PendingC2 => {
-                    pending_c2 = Some(offset);
+                    pending_c2 = Some((offset, prev_state));
                 }
                 ByteClass::Seq => {
-                    if open_seg.is_none() {
+                    let raw_text_len = (self.text.len() - self.prefix_len) as u32;
+                    record_non_text(&mut self.non_text_spans, offset, raw_text_len);
+                    if let Some(start) = open_seg {
+                        if cur_uniform_sc == 3 {
+                            cur_uniform_sc = if offset == start + 1 {
+                                match state.mode {
+                                    ParserMode::StringControl(false) => SEG_SC_NON_OSC,
+                                    ParserMode::StringControl(true) => SEG_SC_OSC,
+                                    _ => 0,
+                                }
+                            } else {
+                                0
+                            };
+                        } else if cur_uniform_sc == SEG_SC_NON_OSC || cur_uniform_sc == SEG_SC_OSC {
+                            let expected_osc = cur_uniform_sc == SEG_SC_OSC;
+                            if !matches!(
+                                state.mode,
+                                ParserMode::StringControl(o) | ParserMode::StringEscape(o) if o == expected_osc
+                            ) {
+                                cur_uniform_sc = 0;
+                            }
+                        }
+                    } else {
                         open_seg = Some(offset);
                         last_cp = offset;
-                        self.seg_state.push(initial.fresh());
+                        self.seg_state.push(prev_state);
+                        cur_initial_sc = 0;
                         cur_uniform_sc = match state.mode {
-                            ParserMode::StringControl(false) => 1,
-                            ParserMode::StringControl(true) => 2,
-                            ParserMode::Esc => 3, // pending 2nd byte of opener
+                            ParserMode::StringControl(false) => SEG_SC_NON_OSC,
+                            ParserMode::StringControl(true) => SEG_SC_OSC,
+                            ParserMode::Esc => 3, // awaiting 2nd byte at `offset + 1`
                             _ => 0,
                         };
-                    } else if cur_uniform_sc == 3 {
-                        cur_uniform_sc = match state.mode {
-                            ParserMode::StringControl(false) => 1,
-                            ParserMode::StringControl(true) => 2,
-                            _ => 0,
-                        };
-                    } else if cur_uniform_sc == 1 || cur_uniform_sc == 2 {
-                        let expected_osc = cur_uniform_sc == 2;
-                        if !matches!(
-                            state.mode,
-                            ParserMode::StringControl(o) | ParserMode::StringEscape(o) if o == expected_osc
-                        ) {
-                            cur_uniform_sc = 0;
-                        }
                     }
-                    if state.is_mode_ground()
+
+                    if state.is_ground()
                         && let Some(start) = open_seg.take()
                     {
-                        self.segs.push((start, offset + 1));
-                        self.seg_uniform_sc.push(if cur_uniform_sc <= 2 {
-                            cur_uniform_sc
+                        let tag = if cur_uniform_sc <= SEG_SC_OSC {
+                            cur_uniform_sc | cur_initial_sc
                         } else {
                             0
-                        });
+                        };
+                        self.segs.push((start, offset + 1));
+                        self.seg_flags.push(tag);
                         cur_uniform_sc = 0;
+                        cur_initial_sc = 0;
                     } else if open_seg.is_some()
                         && pending_c2.is_none()
                         && offset + 1 >= last_cp + STATE_CHECKPOINT_STRIDE
@@ -520,50 +613,92 @@ impl EscapeView {
                     }
                 }
                 ByteClass::Text => {
-                    if was_ground && let Some(start) = open_seg.take() {
-                        self.segs.push((start, offset));
-                        self.seg_uniform_sc.push(if cur_uniform_sc <= 2 {
-                            cur_uniform_sc
-                        } else {
-                            0
-                        });
-                        cur_uniform_sc = 0;
-                    }
                     self.text.push(byte);
-                    self.map.push(offset);
-                    if state.is_mode_ground()
-                        && let Some(start) = open_seg.take()
-                    {
-                        self.segs.push((start, offset));
-                        self.seg_uniform_sc.push(if cur_uniform_sc <= 2 {
-                            cur_uniform_sc
-                        } else {
-                            0
-                        });
+                    if let Some(start) = open_seg {
                         cur_uniform_sc = 0;
+                        if state.is_ground() {
+                            open_seg = None;
+                            self.segs.push((start, offset + 1));
+                            self.seg_flags.push(0);
+                            cur_initial_sc = 0;
+                        } else if pending_c2.is_none()
+                            && offset + 1 >= last_cp + STATE_CHECKPOINT_STRIDE
+                        {
+                            let next_off = offset + 1;
+                            self.checkpoints.push((next_off, state));
+                            last_cp = next_off;
+                        }
                     }
                 }
             }
         }
 
         let len = raw.len() as u32;
-        if let Some(c2_pos) = pending_c2
-            && open_seg.is_none()
-        {
-            open_seg = Some(c2_pos);
-            self.seg_state.push(initial.fresh());
-            cur_uniform_sc = 0;
+        if let Some((c2_pos, state_before_c2)) = pending_c2 {
+            let raw_text_len = (self.text.len() - self.prefix_len) as u32;
+            record_non_text(&mut self.non_text_spans, c2_pos, raw_text_len);
+            if open_seg.is_none() {
+                open_seg = Some(c2_pos);
+                self.seg_state.push(state_before_c2);
+                cur_uniform_sc = 0;
+                cur_initial_sc = 0;
+            } else {
+                cur_uniform_sc = 0;
+            }
         }
         if let Some(start) = open_seg {
-            self.segs.push((start, len));
-            self.seg_uniform_sc.push(if cur_uniform_sc <= 2 {
-                cur_uniform_sc
+            let tag = if cur_uniform_sc <= SEG_SC_OSC {
+                cur_uniform_sc | cur_initial_sc | SEG_OPEN_AT_EOF
             } else {
-                0
-            });
+                SEG_OPEN_AT_EOF
+            };
+            self.segs.push((start, len));
+            self.seg_flags.push(tag);
         }
         debug_assert_eq!(self.segs.len(), self.seg_state.len());
-        debug_assert_eq!(self.segs.len(), self.seg_uniform_sc.len());
+        debug_assert_eq!(self.segs.len(), self.seg_flags.len());
+    }
+
+    #[inline]
+    pub(crate) const fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    /// Maps an index in `self.text` back to its byte offset in `raw` (returning
+    /// `0` for carried prefix bytes before `self.prefix_len`).
+    #[inline]
+    pub(crate) fn raw_of_text(&self, text_idx: usize) -> usize {
+        if text_idx < self.prefix_len {
+            return 0;
+        }
+        let rel = (text_idx - self.prefix_len) as u32;
+        let k = self
+            .non_text_spans
+            .partition_point(|s| s.text_before <= rel);
+        if k == 0 {
+            rel as usize
+        } else {
+            let prev = self.non_text_spans[k - 1];
+            (prev.end + (rel - prev.text_before)) as usize
+        }
+    }
+
+    /// Returns the number of `raw` text bytes (excluding any carried prefix)
+    /// that originated before raw offset `raw_cut`.
+    #[inline]
+    pub(crate) fn raw_text_before_cut(&self, raw_cut: usize) -> usize {
+        let cut = raw_cut as u32;
+        let k = self.non_text_spans.partition_point(|s| s.start < cut);
+        if k == 0 {
+            raw_cut
+        } else {
+            let prev = self.non_text_spans[k - 1];
+            if cut <= prev.end {
+                prev.text_before as usize
+            } else {
+                (prev.text_before + (cut - prev.end)) as usize
+            }
+        }
     }
 
     pub(crate) fn state_at(&self, raw: &[u8], initial: EscapeState, pos: usize) -> EscapeState {
@@ -575,15 +710,20 @@ impl EscapeView {
         if idx > 0 {
             let seg_idx = idx - 1;
             let (start, end) = self.segs[seg_idx];
-            if target < end || (end == raw.len() as u32 && target == end) {
-                let sc_tag = self.seg_uniform_sc[seg_idx];
-                if (sc_tag == 1 || sc_tag == 2)
-                    && pos >= start as usize + 2
-                    && raw[pos - 1] < 0x80
-                    && raw[pos - 1] != ESC
+            let flags = self.seg_flags[seg_idx];
+            if target < end || (target == end && (flags & SEG_OPEN_AT_EOF) != 0) {
+                let sc_tag = flags & SEG_SC_MASK;
+                let min_pos = if (flags & SEG_INITIAL_SC) != 0 {
+                    1
+                } else {
+                    start as usize + 2
+                };
+                if (sc_tag == SEG_SC_NON_OSC || sc_tag == SEG_SC_OSC)
+                    && pos >= min_pos
+                    && (0x20..0x7f).contains(&raw[pos - 1])
                 {
                     return EscapeState {
-                        mode: ParserMode::StringControl(sc_tag == 2),
+                        mode: ParserMode::StringControl(sc_tag == SEG_SC_OSC),
                         utf8_need: 0,
                         pending_c2: false,
                         pending_c2_breaks_esc: false,
@@ -592,11 +732,7 @@ impl EscapeView {
                     };
                 }
                 let mut replay_from = start as usize;
-                let mut state = if start == 0 {
-                    initial
-                } else {
-                    self.seg_state[seg_idx]
-                };
+                let mut state = self.seg_state[seg_idx];
                 if pos - replay_from > STATE_CHECKPOINT_STRIDE as usize
                     && !self.checkpoints.is_empty()
                 {
@@ -616,28 +752,45 @@ impl EscapeView {
                 return state;
             }
         }
-        // Outside escape segments we are in Ground mode; reconstruct any
-        // trailing incomplete UTF-8 lead byte from the last 1..=3 raw bytes.
+        // Outside escape segments the parser is guaranteed to be in `Ground`
+        // mode (every closed segment ends in `initial.fresh()`), so only the
+        // trailing 1..=3 bytes can leave `pending_c2` or `utf8_need` non-zero.
         let mut state = initial.fresh();
-        if raw[pos - 1] >= 0x80 {
-            let floor = pos.saturating_sub(3);
+        let last = raw[pos - 1];
+        if last >= 0x80 {
             let seg_floor = if idx > 0 {
-                (self.segs[idx - 1].1 as usize).max(floor)
+                self.segs[idx - 1].1 as usize
             } else {
-                floor
-            };
-            let start = if seg_floor == 0 && initial.utf8_need > 0 {
-                state = initial;
                 0
-            } else {
-                seg_floor
             };
-            let mut resolved = false;
-            for &byte in &raw[start..pos] {
-                state.step(byte, &mut resolved);
+            if last == 0xc2 && initial.utf8_c1 {
+                state.pending_c2 = true;
+            } else if (0xc2..=0xf4).contains(&last) {
+                state.utf8_need = utf8_continuations(last);
+            } else if (0x80..=0xbf).contains(&last) {
+                let mut lead_pos = pos - 1;
+                let floor = pos.saturating_sub(3).max(seg_floor);
+                while lead_pos > floor && (0x80..=0xbf).contains(&raw[lead_pos]) {
+                    lead_pos -= 1;
+                }
+                let lead = raw[lead_pos];
+                if (0xc2..=0xf4).contains(&lead) && !(lead == 0xc2 && initial.utf8_c1) {
+                    let conts = (pos - 1 - lead_pos) as u8;
+                    state.utf8_need = utf8_continuations(lead).saturating_sub(conts);
+                }
             }
         }
         state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_capacity(&self) -> usize {
+        self.text.capacity()
+            + self.non_text_spans.capacity() * std::mem::size_of::<NonTextSpan>()
+            + self.segs.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.seg_state.capacity() * std::mem::size_of::<EscapeState>()
+            + self.seg_flags.capacity()
+            + self.checkpoints.capacity() * std::mem::size_of::<(u32, EscapeState)>()
     }
 
     pub(crate) fn shrink_if_oversized(&mut self) {
@@ -646,25 +799,25 @@ impl EscapeView {
             self.text.clear();
             self.text.shrink_to(TARGET_RETAINED_VIEW_CAP);
         }
-        if self.map.capacity() > MAX_RETAINED_VIEW_CAP {
-            self.map.clear();
-            self.map.shrink_to(TARGET_RETAINED_VIEW_CAP);
+        if self.non_text_spans.capacity() > 512 {
+            self.non_text_spans.clear();
+            self.non_text_spans.shrink_to(128);
         }
-        if self.segs.capacity() > 1024 {
+        if self.segs.capacity() > 512 {
             self.segs.clear();
-            self.segs.shrink_to(256);
+            self.segs.shrink_to(128);
         }
-        if self.seg_state.capacity() > 1024 {
+        if self.seg_state.capacity() > 512 {
             self.seg_state.clear();
-            self.seg_state.shrink_to(256);
+            self.seg_state.shrink_to(128);
         }
-        if self.seg_uniform_sc.capacity() > 1024 {
-            self.seg_uniform_sc.clear();
-            self.seg_uniform_sc.shrink_to(256);
+        if self.seg_flags.capacity() > 512 {
+            self.seg_flags.clear();
+            self.seg_flags.shrink_to(128);
         }
-        if self.checkpoints.capacity() > 512 {
+        if self.checkpoints.capacity() > 256 {
             self.checkpoints.clear();
-            self.checkpoints.shrink_to(128);
+            self.checkpoints.shrink_to(64);
         }
     }
 }
