@@ -117,6 +117,14 @@ struct FileCasFinishContext<'a> {
     validation_batch: Option<&'a ReusableObjectValidationBatch>,
 }
 
+/// Bytes read from a tarball file at a time. A larger buffer than the
+/// default 8 KiB cuts read syscalls for multi-megabyte tarballs.
+const TARBALL_FILE_READ_BUFFER_BYTES: usize = 64 * 1024;
+
+fn tarball_file_reader(file: std::fs::File) -> std::io::BufReader<std::fs::File> {
+    std::io::BufReader::with_capacity(TARBALL_FILE_READ_BUFFER_BYTES, file)
+}
+
 /// Whether a downloaded file is too large, compressed or as its gzip
 /// trailer declares it decoded, to buffer where the pipelined decoder can
 /// take it instead and write its files in parallel.
@@ -1608,7 +1616,7 @@ impl Store {
             expected_integrity,
             self.object_integrity_policy,
         )? {
-            let size_limited = SizeLimitedReader::new(std::io::BufReader::new(file), size_limit);
+            let size_limited = SizeLimitedReader::new(tarball_file_reader(file), size_limit);
             let mut hashing_reader =
                 HashingReader::for_expected_integrity(size_limited, Some(expected_integrity))?;
             std::io::copy(&mut hashing_reader, &mut std::io::sink()).map_err(LpmError::Io)?;
@@ -1619,7 +1627,7 @@ impl Store {
         let use_hybrid_buffered = lpm_extractor::file_fits_buffered_extraction(&file);
         let tmp_dir = self.create_object_staging_dir(&object_dir)?;
         let _cleanup = RemoveStagingOnDrop(tmp_dir.clone());
-        let size_limited = SizeLimitedReader::new(std::io::BufReader::new(file), size_limit);
+        let size_limited = SizeLimitedReader::new(tarball_file_reader(file), size_limit);
         let mut hashing_reader =
             HashingReader::for_expected_integrity(size_limited, Some(expected_integrity))?;
         let tarball_input = TarballInput::LocalFile {
@@ -1698,7 +1706,7 @@ impl Store {
         let file = std::fs::File::open(tarball_path).map_err(LpmError::Io)?;
         let (object, timings) = self.extract_object_from_input_with_policy(
             canonical_sri,
-            TarballInput::File(std::io::BufReader::new(file)),
+            TarballInput::File(tarball_file_reader(file)),
             self.object_integrity_policy,
         )?;
         Ok((object, canonical_sri.to_string(), timings, verification_ms))
@@ -2539,8 +2547,7 @@ impl Store {
         }
         file.rewind()?;
         let staging = self.prepare_streaming_staging()?;
-        let size_limited =
-            SizeLimitedReader::new(std::io::BufReader::new(file), max_compressed_size);
+        let size_limited = SizeLimitedReader::new(tarball_file_reader(file), max_compressed_size);
         let mut reader =
             HashingReader::with_known_sha512(size_limited, canonical_sri, expected_integrity)?;
         self.extract_streaming_input(
