@@ -81,7 +81,8 @@ fi
 
 case_number=0
 for entries in "../escape.txt=x" "/absolute.txt=x" "nested/../../escape.txt=x" 'back\slash.txt=x' "C:/drive.txt=x" \
-  "same.txt=first same.txt=second"; do
+  "same.txt=first same.txt=second" "same.txt=first SAME.txt=second" "./value.txt=x value.txt=y" \
+  "folder=x folder/value.txt=y" "CON.txt=x" "value.txt:stream=x" "trailing.=x"; do
   case_number=$((case_number + 1))
   archive="$fixture/unsafe-$case_number.zip"
   # shellcheck disable=SC2086 # each case lists its entries separated by spaces

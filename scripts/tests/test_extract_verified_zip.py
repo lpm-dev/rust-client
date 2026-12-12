@@ -36,16 +36,32 @@ def run(*arguments):
 
 class ProblemTests(unittest.TestCase):
     def test_ordinary_relative_paths_are_safe(self):
-        self.assertEqual(extract.problems(['value.txt', 'nested/deeper/other.txt', 'nested/', 'dots..in.name']), [])
+        self.assertEqual(extract.problems(['value.txt', 'nested/deeper/other.txt', 'nested/', 'dots..in.name',
+                                           'console.txt', 'nulls/value.txt', 'com10.txt']), [])
 
     def test_every_path_that_could_leave_the_directory_is_refused(self):
         for name in ('/absolute.txt', '../escape.txt', 'nested/../../escape.txt', 'nested/..', 'back\\slash.txt',
                      'C:/drive.txt', 'c:drive.txt'):
             self.assertNotEqual(extract.problems([name]), [], name)
 
+    def test_every_name_windows_would_change_or_treat_specially_is_refused(self):
+        for name in ('value.txt:stream', 'name.', 'name ', 'nested./value.txt', 'CON', 'con.txt', 'nested/NUL.tar.gz',
+                     'COM1', 'lpt9.log', 'aux', 'prn.txt', 'control\x01.txt', './value.txt', 'nested//value.txt', ''):
+            self.assertNotEqual(extract.problems([name]), [], repr(name))
+
     def test_a_path_named_twice_is_refused(self):
         self.assertEqual(extract.problems(['same.txt', 'other.txt', 'same.txt']),
                          ['the archive names same.txt more than once'])
+
+    def test_names_differing_only_in_case_are_one_path_on_macos_and_windows(self):
+        self.assertEqual(extract.problems(['value.txt', 'VALUE.txt']),
+                         ['the archive names VALUE.txt and value.txt, one path on a disk that ignores case'])
+        self.assertNotEqual(extract.problems(['nested/value.txt', 'NESTED/other.txt', 'nested']), [])
+
+    def test_a_path_used_as_both_file_and_directory_is_refused(self):
+        self.assertEqual(extract.problems(['folder', 'folder/value.txt']),
+                         ['the archive uses folder as both a file and a directory'])
+        self.assertEqual(extract.problems(['folder/', 'folder/value.txt']), [])
 
 
 class MainTests(unittest.TestCase):
@@ -75,8 +91,22 @@ class MainTests(unittest.TestCase):
             with patch.object(zipfile.os, 'sep', '\\'):
                 status, errors = run(str(archive), str(output))
             self.assertEqual(status, 1)
-            self.assertIn('back\\slash.txt', errors)
+            self.assertIn(repr('back\\slash.txt'), errors)
             self.assertFalse(output.exists())
+
+    def test_an_archive_that_fails_while_extracting_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'artifact.zip')
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('first.txt', 'fine')
+                archive.writestr('second.txt', 'CORRUPTME')
+            data = path.read_bytes()
+            path.write_bytes(data.replace(b'CORRUPTME', b'CORRUPTED', 1))
+            output = Path(directory, 'output')
+            status, errors = run(str(path), str(output))
+            self.assertEqual(status, 1)
+            self.assertIn('second.txt', errors)
+            self.assertFalse(output.exists(), 'a failed extraction must not block the next try')
 
     def test_an_existing_output_directory_is_never_reused(self):
         with tempfile.TemporaryDirectory() as directory:

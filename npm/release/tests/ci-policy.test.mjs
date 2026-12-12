@@ -612,7 +612,11 @@ test("every test run under the retrying profile annotates its retried tests", ()
   // another identity failed; the tests keep the shells they ran under before.
   const gate = workflowJobs(readWorkflow("windows-filesystem-gate.yml")).find(([id]) => id === "verify")?.[1] ?? "";
   const bash = [...gate.matchAll(/^      - name: (.*)\n((?:        (?!run:).*\n)*)        shell: bash$/gm)].map(([, name]) => name);
-  assert.deepEqual(bash.sort(), ["Windows source removal and recursive-add recovery", "Windows version transactions and Git recovery"]);
+  assert.deepEqual(bash.sort(), [
+    "Fail-closed artifact downloads",
+    "Windows source removal and recursive-add recovery",
+    "Windows version transactions and Git recovery",
+  ]);
   assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });
 
@@ -732,5 +736,11 @@ test("artifact downloads need no Info-ZIP, and the Windows image proves it on ev
   assert.match(
     ciStep(ciJob(readCiWorkflow(), "lint"), "Test fail-closed artifact download lifecycle") ?? "",
     /^        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
+  );
+  // The gate also runs on windows-11-arm in release verification, before
+  // any release job downloads there.
+  assert.match(
+    ciStep(ciJob(readWorkflow("windows-filesystem-gate.yml"), "verify"), "Fail-closed artifact downloads") ?? "",
+    /^        shell: bash\n        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
   );
 });

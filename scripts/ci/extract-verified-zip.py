@@ -1,32 +1,89 @@
 #!/usr/bin/env python3
 """Extract a downloaded artifact archive into a new directory.
 
-Refuses an archive with any entry that could land outside the directory or
-overwrite another entry, and creates nothing when it refuses. Python's
-zipfile is used because runner images don't promise Info-ZIP's zipinfo and
-unzip: the Windows image dropped zipinfo with Git for Windows 2.56.1.windows.2.
+Refuses an archive with any entry that could land outside the directory,
+that Windows would rename or treat as a device, or that would share a path
+with another entry on a disk that ignores case, as macOS and Windows runners
+do. It creates nothing when it refuses, and removes what it created when
+extraction fails. Python's zipfile is used because runner images don't
+promise Info-ZIP's zipinfo and unzip: the Windows image dropped zipinfo with
+Git for Windows 2.56.1.windows.2.
 
 usage: extract-verified-zip.py <archive> <new-output-directory>
 """
 import os
 import re
+import shutil
 import sys
 import zipfile
 
-# An absolute path, a drive letter, a `..` component, or a backslash, which
-# Windows reads as a separator.
-UNSAFE = re.compile(r'^/|^[A-Za-z]:|(^|/)\.\.(/|$)|\\')
+# A backslash, which Windows reads as a separator; a colon, a drive letter
+# or alternate data stream; control characters.
+UNSAFE_CHARACTER = re.compile(r'[\\:\x00-\x1f]')
+# Windows opens these as devices, whatever their extension.
+RESERVED = re.compile(r'^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$', re.IGNORECASE)
+
+
+def name_problem(name):
+    """Why one entry name is unsafe, or None."""
+    if name.startswith('/'):
+        return f'the archive holds the absolute path {name}'
+    if UNSAFE_CHARACTER.search(name):
+        return f'the archive holds the unsafe path {name!r}'
+    parts = name[:-1].split('/') if name.endswith('/') else name.split('/')
+    for part in parts:
+        if part in ('', '.', '..'):
+            return f'the archive holds the unsafe path {name!r}'
+        if part.endswith(('.', ' ')):
+            return f'the archive holds {name!r}, which Windows would rename'
+        if RESERVED.match(part):
+            return f'the archive holds {name!r}, which Windows opens as a device'
+    return None
 
 
 def problems(names):
     """Why an archive with these entry names must not be extracted."""
-    found = [f'the archive holds the unsafe path {name}' for name in names if UNSAFE.search(name)]
-    seen = set()
+    found = [problem for problem in map(name_problem, names) if problem]
+    if found:
+        return found
+    seen, files, directories = {}, set(), set()
     for name in names:
-        if name in seen:
-            found.append(f'the archive names {name} more than once')
-        seen.add(name)
+        is_directory = name.endswith('/')
+        key = name.rstrip('/').casefold()
+        if key in seen:
+            first = seen[key]
+            found.append(f'the archive names {name} more than once' if first == name else
+                         f'the archive names {name} and {first}, one path on a disk that ignores case')
+            continue
+        seen[key] = name
+        parts = key.split('/')
+        directories.update('/'.join(parts[:depth]) for depth in range(1, len(parts)))
+        (directories if is_directory else files).add(key)
+    for key in sorted(files & directories):
+        found.append(f'the archive uses {seen[key].rstrip("/")} as both a file and a directory')
     return found
+
+
+def extract(archive, entries, output):
+    """Write each entry under `output`, never over an existing file, and
+    remove `output` if anything fails."""
+    os.mkdir(output)
+    try:
+        root = os.path.realpath(output)
+        for entry in entries:
+            name = entry.orig_filename
+            target = os.path.join(output, *name.rstrip('/').split('/'))
+            if not os.path.realpath(target).startswith(root + os.sep):
+                raise ValueError(f'{name} would land outside {output}')
+            if name.endswith('/'):
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with archive.open(entry) as source, open(target, 'xb') as destination:
+                shutil.copyfileobj(source, destination, 1 << 20)
+    except BaseException:
+        shutil.rmtree(output, ignore_errors=True)
+        raise
 
 
 def main(arguments):
@@ -43,14 +100,18 @@ def main(arguments):
         print(f'{archive_path} is not a zip archive', file=sys.stderr)
         return 1
     with archive:
+        entries = archive.infolist()
         # On Windows zipfile reads a backslash in a name as /, so the names
         # are checked as the archive stores them.
-        found = problems([entry.orig_filename for entry in archive.infolist()])
+        found = problems([entry.orig_filename for entry in entries])
         if found:
             print('\n'.join(found), file=sys.stderr)
             return 1
-        os.mkdir(output)
-        archive.extractall(output)
+        try:
+            extract(archive, entries, output)
+        except (OSError, ValueError, zipfile.BadZipFile, NotImplementedError, RuntimeError) as error:
+            print(f'extracting {archive_path} failed, and nothing was left behind: {error}', file=sys.stderr)
+            return 1
     return 0
 
 
