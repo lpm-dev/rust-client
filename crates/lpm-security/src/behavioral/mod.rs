@@ -3099,33 +3099,142 @@ impl PackageAnalyzer {
     }
 }
 
-/// Read a cached `.lpm-security.json` file from a package directory.
+/// What `.lpm-security.json` holds: an analysis and the integrity of the
+/// tarball the analyzed package came from. A package can't know the
+/// integrity of the tarball that contains it, so a cache file it ships
+/// never matches and is analyzed over.
+///
+/// The fields mirror [`PackageAnalysis`] rather than flattening it: serde's
+/// `flatten` buffers the whole document before decoding it, and the no-op
+/// install check reads every package's cache.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAnalysisRef<'a> {
+    version: u32,
+    analyzed_at: &'a str,
+    source: &'a SourceTags,
+    supply_chain: &'a SupplyChainTags,
+    manifest: &'a ManifestTags,
+    meta: &'a AnalysisMeta,
+    source_integrity: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAnalysis {
+    version: u32,
+    analyzed_at: String,
+    source: SourceTags,
+    supply_chain: SupplyChainTags,
+    manifest: ManifestTags,
+    meta: AnalysisMeta,
+    #[serde(default)]
+    source_integrity: Option<String>,
+}
+
+impl CachedAnalysis {
+    fn into_analysis(self) -> PackageAnalysis {
+        let Self {
+            version,
+            analyzed_at,
+            source,
+            supply_chain,
+            manifest,
+            meta,
+            source_integrity: _,
+        } = self;
+        PackageAnalysis {
+            version,
+            analyzed_at,
+            source,
+            supply_chain,
+            manifest,
+            meta,
+        }
+    }
+}
+
+fn cached_analysis_json(
+    analysis: &PackageAnalysis,
+    source_integrity: &str,
+) -> Result<String, std::io::Error> {
+    let PackageAnalysis {
+        version,
+        analyzed_at,
+        source,
+        supply_chain,
+        manifest,
+        meta,
+    } = analysis;
+    serde_json::to_string_pretty(&CachedAnalysisRef {
+        version: *version,
+        analyzed_at,
+        source,
+        supply_chain,
+        manifest,
+        meta,
+        source_integrity,
+    })
+    .map_err(std::io::Error::other)
+}
+
+/// The analysis in `bytes` when it uses the current schema and was cached
+/// for the tarball `source_integrity`.
+fn parse_cached_analysis(bytes: &[u8], source_integrity: &str) -> Option<PackageAnalysis> {
+    let cached: CachedAnalysis = serde_json::from_slice(bytes).ok()?;
+    if cached.version != SCHEMA_VERSION {
+        tracing::debug!(
+            "cached analysis version {} != current {SCHEMA_VERSION}, needs re-analysis",
+            cached.version
+        );
+        return None;
+    }
+    if !cached
+        .source_integrity
+        .as_deref()
+        .is_some_and(|recorded| same_source_integrity(recorded, source_integrity))
+    {
+        tracing::debug!("cached analysis is not for this package's tarball, needs re-analysis");
+        return None;
+    }
+    Some(cached.into_analysis())
+}
+
+/// Whether two integrity strings name the same tarball: both parse, with the
+/// same algorithm and digest. A string that doesn't parse names no tarball,
+/// so it matches nothing, not even itself.
+fn same_source_integrity(recorded: &str, expected: &str) -> bool {
+    match (
+        lpm_common::integrity::Integrity::parse(recorded),
+        lpm_common::integrity::Integrity::parse(expected),
+    ) {
+        (Ok(recorded), Ok(expected)) => {
+            recorded.algorithm == expected.algorithm && recorded.hash == expected.hash
+        }
+        _ => false,
+    }
+}
+
+/// Read the cached `.lpm-security.json` of a package extracted from the
+/// tarball `source_integrity`.
 ///
 /// Returns `None` if:
 /// - File doesn't exist (never analyzed)
 /// - File can't be parsed
 /// - Schema version is outdated (needs re-analysis)
-pub fn read_cached_analysis(package_dir: &Path) -> Option<PackageAnalysis> {
+/// - It was not cached for that tarball (shipped in the package, or written
+///   before caches recorded their tarball)
+pub fn read_cached_analysis(package_dir: &Path, source_integrity: &str) -> Option<PackageAnalysis> {
     let path = package_dir.join(".lpm-security.json");
     let content =
         lpm_common::read_capped_state_file(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES).ok()??;
-    let analysis: PackageAnalysis = serde_json::from_slice(&content).ok()?;
-
-    // Check schema version — re-analyze unless semantics match exactly.
-    if analysis.version != SCHEMA_VERSION {
-        tracing::debug!(
-            "cached analysis version {} != current {SCHEMA_VERSION}, needs re-analysis",
-            analysis.version
-        );
-        return None;
-    }
-
-    Some(analysis)
+    parse_cached_analysis(&content, source_integrity)
 }
 
-/// Read a cached `.lpm-security.json` file from a retained directory capability.
+/// [`read_cached_analysis`] through a retained directory capability.
 pub fn read_cached_analysis_from_open_dir(
     package_dir: &cap_std::fs::Dir,
+    source_integrity: &str,
 ) -> Option<PackageAnalysis> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 
@@ -3139,46 +3248,40 @@ pub fn read_cached_analysis_from_open_dir(
     let bytes =
         lpm_common::read_stream_capped(file.into_std(), lpm_common::STATE_FILE_SIZE_CAP_BYTES)
             .ok()?;
-    let analysis: PackageAnalysis = serde_json::from_slice(&bytes).ok()?;
-    if analysis.version != SCHEMA_VERSION {
-        tracing::debug!(
-            "cached analysis version {} != current {SCHEMA_VERSION}, needs re-analysis",
-            analysis.version
-        );
-        return None;
-    }
-    Some(analysis)
+    parse_cached_analysis(&bytes, source_integrity)
 }
 
-/// Write analysis results to `.lpm-security.json` in a package directory.
+/// Write the analysis of a package extracted from the tarball
+/// `source_integrity` to `.lpm-security.json` in its directory.
 pub fn write_cached_analysis(
     package_dir: &Path,
     analysis: &PackageAnalysis,
+    source_integrity: &str,
 ) -> Result<(), std::io::Error> {
     let path = package_dir.join(".lpm-security.json");
-    let json = serde_json::to_string_pretty(analysis).map_err(std::io::Error::other)?;
-    std::fs::write(&path, json)
+    std::fs::write(&path, cached_analysis_json(analysis, source_integrity)?)
 }
 
-/// Atomically replace `.lpm-security.json` in an already-published package
-/// directory.
+/// [`write_cached_analysis`] by atomic replacement, for an already-published
+/// package directory.
 pub fn write_cached_analysis_atomic(
     package_dir: &Path,
     analysis: &PackageAnalysis,
+    source_integrity: &str,
 ) -> Result<(), std::io::Error> {
     let path = package_dir.join(".lpm-security.json");
-    let json = serde_json::to_string_pretty(analysis).map_err(std::io::Error::other)?;
-    lpm_common::write_file_atomic(&path, json)
+    lpm_common::write_file_atomic(&path, cached_analysis_json(analysis, source_integrity)?)
 }
 
-/// Atomically replace `.lpm-security.json` through a retained directory capability.
+/// [`write_cached_analysis_atomic`] through a retained directory capability.
 pub fn write_cached_analysis_atomic_in_dir(
     package_dir: &cap_std::fs::Dir,
     analysis: &PackageAnalysis,
+    source_integrity: &str,
 ) -> Result<(), std::io::Error> {
     use std::io::Write as _;
 
-    let json = serde_json::to_string_pretty(analysis).map_err(std::io::Error::other)?;
+    let json = cached_analysis_json(analysis, source_integrity)?;
     lpm_common::write_file_atomic_in_dir_with(
         package_dir,
         std::ffi::OsStr::new(".lpm-security.json"),
@@ -3186,37 +3289,39 @@ pub fn write_cached_analysis_atomic_in_dir(
     )
 }
 
-/// Backfill a missing, malformed, or outdated analysis cache.
+/// Backfill a missing, malformed, outdated or foreign analysis cache.
 ///
 /// Returns `true` when a new cache was written and `false` when the existing
-/// cache already uses the current schema.
-pub fn backfill_cached_analysis(package_dir: &Path) -> Result<bool, std::io::Error> {
-    if read_cached_analysis(package_dir).is_some() {
+/// cache already uses the current schema and names `source_integrity`.
+pub fn backfill_cached_analysis(
+    package_dir: &Path,
+    source_integrity: &str,
+) -> Result<bool, std::io::Error> {
+    if read_cached_analysis(package_dir, source_integrity).is_some() {
         return Ok(false);
     }
     let analysis = analyze_package(package_dir);
-    write_cached_analysis_atomic(package_dir, &analysis)?;
+    write_cached_analysis_atomic(package_dir, &analysis, source_integrity)?;
     Ok(true)
 }
 
-/// Analyze a package directory, using cache if available.
+/// Analyze a package extracted from the tarball `source_integrity`, using
+/// its cache when that is current.
 ///
 /// This is the primary entry point for the store integration:
 /// 1. Check for `.lpm-security.json` (cache hit → return immediately)
 /// 2. Run full analysis
 /// 3. Write cache
 /// 4. Return results
-pub fn analyze_package_cached(package_dir: &Path) -> PackageAnalysis {
-    // Cache hit
-    if let Some(cached) = read_cached_analysis(package_dir) {
+pub fn analyze_package_cached(package_dir: &Path, source_integrity: &str) -> PackageAnalysis {
+    if let Some(cached) = read_cached_analysis(package_dir, source_integrity) {
         return cached;
     }
 
-    // Cache miss — run analysis
     let analysis = analyze_package(package_dir);
 
     // Write cache (best-effort, don't fail install if write fails)
-    if let Err(e) = write_cached_analysis(package_dir, &analysis) {
+    if let Err(e) = write_cached_analysis(package_dir, &analysis, source_integrity) {
         tracing::warn!("failed to write .lpm-security.json: {e}");
     }
 
@@ -5259,6 +5364,11 @@ mod tests {
 
     // ── Cache ─────────────────────────────────────────────────
 
+    /// An SRI for a tarball, distinct per `fill`.
+    fn tarball_sri(fill: char) -> String {
+        format!("sha512-{}A==", fill.to_string().repeat(85))
+    }
+
     #[test]
     fn cache_write_and_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -5271,11 +5381,98 @@ mod tests {
         );
 
         let analysis = analyze_package(dir.path());
-        write_cached_analysis(dir.path(), &analysis).unwrap();
+        write_cached_analysis(dir.path(), &analysis, &tarball_sri('A')).unwrap();
 
-        let cached = read_cached_analysis(dir.path()).unwrap();
+        let cached = read_cached_analysis(dir.path(), &tarball_sri('A')).unwrap();
         assert_eq!(cached.source.eval, analysis.source.eval);
         assert_eq!(cached.version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_cache_written_for_another_tarball_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_package(dir.path(), &[("package.json", r#"{"name":"test"}"#)]);
+        let analysis = analyze_package(dir.path());
+        write_cached_analysis(dir.path(), &analysis, &tarball_sri('A')).unwrap();
+
+        assert!(read_cached_analysis(dir.path(), &tarball_sri('B')).is_none());
+    }
+
+    #[test]
+    fn a_cache_that_names_no_tarball_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_package(dir.path(), &[("package.json", r#"{"name":"test"}"#)]);
+        // What a package can ship, and what earlier releases wrote.
+        fs::write(
+            dir.path().join(".lpm-security.json"),
+            serde_json::to_vec(&analyze_package(dir.path())).unwrap(),
+        )
+        .unwrap();
+
+        assert!(read_cached_analysis(dir.path(), &tarball_sri('A')).is_none());
+    }
+
+    #[test]
+    fn a_cache_recorded_for_an_integrity_that_does_not_parse_matches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_package(dir.path(), &[("package.json", r#"{"name":"test"}"#)]);
+        let analysis = analyze_package(dir.path());
+        for unparsable in ["", "not-an-sri", "sha512-not base64", "md5-AAAA"] {
+            write_cached_analysis(dir.path(), &analysis, unparsable).unwrap();
+            assert!(
+                read_cached_analysis(dir.path(), unparsable).is_none(),
+                "{unparsable:?} names no tarball"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cache_holds_the_analysis_fields_and_the_tarball_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_package(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name":"test","license":"MIT"}"#),
+                ("index.js", "eval(require('child_process'))"),
+            ],
+        );
+        let analysis = analyze_package(dir.path());
+        write_cached_analysis(dir.path(), &analysis, &tarball_sri('A')).unwrap();
+
+        let mut cached: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(".lpm-security.json")).unwrap())
+                .unwrap();
+        let recorded = cached
+            .as_object_mut()
+            .unwrap()
+            .remove("sourceIntegrity")
+            .unwrap();
+
+        assert_eq!(recorded, serde_json::Value::String(tarball_sri('A')));
+        assert_eq!(cached, serde_json::to_value(&analysis).unwrap());
+    }
+
+    #[test]
+    fn backfill_replaces_a_cache_written_for_another_tarball() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_package(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name":"test","license":"MIT"}"#),
+                ("index.js", "eval('code')"),
+            ],
+        );
+        let mut shipped = analyze_package(dir.path());
+        shipped.source.eval = false;
+        write_cached_analysis(dir.path(), &shipped, &tarball_sri('B')).unwrap();
+
+        assert!(backfill_cached_analysis(dir.path(), &tarball_sri('A')).unwrap());
+        assert!(
+            read_cached_analysis(dir.path(), &tarball_sri('A'))
+                .unwrap()
+                .source
+                .eval
+        );
     }
 
     #[test]
@@ -5289,7 +5486,7 @@ mod tests {
 		)
 		.unwrap();
 
-        assert!(read_cached_analysis(dir.path()).is_none());
+        assert!(read_cached_analysis(dir.path(), &tarball_sri('A')).is_none());
     }
 
     #[test]
@@ -5298,9 +5495,10 @@ mod tests {
         let path = dir.path().join(".lpm-security.json");
         let mut analysis = analyze_package(dir.path());
         analysis.version = SCHEMA_VERSION + 1;
-        fs::write(&path, serde_json::to_vec(&analysis).unwrap()).unwrap();
+        write_cached_analysis(dir.path(), &analysis, &tarball_sri('A')).unwrap();
+        assert!(path.is_file());
 
-        assert!(read_cached_analysis(dir.path()).is_none());
+        assert!(read_cached_analysis(dir.path(), &tarball_sri('A')).is_none());
     }
 
     #[test]
@@ -5315,8 +5513,8 @@ mod tests {
         );
         fs::write(dir.path().join(".lpm-security.json"), "{not-json").unwrap();
 
-        assert!(backfill_cached_analysis(dir.path()).unwrap());
-        let cached = read_cached_analysis(dir.path()).unwrap();
+        assert!(backfill_cached_analysis(dir.path(), &tarball_sri('A')).unwrap());
+        let cached = read_cached_analysis(dir.path(), &tarball_sri('A')).unwrap();
         assert_eq!(cached.version, SCHEMA_VERSION);
         assert!(cached.source.eval);
     }
@@ -5332,12 +5530,12 @@ mod tests {
             ],
         );
         let analysis = analyze_package(dir.path());
-        write_cached_analysis(dir.path(), &analysis).unwrap();
+        write_cached_analysis(dir.path(), &analysis, &tarball_sri('A')).unwrap();
         let cache_path = dir.path().join(".lpm-security.json");
         let before = fs::read(&cache_path).unwrap();
         fs::write(dir.path().join("index.js"), "module.exports = 42").unwrap();
 
-        assert!(!backfill_cached_analysis(dir.path()).unwrap());
+        assert!(!backfill_cached_analysis(dir.path(), &tarball_sri('A')).unwrap());
         assert_eq!(fs::read(cache_path).unwrap(), before);
     }
 
@@ -5353,13 +5551,13 @@ mod tests {
         );
 
         // First call writes cache
-        let a1 = analyze_package_cached(dir.path());
+        let a1 = analyze_package_cached(dir.path(), &tarball_sri('A'));
         assert!(a1.source.eval);
 
         // Modify the source (but cache should be used)
         fs::write(dir.path().join("index.js"), "module.exports = 42").unwrap();
 
-        let a2 = analyze_package_cached(dir.path());
+        let a2 = analyze_package_cached(dir.path(), &tarball_sri('A'));
         // Should still show eval=true because cache is used
         assert!(a2.source.eval);
     }
@@ -7009,14 +7207,14 @@ const usage = "eval(x)" /* eval(y) */"#,
         );
 
         // First call — no cache, full analysis
-        let a1 = analyze_package_cached(dir.path());
+        let a1 = analyze_package_cached(dir.path(), &tarball_sri('A'));
         assert_eq!(a1.version, SCHEMA_VERSION);
 
         // Cache should exist now
         assert!(dir.path().join(".lpm-security.json").exists());
 
         // Second call — should use cache (fast path)
-        let a2 = analyze_package_cached(dir.path());
+        let a2 = analyze_package_cached(dir.path(), &tarball_sri('A'));
         assert_eq!(a2.source, a1.source);
         assert_eq!(a2.supply_chain, a1.supply_chain);
         assert_eq!(a2.manifest, a1.manifest);
@@ -7042,10 +7240,10 @@ const usage = "eval(x)" /* eval(y) */"#,
         std::fs::write(dir.path().join(".lpm-security.json"), "not json").unwrap();
 
         // read_cached_analysis should return None for corrupted cache
-        assert!(read_cached_analysis(dir.path()).is_none());
+        assert!(read_cached_analysis(dir.path(), &tarball_sri('A')).is_none());
 
         // analyze_package_cached should re-analyze and return valid result
-        let analysis = analyze_package_cached(dir.path());
+        let analysis = analyze_package_cached(dir.path(), &tarball_sri('A'));
         assert_eq!(analysis.version, SCHEMA_VERSION);
     }
 

@@ -130,7 +130,13 @@ impl PackageStore {
         if !self.security_analysis_policy.is_enabled() {
             return;
         }
-        match lpm_security::behavioral::backfill_cached_analysis(package_dir) {
+        // The store wrote `.integrity` over whatever the package shipped, so
+        // it names the tarball the package came from.
+        let Some(source_integrity) = crate::integrity::read_recorded_source_integrity(package_dir)
+        else {
+            return;
+        };
+        match lpm_security::behavioral::backfill_cached_analysis(package_dir, &source_integrity) {
             Ok(true) => tracing::debug!("security analysis cache backfilled for {label}"),
             Ok(false) => {}
             Err(error) => {

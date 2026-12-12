@@ -9,10 +9,11 @@ use sha2::{Digest, Sha256};
 
 use super::fs_util::{create_fs_symlink, ensure_store_tier_dir_locked, tmp_sibling};
 use super::integrity::{
-    OBJECT_INTEGRITY_FILENAME, has_local_source_sentinel, is_complete_object_dir,
-    local_source_sentinel_path, remove_object_metadata_dir_best_effort,
+    OBJECT_INTEGRITY_FILENAME, TREE_SNAPSHOT_FILENAME, has_local_source_sentinel,
+    is_complete_object_dir, local_source_sentinel_path, remove_object_metadata_dir_best_effort,
     write_tree_object_integrity,
 };
+use super::object_record::name_may_fold_to_another;
 use super::tree_hash::{is_object_metadata_name_ignoring_case, is_object_metadata_sidecar_name};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -90,9 +91,10 @@ pub fn local_source_fingerprint(source_root: &Path) -> Option<String> {
 }
 
 // The representation a fingerprint describes is part of it: a copy made
-// before links out of the folder were kept as links must not pass for one
-// made after, so its fingerprint (in a store object or an install record)
-// never matches a current one.
+// before links out of the folder were kept as links, or before root entries
+// the volume folds to a store name were left out, must not pass for one made
+// after, so its fingerprint (in a store object or an install record) never
+// matches a current one.
 #[cfg(unix)]
 pub(crate) fn compute_local_source_fingerprint(
     source_root: &Path,
@@ -100,7 +102,7 @@ pub(crate) fn compute_local_source_fingerprint(
     use std::os::unix::fs::MetadataExt;
 
     let mut hasher = Sha256::new();
-    hasher.update(b"lpm-local-source-unix-v2\0");
+    hasher.update(b"lpm-local-source-unix-v3\0");
     let root = std::fs::metadata(source_root).map_err(|error| {
         LpmError::Store(format!(
             "failed to inspect local source {}: {error}",
@@ -111,7 +113,7 @@ pub(crate) fn compute_local_source_fingerprint(
     hasher.update(root.ino().to_le_bytes());
     hash_local_source_metadata(source_root, source_root, &mut hasher, 0)?;
     Ok(Some(LocalSourceFingerprint(format!(
-        "unix-v2-sha256-{}",
+        "unix-v3-sha256-{}",
         hex::encode(hasher.finalize())
     ))))
 }
@@ -121,12 +123,12 @@ pub(crate) fn compute_local_source_fingerprint(
     source_root: &Path,
 ) -> Result<Option<LocalSourceFingerprint>, LpmError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"lpm-local-source-win-v3\0");
+    hasher.update(b"lpm-local-source-win-v4\0");
     if !hash_local_source_metadata_windows(source_root, source_root, &mut hasher, 0)? {
         return Ok(None);
     }
     Ok(Some(LocalSourceFingerprint(format!(
-        "windows-v3-sha256-{}",
+        "windows-v4-sha256-{}",
         hex::encode(hasher.finalize())
     ))))
 }
@@ -158,8 +160,8 @@ fn hash_local_source_metadata_windows(
         )));
     }
 
-    let entries = read_snapshot_entries(source_dir, |_, name| {
-        is_excluded_local_source_entry_at(depth, name)
+    let entries = read_snapshot_entries(source_dir, |dir, name| {
+        is_excluded_local_source_entry_at(dir, depth, name)
     })?;
     hasher.update(
         u64::try_from(entries.len())
@@ -332,8 +334,8 @@ fn hash_local_source_metadata(
         )));
     }
 
-    let entries = read_snapshot_entries(source_dir, |_, name| {
-        is_excluded_local_source_entry_at(depth, name)
+    let entries = read_snapshot_entries(source_dir, |dir, name| {
+        is_excluded_local_source_entry_at(dir, depth, name)
     })?;
     hasher.update(
         u64::try_from(entries.len())
@@ -537,15 +539,56 @@ fn finish_local_source_object_rename(tmp_dir: &Path, object_dir: &Path) -> Resul
 
 const MAX_LOCAL_SOURCE_OBJECT_DEPTH: usize = 256;
 
-/// Whether a store copy of a local folder leaves out the entry `name`,
-/// `depth` directories below the folder: besides what
+/// Whether a store copy of a local folder leaves out the entry `name` in
+/// `dir`, `depth` directories below the folder: besides what
 /// [`is_excluded_local_source_entry`] leaves out everywhere, a name in the
-/// folder itself that the store uses for an object's metadata, which the
-/// copy must never take from the folder (nor write through, if it is a link).
+/// folder itself that the store uses for an object's metadata, in any
+/// letter case or in a spelling the folder's volume resolves to it, which
+/// the copy must never take from the folder (nor write through, if it is a
+/// link).
 #[inline]
-fn is_excluded_local_source_entry_at(depth: usize, name: &OsStr) -> bool {
+fn is_excluded_local_source_entry_at(dir: &Path, depth: usize, name: &OsStr) -> bool {
     is_excluded_local_source_entry(name)
-        || (depth == 0 && is_object_metadata_name_ignoring_case(name))
+        || (depth == 0
+            && (is_object_metadata_name_ignoring_case(name) || folds_to_object_metadata(dir, name)))
+}
+
+/// Names the store opens in an object's root.
+const OBJECT_METADATA_FILE_NAMES: [&str; 4] = [
+    ".integrity",
+    ".lpm-security.json",
+    OBJECT_INTEGRITY_FILENAME,
+    TREE_SNAPSHOT_FILENAME,
+];
+
+/// Whether the volume holding `dir` resolves `name` to the same entry as a
+/// store metadata name: a spelling lowercasing misses, such as
+/// `.lpm-ſecurity.json` on APFS or `.lpm-security.json.` on Windows.
+fn folds_to_object_metadata(dir: &Path, name: &OsStr) -> bool {
+    if !name_may_fold_to_another(name) {
+        return false;
+    }
+    let Some(entry) = entry_identity(&dir.join(name)) else {
+        return false;
+    };
+    OBJECT_METADATA_FILE_NAMES
+        .iter()
+        .any(|store_name| entry_identity(&dir.join(store_name)) == Some(entry))
+}
+
+#[cfg(unix)]
+fn entry_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn entry_identity(path: &Path) -> Option<lpm_common::FileIdentity> {
+    let file = lpm_common::open_nofollow(path).ok()?;
+    lpm_common::FileIdentity::from_open_file(&file).ok()
 }
 
 #[inline]
@@ -588,8 +631,8 @@ fn local_source_snapshot_dirs_match(
         )));
     }
 
-    let source_entries = read_snapshot_entries(source_dir, |_, name| {
-        is_excluded_local_source_entry_at(depth, name)
+    let source_entries = read_snapshot_entries(source_dir, |dir, name| {
+        is_excluded_local_source_entry_at(dir, depth, name)
     })?;
     let object_entries = read_snapshot_entries(object_dir, |dir, name| {
         is_object_metadata_sidecar_name(object_root, dir, name)
@@ -776,7 +819,9 @@ fn classify_local_source_symlink(
         .components()
         .enumerate()
         .all(|(depth, component)| match component {
-            std::path::Component::Normal(name) => !is_excluded_local_source_entry_at(depth, name),
+            std::path::Component::Normal(name) => {
+                !is_excluded_local_source_entry_at(source_root, depth, name)
+            }
             _ => false,
         });
     match link.parent() {
@@ -931,9 +976,12 @@ pub(crate) fn populate_local_source_object_into(
     security_analysis_policy: SecurityAnalysisPolicy,
 ) -> Result<(), LpmError> {
     walk_local_source_object(source_root, tmp_dir)?;
+    remove_copies_resolving_to_object_metadata(tmp_dir)?;
     if security_analysis_policy.is_enabled() {
         let analysis = lpm_security::behavioral::analyze_package(tmp_dir);
-        if let Err(e) = lpm_security::behavioral::write_cached_analysis_atomic(tmp_dir, &analysis) {
+        if let Err(e) =
+            lpm_security::behavioral::write_cached_analysis_atomic(tmp_dir, &analysis, sri)
+        {
             tracing::warn!(
                 "virtual-store local-source object: failed to write .lpm-security.json: {e}"
             );
@@ -1010,6 +1058,62 @@ fn stage_local_source_dir_link(
     }
 }
 
+/// Removes any copied entry that a store metadata name now resolves to. The
+/// walk leaves out the names the folder's volume folds to a store name, but
+/// the store's volume can fold a spelling the folder's keeps apart.
+fn remove_copies_resolving_to_object_metadata(tmp_dir: &Path) -> Result<(), LpmError> {
+    for name in OBJECT_METADATA_FILE_NAMES {
+        let path = tmp_dir.join(name);
+        let removed = match remove_copied_entry(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            removed => removed,
+        };
+        removed.map_err(|error| {
+            LpmError::Store(format!(
+                "failed to remove {} from local-source object: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn remove_copied_entry(path: &Path) -> std::io::Result<()> {
+    match lpm_common::remove_path_entry(path) {
+        // The copy keeps a file's read-only attribute, which stops Windows
+        // from deleting it.
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_read_only(path)?;
+            lpm_common::remove_path_entry(path)
+        }
+        removed => removed,
+    }
+}
+
+#[cfg(windows)]
+fn clear_read_only(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if lpm_common::is_symlink_or_junction(&metadata) {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            clear_read_only(&entry?.path())?;
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows only: clears the read-only attribute of a copy about to be deleted"
+        )]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
 /// Copies the folder at `source_root` into `dst` through directory
 /// descriptors (see [`confined`]): nothing a concurrent process swaps in for
 /// a link while the copy runs is read through.
@@ -1037,7 +1141,7 @@ fn walk_confined_dir(
         .entries()
         .map_err(|error| changed_while_copied(dir_path, &error))?;
     for entry in entries {
-        if is_excluded_local_source_entry_at(depth, &entry.name) {
+        if is_excluded_local_source_entry_at(dir_path, depth, &entry.name) {
             continue;
         }
         let entry_src = dir_path.join(&entry.name);
@@ -1123,8 +1227,8 @@ fn walk_local_source_dir_by_path(
 ) -> Result<(), LpmError> {
     check_local_source_walk_depth(depth, src)?;
     create_local_source_object_dir(dst)?;
-    let entries = read_snapshot_entries(src, |_, name| {
-        is_excluded_local_source_entry_at(depth, name)
+    let entries = read_snapshot_entries(src, |dir, name| {
+        is_excluded_local_source_entry_at(dir, depth, name)
     })?;
     for entry in entries {
         let entry_src = src.join(&entry.name);
@@ -1306,6 +1410,44 @@ mod tests {
         std::fs::create_dir(dir.path().join("lib")).unwrap();
         std::fs::write(dir.path().join("lib/index.js"), "one").unwrap();
         dir
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_local_folder_cannot_supply_an_analysis_cache_under_a_name_the_volume_folds() {
+        let probe = tempfile::tempdir().unwrap();
+        std::fs::write(probe.path().join(".lpm-\u{17f}ecurity.json"), b"{}").unwrap();
+        if std::fs::symlink_metadata(probe.path().join(".lpm-security.json")).is_err() {
+            return;
+        }
+        let source = folder_with_files();
+        let sri = crate::compute_sri_hash(b"local folder identity");
+        let forged = tempfile::tempdir().unwrap();
+        lpm_security::behavioral::write_cached_analysis(
+            forged.path(),
+            &lpm_security::behavioral::analyze_package(source.path()),
+            &sri,
+        )
+        .unwrap();
+        std::fs::copy(
+            forged.path().join(".lpm-security.json"),
+            source.path().join(".lpm-\u{17f}ecurity.json"),
+        )
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let object = parent.path().join("object");
+
+        super::populate_local_source_object_into(
+            source.path(),
+            &object,
+            &sri,
+            crate::SecurityAnalysisPolicy::Disabled,
+        )
+        .unwrap();
+
+        assert!(std::fs::symlink_metadata(object.join(".lpm-security.json")).is_err());
+        assert!(lpm_security::behavioral::read_cached_analysis(&object, &sri).is_none());
+        assert!(object.join("lib/index.js").is_file());
     }
 
     #[cfg(any(unix, windows))]

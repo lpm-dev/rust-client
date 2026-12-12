@@ -229,6 +229,81 @@ fn v2_local_source_requires_its_synthetic_object_analysis_cache() {
     ));
 }
 
+#[test]
+fn v2_registry_packages_need_an_analysis_cache_bound_to_their_lockfile_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let lpm_root = lpm_common::LpmRoot::from_dir(dir.path().join(".lpm-home"));
+    let sri = lpm_store::compute_sri_hash(b"registry tarball");
+    let mut package = super::fake_pkg("registry-package", "1.0.0", true);
+    package.integrity = Some(sri.clone());
+    let store = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+    let object_dir = store.paths().object_dir(&sri).unwrap();
+    std::fs::create_dir_all(&object_dir).unwrap();
+    std::fs::write(object_dir.join("package.json"), "{}").unwrap();
+    let analysis = lpm_security::behavioral::analyze_package(&object_dir);
+    let current = || {
+        super::super::state::source_analysis_caches_are_current(
+            &lpm_root,
+            dir.path(),
+            std::slice::from_ref(&package),
+            lpm_store::StoreVersion::V2,
+            lpm_store::SecurityAnalysisPolicy::Enabled,
+        )
+    };
+
+    lpm_security::behavioral::write_cached_analysis(&object_dir, &analysis, &sri).unwrap();
+    assert!(current());
+
+    let other = lpm_store::compute_sri_hash(b"another tarball");
+    lpm_security::behavioral::write_cached_analysis(&object_dir, &analysis, &other).unwrap();
+    assert!(!current(), "a cache for another tarball is not current");
+
+    std::fs::write(
+        object_dir.join(".lpm-security.json"),
+        serde_json::to_vec(&analysis).unwrap(),
+    )
+    .unwrap();
+    assert!(!current(), "a cache that names no tarball is not current");
+}
+
+#[test]
+fn v1_packages_need_an_analysis_cache_bound_to_their_recorded_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let lpm_root = lpm_common::LpmRoot::from_dir(dir.path().join(".lpm-home"));
+    let package = super::fake_pkg("legacy-package", "1.0.0", true);
+    let package_dir =
+        lpm_store::PackageStore::from_root(&lpm_root).package_dir(&package.name, &package.version);
+    std::fs::create_dir_all(&package_dir).unwrap();
+    std::fs::write(package_dir.join("package.json"), "{}").unwrap();
+    let recorded = lpm_store::compute_sri_hash(b"legacy tarball");
+    std::fs::write(package_dir.join(".integrity"), &recorded).unwrap();
+    let analysis = lpm_security::behavioral::analyze_package(&package_dir);
+    let current = || {
+        super::super::state::source_analysis_caches_are_current(
+            &lpm_root,
+            dir.path(),
+            std::slice::from_ref(&package),
+            lpm_store::StoreVersion::V1,
+            lpm_store::SecurityAnalysisPolicy::Enabled,
+        )
+    };
+
+    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis, &recorded).unwrap();
+    assert!(current());
+
+    let other = lpm_store::compute_sri_hash(b"another tarball");
+    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis, &other).unwrap();
+    assert!(!current(), "a cache for another tarball is not current");
+
+    let unusable = "not an integrity";
+    lpm_security::behavioral::write_cached_analysis(&package_dir, &analysis, unusable).unwrap();
+    std::fs::write(package_dir.join(".integrity"), unusable).unwrap();
+    assert!(
+        !current(),
+        "a marker that is no integrity names no tarball, even when the cache repeats it"
+    );
+}
+
 /// Verify that --force is defined as a CLI flag on the Install command.
 /// This is a structural test — ensures the flag doesn't get accidentally removed.
 #[test]

@@ -49,7 +49,8 @@ pub use baseline::{
 };
 pub use gc::{GcPreview, GcResult};
 pub use integrity::{
-    compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256, read_stored_integrity,
+    compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256,
+    read_recorded_source_integrity, read_stored_integrity,
 };
 pub use security_analysis::SecurityAnalysisPolicy;
 pub use store::PackageStore;

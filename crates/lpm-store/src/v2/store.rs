@@ -2325,7 +2325,15 @@ impl Store {
             let analyzer = analyzer.into_inner();
             timings.source_scan_ns = analyzer.source_scan_ns();
             let analysis = analyzer.finalize(tmp_dir);
-            if let Err(error) = lpm_security::behavioral::write_cached_analysis(tmp_dir, &analysis)
+            let source_integrity = registry_identity
+                .map(|(_, sri)| sri)
+                .or(computed_sri.as_deref());
+            if let Some(source_integrity) = source_integrity
+                && let Err(error) = lpm_security::behavioral::write_cached_analysis(
+                    tmp_dir,
+                    &analysis,
+                    source_integrity,
+                )
             {
                 tracing::warn!(
                     target = %tmp_dir.display(),
@@ -3819,10 +3827,12 @@ impl Store {
         // a stale or partial v1 entry), re-run analysis so the v2
         // post-write contract holds.
         if self.security_analysis_policy.is_enabled()
-            && lpm_security::behavioral::read_cached_analysis(&tmp_dir).is_none()
+            && lpm_security::behavioral::read_cached_analysis(&tmp_dir, sri).is_none()
         {
             let analysis = lpm_security::behavioral::analyze_package(&tmp_dir);
-            if let Err(e) = lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis) {
+            if let Err(e) =
+                lpm_security::behavioral::write_cached_analysis(&tmp_dir, &analysis, sri)
+            {
                 tracing::warn!("{context}: failed to write .lpm-security.json: {e}");
             }
         }
@@ -3887,7 +3897,7 @@ impl Store {
         if !self.security_analysis_policy.is_enabled() {
             return;
         }
-        match lpm_security::behavioral::backfill_cached_analysis(object_dir) {
+        match lpm_security::behavioral::backfill_cached_analysis(object_dir, sri) {
             Ok(true) => tracing::debug!(
                 target = %object_dir.display(),
                 "virtual store: backfilled security analysis cache for {sri}"
