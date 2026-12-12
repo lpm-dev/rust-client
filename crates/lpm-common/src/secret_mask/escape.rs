@@ -83,7 +83,23 @@ impl EscapeState {
 
     #[inline]
     pub(crate) const fn is_ground(&self) -> bool {
-        matches!(self.mode, ParserMode::Ground) && !self.pending_c2
+        matches!(self.mode, ParserMode::Ground) && !self.pending_c2 && self.utf8_need == 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_in_escape_header(&self) -> bool {
+        matches!(
+            self.mode,
+            ParserMode::Esc
+                | ParserMode::EscIntermediate
+                | ParserMode::Csi
+                | ParserMode::StringEscape(_)
+        )
+    }
+
+    #[inline]
+    pub(crate) const fn is_in_string_control(&self) -> bool {
+        matches!(self.mode, ParserMode::StringControl(_))
     }
 
     /// Returns a copy of this state with different C1 reading flags, used when
