@@ -19,7 +19,6 @@ flate2 = { version = "1", features = ["zlib-rs"], default-features = false }
 # but are not used on the publish path).
 libdeflater = "1.25"
 tar = "0.4"
-thiserror = { workspace = true }
 # Emit tracing spans so the extract step shows up in Tracy when the
 # CLI is built with `--features tracy`. Spans compile to single-int
 # level checks under default `RUST_LOG`, so the cost in non-tracy

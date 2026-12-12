@@ -33,7 +33,6 @@ lpm-security = { workspace = true }
 lpm-skill = { workspace = true }
 lpm-source-config = { workspace = true }
 lpm-triage-advisor = { path = "../lpm-triage-advisor" }
-async-trait = "0.1"
 aho-corasick = "1"
 memchr = "2"
 lpm-sandbox = { workspace = true }
@@ -84,7 +83,6 @@ tracing-subscriber = { workspace = true }
 wait-timeout = "0.2"
 
 # Auth / secure storage
-aes-gcm = { workspace = true }
 rand = { workspace = true }
 dirs = { workspace = true }
 
@@ -123,7 +121,6 @@ zip = { workspace = true }
 
 # File collection
 glob = { workspace = true }
-globset = { workspace = true }
 ferralk-glob = { workspace = true }
 ignore = { workspace = true }
 pathdiff = { workspace = true }
@@ -268,6 +265,8 @@ insta = { version = "1", features = ["json"] }
 lpm-vault = { workspace = true, features = ["acceptance-test-hooks"] }
 # Damages a test project's capture database to exercise disk failures.
 rusqlite = { version = "0.43", features = ["bundled"] }
+aes-gcm = { workspace = true }
+async-trait = "0.1"
 
 # Synthetic X.509 certificates with URI SANs, so unit tests exercise the SAN
 # extractor against deterministic inputs, and issuers built from those
