@@ -3237,11 +3237,24 @@ impl Store {
             })?;
         }
 
-        let tmp_dir = tmp_sibling(&final_dir);
-        if tmp_dir.exists() {
+        // On APFS a directory rename waits behind clones in flight on the
+        // volume, so a new entry is built where it lives. The entry lock is
+        // held, and the link metadata `populate_into` writes last is what
+        // makes the directory an entry: until then readers wait on the lock,
+        // and after a crash the next install replaces it as stale.
+        #[cfg(target_os = "macos")]
+        let in_place = !stale_entry && create_link_entry_dir_in_place(&final_dir);
+        #[cfg(not(target_os = "macos"))]
+        let in_place = false;
+        let tmp_dir = if in_place {
+            final_dir.clone()
+        } else {
+            tmp_sibling(&final_dir)
+        };
+        if !in_place && tmp_dir.exists() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
-        if let Err(e) = create_tmp_dir_locked(&tmp_dir) {
+        if !in_place && let Err(e) = create_tmp_dir_locked(&tmp_dir) {
             if e.kind() == std::io::ErrorKind::NotFound
                 && let Some(parent) = final_dir.parent()
             {
@@ -3297,7 +3310,9 @@ impl Store {
         };
 
         let rename_start = std::time::Instant::now();
-        let rename_result = if stale_entry && final_dir.exists() {
+        let rename_result = if in_place {
+            Ok(())
+        } else if stale_entry && final_dir.exists() {
             swap_into_place(&tmp_dir, &final_dir)
         } else {
             std::fs::rename(&tmp_dir, &final_dir)
@@ -5106,6 +5121,19 @@ fn depth_of_local(local: &str) -> usize {
 /// All three are cheap stat calls; combined they make
 /// `populate_link_entry`'s short-circuit fast-path correct under
 /// crash recovery.
+/// Create `final_dir` for an entry built in place. `false` when it can't be
+/// created fresh, for example because something appeared there; stage
+/// beside it then.
+#[cfg(target_os = "macos")]
+fn create_link_entry_dir_in_place(final_dir: &Path) -> bool {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(final_dir)
+        .is_ok()
+}
+
 fn is_complete_link_entry(dir: &Path, key: &GraphKey) -> bool {
     if !dir.is_dir() {
         return false;

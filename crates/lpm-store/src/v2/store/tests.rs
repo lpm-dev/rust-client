@@ -2515,6 +2515,120 @@ fn populate_recovers_from_partial_link_entry_with_sidecar_only() {
 }
 
 #[test]
+fn populate_replaces_a_link_entry_left_built_but_without_its_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let sri = synthetic_sri(b"recover_link_entry_without_metadata");
+    let object_dir = write_object(
+        &store,
+        &sri,
+        &[
+            ("package.json", b"{}"),
+            ("index.js", b"module.exports = 1;\n"),
+        ],
+    );
+    let key = arc_key("half-built", "0.1.0");
+    let final_dir = store.paths().link_dir(&key);
+    let leftover = final_dir.join("node_modules").join("half-built");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("package.json"), b"{}").unwrap();
+
+    let entry = populate_link_entry_source(
+        &store,
+        LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        },
+    )
+    .unwrap();
+
+    assert!(entry.freshly_populated);
+    assert!(final_dir.join(LINK_META_FILENAME).is_file());
+    assert_eq!(
+        std::fs::read(leftover.join("index.js")).unwrap(),
+        b"module.exports = 1;\n"
+    );
+}
+
+#[test]
+fn concurrent_populates_of_one_link_entry_build_it_once_and_all_reuse_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    ));
+    let files: Vec<(String, Vec<u8>)> = (0..200)
+        .map(|index| (format!("lib/file-{index}.js"), vec![b'x'; 512]))
+        .chain(std::iter::once((
+            "package.json".to_owned(),
+            br#"{"name":"contended","version":"1.0.0"}"#.to_vec(),
+        )))
+        .collect();
+    let entries: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(
+            &build_test_tarball(&entries),
+            None,
+            ObjectIntegrityPolicy::Source,
+        )
+        .unwrap();
+    let key = arc_key("contended", "1.0.0");
+    let start = Arc::new(std::sync::Barrier::new(8));
+
+    let results: Vec<LinkEntry> = (0..8)
+        .map(|_| {
+            let store = Arc::clone(&store);
+            let start = Arc::clone(&start);
+            let key = Arc::clone(&key);
+            let sri = sri.clone();
+            let object_dir = object.path.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                store.populate_link_entry(LinkEntryRequest {
+                    graph_key: key,
+                    source_sri: sri,
+                    object_dir,
+                    deps: vec![],
+                    platform: Arc::new(sample_meta_platform()),
+                })
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .collect();
+
+    assert_eq!(
+        results
+            .iter()
+            .filter(|entry| entry.freshly_populated)
+            .count(),
+        1
+    );
+    let pkg_dir = link_entry_package_dir(&store.paths().link_dir(&key), &key);
+    assert_eq!(std::fs::read_dir(pkg_dir.join("lib")).unwrap().count(), 200);
+    assert!(
+        store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&key),
+                source_sri: sri,
+                object_dir: object.path,
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .map(|entry| !entry.freshly_populated)
+            .unwrap()
+    );
+}
+
+#[test]
 fn extract_object_recovers_from_partial_object_dir() {
     // A leftover `objects/<sri>/` from a crashed extract
     // (no `package.json`, no `.integrity`) used to be treated as a hit.
