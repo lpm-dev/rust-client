@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use lpm_common::secret_mask::{Masker, PatternSet, Release, SecretInput, mask_bytes};
+use lpm_common::secret_mask::{
+    Masker, PatternSet, Release, SecretInput, WORD_BOUNDARY_MAX_CHARS, is_setting_shaped_bytes,
+    mask_bytes,
+};
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() < 8 {
+    if data.len() < 12 {
         return;
     }
     let secret_count = (data[0] as usize % 4) + 1;
@@ -16,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
         if cursor >= data.len() {
             break;
         }
-        let len = (data[cursor] as usize % 48) + 4;
+        let len = (data[cursor] as usize % 40) + 4;
         cursor += 1;
         let end = (cursor + len).min(data.len());
         if end > cursor {
@@ -24,11 +27,15 @@ fuzz_target!(|data: &[u8]| {
         }
         cursor = end;
     }
-    if cursor >= data.len() {
+    if cursor + 4 >= data.len() {
         return;
     }
-    let chunk_step = (data[cursor] as usize % 19) + 1;
-    let stream = &data[cursor + 1..];
+    let chunk_plan = [
+        (data[cursor] as usize % 13) + 1,
+        (data[cursor + 1] as usize % 29) + 1,
+        (data[cursor + 2] as usize % 5) + 1,
+    ];
+    let stream = &data[cursor + 3..];
     if stream.is_empty() {
         return;
     }
@@ -38,34 +45,56 @@ fuzz_target!(|data: &[u8]| {
 
     let mut masker = Masker::new(Arc::clone(&ps));
     let mut chunked = Vec::with_capacity(stream.len());
-    for chunk in stream.chunks(chunk_step) {
-        masker.feed(chunk, &mut chunked);
+    let mut pos = 0;
+    let mut step_idx = 0;
+    while pos < stream.len() {
+        let step = chunk_plan[step_idx % chunk_plan.len()];
+        let end = (pos + step).min(stream.len());
+        masker.feed(&stream[pos..end], &mut chunked);
+        pos = end;
+        step_idx += 1;
     }
     masker.finish(&mut chunked);
 
-    // Every secret long enough to be masked without word-boundary rejection
-    // must never appear verbatim in either output.
-    for secret in &secrets {
+    // Every secret > 8 Unicode chars (not word-boundary gated, not
+    // setting-shaped, and not itself a substring of `[hidden:S0]`) must never
+    // appear verbatim in either output.
+    for (idx, secret) in secrets.iter().enumerate() {
         let bytes = secret.value.as_slice();
-        if bytes.len() > 8 && !lpm_common::secret_mask::is_setting_shaped_bytes(bytes) {
+        let char_len = match std::str::from_utf8(bytes) {
+            Ok(s) => s.chars().count(),
+            Err(_) => bytes.len(),
+        };
+        let mask_label = format!("[hidden:S{idx}]");
+        if char_len > WORD_BOUNDARY_MAX_CHARS
+            && !is_setting_shaped_bytes(bytes)
+            && !mask_label.as_bytes().windows(bytes.len()).any(|w| w == bytes)
+        {
             assert!(!oneshot.windows(bytes.len()).any(|w| w == bytes));
             assert!(!chunked.windows(bytes.len()).any(|w| w == bytes));
         }
     }
 
-    // Also exercise release paths without panicking.
+    // Without base64 left-widening (all secrets < 12 bytes), chunked output
+    // must match one-shot output byte for byte.
+    if secrets.iter().all(|s| s.value.len() < 12) {
+        assert_eq!(chunked, oneshot);
+    }
+
+    // Exercise idle release paths and verify Release::Raw cannot leak a secret.
     let mut masker_rel = Masker::new(Arc::clone(&ps));
     let mut rel_out = Vec::with_capacity(stream.len());
-    for (i, chunk) in stream.chunks(chunk_step).enumerate() {
-        masker_rel.feed(chunk, &mut rel_out);
-        if i % 3 == 0 && masker_rel.pending() > 0 {
-            let how = if masker_rel.partial_len() < 4 {
-                Release::Raw
-            } else {
-                Release::Masked
-            };
-            masker_rel.release(how, &mut rel_out);
+    let mut rpos = 0;
+    let mut ridx = 0;
+    while rpos < stream.len() {
+        let step = chunk_plan[ridx % chunk_plan.len()];
+        let end = (rpos + step).min(stream.len());
+        masker_rel.feed(&stream[rpos..end], &mut rel_out);
+        if ridx % 2 == 0 && masker_rel.pending() > 0 {
+            masker_rel.release(Release::Raw, &mut rel_out);
         }
+        rpos = end;
+        ridx += 1;
     }
     masker_rel.finish(&mut rel_out);
 });

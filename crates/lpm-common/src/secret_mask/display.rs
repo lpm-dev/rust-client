@@ -18,6 +18,11 @@ const DB_SCHEMES: &[&str] = &[
     "rediss",
 ];
 
+const GENERIC_URL_SCHEMES: &[&str] = &[
+    "http", "https", "ws", "wss", "ftp", "sftp", "amqp", "amqps", "ldap", "ldaps", "smtp", "smtps",
+    "nats", "kafka", "grpc", "grpcs",
+];
+
 const APPROVED_DB_QUERY_PARAMS: &[&str] = &[
     "sslmode",
     "pgbouncer",
@@ -134,8 +139,11 @@ pub fn known_key_prefix(value: &str) -> Option<&'static str> {
 ///
 /// - Database URLs with a userinfo password keep only approved structural
 ///   fields and non-secret query parameters, summarizing others as `…`.
-/// - Any other URL keeps only scheme and host (plus explicit port), followed
-///   by `/[hidden]`, dropping userinfo, path, query, and fragment.
+/// - Other recognized hierarchical URLs keep only scheme and host (plus
+///   explicit port), followed by `/[hidden]`, dropping userinfo, path, query,
+///   and fragment.
+/// - Ambiguous URL authorities (multiple `@`, or `@` after `/`, `?`, `#`, or
+///   `\`) and unknown schemes fail closed to `[hidden:KEY]`.
 /// - Known API key shapes keep their public prefix (`sk_live_…[hidden]`).
 /// - Everything else renders as `[hidden:KEY]`.
 pub fn format_hidden_display(key: &str, value: &str) -> String {
@@ -165,28 +173,34 @@ fn format_url_hidden_display(value: &str) -> Option<String> {
     if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let after_scheme = &value[scheme_end + 3..];
-    // Fail closed when unencoded `@` or `#` makes authority boundaries ambiguous
-    // (for example a raw password containing `@` or `#`).
-    if let Some(hash_pos) = after_scheme.find('#')
-        && after_scheme[hash_pos + 1..].contains('@')
-    {
+    let raw_scheme = &value[..scheme_end];
+    let is_db = DB_SCHEMES
+        .iter()
+        .any(|candidate| raw_scheme.eq_ignore_ascii_case(candidate));
+    let is_known_generic = GENERIC_URL_SCHEMES
+        .iter()
+        .any(|candidate| raw_scheme.eq_ignore_ascii_case(candidate));
+    if !is_db && !is_known_generic {
         return None;
     }
+
+    let after_scheme = &value[scheme_end + 3..];
+    // Fail closed whenever authority boundaries are ambiguous (unencoded `@`,
+    // `/`, `?`, `#`, or `\` inside a password).
     let auth_end = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '?', '#', '\\'])
         .unwrap_or(after_scheme.len());
+    if after_scheme[auth_end..].contains('@') {
+        return None;
+    }
     let raw_authority = &after_scheme[..auth_end];
     if raw_authority.bytes().filter(|&b| b == b'@').count() > 1 {
         return None;
     }
+
     let parsed = url::Url::parse(value).ok()?;
     let host = parsed.host_str()?;
     let scheme = parsed.scheme();
-
-    let is_db = DB_SCHEMES
-        .iter()
-        .any(|candidate| scheme.eq_ignore_ascii_case(candidate));
 
     if is_db && parsed.password().is_some() {
         let mut out = String::with_capacity(value.len().min(128));
@@ -255,13 +269,13 @@ fn format_url_hidden_display(value: &str) -> Option<String> {
     Some(out)
 }
 
-fn username_looks_like_secret(user: &str) -> bool {
+pub(crate) fn username_looks_like_secret(user: &str) -> bool {
     if known_key_prefix(user).is_some() {
         return true;
     }
     // High-entropy token-like usernames (e.g. API keys placed in the user slot)
     // are hidden rather than echoed.
-    if user.len() >= 24 && !user.contains('.') && !user.contains('@') {
+    if user.len() >= 16 && !user.contains('.') && !user.contains('@') {
         let has_upper = user.bytes().any(|b| b.is_ascii_uppercase());
         let has_lower = user.bytes().any(|b| b.is_ascii_lowercase());
         let has_digit = user.bytes().any(|b| b.is_ascii_digit());
