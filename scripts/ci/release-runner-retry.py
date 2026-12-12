@@ -16,13 +16,15 @@ A nightly run is left alone once a newer nightly run builds: its rerun would
 publish the older nightly after the newer one.
 """
 import argparse
+from datetime import datetime, timedelta, timezone
+import math
 import os
 import re
 import sys
 import time
 import urllib.parse
 
-from github_api import github
+from github_api import GitHubError, github
 
 RELEASE_WORKFLOW = '.github/workflows/release.yml'
 RETRY_WORKFLOW = 'release-runner-retry.yml'
@@ -42,16 +44,27 @@ BACKOFF_MINUTES = (0, 10, 20, 30, 40)
 POLL_SECONDS = 120
 NEW_ATTEMPT_SECONDS = 300
 NEW_ATTEMPT_POLL_SECONDS = 10
+RERUN_REQUESTS = 3
 DECISION_SECONDS = 900
 DECISION_POLL_SECONDS = 30
+SETTLE_SECONDS = 30
+ANNOTATION_WAIT_SECONDS = 60
+# A run's notarization inputs expire after a day, so a rerun after that would
+# fail; a run still going after a day is stuck, not slow.
+MAX_RUN_AGE = timedelta(hours=24)
+DEADLINE_MINUTES = (60, 340)
 
 PASSED = frozenset({'success', 'skipped', 'neutral'})
+OUT_OF_TIME = object()
 
 
 def never_started(job):
-    """Whether GitHub gave up on a job before any runner took it."""
+    """Whether GitHub gave up on a job before any runner took it. GitHub
+    records such a job with runner 0 and no steps; a job cancelled before it
+    ever asked for a runner has no runner at all, and a record missing either
+    field proves nothing."""
     return (job.get('status') == 'completed' and job.get('conclusion') == 'cancelled'
-            and not job.get('runner_id') and not job.get('steps'))
+            and job.get('runner_id') == 0 and job.get('steps') == [])
 
 
 def triage(jobs):
@@ -72,19 +85,22 @@ def nightly(run):
 
 def build_state(run, jobs):
     """'building' once a nightly run has gone past its metadata job,
-    'skipped' when it decided not to build or never ran, and None while it is
-    still deciding."""
+    'skipped' once it has finished without building or never ran, and None
+    while that is still open. GitHub creates a run's jobs one by one, so a
+    running nightly whose visible jobs are all skipped may still build."""
+    finished = run.get('status') == 'completed'
     metadata = next((job for job in jobs if job.get('name') == METADATA_JOB), None)
-    if metadata is None or metadata.get('status') != 'completed':
-        return 'skipped' if run.get('status') == 'completed' else None
+    if metadata is None:
+        if not finished:
+            return None
+        return 'building' if any(job.get('conclusion') not in (None, 'skipped') for job in jobs) else 'skipped'
+    if metadata.get('status') != 'completed':
+        return 'skipped' if finished else None
     if metadata.get('conclusion') != 'success':
         return 'skipped'
-    rest = [job for job in jobs if job is not metadata]
-    if any(job.get('conclusion') != 'skipped' for job in rest):
+    if any(job.get('conclusion') != 'skipped' for job in jobs if job is not metadata):
         return 'building'
-    if rest or run.get('status') == 'completed':
-        return 'skipped'
-    return None
+    return 'skipped' if finished else None
 
 
 def check_release_run(run, repository):
@@ -103,7 +119,10 @@ def check_release_run(run, repository):
 
 
 class Watch:
-    def __init__(self, api, run_id, repository, deadline, clock=time.monotonic, pause=time.sleep, log=print):
+    def __init__(self, api, run_id, repository, deadline, clock=time.monotonic, pause=time.sleep, log=print,
+                 now=lambda: datetime.now(timezone.utc)):
+        self.now = now
+        self.backed_off_for = None
         self.api = api
         self.run_id = run_id
         self.repository = repository
@@ -132,17 +151,31 @@ class Watch:
     def time_left(self, seconds):
         return self.clock() + seconds <= self.deadline
 
+    def too_old(self, run):
+        started = datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))
+        return self.now() - started >= MAX_RUN_AGE
+
+    def unreported(self, lost):
+        """The lost jobs GitHub doesn't say found no runner. GitHub may add
+        its report a little after the run ends, so a missing one is read
+        again once before it counts."""
+        missing = [job for job in lost if not self.starved(job)]
+        if missing:
+            self.pause(ANNOTATION_WAIT_SECONDS)
+            missing = [job for job in missing if not self.starved(job)]
+        return missing
+
     def hand_off(self):
         self.api('POST', f'repos/{{repo}}/actions/workflows/{RETRY_WORKFLOW}/dispatches',
                  {'ref': RETRY_REF, 'inputs': {'run_id': str(self.run_id)}})
         return f'Handed the watch of run {self.run_id} to a new run of {RETRY_WORKFLOW} before this job\'s time ran out.'
 
     def newer_building_nightly(self, run):
-        """A nightly run newer than `run` that builds, or None. A run still
-        deciding counts as building once the wait for its decision is over:
-        rerunning `run` beside it could publish the two nightlies out of
-        order."""
-        query = urllib.parse.urlencode({'branch': 'main', 'created': f'>{run["created_at"]}', 'per_page': 100})
+        """A nightly run newer than `run` that builds, None, or OUT_OF_TIME
+        when this job's time ends first. A run still deciding counts as
+        building once the wait for its decision is over: rerunning `run`
+        beside it could publish the two nightlies out of order."""
+        query = urllib.parse.urlencode({'branch': 'main', 'created': f'>={run["created_at"]}', 'per_page': 100})
         newer = self.api('GET', f'repos/{{repo}}/actions/workflows/{run["workflow_id"]}/runs?{query}').get('workflow_runs', [])
         newer = sorted((other for other in newer if other.get('run_number', 0) > run['run_number'] and nightly(other)),
                        key=lambda other: other['run_number'])
@@ -154,31 +187,67 @@ class Watch:
                     return other
                 if state == 'skipped':
                     break
-                if self.clock() + DECISION_POLL_SECONDS > min(decide_by, self.deadline):
+                if self.clock() + DECISION_POLL_SECONDS > decide_by:
                     return other
+                if not self.time_left(DECISION_POLL_SECONDS + POLL_SECONDS):
+                    return OUT_OF_TIME
                 self.pause(DECISION_POLL_SECONDS)
                 other = self.api('GET', f'repos/{{repo}}/actions/runs/{other["id"]}')
         return None
 
     def rerun(self, run):
+        """Rerun the failed jobs of `run`'s attempt and return the run once
+        its next attempt shows. The request is never replayed blindly: after
+        a failed one, the run is watched for the new attempt before asking
+        again, since GitHub may have acted on it."""
         attempt = run['run_attempt']
-        self.api('POST', f'repos/{{repo}}/actions/runs/{self.run_id}/rerun-failed-jobs')
-        waited = 0
-        while waited < NEW_ATTEMPT_SECONDS:
-            self.pause(NEW_ATTEMPT_POLL_SECONDS)
-            waited += NEW_ATTEMPT_POLL_SECONDS
-            current = self.run()
-            if current['run_attempt'] > attempt:
-                return current
-        raise SystemExit(f'GitHub accepted the rerun of run {self.run_id}, but no attempt after {attempt} appeared.')
+        for request in range(1, RERUN_REQUESTS + 1):
+            try:
+                self.api('POST', f'repos/{{repo}}/actions/runs/{self.run_id}/rerun-failed-jobs', replay=False)
+                failure = None
+            except GitHubError as error:
+                failure = error
+                self.log(f'The rerun request for run {self.run_id} failed ({error}); checking whether GitHub acted on it.')
+            waited = 0
+            while waited < NEW_ATTEMPT_SECONDS:
+                self.pause(NEW_ATTEMPT_POLL_SECONDS)
+                waited += NEW_ATTEMPT_POLL_SECONDS
+                current = self.run()
+                if current['run_attempt'] > attempt:
+                    return current
+            if failure is None:
+                raise GitHubError(f'GitHub accepted the rerun of run {self.run_id}, but no attempt after {attempt} appeared.')
+        raise GitHubError(f'GitHub refused all {RERUN_REQUESTS} rerun requests for run {self.run_id}: {failure}')
 
     def watch(self):
-        run = self.run()
-        check_release_run(run, self.repository)
-        backed_off_for = None
+        """Watch the run to its end. GitHub being briefly unreachable while
+        an attempt runs must not end the watch, so a call that failed for
+        that reason is tried again a poll later, up to the hand-off; a call
+        GitHub refused still fails the job."""
+        run = None
+        while True:
+            try:
+                if run is None:
+                    run = self.run()
+                    check_release_run(run, self.repository)
+                return self.follow(run)
+            except GitHubError as error:
+                if not error.transient:
+                    raise
+                self.log(f'::warning::A GitHub call failed ({error}); looking again in {POLL_SECONDS // 60} minutes.')
+                if not self.time_left(2 * POLL_SECONDS):
+                    return self.hand_off()
+                self.pause(POLL_SECONDS)
+                run = None
+
+    def follow(self, run):
         while True:
             attempt = run['run_attempt']
             if run['status'] != 'completed':
+                if self.too_old(run):
+                    self.log(f'::warning::Run {self.run_id} is still {run["status"]} more than a day after it started; '
+                             f'it is no longer watched.')
+                    return f'Stopped watching run {self.run_id}: it is still {run["status"]} more than a day after it started.'
                 if not self.time_left(POLL_SECONDS):
                     return self.hand_off()
                 self.pause(POLL_SECONDS)
@@ -187,34 +256,59 @@ class Watch:
             if run.get('conclusion') != 'failure':
                 return f'Run {self.run_id} attempt {attempt} ended {run.get("conclusion")}; nothing to rerun.'
 
-            lost, failed = triage(self.jobs(self.run_id))
+            jobs = self.jobs(self.run_id)
+            current = self.run()
+            if current['run_attempt'] != attempt or current['status'] != 'completed':
+                run = current
+                continue
+            if any(job.get('status') != 'completed' for job in jobs):
+                if not self.time_left(SETTLE_SECONDS + POLL_SECONDS):
+                    return self.hand_off()
+                self.pause(SETTLE_SECONDS)
+                run = self.run()
+                continue
+            lost, failed = triage(jobs)
             if failed:
                 names = ', '.join(sorted(f'{job["name"]} ({job.get("conclusion")})' for job in failed))
                 return f'Run {self.run_id} attempt {attempt} failed for another reason, so it is left alone: {names}.'
-            starved = [job for job in lost if self.starved(job)]
-            if not starved:
-                return f'Run {self.run_id} attempt {attempt} failed, but GitHub reported no job that found no runner.'
-            names = ', '.join(sorted(job['name'] for job in starved))
+            if not lost:
+                return f'Run {self.run_id} attempt {attempt} failed, but every job passed or was skipped.'
+            unreported = self.unreported(lost)
+            if unreported:
+                names = ', '.join(sorted(job['name'] for job in unreported))
+                return (f'Run {self.run_id} attempt {attempt} is left alone: GitHub never started {names}, '
+                        f'but didn\'t report that it found no runner.')
+            names = ', '.join(sorted(job['name'] for job in lost))
+            if self.too_old(run):
+                self.log(f'::warning::Run {self.run_id} found no runner for {names}, but it started more than a day ago, '
+                         f'so its expired artifacts rule out a rerun. Start a new run instead.')
+                return f'Run {self.run_id} is not rerun: it started more than a day ago.'
             if attempt >= MAX_ATTEMPTS:
                 self.log(f'::warning::Run {self.run_id} still found no runner after {attempt} attempts: {names}. '
                          f'Rerun its failed jobs by hand once the shortage passes.')
                 return f'Gave up on run {self.run_id} after {attempt} attempts; GitHub found no runner for {names}.'
             if nightly(run):
                 newer = self.newer_building_nightly(run)
+                if newer is OUT_OF_TIME:
+                    return self.hand_off()
                 if newer is not None:
                     return (f'Run {self.run_id} is not rerun: newer nightly run {newer["id"]} builds, and rerunning '
                             f'this one would publish it after that one.')
 
             backoff = BACKOFF_MINUTES[min(attempt, len(BACKOFF_MINUTES)) - 1] * 60
-            if backoff and backed_off_for != attempt:
+            if backoff and self.backed_off_for != attempt:
                 if not self.time_left(backoff + POLL_SECONDS):
                     return self.hand_off()
                 self.log(f'GitHub found no runner for {names}; rerunning in {backoff // 60} minutes.')
                 self.pause(backoff)
-                backed_off_for = attempt
+                self.backed_off_for = attempt
                 run = self.run()
                 continue
 
+            current = self.run()
+            if current['run_attempt'] != attempt or current['status'] != 'completed':
+                run = current
+                continue
             self.log(f'::notice::GitHub found no runner for {names} in run {self.run_id} attempt {attempt}; '
                      f'rerunning its failed jobs.')
             run = self.rerun(run)
@@ -228,10 +322,17 @@ def main():
     arguments = parser.parse_args()
     if not RUN_ID.fullmatch(arguments.run_id):
         raise SystemExit(f'--run-id must be a run ID, got {arguments.run_id!r}.')
+    low, high = DEADLINE_MINUTES
+    if math.isnan(arguments.deadline_minutes) or not low <= arguments.deadline_minutes <= high:
+        raise SystemExit(f'--deadline-minutes must be between {low} and {high}, so each watch gets somewhere '
+                         f'and ends before its job times out.')
 
     repository = os.environ['GITHUB_REPOSITORY']
-    api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'))
     deadline = time.monotonic() + arguments.deadline_minutes * 60
+    # Calls may still retry a little past the deadline, so the hand-off
+    # itself can get through, but never into the job's timeout.
+    api = github(repository, os.environ['GITHUB_TOKEN'], os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
+                 deadline=deadline + 15 * 60)
     outcome = Watch(api, int(arguments.run_id), repository, deadline).watch()
     print(outcome)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')

@@ -112,8 +112,33 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(pauses, [])
 
     def test_a_permission_error_fails_at_once(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(github_api.GitHubError) as raised:
             self.call([http_error(403, 'Resource not accessible by integration')])
+        self.assertFalse(raised.exception.transient, 'a refused call will not succeed later')
+
+    def test_retries_that_run_out_say_github_may_answer_later(self):
+        for outcomes in ([http_error(503) for _ in range(6)], [urllib.error.URLError('reset') for _ in range(6)],
+                         [http_error(429) for _ in range(6)]):
+            with self.assertRaises(github_api.GitHubError) as raised:
+                self.call(outcomes)
+            self.assertTrue(raised.exception.transient, outcomes[0])
+
+    def test_a_call_sent_once_is_not_replayed_after_a_failure(self):
+        outcomes = iter([http_error(502), '{"ok": true}'])
+        sent = []
+
+        def urlopen(request, timeout):
+            sent.append(request.get_method())
+            outcome = next(outcomes)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return ResponseStub(outcome)
+
+        api = github_api.github('o/r', 't', 'https://api.github.com', pause=lambda seconds: None)
+        with patch.object(github_api.urllib.request, 'urlopen', urlopen), self.assertRaises(github_api.GitHubError) as raised:
+            quietly(api, 'POST', 'repos/{repo}/x', replay=False)
+        self.assertEqual(sent, ['POST'])
+        self.assertTrue(raised.exception.transient)
 
     def test_retries_run_out(self):
         with self.assertRaises(SystemExit):

@@ -31,7 +31,7 @@ test("the runner retry watches only failed Release runs on main, one watch per r
   const workflow = read(RETRY_WORKFLOW);
   assert.match(
     workflow,
-    /^on:\n  workflow_run:\n    workflows: \[Release\]\n    types: \[completed\]\n  workflow_dispatch:\n    inputs:\n      run_id:\n/m,
+    /^on:\n  workflow_run:\n    workflows: \[Release\]\n    branches: \[main\]\n    types: \[completed\]\n  workflow_dispatch:\n    inputs:\n      run_id:\n/m,
   );
   assert.match(
     workflow,
@@ -48,6 +48,14 @@ test("the runner retry watches only failed Release runs on main, one watch per r
   );
   const script = read(RETRY_SCRIPT);
   assert.match(script, /^RELEASE_WORKFLOW = '\.github\/workflows\/release\.yml'$/m);
+  const metadataName = new Map(jobsOf(read(".github/workflows/release.yml")))
+    .get("release-metadata")
+    ?.match(/^    name: (.*)$/m)?.[1];
+  assert.equal(
+    script.match(/^METADATA_JOB = '(.*)'$/m)?.[1],
+    metadataName,
+    "the retry decides whether a newer nightly builds by the name of release.yml's metadata job",
+  );
   assert.match(script, /if run\.get\('head_branch'\) != 'main':/, "a dispatched watch must refuse runs off main too");
 });
 
@@ -87,8 +95,14 @@ test("only the runner retry reruns runs automatically", () => {
 });
 
 test("a release matrix leg GitHub finds no runner for can't cancel the legs that started", () => {
-  const workflow = read(".github/workflows/release.yml");
-  const matrices = jobsOf(workflow).filter(([, job]) => /^    strategy:\n/m.test(job));
+  const release = read(".github/workflows/release.yml");
+  const called = [...new Set([...release.matchAll(/^    uses: \.\/(\.github\/workflows\/[\w.-]+\.yml)$/gm)].map(([, file]) => file))];
+  assert.ok(called.length >= 4, "the workflows release.yml calls were not found");
+  const matrices = [".github/workflows/release.yml", ...called].flatMap((file) =>
+    jobsOf(read(file))
+      .filter(([, job]) => /^    strategy:\n/m.test(job))
+      .map(([name, job]) => [`${file}: ${name}`, job]),
+  );
   assert.ok(matrices.length >= 6, "release.yml's matrix jobs were not found");
   for (const [name, job] of matrices) {
     assert.match(job, /^    strategy:\n      fail-fast: false\n/m, `${name} must not cancel its other legs`);
@@ -116,4 +130,77 @@ test("release runs are titled so the runner retry can tell nightly builds from o
   ]) {
     assert.doesNotMatch(title, nightlyTitle);
   }
+});
+
+function stepsOf(job) {
+  const start = job.indexOf("\n    steps:\n");
+  return start === -1 ? [] : job.slice(start).split("\n      - ").slice(1);
+}
+
+test("every job that publishes a nightly first refuses when a later run's nightly is out", () => {
+  const jobs = new Map(jobsOf(read(".github/workflows/release.yml")));
+  const guarded = {
+    "publish-release": {
+      condition: "needs.release-metadata.outputs.channel == 'nightly'",
+      publishes: /gh api --method PATCH "repos\/\$\{GITHUB_REPOSITORY\}\/releases\/\$\{release_id\}"/,
+    },
+    "publish-npm-platform": {
+      condition: "needs.release-metadata.outputs.channel == 'nightly' && needs.release-metadata.outputs.mode == 'full'",
+      publishes: /npm publish /,
+    },
+    "publish-npm-wrapper": {
+      condition: "needs.release-metadata.outputs.channel == 'nightly' && needs.release-metadata.outputs.mode == 'full'",
+      publishes: /npm publish /,
+    },
+  };
+  for (const [name, { condition, publishes }] of Object.entries(guarded)) {
+    const steps = stepsOf(jobs.get(name) ?? "");
+    const guard = steps.findIndex((step) => step.startsWith("name: Require no newer nightly to be published\n"));
+    const publish = steps.findIndex((step) => publishes.test(step));
+    assert.ok(guard !== -1, `${name} has no newest-nightly guard`);
+    assert.ok(publish !== -1, `${name}'s publishing step was not found`);
+    assert.ok(guard < publish, `${name} must check before it publishes`);
+    assert.match(steps[guard], new RegExp(`^        if: ${condition.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+    assert.match(
+      steps[guard],
+      /^        run: node npm\/release\/require-newest-nightly\.mjs --repository "\$GITHUB_REPOSITORY" --version "\$VERSION"$/m,
+    );
+    if (name === "publish-release") {
+      const checkout = steps.findIndex((step) => step.startsWith("uses: actions/checkout@"));
+      assert.ok(checkout !== -1 && checkout < guard, "publish-release must check out the guard before running it");
+      assert.match(steps[checkout], /^          persist-credentials: false$/m);
+    }
+  }
+});
+
+test("a rerun repeats no job that already did its work, except the read-only immutability check", () => {
+  // Rerunning failed jobs also reruns every job that depends on them. A job
+  // that waits only for success of its needs was skipped and runs for the
+  // first time; one that runs whatever a need's result ran already and runs
+  // again.
+  const conditionOf = (job) =>
+    (job.match(/^    if: (>-\n(?:      .*\n)+|.*\n)/m)?.[1] ?? "").replace(/^>-\n/, "").replace(/\s+/g, " ").trim();
+  const needsOf = (job) => {
+    const list = job.match(/^    needs:\n((?:      - .*\n)+)/m)?.[1];
+    if (list) return list.trim().split("\n").map((line) => line.trim().slice(2));
+    const single = job.match(/^    needs: (\S+)$/m)?.[1];
+    return single ? [single] : [];
+  };
+  const runsWhatever = {};
+  for (const [name, job] of jobsOf(read(".github/workflows/release.yml"))) {
+    const condition = conditionOf(job);
+    if (!/always\(\)|!cancelled\(\)/.test(condition)) continue;
+    // release-metadata runs first and alone; when it fails, nothing ran.
+    const loose = needsOf(job).filter(
+      (need) => need !== "release-metadata" && !condition.includes(`needs.${need}.result == 'success'`),
+    );
+    if (loose.length > 0) runsWhatever[name] = loose;
+  }
+  assert.deepEqual(runsWhatever, {
+    // Both come before finalize-promotion-release, whose success it requires.
+    "update-homebrew": ["prepare-promotion", "stage-promotion-release"],
+    "require-immutable-release": ["update-homebrew"],
+  });
+  const check = new Map(jobsOf(read(".github/workflows/release.yml"))).get("require-immutable-release");
+  assert.match(check, /^    permissions:\n      contents: read\n/m, "the check a rerun can repeat must stay read-only");
 });

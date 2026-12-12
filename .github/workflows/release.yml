@@ -2806,6 +2806,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.release-metadata.outputs.channel == 'nightly'
+        with:
+          sparse-checkout: npm/release
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: needs.release-metadata.outputs.channel == 'nightly'
+        with:
+          node-version: "22"
+
+      - name: Require no newer nightly to be published
+        if: needs.release-metadata.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: node npm/release/require-newest-nightly.mjs --repository "$GITHUB_REPOSITORY" --version "$VERSION"
+
       - name: Create a token for release tags
         id: tag-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -2874,6 +2892,13 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Require no newer nightly to be published
+        if: needs.release-metadata.outputs.channel == 'nightly' && needs.release-metadata.outputs.mode == 'full'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: node npm/release/require-newest-nightly.mjs --repository "$GITHUB_REPOSITORY" --version "$VERSION"
 
       - name: Validate recovery source run
         id: source
@@ -3031,6 +3056,13 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Require no newer nightly to be published
+        if: needs.release-metadata.outputs.channel == 'nightly' && needs.release-metadata.outputs.mode == 'full'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: node npm/release/require-newest-nightly.mjs --repository "$GITHUB_REPOSITORY" --version "$VERSION"
 
       - name: Install pinned npm 11 (required for trusted publishers OIDC)
         run: |
