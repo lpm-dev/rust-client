@@ -32,16 +32,9 @@ if [ "$actual_digest" != "$expected_digest" ]; then
   exit 1
 fi
 
-entries=$(zipinfo -1 "$archive")
-if printf '%s\n' "$entries" | grep -Eq '(^/|(^|/)\.\.(/|$)|\\)'; then
-  echo "artifact contains an unsafe archive path" >&2
-  exit 1
+# Windows runners carry `python`, the others `python3`.
+python=python3
+if ! "$python" -c '' >/dev/null 2>&1; then
+  python=python
 fi
-duplicates=$(printf '%s\n' "$entries" | sort | uniq -d)
-if [ -n "$duplicates" ]; then
-  echo "artifact contains duplicate archive paths" >&2
-  exit 1
-fi
-
-mkdir "$output_directory"
-unzip -q "$archive" -d "$output_directory"
+"$python" "$(dirname "$0")/extract-verified-zip.py" "$archive" "$output_directory"

@@ -1,0 +1,105 @@
+import contextlib
+import importlib.util
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import warnings
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('extract_verified_zip', ROOT / 'scripts/ci/extract-verified-zip.py')
+extract = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extract)
+
+
+def archive_with(directory, *entries):
+    """An archive holding each entry under exactly the given name: on
+    Windows, zipfile would otherwise store a backslash as /."""
+    path = Path(directory, 'artifact.zip')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with zipfile.ZipFile(path, 'w') as archive:
+            for name, content in entries:
+                info = zipfile.ZipInfo(name)
+                info.filename = name
+                archive.writestr(info, content)
+    return path
+
+
+def run(*arguments):
+    with contextlib.redirect_stderr(io.StringIO()) as errors:
+        status = extract.main(list(arguments))
+    return status, errors.getvalue()
+
+
+class ProblemTests(unittest.TestCase):
+    def test_ordinary_relative_paths_are_safe(self):
+        self.assertEqual(extract.problems(['value.txt', 'nested/deeper/other.txt', 'nested/', 'dots..in.name']), [])
+
+    def test_every_path_that_could_leave_the_directory_is_refused(self):
+        for name in ('/absolute.txt', '../escape.txt', 'nested/../../escape.txt', 'nested/..', 'back\\slash.txt',
+                     'C:/drive.txt', 'c:drive.txt'):
+            self.assertNotEqual(extract.problems([name]), [], name)
+
+    def test_a_path_named_twice_is_refused(self):
+        self.assertEqual(extract.problems(['same.txt', 'other.txt', 'same.txt']),
+                         ['the archive names same.txt more than once'])
+
+
+class MainTests(unittest.TestCase):
+    def test_a_safe_archive_is_extracted_into_a_new_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = archive_with(directory, ('value.txt', 'verified'), ('nested/deeper/other.txt', 'also'))
+            output = Path(directory, 'output')
+            self.assertEqual(run(str(archive), str(output)), (0, ''))
+            self.assertEqual(Path(output, 'value.txt').read_text(), 'verified')
+            self.assertEqual(Path(output, 'nested/deeper/other.txt').read_text(), 'also')
+
+    def test_an_unsafe_archive_creates_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = archive_with(directory, ('fine.txt', 'x'), ('../escape.txt', 'x'))
+            output = Path(directory, 'output')
+            status, errors = run(str(archive), str(output))
+            self.assertEqual(status, 1)
+            self.assertIn('../escape.txt', errors)
+            self.assertFalse(output.exists())
+            self.assertFalse(Path(directory, 'escape.txt').exists())
+
+    def test_a_backslash_is_refused_even_where_zipfile_reads_it_as_a_separator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = archive_with(directory, ('..\\..\\escape.txt', 'x'), ('back\\slash.txt', 'x'))
+            output = Path(directory, 'output')
+            # zipfile turns os.sep into / when it reads a name, as on Windows.
+            with patch.object(zipfile.os, 'sep', '\\'):
+                status, errors = run(str(archive), str(output))
+            self.assertEqual(status, 1)
+            self.assertIn('back\\slash.txt', errors)
+            self.assertFalse(output.exists())
+
+    def test_an_existing_output_directory_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = archive_with(directory, ('value.txt', 'verified'))
+            output = Path(directory, 'output')
+            output.mkdir()
+            status, errors = run(str(archive), str(output))
+            self.assertEqual(status, 1)
+            self.assertIn('already exists', errors)
+
+    def test_a_file_that_is_not_a_zip_archive_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory, 'artifact.zip')
+            archive.write_bytes(b'not a zip archive')
+            status, errors = run(str(archive), str(Path(directory, 'output')))
+            self.assertEqual(status, 1)
+            self.assertIn('not a zip archive', errors)
+            self.assertFalse(Path(directory, 'output').exists())
+
+    def test_it_takes_exactly_an_archive_and_an_output_directory(self):
+        for arguments in ([], ['only-one'], ['a', 'b', 'c']):
+            self.assertEqual(run(*arguments)[0], 2, arguments)
+
+
+if __name__ == '__main__':
+    unittest.main()
