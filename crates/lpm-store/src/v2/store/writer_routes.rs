@@ -219,7 +219,9 @@ fn downloaded_file_routes_activate_writers_only_without_inspection() {
                 }
             }
             assert_eq!(
-                std::fs::read_to_string(object.join(".integrity")).unwrap(),
+                crate::v2::integrity::read_object_source_sri(&object)
+                    .unwrap()
+                    .unwrap(),
                 sri
             );
         }

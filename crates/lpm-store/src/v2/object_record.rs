@@ -1,0 +1,645 @@
+//! A registry tarball object's identity, kept beside its tree.
+//!
+//! The source tarball SRI, the object's policy identity and its tree
+//! snapshot live in one file, `objects/.lpm-object-meta/<name>.json`, rather
+//! than in three files inside the object, so publishing an object writes
+//! one file and every link cloned from it carries only the package's own
+//! files. Objects that hold `.lpm-object-integrity` in their tree (local
+//! folder objects, v1 translations, v3 objects and every object an earlier
+//! release wrote) are still read from their tree.
+
+use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+use lpm_common::{BoundedReadError, LpmError, write_file_atomic};
+use lpm_extractor::ExtractedTree;
+use serde::{Deserialize, Serialize};
+
+use super::fs_util::ensure_store_tier_dir_locked_once;
+use super::integrity::{
+    OBJECT_INTEGRITY_FILENAME, OBJECT_METADATA_DIR, TREE_SNAPSHOT_FILENAME, TreeSnapshot,
+    parent_is_real_dir, valid_sha256_integrity,
+};
+use super::tree_hash::is_object_metadata_name_ignoring_case;
+
+const OBJECT_RECORD_SCHEMA: u32 = 1;
+const OBJECT_RECORD_EXTENSION: &str = ".json";
+const OBJECT_RECORD_MAX_BYTES: u64 = 8 * 1024;
+const SOURCE_SRI_MAX_BYTES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ObjectRecord {
+    schema: u32,
+    pub(crate) source_sri: String,
+    pub(crate) object_integrity: String,
+    pub(crate) tree_snapshot: TreeSnapshot,
+}
+
+impl ObjectRecord {
+    pub(crate) fn new(
+        source_sri: &str,
+        object_integrity: String,
+        tree_snapshot: TreeSnapshot,
+    ) -> Self {
+        Self {
+            schema: OBJECT_RECORD_SCHEMA,
+            source_sri: source_sri.to_owned(),
+            object_integrity,
+            tree_snapshot,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.schema == OBJECT_RECORD_SCHEMA
+            && !self.source_sri.is_empty()
+            && self.source_sri.len() <= SOURCE_SRI_MAX_BYTES
+            && self.source_sri.trim() == self.source_sri
+            && valid_sha256_integrity(&self.object_integrity)
+            && self.tree_snapshot.is_valid()
+    }
+
+    /// Whether both records name the same source, policy identity and tree
+    /// content; they may differ in what they recorded about the tree's
+    /// metadata.
+    fn describes_same_object(&self, other: &Self) -> bool {
+        self.source_sri == other.source_sri
+            && self.object_integrity == other.object_integrity
+            && self.tree_snapshot.content_integrity == other.tree_snapshot.content_integrity
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, LpmError> {
+        serde_json::to_vec(self).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to serialize virtual-store object record: {error}"
+            ))
+        })
+    }
+}
+
+/// `objects/.lpm-object-meta/<name>.json` for the object at `object_dir`.
+pub(crate) fn object_record_path(object_dir: &Path) -> Result<PathBuf, LpmError> {
+    let (Some(parent), Some(name)) = (object_dir.parent(), object_dir.file_name()) else {
+        return Err(LpmError::Store(format!(
+            "virtual-store object dir has no parent or name for its record: {}",
+            object_dir.display()
+        )));
+    };
+    let mut file_name = OsString::with_capacity(name.len() + OBJECT_RECORD_EXTENSION.len());
+    file_name.push(name);
+    file_name.push(OBJECT_RECORD_EXTENSION);
+    let mut path = PathBuf::with_capacity(
+        parent.as_os_str().len() + OBJECT_METADATA_DIR.len() + file_name.len() + 2,
+    );
+    path.push(parent);
+    path.push(OBJECT_METADATA_DIR);
+    path.push(file_name);
+    Ok(path)
+}
+
+/// Whether a record file exists for `object_dir`, without reading it.
+pub(crate) fn has_object_record(object_dir: &Path) -> bool {
+    object_record_path(object_dir).is_ok_and(|path| {
+        parent_is_real_dir(&path)
+            && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+    })
+}
+
+/// The record for `object_dir`, or `None` when there is none or it can't be
+/// trusted: unreadable, oversized, malformed, from another schema, or
+/// holding values no store writer produces.
+pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
+    let path = object_record_path(object_dir).ok()?;
+    if !parent_is_real_dir(&path) {
+        return None;
+    }
+    let text = match lpm_common::read_text_file_capped_nofollow(&path, OBJECT_RECORD_MAX_BYTES) {
+        Ok(text) => text,
+        Err(BoundedReadError::NotFound { .. }) => return None,
+        Err(error) => {
+            tracing::debug!(
+                target = %path.display(),
+                "virtual store: ignoring unreadable object record: {error}"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str::<ObjectRecord>(&text) {
+        Ok(record) if record.is_valid() => Some(record),
+        Ok(_) => {
+            tracing::debug!(
+                target = %path.display(),
+                "virtual store: ignoring object record with invalid values"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::debug!(
+                target = %path.display(),
+                "virtual store: ignoring malformed object record: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Write the record for an object about to be renamed into `object_dir`,
+/// so the object is never visible without one.
+///
+/// A record already there belongs to another publish, in flight or
+/// interrupted, or to another release, and is left alone: only the publish
+/// that wins the rename decides which record stays, with
+/// [`settle_object_record_after_publish`]. One that is empty or not JSON is
+/// what a torn write leaves, and is replaced so the object never appears
+/// beside it.
+pub(crate) fn write_object_record_before_publish(
+    object_dir: &Path,
+    record: &ObjectRecord,
+) -> Result<(), LpmError> {
+    let path = object_record_path(object_dir)?;
+    let bytes = record.to_bytes()?;
+    ensure_record_dir(&path)?;
+    match create_record(&path, &bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if record_is_torn(&path) {
+                replace_record_bytes(&path, &bytes)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(LpmError::Store(format!(
+            "failed to write virtual-store object record at {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Make `record` the record of the object this process just renamed into
+/// `object_dir`. Before the rename another publish may have left its own
+/// record there, or a removal may have taken this one.
+pub(crate) fn settle_object_record_after_publish(
+    object_dir: &Path,
+    record: &ObjectRecord,
+) -> Result<(), LpmError> {
+    let path = object_record_path(object_dir)?;
+    let bytes = record.to_bytes()?;
+    if parent_is_real_dir(&path)
+        && lpm_common::read_text_file_capped_nofollow(&path, OBJECT_RECORD_MAX_BYTES)
+            .is_ok_and(|current| current.as_bytes() == bytes.as_slice())
+    {
+        return Ok(());
+    }
+    ensure_record_dir(&path)?;
+    match replace_record_bytes(&path, &bytes) {
+        Ok(()) => Ok(()),
+        // The object is already in place. A record that names the same
+        // source, identity and tree still describes it, so only a missing or
+        // different record fails the publish.
+        Err(error)
+            if read_object_record(object_dir)
+                .is_some_and(|kept| kept.describes_same_object(record)) =>
+        {
+            tracing::warn!(
+                target = %path.display(),
+                "virtual store: keeping the object record already there: {error}"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Replace the record for `object_dir` atomically.
+pub(crate) fn replace_object_record(
+    object_dir: &Path,
+    record: &ObjectRecord,
+) -> Result<(), LpmError> {
+    let path = object_record_path(object_dir)?;
+    let bytes = record.to_bytes()?;
+    ensure_record_dir(&path)?;
+    replace_record_bytes(&path, &bytes)
+}
+
+pub(crate) fn remove_object_record_best_effort(object_dir: &Path) {
+    if let Ok(path) = object_record_path(object_dir)
+        && parent_is_real_dir(&path)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Remove each entry at the root of a freshly extracted object whose name,
+/// compared without case, is one the store uses for object metadata, and
+/// forget what extraction recorded beneath it. A package never supplies its
+/// own: under a record, an entry named `.lpm-object-integrity` would make
+/// the object read as one that keeps its identity in its tree, and a
+/// `.lpm-security.json` would stand in for the store's analysis.
+pub(crate) fn strip_object_metadata_names(
+    tmp_dir: &Path,
+    tree: &mut ExtractedTree,
+) -> Result<(), LpmError> {
+    let mut names: Vec<OsString> = Vec::new();
+    let mut may_fold = false;
+    for file in &tree.files {
+        note_object_metadata_root(&file.relative_path, &mut names, &mut may_fold);
+    }
+    match &tree.directories {
+        Some(directories) => {
+            for directory in directories {
+                note_object_metadata_root(&directory.relative_path, &mut names, &mut may_fold);
+            }
+        }
+        None => {
+            let entries = std::fs::read_dir(tmp_dir).map_err(|error| {
+                LpmError::Store(format!(
+                    "failed to list extracted object at {}: {error}",
+                    tmp_dir.display()
+                ))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    LpmError::Store(format!(
+                        "failed to list extracted object at {}: {error}",
+                        tmp_dir.display()
+                    ))
+                })?;
+                note_object_metadata_root(Path::new(&entry.file_name()), &mut names, &mut may_fold);
+            }
+        }
+    }
+    for name in &names {
+        remove_root_entry(&tmp_dir.join(name))?;
+    }
+    // A volume that folds names also resolves a name such as
+    // `.lpm-ſecurity.json` (or, on Windows, `.lpm-security.json.`) to a store
+    // name, which lowercasing misses, so the filesystem is asked whenever a
+    // root name could fold, and the records whose entry that removed are
+    // forgotten. Extraction refuses two spellings of one entry, so each
+    // removal takes exactly one recorded root.
+    if may_fold && remove_entries_resolving_to_store_names(tmp_dir)? {
+        let mut roots: Vec<&OsStr> = tree
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_path())
+            .chain(
+                tree.directories
+                    .iter()
+                    .flatten()
+                    .map(|directory| directory.relative_path.as_path()),
+            )
+            .filter_map(root_name)
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let gone: Vec<OsString> = roots
+            .into_iter()
+            .filter(|root| {
+                matches!(
+                    std::fs::symlink_metadata(tmp_dir.join(root)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+            .map(OsStr::to_owned)
+            .collect();
+        names.extend(gone);
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    tree.files
+        .retain(|file| !under_any_root(&file.relative_path, &names));
+    if let Some(directories) = &mut tree.directories {
+        directories.retain(|directory| !under_any_root(&directory.relative_path, &names));
+    }
+    Ok(())
+}
+
+/// Names the store opens in an object's root.
+const STORE_METADATA_FILE_NAMES: [&str; 4] = [
+    ".integrity",
+    ".lpm-security.json",
+    OBJECT_INTEGRITY_FILENAME,
+    TREE_SNAPSHOT_FILENAME,
+];
+
+/// Remove whatever entry at the root of `tmp_dir` the filesystem resolves
+/// a store metadata name to. `true` when it removed one.
+fn remove_entries_resolving_to_store_names(tmp_dir: &Path) -> Result<bool, LpmError> {
+    let mut removed = false;
+    for name in STORE_METADATA_FILE_NAMES {
+        let path = tmp_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                remove_root_entry(&path)?;
+                removed = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(LpmError::Store(format!(
+                    "failed to inspect {} in extracted object: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_root_entry(path: &Path) -> Result<(), LpmError> {
+    let removed = match lpm_common::remove_path_entry(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    };
+    removed.map_err(|error| {
+        LpmError::Store(format!(
+            "failed to remove {} from extracted object: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn root_name(relative: &Path) -> Option<&OsStr> {
+    match relative.components().next() {
+        Some(Component::Normal(name)) => Some(name),
+        _ => None,
+    }
+}
+
+fn note_object_metadata_root(relative: &Path, names: &mut Vec<OsString>, may_fold: &mut bool) {
+    let Some(name) = root_name(relative) else {
+        return;
+    };
+    if is_object_metadata_name_ignoring_case(name) {
+        if !names.iter().any(|noted| noted == name) {
+            names.push(name.to_owned());
+        }
+    } else if !*may_fold {
+        *may_fold = name_may_fold_to_another(name);
+    }
+}
+
+/// Whether a volume could resolve `name` to a different ASCII name: case
+/// folding and normalization only reach ASCII from non-ASCII characters, and
+/// Windows volumes (also FAT, exFAT and SMB mounts elsewhere) drop a trailing
+/// dot or space and read `:` as a stream.
+#[inline]
+fn name_may_fold_to_another(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    !bytes.is_ascii() || bytes.ends_with(b".") || bytes.ends_with(b" ") || bytes.contains(&b':')
+}
+
+fn under_any_root(relative: &Path, roots: &[OsString]) -> bool {
+    root_name(relative).is_some_and(|name| roots.iter().any(|root| root == name))
+}
+
+fn ensure_record_dir(record_path: &Path) -> Result<(), LpmError> {
+    let Some(dir) = record_path.parent() else {
+        return Ok(());
+    };
+    ensure_store_tier_dir_locked_once(dir).map_err(|error| {
+        LpmError::Store(format!(
+            "failed to create virtual-store object metadata dir at {}: {error}",
+            dir.display()
+        ))
+    })
+}
+
+/// Creates the record at `path` with its full contents, never replacing an
+/// entry there (`AlreadyExists`): it appears complete or not at all, so a
+/// crash leaves no empty record, and a failed write never removes a record
+/// another publisher put in its place.
+fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "object record path has no parent or name: {}",
+                path.display()
+            ),
+        ));
+    };
+    let dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+    match lpm_common::atomic_write::create_file_atomic_in_dir_with_options(
+        &dir,
+        name,
+        lpm_common::atomic_write::AtomicWriteOptions::new(),
+        |file| file.write_all(bytes),
+    )? {
+        Some(()) => Ok(()),
+        None => Err(std::io::ErrorKind::AlreadyExists.into()),
+    }
+}
+
+/// Whether the record file at `path` is what a torn write leaves: empty, or
+/// not JSON. A well-formed record this release can't use (another schema)
+/// is not.
+fn record_is_torn(path: &Path) -> bool {
+    lpm_common::read_file_capped(path, OBJECT_RECORD_MAX_BYTES)
+        .is_ok_and(|bytes| serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err())
+}
+
+fn replace_record_bytes(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
+    write_file_atomic(path, bytes).map_err(|error| {
+        LpmError::Store(format!(
+            "failed to replace virtual-store object record at {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> TreeSnapshot {
+        TreeSnapshot::for_object_tree(
+            super::super::tree_hash::TreeContentSchema::EntryDigestV2,
+            &format!("sha256-{}", "a".repeat(64)),
+            &format!("sha256-{}", "b".repeat(64)),
+            &format!("sha256-{}", "c".repeat(64)),
+        )
+    }
+
+    fn record(sri: &str) -> ObjectRecord {
+        ObjectRecord::new(sri, format!("sha256-{}", "d".repeat(64)), snapshot())
+    }
+
+    fn object_dir(root: &Path) -> PathBuf {
+        let objects = root.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        objects.join("sha512-00ff")
+    }
+
+    #[test]
+    fn a_record_lives_beside_the_object_under_the_metadata_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+
+        assert_eq!(
+            object_record_path(&object).unwrap(),
+            root.path()
+                .join("objects")
+                .join(".lpm-object-meta")
+                .join("sha512-00ff.json")
+        );
+    }
+
+    #[test]
+    fn a_written_record_reads_back_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let written = record("sha512-AAAA");
+
+        write_object_record_before_publish(&object, &written).unwrap();
+
+        assert!(has_object_record(&object));
+        assert_eq!(read_object_record(&object), Some(written));
+    }
+
+    #[test]
+    fn a_record_left_without_its_object_is_replaced_once_the_next_publish_wins() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let leftover = record("sha512-OLD");
+        write_object_record_before_publish(&object, &leftover).unwrap();
+
+        let fresh = record("sha512-NEW");
+        write_object_record_before_publish(&object, &fresh).unwrap();
+        assert_eq!(read_object_record(&object), Some(leftover));
+        std::fs::create_dir(&object).unwrap();
+        settle_object_record_after_publish(&object, &fresh).unwrap();
+
+        assert_eq!(read_object_record(&object), Some(fresh));
+    }
+
+    #[test]
+    fn settling_a_record_restores_one_another_process_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let published = record("sha512-AAAA");
+        write_object_record_before_publish(&object, &published).unwrap();
+        std::fs::create_dir(&object).unwrap();
+        remove_object_record_best_effort(&object);
+
+        settle_object_record_after_publish(&object, &published).unwrap();
+
+        assert_eq!(read_object_record(&object), Some(published));
+    }
+
+    #[test]
+    fn a_record_an_interrupted_publish_left_unreadable_is_replaced_before_the_next_publish() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let path = object_record_path(&object).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fresh = record("sha512-NEW");
+        for leftover in [&b""[..], b"{\"schema\":1,\"source_sri\":"] {
+            std::fs::write(&path, leftover).unwrap();
+
+            write_object_record_before_publish(&object, &fresh).unwrap();
+
+            assert_eq!(read_object_record(&object), Some(fresh.clone()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_publish_keeps_a_record_it_cannot_replace_only_when_it_describes_the_same_object() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mine = record("sha512-MINE");
+        let mut same_object = mine.clone();
+        same_object.tree_snapshot.metadata_integrity = format!("sha256-{}", "e".repeat(64));
+        let mut other_identity = mine.clone();
+        other_identity.object_integrity = format!("sha256-{}", "f".repeat(64));
+        for (kept, keeps_publish) in [
+            (same_object, true),
+            (other_identity, false),
+            (record("sha512-OTHER"), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let object = object_dir(root.path());
+            write_object_record_before_publish(&object, &kept).unwrap();
+            let path = object_record_path(&object).unwrap();
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path that outlives both calls.
+            assert_eq!(
+                unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) },
+                0
+            );
+
+            let settled = settle_object_record_after_publish(&object, &mine);
+
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::chflags(c_path.as_ptr(), 0) }, 0);
+            assert_eq!(settled.is_ok(), keeps_publish, "{kept:?}");
+            assert_eq!(read_object_record(&object), Some(kept));
+        }
+    }
+
+    #[test]
+    fn a_record_another_release_wrote_is_left_alone_before_the_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let path = object_record_path(&object).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let newer = br#"{"schema":2,"source_sri":"sha512-NEWER"}"#;
+        std::fs::write(&path, newer).unwrap();
+
+        write_object_record_before_publish(&object, &record("sha512-MINE")).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_record_beside_a_published_object_is_left_to_that_object() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let winner = record("sha512-WINNER");
+        write_object_record_before_publish(&object, &winner).unwrap();
+        std::fs::create_dir(&object).unwrap();
+
+        write_object_record_before_publish(&object, &record("sha512-LOSER")).unwrap();
+
+        assert_eq!(read_object_record(&object), Some(winner));
+    }
+
+    #[test]
+    fn a_record_with_values_no_writer_produces_is_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let path = object_record_path(&object).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        for text in [
+            "not json".to_owned(),
+            serde_json::to_string(&ObjectRecord {
+                schema: OBJECT_RECORD_SCHEMA + 1,
+                ..record("sha512-AAAA")
+            })
+            .unwrap(),
+            serde_json::to_string(&ObjectRecord {
+                object_integrity: "sha256-short".into(),
+                ..record("sha512-AAAA")
+            })
+            .unwrap(),
+            serde_json::to_string(&record("")).unwrap(),
+            serde_json::to_string(&record(" sha512-AAAA")).unwrap(),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_object_record(&object), None);
+        }
+    }
+
+    #[test]
+    fn removing_a_record_leaves_no_file_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        write_object_record_before_publish(&object, &record("sha512-AAAA")).unwrap();
+
+        remove_object_record_best_effort(&object);
+
+        assert!(!has_object_record(&object));
+        assert_eq!(read_object_record(&object), None);
+    }
+}

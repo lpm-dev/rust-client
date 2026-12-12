@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::fs_util::{harden_store_tier_once, tmp_sibling};
+use super::object_record::{
+    ObjectRecord, has_object_record, read_object_record, remove_object_record_best_effort,
+    replace_object_record, settle_object_record_after_publish, write_object_record_before_publish,
+};
 use super::tree_hash::{
     TreeContentSchema, TreeIntegrities, compute_object_tree_integrities,
     compute_object_tree_integrities_for_schema, compute_tree_metadata_integrity,
@@ -12,7 +16,7 @@ use super::tree_hash::{
 
 /// Store-owned metadata namespace for object attributes that must not
 /// collide with package contents.
-const OBJECT_METADATA_DIR: &str = ".lpm-object-meta";
+pub(crate) const OBJECT_METADATA_DIR: &str = ".lpm-object-meta";
 const LOCAL_SOURCE_OBJECT_SENTINEL: &str = "local-source";
 
 /// Object identity sidecar. `.integrity` records the source tarball SRI;
@@ -21,6 +25,7 @@ const LOCAL_SOURCE_OBJECT_SENTINEL: &str = "local-source";
 pub(crate) const OBJECT_INTEGRITY_FILENAME: &str = ".lpm-object-integrity";
 pub(crate) const TREE_SNAPSHOT_FILENAME: &str = ".lpm-tree-snapshot.json";
 const TREE_SNAPSHOT_MAX_BYTES: u64 = 4096;
+const OBJECT_SOURCE_SRI_MAX_BYTES: u64 = 1024;
 pub const ENV_V2_OBJECT_INTEGRITY: &str = "LPM_V2_OBJECT_INTEGRITY";
 /// Explicit opt-in for ephemeral CI runners restoring `~/.lpm/store` from an
 /// archive (which bumps file `ctime`, truncates `mtime` subseconds, and alters
@@ -228,6 +233,54 @@ pub(crate) struct TreeSnapshot {
 }
 
 impl TreeSnapshot {
+    /// The snapshot an object keeps of its own tree: digests only, no
+    /// shallow guard and no layout override, both of which only links use.
+    pub(crate) fn for_object_tree(
+        content_schema: TreeContentSchema,
+        content_integrity: &str,
+        metadata_integrity: &str,
+        metadata_integrity_no_ctime: &str,
+    ) -> Self {
+        Self {
+            schema: content_schema.snapshot_schema(),
+            content_integrity: content_integrity.to_owned(),
+            layout_content_integrity: None,
+            metadata_integrity: metadata_integrity.to_owned(),
+            metadata_integrity_no_ctime: Some(metadata_integrity_no_ctime.to_owned()),
+            package_dir_mtime_nanos: None,
+            package_dir_ctime_nanos: None,
+            package_json_size: None,
+            package_json_mtime_nanos: None,
+            package_json_ctime_nanos: None,
+            package_dir_entry_count: None,
+            snapshot_captured_at_nanos: None,
+        }
+    }
+
+    pub(crate) fn of_object_tree(integrities: &TreeIntegrities) -> Self {
+        Self::for_object_tree(
+            integrities.content_schema,
+            &integrities.content,
+            &integrities.metadata,
+            &integrities.metadata_no_ctime,
+        )
+    }
+
+    /// Whether every value is one a store writer produces.
+    pub(crate) fn is_valid(&self) -> bool {
+        TreeContentSchema::from_snapshot_schema(self.schema).is_some()
+            && valid_sha256_integrity(&self.content_integrity)
+            && self
+                .layout_content_integrity
+                .as_deref()
+                .is_none_or(valid_sha256_integrity)
+            && valid_sha256_integrity(&self.metadata_integrity)
+            && self
+                .metadata_integrity_no_ctime
+                .as_deref()
+                .is_none_or(valid_sha256_integrity)
+    }
+
     pub(crate) fn content_schema(&self) -> TreeContentSchema {
         TreeContentSchema::from_snapshot_schema(self.schema)
             .unwrap_or(TreeContentSchema::SequentialV1)
@@ -534,8 +587,9 @@ pub(crate) fn migrate_legacy_tree_object_integrity_to_source(
     if legacy_integrity != actual.content {
         return Ok(None);
     }
-    let migrated = write_source_object_integrity_with_tree(dir, source_sri, actual)?;
-    Ok(Some(VerifiedObjectIntegrity::new(migrated.content)))
+    let migrated = source_object_integrity(source_sri);
+    rewrite_object_identity(dir, &migrated, actual)?;
+    Ok(Some(VerifiedObjectIntegrity::new(migrated)))
 }
 
 pub(crate) fn verified_tree_object_integrity_or_migrate(
@@ -543,7 +597,7 @@ pub(crate) fn verified_tree_object_integrity_or_migrate(
     source_sri: &str,
 ) -> Result<VerifiedObjectIntegrity, LpmError> {
     let expected = read_object_integrity(dir)?;
-    if tree_snapshot_matches(dir, dir, &expected)? {
+    if object_tree_snapshot_matches(dir, &expected)? {
         return Ok(VerifiedObjectIntegrity::new(expected));
     }
     if let Some(digest) = try_migrate_source_object_integrity_to_tree(dir, source_sri, &expected)? {
@@ -551,7 +605,7 @@ pub(crate) fn verified_tree_object_integrity_or_migrate(
     }
     let actual = compute_tree_integrities_matching_expected(dir, &expected)?;
     if expected == actual.content {
-        write_tree_snapshot_best_effort(dir, &actual);
+        rewrite_object_tree_snapshot_best_effort(dir, &actual);
         return Ok(VerifiedObjectIntegrity::new(expected));
     }
     Err(LpmError::Store(format!(
@@ -561,15 +615,106 @@ pub(crate) fn verified_tree_object_integrity_or_migrate(
     )))
 }
 
-/// Object dir is complete iff the package root and both object identity
-/// sidecars are present. This is a cheap crash-recovery predicate;
-/// callers that will reuse the object must also validate the active
-/// integrity policy.
+/// Object dir is complete iff the package root and the object's identity
+/// are present: `.integrity` and `.lpm-object-integrity` in its tree, or,
+/// for an object whose tree holds neither, its record. This is a cheap
+/// crash-recovery predicate; callers that will reuse the object must also
+/// validate the active integrity policy.
 pub(crate) fn is_complete_object_dir(dir: &Path) -> bool {
-    is_real_directory(dir)
-        && is_regular_file_no_symlink(&dir.join("package.json"))
-        && is_regular_file_no_symlink(&dir.join(".integrity"))
-        && is_regular_file_no_symlink(&dir.join(OBJECT_INTEGRITY_FILENAME))
+    if !is_real_directory(dir) || !is_regular_file_no_symlink(&dir.join("package.json")) {
+        return false;
+    }
+    match std::fs::symlink_metadata(dir.join(OBJECT_INTEGRITY_FILENAME)) {
+        Ok(metadata) => {
+            metadata.file_type().is_file() && is_regular_file_no_symlink(&dir.join(".integrity"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => has_object_record(dir),
+        Err(_) => false,
+    }
+}
+
+/// Whether `dir` keeps its identity in its own tree, as every object an
+/// earlier release wrote does, rather than in a record beside it.
+fn object_identity_is_in_tree(dir: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(dir.join(OBJECT_INTEGRITY_FILENAME)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn object_has_identity(dir: &Path) -> bool {
+    dir.join(OBJECT_INTEGRITY_FILENAME).is_file() || has_object_record(dir)
+}
+
+/// The tree snapshot an object keeps of itself, wherever it keeps its
+/// identity.
+pub(crate) fn read_object_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {
+    if object_identity_is_in_tree(dir) {
+        read_tree_snapshot(dir)
+    } else {
+        read_object_record(dir).map(|record| record.tree_snapshot)
+    }
+}
+
+/// The SRI of the tarball an object was extracted from: its `.integrity`
+/// when it keeps its identity in its tree, otherwise its record's.
+/// `Ok(None)` when the object has none.
+pub(crate) fn read_object_source_sri(
+    dir: &Path,
+) -> Result<Option<String>, lpm_common::BoundedReadError> {
+    if !object_identity_is_in_tree(dir) {
+        return Ok(read_object_record(dir).map(|record| record.source_sri));
+    }
+    match lpm_common::read_text_file_capped_nofollow(
+        &dir.join(".integrity"),
+        OBJECT_SOURCE_SRI_MAX_BYTES,
+    ) {
+        Ok(source_sri) => Ok(Some(source_sri.trim().to_owned())),
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Rewrite a published object's policy identity and tree snapshot where
+/// the object keeps them.
+fn rewrite_object_identity(
+    dir: &Path,
+    object_integrity: &str,
+    actual: &TreeIntegrities,
+) -> Result<(), LpmError> {
+    if object_identity_is_in_tree(dir) {
+        write_object_integrity_content(dir, object_integrity)?;
+        return write_tree_snapshot(dir, actual);
+    }
+    let mut record = read_object_record(dir).ok_or_else(|| {
+        LpmError::Store(format!(
+            "virtual-store object record is missing or invalid at {}",
+            dir.display()
+        ))
+    })?;
+    record.object_integrity = object_integrity.to_owned();
+    record.tree_snapshot = TreeSnapshot::of_object_tree(actual);
+    replace_object_record(dir, &record)
+}
+
+fn rewrite_object_tree_snapshot_best_effort(dir: &Path, integrities: &TreeIntegrities) {
+    let result = if object_identity_is_in_tree(dir) {
+        write_tree_snapshot(dir, integrities)
+    } else {
+        match read_object_record(dir) {
+            Some(mut record) => {
+                record.tree_snapshot = TreeSnapshot::of_object_tree(integrities);
+                replace_object_record(dir, &record)
+            }
+            None => Ok(()),
+        }
+    };
+    if let Err(error) = result {
+        tracing::debug!(
+            target = %dir.display(),
+            "virtual store: failed to refresh object tree snapshot: {error}"
+        );
+    }
 }
 
 fn is_real_directory(path: &Path) -> bool {
@@ -609,9 +754,20 @@ pub(crate) fn has_local_source_sentinel(dir: &Path) -> bool {
 }
 
 pub(crate) fn remove_object_metadata_dir_best_effort(object_dir: &Path) {
-    if let Ok(metadata_dir) = object_metadata_dir(object_dir) {
+    if let Ok(metadata_dir) = object_metadata_dir(object_dir)
+        && parent_is_real_dir(&metadata_dir)
+    {
         let _ = std::fs::remove_dir_all(metadata_dir);
     }
+}
+
+/// Whether the directory holding `path` is a real directory, not a link or
+/// junction that would lead a read or removal beneath it out of the store.
+pub(crate) fn parent_is_real_dir(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| {
+        std::fs::symlink_metadata(dir)
+            .is_ok_and(|metadata| metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata))
+    })
 }
 
 pub(crate) fn source_policy_uses_source_integrity(
@@ -682,7 +838,7 @@ pub(crate) fn object_integrity_or_remove_with_timings(
         return match result {
             Ok(digest) => Ok(Some(digest)),
             Err(err) => {
-                if !dir.join(OBJECT_INTEGRITY_FILENAME).is_file() {
+                if !object_has_identity(dir) {
                     let remove_start = std::time::Instant::now();
                     remove_unusable_object_dir(dir, context)?;
                     timings.removed_count = timings.removed_count.saturating_add(1);
@@ -814,6 +970,10 @@ pub(crate) fn remove_unusable_object_dir_inner(
     context: &str,
     warn: bool,
 ) -> Result<(), LpmError> {
+    // Before the claim: once the dir is claimed, a publish can rename a
+    // fresh object into its place, and a later removal would take that
+    // object's record.
+    remove_object_record_best_effort(dir);
     let claimed_dir = claim_unusable_object_dir(dir, context)?;
     let Some(claimed_dir) = claimed_dir else {
         return Ok(());
@@ -858,6 +1018,11 @@ pub(crate) fn claim_unusable_object_dir(
     )))
 }
 
+/// Settle a rename of `tmp_dir` onto `object_dir` that failed: reuse the
+/// object already there when it verifies, otherwise replace it. `record` is
+/// the record `tmp_dir` was published with: removing the unusable object
+/// removes its record too, so it is written again before the retry and
+/// settled once the retry wins.
 pub(crate) fn finish_object_rename_after_collision(
     tmp_dir: &Path,
     object_dir: &Path,
@@ -865,6 +1030,7 @@ pub(crate) fn finish_object_rename_after_collision(
     context: &str,
     original_error: std::io::Error,
     policy: ObjectIntegrityPolicy,
+    record: Option<&ObjectRecord>,
 ) -> Result<PathBuf, LpmError> {
     if object_dir.exists() {
         match is_verified_object_dir(object_dir, source_sri, policy) {
@@ -890,14 +1056,22 @@ pub(crate) fn finish_object_rename_after_collision(
                 }
             }
         }
-        return std::fs::rename(tmp_dir, object_dir)
-            .map(|()| object_dir.to_path_buf())
-            .map_err(|retry_error| {
-                let _ = std::fs::remove_dir_all(tmp_dir);
-                LpmError::Store(format!(
-                    "{context}: failed to replace unusable virtual-store object after rename collision: {retry_error}; original rename error: {original_error}"
-                ))
-            });
+        if let Some(record) = record
+            && let Err(error) = write_object_record_before_publish(object_dir, record)
+        {
+            let _ = std::fs::remove_dir_all(tmp_dir);
+            return Err(error);
+        }
+        if let Err(retry_error) = std::fs::rename(tmp_dir, object_dir) {
+            let _ = std::fs::remove_dir_all(tmp_dir);
+            return Err(LpmError::Store(format!(
+                "{context}: failed to replace unusable virtual-store object after rename collision: {retry_error}; original rename error: {original_error}"
+            )));
+        }
+        if let Some(record) = record {
+            settle_object_record_after_publish(object_dir, record)?;
+        }
+        return Ok(object_dir.to_path_buf());
     }
 
     let _ = std::fs::remove_dir_all(tmp_dir);
@@ -943,7 +1117,7 @@ pub(crate) fn source_object_lacks_tree_baseline(
     if expected != source_object_integrity(source_sri) {
         return Ok(false);
     }
-    Ok(match read_tree_snapshot(dir) {
+    Ok(match read_object_tree_snapshot(dir) {
         Some(snapshot) => snapshot.content_integrity == expected,
         None => true,
     })
@@ -974,7 +1148,7 @@ pub(crate) fn verified_tree_object_integrity_or_migrate_with_timings(
     timings.object_sidecar_read_ms = timings
         .object_sidecar_read_ms
         .saturating_add(sidecar_start.elapsed().as_millis());
-    if tree_snapshot_matches_with_timings(dir, dir, &expected, timings)? {
+    if object_tree_snapshot_matches_with_timings(dir, &expected, timings)? {
         return Ok(VerifiedObjectIntegrity::new(expected));
     }
     if let Some(digest) = try_migrate_source_object_integrity_to_tree_with_timings(
@@ -989,7 +1163,7 @@ pub(crate) fn verified_tree_object_integrity_or_migrate_with_timings(
         .full_hash_ms
         .saturating_add(full_hash_start.elapsed().as_millis());
     if expected == actual.content {
-        write_tree_snapshot_best_effort(dir, &actual);
+        rewrite_object_tree_snapshot_best_effort(dir, &actual);
         return Ok(VerifiedObjectIntegrity::new(expected));
     }
     Err(LpmError::Store(format!(
@@ -1007,11 +1181,11 @@ pub(crate) fn try_migrate_source_object_integrity_to_tree(
     if expected != source_object_integrity(source_sri) {
         return Ok(None);
     }
-    if let Some(snapshot) = read_tree_snapshot(dir)
+    if let Some(snapshot) = read_object_tree_snapshot(dir)
         && snapshot.content_integrity != expected
     {
         if let Some(actual) = current_tree_content_matches_snapshot(dir, &snapshot)? {
-            write_tree_object_integrity_from_integrities(dir, &actual)?;
+            rewrite_object_identity(dir, &actual.content, &actual)?;
             return Ok(Some(VerifiedObjectIntegrity::new(actual.content)));
         }
         return Ok(None);
@@ -1028,13 +1202,13 @@ pub(crate) fn try_migrate_source_object_integrity_to_tree_with_timings(
     if expected != source_object_integrity(source_sri) {
         return Ok(None);
     }
-    if let Some(snapshot) = read_tree_snapshot(dir)
+    if let Some(snapshot) = read_object_tree_snapshot(dir)
         && snapshot.content_integrity != expected
     {
         if let Some(actual) =
             current_tree_content_matches_snapshot_with_timings(dir, &snapshot, timings)?
         {
-            write_tree_object_integrity_from_integrities(dir, &actual)?;
+            rewrite_object_identity(dir, &actual.content, &actual)?;
             return Ok(Some(VerifiedObjectIntegrity::new(actual.content)));
         }
         return Ok(None);
@@ -1077,7 +1251,7 @@ fn compute_tree_integrities_matching_expected(
     dir: &Path,
     expected: &str,
 ) -> Result<TreeIntegrities, LpmError> {
-    let primary_schema = read_tree_snapshot(dir)
+    let primary_schema = read_object_tree_snapshot(dir)
         .map_or(TreeContentSchema::SequentialV1, |snapshot| {
             snapshot.content_schema()
         });
@@ -1097,30 +1271,28 @@ fn compute_tree_integrities_matching_expected(
     }
 }
 
-pub(crate) fn tree_snapshot_matches(
-    snapshot_dir: &Path,
-    tree_dir: &Path,
+pub(crate) fn object_tree_snapshot_matches(
+    dir: &Path,
     expected_content_integrity: &str,
 ) -> Result<bool, LpmError> {
-    let Some(snapshot) = read_tree_snapshot(snapshot_dir) else {
+    let Some(snapshot) = read_object_tree_snapshot(dir) else {
         return Ok(false);
     };
     if snapshot.content_integrity != expected_content_integrity {
         return Ok(false);
     }
-    let actual_metadata = compute_tree_metadata_integrity(tree_dir)?;
+    let actual_metadata = compute_tree_metadata_integrity(dir)?;
     Ok(actual_metadata == snapshot.metadata_integrity)
 }
 
-pub(crate) fn tree_snapshot_matches_with_timings(
-    snapshot_dir: &Path,
-    tree_dir: &Path,
+pub(crate) fn object_tree_snapshot_matches_with_timings(
+    dir: &Path,
     expected_content_integrity: &str,
     timings: &mut ReusableObjectCheckTimings,
 ) -> Result<bool, LpmError> {
     timings.snapshot_read_count = timings.snapshot_read_count.saturating_add(1);
     let snapshot_read_start = std::time::Instant::now();
-    let Some(snapshot) = read_tree_snapshot(snapshot_dir) else {
+    let Some(snapshot) = read_object_tree_snapshot(dir) else {
         timings.snapshot_read_ms = timings
             .snapshot_read_ms
             .saturating_add(snapshot_read_start.elapsed().as_millis());
@@ -1136,7 +1308,7 @@ pub(crate) fn tree_snapshot_matches_with_timings(
     }
     timings.metadata_hash_count = timings.metadata_hash_count.saturating_add(1);
     let metadata_hash_start = std::time::Instant::now();
-    let actual_metadata = compute_tree_metadata_integrity(tree_dir)?;
+    let actual_metadata = compute_tree_metadata_integrity(dir)?;
     timings.metadata_hash_ms = timings
         .metadata_hash_ms
         .saturating_add(metadata_hash_start.elapsed().as_millis());
@@ -1193,21 +1365,7 @@ pub(crate) fn read_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {
             return None;
         }
     };
-    TreeContentSchema::from_snapshot_schema(snapshot.schema)?;
-    if !valid_sha256_integrity(&snapshot.content_integrity)
-        || snapshot
-            .layout_content_integrity
-            .as_deref()
-            .is_some_and(|integrity| !valid_sha256_integrity(integrity))
-        || !valid_sha256_integrity(&snapshot.metadata_integrity)
-        || snapshot
-            .metadata_integrity_no_ctime
-            .as_deref()
-            .is_some_and(|integrity| !valid_sha256_integrity(integrity))
-    {
-        return None;
-    }
-    Some(snapshot)
+    snapshot.is_valid().then_some(snapshot)
 }
 
 pub(crate) fn valid_sha256_integrity(value: &str) -> bool {
@@ -1440,13 +1598,27 @@ fn write_tree_snapshot_fields(
     }
 }
 
+/// The object's policy identity: its `.lpm-object-integrity`, or, for an
+/// object whose tree holds none, its record's.
 pub(crate) fn read_object_integrity(dir: &Path) -> Result<String, LpmError> {
     let path = dir.join(OBJECT_INTEGRITY_FILENAME);
-    if !is_regular_file_no_symlink(&path) {
-        return Err(LpmError::Store(format!(
-            "virtual-store object integrity sidecar is missing or not a regular file at {}",
-            path.display()
-        )));
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(record) = read_object_record(dir) {
+                return Ok(record.object_integrity);
+            }
+            return Err(LpmError::Store(format!(
+                "virtual-store object integrity sidecar is missing or not a regular file at {}",
+                path.display()
+            )));
+        }
+        _ => {
+            return Err(LpmError::Store(format!(
+                "virtual-store object integrity sidecar is missing or not a regular file at {}",
+                path.display()
+            )));
+        }
     }
     let raw = std::fs::read_to_string(&path).map_err(|e| {
         LpmError::Store(format!(
