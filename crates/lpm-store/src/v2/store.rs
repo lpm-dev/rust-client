@@ -46,9 +46,10 @@ pub use super::integrity::{
     TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test,
 };
 use super::integrity::{
-    current_tree_content_matches_snapshot, finish_object_rename_after_collision, harden_tier_of,
-    has_local_source_sentinel, is_complete_object_dir, object_dir_is_reusable_or_remove,
-    object_integrity_for_link, object_integrity_or_remove, object_integrity_or_remove_with_timings,
+    current_tree_content_matches_snapshot, drop_link_snapshot_guard,
+    finish_object_rename_after_collision, harden_tier_of, has_local_source_sentinel,
+    is_complete_object_dir, object_dir_is_reusable_or_remove, object_integrity_for_link,
+    object_integrity_or_remove, object_integrity_or_remove_with_timings,
     object_integrity_policy_from_env, read_object_integrity, read_object_source_sri,
     read_object_tree_snapshot, read_shallow_package_guard,
     read_shallow_package_guard_with_pkg_json_meta, read_tree_snapshot,
@@ -58,9 +59,8 @@ use super::integrity::{
     write_clone_preserved_link_snapshot_unpublished, write_link_tree_snapshot_best_effort,
     write_link_tree_snapshot_unpublished, write_object_integrity_for_policy,
     write_object_integrity_for_policy_with_tree,
-    write_object_integrity_for_policy_with_tree_unpublished, write_tree_snapshot,
-    write_tree_snapshot_best_effort, write_tree_snapshot_with_layout_content,
-    write_tree_snapshot_with_layout_content_unpublished,
+    write_object_integrity_for_policy_with_tree_unpublished, write_tree_snapshot_best_effort,
+    write_tree_snapshot_with_layout_content, write_tree_snapshot_with_layout_content_unpublished,
 };
 use super::local_source::{
     LocalSourceFingerprint, compute_local_source_fingerprint, local_source_snapshot_matches,
@@ -758,10 +758,14 @@ pub struct Store {
     link_staging_swept: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     cap_concurrent_link_populates: Arc<std::sync::OnceLock<bool>>,
+    #[cfg(target_os = "macos")]
+    volume_is_apfs: Arc<std::sync::OnceLock<bool>>,
     #[cfg(test)]
     object_publish_barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
     #[cfg(test)]
     copies_link_entries_early_on_any_volume: bool,
+    #[cfg(test)]
+    distrusts_clone_guards: bool,
     #[cfg(test)]
     stream_staging_hooks: StreamStagingHooks,
 }
@@ -786,6 +790,39 @@ impl std::fmt::Debug for StreamStagingHooks {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("StreamStagingHooks")
     }
+}
+
+static CLONE_GUARDS_DISTRUSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Stop taking clone-preserved guards at once for the rest of this process,
+/// because something it runs may edit dependency packages in place: the
+/// install scripts of a project being installed, or dependency builds
+/// without write containment. Those can edit below the package root, where
+/// no guard looks, so each link is walked on its first reuse after its
+/// clone, as on any volume whose clone change times can't be trusted. Links
+/// this process clones record no guard at all, so a later install, with or
+/// without such scripts, walks them too. A walk that finds the clone
+/// unchanged heals it to a strict snapshot, which later reuses trust once it
+/// is past the racily clean window.
+pub fn distrust_clone_guards() {
+    CLONE_GUARDS_DISTRUSTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process has called [`distrust_clone_guards`].
+#[inline]
+pub fn clone_guards_distrusted() -> bool {
+    CLONE_GUARDS_DISTRUSTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How far link reuse may rely on a clone-preserved snapshot.
+#[derive(Debug, Clone, Copy)]
+struct CloneTrust {
+    /// The volume stamps change times finely enough for the clone window to
+    /// tell a later change from the clone.
+    volume: bool,
+    /// The guard read right after the clone may stand for the tree.
+    guard: bool,
 }
 
 impl Store {
@@ -930,10 +967,14 @@ impl Store {
             link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            distrusts_clone_guards: false,
             #[cfg(test)]
             stream_staging_hooks: StreamStagingHooks::default(),
         }
@@ -978,10 +1019,14 @@ impl Store {
             link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            distrusts_clone_guards: false,
             #[cfg(test)]
             stream_staging_hooks: StreamStagingHooks::default(),
         }
@@ -1022,10 +1067,14 @@ impl Store {
             link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            distrusts_clone_guards: false,
             #[cfg(test)]
             stream_staging_hooks: StreamStagingHooks::default(),
         }
@@ -1059,10 +1108,14 @@ impl Store {
             link_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
             copies_link_entries_early_on_any_volume: false,
+            #[cfg(test)]
+            distrusts_clone_guards: false,
             #[cfg(test)]
             stream_staging_hooks: StreamStagingHooks::default(),
         }
@@ -1078,6 +1131,22 @@ impl Store {
     #[cfg(all(test, unix))]
     fn with_link_preclones_on_any_volume(mut self) -> Self {
         self.copies_link_entries_early_on_any_volume = true;
+        self
+    }
+
+    /// Lets tests run this store as an install whose project runs install
+    /// scripts of its own does, without the process-wide switch.
+    #[cfg(all(test, target_os = "macos"))]
+    fn distrusting_clone_guards(mut self) -> Self {
+        self.distrusts_clone_guards = true;
+        self
+    }
+
+    /// Lets tests treat the store's volume as one whose clone change times
+    /// can or can't be trusted, whatever volume holds the temporary directory.
+    #[cfg(all(test, target_os = "macos"))]
+    fn with_clone_change_times_trusted(mut self, trusted: bool) -> Self {
+        self.volume_is_apfs = Arc::new(std::sync::OnceLock::from(trusted));
         self
     }
 
@@ -3027,6 +3096,7 @@ impl Store {
                 cas_tree_digest.as_deref(),
                 policy,
                 lock_held,
+                self.clone_trust(),
             );
             match check_result {
                 Ok(Some(hit))
@@ -3089,6 +3159,7 @@ impl Store {
                                 cas_tree_digest.as_deref(),
                                 policy,
                                 true,
+                                self.clone_trust(),
                             )?
                         {
                             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -3122,6 +3193,7 @@ impl Store {
                             cas_tree_digest.as_deref(),
                             policy,
                             true,
+                            self.clone_trust(),
                         )?
                     {
                         timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -3165,6 +3237,7 @@ impl Store {
                 cas_tree_digest.as_deref(),
                 policy,
                 true,
+                self.clone_trust(),
             )? {
                 let sidecar_mtime = hit.sidecar_mtime;
                 timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -3286,6 +3359,11 @@ impl Store {
                 tree_digest: cas_tree_digest.as_deref(),
                 allow_parallel_files: !self.uses_serialized_volume_metadata(),
                 local_source,
+                records_clone_change_times: self.records_clone_change_times(),
+                // Replacing an edited entry shows something edits this
+                // package in place, possibly from a process that never sees
+                // the links again, so its replacement is walked on reuse.
+                records_clone_guard: self.trusts_clone_guards() && !stale_entry,
                 #[cfg(unix)]
                 taken_copy,
             },
@@ -3335,6 +3413,7 @@ impl Store {
                     cas_tree_digest.as_deref(),
                     policy,
                     true,
+                    self.clone_trust(),
                 )? {
                     let sidecar_mtime = hit.sidecar_mtime;
                     // Concurrent install beat us — discard our stage and
@@ -3701,20 +3780,12 @@ impl Store {
         let package_dir = link_entry_package_dir(&link_dir, key);
         let meta = LinkMeta::read_from(&link_dir)?;
         let object_dir = self.paths.object_dir(&meta.source_sri)?;
+        // The source identity is the key. Recording the tree's metadata
+        // beside it here would vouch for a tree an in-place write may have
+        // left partway, so only a reuse check, which compares content when
+        // the snapshot is missing, writes one.
         if source_policy_uses_source_integrity(&object_dir, policy) {
-            let content = source_object_integrity(&meta.source_sri);
-            let metadata = compute_tree_metadata_integrities(&package_dir)?;
-            write_tree_snapshot(
-                &link_dir,
-                &TreeIntegrities {
-                    content: content.clone(),
-                    metadata: metadata.metadata,
-                    metadata_no_ctime: metadata.metadata_no_ctime,
-                    stats: ObjectTreeStats::default(),
-                    content_schema: TreeContentSchema::SequentialV1,
-                },
-            )?;
-            return Ok(content);
+            return Ok(source_object_integrity(&meta.source_sri));
         }
         let actual = compute_object_tree_integrities(&package_dir)?;
         write_tree_snapshot_best_effort(&link_dir, &actual);
@@ -4668,6 +4739,8 @@ struct PopulateObject<'a> {
     tree_digest: Option<&'a str>,
     allow_parallel_files: bool,
     local_source: bool,
+    records_clone_change_times: bool,
+    records_clone_guard: bool,
     #[cfg(unix)]
     taken_copy: Option<super::link_preclone::TakenCopy>,
 }
@@ -4796,12 +4869,18 @@ fn populate_into(
     } else {
         let package_metadata = match materialized_metadata_integrity {
             Some(integrity) => Some(integrity),
-            None => match clone_preserved_for_link(
-                object.dir,
-                object.policy,
-                local_source,
-                object.fresh_object_integrity,
-            ) {
+            None => match object
+                .records_clone_change_times
+                .then(|| {
+                    clone_preserved_for_link(
+                        object.dir,
+                        object.policy,
+                        local_source,
+                        object.fresh_object_integrity,
+                    )
+                })
+                .flatten()
+            {
                 Some(preserved)
                     if write_clone_preserved_link_snapshot_unpublished(
                         tmp_dir,
@@ -4809,6 +4888,7 @@ fn populate_into(
                         &object_integrity,
                         &preserved,
                         clone_started_nanos,
+                        object.records_clone_guard,
                     )? =>
                 {
                     None
@@ -4857,14 +4937,18 @@ fn populate_into(
     Ok(PopulateIntoResult { sidecar, timings })
 }
 
-/// Reuse a link whose snapshot holds the clone-preserved digests of the
-/// object it was cloned from: the clone is unchanged while its entries still
-/// match them and every entry, the package directory included, keeps a
-/// change time from the clone's window. A tree staged before the clone and
+/// Check a link whose snapshot holds the clone-preserved digests of the
+/// object it was cloned from by walking it, when the guard read right after
+/// the clone doesn't settle it: the root no longer matches that guard, or
+/// the install doesn't trust clone guards at all (see
+/// [`distrust_clone_guards`]). The clone is unchanged while its entries still
+/// match the digests and every entry, the package directory included, keeps
+/// a change time from the clone's window. A tree staged before the clone and
 /// moved in later carries earlier change times; an edit afterwards, later
-/// ones. Once the package's shallow guard is past the racily clean window,
-/// the snapshot is rewritten from this walk as a strict one, so later checks
-/// can rely on that guard.
+/// ones. A changed package root or a clock set back since the clone rules
+/// the clone out before any walk. Once the package's shallow guard is past
+/// the racily clean window, an unchanged clone's snapshot is rewritten from
+/// this walk as a strict one, so later checks can rely on that guard.
 #[allow(clippy::too_many_arguments)]
 fn clone_preserved_link_reuse(
     dir: &Path,
@@ -4872,31 +4956,65 @@ fn clone_preserved_link_reuse(
     snapshot: &super::integrity::TreeSnapshot,
     trust_restored: bool,
     allow_snapshot_writes: bool,
+    clone_trust: CloneTrust,
     observed_guard: Option<super::integrity::ShallowPackageGuard>,
     sidecar_mtime: Option<std::time::SystemTime>,
 ) -> Result<Option<LinkEntryReuseHit>, LpmError> {
-    // The strict digest only matters for a rewrite, and the whole-second one
-    // only for a restored store, so the usual check hashes one digest.
-    let heal_guard = observed_guard.filter(|guard| guard.is_non_racy());
-    let check = compute_tree_clone_check(package_dir, heal_guard.is_some(), trust_restored)?;
     let in_clone_window = |change_time: i128| {
         matches!(
             (snapshot.cloned_after_nanos, snapshot.snapshot_captured_at_nanos),
             (Some(cloned_after), Some(cloned_at))
-                if cloned_after <= change_time && change_time <= cloned_at
+                if cloned_after <= change_time && change_time < cloned_at
         )
     };
-    let unchanged_since_clone = check.clone == snapshot.metadata_integrity
-        // A clock set back since the clone would let later edits look older.
+    let observed_at = observed_guard
+        .and_then(|guard| guard.captured_at_nanos)
+        .unwrap_or_else(super::integrity::now_nanos);
+    // On a volume with coarser change times, a change in the clone's last
+    // tick could keep every time inside the window.
+    let root_from_clone = clone_trust.volume
         && snapshot
             .snapshot_captured_at_nanos
-            .is_some_and(|cloned_at| cloned_at <= super::integrity::now_nanos())
+            .is_some_and(|cloned_at| cloned_at <= observed_at)
+        && package_dir_change_time(package_dir, observed_guard).is_some_and(in_clone_window)
+        && observed_guard
+            .and_then(|guard| guard.package_json_ctime_nanos)
+            .is_none_or(in_clone_window);
+    if !root_from_clone && !trust_restored {
+        return Ok(None);
+    }
+    // The strict digest only matters for a rewrite, and the whole-second one
+    // only for a restored store, so the usual check hashes one digest.
+    let heal_guard = observed_guard.filter(|guard| root_from_clone && guard.is_non_racy());
+    let check = compute_tree_clone_check(package_dir, heal_guard.is_some(), trust_restored)?;
+    let unchanged_since_clone = root_from_clone
+        && check.clone == snapshot.metadata_integrity
         && (check.min_change_time_nanos > check.max_change_time_nanos
             || (in_clone_window(check.min_change_time_nanos)
-                && in_clone_window(check.max_change_time_nanos)))
-        && package_dir_change_time(package_dir, observed_guard).is_some_and(in_clone_window);
+                && in_clone_window(check.max_change_time_nanos)));
     if unchanged_since_clone {
         let (Some(strict), Some(guard)) = (check.strict, heal_guard) else {
+            // A process that doesn't trust clone guards leaves none behind
+            // that another could trust: its project's own scripts may edit
+            // the clone after this walk. A link whose guard can't be dropped
+            // is replaced instead.
+            if !clone_trust.guard && snapshot.shallow_guard().is_some() {
+                if !allow_snapshot_writes {
+                    return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
+                        sidecar_mtime,
+                        Some(DeferredLinkSnapshotHeal::DropGuard {
+                            snapshot: Box::new(snapshot.clone()),
+                        }),
+                    )));
+                }
+                if let Err(error) = drop_link_snapshot_guard(dir, snapshot) {
+                    tracing::debug!(
+                        target = %dir.display(),
+                        "virtual store: replacing a clone whose guard can't be dropped: {error}"
+                    );
+                    return Ok(None);
+                }
+            }
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         };
         // Only a store restored under `LPM_TRUST_RESTORED_STORE` reads a
@@ -5163,6 +5281,11 @@ enum DeferredLinkSnapshotHeal {
         content_integrity: String,
         actual: TreeIntegrities,
     },
+    /// Drop the guard of a clone snapshot this process can't trust, so no
+    /// later install takes it without walking the clone.
+    DropGuard {
+        snapshot: Box<super::integrity::TreeSnapshot>,
+    },
 }
 
 fn is_readonly_owned_real_dir(path: &Path, error: &std::io::Error) -> bool {
@@ -5217,6 +5340,12 @@ fn apply_deferred_link_snapshot_heal(
             expected_no_ctime,
             observed_guard,
         } => {
+            // A write into the package that began after the unlocked walk
+            // removed the snapshot that walk read, so the walk no longer
+            // vouches for the tree: check again under the lock instead.
+            if read_tree_snapshot(dir).as_ref() != Some(snapshot.as_ref()) {
+                return Ok(None);
+            }
             if read_shallow_package_guard(package_dir)
                 .is_some_and(|current| current.matches_non_racy(observed_guard))
             {
@@ -5238,6 +5367,13 @@ fn apply_deferred_link_snapshot_heal(
                     expected_metadata,
                     expected_no_ctime.as_deref(),
                 );
+            }
+        }
+        DeferredLinkSnapshotHeal::DropGuard { snapshot } => {
+            if read_tree_snapshot(dir).as_ref() != Some(snapshot.as_ref())
+                || drop_link_snapshot_guard(dir, snapshot).is_err()
+            {
+                return Ok(None);
             }
         }
         DeferredLinkSnapshotHeal::FullSnapshot { integrities } => {
@@ -5302,6 +5438,7 @@ fn link_entry_is_reusable(
     tree_digest: Option<&str>,
     policy: ObjectIntegrityPolicy,
     allow_snapshot_writes: bool,
+    clone_trust: CloneTrust,
 ) -> Result<Option<LinkEntryReuseHit>, LpmError> {
     harden_tier_of(dir, "links")?;
     let Some((sidecar, sidecar_mtime)) = LinkMeta::read_from_with_mtime_if_present(dir)? else {
@@ -5356,15 +5493,17 @@ fn link_entry_is_reusable(
         } else {
             None
         };
-        // A clone-preserved snapshot's guard only saw the package's root, so
-        // its first reuse always checks the clone's whole tree.
-        if snapshot.metadata_basis == MetadataBasis::Strict
-            && let (Some(recorded_guard), Some(current_guard)) = (
-                wants_guard.then(|| snapshot.shallow_guard()).flatten(),
-                observed_guard,
-            )
-            && current_guard.matches_non_racy(&recorded_guard)
-        {
+        if let (Some(recorded_guard), Some(current_guard)) = (
+            wants_guard.then(|| snapshot.shallow_guard()).flatten(),
+            observed_guard,
+        ) && match snapshot.metadata_basis {
+            MetadataBasis::Strict => current_guard.matches_non_racy(&recorded_guard),
+            MetadataBasis::ClonePreserved => {
+                clone_trust.guard
+                    && current_guard
+                        .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos)
+            }
+        } {
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
         if snapshot.metadata_basis == MetadataBasis::ClonePreserved {
@@ -5375,6 +5514,7 @@ fn link_entry_is_reusable(
                     snapshot,
                     trust_restored,
                     allow_snapshot_writes,
+                    clone_trust,
                     observed_guard,
                     sidecar_mtime,
                 )?
@@ -6060,6 +6200,46 @@ impl Store {
             linux_statfs_type(self.paths.root()) == Some(BTRFS_SUPER_MAGIC)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Whether link reuse may take a clone-preserved snapshot's guard at once:
+    /// the volume records trustworthy clone change times and the process
+    /// hasn't called [`distrust_clone_guards`].
+    fn trusts_clone_guards(&self) -> bool {
+        self.clone_trust().guard
+    }
+
+    fn clone_trust(&self) -> CloneTrust {
+        let volume = self.records_clone_change_times();
+        #[cfg(test)]
+        if self.distrusts_clone_guards {
+            return CloneTrust {
+                volume,
+                guard: false,
+            };
+        }
+        CloneTrust {
+            volume,
+            guard: volume && !clone_guards_distrusted(),
+        }
+    }
+
+    /// Whether a link cloned on this store's volume can record the clone's
+    /// change times in place of walking it: APFS stamps every change at
+    /// nanosecond resolution from a clock nobody can set back per file.
+    /// Other volumes that clone, such as a network share cloning on the
+    /// server, may keep coarser times, so their links get strict snapshots.
+    fn records_clone_change_times(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            *self
+                .volume_is_apfs
+                .get_or_init(|| macos_volume_is_apfs(&self.paths.links_root()))
+        }
+        #[cfg(not(target_os = "macos"))]
         {
             false
         }

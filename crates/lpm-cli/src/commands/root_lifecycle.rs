@@ -173,11 +173,22 @@ impl RootProjectLifecycle {
         self.dev_preinstall.is_some() || !self.after_install.is_empty()
     }
 
-    pub fn run_dev_preinstall(
+    /// Run before an install that will run this project's own scripts: tell
+    /// the store not to take clone guards at once, since those scripts run
+    /// outside the sandbox and may edit dependency packages in place, then
+    /// run `pnpm:devPreinstall`.
+    pub fn run_before_install(
         &self,
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
+        if self.has_scripts() {
+            lpm_store::v2::distrust_clone_guards();
+        }
+        self.run_dev_preinstall(project_dir, json_output)
+    }
+
+    fn run_dev_preinstall(&self, project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
         match &self.dev_preinstall {
             Some(script) => self.run_script(project_dir, script, json_output),
             None => Ok(()),

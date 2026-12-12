@@ -2003,6 +2003,12 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         json_output,
     )?;
+    workspace::distrust_clone_guards_if_links_may_be_edited(
+        [project_dir, policy_project_dir],
+        workspace.as_deref(),
+        no_sandbox,
+        &global_config,
+    );
     let _member_copy_registration =
         workspace::MemberCopyRegistration::register(project_dir, &member_copy_folders);
     let member_copies =

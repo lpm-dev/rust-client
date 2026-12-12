@@ -194,16 +194,53 @@ impl ShallowPackageGuard {
     /// `recorded` AND `recorded` was captured safely after both mtimes (outside
     /// the racily-clean window).
     pub(crate) fn matches_non_racy(&self, recorded: &ShallowPackageGuard) -> bool {
-        if self.package_dir_mtime_nanos != recorded.package_dir_mtime_nanos
-            || self.package_dir_ctime_nanos != recorded.package_dir_ctime_nanos
-            || self.package_json_size != recorded.package_json_size
-            || self.package_json_mtime_nanos != recorded.package_json_mtime_nanos
-            || self.package_json_ctime_nanos != recorded.package_json_ctime_nanos
-            || self.package_dir_entry_count != recorded.package_dir_entry_count
-        {
+        self.observes_the_same_package_root(recorded) && recorded.is_non_racy()
+    }
+
+    /// Returns true iff `self` (the current filesystem observation) matches
+    /// `recorded`, read right after a clone that started at
+    /// `cloned_after_nanos`, and both of `recorded`'s change times come from
+    /// that clone: no earlier than its start and strictly before the
+    /// capture. On APFS every later change to the package root moves a change
+    /// time, which no caller can set, past the capture, so the clone needs no
+    /// racily clean wait.
+    pub(crate) fn matches_clone_capture(
+        &self,
+        recorded: &ShallowPackageGuard,
+        cloned_after_nanos: Option<i128>,
+    ) -> bool {
+        let (
+            Some(cloned_after),
+            Some(captured_at),
+            Some(observed_at),
+            Some(dir_ctime),
+            Some(json_ctime),
+        ) = (
+            cloned_after_nanos,
+            recorded.captured_at_nanos,
+            self.captured_at_nanos,
+            recorded.package_dir_ctime_nanos,
+            recorded.package_json_ctime_nanos,
+        )
+        else {
             return false;
-        }
-        recorded.is_non_racy()
+        };
+        let made_by_the_clone =
+            |change_time: i128| cloned_after <= change_time && change_time < captured_at;
+        self.observes_the_same_package_root(recorded)
+            && made_by_the_clone(dir_ctime)
+            && made_by_the_clone(json_ctime)
+            // A clock set back since the capture would let later edits look older.
+            && captured_at <= observed_at
+    }
+
+    fn observes_the_same_package_root(&self, other: &ShallowPackageGuard) -> bool {
+        self.package_dir_mtime_nanos == other.package_dir_mtime_nanos
+            && self.package_dir_ctime_nanos == other.package_dir_ctime_nanos
+            && self.package_json_size == other.package_json_size
+            && self.package_json_mtime_nanos == other.package_json_mtime_nanos
+            && self.package_json_ctime_nanos == other.package_json_ctime_nanos
+            && self.package_dir_entry_count == other.package_dir_entry_count
     }
 }
 
@@ -254,7 +291,9 @@ pub(crate) enum MetadataBasis {
     /// clone gave every entry a change time between `cloned_after_nanos`
     /// and `snapshot_captured_at_nanos`, so the clone is unchanged while its
     /// entries, its package directory included, still match the digests and
-    /// keep change times inside that window.
+    /// keep change times inside that window. Like a strict snapshot's guard,
+    /// the shallow guard read right after the clone stands for the whole
+    /// tree while the package root still matches it.
     ClonePreserved,
 }
 
@@ -329,7 +368,7 @@ impl TreeSnapshot {
                     self.metadata_integrity_no_ctime.is_some()
                         && matches!(
                             (self.cloned_after_nanos, self.snapshot_captured_at_nanos),
-                            (Some(cloned_after), Some(cloned_at)) if cloned_after <= cloned_at
+                            (Some(cloned_after), Some(cloned_at)) if cloned_after < cloned_at
                         )
                 }
             }
@@ -1639,6 +1678,7 @@ fn write_tree_snapshot_fields(
         metadata_integrity,
         metadata_integrity_no_ctime,
         shallow_guard,
+        shallow_guard.and_then(|guard| guard.captured_at_nanos),
         unpublished,
         MetadataBasis::Strict,
         None,
@@ -1648,22 +1688,27 @@ fn write_tree_snapshot_fields(
 /// Write the snapshot of a link cloned from an object whose
 /// [`ClonePreservedDigests`] are known, in place of walking the clone that
 /// started at `cloned_after_nanos`. `false` when the package has no shallow
-/// guard to take the end of the clone from; walk the clone then.
+/// guard to take the end of the clone from; walk the clone then. Without
+/// `record_guard`, the snapshot keeps only the clone's window, so every
+/// reuse walks the clone until one finds it unchanged and heals it to a
+/// strict snapshot: an install whose project runs install scripts of its own
+/// may edit the clone before it ends.
 pub(crate) fn write_clone_preserved_link_snapshot_unpublished(
     dir: &Path,
     package_dir: &Path,
     content_integrity: &str,
     preserved: &ClonePreservedDigests,
     cloned_after_nanos: i128,
+    record_guard: bool,
 ) -> Result<bool, LpmError> {
     let Some(shallow_guard) = read_shallow_package_guard(package_dir) else {
         return Ok(false);
     };
-    // Reuse checks every change time against [cloned_after, captured_at]; a
+    // Reuse checks every change time against [cloned_after, captured_at); a
     // clock that stepped back between the two leaves no window to check.
     if shallow_guard
         .captured_at_nanos
-        .is_none_or(|captured_at| captured_at < cloned_after_nanos)
+        .is_none_or(|captured_at| captured_at <= cloned_after_nanos)
     {
         return Ok(false);
     }
@@ -1674,7 +1719,8 @@ pub(crate) fn write_clone_preserved_link_snapshot_unpublished(
         None,
         &preserved.clone,
         Some(&preserved.restored),
-        Some(shallow_guard),
+        record_guard.then_some(shallow_guard),
+        shallow_guard.captured_at_nanos,
         true,
         MetadataBasis::ClonePreserved,
         Some(cloned_after_nanos),
@@ -1691,6 +1737,7 @@ fn write_tree_snapshot_with_basis(
     metadata_integrity: &str,
     metadata_integrity_no_ctime: Option<&str>,
     shallow_guard: Option<ShallowPackageGuard>,
+    captured_at_nanos: Option<i128>,
     unpublished: bool,
     metadata_basis: MetadataBasis,
     cloned_after_nanos: Option<i128>,
@@ -1707,12 +1754,37 @@ fn write_tree_snapshot_with_basis(
         package_json_mtime_nanos: shallow_guard.map(|guard| guard.package_json_mtime_nanos),
         package_json_ctime_nanos: shallow_guard.and_then(|guard| guard.package_json_ctime_nanos),
         package_dir_entry_count: shallow_guard.and_then(|guard| guard.package_dir_entry_count),
-        snapshot_captured_at_nanos: shallow_guard.and_then(|guard| guard.captured_at_nanos),
+        snapshot_captured_at_nanos: captured_at_nanos,
         clone_preserved: None,
         cloned_after_nanos,
         metadata_basis,
     };
-    let bytes = serde_json::to_vec(&snapshot).map_err(|e| {
+    write_tree_snapshot_value(dir, &snapshot, unpublished)
+}
+
+/// Rewrite the link snapshot at `dir` without its shallow guard, keeping the
+/// capture time a clone-preserved snapshot's walk still needs, so no later
+/// reuse takes the guard without walking the tree.
+pub(crate) fn drop_link_snapshot_guard(
+    dir: &Path,
+    snapshot: &TreeSnapshot,
+) -> Result<(), LpmError> {
+    let mut unguarded = snapshot.clone();
+    unguarded.package_dir_mtime_nanos = None;
+    unguarded.package_dir_ctime_nanos = None;
+    unguarded.package_json_size = None;
+    unguarded.package_json_mtime_nanos = None;
+    unguarded.package_json_ctime_nanos = None;
+    unguarded.package_dir_entry_count = None;
+    write_tree_snapshot_value(dir, &unguarded, false)
+}
+
+fn write_tree_snapshot_value(
+    dir: &Path,
+    snapshot: &TreeSnapshot,
+    unpublished: bool,
+) -> Result<(), LpmError> {
+    let bytes = serde_json::to_vec(snapshot).map_err(|e| {
         LpmError::Store(format!(
             "failed to serialize virtual-store tree snapshot: {e}"
         ))
@@ -1744,6 +1816,35 @@ fn write_tree_snapshot_with_basis(
                 final_path.display()
             ))
         })
+    }
+}
+
+/// Remove the link snapshot at `dir`, so the next reuse checks the package's
+/// content against its object instead of trusting a guard or a metadata
+/// digest. Callers do this before writing into the package in place: a write
+/// that stops partway can leave the package root, sizes and modification
+/// times as they were. Returns whether there was a snapshot to remove.
+pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
+    let path = dir.join(TREE_SNAPSHOT_FILENAME);
+    // Windows refuses to delete a file another process, such as a virus
+    // scanner, briefly holds open.
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) if attempt < attempts => {
+                std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+            }
+            Err(error) => {
+                return Err(LpmError::Store(format!(
+                    "failed to remove virtual-store tree snapshot at {} before writing into its package: {error}",
+                    path.display()
+                )));
+            }
+        }
     }
 }
 

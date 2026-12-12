@@ -112,6 +112,75 @@ fn parse_envelope_labeled(stdout: &[u8], stderr: &[u8], label: &str) -> serde_js
 /// importer record that `--offline` replays against.
 #[tokio::test]
 async fn flow_install_patch_patch_commit_install_persists_patch() {
+    let (project, _mock) = install_with_a_committed_patch().await;
+
+    // Step 5: the installed package must expose the patched bytes through
+    // the shipped v2 root link.
+    let linked = project.path().join("node_modules/ms/lib/util.js");
+    assert!(
+        linked.exists(),
+        "post-install link must exist at {}",
+        linked.display()
+    );
+    let contents = std::fs::read_to_string(&linked).unwrap();
+    assert_eq!(
+        contents, "module.exports = 'PATCHED'\n",
+        "second install must re-apply the patch authored in step 2"
+    );
+}
+
+/// An install that writes a patch into a link entry first removes the
+/// entry's tree snapshot, so if the install stops partway through its
+/// writes, the next install compares the package's content and repairs it
+/// instead of trusting the unchanged package root.
+#[tokio::test]
+async fn an_install_interrupted_while_writing_a_patch_is_repaired_by_the_next_install() {
+    let (project, mock) = install_with_a_committed_patch().await;
+
+    let links_root = lpm_store::v2::Store::at(project.store_dir().join("v2"))
+        .paths()
+        .links_root();
+    let patched: Vec<PathBuf> = std::fs::read_dir(&links_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|link| {
+            std::fs::read_to_string(link.join("node_modules/ms/lib/util.js"))
+                .is_ok_and(|contents| contents.contains("PATCHED"))
+        })
+        .collect();
+    assert_eq!(patched.len(), 1, "{patched:?}");
+    assert!(!patched[0].join(".lpm-tree-snapshot.json").exists());
+    // What a write that stopped partway leaves below the package root.
+    let residue = patched[0].join("node_modules/ms/lib/.partial-write");
+    std::fs::write(&residue, b"partial").unwrap();
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_LINKER", "isolated")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("spawn lpm install");
+    assert!(
+        out.status.success(),
+        "reinstall failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        !residue.exists(),
+        "the interrupted write's residue survived"
+    );
+    assert_eq!(
+        project.read_file("node_modules/ms/lib/util.js"),
+        "module.exports = 'PATCHED'\n"
+    );
+}
+
+/// Install `ms@2.1.3`, author a patch with `lpm patch` and `lpm patch-commit`,
+/// and install again so the patch is recorded and applied.
+async fn install_with_a_committed_patch() -> (TempProject, MockRegistry) {
     let project = TempProject::empty(r#"{"name":"flow-patch-persists","version":"0.0.0"}"#);
 
     // Mount the package on a mock registry so the post-patch install can
@@ -123,8 +192,13 @@ async fn flow_install_patch_patch_commit_install_persists_patch() {
         "license": "MIT",
         "main": "index.js"
     });
-    let tarball =
-        make_tarball_from_pkg_json(pkg_json, &[("index.js", b"module.exports = 'orig'\n")]);
+    let tarball = make_tarball_from_pkg_json(
+        pkg_json,
+        &[
+            ("index.js", b"module.exports = 'orig'\n"),
+            ("lib/util.js", b"module.exports = 'util'\n"),
+        ],
+    );
     mock.with_package("ms", "2.1.3", &tarball).await;
     mock.with_batch_metadata(vec![serde_json::json!({
         "name": "ms",
@@ -185,8 +259,10 @@ async fn flow_install_patch_patch_commit_install_persists_patch() {
     let staging = PathBuf::from(env1["staging_dir"].as_str().unwrap());
 
     // Step 2: edit a file in the staging dir.
-    let staging_index = staging.join("node_modules/ms/index.js");
-    std::fs::write(&staging_index, "module.exports = 'PATCHED'\n").unwrap();
+    // A file below the package root, so writing it leaves the root as the
+    // clone left it.
+    let staging_util = staging.join("node_modules/ms/lib/util.js");
+    std::fs::write(&staging_util, "module.exports = 'PATCHED'\n").unwrap();
 
     // Step 3: commit. Writes `patches/ms@2.1.3.patch` + updates
     // `package.json > lpm > patchedDependencies` + cleans up staging.
@@ -228,19 +304,7 @@ async fn flow_install_patch_patch_commit_install_persists_patch() {
         String::from_utf8_lossy(&out3.stderr)
     );
 
-    // Step 5: the installed package must expose the patched bytes through
-    // the shipped v2 root link.
-    let linked = project.path().join("node_modules/ms/index.js");
-    assert!(
-        linked.exists(),
-        "post-install link must exist at {}",
-        linked.display()
-    );
-    let contents = std::fs::read_to_string(&linked).unwrap();
-    assert_eq!(
-        contents, "module.exports = 'PATCHED'\n",
-        "second install must re-apply the patch authored in step 2"
-    );
+    (project, mock)
 }
 
 // ─── migrate → install → audit ─────────────────────────────────────────

@@ -74,8 +74,8 @@ pub use store::{
     ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, LinkEntry, LinkEntryRequest,
     LinkEntryTimings, LinkedDirectoryEntryRequest, LocalSourcePopulation, ObjectIntegrityPolicy,
     ReusableObject, ReusableObjectCheckTimings, ReusableObjectValidationBatch, Store, StoreV2Paths,
-    VerifiedObjectIntegrity, compat_island_key, trust_restored_store_enabled,
-    trust_restored_store_from_env,
+    VerifiedObjectIntegrity, clone_guards_distrusted, compat_island_key, distrust_clone_guards,
+    trust_restored_store_enabled, trust_restored_store_from_env,
 };
 #[cfg(any(debug_assertions, test))]
 pub use store::{TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test};

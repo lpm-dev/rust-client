@@ -541,7 +541,7 @@ async fn migrate_and_install(
                 .await
             } else {
                 super::root_lifecycle::RootProjectLifecycle::load(cwd)?
-                    .run_dev_preinstall(cwd, json)?;
+                    .run_before_install(cwd, json)?;
 
                 super::install::run_with_options_with_lpm_root(
                     client,

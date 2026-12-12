@@ -60,6 +60,63 @@ pub(super) struct WorkspaceInstallContext {
     pub(super) catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
 }
 
+/// Stops the store trusting clone guards for the rest of this process before
+/// an install links, when something the process may run could edit linked
+/// packages in place: a dependency build without write containment, or the
+/// install scripts of any project in the workspace. A later pass of the same
+/// command, such as graph-linked members or a filtered install's next target,
+/// may run those after this install links.
+pub(super) fn distrust_clone_guards_if_links_may_be_edited(
+    build_policy_dirs: [&Path; 2],
+    workspace: Option<&lpm_workspace::Workspace>,
+    no_sandbox: bool,
+    global_config: &crate::commands::config::GlobalConfig,
+) {
+    if lpm_store::v2::clone_guards_distrusted() {
+        return;
+    }
+    if crate::sandbox_config::dependency_builds_may_run_unsandboxed(
+        build_policy_dirs,
+        no_sandbox,
+        global_config,
+    ) || workspace.is_some_and(workspace_projects_may_edit_links)
+    {
+        lpm_store::v2::distrust_clone_guards();
+    }
+}
+
+/// Whether a project of `workspace` declares install scripts or turns the
+/// sandbox off in its `lpm.toml`. A workspace found clean is remembered for
+/// the rest of the process, so a command installing many of its projects
+/// scans them once.
+fn workspace_projects_may_edit_links(workspace: &lpm_workspace::Workspace) -> bool {
+    static CLEAN_WORKSPACE_ROOTS: std::sync::Mutex<Vec<PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut clean_roots = CLEAN_WORKSPACE_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if clean_roots.contains(&workspace.root) {
+        return false;
+    }
+    let projects = || {
+        std::iter::once((workspace.root.as_path(), &workspace.root_package)).chain(
+            workspace
+                .members
+                .iter()
+                .map(|member| (member.path.as_path(), &member.package)),
+        )
+    };
+    let may_edit = projects().any(|(dir, package)| {
+        crate::commands::root_lifecycle::RootProjectLifecycle::from_package(dir, package)
+            .has_scripts()
+    }) || projects()
+        .any(|(dir, _)| crate::sandbox_config::project_sandbox_may_be_off(dir));
+    if !may_edit {
+        clean_roots.push(workspace.root.clone());
+    }
+    may_edit
+}
+
 pub(super) fn prepare_workspace_install_context(
     project_dir: &Path,
     pkg: &lpm_workspace::PackageJson,

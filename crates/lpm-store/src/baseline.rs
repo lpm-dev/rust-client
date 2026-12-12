@@ -108,6 +108,13 @@ fn keep_tiers_private(store: &crate::v2::Store) -> std::io::Result<()> {
 }
 
 impl V2BaselineIndex {
+    /// The package directories of the link entries this index holds.
+    pub fn package_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.graph_digest_by_package_dir
+            .keys()
+            .map(PathBuf::as_path)
+    }
+
     /// Project indexes this process has built with [`Self::for_project`].
     pub fn project_index_builds() -> u64 {
         PROJECT_INDEX_BUILDS.load(Ordering::Relaxed)
@@ -986,48 +993,210 @@ pub fn find_v2_baseline_for_package_dir(
     lpm_root: &lpm_common::LpmRoot,
 ) -> Option<InstalledPackageBaseline> {
     for store_version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
-        let store_v2 = crate::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
-        if let Err(error) = keep_tiers_private(&store_v2) {
+        let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
+        if let Err(error) = keep_tiers_private(&store) {
             tracing::warn!(
                 "not reading installed package baseline from {}: {error}",
-                store_v2.paths().links_root().display()
+                store.paths().links_root().display()
             );
             continue;
         }
-        let links_root = store_v2.paths().links_root();
-        let Some(link_dir) = link_dir_from_target(package_dir, &links_root) else {
+        let Some(entry) = link_entry_for_package_dir(&store, package_dir) else {
             continue;
         };
-        let Ok(meta) = crate::v2::LinkMeta::read_from(&link_dir) else {
-            continue;
-        };
-        let expected_package_dir = link_dir.join("node_modules").join(&meta.name);
-        if !is_real_directory(&expected_package_dir) {
-            continue;
-        }
-        let path_matches = expected_package_dir == package_dir
-            || expected_package_dir
-                .canonicalize()
-                .ok()
-                .zip(package_dir.canonicalize().ok())
-                .is_some_and(|(left, right)| left == right);
-        if !path_matches {
-            continue;
-        }
-        let Ok(pristine_dir) = store_v2.paths().object_dir(&meta.source_sri) else {
+        let Ok(pristine_dir) = store.paths().object_dir(&entry.meta.source_sri) else {
             continue;
         };
         if !is_real_directory(&pristine_dir) {
             continue;
         }
         return Some(InstalledPackageBaseline {
-            package_dir: expected_package_dir,
+            package_dir: entry.package_dir,
             pristine_dir,
-            integrity: meta.source_sri,
+            integrity: entry.meta.source_sri,
             layout: PackageBaselineLayout::V2,
         });
     }
     None
+}
+
+/// The build-entry locks of virtual-store link entries that lpm is writing
+/// into in place. Dropping it releases them.
+#[must_use = "the link entries are only protected while this is held"]
+pub struct V2LinkWrites {
+    _locks: Vec<lpm_common::SingleFileExclusiveLockHandle>,
+}
+
+#[cfg(test)]
+impl V2LinkWrites {
+    fn lock_count(&self) -> usize {
+        self._locks.len()
+    }
+}
+
+/// Prepare to write into these package directories in place. For each one
+/// that is a virtual-store link entry's package, take the entry's build lock,
+/// so no install checks or heals it meanwhile, and remove its tree snapshot,
+/// so the next install compares the package's content with its object rather
+/// than trusting an unchanged package root: a write that stops partway is
+/// then repaired, not kept. Hold the result until the last write is done.
+/// Locks are taken in graph-key order, so two processes preparing
+/// overlapping sets can't deadlock.
+pub fn begin_v2_link_writes<'a>(
+    package_dirs: impl IntoIterator<Item = &'a Path>,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Result<V2LinkWrites, lpm_common::LpmError> {
+    let mut entries = Vec::new();
+    for package_dir in package_dirs {
+        if let Some(entry) = link_entry_for_write(package_dir, lpm_root)? {
+            entries.push(entry);
+        }
+    }
+    // The lock file's identity, which no spelling of the package path
+    // changes: two paths to one entry take its lock once, and every process
+    // takes overlapping locks in the same order.
+    entries.sort_by(|left, right| left.lock_identity().cmp(&right.lock_identity()));
+    entries.dedup_by(|left, right| left.lock_identity() == right.lock_identity());
+    let mut locks = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        locks.push(
+            entry
+                .store
+                .acquire_build_entry_lock(&entry.meta.graph_key_digest_hex)?,
+        );
+        // Another process may have removed the entry before the lock. One it
+        // replaced in place has the same path and key, and the snapshot
+        // removal below applies to the replacement just the same.
+        if link_entry_for_package_dir(&entry.store, &entry.package_dir).is_none() {
+            return Err(lpm_common::LpmError::Store(format!(
+                "the link entry for {} was removed while preparing to write into it; install again",
+                entry.package_dir.display()
+            )));
+        }
+        crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+    }
+    Ok(V2LinkWrites { _locks: locks })
+}
+
+/// Drop the shallow guard of the virtual-store link entry holding
+/// `package_dir`, under the entry's build lock, so the next install walks
+/// the package instead of trusting its unchanged root. For scripts about to
+/// run without write containment, which can edit any package the project
+/// links. Best effort, and a no-op for anything that isn't a link entry's
+/// package with a guarded snapshot.
+pub fn drop_v2_link_guard(package_dir: &Path, lpm_root: &lpm_common::LpmRoot) {
+    let Ok(Some(entry)) = link_entry_for_write(package_dir, lpm_root) else {
+        return;
+    };
+    let Ok(_lock) = entry
+        .store
+        .acquire_build_entry_lock(&entry.meta.graph_key_digest_hex)
+    else {
+        return;
+    };
+    if let Some(snapshot) = crate::v2::integrity::read_tree_snapshot(&entry.link_dir)
+        && snapshot.shallow_guard().is_some()
+        && let Err(error) =
+            crate::v2::integrity::drop_link_snapshot_guard(&entry.link_dir, &snapshot)
+    {
+        tracing::debug!(
+            target = %entry.link_dir.display(),
+            "virtual store: failed to drop a link guard before an unsandboxed build: {error}"
+        );
+    }
+}
+
+/// [`begin_v2_link_writes`] for one package whose link entry's build lock the
+/// caller already holds.
+pub fn forget_v2_link_snapshot(
+    package_dir: &Path,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Result<(), lpm_common::LpmError> {
+    if let Some(entry) = link_entry_for_write(package_dir, lpm_root)? {
+        crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+    }
+    Ok(())
+}
+
+struct LinkEntryForPackage {
+    link_dir: PathBuf,
+    meta: crate::v2::LinkMeta,
+    package_dir: PathBuf,
+}
+
+struct LinkEntryForWrite {
+    store: crate::v2::Store,
+    link_dir: PathBuf,
+    meta: crate::v2::LinkMeta,
+    package_dir: PathBuf,
+}
+
+impl LinkEntryForWrite {
+    fn lock_identity(&self) -> (&Path, &str) {
+        (self.store.paths().root(), &self.meta.graph_key_digest_hex)
+    }
+}
+
+/// The link entry of whichever virtual store holds `package_dir`, once that
+/// store's links tier is known to be private. Unlike a baseline lookup, a
+/// tier that can't be made private, or a path under a links tier that names
+/// no complete link entry, is an error here: skipping it would leave the
+/// entry trusted while lpm writes into it.
+fn link_entry_for_write(
+    package_dir: &Path,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Result<Option<LinkEntryForWrite>, lpm_common::LpmError> {
+    for store_version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
+        let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
+        let links_root = store.paths().links_root();
+        if link_dir_from_target(package_dir, &links_root).is_none() {
+            continue;
+        }
+        crate::v2::fs_util::harden_store_tier_once(&links_root).map_err(|error| {
+            lpm_common::LpmError::Store(format!(
+                "failed to keep {} private before writing into {}: {error}",
+                links_root.display(),
+                package_dir.display()
+            ))
+        })?;
+        let Some(entry) = link_entry_for_package_dir(&store, package_dir) else {
+            return Err(lpm_common::LpmError::Store(format!(
+                "{} is under the virtual store but names no complete link entry; install again",
+                package_dir.display()
+            )));
+        };
+        return Ok(Some(LinkEntryForWrite {
+            store,
+            link_dir: entry.link_dir,
+            meta: entry.meta,
+            package_dir: entry.package_dir,
+        }));
+    }
+    Ok(None)
+}
+
+fn link_entry_for_package_dir(
+    store: &crate::v2::Store,
+    package_dir: &Path,
+) -> Option<LinkEntryForPackage> {
+    let links_root = store.paths().links_root();
+    let link_dir = link_dir_from_target(package_dir, &links_root)?;
+    let meta = crate::v2::LinkMeta::read_from(&link_dir).ok()?;
+    let expected_package_dir = link_dir.join("node_modules").join(&meta.name);
+    if !is_real_directory(&expected_package_dir) {
+        return None;
+    }
+    let path_matches = expected_package_dir == package_dir
+        || expected_package_dir
+            .canonicalize()
+            .ok()
+            .zip(package_dir.canonicalize().ok())
+            .is_some_and(|(left, right)| left == right);
+    path_matches.then_some(LinkEntryForPackage {
+        link_dir,
+        meta,
+        package_dir: expected_package_dir,
+    })
 }
 
 fn is_real_directory(path: &Path) -> bool {
@@ -1087,6 +1256,89 @@ mod tests {
         );
         crate::v2::GraphKey::derive(&inputs)
     }
+    fn populated_lodash_link(dir: &Path) -> (lpm_common::LpmRoot, PathBuf, PathBuf) {
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir);
+        let store = V2Store::from_lpm_root(&lpm_root);
+        let sri = synthetic_sri(b"baseline_writes/lodash");
+        write_object(
+            &store,
+            &sri,
+            &[(
+                "package.json",
+                b"{\"name\":\"lodash\",\"version\":\"4.17.21\"}",
+            )],
+        );
+        let entry = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: std::sync::Arc::new(sample_key("lodash", "4.17.21")),
+                source_sri: sri.clone(),
+                object_dir: store.paths().object_dir(&sri).unwrap(),
+                deps: vec![],
+                platform: std::sync::Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        let package_dir = entry.link_dir.join("node_modules").join("lodash");
+        (lpm_root, entry.link_dir, package_dir)
+    }
+
+    #[test]
+    fn preparing_writes_removes_the_link_entrys_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lpm_root, link_dir, package_dir) = populated_lodash_link(dir.path());
+        assert!(link_dir.join(".lpm-tree-snapshot.json").is_file());
+
+        let writes = begin_v2_link_writes([package_dir.as_path()], &lpm_root).unwrap();
+
+        assert_eq!(writes.lock_count(), 1);
+        assert!(!link_dir.join(".lpm-tree-snapshot.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparing_writes_through_two_spellings_of_one_package_locks_its_entry_once() {
+        // The store's configured root is a link, so its own paths spell the
+        // entry differently from the canonical path.
+        let real = tempfile::tempdir().unwrap();
+        let alias = tempfile::tempdir().unwrap();
+        let root = alias.path().join("lpm");
+        std::os::unix::fs::symlink(real.path(), &root).unwrap();
+        let (lpm_root, _link_dir, package_dir) = populated_lodash_link(&root);
+        let canonical_package_dir = package_dir.canonicalize().unwrap();
+        assert_ne!(package_dir, canonical_package_dir);
+
+        let writes = begin_v2_link_writes(
+            [package_dir.as_path(), canonical_package_dir.as_path()],
+            &lpm_root,
+        )
+        .unwrap();
+
+        assert_eq!(writes.lock_count(), 1);
+    }
+
+    #[test]
+    fn preparing_writes_into_a_links_path_that_names_no_entry_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lpm_root, link_dir, _) = populated_lodash_link(dir.path());
+        let stray = link_dir
+            .parent()
+            .unwrap()
+            .join("stray@1.0.0+0000")
+            .join("node_modules")
+            .join("stray");
+        std::fs::create_dir_all(&stray).unwrap();
+
+        let Err(error) = begin_v2_link_writes([stray.as_path()], &lpm_root) else {
+            panic!("writes into a stray path must not be prepared");
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("is under the virtual store but names no complete link entry"),
+            "{error}"
+        );
+    }
+
     /// Construction against an empty `~/.lpm/` directory yields an
     /// empty index. Lookup against any coords returns `None` so the
     /// index-aware helper falls through to v1 cleanly. This is the
