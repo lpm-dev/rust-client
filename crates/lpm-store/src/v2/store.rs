@@ -48,7 +48,8 @@ use super::integrity::{
     current_tree_content_matches_snapshot, finish_object_rename_after_collision, harden_tier_of,
     has_local_source_sentinel, is_complete_object_dir, object_dir_is_reusable_or_remove,
     object_integrity_for_link, object_integrity_or_remove, object_integrity_or_remove_with_timings,
-    object_integrity_policy_from_env, read_object_integrity, read_shallow_package_guard,
+    object_integrity_policy_from_env, read_object_integrity, read_object_source_sri,
+    read_object_tree_snapshot, read_shallow_package_guard,
     read_shallow_package_guard_with_pkg_json_meta, read_tree_snapshot,
     refresh_link_snapshot_shallow_guard_best_effort,
     refresh_link_snapshot_shallow_guard_with_guard_best_effort, remove_unusable_object_dir,
@@ -64,6 +65,10 @@ use super::local_source::{
     populate_local_source_object_into, replace_local_source_object,
     stored_local_source_fingerprint, stored_local_source_fingerprint_matches,
     write_local_source_fingerprint,
+};
+use super::object_record::{
+    ObjectRecord, object_record_path, settle_object_record_after_publish,
+    strip_object_metadata_names, write_object_record_before_publish,
 };
 use super::tree_hash::{
     ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema, TreeIntegrities,
@@ -1194,7 +1199,7 @@ impl Store {
             }
             SourceReuseStatus::MissingOrInvalid => {}
         }
-        let snapshot_tree = read_tree_snapshot(object_dir)
+        let snapshot_tree = read_object_tree_snapshot(object_dir)
             .map(|snapshot| current_tree_content_matches_snapshot(object_dir, &snapshot))
             .transpose()?
             .flatten();
@@ -1227,8 +1232,9 @@ impl Store {
         if !is_complete_object_dir(&source_dir) || has_local_source_sentinel(&source_dir) {
             return Ok(false);
         }
-        let stored_sri = match std::fs::read_to_string(source_dir.join(".integrity")) {
-            Ok(stored_sri) => stored_sri,
+        let stored_sri = match read_object_source_sri(&source_dir) {
+            Ok(Some(stored_sri)) => stored_sri,
+            Ok(None) => return Ok(false),
             Err(error) => {
                 tracing::debug!(
                     target = %source_dir.display(),
@@ -1237,7 +1243,7 @@ impl Store {
                 return Ok(false);
             }
         };
-        if stored_sri.trim() != source_sri {
+        if stored_sri != source_sri {
             return Ok(false);
         }
         let expected = match read_object_integrity(&source_dir) {
@@ -1253,7 +1259,7 @@ impl Store {
         let valid = if matches!(policy, ObjectIntegrityPolicy::Source) {
             expected == source_object_integrity(source_sri)
         } else {
-            match read_tree_snapshot(&source_dir)
+            match read_object_tree_snapshot(&source_dir)
                 .map(|snapshot| current_tree_content_matches_snapshot(&source_dir, &snapshot))
                 .transpose()
             {
@@ -2200,7 +2206,7 @@ impl Store {
                 ),
             }
         };
-        let extracted = match extract_result {
+        let mut extracted = match extract_result {
             Ok(tree) => tree,
             Err(extract_err) => {
                 // Only drain bounded local files to distinguish tampered archives from
@@ -2252,6 +2258,7 @@ impl Store {
             }
             TarballInput::Bytes(_) | TarballInput::File(_) => None,
         };
+        strip_object_metadata_names(tmp_dir, &mut extracted)?;
         timings.extract_ms = extract_start.elapsed().as_millis();
 
         // Ingest deduplicated extracted files into the v3 CAS after streamed
@@ -2371,12 +2378,33 @@ impl Store {
         let finalize_start = std::time::Instant::now();
         tracing::event!(name: "sidecars_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         let object_integrity_start = std::time::Instant::now();
-        let integrities = write_object_integrity_for_policy_with_tree_unpublished(
-            tmp_dir,
-            sri,
-            policy,
-            streamed_integrities,
-        )?;
+        // The default store keeps an object's identity in one record beside
+        // its tree. v3 keeps it in the tree, where its CAS source reads it.
+        let (integrities, record) = if self.file_cas.is_none() {
+            let object_identity = match policy {
+                ObjectIntegrityPolicy::Tree => streamed_integrities.content.clone(),
+                ObjectIntegrityPolicy::Source => source_object_integrity(sri),
+            };
+            let record = ObjectRecord::new(
+                sri,
+                object_identity.clone(),
+                super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities),
+            );
+            write_object_record_before_publish(&object_dir, &record)?;
+            let integrities = TreeIntegrities {
+                content: object_identity,
+                ..streamed_integrities
+            };
+            (integrities, Some(record))
+        } else {
+            let integrities = write_object_integrity_for_policy_with_tree_unpublished(
+                tmp_dir,
+                sri,
+                policy,
+                streamed_integrities,
+            )?;
+            (integrities, None)
+        };
         timings.finalize_tree_integrity_ms = timings
             .finalize_tree_integrity_ms
             .saturating_add(object_integrity_start.elapsed().as_millis());
@@ -2389,13 +2417,15 @@ impl Store {
         let object_integrity =
             FreshObjectIntegrity::new(VerifiedObjectIntegrity::new(integrities.content));
 
-        tracing::event!(name: "sri_write_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-        let integrity_write_start = std::time::Instant::now();
-        std::fs::write(tmp_dir.join(".integrity"), sri).map_err(|error| {
-            LpmError::Store(format!("failed to write virtual-store .integrity: {error}"))
-        })?;
-        timings.finalize_integrity_write_ms = integrity_write_start.elapsed().as_millis();
-        tracing::event!(name: "sri_write_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        if record.is_none() {
+            tracing::event!(name: "sri_write_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let integrity_write_start = std::time::Instant::now();
+            std::fs::write(tmp_dir.join(".integrity"), sri).map_err(|error| {
+                LpmError::Store(format!("failed to write virtual-store .integrity: {error}"))
+            })?;
+            timings.finalize_integrity_write_ms = integrity_write_start.elapsed().as_millis();
+            tracing::event!(name: "sri_write_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        }
 
         #[cfg(test)]
         if let Some((arrived, resume)) = &self.object_publish_barriers {
@@ -2409,6 +2439,9 @@ impl Store {
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
+                if let Some(record) = &record {
+                    settle_object_record_after_publish(&object_dir, record)?;
+                }
                 #[cfg(unix)]
                 {
                     if let Some(preclones) = self.link_preclones() {
@@ -2455,6 +2488,7 @@ impl Store {
                     "virtual-store extract",
                     error,
                     policy,
+                    record.as_ref(),
                 )?;
                 timings.finalize_collision_recovery_ms = collision_start.elapsed().as_millis();
                 tracing::event!(name: "collision_recovery_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
@@ -3795,6 +3829,7 @@ impl Store {
                     context,
                     error,
                     policy,
+                    None,
                 )?,
                 false,
             ),
@@ -4099,6 +4134,91 @@ impl Store {
         Ok(Box::new(iter) as Box<dyn Iterator<Item = (PathBuf, String)>>)
     }
 
+    /// Remove what the store keeps beside objects that are gone: their
+    /// records, their metadata dirs, and temporaries an interrupted record
+    /// write left. Returns the bytes freed. Call it only under the store's
+    /// exclusive lock, so no publish sits between writing an object's record
+    /// and renaming the object into place.
+    pub fn sweep_orphan_object_metadata(&self) -> Result<u64, LpmError> {
+        let objects_root = self.paths.objects_root();
+        let metadata_root = objects_root.join(super::integrity::OBJECT_METADATA_DIR);
+        match std::fs::symlink_metadata(&metadata_root) {
+            Ok(metadata) if metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata) => {
+            }
+            Ok(_) => {
+                return Err(LpmError::Store(format!(
+                    "refusing redirected object metadata dir at {}",
+                    metadata_root.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
+        let mut freed = 0u64;
+        for entry in std::fs::read_dir(&metadata_root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            // `None` for a temporary file a record write left behind.
+            let object_name: Option<&std::ffi::OsStr> = if file_type.is_file() {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if lpm_common::atomic_write::is_atomic_temp_name(name) {
+                    None
+                } else if let Some(object_name) = name.strip_suffix(".json") {
+                    Some(std::ffi::OsStr::new(object_name))
+                } else {
+                    continue;
+                }
+            } else if file_type.is_dir() {
+                Some(name.as_os_str())
+            } else {
+                continue;
+            };
+            // An object that can't be inspected may still exist, so what
+            // belongs to it stays.
+            if let Some(object_name) = object_name {
+                match std::fs::symlink_metadata(objects_root.join(object_name)) {
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::debug!(
+                            target = %path.display(),
+                            "virtual store: keeping object metadata whose object can't be inspected: {error}"
+                        );
+                        continue;
+                    }
+                }
+            }
+            let (len, removed) = if file_type.is_dir() {
+                let len = std::fs::read_dir(&path).map_or(0, |children| {
+                    children
+                        .filter_map(Result::ok)
+                        .filter_map(|child| child.metadata().ok())
+                        .map(|metadata| metadata.len())
+                        .sum::<u64>()
+                });
+                (len, std::fs::remove_dir_all(&path))
+            } else {
+                let len = entry.metadata().map_or(0, |metadata| metadata.len());
+                (len, std::fs::remove_file(&path))
+            };
+            match removed {
+                Ok(()) => freed = freed.saturating_add(len),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    target = %path.display(),
+                    "virtual store: failed to remove orphaned object metadata: {error}"
+                ),
+            }
+        }
+        Ok(freed)
+    }
+
     /// Enumerate complete objects without hiding inspection failures from garbage collection.
     pub fn object_dirs_for_prune(&self) -> Result<Vec<(PathBuf, String)>, LpmError> {
         let root = self.paths.objects_root();
@@ -4121,32 +4241,16 @@ impl Store {
             if !metadata.is_dir() {
                 continue;
             }
-            let mut complete = true;
-            for marker in [
-                "package.json",
-                ".integrity",
-                super::integrity::OBJECT_INTEGRITY_FILENAME,
-            ] {
-                let marker = path.join(marker);
-                match std::fs::symlink_metadata(&marker) {
-                    Ok(metadata)
-                        if metadata.is_file() && !lpm_common::is_symlink_or_junction(&metadata) => {
-                    }
-                    Ok(_) => {
-                        return Err(LpmError::Store(format!(
-                            "invalid object marker at {}",
-                            marker.display()
-                        )));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => complete = false,
-                    Err(error) => {
-                        return Err(LpmError::Store(format!(
-                            "cannot inspect object marker at {}: {error}",
-                            marker.display()
-                        )));
-                    }
-                }
-            }
+            let package_json = object_marker_is_file(&path.join("package.json"))?;
+            let source_sri = object_marker_is_file(&path.join(".integrity"))?;
+            let in_tree_identity =
+                object_marker_is_file(&path.join(super::integrity::OBJECT_INTEGRITY_FILENAME))?;
+            let complete = package_json
+                && if in_tree_identity {
+                    source_sri
+                } else {
+                    object_marker_is_file(&object_record_path(&path)?)?
+                };
             if complete {
                 let segment = entry
                     .file_name()
@@ -5151,7 +5255,7 @@ fn link_entry_is_reusable(
         }
     }
 
-    let object_snapshot = read_tree_snapshot(object_dir);
+    let object_snapshot = read_object_tree_snapshot(object_dir);
     let has_layout_override = existing_snapshot
         .as_ref()
         .is_some_and(|snapshot| snapshot.layout_content_integrity.is_some());
@@ -5303,6 +5407,26 @@ fn link_entry_is_reusable(
     Ok(None)
 }
 
+/// Whether the object marker at `marker` is a regular file, failing on one
+/// that exists as anything else so garbage collection never treats a
+/// tampered object as missing.
+fn object_marker_is_file(marker: &Path) -> Result<bool, LpmError> {
+    match std::fs::symlink_metadata(marker) {
+        Ok(metadata) if metadata.is_file() && !lpm_common::is_symlink_or_junction(&metadata) => {
+            Ok(true)
+        }
+        Ok(_) => Err(LpmError::Store(format!(
+            "invalid object marker at {}",
+            marker.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(LpmError::Store(format!(
+            "cannot inspect object marker at {}: {error}",
+            marker.display()
+        ))),
+    }
+}
+
 /// Confirm that an object's recorded tree snapshot still strictly matches the
 /// live object directory and source sidecar before using its `content_integrity`
 /// as the single-hash source-policy baseline.
@@ -5311,15 +5435,9 @@ fn object_snapshot_matches_live_object(
     source_sri: &str,
     object_snapshot: &super::integrity::TreeSnapshot,
 ) -> Result<bool, LpmError> {
-    let recorded_sri = match lpm_common::read_text_file_capped_nofollow(
-        &object_dir.join(".integrity"),
-        INTEGRITY_MARKER_SIZE_CAP_BYTES,
-    ) {
-        Ok(content) => content,
-        Err(_) => return Ok(false),
-    };
-    if recorded_sri.trim() != source_sri {
-        return Ok(false);
+    match read_object_source_sri(object_dir) {
+        Ok(Some(recorded_sri)) if recorded_sri == source_sri => {}
+        _ => return Ok(false),
     }
     let live_metadata = compute_tree_metadata_integrity(object_dir)?;
     Ok(live_metadata == object_snapshot.metadata_integrity)

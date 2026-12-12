@@ -13,7 +13,7 @@ use super::integrity::{
     local_source_sentinel_path, remove_object_metadata_dir_best_effort,
     write_tree_object_integrity,
 };
-use super::tree_hash::{is_object_metadata_sidecar_file_name, is_object_metadata_sidecar_name};
+use super::tree_hash::{is_object_metadata_name_ignoring_case, is_object_metadata_sidecar_name};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod confined;
@@ -544,16 +544,8 @@ const MAX_LOCAL_SOURCE_OBJECT_DEPTH: usize = 256;
 /// copy must never take from the folder (nor write through, if it is a link).
 #[inline]
 fn is_excluded_local_source_entry_at(depth: usize, name: &OsStr) -> bool {
-    is_excluded_local_source_entry(name) || (depth == 0 && names_object_metadata(name))
-}
-
-/// Whether `name` is one the store uses for an object's metadata, compared
-/// without case: on a volume that ignores case (macOS and Windows by
-/// default) `.Integrity` in the folder is the object's `.integrity`.
-fn names_object_metadata(name: &OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        is_object_metadata_sidecar_file_name(OsStr::new(&name.to_ascii_lowercase()))
-    })
+    is_excluded_local_source_entry(name)
+        || (depth == 0 && is_object_metadata_name_ignoring_case(name))
 }
 
 #[inline]

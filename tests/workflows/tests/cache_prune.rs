@@ -635,6 +635,45 @@ fn age_prune_package(store: &lpm_store::v2::Store, key: &lpm_store::v2::GraphKey
 }
 
 #[test]
+fn prune_apply_removes_the_record_of_each_object_it_removes_and_records_left_without_objects() {
+    let project = TempProject::empty(r#"{"name":"prune-records","version":"1.0.0"}"#);
+    let root = prune_root(&project);
+    let store = lpm_store::v2::Store::from_lpm_root(&root);
+    seed_prune_package(&store, "unreachable-package", Vec::new());
+    let metadata_root = store.paths().objects_root().join(".lpm-object-meta");
+    let records = || {
+        std::fs::read_dir(&metadata_root)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| name.to_string_lossy().ends_with(".json"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(records().len(), 1, "the seeded object has a record");
+    std::fs::write(metadata_root.join("sha512-00.json"), b"{}").unwrap();
+
+    lpm(&project)
+        .args(["cache", "prune", "--apply", "--project"])
+        .arg(project.path())
+        .assert()
+        .success();
+
+    let objects = std::fs::read_dir(store.paths().objects_root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != ".lpm-object-meta")
+        .count();
+    assert_eq!(objects, 0, "the unreachable object is pruned");
+    assert!(
+        records().is_empty(),
+        "no record outlives its object: {:?}",
+        records()
+    );
+}
+
+#[test]
 fn prune_preview_preserves_unsettled_global_recovery_state() {
     let project = TempProject::empty(r#"{"name":"prune-preview","version":"1.0.0"}"#);
     let root = prune_root(&project);

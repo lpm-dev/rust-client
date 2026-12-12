@@ -1863,6 +1863,16 @@ pub(crate) fn is_object_metadata_sidecar_file_name(name: &OsStr) -> bool {
         || lpm_common::atomic_write::is_atomic_temp_name(name)
 }
 
+/// [`is_object_metadata_sidecar_file_name`] compared without case: on a
+/// volume that ignores case (macOS and Windows by default) `.Integrity` in a
+/// package is the object's `.integrity`.
+pub(crate) fn is_object_metadata_name_ignoring_case(name: &OsStr) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
+        && name.to_str().is_some_and(|name| {
+            is_object_metadata_sidecar_file_name(OsStr::new(&name.to_ascii_lowercase()))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
