@@ -9,6 +9,8 @@ use crate::v2::fs_util::{
 };
 use crate::v2::fs_util::{materialize_into_portable_with_integrity, tmp_sibling};
 use crate::v2::graph_key::{GraphKeyInputs, LinkerModeTag, PeerEntry};
+#[cfg(unix)]
+use crate::v2::integrity::MetadataBasis;
 use crate::v2::integrity::{
     OBJECT_INTEGRITY_FILENAME, OBJECT_METADATA_DIR, TREE_SNAPSHOT_FILENAME, TreeSnapshot,
     has_local_source_sentinel, is_complete_object_dir, is_verified_object_dir,
@@ -8296,11 +8298,22 @@ fn trust_restored_store_matches_whole_second_tar_round_trip() {
     archive.set_preserve_permissions(true);
     archive.unpack(restored_dir.path()).unwrap();
 
-    let restored_digests =
-        crate::v2::tree_hash::compute_tree_metadata_integrities(restored_dir.path()).unwrap();
+    let restored_digest = match orig_snapshot.metadata_basis {
+        MetadataBasis::Strict => {
+            crate::v2::tree_hash::compute_tree_metadata_integrities(restored_dir.path())
+                .unwrap()
+                .metadata_no_ctime
+        }
+        MetadataBasis::ClonePreserved => {
+            crate::v2::tree_hash::compute_tree_clone_check(restored_dir.path(), false, true)
+                .unwrap()
+                .restored
+                .unwrap()
+        }
+    };
     assert_eq!(
         orig_snapshot.metadata_integrity_no_ctime.as_deref(),
-        Some(restored_digests.metadata_no_ctime.as_str()),
+        Some(restored_digest.as_str()),
         "no-ctime digest must match across a whole-second tar round trip"
     );
 }
@@ -8393,6 +8406,495 @@ fn deferred_shallow_guard_heal_stamps_observed_guard_and_rejects_mutation() {
             .unwrap()
             .is_none()
     );
+}
+
+#[cfg(target_os = "macos")]
+fn clone_preserved_fixture(
+    policy: ObjectIntegrityPolicy,
+) -> (
+    tempfile::TempDir,
+    Store,
+    ExtractedObject,
+    String,
+    Arc<GraphKey>,
+    LinkEntry,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        Store::at_with_policies(dir.path(), policy, crate::SecurityAnalysisPolicy::Disabled);
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"cloned","version":"1.0.0"}"#),
+        ("lib/index.js", b"module.exports = 'original';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, policy)
+        .unwrap();
+    let key = arc_key("cloned", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    (dir, store, object, sri, key, entry)
+}
+
+#[cfg(target_os = "macos")]
+fn repopulate(
+    store: &Store,
+    object: &ExtractedObject,
+    sri: &str,
+    key: &Arc<GraphKey>,
+) -> LinkEntry {
+    store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(key),
+            source_sri: sri.to_owned(),
+            object_dir: object.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_records_its_objects_clone_preserved_digests() {
+    let (_dir, _store, object, _, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let object_digests = read_object_tree_snapshot(&object.path)
+        .unwrap()
+        .clone_preserved
+        .expect("a fresh object records its clone-preserved digests");
+    assert_eq!(snapshot.metadata_basis, MetadataBasis::ClonePreserved);
+    assert_eq!(snapshot.metadata_integrity, object_digests.clone);
+    assert_eq!(
+        snapshot.metadata_integrity_no_ctime.as_deref(),
+        Some(object_digests.restored.as_str())
+    );
+    let measured = crate::v2::tree_hash::compute_tree_clone_check(
+        &link_entry_package_dir(&entry.link_dir, &key),
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(measured.clone, object_digests.clone);
+    assert_eq!(measured.restored, Some(object_digests.restored));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_link_cloned_from_a_reused_object_records_the_digests_from_its_record() {
+    let (dir, store, object, sri, _, _) = clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let other_key = arc_key("cloned-again", "1.0.0");
+    let fresh_process = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    drop(store);
+
+    let entry = repopulate(&fresh_process, &object, &sri, &other_key);
+
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let recorded = read_object_record(&object.path)
+        .unwrap()
+        .tree_snapshot
+        .clone_preserved
+        .unwrap();
+    assert_eq!(snapshot.metadata_basis, MetadataBasis::ClonePreserved);
+    assert_eq!(snapshot.metadata_integrity, recorded.clone);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_is_reused_while_unchanged_without_rewriting_its_snapshot() {
+    let (_dir, store, object, sri, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let before = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert_eq!(before.metadata_basis, MetadataBasis::ClonePreserved);
+
+    let reused = repopulate(&store, &object, &sri, &key);
+
+    assert!(!reused.freshly_populated);
+    assert_eq!(read_tree_snapshot(&entry.link_dir).unwrap(), before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_edited_back_to_its_size_and_mtime_is_caught_by_its_change_time() {
+    let (_dir, store, object, sri, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    let index = pkg_dir.join("lib/index.js");
+    let modified = std::fs::metadata(&index).unwrap().modified().unwrap();
+    std::fs::write(&index, b"module.exports = 'tampered';\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let measured = crate::v2::tree_hash::compute_tree_clone_check(&pkg_dir, false, false).unwrap();
+    assert_eq!(
+        measured.clone, snapshot.metadata_integrity,
+        "the edit keeps every clone-preserved attribute"
+    );
+
+    let repaired = repopulate(&store, &object, &sri, &key);
+
+    assert!(repaired.freshly_populated);
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        b"module.exports = 'original';\n"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_whose_package_directory_changed_after_the_capture_is_not_trusted() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (_dir, _store, _object, _, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    // Setting the same mode moves only the directory's own change time.
+    let permissions = std::fs::metadata(&pkg_dir).unwrap().permissions();
+    std::fs::set_permissions(&pkg_dir, permissions).unwrap();
+    let metadata = std::fs::metadata(&pkg_dir).unwrap();
+    let changed = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+    assert!(changed > snapshot.snapshot_captured_at_nanos.unwrap());
+    let measured = crate::v2::tree_hash::compute_tree_clone_check(&pkg_dir, false, false).unwrap();
+    assert_eq!(measured.clone, snapshot.metadata_integrity);
+    assert!(measured.max_change_time_nanos <= snapshot.snapshot_captured_at_nanos.unwrap());
+
+    let hit = clone_preserved_link_reuse(
+        &entry.link_dir,
+        &pkg_dir,
+        &snapshot,
+        false,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert!(hit.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_snapshot_captured_after_now_is_not_trusted() {
+    let (_dir, _store, _object, _, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    snapshot.snapshot_captured_at_nanos =
+        Some(crate::v2::integrity::now_nanos() + 3_600_000_000_000);
+
+    let hit = clone_preserved_link_reuse(
+        &entry.link_dir,
+        &pkg_dir,
+        &snapshot,
+        false,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert!(
+        hit.is_none(),
+        "a clock set back since the capture would let later edits look older"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_healed_under_restored_store_trust_keeps_a_ctime_free_digest() {
+    let (_dir, _store, _object, _, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    let mut guard = crate::v2::integrity::read_shallow_package_guard(&pkg_dir).unwrap();
+    guard.captured_at_nanos = guard.captured_at_nanos.map(|captured| {
+        captured + 3 * crate::v2::integrity::SHALLOW_GUARD_RACILY_CLEAN_WINDOW_NANOS
+    });
+
+    let hit = clone_preserved_link_reuse(
+        &entry.link_dir,
+        &pkg_dir,
+        &snapshot,
+        true,
+        true,
+        Some(guard),
+        None,
+    )
+    .unwrap();
+
+    assert!(hit.is_some());
+    let healed = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert_eq!(healed.metadata_basis, MetadataBasis::Strict);
+    assert_eq!(
+        healed.metadata_integrity_no_ctime,
+        Some(
+            crate::v2::tree_hash::compute_tree_metadata_integrities(&pkg_dir)
+                .unwrap()
+                .metadata_no_ctime
+        )
+    );
+}
+
+#[test]
+fn a_store_file_written_into_an_object_after_its_publish_never_reaches_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"late-cache","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    // What another process with analysis on writes into the shared object.
+    std::fs::write(object.path.join(".lpm-security.json"), b"{}").unwrap();
+    let key = arc_key("late-cache", "1.0.0");
+
+    let entry = store
+        .populate_link_entry_with_fresh_object(
+            LinkEntryRequest {
+                graph_key: Arc::clone(&key),
+                source_sri: sri,
+                object_dir: object.path.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            },
+            &object,
+        )
+        .unwrap();
+
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    assert!(pkg_dir.join("index.js").is_file());
+    assert!(std::fs::symlink_metadata(pkg_dir.join(".lpm-security.json")).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_snapshot_turns_strict_once_its_guard_is_past_the_racy_window() {
+    let (_dir, _store, _object, _, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    let mut guard = crate::v2::integrity::read_shallow_package_guard(&pkg_dir).unwrap();
+    guard.captured_at_nanos = guard.captured_at_nanos.map(|captured| {
+        captured + 3 * crate::v2::integrity::SHALLOW_GUARD_RACILY_CLEAN_WINDOW_NANOS
+    });
+    assert!(guard.is_non_racy());
+
+    let hit = clone_preserved_link_reuse(
+        &entry.link_dir,
+        &pkg_dir,
+        &snapshot,
+        false,
+        true,
+        Some(guard),
+        None,
+    )
+    .unwrap();
+
+    assert!(hit.is_some());
+    let healed = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert_eq!(healed.metadata_basis, MetadataBasis::Strict);
+    assert_eq!(
+        healed.metadata_integrity,
+        compute_tree_metadata_integrity(&pkg_dir).unwrap()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_whose_package_directory_was_swapped_for_a_look_alike_is_repaired() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"swapped","version":"1.0.0"}"#),
+        ("lib/index.js", b"module.exports = 'original';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    // Staged before the clone: the object's names, sizes, modes and
+    // modification times, with different bytes.
+    let staged = dir.path().join("staged");
+    for (relative, bytes) in [
+        (
+            "package.json",
+            &br#"{"name":"swapped","version":"1.0.0"}"#[..],
+        ),
+        ("lib/index.js", &b"module.exports = 'tampered';\n"[..]),
+    ] {
+        let source = object.path.join(relative);
+        let target = staged.join(relative);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, bytes).unwrap();
+        let metadata = std::fs::metadata(&source).unwrap();
+        std::fs::set_permissions(&target, metadata.permissions()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+    }
+    for relative in ["", "lib"] {
+        let mode = std::fs::metadata(object.path.join(relative))
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(staged.join(relative), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let key = arc_key("swapped", "1.0.0");
+    let entry = repopulate(&store, &object, &sri, &key);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    std::fs::rename(&pkg_dir, dir.path().join("clone")).unwrap();
+    std::fs::rename(&staged, &pkg_dir).unwrap();
+    assert_eq!(
+        crate::v2::tree_hash::compute_tree_clone_check(&pkg_dir, false, false)
+            .unwrap()
+            .clone,
+        snapshot.metadata_integrity,
+        "the look-alike keeps every clone-preserved attribute"
+    );
+
+    let repaired = repopulate(&store, &object, &sri, &key);
+
+    assert!(repaired.freshly_populated);
+    assert_eq!(
+        std::fs::read(pkg_dir.join("lib/index.js")).unwrap(),
+        b"module.exports = 'original';\n"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cloned_link_snapshot_turns_strict_on_its_first_reuse_past_the_racy_window() {
+    let (_dir, store, object, sri, key, entry) =
+        clone_preserved_fixture(ObjectIntegrityPolicy::Source);
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    std::thread::sleep(std::time::Duration::from_nanos(
+        crate::v2::integrity::SHALLOW_GUARD_RACILY_CLEAN_WINDOW_NANOS as u64 + 200_000_000,
+    ));
+
+    let reused = repopulate(&store, &object, &sri, &key);
+
+    assert!(!reused.freshly_populated);
+    let healed = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert_eq!(healed.metadata_basis, MetadataBasis::Strict);
+    assert_eq!(
+        healed.metadata_integrity,
+        compute_tree_metadata_integrity(&pkg_dir).unwrap()
+    );
+    assert_eq!(
+        healed.metadata_integrity_no_ctime, None,
+        "the clone's whole-second digest means something else in a strict snapshot"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_source_store_records_clone_digests_only_for_objects_extracted_under_source_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Disabled,
+    );
+    for (manifest, policy, records_clone_digests) in [
+        (
+            br#"{"name":"tree-extracted","version":"1.0.0"}"#.as_slice(),
+            ObjectIntegrityPolicy::Tree,
+            false,
+        ),
+        (
+            br#"{"name":"source-extracted","version":"1.0.0"}"#.as_slice(),
+            ObjectIntegrityPolicy::Source,
+            true,
+        ),
+    ] {
+        let tarball = build_test_tarball(&[("package.json", manifest), ("index.js", b"x\n")]);
+
+        let (object, _, _) = store
+            .extract_object_from_bytes_with_policy(&tarball, None, policy)
+            .unwrap();
+
+        assert_eq!(
+            read_object_tree_snapshot(&object.path)
+                .and_then(|snapshot| snapshot.clone_preserved)
+                .is_some(),
+            records_clone_digests,
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
+fn a_clone_snapshot_is_not_written_when_its_clone_started_after_the_guard_was_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let link_dir = dir.path().join("link");
+    let package_dir = link_dir.join("node_modules/pkg");
+    std::fs::create_dir_all(&package_dir).unwrap();
+    std::fs::write(package_dir.join("package.json"), b"{}").unwrap();
+    let preserved = crate::v2::tree_hash::ClonePreservedDigests {
+        clone: "sha256-clone".to_owned(),
+        restored: "sha256-restored".to_owned(),
+    };
+    let after_the_guard = crate::v2::integrity::now_nanos() + 3_600_000_000_000;
+
+    let written = write_clone_preserved_link_snapshot_unpublished(
+        &link_dir,
+        &package_dir,
+        "sha256-content",
+        &preserved,
+        after_the_guard,
+    )
+    .unwrap();
+
+    assert!(!written);
+    assert!(read_tree_snapshot(&link_dir).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn tree_policy_links_keep_walking_their_own_metadata() {
+    let (_dir, _store, _object, _, _, entry) = clone_preserved_fixture(ObjectIntegrityPolicy::Tree);
+
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+
+    assert_eq!(snapshot.metadata_basis, MetadataBasis::Strict);
 }
 
 #[cfg(unix)]

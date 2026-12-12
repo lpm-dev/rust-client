@@ -7,6 +7,7 @@ use lpm_common::LpmError;
 #[cfg(any(not(target_os = "linux"), test))]
 use lpm_common::is_symlink_or_junction;
 use lpm_extractor::{ExtractedDirStamp, ExtractedFileDigest, ExtractedFileStamp, ExtractedTree};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::integrity::{OBJECT_INTEGRITY_FILENAME, TREE_SNAPSHOT_FILENAME};
@@ -19,23 +20,160 @@ pub(crate) struct TreeMetadataDigests {
     pub(crate) metadata_no_ctime: String,
 }
 
+/// Digests over what every copy of a tree keeps: file modes, sizes and
+/// modification times, directory modes and link targets. They leave out
+/// change times and directory times, which a clone (`clonefile`) and an
+/// archive round trip both reset, so a link cloned from an object has the
+/// object's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClonePreservedDigests {
+    /// File modification times to the nanosecond, as a clone keeps them.
+    pub(crate) clone: String,
+    /// File modification times to the second, as an archive keeps them.
+    pub(crate) restored: String,
+}
+
+impl ClonePreservedDigests {
+    pub(crate) fn is_valid(&self) -> bool {
+        valid_sha256_digest(&self.clone) && valid_sha256_digest(&self.restored)
+    }
+}
+
+/// What a link's warm check measured of its tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CloneCheck {
+    /// Its strict digest, with change times, when asked for.
+    pub(crate) strict: Option<String>,
+    /// Its strict ctime-free digest, when the strict digest and the
+    /// whole-second one are both asked for.
+    pub(crate) strict_no_ctime: Option<String>,
+    pub(crate) clone: String,
+    /// Its whole-second digest, when asked for.
+    pub(crate) restored: Option<String>,
+    /// The earliest and latest change times of any entry. Changing an
+    /// entry moves its change time to the present, and a clone gives every
+    /// entry the time it was cloned.
+    pub(crate) min_change_time_nanos: i128,
+    pub(crate) max_change_time_nanos: i128,
+}
+
+fn valid_sha256_digest(value: &str) -> bool {
+    value
+        .strip_prefix("sha256-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn finish_sha256(hasher: Sha256) -> String {
+    format!("sha256-{}", hex::encode(hasher.finalize()))
+}
+
+struct PreservedHasher {
+    clone: Sha256,
+    restored: Option<Sha256>,
+    min_change_time_nanos: i128,
+    max_change_time_nanos: i128,
+}
+
+impl PreservedHasher {
+    fn new(with_restored: bool) -> Self {
+        let mut clone = Sha256::new();
+        clone.update(b"lpm-tree-clone-preserved-v1\0");
+        let restored = with_restored.then(|| {
+            let mut restored = Sha256::new();
+            restored.update(b"lpm-tree-restored-v1\0");
+            restored
+        });
+        Self {
+            clone,
+            restored,
+            min_change_time_nanos: i128::MAX,
+            max_change_time_nanos: i128::MIN,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        kind: &[u8],
+        relative: &[u8],
+        mode: u32,
+        len: u64,
+        modified_time_nanos: i128,
+        change_time_nanos: i128,
+        payload: &[u8],
+    ) {
+        self.min_change_time_nanos = self.min_change_time_nanos.min(change_time_nanos);
+        self.max_change_time_nanos = self.max_change_time_nanos.max(change_time_nanos);
+        let (len, modified_time_nanos) = if kind == b"file" {
+            (len, modified_time_nanos)
+        } else {
+            (payload.len() as u64, 0)
+        };
+        hash_tree_metadata_fields(
+            &mut self.clone,
+            kind,
+            relative,
+            mode,
+            len,
+            modified_time_nanos,
+            0,
+            payload,
+        );
+        if let Some(restored) = self.restored.as_mut() {
+            hash_tree_metadata_fields(
+                restored,
+                kind,
+                relative,
+                mode,
+                len,
+                modified_time_nanos
+                    .div_euclid(1_000_000_000)
+                    .saturating_mul(1_000_000_000),
+                0,
+                payload,
+            );
+        }
+    }
+}
+
 pub(crate) struct TreeMetadataHasher {
-    with_ctime: Sha256,
+    with_ctime: Option<Sha256>,
     without_ctime: Option<Sha256>,
+    preserved: Option<PreservedHasher>,
 }
 
 impl TreeMetadataHasher {
     pub(crate) fn new() -> Self {
         Self {
-            with_ctime: Sha256::new(),
+            with_ctime: Some(Sha256::new()),
             without_ctime: Some(Sha256::new()),
+            preserved: None,
         }
     }
 
     pub(crate) fn strict_only() -> Self {
         Self {
-            with_ctime: Sha256::new(),
+            with_ctime: Some(Sha256::new()),
             without_ctime: None,
+            preserved: None,
+        }
+    }
+
+    /// [`Self::new`] that also measures what [`ClonePreservedDigests`] cover.
+    pub(crate) fn with_clone_preserved() -> Self {
+        Self {
+            preserved: Some(PreservedHasher::new(true)),
+            ..Self::new()
+        }
+    }
+
+    /// Only what a [`CloneCheck`] asks for: the clone digest and change
+    /// times always, the rest when wanted.
+    fn for_clone_check(with_strict: bool, with_restored: bool) -> Self {
+        Self {
+            with_ctime: with_strict.then(Sha256::new),
+            without_ctime: (with_strict && with_restored).then(Sha256::new),
+            preserved: Some(PreservedHasher::new(with_restored)),
         }
     }
 
@@ -68,16 +206,29 @@ impl TreeMetadataHasher {
         change_time_nanos: i128,
         payload: &[u8],
     ) {
-        hash_tree_metadata_fields(
-            &mut self.with_ctime,
-            kind,
-            relative,
-            mode,
-            len,
-            modified_time_nanos,
-            change_time_nanos,
-            payload,
-        );
+        if let Some(with_ctime) = self.with_ctime.as_mut() {
+            hash_tree_metadata_fields(
+                with_ctime,
+                kind,
+                relative,
+                mode,
+                len,
+                modified_time_nanos,
+                change_time_nanos,
+                payload,
+            );
+        }
+        if let Some(preserved) = self.preserved.as_mut() {
+            preserved.update(
+                kind,
+                relative,
+                mode,
+                len,
+                modified_time_nanos,
+                change_time_nanos,
+                payload,
+            );
+        }
         if let Some(without_ctime) = self.without_ctime.as_mut() {
             // Restored archives (GNU tar, zip CI caches) often truncate mtimes
             // to whole seconds and produce different directory st_size across
@@ -99,18 +250,55 @@ impl TreeMetadataHasher {
         }
     }
 
-    pub(crate) fn finish(self) -> TreeMetadataDigests {
-        let without_ctime = self
-            .without_ctime
-            .expect("TreeMetadataHasher::finish requires dual-digest mode");
-        TreeMetadataDigests {
-            metadata: format!("sha256-{}", hex::encode(self.with_ctime.finalize())),
-            metadata_no_ctime: format!("sha256-{}", hex::encode(without_ctime.finalize())),
-        }
+    fn finish_metadata(&mut self) -> Option<TreeMetadataDigests> {
+        Some(TreeMetadataDigests {
+            metadata: finish_sha256(self.with_ctime.take()?),
+            metadata_no_ctime: finish_sha256(self.without_ctime.take()?),
+        })
+    }
+
+    pub(crate) fn finish(mut self) -> TreeMetadataDigests {
+        self.finish_metadata()
+            .expect("TreeMetadataHasher::finish requires dual-digest mode")
     }
 
     pub(crate) fn finish_strict(self) -> String {
-        format!("sha256-{}", hex::encode(self.with_ctime.finalize()))
+        finish_sha256(
+            self.with_ctime
+                .expect("TreeMetadataHasher::finish_strict requires a strict digest"),
+        )
+    }
+
+    pub(crate) fn finish_with_preserved(mut self) -> (TreeMetadataDigests, ClonePreservedDigests) {
+        let metadata = self
+            .finish_metadata()
+            .expect("finish_with_preserved requires TreeMetadataHasher::with_clone_preserved");
+        let check = self.finish_clone_check();
+        let restored = check
+            .restored
+            .expect("finish_with_preserved requires TreeMetadataHasher::with_clone_preserved");
+        (
+            metadata,
+            ClonePreservedDigests {
+                clone: check.clone,
+                restored,
+            },
+        )
+    }
+
+    fn finish_clone_check(&mut self) -> CloneCheck {
+        let preserved = self
+            .preserved
+            .take()
+            .expect("a clone check requires clone-preserved hashing");
+        CloneCheck {
+            strict: self.with_ctime.take().map(finish_sha256),
+            strict_no_ctime: self.without_ctime.take().map(finish_sha256),
+            clone: finish_sha256(preserved.clone),
+            restored: preserved.restored.map(finish_sha256),
+            min_change_time_nanos: preserved.min_change_time_nanos,
+            max_change_time_nanos: preserved.max_change_time_nanos,
+        }
     }
 }
 
@@ -316,11 +504,16 @@ impl StreamedTreeBuilder {
 /// extracted tree, computed instead from what extraction recorded as it
 /// ended: each file's stamp and BLAKE3 digest, and each directory's stamp.
 ///
+/// Also returns the tree's [`ClonePreservedDigests`] when asked for them.
+///
 /// `None` when the records can't stand in for the walk: no directory stamps,
 /// a file without a stamp, a path that isn't a plain relative path, two
 /// records for one path, or a file inside a root directory named like store
 /// metadata. Walk the tree then.
-pub(crate) fn extracted_tree_integrities(tree: &ExtractedTree) -> Option<TreeIntegrities> {
+pub(crate) fn extracted_tree_integrities(
+    tree: &ExtractedTree,
+    with_clone_preserved: bool,
+) -> Option<(TreeIntegrities, Option<ClonePreservedDigests>)> {
     enum Entry<'a> {
         Directory(&'a ExtractedDirStamp),
         File(&'a ExtractedFileDigest, &'a ExtractedFileStamp),
@@ -357,7 +550,11 @@ pub(crate) fn extracted_tree_integrities(tree: &ExtractedTree) -> Option<TreeInt
 
     let mut content_root = Sha256::new();
     content_root.update(b"lpm-tree-entry-digest-v2\0");
-    let mut metadata_hasher = TreeMetadataHasher::new();
+    let mut metadata_hasher = if with_clone_preserved {
+        TreeMetadataHasher::with_clone_preserved()
+    } else {
+        TreeMetadataHasher::new()
+    };
     let mut stats = ObjectTreeStats::default();
     let mut relative = Vec::with_capacity(128);
     for (path, entry) in entries {
@@ -415,14 +612,22 @@ pub(crate) fn extracted_tree_integrities(tree: &ExtractedTree) -> Option<TreeInt
             }
         }
     }
-    let metadata = metadata_hasher.finish();
-    Some(TreeIntegrities {
-        content: format!("sha256-{}", hex::encode(content_root.finalize())),
-        metadata: metadata.metadata,
-        metadata_no_ctime: metadata.metadata_no_ctime,
-        stats,
-        content_schema: TreeContentSchema::EntryDigestV2,
-    })
+    let (metadata, preserved) = if with_clone_preserved {
+        let (metadata, preserved) = metadata_hasher.finish_with_preserved();
+        (metadata, Some(preserved))
+    } else {
+        (metadata_hasher.finish(), None)
+    };
+    Some((
+        TreeIntegrities {
+            content: format!("sha256-{}", hex::encode(content_root.finalize())),
+            metadata: metadata.metadata,
+            metadata_no_ctime: metadata.metadata_no_ctime,
+            stats,
+            content_schema: TreeContentSchema::EntryDigestV2,
+        },
+        preserved,
+    ))
 }
 
 /// Whether `relative` is, or is inside, an object-root entry named like
@@ -497,6 +702,34 @@ pub(crate) fn compute_tree_metadata_integrities(
         ),
     }
     compute_tree_metadata_integrities_portable(dir)
+}
+
+/// Walk `dir` for a link's warm check: its clone digest and latest change
+/// time, plus its strict digests and whole-second digest when wanted.
+pub(crate) fn compute_tree_clone_check(
+    dir: &Path,
+    with_strict: bool,
+    with_restored: bool,
+) -> Result<CloneCheck, LpmError> {
+    #[cfg(target_os = "macos")]
+    match metadata_walk::tree_clone_check(
+        dir,
+        metadata_walk::MetadataReader::Bulk,
+        with_strict,
+        with_restored,
+    ) {
+        Ok(check) => return Ok(check),
+        Err(error) => tracing::trace!(
+            target = %dir.display(),
+            "virtual store: bulk metadata walk unavailable, using portable walker: {error}"
+        ),
+    }
+    metadata_walk::tree_clone_check(
+        dir,
+        metadata_walk::MetadataReader::Portable,
+        with_strict,
+        with_restored,
+    )
 }
 
 pub(crate) fn compute_tree_metadata_integrity(dir: &Path) -> Result<String, LpmError> {
@@ -1935,12 +2168,20 @@ mod tests {
         let object = root.path().join("object");
         let tree = lpm_extractor::extract_tarball_digests(&tarball, &object).unwrap();
 
-        let recorded =
-            extracted_tree_integrities(&tree).expect("the records stand in for the walk");
+        let (recorded, recorded_preserved) =
+            extracted_tree_integrities(&tree, true).expect("the records stand in for the walk");
         let walked = StreamedTreeBuilder::from_extraction(tree.files)
             .finish(&object)
             .unwrap();
+        let walked_check = compute_tree_clone_check(&object, true, true).unwrap();
 
+        let recorded_preserved = recorded_preserved.unwrap();
+        assert_eq!(recorded_preserved.clone, walked_check.clone);
+        assert_eq!(
+            Some(&recorded_preserved.restored),
+            walked_check.restored.as_ref()
+        );
+        assert_eq!(Some(&recorded.metadata), walked_check.strict.as_ref());
         assert_eq!(recorded.content, walked.content);
         assert_eq!(recorded.metadata, walked.metadata);
         assert_eq!(recorded.metadata_no_ctime, walked.metadata_no_ctime);
@@ -1951,6 +2192,107 @@ mod tests {
         assert_eq!(recorded.stats.unpacked_bytes, walked.stats.unpacked_bytes);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clone_of_an_object_keeps_the_clone_preserved_digests_extraction_recorded() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tarball = npm_tarball(&[
+            ("package.json", Some(b"{}"), 0o644),
+            ("lib/index.js", Some(b"index"), 0o644),
+            ("lib/deep/inner.js", Some(b"inner"), 0o644),
+            ("bin/run", Some(b"#!/bin/sh\n"), 0o755),
+            ("empty", None, 0o755),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let object = root.path().join("object");
+        let tree = lpm_extractor::extract_tarball_digests(&tarball, &object).unwrap();
+        let (_, recorded) = extracted_tree_integrities(&tree, true).unwrap();
+        let recorded = recorded.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let clone = root.path().join("clone");
+        let source = std::ffi::CString::new(object.as_os_str().as_bytes()).unwrap();
+        let destination = std::ffi::CString::new(clone.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both arguments are NUL-terminated paths that outlive the call.
+        assert_eq!(
+            unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) },
+            0
+        );
+
+        let clone_check = compute_tree_clone_check(&clone, true, true).unwrap();
+
+        assert_eq!(clone_check.clone, recorded.clone);
+        assert_eq!(clone_check.restored, Some(recorded.restored));
+        assert_ne!(
+            clone_check.strict.unwrap(),
+            compute_tree_metadata_integrity(&object).unwrap(),
+            "a clone has its own change times"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_copy_keeps_only_the_restored_digest() {
+        let tarball = npm_tarball(&[
+            ("package.json", Some(b"{}"), 0o644),
+            ("lib/index.js", Some(b"index"), 0o644),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let object = root.path().join("object");
+        let tree = lpm_extractor::extract_tarball_digests(&tarball, &object).unwrap();
+        let (_, recorded) = extracted_tree_integrities(&tree, true).unwrap();
+        let recorded = recorded.unwrap();
+        let restored = root.path().join("restored");
+        for relative in ["package.json", "lib/index.js"] {
+            let destination = restored.join(relative);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::copy(object.join(relative), &destination).unwrap();
+            let modified = std::fs::metadata(object.join(relative))
+                .unwrap()
+                .modified()
+                .unwrap();
+            let whole_seconds = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                );
+            std::fs::File::options()
+                .write(true)
+                .open(&destination)
+                .unwrap()
+                .set_modified(whole_seconds)
+                .unwrap();
+        }
+
+        let measured = compute_tree_clone_check(&restored, false, true).unwrap();
+
+        assert_eq!(measured.restored, Some(recorded.restored));
+        assert_ne!(
+            measured.clone, recorded.clone,
+            "the clone digest keeps the sub-second times the copy lost"
+        );
+    }
+
+    #[test]
+    fn a_clone_check_hashes_only_what_it_is_asked_for() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("package.json"), b"{}").unwrap();
+
+        let lean = compute_tree_clone_check(tree.path(), false, false).unwrap();
+        let full = compute_tree_clone_check(tree.path(), true, true).unwrap();
+
+        assert_eq!(lean.strict, None);
+        assert_eq!(lean.restored, None);
+        assert_eq!(lean.clone, full.clone);
+        assert_eq!(lean.max_change_time_nanos, full.max_change_time_nanos);
+        assert_eq!(
+            full.strict,
+            Some(compute_tree_metadata_integrity(tree.path()).unwrap())
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn extraction_records_leave_the_tree_to_the_walk_without_every_stamp() {
@@ -1958,13 +2300,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut tree =
             lpm_extractor::extract_tarball_digests(&tarball, &root.path().join("object")).unwrap();
-        assert!(extracted_tree_integrities(&tree).is_some());
+        assert!(extracted_tree_integrities(&tree, true).is_some());
 
         let directories = tree.directories.take();
-        assert!(extracted_tree_integrities(&tree).is_none());
+        assert!(extracted_tree_integrities(&tree, true).is_none());
         tree.directories = directories;
         tree.files[0].source_stamp = None;
-        assert!(extracted_tree_integrities(&tree).is_none());
+        assert!(extracted_tree_integrities(&tree, true).is_none());
     }
 
     #[cfg(unix)]
@@ -1978,7 +2320,7 @@ mod tests {
         let tree =
             lpm_extractor::extract_tarball_digests(&tarball, &root.path().join("object")).unwrap();
 
-        assert!(extracted_tree_integrities(&tree).is_none());
+        assert!(extracted_tree_integrities(&tree, true).is_none());
     }
 
     fn fixture_file(path: &str, content: &[u8]) -> ExtractedFileDigest {

@@ -35,6 +35,7 @@ use super::fs_util::{
     ensure_store_tier_dir_locked_once, harden_store_tier_once_if_present,
     invalidate_hardened_store_tier, materialize_into_with_integrity, tmp_sibling,
 };
+use super::integrity::MetadataBasis;
 pub use super::integrity::{
     ENV_TRUST_RESTORED_STORE, ENV_V2_OBJECT_INTEGRITY, FreshObjectIntegrity, ObjectIntegrityPolicy,
     ReusableObjectCheckTimings, VerifiedObjectIntegrity, trust_restored_store_enabled,
@@ -54,8 +55,9 @@ use super::integrity::{
     refresh_link_snapshot_shallow_guard_best_effort,
     refresh_link_snapshot_shallow_guard_with_guard_best_effort, remove_unusable_object_dir,
     source_object_integrity, source_policy_uses_source_integrity,
-    write_link_tree_snapshot_best_effort, write_link_tree_snapshot_unpublished,
-    write_object_integrity_for_policy, write_object_integrity_for_policy_with_tree,
+    write_clone_preserved_link_snapshot_unpublished, write_link_tree_snapshot_best_effort,
+    write_link_tree_snapshot_unpublished, write_object_integrity_for_policy,
+    write_object_integrity_for_policy_with_tree,
     write_object_integrity_for_policy_with_tree_unpublished, write_tree_snapshot,
     write_tree_snapshot_best_effort, write_tree_snapshot_with_layout_content,
     write_tree_snapshot_with_layout_content_unpublished,
@@ -71,9 +73,10 @@ use super::object_record::{
     strip_object_metadata_names, write_object_record_before_publish,
 };
 use super::tree_hash::{
-    ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema, TreeIntegrities,
-    compute_object_tree_integrities, compute_object_tree_integrities_for_schema,
-    compute_tree_metadata_integrities, compute_tree_metadata_integrity, extracted_tree_integrities,
+    ClonePreservedDigests, ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema,
+    TreeIntegrities, compute_object_tree_integrities, compute_object_tree_integrities_for_schema,
+    compute_tree_clone_check, compute_tree_metadata_integrities, compute_tree_metadata_integrity,
+    extracted_tree_integrities,
 };
 use crate::extraction::{HashingReader, SizeLimitedReader, StreamingIntegrityReader};
 use crate::v2::graph_key::GraphKey;
@@ -1645,6 +1648,7 @@ impl Store {
             tarball_input,
             &tmp_dir,
             Some((&object_dir, expected_integrity)),
+            self.object_integrity_policy,
         )?;
         self.publish_staged_object(
             &tmp_dir,
@@ -1772,8 +1776,12 @@ impl Store {
 
         let tmp_dir = self.create_object_staging_dir(&object_dir)?;
         let _cleanup = RemoveStagingOnDrop(tmp_dir.clone());
-        let (streamed_integrities, prepared_cas, timings, _) =
-            self.extract_input_into_staging(tarball_input, &tmp_dir, Some((&object_dir, sri)))?;
+        let (streamed_integrities, prepared_cas, timings, _) = self.extract_input_into_staging(
+            tarball_input,
+            &tmp_dir,
+            Some((&object_dir, sri)),
+            policy,
+        )?;
         self.publish_staged_object(
             &tmp_dir,
             object_dir,
@@ -2046,9 +2054,10 @@ impl Store {
         mut tarball_input: TarballInput<'_>,
         tmp_dir: &Path,
         registry_identity: Option<(&Path, &str)>,
+        policy: ObjectIntegrityPolicy,
     ) -> Result<
         (
-            TreeIntegrities,
+            StagedTreeDigests,
             Option<PreparedSourceRecord>,
             StageTimings,
             Option<String>,
@@ -2285,14 +2294,26 @@ impl Store {
         let tree_integrity_start = std::time::Instant::now();
         // v3 hardlinks the files into its CAS above, which changes their
         // change times after extraction recorded them, so it walks the tree.
+        // Only a macOS link under Source policy takes an object's
+        // clone-preserved digests in place of walking its clone.
+        let with_clone_preserved =
+            cfg!(target_os = "macos") && policy == ObjectIntegrityPolicy::Source;
         let recorded_integrities = self
             .file_cas
             .is_none()
-            .then(|| extracted_tree_integrities(&extracted))
+            .then(|| extracted_tree_integrities(&extracted, with_clone_preserved))
             .flatten();
         let streamed_integrities = match recorded_integrities {
-            Some(integrities) => Ok(integrities),
-            None => StreamedTreeBuilder::from_extraction(extracted.files).finish(tmp_dir),
+            Some((integrities, clone_preserved)) => Ok(StagedTreeDigests {
+                integrities,
+                clone_preserved,
+            }),
+            None => StreamedTreeBuilder::from_extraction(extracted.files)
+                .finish(tmp_dir)
+                .map(|integrities| StagedTreeDigests {
+                    integrities,
+                    clone_preserved: None,
+                }),
         };
         timings.finalize_tree_integrity_ms = tree_integrity_start.elapsed().as_millis();
         tracing::event!(name: "tree_walk_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = streamed_integrities.is_ok());
@@ -2370,7 +2391,7 @@ impl Store {
         object_dir: PathBuf,
         sri: &str,
         policy: ObjectIntegrityPolicy,
-        streamed_integrities: TreeIntegrities,
+        staged: StagedTreeDigests,
         prepared_cas: Option<PreparedSourceRecord>,
         mut timings: StageTimings,
     ) -> Result<(ExtractedObject, StageTimings), LpmError> {
@@ -2378,6 +2399,10 @@ impl Store {
         let finalize_start = std::time::Instant::now();
         tracing::event!(name: "sidecars_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
         let object_integrity_start = std::time::Instant::now();
+        let StagedTreeDigests {
+            integrities: streamed_integrities,
+            clone_preserved,
+        } = staged;
         // The default store keeps an object's identity in one record beside
         // its tree. v3 keeps it in the tree, where its CAS source reads it.
         let (integrities, record) = if self.file_cas.is_none() {
@@ -2388,7 +2413,8 @@ impl Store {
             let record = ObjectRecord::new(
                 sri,
                 object_identity.clone(),
-                super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities),
+                super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
+                    .with_clone_preserved(clone_preserved.clone()),
             );
             write_object_record_before_publish(&object_dir, &record)?;
             let integrities = TreeIntegrities {
@@ -2415,7 +2441,8 @@ impl Store {
         timings.symlink_count = stats.symlink_count;
         timings.unpacked_bytes = stats.unpacked_bytes;
         let object_integrity =
-            FreshObjectIntegrity::new(VerifiedObjectIntegrity::new(integrities.content));
+            FreshObjectIntegrity::new(VerifiedObjectIntegrity::new(integrities.content))
+                .with_clone_preserved(clone_preserved);
 
         if record.is_none() {
             tracing::event!(name: "sri_write_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
@@ -2641,7 +2668,7 @@ impl Store {
     ) -> Result<(ExtractedObject, String, StageTimings), LpmError> {
         let tmp_dir = &staging.path;
         let (streamed_integrities, prepared_cas, timings, computed_sri) =
-            self.extract_input_into_staging(input, tmp_dir, None)?;
+            self.extract_input_into_staging(input, tmp_dir, None, self.object_integrity_policy)?;
         let computed_sri = computed_sri.ok_or_else(|| {
             LpmError::Store("streamed object ingest did not compute a canonical SRI".into())
         })?;
@@ -4635,6 +4662,13 @@ struct PopulateObject<'a> {
     taken_copy: Option<super::link_preclone::TakenCopy>,
 }
 
+/// A staged object's tree digests, and what every clone of its tree keeps
+/// when extraction recorded enough to tell.
+struct StagedTreeDigests {
+    integrities: TreeIntegrities,
+    clone_preserved: Option<ClonePreservedDigests>,
+}
+
 struct PopulateIntoResult {
     sidecar: LinkMeta,
     timings: PopulateIntoTimings,
@@ -4708,6 +4742,7 @@ fn populate_into(
         })?;
     }
     let materialize_start = std::time::Instant::now();
+    let clone_started_nanos = super::integrity::now_nanos();
     let local_source = object.local_source;
     #[cfg(unix)]
     let adopted = object
@@ -4750,20 +4785,40 @@ fn populate_into(
         )?;
     } else {
         let package_metadata = match materialized_metadata_integrity {
-            Some(integrity) => integrity,
-            None => compute_tree_metadata_integrities(&pkg_dir)?,
-        };
-        write_link_tree_snapshot_unpublished(
-            tmp_dir,
-            &pkg_dir,
-            &TreeIntegrities {
-                content: object_integrity,
-                metadata: package_metadata.metadata,
-                metadata_no_ctime: package_metadata.metadata_no_ctime,
-                stats: ObjectTreeStats::default(),
-                content_schema: TreeContentSchema::SequentialV1,
+            Some(integrity) => Some(integrity),
+            None => match clone_preserved_for_link(
+                object.dir,
+                object.policy,
+                local_source,
+                object.fresh_object_integrity,
+            ) {
+                Some(preserved)
+                    if write_clone_preserved_link_snapshot_unpublished(
+                        tmp_dir,
+                        &pkg_dir,
+                        &object_integrity,
+                        &preserved,
+                        clone_started_nanos,
+                    )? =>
+                {
+                    None
+                }
+                _ => Some(compute_tree_metadata_integrities(&pkg_dir)?),
             },
-        )?;
+        };
+        if let Some(package_metadata) = package_metadata {
+            write_link_tree_snapshot_unpublished(
+                tmp_dir,
+                &pkg_dir,
+                &TreeIntegrities {
+                    content: object_integrity,
+                    metadata: package_metadata.metadata,
+                    metadata_no_ctime: package_metadata.metadata_no_ctime,
+                    stats: ObjectTreeStats::default(),
+                    content_schema: TreeContentSchema::SequentialV1,
+                },
+            )?;
+        }
     }
     timings.snapshot_ms = snapshot_start.elapsed().as_millis();
 
@@ -4790,6 +4845,124 @@ fn populate_into(
     timings.sidecar_ms = sidecar_start.elapsed().as_millis();
 
     Ok(PopulateIntoResult { sidecar, timings })
+}
+
+/// Reuse a link whose snapshot holds the clone-preserved digests of the
+/// object it was cloned from: the clone is unchanged while its entries still
+/// match them and every entry, the package directory included, keeps a
+/// change time from the clone's window. A tree staged before the clone and
+/// moved in later carries earlier change times; an edit afterwards, later
+/// ones. Once the package's shallow guard is past the racily clean window,
+/// the snapshot is rewritten from this walk as a strict one, so later checks
+/// can rely on that guard.
+#[allow(clippy::too_many_arguments)]
+fn clone_preserved_link_reuse(
+    dir: &Path,
+    package_dir: &Path,
+    snapshot: &super::integrity::TreeSnapshot,
+    trust_restored: bool,
+    allow_snapshot_writes: bool,
+    observed_guard: Option<super::integrity::ShallowPackageGuard>,
+    sidecar_mtime: Option<std::time::SystemTime>,
+) -> Result<Option<LinkEntryReuseHit>, LpmError> {
+    // The strict digest only matters for a rewrite, and the whole-second one
+    // only for a restored store, so the usual check hashes one digest.
+    let heal_guard = observed_guard.filter(|guard| guard.is_non_racy());
+    let check = compute_tree_clone_check(package_dir, heal_guard.is_some(), trust_restored)?;
+    let in_clone_window = |change_time: i128| {
+        matches!(
+            (snapshot.cloned_after_nanos, snapshot.snapshot_captured_at_nanos),
+            (Some(cloned_after), Some(cloned_at))
+                if cloned_after <= change_time && change_time <= cloned_at
+        )
+    };
+    let unchanged_since_clone = check.clone == snapshot.metadata_integrity
+        // A clock set back since the clone would let later edits look older.
+        && snapshot
+            .snapshot_captured_at_nanos
+            .is_some_and(|cloned_at| cloned_at <= super::integrity::now_nanos())
+        && (check.min_change_time_nanos > check.max_change_time_nanos
+            || (in_clone_window(check.min_change_time_nanos)
+                && in_clone_window(check.max_change_time_nanos)))
+        && package_dir_change_time(package_dir, observed_guard).is_some_and(in_clone_window);
+    if unchanged_since_clone {
+        let (Some(strict), Some(guard)) = (check.strict, heal_guard) else {
+            return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+        };
+        // Only a store restored under `LPM_TRUST_RESTORED_STORE` reads a
+        // ctime-free digest, so only such a run hashes one into the healed
+        // snapshot; elsewhere it would add a third digest to the first warm
+        // install, and a snapshot may lack it.
+        if allow_snapshot_writes {
+            refresh_link_snapshot_shallow_guard_with_guard_best_effort(
+                dir,
+                snapshot,
+                &strict,
+                check.strict_no_ctime.as_deref(),
+                guard,
+            );
+            return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+        }
+        return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
+            sidecar_mtime,
+            Some(DeferredLinkSnapshotHeal::ShallowGuard {
+                snapshot: Box::new(snapshot.clone()),
+                expected_metadata: strict,
+                expected_no_ctime: check.strict_no_ctime,
+                observed_guard: guard,
+            }),
+        )));
+    }
+    // A restored archive resets every change time. Trust it only as far as
+    // `LPM_TRUST_RESTORED_STORE` asks, and keep the snapshot as it is.
+    if trust_restored
+        && check.restored.is_some()
+        && snapshot.metadata_integrity_no_ctime == check.restored
+    {
+        return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+    }
+    Ok(None)
+}
+
+fn package_dir_change_time(
+    package_dir: &Path,
+    observed_guard: Option<super::integrity::ShallowPackageGuard>,
+) -> Option<i128> {
+    if let Some(change_time) = observed_guard.and_then(|guard| guard.package_dir_ctime_nanos) {
+        return Some(change_time);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::symlink_metadata(package_dir).ok()?;
+        Some(i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = package_dir;
+        None
+    }
+}
+
+/// The [`ClonePreservedDigests`] a link cloned from `object_dir` can take in
+/// place of walking the clone: only under Source policy, since Tree policy
+/// checks links against their own strict metadata, and never for a
+/// local-source object, which keeps Tree integrity.
+fn clone_preserved_for_link<'a>(
+    object_dir: &Path,
+    policy: ObjectIntegrityPolicy,
+    local_source: bool,
+    fresh: Option<&'a FreshObjectIntegrity>,
+) -> Option<Cow<'a, ClonePreservedDigests>> {
+    if policy != ObjectIntegrityPolicy::Source || local_source {
+        return None;
+    }
+    match fresh {
+        Some(fresh) => fresh.clone_preserved().map(Cow::Borrowed),
+        None => read_object_tree_snapshot(object_dir)
+            .and_then(|snapshot| snapshot.clone_preserved)
+            .map(Cow::Owned),
+    }
 }
 
 fn create_sibling_symlink(
@@ -5173,14 +5346,32 @@ fn link_entry_is_reusable(
         } else {
             None
         };
-        if let (Some(recorded_guard), Some(current_guard)) = (
-            wants_guard.then(|| snapshot.shallow_guard()).flatten(),
-            observed_guard,
-        ) && current_guard.matches_non_racy(&recorded_guard)
+        // A clone-preserved snapshot's guard only saw the package's root, so
+        // its first reuse always checks the clone's whole tree.
+        if snapshot.metadata_basis == MetadataBasis::Strict
+            && let (Some(recorded_guard), Some(current_guard)) = (
+                wants_guard.then(|| snapshot.shallow_guard()).flatten(),
+                observed_guard,
+            )
+            && current_guard.matches_non_racy(&recorded_guard)
         {
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
-        if !trust_restored {
+        if snapshot.metadata_basis == MetadataBasis::ClonePreserved {
+            if source_policy
+                && let Some(hit) = clone_preserved_link_reuse(
+                    dir,
+                    &package_dir,
+                    snapshot,
+                    trust_restored,
+                    allow_snapshot_writes,
+                    observed_guard,
+                    sidecar_mtime,
+                )?
+            {
+                return Ok(Some(hit));
+            }
+        } else if !trust_restored {
             let actual_metadata = compute_tree_metadata_integrity(&package_dir)?;
             if actual_metadata == snapshot.metadata_integrity {
                 if allow_snapshot_writes && wants_guard {

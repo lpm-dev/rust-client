@@ -10,7 +10,7 @@ use super::object_record::{
     replace_object_record, settle_object_record_after_publish, write_object_record_before_publish,
 };
 use super::tree_hash::{
-    TreeContentSchema, TreeIntegrities, compute_object_tree_integrities,
+    ClonePreservedDigests, TreeContentSchema, TreeIntegrities, compute_object_tree_integrities,
     compute_object_tree_integrities_for_schema, compute_tree_metadata_integrity,
 };
 
@@ -230,6 +230,38 @@ pub(crate) struct TreeSnapshot {
     pub(crate) package_dir_entry_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) snapshot_captured_at_nanos: Option<i128>,
+    /// For an object: the digests every clone of its tree keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clone_preserved: Option<ClonePreservedDigests>,
+    /// For a link with [`MetadataBasis::ClonePreserved`]: when its clone
+    /// started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cloned_after_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "MetadataBasis::is_strict")]
+    pub(crate) metadata_basis: MetadataBasis,
+}
+
+/// What a snapshot's `metadata_integrity` and `metadata_integrity_no_ctime`
+/// digest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MetadataBasis {
+    /// The tree's own entries, change times included in the first.
+    #[default]
+    Strict,
+    /// For a link cloned from an object without walking the clone: the
+    /// object's [`ClonePreservedDigests`], `clone` then `restored`. The
+    /// clone gave every entry a change time between `cloned_after_nanos`
+    /// and `snapshot_captured_at_nanos`, so the clone is unchanged while its
+    /// entries, its package directory included, still match the digests and
+    /// keep change times inside that window.
+    ClonePreserved,
+}
+
+impl MetadataBasis {
+    fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
 }
 
 impl TreeSnapshot {
@@ -254,7 +286,15 @@ impl TreeSnapshot {
             package_json_ctime_nanos: None,
             package_dir_entry_count: None,
             snapshot_captured_at_nanos: None,
+            clone_preserved: None,
+            cloned_after_nanos: None,
+            metadata_basis: MetadataBasis::Strict,
         }
+    }
+
+    pub(crate) fn with_clone_preserved(mut self, digests: Option<ClonePreservedDigests>) -> Self {
+        self.clone_preserved = digests;
+        self
     }
 
     pub(crate) fn of_object_tree(integrities: &TreeIntegrities) -> Self {
@@ -279,6 +319,20 @@ impl TreeSnapshot {
                 .metadata_integrity_no_ctime
                 .as_deref()
                 .is_none_or(valid_sha256_integrity)
+            && self
+                .clone_preserved
+                .as_ref()
+                .is_none_or(ClonePreservedDigests::is_valid)
+            && match self.metadata_basis {
+                MetadataBasis::Strict => true,
+                MetadataBasis::ClonePreserved => {
+                    self.metadata_integrity_no_ctime.is_some()
+                        && matches!(
+                            (self.cloned_after_nanos, self.snapshot_captured_at_nanos),
+                            (Some(cloned_after), Some(cloned_at)) if cloned_after <= cloned_at
+                        )
+                }
+            }
     }
 
     pub(crate) fn content_schema(&self) -> TreeContentSchema {
@@ -297,6 +351,10 @@ impl TreeSnapshot {
             captured_at_nanos: self.snapshot_captured_at_nanos,
         })
     }
+}
+
+pub(crate) fn now_nanos() -> i128 {
+    system_time_nanos(std::time::SystemTime::now())
 }
 
 fn system_time_nanos(time: std::time::SystemTime) -> i128 {
@@ -414,22 +472,39 @@ impl VerifiedObjectIntegrity {
 
 /// Object digest produced by the extraction path for immediate link populate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FreshObjectIntegrity(VerifiedObjectIntegrity);
+pub struct FreshObjectIntegrity {
+    digest: VerifiedObjectIntegrity,
+    clone_preserved: Option<ClonePreservedDigests>,
+}
 
 impl FreshObjectIntegrity {
     #[inline]
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.digest.as_str()
     }
 
     #[inline]
     pub(crate) fn new(digest: VerifiedObjectIntegrity) -> Self {
-        Self(digest)
+        Self {
+            digest,
+            clone_preserved: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_clone_preserved(mut self, digests: Option<ClonePreservedDigests>) -> Self {
+        self.clone_preserved = digests;
+        self
     }
 
     #[inline]
     pub(crate) fn as_verified(&self) -> &VerifiedObjectIntegrity {
-        &self.0
+        &self.digest
+    }
+
+    #[inline]
+    pub(crate) fn clone_preserved(&self) -> Option<&ClonePreservedDigests> {
+        self.clone_preserved.as_ref()
     }
 }
 
@@ -765,8 +840,9 @@ pub(crate) fn remove_object_metadata_dir_best_effort(object_dir: &Path) {
 /// junction that would lead a read or removal beneath it out of the store.
 pub(crate) fn parent_is_real_dir(path: &Path) -> bool {
     path.parent().is_some_and(|dir| {
-        std::fs::symlink_metadata(dir)
-            .is_ok_and(|metadata| metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata))
+        std::fs::symlink_metadata(dir).is_ok_and(|metadata| {
+            metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata)
+        })
     })
 }
 
@@ -1438,13 +1514,19 @@ pub(crate) fn refresh_link_snapshot_shallow_guard_with_guard_best_effort(
     if !shallow_guard.is_non_racy() && !needs_backfill {
         return;
     }
+    // A clone-preserved snapshot keeps its whole-second clone digest in the
+    // ctime-free slot, which means something else in a strict snapshot.
+    let kept_no_ctime = match snapshot.metadata_basis {
+        MetadataBasis::Strict => snapshot.metadata_integrity_no_ctime.as_deref(),
+        MetadataBasis::ClonePreserved => None,
+    };
     if let Err(error) = write_tree_snapshot_fields(
         dir,
         snapshot.content_schema(),
         &snapshot.content_integrity,
         snapshot.layout_content_integrity.as_deref(),
         actual_metadata_integrity,
-        actual_metadata_no_ctime.or(snapshot.metadata_integrity_no_ctime.as_deref()),
+        actual_metadata_no_ctime.or(kept_no_ctime),
         Some(shallow_guard),
         false,
     ) {
@@ -1549,6 +1631,70 @@ fn write_tree_snapshot_fields(
     shallow_guard: Option<ShallowPackageGuard>,
     unpublished: bool,
 ) -> Result<(), LpmError> {
+    write_tree_snapshot_with_basis(
+        dir,
+        content_schema,
+        content_integrity,
+        layout_content_integrity,
+        metadata_integrity,
+        metadata_integrity_no_ctime,
+        shallow_guard,
+        unpublished,
+        MetadataBasis::Strict,
+        None,
+    )
+}
+
+/// Write the snapshot of a link cloned from an object whose
+/// [`ClonePreservedDigests`] are known, in place of walking the clone that
+/// started at `cloned_after_nanos`. `false` when the package has no shallow
+/// guard to take the end of the clone from; walk the clone then.
+pub(crate) fn write_clone_preserved_link_snapshot_unpublished(
+    dir: &Path,
+    package_dir: &Path,
+    content_integrity: &str,
+    preserved: &ClonePreservedDigests,
+    cloned_after_nanos: i128,
+) -> Result<bool, LpmError> {
+    let Some(shallow_guard) = read_shallow_package_guard(package_dir) else {
+        return Ok(false);
+    };
+    // Reuse checks every change time against [cloned_after, captured_at]; a
+    // clock that stepped back between the two leaves no window to check.
+    if shallow_guard
+        .captured_at_nanos
+        .is_none_or(|captured_at| captured_at < cloned_after_nanos)
+    {
+        return Ok(false);
+    }
+    write_tree_snapshot_with_basis(
+        dir,
+        TreeContentSchema::SequentialV1,
+        content_integrity,
+        None,
+        &preserved.clone,
+        Some(&preserved.restored),
+        Some(shallow_guard),
+        true,
+        MetadataBasis::ClonePreserved,
+        Some(cloned_after_nanos),
+    )?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tree_snapshot_with_basis(
+    dir: &Path,
+    content_schema: TreeContentSchema,
+    content_integrity: &str,
+    layout_content_integrity: Option<&str>,
+    metadata_integrity: &str,
+    metadata_integrity_no_ctime: Option<&str>,
+    shallow_guard: Option<ShallowPackageGuard>,
+    unpublished: bool,
+    metadata_basis: MetadataBasis,
+    cloned_after_nanos: Option<i128>,
+) -> Result<(), LpmError> {
     let snapshot = TreeSnapshot {
         schema: content_schema.snapshot_schema(),
         content_integrity: content_integrity.to_owned(),
@@ -1562,6 +1708,9 @@ fn write_tree_snapshot_fields(
         package_json_ctime_nanos: shallow_guard.and_then(|guard| guard.package_json_ctime_nanos),
         package_dir_entry_count: shallow_guard.and_then(|guard| guard.package_dir_entry_count),
         snapshot_captured_at_nanos: shallow_guard.and_then(|guard| guard.captured_at_nanos),
+        clone_preserved: None,
+        cloned_after_nanos,
+        metadata_basis,
     };
     let bytes = serde_json::to_vec(&snapshot).map_err(|e| {
         LpmError::Store(format!(
