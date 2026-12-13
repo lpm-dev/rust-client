@@ -164,9 +164,9 @@ def built_package(packages_by_release, line):
 
 def linked_packages(metadata_by_target, trees_by_target):
     """The packages linked into lpm-env-ffi for any of the targets: those each target's
-    `cargo tree` lists for building lpm-env-ffi alone, other than workspace members and
-    proc macros. `cargo metadata` resolves features for the whole workspace, so its graph
-    can reach crates the engine's own build leaves out; it only supplies each package's details."""
+    `cargo tree` lists for building lpm-env-ffi alone, other than workspace members.
+    `cargo metadata` resolves features for the whole workspace, so its graph can reach
+    crates the engine's own build leaves out; it only supplies each package's details."""
     linked = {}
     for metadata, tree in zip(metadata_by_target, trees_by_target, strict=True):
         packages_by_release = {}
@@ -183,7 +183,7 @@ def linked_packages(metadata_by_target, trees_by_target):
             package = built_package(packages_by_release, line)
             if index == 0 and (package['name'] != 'lpm-env-ffi' or package['id'] not in workspace):
                 raise RuntimeError('`cargo tree` starts at ' + text + ' instead of lpm-env-ffi')
-            if package['id'] not in workspace and not any('proc-macro' in target['kind'] for target in package['targets']):
+            if package['id'] not in workspace:
                 linked[package['id']] = package
     return sorted(linked.values(), key=lambda package: (package['name'], package['version'], package['id']))
 
@@ -350,9 +350,10 @@ def export_locked(root, target_dir, output):
             raise RuntimeError('The engine library names a local path, so another computer could never rebuild it: ' + ', '.join(leaked))
         subprocess.run(['xcodebuild', '-create-xcframework', '-library', str(library), '-headers', str(frozen / 'crates/lpm-env-ffi/include'), '-output', str(artifact)], env=env, check=True)
         files = {str(path.relative_to(staging)): file_hash(path) for path in artifact.rglob('*') if path.is_file()}
-        # Not offline: metadata resolves every workspace package, beyond what building lpm-env-ffi fetched.
+        # Metadata resolves every workspace package, beyond what building lpm-env-ffi fetched, so only the tree runs offline.
+        # The tree leaves out proc macros, which only run while compiling; one it marks matches no package and stops the export.
         metadata = [json.loads(subprocess.check_output(['cargo', '+' + toolchain, 'metadata', '--locked', '--format-version', '1', '--filter-platform', target], cwd=frozen, env=env)) for target in targets]
-        trees = [subprocess.check_output(['cargo', '+' + toolchain, 'tree', '--locked', '-p', 'lpm-env-ffi', '--target', target, '--edges', 'normal,no-proc-macro', '--prefix', 'none', '--format', '{p}'],
+        trees = [subprocess.check_output(['cargo', '+' + toolchain, 'tree', '--locked', '--offline', '-p', 'lpm-env-ffi', '--target', target, '--edges', 'normal,no-proc-macro', '--prefix', 'none', '--format', '{p}'],
                                          cwd=frozen, env=env, text=True) for target in targets]
         licenses = sysroot / 'share/doc/rust'
         notices = third_party_notices(
