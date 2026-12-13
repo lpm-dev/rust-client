@@ -28,12 +28,10 @@ rusqlite = { version = "0.43", features = ["backup", "bundled", "fallible_uint",
 rand = { workspace = true }
 subtle = "2"
 thiserror = { workspace = true }
-tower = "0.5"
 
 [dev-dependencies]
 lpm-common = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-reqwest = { workspace = true }
 tempfile = "3"
 
 [target.'cfg(unix)'.dev-dependencies]

@@ -904,7 +904,6 @@ dependencies = [
  "lpm-common",
  "rustix",
  "tar",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -967,7 +966,6 @@ dependencies = [
  "lpm-common",
  "node-semver",
  "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]

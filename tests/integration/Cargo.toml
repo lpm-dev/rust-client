@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[dependencies]
+[dev-dependencies]
 lpm-lockfile = { path = "../../crates/lpm-lockfile" }
 lpm-workspace = { path = "../../crates/lpm-workspace" }
 lpm-migrate = { path = "../../crates/lpm-migrate" }

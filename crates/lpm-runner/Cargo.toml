@@ -26,7 +26,6 @@ socket2 = "0.6"
 hex = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
-owo-colors = { workspace = true }
 toml = { workspace = true }
 
 parking_lot = { workspace = true }

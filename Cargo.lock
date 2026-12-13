@@ -3454,7 +3454,6 @@ dependencies = [
  "aes-gcm",
  "base64 0.23.1",
  "core-foundation 0.10.1",
- "dirs",
  "hex",
  "libc",
  "lpm-common",
@@ -3498,7 +3497,6 @@ dependencies = [
  "sha2 0.11.3",
  "shlex",
  "tempfile",
- "thiserror 2.0.21",
  "time",
  "tracing",
  "windows-sys 0.101.0",
@@ -3538,7 +3536,6 @@ dependencies = [
  "futures-util",
  "gag",
  "glob",
- "globset",
  "hex",
  "hmac 0.13.0",
  "http",
@@ -3716,7 +3713,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "tempfile",
  "tracing",
  "url",
  "windows-sys 0.101.0",
@@ -3780,7 +3776,6 @@ dependencies = [
  "cap-std",
  "crypto_box",
  "hex",
- "libc",
  "lpm-common",
  "lpm-env",
  "lpm-env-backup",
@@ -3833,7 +3828,6 @@ dependencies = [
  "rustix",
  "tar",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -3897,7 +3891,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tower",
  "tower-http 0.7.1",
  "tracing",
 ]
@@ -3949,7 +3942,6 @@ dependencies = [
  "sha2 0.11.3",
  "tar",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -4002,10 +3994,6 @@ dependencies = [
  "if-addrs",
  "lpm-common",
  "qrcode",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -4065,11 +4053,9 @@ dependencies = [
  "base64 0.23.1",
  "brotli",
  "bytes",
- "dirs",
  "flate2",
  "futures",
  "hex",
- "hmac 0.13.0",
  "httpdate",
  "libc",
  "lpm-auth",
@@ -4125,7 +4111,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "version-ranges",
  "wiremock",
 ]
@@ -4146,7 +4131,6 @@ dependencies = [
  "lpm-runtime",
  "lpm-vault",
  "lpm-workspace",
- "owo-colors",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",
@@ -4176,7 +4160,6 @@ dependencies = [
  "dirs",
  "flate2",
  "hex",
- "indicatif",
  "lpm-common",
  "lpm-extractor",
  "lpm-http",
@@ -4270,7 +4253,6 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4330,7 +4312,6 @@ dependencies = [
  "subtle",
  "tar",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -4358,7 +4339,6 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -4378,7 +4358,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4431,7 +4410,6 @@ dependencies = [
  "lpm-env-companion",
  "lpm-http",
  "lpm-keyring",
- "lpm-workspace",
  "objc2",
  "objc2-foundation",
  "objc2-local-authentication",

@@ -15,7 +15,6 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 async-trait = "0.1"
 sha2 = { workspace = true }
 getrandom = "0.4"
