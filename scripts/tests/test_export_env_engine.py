@@ -308,8 +308,9 @@ class EngineExportTests(unittest.TestCase):
             self.assertEqual((output / 'provenance.json').read_bytes(), b'old provenance')
 
     def test_notices_read_the_dependency_graph_with_a_cargo_cache_holding_only_what_the_engine_build_fetched(self):
-        """A clean runner's cache holds what building lpm-env-ffi fetched, while `cargo metadata` and
-        `cargo tree` resolve every workspace package, which they can't fetch offline."""
+        """A clean runner's cache holds what building lpm-env-ffi fetched, while `cargo metadata`
+        resolves every workspace package, which it can't fetch offline. Neither it nor `cargo tree` runs
+        offline."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'source'
             write_sources(root)
@@ -612,6 +613,22 @@ class ThirdPartyNoticeTests(unittest.TestCase):
         self.assertEqual([entry['id'] for entry in exporter.linked_packages([graph], [tree(ffi, patched)])], ['zxcvbn patched'])
         self.assertEqual([entry['id'] for entry in exporter.linked_packages([graph], [tree(ffi, released)])], [released['id']])
 
+    def test_a_tree_that_is_empty_or_does_not_start_at_the_engine_stops_the_notices(self):
+        ffi, serde = package('lpm-env-ffi', source=None), package('serde')
+        graph = metadata([ffi, serde], {})
+        for build in ['', tree(serde, ffi)]:
+            with self.subTest(build=build), self.assertRaisesRegex(RuntimeError, 'lpm-env-ffi'):
+                exporter.linked_packages([graph], [build])
+
+    def test_a_line_s_source_must_match_the_package_even_when_one_package_has_its_name_and_version(self):
+        ffi = package('lpm-env-ffi', source=None)
+        released = package('zxcvbn', version='3.1.1')
+        patched = package('zxcvbn', version='3.1.1', source=None, directory=Path('/repository/vendor/zxcvbn'))
+        elsewhere = package('zxcvbn', version='3.1.1', source=None, directory=Path('/elsewhere/zxcvbn'))
+        for listed, built in [(released, patched), (patched, released), (patched, elsewhere)]:
+            with self.subTest(listed=listed['manifest_path'], built=built['manifest_path']), self.assertRaisesRegex(RuntimeError, 'zxcvbn 3.1.1'):
+                exporter.linked_packages([metadata([ffi, listed], {}, workspace=[ffi['id']])], [tree(ffi, built)])
+
     def test_a_build_package_the_metadata_lacks_or_an_unreadable_line_stops_the_notices(self):
         ffi = package('lpm-env-ffi', source=None)
         graph = metadata([ffi], {})
@@ -678,7 +695,7 @@ class ConcurrentEngineExportTests(unittest.TestCase):
         import time
         import shutil
         child = r'''
-import collections, importlib.util, pathlib, shutil, subprocess, sys, time
+import collections, importlib.util, json, pathlib, shutil, subprocess, sys, time
 script, root, target, output, signal, sysroot = map(pathlib.Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('exporter', script)
 module = importlib.util.module_from_spec(spec)
@@ -687,7 +704,7 @@ usage = collections.namedtuple('usage', 'total used free')
 module.shutil.disk_usage = lambda path: usage(1 << 40, 0, 1 << 40)
 marker = (root / 'crates/lpm-env/src/lib.rs').read_text()
 paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
-engine_metadata = '{"packages": [{"id": "ffi", "name": "lpm-env-ffi", "version": "1.0.0", "source": null, "targets": []}], "workspace_members": ["ffi"], "resolve": {"nodes": [{"id": "ffi", "deps": []}]}}'
+engine_metadata = json.dumps({"packages": [{"id": "ffi", "name": "lpm-env-ffi", "version": "1.0.0", "source": None, "targets": [], "manifest_path": str(root / 'crates/lpm-env-ffi/Cargo.toml')}], "workspace_members": ["ffi"], "resolve": {"nodes": [{"id": "ffi", "deps": []}]}})
 engine_tree = 'lpm-env-ffi v1.0.0 (' + str(root / 'crates/lpm-env-ffi') + ')\n'
 module.subprocess.check_output = lambda args, **kwargs: (str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n') if args[0] == 'rustc' else (engine_tree if 'tree' in args else engine_metadata) if args[0] == 'cargo' else (root / args[2].split(':', 1)[1]).read_bytes() if args[1] == 'show' else paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 def command(args, **kwargs):
