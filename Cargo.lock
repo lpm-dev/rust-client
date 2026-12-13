@@ -3713,7 +3713,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "tempfile",
  "tracing",
  "url",
  "windows-sys 0.101.0",
@@ -3777,7 +3776,6 @@ dependencies = [
  "cap-std",
  "crypto_box",
  "hex",
- "libc",
  "lpm-common",
  "lpm-env",
  "lpm-env-backup",
@@ -3996,7 +3994,6 @@ dependencies = [
  "if-addrs",
  "lpm-common",
  "qrcode",
- "tempfile",
  "tracing",
 ]
 
@@ -4114,7 +4111,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "version-ranges",
  "wiremock",
 ]

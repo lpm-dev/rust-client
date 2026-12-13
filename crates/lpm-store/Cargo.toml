@@ -41,7 +41,6 @@ lpm-common = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 flate2 = "1"
 tar = "0.4"
-serde_json = { workspace = true }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]

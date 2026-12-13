@@ -20,8 +20,5 @@ crossterm = "0.29"
 [target.'cfg(windows)'.dependencies]
 crossterm = "0.29"
 
-[dev-dependencies]
-tempfile = "3"
-
 [lints]
 workspace = true

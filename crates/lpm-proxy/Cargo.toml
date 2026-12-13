@@ -38,6 +38,8 @@ windows-sys = { version = "0.101", features = [
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 reqwest = { workspace = true }
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
 x509-parser = "0.18"
 
 [lints]

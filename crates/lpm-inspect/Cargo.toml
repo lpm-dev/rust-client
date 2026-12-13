@@ -32,7 +32,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 lpm-common = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-reqwest = { workspace = true }
 tempfile = "3"
 
 [target.'cfg(unix)'.dev-dependencies]

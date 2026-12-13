@@ -17,7 +17,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-globset = "0.4"
+globset = { workspace = true }
 tar = { workspace = true }
 flate2 = { workspace = true }
 glob = { workspace = true }
