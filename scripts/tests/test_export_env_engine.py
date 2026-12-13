@@ -58,6 +58,28 @@ def fake_sysroot(directory):
 
 
 ENGINE_METADATA = json.dumps(metadata([package('lpm-env-ffi', source=None)], {}))
+
+
+def tree(*packages):
+    """`cargo tree --prefix none --format {p}` output listing packages as Cargo prints them: a proc macro
+    marked, and a package without a source naming its directory."""
+    return ''.join(entry['name'] + ' v' + entry['version']
+                   + (' (proc-macro)' if any('proc-macro' in target['kind'] for target in entry['targets']) else '')
+                   + ('' if entry['source'] else ' (' + str(Path(entry['manifest_path']).parent) + ')') + '\n'
+                   for entry in packages)
+
+
+def repeated(*packages):
+    """The lines `cargo tree` prints for packages it has already listed."""
+    return tree(*packages).replace('\n', ' (*)\n')
+
+
+ENGINE_TREE = tree(package('lpm-env-ffi', source=None))
+
+
+def engine_cargo(args, **kwargs):
+    """What a stubbed `cargo` call the export reads prints."""
+    return ENGINE_TREE if 'tree' in args else ENGINE_METADATA
 RUSTC_COMMIT = 'c' * 40
 RUSTC_VERSION = 'rustc 1.23.4 (cccccccc 2026-01-01)\nhost: aarch64-apple-darwin\ncommit-hash: ' + RUSTC_COMMIT + '\n'
 PINNED_TOOLCHAIN = '1.23.4'
@@ -263,7 +285,7 @@ class EngineExportTests(unittest.TestCase):
                 if args[:2] == ['git', 'show']: return (root / args[2].split(':', 1)[1]).read_bytes()
                 if args[0] == 'rustc':
                     return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
-                if args[0] == 'cargo': return ENGINE_METADATA
+                if args[0] == 'cargo': return engine_cargo(args)
                 return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
             target = Path(temporary) / 'target'
@@ -292,9 +314,10 @@ class EngineExportTests(unittest.TestCase):
             self.assertEqual((output / 'LPMEnv.xcframework/old').read_bytes(), b'old bundle')
             self.assertEqual((output / 'provenance.json').read_bytes(), b'old provenance')
 
-    def test_notices_read_metadata_with_a_cargo_cache_holding_only_what_the_engine_build_fetched(self):
+    def test_notices_read_the_dependency_graph_with_a_cargo_cache_holding_only_what_the_engine_build_fetched(self):
         """A clean runner's cache holds what building lpm-env-ffi fetched, while `cargo metadata`
-        resolves every workspace package, which it can't fetch offline."""
+        resolves every workspace package, which it can't fetch offline. `cargo tree` reads only what the
+        build fetched."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'source'
             write_sources(root)
@@ -321,20 +344,63 @@ class EngineExportTests(unittest.TestCase):
                 if args[0] == 'rustc':
                     return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
                 if args[:3] == ['cargo', '+' + PINNED_TOOLCHAIN, 'metadata']:
-                    if 'workspace dependencies' not in cache:
-                        if '--offline' in args:
-                            raise subprocess.CalledProcessError(101, args, stderr=b'attempting to make an HTTP request, but --offline was specified')
-                        cache.add('workspace dependencies')
-                    return ENGINE_METADATA
+                    if '--offline' in args and 'workspace dependencies' not in cache:
+                        raise subprocess.CalledProcessError(101, args, stderr=b'attempting to make an HTTP request, but --offline was specified')
+                    cache.add('workspace dependencies')
+                    return engine_cargo(args)
+                if args[:3] == ['cargo', '+' + PINNED_TOOLCHAIN, 'tree']:
+                    self.assertIn('engine dependencies', cache)
+                    return engine_cargo(args)
                 return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
             with patch.object(exporter.subprocess, 'run', side_effect=command), patch.object(exporter.subprocess, 'check_output', side_effect=read):
                 exporter.export(root, Path(temporary) / 'target', output)
             self.assertIn('The Rust standard library', (output / exporter.NOTICES).read_text())
 
-    def exported_with(self, root, temporary, output, built, on_build=lambda directory, env: None):
+    def test_notices_list_what_building_the_engine_alone_links_and_no_crate_only_the_workspace_reaches(self):
+        """`cargo metadata` resolves features for the whole workspace, so its graph can reach a crate that
+        another member's features pull in. The engine is built alone, and links what `cargo tree` lists
+        for that build."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'source'
+            write_sources(root)
+            output = Path(temporary) / 'engine'
+            ffi = package('lpm-env-ffi', source=None)
+            getrandom = package('getrandom', version='0.4.3', directory=Path(temporary) / 'registry/getrandom-0.4.3')
+            rand_core = package('rand_core', version='0.10.1', directory=Path(temporary) / 'registry/rand_core-0.10.1')
+            for entry in (getrandom, rand_core):
+                directory = Path(entry['manifest_path']).parent
+                directory.mkdir(parents=True)
+                (directory / 'LICENSE-MIT').write_text('Permission is hereby granted, by the ' + entry['name'] + ' authors.\n')
+            graph = json.dumps(metadata([ffi, getrandom, rand_core], {ffi['id']: [(getrandom['id'], None)], getrandom['id']: [(rand_core['id'], None)]}))
+            builds, trees = [], []
+
+            def cargo(args, **kwargs):
+                if 'tree' in args:
+                    trees.append((args, kwargs))
+                    return tree(ffi, getrandom)
+                return graph
+
+            self.exported_with(root, temporary, output, [], on_build=lambda directory, env: builds.append((directory, env)), cargo=cargo)
+            notices = (output / exporter.NOTICES).read_text()
+            self.assertIn('<b>getrandom</b> 0.4.3', notices)
+            self.assertNotIn('rand_core', notices)
+            self.assertEqual([args[args.index('--target') + 1] for args, _ in trees], ['aarch64-apple-darwin', 'x86_64-apple-darwin'])
+            for (args, kwargs), (directory, env) in zip(trees, builds, strict=True):
+                self.assertEqual(args[args.index('-p') + 1], 'lpm-env-ffi')
+                self.assertEqual(args[args.index('--edges') + 1], 'normal,no-proc-macro')
+                self.assertEqual(args[args.index('--prefix') + 1], 'none')
+                self.assertEqual(args[args.index('--format') + 1], '{p}')
+                self.assertEqual(args[args.index('--color') + 1], 'never')
+                self.assertIn('--locked', args)
+                self.assertIn('--offline', args)
+                self.assertNotIn('--all-features', args)
+                self.assertEqual((kwargs['cwd'], kwargs['env']), (directory, env))
+
+    def exported_with(self, root, temporary, output, built, on_build=lambda directory, env: None, cargo=engine_cargo):
         """Export root with stubbed tools, recording the toolchain each cargo and rustc call names in built.
-        on_build sees the directory and environment of each Cargo build."""
+        on_build sees the directory and environment of each Cargo build, and cargo gives what each `cargo`
+        call the export reads prints."""
         paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
         sysroot = fake_sysroot(Path(temporary) / 'sysroot')
 
@@ -358,7 +424,7 @@ class EngineExportTests(unittest.TestCase):
                 built.append(args[1])
             if args[0] == 'rustc':
                 return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
-            if args[0] == 'cargo': return ENGINE_METADATA
+            if args[0] == 'cargo': return cargo(args, **kwargs)
             return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
         with patch.object(exporter.subprocess, 'run', side_effect=command), patch.object(exporter.subprocess, 'check_output', side_effect=read):
@@ -431,7 +497,7 @@ class EngineExportTests(unittest.TestCase):
             output = Path(temporary) / 'engine'
             built = []
             self.exported_with(root, temporary, output, built)
-            self.assertEqual(len(built), 6)
+            self.assertEqual(len(built), 8)
             self.assertEqual(set(built), {'+' + PINNED_TOOLCHAIN})
             self.assertEqual(json.loads((output / 'provenance.json').read_text())['toolchain'], PINNED_TOOLCHAIN)
 
@@ -535,21 +601,73 @@ class EngineExportTests(unittest.TestCase):
 
 
 class ThirdPartyNoticeTests(unittest.TestCase):
-    def test_linked_packages_follow_normal_dependencies_on_every_target(self):
+    def test_linked_packages_are_every_target_s_build_without_workspace_members(self):
         ffi, env = package('lpm-env-ffi', source=None), package('lpm-env', source=None)
-        serde, derive, syn = package('serde'), package('serde_derive', proc_macro=True), package('syn')
-        cc, tempfile_crate, foundation = package('cc'), package('tempfile'), package('core-foundation')
-        edges = {ffi['id']: [(env['id'], None), (derive['id'], None), (cc['id'], 'build'), (tempfile_crate['id'], 'dev')], env['id']: [(serde['id'], None)], derive['id']: [(syn['id'], None)]}
-        arm = metadata([ffi, env, serde, derive, syn, cc, tempfile_crate], edges)
-        intel = metadata([ffi, env, serde, derive, syn, cc, tempfile_crate, foundation], dict(edges, **{ffi['id']: edges[ffi['id']] + [(foundation['id'], None)]}))
-        self.assertEqual([entry['name'] for entry in exporter.linked_packages([arm, intel])], ['core-foundation', 'serde'])
+        serde, libc, foundation = package('serde'), package('libc'), package('core-foundation')
+        packages = [ffi, env, serde, libc, foundation]
+        builds = [tree(ffi, env, serde, libc), tree(ffi, env, serde, foundation) + repeated(serde, env)]
+        self.assertEqual([entry['name'] for entry in exporter.linked_packages([metadata(packages, {})] * 2, builds)], ['core-foundation', 'libc', 'serde'])
+
+    def test_a_proc_macro_line_stops_the_notices(self):
+        """`--edges no-proc-macro` leaves proc macros out of the tree; Cargo marks one it does list."""
+        ffi, derive = package('lpm-env-ffi', source=None), package('serde_derive', proc_macro=True)
+        with self.assertRaisesRegex(RuntimeError, 'serde_derive 1.0.0'):
+            exporter.linked_packages([metadata([ffi, derive], {})], [tree(ffi, derive)])
+
+    def test_linked_packages_leave_out_a_crate_only_the_whole_workspace_s_features_reach(self):
+        ffi, getrandom, rand_core = package('lpm-env-ffi', source=None), package('getrandom'), package('rand_core')
+        graph = metadata([ffi, getrandom, rand_core], {ffi['id']: [(getrandom['id'], None)], getrandom['id']: [(rand_core['id'], None)]})
+        self.assertEqual([entry['name'] for entry in exporter.linked_packages([graph], [tree(ffi, getrandom)])], ['getrandom'])
 
     def test_linked_packages_include_a_crate_patched_from_a_directory_outside_the_workspace(self):
         ffi, backup = package('lpm-env-ffi', source=None), package('lpm-env-backup', source=None)
-        vendored = package('zxcvbn', version='3.1.1', source=None)
-        edges = {ffi['id']: [(backup['id'], None)], backup['id']: [(vendored['id'], None)]}
-        graph = metadata([ffi, backup, vendored], edges, workspace=[ffi['id'], backup['id']])
-        self.assertEqual([entry['name'] for entry in exporter.linked_packages([graph])], ['zxcvbn'])
+        vendored = package('zxcvbn', version='3.1.1', source=None, directory=Path('/repository/vendor/zxcvbn'))
+        graph = metadata([ffi, backup, vendored], {}, workspace=[ffi['id'], backup['id']])
+        self.assertEqual([entry['name'] for entry in exporter.linked_packages([graph], [tree(ffi, backup, vendored)])], ['zxcvbn'])
+
+    def test_a_patched_crate_and_the_registry_release_it_replaces_are_told_apart_by_source(self):
+        ffi = package('lpm-env-ffi', source=None)
+        released = package('zxcvbn', version='3.1.1')
+        patched = dict(package('zxcvbn', version='3.1.1', source=None, directory=Path('/repository/vendor/zxcvbn')), id='zxcvbn patched')
+        graph = metadata([ffi, released, patched], {}, workspace=[ffi['id']])
+        self.assertEqual([entry['id'] for entry in exporter.linked_packages([graph], [tree(ffi, patched) + repeated(patched)])], ['zxcvbn patched'])
+        self.assertEqual([entry['id'] for entry in exporter.linked_packages([graph], [tree(ffi, released) + repeated(released)])], [released['id']])
+
+    def test_a_tree_that_is_empty_or_does_not_start_at_the_engine_stops_the_notices(self):
+        ffi, serde = package('lpm-env-ffi', source=None), package('serde')
+        graph = metadata([ffi, serde], {})
+        for build in ['', tree(serde, ffi)]:
+            with self.subTest(build=build), self.assertRaisesRegex(RuntimeError, 'lpm-env-ffi'):
+                exporter.linked_packages([graph], [build])
+
+    def test_a_line_s_source_must_match_the_package_even_when_one_package_has_its_name_and_version(self):
+        ffi = package('lpm-env-ffi', source=None)
+        released = package('zxcvbn', version='3.1.1')
+        patched = package('zxcvbn', version='3.1.1', source=None, directory=Path('/repository/vendor/zxcvbn'))
+        elsewhere = package('zxcvbn', version='3.1.1', source=None, directory=Path('/elsewhere/zxcvbn'))
+        released_at_the_patch = package('zxcvbn', version='3.1.1', directory=Path('/repository/vendor/zxcvbn'))
+        for listed, built in [(released, patched), (patched, released), (patched, elsewhere), (released_at_the_patch, patched)]:
+            with self.subTest(listed=listed['manifest_path'], built=built['manifest_path']), self.assertRaisesRegex(RuntimeError, 'zxcvbn 3.1.1'):
+                exporter.linked_packages([metadata([ffi, listed], {}, workspace=[ffi['id']])], [tree(ffi, built)])
+
+    def test_linked_packages_read_a_name_outside_ascii(self):
+        ffi, local = package('lpm-env-ffi', source=None), package('café', version='1.2.3-beta.2+build.9', source=None, directory=Path('/repository/vendor/café'))
+        self.assertEqual([entry['name'] for entry in exporter.linked_packages([metadata([ffi, local], {}, workspace=[ffi['id']])], [tree(ffi, local)])], ['café'])
+
+    def test_a_line_two_packages_still_match_stops_the_notices(self):
+        ffi = package('lpm-env-ffi', source=None)
+        first = dict(package('forked', source='git+https://example.com/one#1'), id='forked one')
+        second = dict(package('forked', source='git+https://example.com/two#2'), id='forked two')
+        with self.assertRaisesRegex(RuntimeError, 'forked 1.0.0'):
+            exporter.linked_packages([metadata([ffi, first, second], {})], [tree(ffi) + 'forked v1.0.0 (https://example.com/one#1)\n'])
+
+    def test_a_build_package_the_metadata_lacks_or_an_unreadable_line_stops_the_notices(self):
+        ffi = package('lpm-env-ffi', source=None)
+        graph = metadata([ffi], {})
+        with self.assertRaisesRegex(RuntimeError, 'ghost 1.0.0'):
+            exporter.linked_packages([graph], [tree(ffi, package('ghost'))])
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected `cargo tree` line'):
+            exporter.linked_packages([graph], [tree(ffi) + '[build-dependencies]\n'])
 
     def test_license_texts_are_every_notice_file_without_apache_when_mit_alone_applies(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -594,6 +712,11 @@ class ThirdPartyNoticeTests(unittest.TestCase):
             self.assertIn('<b>gamma</b> 1.0.0, Unicode-3.0, source https://crates.io/crates/gamma/1.0.0, texts <a href="#text-2">2</a>', notices)
             patched = exporter.third_party_notices([package('zxcvbn', version='3.1.1', source=None, directory=shared)], MIT_TEXT, [], STD_NOTICE)
             self.assertIn('<b>zxcvbn</b> 3.1.1, MIT, source https://crates.io/crates/zxcvbn/3.1.1 with changes by LPM, texts <a href="#text-1">1</a>', patched)
+            fetched = exporter.third_party_notices([package('forked', source='git+https://example.com/forked?rev=1#ab12', directory=shared),
+                                                    package('mirrored', source='registry+https://example.com/index', directory=shared)], MIT_TEXT, [], STD_NOTICE)
+            self.assertIn('<b>forked</b> 1.0.0, MIT, source git+https://example.com/forked?rev=1#ab12, texts', fetched)
+            self.assertIn('<b>mirrored</b> 1.0.0, MIT, source registry+https://example.com/index, texts', fetched)
+            self.assertNotIn('crates.io', fetched.split('<h2>Crate license texts</h2>')[0])
             self.assertIn('<h2>Data</h2>\n<pre># EFF wordlist\nCC BY 3.0 US</pre>', notices)
             self.assertIn('<h1>Copyright notices for The Rust Standard Library</h1>', notices)
             self.assertNotIn('<title>std</title>', notices)
@@ -609,7 +732,7 @@ class ConcurrentEngineExportTests(unittest.TestCase):
         import time
         import shutil
         child = r'''
-import collections, importlib.util, pathlib, shutil, subprocess, sys, time
+import collections, importlib.util, json, pathlib, shutil, subprocess, sys, time
 script, root, target, output, signal, sysroot = map(pathlib.Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('exporter', script)
 module = importlib.util.module_from_spec(spec)
@@ -618,8 +741,9 @@ usage = collections.namedtuple('usage', 'total used free')
 module.shutil.disk_usage = lambda path: usage(1 << 40, 0, 1 << 40)
 marker = (root / 'crates/lpm-env/src/lib.rs').read_text()
 paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
-engine_metadata = '{"packages": [{"id": "ffi", "name": "lpm-env-ffi", "version": "1.0.0", "source": null, "targets": []}], "workspace_members": ["ffi"], "resolve": {"nodes": [{"id": "ffi", "deps": []}]}}'
-module.subprocess.check_output = lambda args, **kwargs: (str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n') if args[0] == 'rustc' else engine_metadata if args[0] == 'cargo' else (root / args[2].split(':', 1)[1]).read_bytes() if args[1] == 'show' else paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
+engine_metadata = json.dumps({"packages": [{"id": "ffi", "name": "lpm-env-ffi", "version": "1.0.0", "source": None, "targets": [], "manifest_path": str(root / 'crates/lpm-env-ffi/Cargo.toml')}], "workspace_members": ["ffi"], "resolve": {"nodes": [{"id": "ffi", "deps": []}]}})
+engine_tree = 'lpm-env-ffi v1.0.0 (' + str(root / 'crates/lpm-env-ffi') + ')\n'
+module.subprocess.check_output = lambda args, **kwargs: (str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n') if args[0] == 'rustc' else (engine_tree if 'tree' in args else engine_metadata) if args[0] == 'cargo' else (root / args[2].split(':', 1)[1]).read_bytes() if args[1] == 'show' else paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 def command(args, **kwargs):
     if args[0] == 'cargo':
         library = pathlib.Path(kwargs['env']['CARGO_TARGET_DIR']) / args[-1] / 'release/liblpm_env_ffi.a'

@@ -20,6 +20,10 @@ NOTICES = 'THIRD_PARTY_NOTICES.html'
 FIXTURES = Path('crates/lpm-env-companion/tests/fixtures')
 BUNDLED_FIXTURES = Path('fixtures/companion')
 LICENSE_FILE_PREFIXES = ('LICENSE', 'LICENCE', 'COPYING', 'COPYRIGHT', 'NOTICE', 'UNLICENSE')
+CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index'
+# `cargo tree --prefix none --format {p}` names a source only off crates.io, and ends a repeat in ` (*)`.
+CARGO_TREE_LINE = re.compile(r'(?P<name>\S+) v(?P<version>\S+)(?: \((?P<source>.+)\))?')
+CARGO_TREE_REPEAT = ' (*)'
 
 
 def file_hash(path):
@@ -138,30 +142,52 @@ def local_paths_in(library, directories):
     return [directory for directory in directories if (directory.rstrip('/') + '/').encode() in contents]
 
 
-def linked_packages(metadata_by_target):
-    """The registry packages linked into lpm-env-ffi for any of the targets: those its
-    normal dependencies reach, without proc macros, which only run while compiling."""
+def built_package(packages_by_release, line):
+    """The package a `cargo tree` line names. Cargo prints no source for a crates.io
+    package, prints a path package's directory, and prints any other source, so the
+    source tells a patched crate from the release it replaces. A line that matches no
+    package, or more than one, stops the export."""
+    name, version, source = line['name'], line['version'], line['source']
+
+    def named(package):
+        if source is None:
+            return package['source'] == CRATES_IO
+        if source.startswith('/'):
+            return package['source'] is None and Path(package['manifest_path']).parent == Path(source)
+        return package['source'] not in {None, CRATES_IO}
+
+    candidates = [package for package in packages_by_release.get((name, version), []) if named(package)]
+    if len(candidates) != 1:
+        raise RuntimeError('`cargo tree` lists ' + name + ' ' + version + (' from ' + source if source else '') + ', which `cargo metadata` does not name exactly once')
+    return candidates[0]
+
+
+def linked_packages(metadata_by_target, trees_by_target):
+    """The packages linked into lpm-env-ffi for any of the targets: those each target's
+    `cargo tree` lists for building lpm-env-ffi alone, other than workspace members.
+    `cargo metadata` resolves features for the whole workspace, so its graph can reach
+    crates the engine's own build leaves out; it only supplies each package's details.
+    Code a build script or proc macro copies in from another crate is no dependency the
+    tree shows: its notice belongs in a `*NOTICE*` file beside the engine's header."""
     linked = {}
-    for metadata in metadata_by_target:
-        packages = {package['id']: package for package in metadata['packages']}
-        nodes = {node['id']: node for node in metadata['resolve']['nodes']}
-        pending = [next(package['id'] for package in metadata['packages'] if package['name'] == 'lpm-env-ffi' and package['source'] is None)]
-        reached = set()
-        while pending:
-            node = pending.pop()
-            if node in reached:
-                continue
-            reached.add(node)
-            for dependency in nodes[node]['deps']:
-                package = packages[dependency['pkg']]
-                normal = any(kind['kind'] is None for kind in dependency['dep_kinds'])
-                if normal and not any('proc-macro' in target['kind'] for target in package['targets']):
-                    pending.append(dependency['pkg'])
+    for metadata, tree in zip(metadata_by_target, trees_by_target, strict=True):
+        packages_by_release = {}
+        for package in metadata['packages']:
+            packages_by_release.setdefault((package['name'], package['version']), []).append(package)
         workspace = set(metadata['workspace_members'])
-        for node in reached - workspace:
-            package = packages[node]
-            linked[(package['name'], package['version'])] = package
-    return [linked[key] for key in sorted(linked)]
+        texts = tree.splitlines()
+        if not texts:
+            raise RuntimeError('`cargo tree` listed nothing for lpm-env-ffi')
+        for index, text in enumerate(texts):
+            line = CARGO_TREE_LINE.fullmatch(text.removesuffix(CARGO_TREE_REPEAT))
+            if line is None:
+                raise RuntimeError('Unexpected `cargo tree` line: ' + text)
+            package = built_package(packages_by_release, line)
+            if index == 0 and (package['name'] != 'lpm-env-ffi' or package['id'] not in workspace):
+                raise RuntimeError('`cargo tree` starts at ' + text + ' instead of lpm-env-ffi')
+            if package['id'] not in workspace:
+                linked[package['id']] = package
+    return sorted(linked.values(), key=lambda package: (package['name'], package['version'], package['id']))
 
 
 def normalized(data):
@@ -208,9 +234,13 @@ def third_party_notices(packages, mit_text, data_notices, std_notice):
     for package in packages:
         texts = [numbers.setdefault(text, len(numbers) + 1) for text in license_texts(package, mit_text)]
         name, version = html.escape(package['name']), html.escape(package['version'])
+        if package['source'] in {None, CRATES_IO}:
+            origin = 'https://crates.io/crates/' + name + '/' + version + (' with changes by LPM' if package['source'] is None else '')
+        else:
+            origin = html.escape(package['source'])
         items.append(
             '<li><b>' + name + '</b> ' + version + ', ' + html.escape(package.get('license') or 'see its texts')
-            + ', source https://crates.io/crates/' + name + '/' + version + (' with changes by LPM' if package['source'] is None else '')
+            + ', source ' + origin
             + ', texts ' + ', '.join('<a href="#text-' + str(number) + '">' + str(number) + '</a>' for number in texts) + '</li>')
     parts = [
         '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="UTF-8">\n<title>Third-party notices for the LPM env engine</title>\n</head>\n<body>',
@@ -326,11 +356,14 @@ def export_locked(root, target_dir, output):
             raise RuntimeError('The engine library names a local path, so another computer could never rebuild it: ' + ', '.join(leaked))
         subprocess.run(['xcodebuild', '-create-xcframework', '-library', str(library), '-headers', str(frozen / 'crates/lpm-env-ffi/include'), '-output', str(artifact)], env=env, check=True)
         files = {str(path.relative_to(staging)): file_hash(path) for path in artifact.rglob('*') if path.is_file()}
-        # Not offline: metadata resolves every workspace package, beyond what building lpm-env-ffi fetched.
+        # Metadata resolves every workspace package, beyond what building lpm-env-ffi fetched, so only the tree runs offline.
+        # The tree leaves out proc macros, which only run while compiling; one it marks matches no package and stops the export.
         metadata = [json.loads(subprocess.check_output(['cargo', '+' + toolchain, 'metadata', '--locked', '--format-version', '1', '--filter-platform', target], cwd=frozen, env=env)) for target in targets]
+        trees = [subprocess.check_output(['cargo', '+' + toolchain, 'tree', '--locked', '--offline', '-p', 'lpm-env-ffi', '--target', target, '--edges', 'normal,no-proc-macro', '--prefix', 'none', '--format', '{p}', '--color', 'never'],
+                                         cwd=frozen, env=env, text=True) for target in targets]
         licenses = sysroot / 'share/doc/rust'
         notices = third_party_notices(
-            linked_packages(metadata),
+            linked_packages(metadata, trees),
             (licenses / 'licenses/MIT.txt').read_text(),
             [path.read_bytes() for path in sorted((frozen / 'crates/lpm-env-ffi/include').glob('*NOTICE*'))],
             (licenses / 'COPYRIGHT-library.html').read_text(),
