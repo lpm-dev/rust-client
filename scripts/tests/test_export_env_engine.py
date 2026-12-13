@@ -391,6 +391,7 @@ class EngineExportTests(unittest.TestCase):
                 self.assertEqual(args[args.index('--edges') + 1], 'normal,no-proc-macro')
                 self.assertEqual(args[args.index('--prefix') + 1], 'none')
                 self.assertEqual(args[args.index('--format') + 1], '{p}')
+                self.assertEqual(args[args.index('--color') + 1], 'never')
                 self.assertIn('--locked', args)
                 self.assertIn('--offline', args)
                 self.assertNotIn('--all-features', args)
@@ -649,6 +650,10 @@ class ThirdPartyNoticeTests(unittest.TestCase):
             with self.subTest(listed=listed['manifest_path'], built=built['manifest_path']), self.assertRaisesRegex(RuntimeError, 'zxcvbn 3.1.1'):
                 exporter.linked_packages([metadata([ffi, listed], {}, workspace=[ffi['id']])], [tree(ffi, built)])
 
+    def test_linked_packages_read_a_name_outside_ascii(self):
+        ffi, local = package('lpm-env-ffi', source=None), package('café', version='1.2.3-beta.2+build.9', source=None, directory=Path('/repository/vendor/café'))
+        self.assertEqual([entry['name'] for entry in exporter.linked_packages([metadata([ffi, local], {}, workspace=[ffi['id']])], [tree(ffi, local)])], ['café'])
+
     def test_a_line_two_packages_still_match_stops_the_notices(self):
         ffi = package('lpm-env-ffi', source=None)
         first = dict(package('forked', source='git+https://example.com/one#1'), id='forked one')
@@ -707,6 +712,11 @@ class ThirdPartyNoticeTests(unittest.TestCase):
             self.assertIn('<b>gamma</b> 1.0.0, Unicode-3.0, source https://crates.io/crates/gamma/1.0.0, texts <a href="#text-2">2</a>', notices)
             patched = exporter.third_party_notices([package('zxcvbn', version='3.1.1', source=None, directory=shared)], MIT_TEXT, [], STD_NOTICE)
             self.assertIn('<b>zxcvbn</b> 3.1.1, MIT, source https://crates.io/crates/zxcvbn/3.1.1 with changes by LPM, texts <a href="#text-1">1</a>', patched)
+            fetched = exporter.third_party_notices([package('forked', source='git+https://example.com/forked?rev=1#ab12', directory=shared),
+                                                    package('mirrored', source='registry+https://example.com/index', directory=shared)], MIT_TEXT, [], STD_NOTICE)
+            self.assertIn('<b>forked</b> 1.0.0, MIT, source git+https://example.com/forked?rev=1#ab12, texts', fetched)
+            self.assertIn('<b>mirrored</b> 1.0.0, MIT, source registry+https://example.com/index, texts', fetched)
+            self.assertNotIn('crates.io', fetched.split('<h2>Crate license texts</h2>')[0])
             self.assertIn('<h2>Data</h2>\n<pre># EFF wordlist\nCC BY 3.0 US</pre>', notices)
             self.assertIn('<h1>Copyright notices for The Rust Standard Library</h1>', notices)
             self.assertNotIn('<title>std</title>', notices)
