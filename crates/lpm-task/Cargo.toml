@@ -19,7 +19,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 globset = { workspace = true }
 tar = { workspace = true }
-flate2 = { workspace = true }
+zstd = { workspace = true }
 glob = { workspace = true }
 notify = "9"
 tempfile = "3"

@@ -2931,7 +2931,7 @@ fn run_missing_local_cache_archive_executes_task() {
     let project = corrupt_local_cache_project();
     lpm(&project).args(["run", "build"]).assert().success();
     let entry = populated_task_cache_entry(&project);
-    std::fs::remove_file(entry.join("outputs.tar.gz")).expect("remove local cache archive");
+    std::fs::remove_file(entry.join("outputs.tar.zst")).expect("remove local cache archive");
     std::fs::remove_dir_all(project.path().join("dist")).expect("remove built output");
 
     let output = lpm(&project)
@@ -2952,7 +2952,7 @@ fn run_corrupt_local_cache_archive_executes_task() {
     let project = corrupt_local_cache_project();
     lpm(&project).args(["run", "build"]).assert().success();
     let entry = populated_task_cache_entry(&project);
-    std::fs::write(entry.join("outputs.tar.gz"), b"not a gzip archive")
+    std::fs::write(entry.join("outputs.tar.zst"), b"not a zstd archive")
         .expect("corrupt local cache archive");
     std::fs::remove_dir_all(project.path().join("dist")).expect("remove built output");
 
@@ -4586,6 +4586,58 @@ async fn run_remote_cache_accepts_http_ipv6_loopback() {
 }
 
 #[tokio::test]
+async fn run_task_cache_stores_and_restores_zstd_local_and_remote_archives() {
+    const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
+
+    let registry = MockRegistry::start().await;
+    let state = RemoteCacheState::default();
+    mount_stateful_remote_cache(registry.server(), state.clone()).await;
+    let project = remote_cache_project(registry.server(), "");
+
+    let first = run_build_with_remote_token(&project);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let local_entry = populated_task_cache_entry(&project);
+    let local_archive = std::fs::read(local_entry.join("outputs.tar.zst"))
+        .expect("local task cache should store outputs.tar.zst");
+    assert!(
+        local_archive.starts_with(ZSTD_MAGIC),
+        "local task cache archive should be zstd-compressed"
+    );
+
+    let remote_artifact = state
+        .artifact
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("remote cache should have received uploaded artifact");
+    assert!(
+        remote_artifact.starts_with(ZSTD_MAGIC),
+        "remote task cache artifact should be zstd-compressed"
+    );
+
+    remove_local_task_cache(&project);
+    remove_project_file(&project, "dist");
+    remove_project_file(&project, "executed-marker");
+
+    let second = run_build_with_remote_token(&project);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !project.file_exists("executed-marker"),
+        "second run should restore from the zstd remote cache artifact without re-executing"
+    );
+    assert!(project.file_exists("dist/value.txt"));
+}
+
+#[tokio::test]
 async fn run_remote_cache_rejects_signed_undeclared_outputs_and_runs_the_task() {
     use base64::Engine as _;
     use hmac::{KeyInit as _, Mac as _};
@@ -4601,8 +4653,9 @@ async fn run_remote_cache_rejects_signed_undeclared_outputs_and_runs_the_task() 
     assert!(first.status.success());
 
     let artifact = state.artifact.lock().unwrap().take().unwrap();
-    let mut original = tar::Archive::new(flate2::read::GzDecoder::new(artifact.as_slice()));
-    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut original =
+        tar::Archive::new(zstd::stream::read::Decoder::new(artifact.as_slice()).unwrap());
+    let encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
     let mut modified = tar::Builder::new(encoder);
     for entry in original.entries().unwrap() {
         let mut entry = entry.unwrap();
@@ -9974,7 +10027,7 @@ fs.writeFileSync('dist/inner.txt', 'inner');
         .into_iter()
         .filter(|path| {
             path.file_name()
-                .is_some_and(|name| name == "outputs.tar.gz")
+                .is_some_and(|name| name == "outputs.tar.zst")
         })
         .collect();
     assert_eq!(archives.len(), 1, "{archives:?}");

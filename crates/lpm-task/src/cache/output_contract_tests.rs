@@ -3,7 +3,7 @@ use std::fs;
 
 fn remote_artifact(path: &Path, entries: &[(&str, bool)]) {
     let encoder =
-        flate2::write::GzEncoder::new(fs::File::create(path).unwrap(), flate2::Compression::fast());
+        archive_encoder(fs::File::create(path).unwrap(), "remote cache artifact").unwrap();
     let mut archive = tar::Builder::new(encoder);
     for (name, directory) in entries {
         if *directory {
@@ -46,7 +46,7 @@ fn restore_remote(
     project: &Path,
 ) -> Result<CacheHit, LpmError> {
     let home = tempfile::tempdir().unwrap();
-    let artifact = home.path().join("artifact.tar.gz");
+    let artifact = home.path().join("artifact.tar.zst");
     remote_artifact(&artifact, entries);
     restore_remote_artifact_with_root(
         &LpmRoot::from_dir(home.path()),
@@ -264,7 +264,7 @@ fn a_cache_entry_drops_access_its_directory_hands_down() {
         root.cache_tasks(),
         entry.clone(),
         entry.join("stdout.log"),
-        entry.join("outputs.tar.gz"),
+        entry.join(OUTPUTS_ARCHIVE_NAME),
     ] {
         assert!(
             !lpm_common::macos_acl::has_extended_acl_at(&path).unwrap(),

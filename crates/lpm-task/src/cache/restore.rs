@@ -80,13 +80,7 @@ fn stage_cache_archive_with_project(
     project: &OpenProject,
     label: &str,
 ) -> Result<StagedOutputs, LpmError> {
-    let dec = std::io::BufReader::with_capacity(
-        ARCHIVE_IO_BUFFER_BYTES,
-        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
-            ARCHIVE_IO_BUFFER_BYTES,
-            archive_file,
-        )),
-    );
+    let dec = archive_decoder(archive_file, label)?;
     let mut total_bytes: u64 = 0;
     let mut staged = StagedOutputs::new_with_project(root, project)?;
     let archive_limits = lpm_extractor::TarArchiveLimits {
@@ -94,7 +88,7 @@ fn stage_cache_archive_with_project(
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
-    lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
+    let (dec, _) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
         let path = entry.path().to_path_buf();
         validate_archive_path(&path, label)?;
         validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
@@ -105,6 +99,7 @@ fn stage_cache_archive_with_project(
         staged.append(&mut entry, &header, &path)?;
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })?;
+    finish_archive_stream(dec, label)?;
 
     Ok(staged)
 }
@@ -113,13 +108,7 @@ pub(super) fn scan_cache_archive(
     archive_file: std::fs::File,
     label: &str,
 ) -> Result<usize, LpmError> {
-    let dec = std::io::BufReader::with_capacity(
-        ARCHIVE_IO_BUFFER_BYTES,
-        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
-            ARCHIVE_IO_BUFFER_BYTES,
-            archive_file,
-        )),
-    );
+    let dec = archive_decoder(archive_file, label)?;
     let mut total_bytes = 0;
     let mut paths = HashSet::new();
     let mut file_count = 0;
@@ -128,7 +117,7 @@ pub(super) fn scan_cache_archive(
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
-    lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
+    let (dec, _) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
         let path = entry.path().to_path_buf();
         validate_archive_path(&path, label)?;
         validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
@@ -149,6 +138,7 @@ pub(super) fn scan_cache_archive(
         }
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })?;
+    finish_archive_stream(dec, label)?;
 
     Ok(file_count)
 }
@@ -3096,9 +3086,9 @@ mod tests {
         let root_dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(root_dir.path());
         let project = tempfile::tempdir().unwrap();
-        let archive_path = root_dir.path().join("deep.tar.gz");
+        let archive_path = root_dir.path().join("deep.tar.zst");
         let archive_file = std::fs::File::create(&archive_path).unwrap();
-        let encoder = flate2::write::GzEncoder::new(archive_file, flate2::Compression::default());
+        let encoder = archive_encoder(archive_file, "task cache archive").unwrap();
         let mut builder = tar::Builder::new(encoder);
         let mut path = String::new();
         path.push_str(&"a/".repeat(256));

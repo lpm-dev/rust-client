@@ -1094,7 +1094,7 @@ static REMOTE_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 static LOOKUP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(build_lookup_client);
 static HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(build_http_client);
 
-/// Asks for an artifact as it was stored. It's already gzip-compressed, and a
+/// Asks for an artifact as it was stored. It's already zstd-compressed, and a
 /// server that compresses it again for the transfer, as Vercel's does, spends
 /// time on both ends and drops the Content-Length the size check reads first.
 const STORED_ENCODING: &str = "identity";
