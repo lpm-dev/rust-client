@@ -990,6 +990,34 @@ mod unix_tests {
                 let _ = std::io::stdout().flush();
                 std::process::exit(0);
             }
+            "nohup_ignored_sighup" => {
+                // Simulate running under `nohup`: SIGHUP is ignored at startup.
+                // Verify both an interposed `child_io` pipe run AND a later
+                // plain `Command` preserve `SIG_IGN` on `SIGHUP`.
+                // SAFETY: Setting `SIGHUP` to `SIG_IGN` in an isolated helper process.
+                unsafe {
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                }
+                let mut first = Command::new("/bin/sh");
+                first.args(["-c", "kill -HUP $$; printf 'INTERPOSED_SURVIVED\\n'"]);
+                let st1 =
+                    run_with_patterns(&mut first, &patterns, &signals, ChildIoOptions::default())
+                        .expect("interposed nohup run");
+                assert_eq!(st1.code(), Some(0), "interposed child died on ignored HUP");
+
+                let out2 = Command::new("/bin/sh")
+                    .args(["-c", "kill -HUP $$; printf 'PLAIN_SURVIVED\\n'"])
+                    .output()
+                    .expect("plain post-relay nohup run");
+                assert_eq!(
+                    out2.status.code(),
+                    Some(0),
+                    "plain child after relay lost SIG_IGN on SIGHUP"
+                );
+                let _ = std::io::stdout().write_all(&out2.stdout);
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
             "shell_capture_hardening" => {
                 let extra_fd = std::env::var("LPM_TEST_EXTRA_FD").unwrap_or_default();
                 let _guard = register_active_patterns(Arc::clone(&patterns[0]));
@@ -3358,6 +3386,112 @@ mod unix_tests {
         assert!(
             !extra.contains(&secret),
             "spawn_shell_capture child bypassed masking via inherited extra fd: {extra:?}"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_named_fifo_stalled_reader_cancels_promptly_on_stop_requested() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo_path = dir.path().join("stalled.fifo");
+        let fifo_cstr =
+            std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("cstr");
+        // SAFETY: Valid NUL-terminated path for `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+
+        // Open reader `O_RDONLY | O_NONBLOCK` so the writer opens without
+        // blocking, then keep `_fifo_r` open and unread to stall the 8 KiB FIFO.
+        // SAFETY: Valid FIFO path.
+        let rfd = unsafe {
+            libc::open(
+                fifo_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(rfd >= 0, "open fifo read end");
+        // SAFETY: Fresh owned fd.
+        let _fifo_r = unsafe { OwnedFd::from_raw_fd(rfd) };
+        // SAFETY: Valid FIFO path; reader is already open so `O_WRONLY` returns immediately.
+        let wfd = unsafe { libc::open(fifo_cstr.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        assert!(wfd >= 0, "open fifo write end");
+        // SAFETY: Fresh owned fd.
+        let fifo_w = unsafe { OwnedFd::from_raw_fd(wfd) };
+
+        let patterns = test_patterns();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (_err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Write 32 KiB (> 8 KiB macOS FIFO capacity) so a bad 16 KiB write
+        // would block unconditionally in `libc::write`.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=8 2>/dev/null | tr '\\0' 'A'",
+        ]);
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let t0 = Instant::now();
+        let _status = run_cancellable_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &stop,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: fifo_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("cancelled stalled named fifo");
+        let elapsed = t0.elapsed();
+        drop(fifo_w);
+        drop(err_w);
+        drop(in_r);
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "named FIFO stalled writer blocked stop_requested: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_preserves_ignored_sighup_under_nohup() {
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        let harness = PtyTestHarness::spawn(
+            "nohup_ignored_sighup",
+            Some(Stdio::null()),
+            Some(Stdio::from(out_w)),
+            Some(Stdio::from(err_w)),
+            &[],
+            false,
+        );
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        drop(harness);
+        assert_eq!(
+            code,
+            0,
+            "nohup helper failed: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        let stdout = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 stdout");
+        let _ = read_fd_to_end(err_r);
+        assert!(
+            stdout.contains("INTERPOSED_SURVIVED"),
+            "interposed child lost SIG_IGN on SIGHUP: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("PLAIN_SURVIVED"),
+            "subsequent plain child lost SIG_IGN on SIGHUP: {stdout:?}"
         );
     }
 }

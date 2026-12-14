@@ -257,7 +257,7 @@ pub(super) struct ShimStdio {
     /// If `true`, `dup2(slave_fd, 0)`.
     pub(super) stdin_to_slave: bool,
     /// When `!stdin_to_slave` and `>= 0`, `dup2(stdin_fd_override, 0)` (used
-    /// for a read-only TTY reopen so `echo $SECRET >&0` fails with `EBADF`).
+    /// for `/dev/null` when stdin cannot be wired directly to the outer fd).
     pub(super) stdin_fd_override: RawFd,
     /// If `true`, `dup2(slave_fd, 1)`; otherwise `dup2(stdout_pipe_w, 1)`.
     pub(super) stdout_to_slave: bool,

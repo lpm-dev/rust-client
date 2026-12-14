@@ -307,6 +307,47 @@ pub(super) fn same_open_file(a: RawFd, b: RawFd) -> bool {
     stat_a.st_ino != 0 && stat_a.st_dev == stat_b.st_dev && stat_a.st_ino == stat_b.st_ino
 }
 
+/// Fail-closed variant of [`same_open_file`] used for stdin-bypass checks:
+/// returns `true` if `a` and `b` are definitely the same file OR if both are
+/// inode-less sockets (`st_dev == 0 && st_ino == 0`, such as TCP sockets under
+/// `inetd`/`launchd` socket activation) so `>&0` cannot leak unmasked output.
+pub(super) fn may_share_open_file(a: RawFd, b: RawFd) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut stat_a = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    let mut stat_b = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: Both `stat` buffers are valid pointers for `fstat`.
+    let rc_a = unsafe { libc::fstat(a, stat_a.as_mut_ptr()) };
+    // SAFETY: Both `stat` buffers are valid pointers for `fstat`.
+    let rc_b = unsafe { libc::fstat(b, stat_b.as_mut_ptr()) };
+    if rc_a != 0 || rc_b != 0 {
+        return false;
+    }
+    // SAFETY: Both `fstat` calls returned 0.
+    let stat_a = unsafe { stat_a.assume_init() };
+    // SAFETY: Both `fstat` calls returned 0.
+    let stat_b = unsafe { stat_b.assume_init() };
+    if stat_a.st_ino != 0 {
+        return stat_a.st_dev == stat_b.st_dev && stat_a.st_ino == stat_b.st_ino;
+    }
+    stat_b.st_ino == 0
+        && stat_a.st_dev == 0
+        && stat_b.st_dev == 0
+        && (stat_a.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+        && (stat_b.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+/// Returns `true` when `sig` is currently ignored (`SIG_IGN`), so helpers do
+/// not overwrite `nohup`-style ignored dispositions with sticky handlers.
+pub(crate) fn signal_is_ignored(sig: libc::c_int) -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: Null new action reads the current disposition without modifying it.
+    let rc = unsafe { libc::sigaction(sig, std::ptr::null(), current.as_mut_ptr()) };
+    // SAFETY: `sigaction` succeeded and initialized `current`.
+    rc == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
+}
+
 /// Relationship between this process's process group and `tty_fd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ForegroundState {

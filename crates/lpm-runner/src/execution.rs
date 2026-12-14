@@ -89,23 +89,33 @@ impl ExecutionSignals {
     /// `SIGQUIT` so closing the terminal or pressing `^\` terminates the
     /// detached child tree instead of orphaning it.
     pub(crate) fn new_for_detached(detached: bool) -> Result<Self, LpmError> {
-        let handled = if detached {
-            lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-                lpm_common::termination::Signal::Terminate,
-                lpm_common::termination::Signal::HangUp,
-                lpm_common::termination::Signal::Quit,
-            ])
+        #[cfg(unix)]
+        let (handle_hup, handle_quit) = if detached {
+            (
+                !crate::child_io::signal_is_ignored(signal_hook::consts::SIGHUP),
+                !crate::child_io::signal_is_ignored(signal_hook::consts::SIGQUIT),
+            )
         } else {
-            lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-                lpm_common::termination::Signal::Terminate,
-            ])
+            (false, false)
         };
+        #[cfg(not(unix))]
+        let (handle_hup, handle_quit) = (detached, detached);
+
+        let mut handled_list = Vec::with_capacity(4);
+        handled_list.push(lpm_common::termination::Signal::Interrupt);
+        handled_list.push(lpm_common::termination::Signal::Terminate);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
+        }
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
+
         let signals = Self {
             signal: Arc::new(AtomicUsize::new(0)),
             #[cfg(unix)]
-            registrations: Vec::with_capacity(if detached { 4 } else { 2 }),
+            registrations: Vec::with_capacity(4),
             #[cfg(windows)]
             presses: Arc::new(AtomicUsize::new(0)),
             #[cfg(windows)]
@@ -115,17 +125,16 @@ impl ExecutionSignals {
         #[cfg(unix)]
         let signals = {
             let mut signals = signals;
-            let list: &[libc::c_int] = if detached {
-                &[
-                    signal_hook::consts::SIGINT,
-                    signal_hook::consts::SIGTERM,
-                    signal_hook::consts::SIGHUP,
-                    signal_hook::consts::SIGQUIT,
-                ]
-            } else {
-                &[signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
-            };
-            for &signal in list {
+            let mut list = Vec::with_capacity(4);
+            list.push(signal_hook::consts::SIGINT);
+            list.push(signal_hook::consts::SIGTERM);
+            if handle_hup {
+                list.push(signal_hook::consts::SIGHUP);
+            }
+            if handle_quit {
+                list.push(signal_hook::consts::SIGQUIT);
+            }
+            for signal in list {
                 signals
                     .registrations
                     .push(signal_hook::flag::register_usize(
@@ -312,6 +321,8 @@ impl ExecutionSignals {
     /// Like [`Self::prepare_wait`], forwarding `SIGHUP`, `SIGQUIT`, and
     /// `SIGTSTP` (`SIGSTOP`/`SIGCONT`) when `detached` is `true`.
     pub(crate) fn prepare_wait_detached(&self, detached: bool) -> Result<ChildWait<'_>, LpmError> {
+        #[cfg(not(unix))]
+        let _ = detached;
         self.check()?;
         Ok(ChildWait {
             signals: self,
@@ -383,7 +394,7 @@ impl ChildWait<'_> {
             #[cfg(unix)]
             if self.detached && self.wake.take_tstp() {
                 self.wake.suspend_detached_child(child.id());
-                self.wake.clear();
+                continue;
             }
             // The child shares the console, so it got the interrupt too and
             // ends as it sees fit; a second one stops it.
@@ -438,12 +449,21 @@ struct DetachedExtraSignals {
 #[cfg(unix)]
 impl DetachedExtraSignals {
     fn enter(signal_slot: Arc<AtomicUsize>) -> std::io::Result<Self> {
-        let handled = lpm_common::termination::HandledSignals::enter(&[
-            lpm_common::termination::Signal::HangUp,
-            lpm_common::termination::Signal::Quit,
-        ]);
-        let mut registrations = Vec::with_capacity(2);
-        for sig in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGQUIT] {
+        let handle_hup = !crate::child_io::signal_is_ignored(signal_hook::consts::SIGHUP);
+        let handle_quit = !crate::child_io::signal_is_ignored(signal_hook::consts::SIGQUIT);
+        let mut handled_list = Vec::with_capacity(2);
+        let mut sigs = Vec::with_capacity(2);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
+            sigs.push(signal_hook::consts::SIGHUP);
+        }
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+            sigs.push(signal_hook::consts::SIGQUIT);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
+        let mut registrations = Vec::with_capacity(sigs.len());
+        for sig in sigs {
             registrations.push(signal_hook::flag::register_usize(
                 sig,
                 Arc::clone(&signal_slot),
@@ -489,36 +509,33 @@ impl ChildOrStopWake {
         read.set_nonblocking(true)?;
         write.set_nonblocking(true)?;
         let write_fd = write.as_raw_fd();
-        let handled = if detached {
-            lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-                lpm_common::termination::Signal::Terminate,
-                lpm_common::termination::Signal::HangUp,
-                lpm_common::termination::Signal::Quit,
-            ])
-        } else {
-            lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-                lpm_common::termination::Signal::Terminate,
-            ])
-        };
-        let list: &[libc::c_int] = if detached {
-            &[
-                signal_hook::consts::SIGCHLD,
-                signal_hook::consts::SIGINT,
-                signal_hook::consts::SIGTERM,
-                signal_hook::consts::SIGHUP,
-                signal_hook::consts::SIGQUIT,
-            ]
-        } else {
-            &[
-                signal_hook::consts::SIGCHLD,
-                signal_hook::consts::SIGINT,
-                signal_hook::consts::SIGTERM,
-            ]
-        };
+        let handle_hup =
+            detached && !crate::child_io::signal_is_ignored(signal_hook::consts::SIGHUP);
+        let handle_quit =
+            detached && !crate::child_io::signal_is_ignored(signal_hook::consts::SIGQUIT);
+        let mut handled_list = Vec::with_capacity(4);
+        handled_list.push(lpm_common::termination::Signal::Interrupt);
+        handled_list.push(lpm_common::termination::Signal::Terminate);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
+        }
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
+
+        let mut list = Vec::with_capacity(5);
+        list.push(signal_hook::consts::SIGCHLD);
+        list.push(signal_hook::consts::SIGINT);
+        list.push(signal_hook::consts::SIGTERM);
+        if handle_hup {
+            list.push(signal_hook::consts::SIGHUP);
+        }
+        if handle_quit {
+            list.push(signal_hook::consts::SIGQUIT);
+        }
         let mut registrations = Vec::with_capacity(list.len());
-        for &signal in list {
+        for signal in list {
             registrations.push(signal_hook::low_level::pipe::register(
                 signal,
                 write.try_clone()?,

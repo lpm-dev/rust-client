@@ -842,6 +842,7 @@ struct ChildIoAudit {
     matched_env_access_exceptions: HashSet<(&'static str, &'static str)>,
     matched_prepare_wait_exceptions: HashSet<(&'static str, &'static str)>,
     matched_cli_command_exceptions: HashSet<(&'static str, &'static str)>,
+    matched_hardened_launchers: HashSet<(&'static str, &'static str)>,
 }
 
 impl ChildIoAudit {
@@ -865,6 +866,7 @@ impl ChildIoAudit {
             matched_env_access_exceptions: HashSet::new(),
             matched_prepare_wait_exceptions: HashSet::new(),
             matched_cli_command_exceptions: HashSet::new(),
+            matched_hardened_launchers: HashSet::new(),
         }
     }
 
@@ -1008,9 +1010,10 @@ impl ChildIoAudit {
     }
 
     fn visit_function_body(&mut self, name: String, sig: &syn::Signature, block: &syn::Block) {
-        let requires_hardening = REQUIRED_HARDENED_LAUNCHERS
+        let matched_hardened = REQUIRED_HARDENED_LAUNCHERS
             .iter()
-            .any(|&(file, fn_name)| file == self.relative && fn_name == name);
+            .copied()
+            .find(|&(file, fn_name)| file == self.relative && fn_name == name);
         let prev_fn = self.current_function.replace(name.clone());
         let prev_hardening = std::mem::replace(&mut self.saw_hardening_call_in_fn, false);
         let prev_vars = std::mem::replace(
@@ -1018,11 +1021,14 @@ impl ChildIoAudit {
             collect_function_command_vars(sig, block, &self.aliases),
         );
         self.visit_block(block);
-        if requires_hardening && !self.saw_hardening_call_in_fn {
-            self.violations.push(format!(
-                "{}::{name}: audited piped launcher must invoke `configure_piped_child_hardening`, `configure_null_stdin_child_hardening`, or `isolate_service_process_tree`",
-                self.relative
-            ));
+        if let Some(entry) = matched_hardened {
+            self.matched_hardened_launchers.insert(entry);
+            if !self.saw_hardening_call_in_fn {
+                self.violations.push(format!(
+                    "{}::{name}: audited piped launcher must invoke `configure_piped_child_hardening`, `configure_null_stdin_child_hardening`, or `isolate_service_process_tree`",
+                    self.relative
+                ));
+            }
         }
         self.command_vars = prev_vars;
         self.saw_hardening_call_in_fn = prev_hardening;
@@ -1302,6 +1308,7 @@ fn direct_inherited_stdio_is_banned_outside_child_io() {
     let mut matched_env_access = HashSet::new();
     let mut matched_prepare_wait = HashSet::new();
     let mut matched_cli_command = HashSet::new();
+    let mut matched_hardened = HashSet::new();
 
     for (path, parsed) in parsed_files {
         if excluded_files.contains(&path) || excluded_dirs.iter().any(|dir| path.starts_with(dir)) {
@@ -1323,6 +1330,7 @@ fn direct_inherited_stdio_is_banned_outside_child_io() {
         matched_env_access.extend(audit.matched_env_access_exceptions);
         matched_prepare_wait.extend(audit.matched_prepare_wait_exceptions);
         matched_cli_command.extend(audit.matched_cli_command_exceptions);
+        matched_hardened.extend(audit.matched_hardened_launchers);
     }
 
     assert!(
@@ -1371,6 +1379,12 @@ fn direct_inherited_stdio_is_banned_outside_child_io() {
         assert!(
             matched_cli_command.contains(&entry),
             "Stale cli-command exception in child_io_guard: {entry:?}"
+        );
+    }
+    for &entry in REQUIRED_HARDENED_LAUNCHERS {
+        assert!(
+            matched_hardened.contains(&entry),
+            "Stale required-hardened-launcher entry in child_io_guard: {entry:?}"
         );
     }
 }

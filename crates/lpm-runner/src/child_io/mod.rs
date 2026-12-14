@@ -158,6 +158,8 @@ impl StopControl<'_> {
 }
 
 #[cfg(unix)]
+pub(crate) use terminal::signal_is_ignored;
+#[cfg(unix)]
 pub(crate) use unix::DetachedJobStopGuard;
 
 /// Configures stdin and descriptor hardening on piped child launchers outside

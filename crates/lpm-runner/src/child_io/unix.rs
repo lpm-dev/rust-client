@@ -20,9 +20,9 @@ use super::shim::{
 use super::terminal::{
     ForegroundState, OuterTerminalGuard, SignalClaim, collect_inherited_extra_fds,
     cooked_termios_from, foreground_state, has_controlling_tty, is_fd_writable, is_fifo,
-    is_regular_file_or_dev_null, is_tty, open_dev_null_readonly, open_pipe_cloexec, open_pty_pair,
-    panic_stopped_stdin, push_back_typeahead, same_open_file, set_nonblocking, set_termios_now,
-    sync_winsize,
+    is_regular_file_or_dev_null, is_tty, may_share_open_file, open_dev_null_readonly,
+    open_pipe_cloexec, open_pty_pair, panic_stopped_stdin, push_back_typeahead, same_open_file,
+    set_nonblocking, set_termios_now, signal_is_ignored, sync_winsize,
 };
 use super::{
     ChildIoOptions, InterposerTimers, MASKER_INITIAL_CAPACITY, READ_BUF_BYTES, StopControl,
@@ -208,8 +208,8 @@ pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> bool {
     }
 
     if is_tty(libc::STDIN_FILENO)
-        || same_open_file(libc::STDIN_FILENO, libc::STDOUT_FILENO)
-        || same_open_file(libc::STDIN_FILENO, libc::STDERR_FILENO)
+        || may_share_open_file(libc::STDIN_FILENO, libc::STDOUT_FILENO)
+        || may_share_open_file(libc::STDIN_FILENO, libc::STDERR_FILENO)
     {
         command.stdin(Stdio::null());
     } else {
@@ -739,19 +739,24 @@ fn max_nonblocking_write_len(
 ) -> usize {
     #[cfg(target_os = "macos")]
     if is_pipe {
-        // XNU `fstat` on a pipe reports the exact unread byte count in `st_size`
-        // against the 16 KiB `PIPE_SIZE` buffer. Writing `<= 16_384 - st_size`
-        // right after `POLLOUT` never blocks and eliminates 64x `PIPE_BUF=512`
-        // syscall amplification.
-        const MACOS_PIPE_SIZE: usize = 16_384;
+        // XNU `fstat` on an *anonymous* pipe (`st_dev == 0 && st_nlink == 0`)
+        // reports the live buffer capacity in `st_blksize` (4 KiB under KVA
+        // pressure, 16 KiB default, 64 KiB expanded) and exact unread bytes in
+        // `st_size`. Named FIFOs (`mkfifo`) have a filesystem `st_dev != 0`,
+        // `st_nlink >= 1`, an 8 KiB socket buffer, and always report
+        // `st_size == 0`, so they must fall back to `PIPE_BUF`.
         let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: `stat` is valid writable storage for `fstat`.
         if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
             // SAFETY: `fstat` succeeded.
-            let used = unsafe { stat.assume_init() }.st_size.max(0) as usize;
-            let free = MACOS_PIPE_SIZE.saturating_sub(used);
-            if free >= libc::PIPE_BUF {
-                return max_remaining.min(free);
+            let stat = unsafe { stat.assume_init() };
+            if stat.st_dev == 0 && stat.st_nlink == 0 {
+                let cap = usize::try_from(stat.st_blksize).unwrap_or(0).min(65_536);
+                let used = usize::try_from(stat.st_size).unwrap_or(0);
+                let free = cap.saturating_sub(used);
+                if cap >= libc::PIPE_BUF && free >= libc::PIPE_BUF {
+                    return max_remaining.min(free);
+                }
             }
         }
     }
@@ -929,27 +934,45 @@ impl SignalWake {
         let sighup = Arc::new(AtomicBool::new(false));
         let sigquit = Arc::new(AtomicBool::new(false));
 
-        let handled = lpm_common::termination::HandledSignals::enter(&[
-            lpm_common::termination::Signal::Interrupt,
-            lpm_common::termination::Signal::Terminate,
-            lpm_common::termination::Signal::HangUp,
-            lpm_common::termination::Signal::Quit,
-        ]);
+        // Preserve `SIG_IGN` on `SIGHUP`/`SIGQUIT` (e.g. `nohup lpm run ... &`)
+        // so neither LPM nor spawned children lose an inherited ignore.
+        let handle_hup = !signal_is_ignored(signal_hook::consts::SIGHUP);
+        let handle_quit = !signal_is_ignored(signal_hook::consts::SIGQUIT);
+        let mut handled_list = Vec::with_capacity(4);
+        handled_list.push(lpm_common::termination::Signal::Interrupt);
+        handled_list.push(lpm_common::termination::Signal::Terminate);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
+        }
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
 
         let mut registrations = Vec::with_capacity(8);
-        registrations.push(signal_hook::flag::register(
-            signal_hook::consts::SIGHUP,
-            Arc::clone(&sighup),
-        )?);
-        registrations.push(signal_hook::flag::register(
-            signal_hook::consts::SIGQUIT,
-            Arc::clone(&sigquit),
-        )?);
+        if handle_hup {
+            registrations.push(signal_hook::flag::register(
+                signal_hook::consts::SIGHUP,
+                Arc::clone(&sighup),
+            )?);
+            registrations.push(signal_hook::low_level::pipe::register(
+                signal_hook::consts::SIGHUP,
+                write.try_clone()?,
+            )?);
+        }
+        if handle_quit {
+            registrations.push(signal_hook::flag::register(
+                signal_hook::consts::SIGQUIT,
+                Arc::clone(&sigquit),
+            )?);
+            registrations.push(signal_hook::low_level::pipe::register(
+                signal_hook::consts::SIGQUIT,
+                write.try_clone()?,
+            )?);
+        }
         for sig in [
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGHUP,
-            signal_hook::consts::SIGQUIT,
             signal_hook::consts::SIGCHLD,
         ] {
             registrations.push(signal_hook::low_level::pipe::register(
@@ -1039,8 +1062,8 @@ fn run_pipe_mode(
     };
 
     if stdin_tty
-        || same_open_file(outer.stdin, outer.stdout)
-        || same_open_file(outer.stdin, outer.stderr)
+        || may_share_open_file(outer.stdin, outer.stdout)
+        || may_share_open_file(outer.stdin, outer.stderr)
     {
         // Piped outputs with TTY stdin (e.g. `2>&1 | cat`), fallback relays
         // when another relay owns the terminal, and shared writable
@@ -1456,7 +1479,7 @@ fn run_pipe_mode(
         }
     };
     let result = stop.check_result(status)?;
-    if quit_forwarded {
+    if quit_forwarded || wake.sigquit.load(Ordering::Acquire) {
         return Err(LpmError::ExitCode(128 + libc::SIGQUIT));
     }
     Ok(result)
@@ -1565,8 +1588,8 @@ fn run_pty_mode(
     let stdin_to_slave = allow_raw_stdin;
     let stdin_override = if (stdin_tty && !allow_raw_stdin)
         || (!stdin_tty
-            && (same_open_file(outer.stdin, outer.stdout)
-                || same_open_file(outer.stdin, outer.stderr)))
+            && (may_share_open_file(outer.stdin, outer.stdout)
+                || may_share_open_file(outer.stdin, outer.stderr)))
     {
         Some(open_dev_null_readonly()?)
     } else {
@@ -2265,7 +2288,7 @@ fn run_pty_mode(
         None => ExitStatus::from_raw(pty_state.stop_sig_sent.max(1)),
     };
     let result = stop.check_result(status)?;
-    if pty_state.quit_forwarded {
+    if pty_state.quit_forwarded || wake.sigquit.load(Ordering::Acquire) {
         return Err(LpmError::ExitCode(128 + libc::SIGQUIT));
     }
     Ok(result)
