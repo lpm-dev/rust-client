@@ -90,8 +90,9 @@ pub fn redact_webhook_fail_closed(webhook: &CapturedWebhook) -> CapturedWebhook 
     }
 }
 
-/// Redacts all sensitive fields of a [`WsEvent`] when masking fails closed.
-pub fn redact_ws_event_fail_closed(event: WsEvent) -> WsEvent {
+/// Redacts all sensitive fields of a [`WsEvent`] without cloning raw frame
+/// payloads when masking fails closed.
+pub fn redact_ws_event_fail_closed(event: &WsEvent) -> WsEvent {
     match event {
         WsEvent::Connected {
             connection_id,
@@ -99,13 +100,13 @@ pub fn redact_ws_event_fail_closed(event: WsEvent) -> WsEvent {
             timestamp,
             ..
         } => WsEvent::Connected {
-            connection_id,
+            connection_id: connection_id.clone(),
             url: FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned(),
             headers: headers
-                .into_keys()
-                .map(|k| (k, FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()))
+                .keys()
+                .map(|k| (k.clone(), FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()))
                 .collect(),
-            timestamp,
+            timestamp: timestamp.clone(),
         },
         WsEvent::Frame {
             connection_id,
@@ -115,30 +116,33 @@ pub fn redact_ws_event_fail_closed(event: WsEvent) -> WsEvent {
             timestamp,
             ..
         } => WsEvent::Frame {
-            connection_id,
-            direction,
+            connection_id: connection_id.clone(),
+            direction: *direction,
             data: FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned(),
             is_binary: false,
-            size,
-            truncated,
-            timestamp,
+            size: *size,
+            truncated: *truncated,
+            timestamp: timestamp.clone(),
         },
         WsEvent::Closed {
             connection_id,
             reason,
             timestamp,
         } => WsEvent::Closed {
-            connection_id,
-            reason: reason.map(|_| FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()),
-            timestamp,
+            connection_id: connection_id.clone(),
+            reason: reason
+                .as_ref()
+                .map(|_| FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()),
+            timestamp: timestamp.clone(),
         },
     }
 }
 
 /// Masks a live replay response body under the same bounded decompression and
-/// fail-closed policy used for captured traffic.
+/// fail-closed policy used for captured traffic, transferring `body` with zero
+/// clones when unprotected or unchanged.
 pub fn mask_replay_response_body(
-    body: &[u8],
+    body: Vec<u8>,
     content_encoding: Option<&str>,
     extra: Option<&Arc<PatternSet>>,
     fail_closed: bool,
@@ -151,22 +155,31 @@ pub fn mask_replay_response_body(
         };
     }
     if body.is_empty() || !patterns_active(extra) {
-        return body.to_vec();
+        return body;
     }
     let sets = collect_effective_pattern_sets(extra);
     if sets.is_empty() {
-        return body.to_vec();
+        return body;
     }
     let encodings = content_encoding
         .map(parse_content_encodings)
         .unwrap_or_default();
     if encodings.is_empty() {
-        return apply_pattern_sets_bytes(&sets, body).into_owned();
+        return match apply_pattern_sets_bytes(&sets, &body) {
+            Cow::Owned(masked) => masked,
+            Cow::Borrowed(_) => body,
+        };
     }
-    match decompress_bounded(body, &encodings, MAX_DECOMPRESSED_CAPTURE_BYTES) {
+    match decompress_bounded(&body, &encodings, MAX_DECOMPRESSED_CAPTURE_BYTES) {
         Ok(decompressed) => match apply_pattern_sets_bytes(&sets, &decompressed) {
             Cow::Owned(masked) => masked,
-            Cow::Borrowed(_) => decompressed,
+            Cow::Borrowed(_) => {
+                if sets.iter().any(|s| matches_any(s, &body)) {
+                    decompressed
+                } else {
+                    body
+                }
+            }
         },
         Err(_) => UNINSPECTABLE_COMPRESSED_BODY_PLACEHOLDER.to_vec(),
     }
@@ -889,10 +902,11 @@ mod tests {
             .unwrap();
         let deflated = enc.finish().unwrap();
 
-        let masked = mask_replay_response_body(&deflated, Some("deflate"), Some(&patterns), false);
+        let masked =
+            mask_replay_response_body(deflated.clone(), Some("deflate"), Some(&patterns), false);
         assert_eq!(masked, b"payload=[hidden:REPLAY_SECRET]");
 
-        let redacted = mask_replay_response_body(&deflated, Some("deflate"), None, true);
+        let redacted = mask_replay_response_body(deflated, Some("deflate"), None, true);
         assert_eq!(redacted, FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes());
     }
 

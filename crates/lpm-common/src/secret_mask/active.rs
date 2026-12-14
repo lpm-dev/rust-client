@@ -630,13 +630,23 @@ mod tests {
 
     #[test]
     fn empty_pattern_set_registration_is_a_noop_guard() {
+        let _serial = lock_active_tests();
         let empty = PatternSet::build(&[]);
         let guard = register_active_patterns(empty);
         assert!(!guard.is_active());
     }
 
+    static ACTIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_active_tests() -> std::sync::MutexGuard<'static, ()> {
+        ACTIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn active_guard_masks_str_bytes_and_json_while_held_and_releases_on_drop() {
+        let _serial = lock_active_tests();
         let secret = "super-unique-active-guard-secret-998877";
         let patterns = PatternSet::build(&[SecretInput::value("GUARD_TEST_SECRET", secret)]);
 
@@ -681,6 +691,7 @@ mod tests {
 
     #[test]
     fn active_mask_session_retains_patterns_after_inner_guard_drops() {
+        let _serial = lock_active_tests();
         let secret = "session-retained-secret-554433";
         let patterns = PatternSet::build(&[SecretInput::value("SESSION_SECRET", secret)]);
         let session = ActiveMaskSession::enter();
@@ -702,17 +713,45 @@ mod tests {
 
     #[test]
     fn active_mask_session_deduplicates_distinct_pattern_sets_with_identical_content() {
-        let secret = "dedup-identical-secret-778899";
+        let _serial = lock_active_tests();
         let session = ActiveMaskSession::enter();
-        for _ in 0..10 {
-            let rebuilt = PatternSet::build(&[SecretInput::value("DEDUP_SECRET", secret)]);
-            let _ = activate_for_session(rebuilt);
-        }
+        let first = PatternSet::build(&[
+            SecretInput::value("DEDUP_A", "dedup-alpha-secret-1111"),
+            SecretInput::value("DEDUP_B", "dedup-beta-secret-2222"),
+            SecretInput::value("DEDUP_C", "dedup-gamma-secret-3333"),
+        ]);
+        let reversed = PatternSet::build(&[
+            SecretInput::value("DEDUP_C", "dedup-gamma-secret-3333"),
+            SecretInput::value("DEDUP_A", "dedup-alpha-secret-1111"),
+            SecretInput::value("DEDUP_B", "dedup-beta-secret-2222"),
+        ]);
+        let _ = activate_for_session(first);
+        let _ = activate_for_session(reversed);
         assert_eq!(
             active_pattern_snapshot().len(),
             1,
-            "identical pattern sets rebuilt across calls must deduplicate to 1 entry"
+            "identical multi-secret pattern sets built in different orders must deduplicate to 1 entry"
         );
+
+        // Two long secrets (> 64 KiB) sharing the same 64 KiB prefix trigger
+        // but differing in their `prefix_pool` tail must NOT collide.
+        let shared_prefix = "P".repeat(70 * 1024);
+        let long_a = PatternSet::build(&[SecretInput::value(
+            "LONG_SECRET",
+            format!("{shared_prefix}tail-alpha"),
+        )]);
+        let long_b = PatternSet::build(&[SecretInput::value(
+            "LONG_SECRET",
+            format!("{shared_prefix}tail-beta"),
+        )]);
+        assert_ne!(
+            long_a.content_fingerprint(),
+            long_b.content_fingerprint(),
+            "distinct prefix_pool tails must produce distinct content fingerprints"
+        );
+        let _ = activate_for_session(long_a);
+        let _ = activate_for_session(long_b);
+        assert_eq!(active_pattern_snapshot().len(), 3);
         drop(session);
     }
 
@@ -739,6 +778,7 @@ mod tests {
 
     #[test]
     fn mask_active_string_reuses_original_buffer_when_unchanged() {
+        let _serial = lock_active_tests();
         let original = String::from("no secrets in this line");
         let ptr = original.as_ptr();
         let out = mask_active_string(original);
@@ -747,6 +787,7 @@ mod tests {
 
     #[test]
     fn active_stream_masker_masks_multiline_secret_even_after_guard_drops() {
+        let _serial = lock_active_tests();
         let secret = "aa1\nbb2\ncc3\ndd4";
         let patterns = PatternSet::build(&[SecretInput::value("MULTI_SHORT", secret)]);
         let guard = register_active_patterns(patterns);

@@ -150,32 +150,35 @@ pub async fn replay_with_options_and_policy(
     let client = replay_http_client()?;
 
     let result = lpm_tunnel::webhook_replay::replay_webhook(client, &modified, &target).await?;
-    let masked_response_body = if result.response_content_encoding.is_some() && !fail_closed {
-        let body = result.response_body;
-        let encoding = result.response_content_encoding;
-        let extra_owned = extra_patterns.cloned();
-        tokio::task::spawn_blocking(move || {
+    let masking_active = extra_patterns.is_some_and(|p| !p.is_empty())
+        || lpm_common::secret_mask::has_active_patterns();
+    let masked_response_body =
+        if result.response_content_encoding.is_some() && !fail_closed && masking_active {
+            let body = result.response_body;
+            let encoding = result.response_content_encoding;
+            let extra_owned = extra_patterns.cloned();
+            tokio::task::spawn_blocking(move || {
+                crate::mask::mask_replay_response_body(
+                    body,
+                    encoding.as_deref(),
+                    extra_owned.as_ref(),
+                    false,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+                    .as_bytes()
+                    .to_vec()
+            })
+        } else {
             crate::mask::mask_replay_response_body(
-                &body,
-                encoding.as_deref(),
-                extra_owned.as_ref(),
-                false,
+                result.response_body,
+                result.response_content_encoding.as_deref(),
+                extra_patterns,
+                fail_closed,
             )
-        })
-        .await
-        .unwrap_or_else(|_| {
-            crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
-                .as_bytes()
-                .to_vec()
-        })
-    } else {
-        crate::mask::mask_replay_response_body(
-            &result.response_body,
-            result.response_content_encoding.as_deref(),
-            extra_patterns,
-            fail_closed,
-        )
-    };
+        };
 
     // Diff the original and new (masked) response bodies
     let response_diff = diff_response_bodies(&webhook.response_body, &masked_response_body);

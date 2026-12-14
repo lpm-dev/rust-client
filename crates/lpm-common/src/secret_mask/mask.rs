@@ -308,8 +308,7 @@ impl PatternSet {
             truncated_secrets: built.truncated_secrets,
         };
 
-        let content_fingerprint =
-            compute_pattern_content_fingerprint(&built.patterns, &built.masks);
+        let content_fingerprint = compute_pattern_content_fingerprint(&built);
 
         // `built.patterns` holds `Zeroizing<Vec<u8>>` entries, wiped on drop here.
         Arc::new(Self {
@@ -3446,10 +3445,7 @@ pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> 
     }
 }
 
-fn compute_pattern_content_fingerprint(
-    patterns: &[zeroize::Zeroizing<Vec<u8>>],
-    masks: &[Vec<u8>],
-) -> [u8; 32] {
+fn compute_pattern_content_fingerprint(built: &super::variants::BuiltPatterns) -> [u8; 32] {
     use sha2::Digest as _;
     use std::sync::LazyLock;
 
@@ -3459,17 +3455,64 @@ fn compute_pattern_content_fingerprint(
         salt
     });
 
+    let mask_of = |key: u32| -> &[u8] { built.masks.get(key as usize).map_or(&[], Vec::as_slice) };
+
+    let mut order: Vec<usize> = (0..built.patterns.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        built.patterns[a]
+            .as_slice()
+            .cmp(built.patterns[b].as_slice())
+            .then_with(|| mask_of(built.infos[a].key).cmp(mask_of(built.infos[b].key)))
+    });
+
     let mut hasher = sha2::Sha256::new();
     hasher.update(*PROCESS_SALT);
-    hasher.update((patterns.len() as u64).to_le_bytes());
-    for pattern in patterns {
+    hasher.update((order.len() as u64).to_le_bytes());
+
+    let mut target_order: Vec<usize> = Vec::new();
+    for idx in order {
+        let pattern = &built.patterns[idx];
+        let info = &built.infos[idx];
+        let mask = mask_of(info.key);
         hasher.update((pattern.len() as u64).to_le_bytes());
         hasher.update(pattern.as_slice());
-    }
-    hasher.update((masks.len() as u64).to_le_bytes());
-    for mask in masks {
         hasher.update((mask.len() as u64).to_le_bytes());
-        hasher.update(mask.as_slice());
+        hasher.update(mask);
+        hasher.update([
+            u8::from(info.has_direct_match),
+            u8::from(info.word_boundary),
+            info.b64_left,
+            info.b64_right,
+            info.b64_pad,
+            u8::from(info.b64_std),
+            u8::from(info.b64_url),
+            info.right_context,
+            u8::from(info.leaf),
+        ]);
+
+        let start = info.prefix_targets.start as usize;
+        let end = info.prefix_targets.end as usize;
+        let targets = &built.prefix_pool[start..end];
+        hasher.update((targets.len() as u64).to_le_bytes());
+        if !targets.is_empty() {
+            target_order.clear();
+            target_order.extend(0..targets.len());
+            target_order.sort_unstable_by(|&a, &b| {
+                targets[a]
+                    .full
+                    .as_slice()
+                    .cmp(targets[b].full.as_slice())
+                    .then_with(|| mask_of(targets[a].key).cmp(mask_of(targets[b].key)))
+            });
+            for t_idx in &target_order {
+                let target = &targets[*t_idx];
+                let t_mask = mask_of(target.key);
+                hasher.update((target.full.len() as u64).to_le_bytes());
+                hasher.update(target.full.as_slice());
+                hasher.update((t_mask.len() as u64).to_le_bytes());
+                hasher.update(t_mask);
+            }
+        }
     }
     hasher.finalize().into()
 }

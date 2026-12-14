@@ -293,8 +293,9 @@ impl InspectorState {
         &self.inner.auth_token
     }
 
-    /// Attaches an explicit masking pattern set to this inspector instance and
-    /// clears fail-closed mode.
+    /// Attaches an explicit masking pattern set to this inspector instance.
+    /// Clears fail-closed mode only when a non-empty pattern set is installed
+    /// so passing `None` cannot silently reopen a fail-closed inspector.
     pub fn set_mask_patterns(&self, patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>) {
         let has_patterns = patterns.as_ref().is_some_and(|p| !p.is_empty());
         *self
@@ -305,9 +306,11 @@ impl InspectorState {
         self.inner
             .has_explicit_mask_patterns
             .store(has_patterns, Ordering::Release);
-        self.inner
-            .fail_closed_masking
-            .store(false, Ordering::Release);
+        if has_patterns {
+            self.inner
+                .fail_closed_masking
+                .store(false, Ordering::Release);
+        }
     }
 
     /// Enables fail-closed masking when a protected project's patterns could
@@ -404,17 +407,16 @@ impl InspectorState {
         }
         let extra = self.current_mask_patterns();
         if crate::mask::webhook_needs_decompression(&webhook) {
-            let fallback_meta = crate::mask::redact_webhook_fail_closed(&webhook);
+            let shared = Arc::new(webhook);
+            let for_blocking = Arc::clone(&shared);
             match tokio::task::spawn_blocking(move || {
-                match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
-                    Some(masked) => masked,
-                    None => webhook,
-                }
+                crate::mask::mask_captured_webhook(&for_blocking, extra.as_ref())
             })
             .await
             {
-                Ok(masked) => masked,
-                Err(_) => fallback_meta,
+                Ok(Some(masked)) => masked,
+                Ok(None) => Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()),
+                Err(_) => crate::mask::redact_webhook_fail_closed(&shared),
             }
         } else {
             match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
@@ -424,30 +426,38 @@ impl InspectorState {
         }
     }
 
-    pub(crate) fn mask_request_summary(
+    pub(crate) fn mask_request_summaries(
         &self,
-        mut summary: crate::api::RequestSummary,
-    ) -> crate::api::RequestSummary {
-        if !self.has_masking_active() {
-            return summary;
+        mut summaries: Vec<crate::api::RequestSummary>,
+    ) -> Vec<crate::api::RequestSummary> {
+        if !self.has_masking_active() || summaries.is_empty() {
+            return summaries;
         }
         if self.is_fail_closed_masking() {
-            summary.path = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
-            summary.summary = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
-            return summary;
+            for summary in &mut summaries {
+                summary.path = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                summary.summary = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+            }
+            return summaries;
         }
         let extra = self.current_mask_patterns();
-        if let std::borrow::Cow::Owned(masked) =
-            lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), &summary.path)
-        {
-            summary.path = masked;
+        let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
+        if sets.is_empty() {
+            return summaries;
         }
-        if let std::borrow::Cow::Owned(masked) =
-            lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), &summary.summary)
-        {
-            summary.summary = masked;
+        for summary in &mut summaries {
+            if let std::borrow::Cow::Owned(masked) =
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, &summary.path)
+            {
+                summary.path = masked;
+            }
+            if let std::borrow::Cow::Owned(masked) =
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, &summary.summary)
+            {
+                summary.summary = masked;
+            }
         }
-        summary
+        summaries
     }
 
     fn mask_failure_pattern(
@@ -461,6 +471,10 @@ impl InspectorState {
             pattern.paths = vec![crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()];
             if let Some(extract) = &mut pattern.error_extract {
                 extract.message = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                extract.error_type = extract
+                    .error_type
+                    .as_ref()
+                    .map(|_| crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned());
                 extract.stack_trace = extract
                     .stack_trace
                     .as_ref()
@@ -469,23 +483,33 @@ impl InspectorState {
             return pattern;
         }
         let extra = self.current_mask_patterns();
+        let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
+        if sets.is_empty() {
+            return pattern;
+        }
         for path in &mut pattern.paths {
             if let std::borrow::Cow::Owned(masked) =
-                lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), path)
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, path)
             {
                 *path = masked;
             }
         }
         if let Some(extract) = &mut pattern.error_extract {
             if let std::borrow::Cow::Owned(masked) =
-                lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), &extract.message)
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, &extract.message)
             {
                 extract.message = masked;
+            }
+            if let Some(error_type) = &mut extract.error_type
+                && let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::apply_pattern_sets_str(&sets, error_type)
+            {
+                *error_type = masked;
             }
             if let Some(lines) = &mut extract.stack_trace {
                 for line in lines {
                     if let std::borrow::Cow::Owned(masked) =
-                        lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), line)
+                        lpm_common::secret_mask::apply_pattern_sets_str(&sets, line)
                     {
                         *line = masked;
                     }
@@ -616,6 +640,13 @@ impl InspectorState {
 
     /// Get all requests currently in the buffer (oldest first).
     pub async fn get_all(&self) -> Vec<CapturedWebhook> {
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.buffer.read().await;
+            return buf
+                .iter()
+                .map(crate::mask::redact_webhook_fail_closed)
+                .collect();
+        }
         let items: Vec<CapturedWebhook> = {
             let buf = self.inner.buffer.read().await;
             buf.iter().cloned().collect()
@@ -632,6 +663,12 @@ impl InspectorState {
 
     /// Get a single request by ID.
     pub async fn get_by_id(&self, id: &str) -> Option<CapturedWebhook> {
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.buffer.read().await;
+            return buf
+                .find_by_id(id)
+                .map(crate::mask::redact_webhook_fail_closed);
+        }
         let item = {
             let buf = self.inner.buffer.read().await;
             buf.find_by_id(id).cloned()
@@ -776,7 +813,7 @@ impl InspectorState {
     /// returning the masked event so callers can display it without re-masking.
     pub async fn push_ws_event(&self, event: WsEvent) -> Arc<WsEvent> {
         let event = if self.is_fail_closed_masking() {
-            Arc::new(crate::mask::redact_ws_event_fail_closed(event))
+            Arc::new(crate::mask::redact_ws_event_fail_closed(&event))
         } else if self.has_masking_active() {
             let extra = self.current_mask_patterns();
             Arc::new(crate::mask::mask_ws_event(event, extra.as_ref()))
@@ -790,34 +827,54 @@ impl InspectorState {
         event
     }
 
-    fn mask_ws_event_for_read(&self, event: WsEvent) -> WsEvent {
-        if self.is_fail_closed_masking() {
-            crate::mask::redact_ws_event_fail_closed(event)
-        } else if self.has_masking_active() {
-            let extra = self.current_mask_patterns();
-            crate::mask::mask_ws_event(event, extra.as_ref())
-        } else {
-            event
+    fn mask_ws_events_for_read(&self, events: Vec<Arc<WsEvent>>) -> Vec<WsEvent> {
+        if !self.has_masking_active() {
+            return events.into_iter().map(|e| (*e).clone()).collect();
         }
+        let extra = self.current_mask_patterns();
+        events
+            .into_iter()
+            .map(|event| crate::mask::mask_ws_event((*event).clone(), extra.as_ref()))
+            .collect()
     }
 
     /// Get all WS events (oldest first).
     pub async fn get_ws_events(&self) -> Vec<WsEvent> {
-        let buf = self.inner.ws_events.read().await;
-        buf.events
-            .iter()
-            .map(|event| self.mask_ws_event_for_read((**event).clone()))
-            .collect()
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.ws_events.read().await;
+            return buf
+                .events
+                .iter()
+                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                .collect();
+        }
+        let snapshot: Vec<Arc<WsEvent>> = {
+            let buf = self.inner.ws_events.read().await;
+            buf.events.iter().cloned().collect()
+        };
+        self.mask_ws_events_for_read(snapshot)
     }
 
     /// Get WS events for a specific connection.
     pub async fn get_ws_connection_events(&self, connection_id: &str) -> Vec<WsEvent> {
-        let buf = self.inner.ws_events.read().await;
-        buf.events
-            .iter()
-            .filter(|e| e.connection_id() == connection_id)
-            .map(|event| self.mask_ws_event_for_read((**event).clone()))
-            .collect()
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.ws_events.read().await;
+            return buf
+                .events
+                .iter()
+                .filter(|e| e.connection_id() == connection_id)
+                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                .collect();
+        }
+        let snapshot: Vec<Arc<WsEvent>> = {
+            let buf = self.inner.ws_events.read().await;
+            buf.events
+                .iter()
+                .filter(|e| e.connection_id() == connection_id)
+                .cloned()
+                .collect()
+        };
+        self.mask_ws_events_for_read(snapshot)
     }
 
     /// Aggregate WebSocket connection summaries without cloning buffered frame payloads.

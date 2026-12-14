@@ -616,9 +616,10 @@ fn spin_owned(message: String) -> Spinner {
         let mut stderr = std::io::stderr();
         while !thread_stop.load(Ordering::Acquire) {
             let frame = SPINNER_FRAMES[frame_index % SPINNER_FRAMES.len()].blue();
+            let display_message = lpm_common::secret_mask::mask_active_str(&thread_message);
             let _ = write!(
                 stderr,
-                "\r\x1b[2K{}{} {thread_message}",
+                "\r\x1b[2K{}{} {display_message}",
                 reset_prefix(),
                 frame
             );

@@ -1446,23 +1446,24 @@ fn store_cache_with_context(
             .err()
     };
     let unkeyed = std::cell::Cell::new(None);
-    let stored = lpm_task::cache::store_cache_checked_with_patterns(
-        &expected.cache_key,
-        request.project_dir,
-        &expected.command,
-        &expected.task_config.outputs,
-        request.stdout,
-        request.stderr,
-        request.duration_ms,
-        &folders.named,
-        expected.pattern_set.as_ref(),
-        &|| {
-            let found = still_judged();
-            let publishable = found.is_none();
-            unkeyed.set(found);
-            publishable
-        },
-    )?;
+    let (stored, masked_stdout, masked_stderr) =
+        lpm_task::cache::store_cache_checked_with_patterns(
+            &expected.cache_key,
+            request.project_dir,
+            &expected.command,
+            &expected.task_config.outputs,
+            request.stdout,
+            request.stderr,
+            request.duration_ms,
+            &folders.named,
+            expected.pattern_set.as_ref(),
+            &|| {
+                let found = still_judged();
+                let publishable = found.is_none();
+                unkeyed.set(found);
+                publishable
+            },
+        )?;
     // A kept entry is another run's, which names the same folders, so no
     // check covered this run's outputs, which the dependents use: check
     // them now.
@@ -1483,19 +1484,11 @@ fn store_cache_with_context(
         if folders.outside_key_root {
             say_kept_on_this_computer(request.script_name);
         } else {
-            let remote_stdout = lpm_common::secret_mask::mask_str_with_active(
-                expected.pattern_set.as_ref(),
-                request.stdout,
-            );
-            let remote_stderr = lpm_common::secret_mask::mask_str_with_active(
-                expected.pattern_set.as_ref(),
-                request.stderr,
-            );
             crate::commands::remote_cache::try_store(
                 remote_cache,
                 published,
-                &remote_stdout,
-                &remote_stderr,
+                &masked_stdout,
+                &masked_stderr,
                 request.duration_ms,
                 &expected.env_vars,
                 &expected.inherited_env,

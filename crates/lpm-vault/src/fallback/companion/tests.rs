@@ -1739,3 +1739,81 @@ fn marker_protection_probe_distinguishes_unprotected_protected_and_damaged_witho
         ));
     });
 }
+
+#[test]
+fn readonly_marker_probe_never_creates_vaults_dir_and_fails_closed_on_pending_journal() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        assert!(!vaults_path(home).exists());
+        assert_eq!(
+            read_marker_protection_readonly(VAULT),
+            crate::ProjectMarkerProtection::Unprotected
+        );
+        assert!(
+            !vaults_path(home).exists(),
+            "read-only marker probe must never create the vaults directory"
+        );
+
+        // An unfinished companion journal must fail closed so an interrupted
+        // enable-protection commit never reads as unprotected.
+        std::fs::create_dir_all(vaults_path(home)).expect("create vaults dir");
+        std::fs::write(journal_path(home, VAULT), b"{}").expect("write pending journal");
+        assert!(matches!(
+            read_marker_protection_readonly(VAULT),
+            crate::ProjectMarkerProtection::Damaged(_)
+        ));
+    });
+}
+
+#[test]
+fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_without_decrypting() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let plain_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+
+        // Absent brokered record -> false on both plain and protected markers.
+        let (plain_absent, protected_absent) = with_vault_transaction(|directory| {
+            let companion = FileCompanion::open(directory)?;
+            Ok((
+                detect_file_brokered_credentials(&companion, Some(&plain_marker), VAULT),
+                detect_file_brokered_credentials(&companion, Some(&protected_marker), VAULT),
+            ))
+        })
+        .expect("check absent");
+        assert!(!plain_absent);
+        assert!(!protected_absent);
+
+        // Present (even non-decryptable/raw) brokered file -> true for protected marker,
+        // false for unprotected marker without reading/decrypting bytes.
+        let folder = vaults_path(home).join(companion_folder_name(VAULT));
+        std::fs::create_dir_all(&folder).expect("create companion folder");
+        let brokered_acct = crate::companion::protection::brokered_account(VAULT);
+        std::fs::write(folder.join(entry_name(&brokered_acct)), b"not-even-sealed")
+            .expect("seed brokered file");
+
+        let (plain_present, protected_present) = with_vault_transaction(|directory| {
+            let companion = FileCompanion::open(directory)?;
+            Ok((
+                detect_file_brokered_credentials(&companion, Some(&plain_marker), VAULT),
+                detect_file_brokered_credentials(&companion, Some(&protected_marker), VAULT),
+            ))
+        })
+        .expect("check present");
+        assert!(!plain_present);
+        assert!(
+            protected_present,
+            "protected marker + present brokered companion entry must report has_brokered_credentials = true"
+        );
+    });
+}

@@ -20,10 +20,12 @@ pub async fn list_requests(
     if let Some(db) = state.db() {
         let requests = db.list_requests(1000, 0).await.map_err(database_error)?;
         let total = db.count().await.map_err(database_error)?;
-        let items = requests
-            .into_iter()
-            .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
-            .collect();
+        let items = state.mask_request_summaries(
+            requests
+                .into_iter()
+                .map(RequestSummary::from_stored)
+                .collect(),
+        );
         return Ok(Json(ListRequestsResponse { total, items }));
     }
 
@@ -470,10 +472,12 @@ pub async fn search(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    let items: Vec<RequestSummary> = results
-        .into_iter()
-        .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
-        .collect();
+    let items: Vec<RequestSummary> = state.mask_request_summaries(
+        results
+            .into_iter()
+            .map(RequestSummary::from_stored)
+            .collect(),
+    );
     let total = items.len();
 
     Ok(Json(SearchResponse { total, items }))
@@ -556,10 +560,12 @@ pub async fn list_session_requests(
         })?;
 
     let total = requests.len();
-    let items: Vec<RequestSummary> = requests
-        .into_iter()
-        .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
-        .collect();
+    let items: Vec<RequestSummary> = state.mask_request_summaries(
+        requests
+            .into_iter()
+            .map(RequestSummary::from_stored)
+            .collect(),
+    );
 
     Ok(Json(ListRequestsResponse { total, items }))
 }
@@ -642,10 +648,12 @@ pub async fn list_db_requests(
     })?;
 
     let total = db.count().await.map_err(database_error)?;
-    let items: Vec<RequestSummary> = results
-        .into_iter()
-        .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
-        .collect();
+    let items: Vec<RequestSummary> = state.mask_request_summaries(
+        results
+            .into_iter()
+            .map(RequestSummary::from_stored)
+            .collect(),
+    );
 
     Ok(Json(ListRequestsResponse { total, items }))
 }

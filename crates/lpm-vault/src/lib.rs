@@ -838,6 +838,43 @@ pub fn try_get_all(project_dir: &Path) -> Result<HashMap<String, String>, String
     try_get_all_env(project_dir, "default")
 }
 
+/// Get all environments with their secrets together with the project's
+/// protection policy from the same companion-gate read (zero extra reads on
+/// unprotected projects).
+pub fn try_get_all_environments_excluding_overrides(
+    project_dir: &Path,
+) -> Result<(EnvironmentMap, EffectiveProtection), String> {
+    let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
+        return Ok((HashMap::new(), EffectiveProtection::Unprotected));
+    };
+    validate_explicit_vault_id(&vault_id)?;
+    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        let (envs, protection) =
+            read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+        Ok((envs.unwrap_or_default(), protection))
+    })
+}
+
+/// Get a single environment's secrets (with `default` fallback when `env` is
+/// `Some`) together with the project's protection policy from the same
+/// companion-gate read (zero extra reads on unprotected projects).
+pub fn try_get_all_env_excluding_overrides(
+    project_dir: &Path,
+    env: Option<&str>,
+) -> Result<(HashMap<String, String>, EffectiveProtection), String> {
+    let (mut envs, protection) = try_get_all_environments_excluding_overrides(project_dir)?;
+    let values = match env {
+        Some(name) => envs
+            .remove(name)
+            .or_else(|| envs.remove(lpm_env::DEFAULT_ENVIRONMENT))
+            .unwrap_or_default(),
+        None => envs
+            .remove(lpm_env::DEFAULT_ENVIRONMENT)
+            .unwrap_or_default(),
+    };
+    Ok((values, protection))
+}
+
 /// Get all environments with their secrets.
 /// Returns an empty map when the project has no vault.
 pub fn try_get_all_environments(
@@ -1004,6 +1041,9 @@ pub fn project_protection_marker_state(project_dir: &Path) -> ProjectMarkerProte
 }
 
 /// Marker-only protection probe for an explicit `vault_id`.
+///
+/// Never creates directories, acquires vault locks, triggers Keychain
+/// transaction recovery, reads project values, or prompts for macOS approval.
 pub fn project_protection_marker_state_for_vault_id(vault_id: &str) -> ProjectMarkerProtection {
     if !vault_id::is_safe_vault_id(vault_id) {
         return ProjectMarkerProtection::Damaged(
@@ -1011,14 +1051,7 @@ pub fn project_protection_marker_state_for_vault_id(vault_id: &str) -> ProjectMa
         );
     }
     if force_file_vault_backend() {
-        return match with_project_vault_transaction(|directory| {
-            Ok(fallback::companion::read_marker_protection_unlocked(
-                directory, vault_id,
-            ))
-        }) {
-            Ok(state) => state,
-            Err(error) => ProjectMarkerProtection::Damaged(error),
-        };
+        return fallback::companion::read_marker_protection_readonly(vault_id);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1030,32 +1063,21 @@ pub fn project_protection_marker_state_for_vault_id(vault_id: &str) -> ProjectMa
                     if companion::protection::is_protected_marker(Some(&marker)) {
                         ProjectMarkerProtection::Protected
                     } else {
-                        ProjectMarkerProtection::Unprotected
+                        // In a hybrid state where Keychain has an unprotected
+                        // marker (or no values) and file storage holds a
+                        // protected/damaged marker, take the stricter state.
+                        fallback::companion::read_marker_protection_readonly(vault_id)
                     }
                 }
                 Err(error) => ProjectMarkerProtection::Damaged(error.to_string()),
             },
-            Ok(None) => match with_project_vault_transaction(|directory| {
-                Ok(fallback::companion::read_marker_protection_unlocked(
-                    directory, vault_id,
-                ))
-            }) {
-                Ok(state) => state,
-                Err(error) => ProjectMarkerProtection::Damaged(error),
-            },
+            Ok(None) => fallback::companion::read_marker_protection_readonly(vault_id),
             Err(error) => ProjectMarkerProtection::Damaged(error),
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        match with_project_vault_transaction(|directory| {
-            Ok(fallback::companion::read_marker_protection_unlocked(
-                directory, vault_id,
-            ))
-        }) {
-            Ok(state) => state,
-            Err(error) => ProjectMarkerProtection::Damaged(error),
-        }
+        fallback::companion::read_marker_protection_readonly(vault_id)
     }
 }
 
@@ -2136,6 +2158,28 @@ fn commit_remote_environments_inner(
         }
         Ok(RemoteEnvironmentCommit::Committed(resolved))
     })
+}
+
+fn read_all_environments_excluding_overrides_unlocked(
+    directory: &storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+) -> Result<(Option<EnvironmentMap>, EffectiveProtection), String> {
+    if force_file_vault_backend() {
+        return fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (envs, protection) =
+            keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
+        if envs.is_some() || protection.is_protected() {
+            return Ok((envs, protection));
+        }
+        fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)
+    }
 }
 
 fn read_all_environments_unlocked(

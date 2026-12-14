@@ -1911,12 +1911,130 @@ fn observer_replay_target(
 ///   --detail N / -d N  — show full detail for webhook #N
 ///   --filter <provider> — filter by provider (stripe, github, clerk, etc.)
 ///   --status <code>    — filter by status class (2xx, 4xx, 5xx, or exact code)
+async fn load_review_masking_state(project_dir: &Path) -> lpm_runner::script::ProjectMaskingState {
+    let dir = project_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        lpm_runner::script::load_project_mask_patterns(&dir, None, None, true)
+    })
+    .await
+    .unwrap_or_else(|error| lpm_runner::script::ProjectMaskingState::FailClosed(error.to_string()))
+}
+
+fn mask_webhook_log_entries(
+    entries: &mut [lpm_tunnel::webhook_log::WebhookLogEntry],
+    masking: &lpm_runner::script::ProjectMaskingState,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    match masking {
+        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+            tracing::warn!(
+                "could not load secret-masking patterns for tunnel capture review ({reason}); failing closed"
+            );
+            for entry in entries {
+                entry.path = lpm_inspect::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                entry.summary = lpm_inspect::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+            }
+        }
+        lpm_runner::script::ProjectMaskingState::Unprotected
+        | lpm_runner::script::ProjectMaskingState::Protected(None) => {
+            if !lpm_common::secret_mask::has_active_patterns() {
+                return;
+            }
+            let sets = lpm_common::secret_mask::collect_effective_pattern_sets(None);
+            for entry in entries {
+                if let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &entry.path)
+                {
+                    entry.path = masked;
+                }
+                if let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &entry.summary)
+                {
+                    entry.summary = masked;
+                }
+            }
+        }
+        lpm_runner::script::ProjectMaskingState::Protected(Some(patterns)) => {
+            let sets = lpm_common::secret_mask::collect_effective_pattern_sets(Some(patterns));
+            for entry in entries {
+                if let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &entry.path)
+                {
+                    entry.path = masked;
+                }
+                if let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &entry.summary)
+                {
+                    entry.summary = masked;
+                }
+            }
+        }
+    }
+}
+
+async fn mask_captured_webhook_for_review(
+    webhook: lpm_tunnel::webhook::CapturedWebhook,
+    masking: &lpm_runner::script::ProjectMaskingState,
+) -> lpm_tunnel::webhook::CapturedWebhook {
+    match masking {
+        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+            tracing::warn!(
+                "could not load secret-masking patterns for tunnel capture detail ({reason}); failing closed"
+            );
+            lpm_inspect::mask::redact_webhook_fail_closed(&webhook)
+        }
+        lpm_runner::script::ProjectMaskingState::Unprotected
+        | lpm_runner::script::ProjectMaskingState::Protected(None) => {
+            if !lpm_common::secret_mask::has_active_patterns() {
+                return webhook;
+            }
+            if lpm_inspect::mask::webhook_needs_decompression(&webhook) {
+                let shared = Arc::new(webhook);
+                let for_blocking = Arc::clone(&shared);
+                match tokio::task::spawn_blocking(move || {
+                    lpm_inspect::mask::mask_captured_webhook(&for_blocking, None)
+                })
+                .await
+                {
+                    Ok(Some(masked)) => masked,
+                    Ok(None) => Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()),
+                    Err(_) => lpm_inspect::mask::redact_webhook_fail_closed(&shared),
+                }
+            } else {
+                lpm_inspect::mask::mask_captured_webhook(&webhook, None).unwrap_or(webhook)
+            }
+        }
+        lpm_runner::script::ProjectMaskingState::Protected(Some(patterns)) => {
+            if lpm_inspect::mask::webhook_needs_decompression(&webhook) {
+                let shared = Arc::new(webhook);
+                let for_blocking = Arc::clone(&shared);
+                let patterns_owned = Arc::clone(patterns);
+                match tokio::task::spawn_blocking(move || {
+                    lpm_inspect::mask::mask_captured_webhook(&for_blocking, Some(&patterns_owned))
+                })
+                .await
+                {
+                    Ok(Some(masked)) => masked,
+                    Ok(None) => Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()),
+                    Err(_) => lpm_inspect::mask::redact_webhook_fail_closed(&shared),
+                }
+            } else {
+                lpm_inspect::mask::mask_captured_webhook(&webhook, Some(patterns))
+                    .unwrap_or(webhook)
+            }
+        }
+    }
+}
+
 async fn run_inspect(
     project_dir: &Path,
     args: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
     let db = open_inspector_db_for_review(project_dir, !json_output)?;
+    let masking = load_review_masking_state(project_dir).await;
 
     let last = parse_flag_usize(args, "--last", "-n").unwrap_or(20);
     let filter_provider = parse_flag_str(args, "--filter");
@@ -1941,6 +2059,7 @@ async fn run_inspect(
                 .await
                 .map_err(inspector_query_error)?
             {
+                let full = mask_captured_webhook_for_review(full, &masking).await;
                 if json_output {
                     println!(
                         "{}",
@@ -1961,7 +2080,8 @@ async fn run_inspect(
         return Ok(());
     }
 
-    let entries = read_capture_entries(&db, last, filter.as_ref()).await?;
+    let mut entries = read_capture_entries(&db, last, filter.as_ref()).await?;
+    mask_webhook_log_entries(&mut entries, &masking);
 
     if json_output {
         println!(
@@ -2012,6 +2132,7 @@ async fn run_replay(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let db = open_inspector_db_for_review(project_dir, !json_output)?;
+    let masking = load_review_masking_state(project_dir).await;
     let local_target = match parse_flag_u16(args, "--port", "-p")? {
         Some(port) => lpm_common::LocalTarget::loopback_port(lpm_common::LocalScheme::Http, port),
         None => resolve_local_target(default_port)?,
@@ -2029,7 +2150,8 @@ async fn run_replay(
     } else {
         number.unwrap_or_default()
     };
-    let entries = read_capture_entries(&db, read_count, None).await?;
+    let mut entries = read_capture_entries(&db, read_count, None).await?;
+    mask_webhook_log_entries(&mut entries, &masking);
 
     let target_entry = if is_last {
         entries.first()
@@ -2070,7 +2192,7 @@ async fn run_replay(
         install_ui::detail_line(crate::install_ui::terminal_line!(
             "  {} {} — {}",
             style_http_method_fragment(&webhook.method),
-            install_ui::cyan(&webhook.path),
+            install_ui::cyan(&entry.path),
             lpm_common::sanitize_for_terminal(&entry.summary)
         ));
     }
@@ -2155,7 +2277,9 @@ async fn run_log(project_dir: &Path, args: &[String], json_output: bool) -> Resu
     let filter_status = parse_flag_str(args, "--status");
     let filter = build_filter(filter_provider.as_deref(), filter_status.as_deref());
 
-    let entries = read_capture_entries(&db, last, filter.as_ref()).await?;
+    let masking = load_review_masking_state(project_dir).await;
+    let mut entries = read_capture_entries(&db, last, filter.as_ref()).await?;
+    mask_webhook_log_entries(&mut entries, &masking);
 
     if json_output {
         println!(
@@ -5420,5 +5544,92 @@ mod tests {
             filter.status,
             Some(lpm_tunnel::webhook_log::StatusFilter::Class(2))
         ));
+    }
+
+    #[tokio::test]
+    async fn tunnel_review_helpers_mask_preexisting_captures_and_fail_closed() {
+        let secret = "preexisting-tunnel-review-secret-4455";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("WEBHOOK_SECRET", secret),
+        ]);
+        let protected = lpm_runner::script::ProjectMaskingState::Protected(Some(patterns));
+        let fail_closed = lpm_runner::script::ProjectMaskingState::FailClosed("damaged".into());
+
+        let mut entries = vec![lpm_tunnel::webhook_log::WebhookLogEntry {
+            id: "req-1".into(),
+            ts: "2026-12-14T00:00:00Z".into(),
+            method: "POST".into(),
+            path: format!("/hook?token={secret}"),
+            status: 200,
+            ms: 12,
+            provider: None,
+            summary: format!("summary={secret}"),
+            req_size: 10,
+            res_size: 10,
+        }];
+        mask_webhook_log_entries(&mut entries, &protected);
+        assert_eq!(entries[0].path, "/hook?token=[hidden:WEBHOOK_SECRET]");
+        assert_eq!(entries[0].summary, "summary=[hidden:WEBHOOK_SECRET]");
+
+        let mut fc_entries = vec![lpm_tunnel::webhook_log::WebhookLogEntry {
+            id: "req-2".into(),
+            ts: "2026-12-14T00:00:00Z".into(),
+            method: "POST".into(),
+            path: format!("/hook?token={secret}"),
+            status: 200,
+            ms: 12,
+            provider: None,
+            summary: format!("summary={secret}"),
+            req_size: 10,
+            res_size: 10,
+        }];
+        mask_webhook_log_entries(&mut fc_entries, &fail_closed);
+        assert_eq!(
+            fc_entries[0].path,
+            lpm_inspect::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+        );
+        assert_eq!(
+            fc_entries[0].summary,
+            lpm_inspect::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+        );
+
+        let raw_webhook = lpm_tunnel::webhook::CapturedWebhook {
+            id: "req-detail".into(),
+            timestamp: "2026-12-14T00:00:00Z".into(),
+            method: "POST".into(),
+            path: format!("/detail?k={secret}"),
+            request_headers: std::collections::HashMap::from([(
+                "authorization".into(),
+                format!("Bearer {secret}"),
+            )]),
+            request_body: format!("req={secret}").into_bytes(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: format!("res={secret}").into_bytes(),
+            duration_ms: 5,
+            provider: None,
+            summary: format!("sum={secret}"),
+            signature_diagnostic: None,
+            auto_acked: false,
+            response_body_incomplete: false,
+        };
+        let masked_detail = mask_captured_webhook_for_review(raw_webhook.clone(), &protected).await;
+        assert_eq!(masked_detail.path, "/detail?k=[hidden:WEBHOOK_SECRET]");
+        assert_eq!(
+            masked_detail.request_headers["authorization"],
+            "Bearer [hidden:WEBHOOK_SECRET]"
+        );
+        assert_eq!(masked_detail.request_body, b"req=[hidden:WEBHOOK_SECRET]");
+        assert_eq!(masked_detail.response_body, b"res=[hidden:WEBHOOK_SECRET]");
+
+        let redacted_detail = mask_captured_webhook_for_review(raw_webhook, &fail_closed).await;
+        assert_eq!(
+            redacted_detail.path,
+            lpm_inspect::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+        );
+        assert_eq!(
+            redacted_detail.request_body,
+            lpm_inspect::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes()
+        );
     }
 }

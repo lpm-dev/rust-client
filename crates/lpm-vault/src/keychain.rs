@@ -1758,27 +1758,44 @@ pub(crate) fn try_read_all_environments_unlocked(
 pub(crate) fn try_read_all_environments_with_digest_unlocked(
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
-    let (environments, digest) =
+    let (environments, digest, _) =
         read_environments_with_digest(&mut KeychainProjectStorage, vault_id)?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, digest))
 }
+
+pub(crate) fn try_read_all_environments_excluding_overrides_unlocked(
+    vault_id: &str,
+) -> Result<(Option<EnvironmentMap>, crate::EffectiveProtection), String> {
+    let (environments, _, protection) =
+        read_environments_with_digest(&mut KeychainProjectStorage, vault_id)?;
+    crate::history::scope::observe_read(vault_id, environments.as_ref());
+    Ok((environments, protection))
+}
+
+type EnvironmentsRead = (
+    Option<EnvironmentMap>,
+    Option<[u8; 32]>,
+    crate::EffectiveProtection,
+);
 
 /// A project's values and their payload digest, which history doesn't see:
 /// the caller says what its operation read.
 fn read_environments_with_digest(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
-) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
+) -> Result<EnvironmentsRead, String> {
     use sha2::Digest as _;
 
-    let Some(json) = companion_gate::read_values_excluding_overrides(storage, vault_id)? else {
-        return Ok((None, None));
+    let (json, protection) =
+        companion_gate::read_values_excluding_overrides_with_protection(storage, vault_id)?;
+    let Some(json) = json else {
+        return Ok((None, None, protection));
     };
     let digest = sha2::Sha256::digest(json.as_bytes()).into();
     let environments = crate::selected_environment::parse_all(&json)
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
-    Ok((Some(environments), Some(digest)))
+    Ok((Some(environments), Some(digest), protection))
 }
 
 /// The values a one-environment change starts from: the Keychain's, or,

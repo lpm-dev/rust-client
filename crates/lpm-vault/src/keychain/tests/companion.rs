@@ -1490,3 +1490,51 @@ fn protection_record_follows_values_for_absence_strengthening_and_contradictory_
     assert!(err.contains("secret protection record"), "{err}");
     assert!(!err.contains("personal overrides"), "{err}");
 }
+
+#[test]
+fn keychain_brokered_detection_uses_protected_feature_kind_and_attributes_only() {
+    let brokered_account = record_account(crate::companion::protection::BROKERED_KIND, VAULT, None);
+    let mut protected_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+    protected_marker.features.insert(
+        crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+        crate::companion::protection::protected_feature_entry(),
+    );
+    let plain_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+
+    // Level 1-2 protected project with no brokered record: returns false and
+    // never reads brokered secret bytes.
+    let mut storage = storage_with_values();
+    assert!(!companion_gate::detect_keychain_brokered_credentials(
+        &mut storage,
+        Some(&protected_marker),
+        VAULT,
+    ));
+    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+
+    // Level 3 protected project with brokered record present: returns true via
+    // attributes-only `claimed_access` with zero data reads of the brokered item.
+    storage
+        .values
+        .insert(brokered_account.clone(), "{}".to_owned());
+    assert!(!companion_gate::detect_keychain_brokered_credentials(
+        &mut storage,
+        Some(&plain_marker),
+        VAULT,
+    ));
+    assert!(companion_gate::detect_keychain_brokered_credentials(
+        &mut storage,
+        Some(&protected_marker),
+        VAULT,
+    ));
+    assert_eq!(
+        storage.reads.get(&brokered_account).copied(),
+        None,
+        "brokered detection must query attributes only and never read secret bytes"
+    );
+}

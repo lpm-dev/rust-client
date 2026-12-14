@@ -466,3 +466,77 @@ fs.writeFileSync('dist/out.json', JSON.stringify({
         "vaultEnv must strip inherited parent copies of omitted Vault keys"
     );
 }
+
+#[test]
+fn vault_env_does_not_strip_dotenv_or_inherited_setting_stored_only_in_another_environment() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "vault-env-other-env-setting",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.js"
+  }
+}"#,
+    );
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/out.json', JSON.stringify({
+  pub: process.env.PUBLIC_URL || null,
+  nodeEnv: process.env.NODE_ENV || null,
+  customFlag: process.env.CUSTOM_RUNTIME_FLAG || null,
+}));
+"#,
+    );
+    project.write_file(".env", "NODE_ENV=development\n");
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-other-env-setting-test",
+  "tasks": {
+    "build": {
+      "vaultEnv": ["PUBLIC_URL"],
+      "outputs": ["dist/**"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args(["env", "set", "PUBLIC_URL=https://pub.example"])
+        .assert()
+        .success();
+    // `production` stores NODE_ENV and CUSTOM_RUNTIME_FLAG, neither of which
+    // exists in `default`.
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env",
+            "production",
+            "NODE_ENV=production",
+            "CUSTOM_RUNTIME_FLAG=prod-only",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project)
+        .env("CUSTOM_RUNTIME_FLAG", "from-parent-env")
+        .args(["run", "build"])
+        .assert()
+        .success();
+
+    let out: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.json")).unwrap())
+            .unwrap();
+    assert_eq!(out["pub"], "https://pub.example");
+    assert_eq!(
+        out["nodeEnv"], "development",
+        "NODE_ENV from .env must not be stripped just because another environment defines it"
+    );
+    assert_eq!(
+        out["customFlag"], "from-parent-env",
+        "inherited variables must not be stripped just because another environment defines the same name"
+    );
+}

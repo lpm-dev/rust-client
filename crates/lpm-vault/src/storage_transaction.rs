@@ -73,6 +73,106 @@ impl VaultStorageDirectory {
         Self::open_root(&root)
     }
 
+    /// Opens an existing LPM home directory read-only without creating any
+    /// directories, acquiring locks, or mutating permissions.
+    pub(crate) fn open_existing_lpm_readonly() -> Result<Option<Self>, String> {
+        let root = crate::lpm_root_dir().ok_or_else(|| "no home directory".to_owned())?;
+        let (Some(parent_path), Some(name)) = (root.parent(), root.file_name()) else {
+            return Err(format!(
+                "the LPM home must name a directory: {}",
+                root.display()
+            ));
+        };
+        let parent = match Dir::open_ambient_dir(parent_path, ambient_authority()) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "failed to open the LPM home's parent directory {}: {error}",
+                    parent_path.display()
+                ));
+            }
+        };
+        let Some((directory, display)) =
+            Self::open_existing_dir_handle_readonly(&parent, parent_path, name)?
+        else {
+            return Ok(None);
+        };
+        let directory = Arc::new(directory);
+        let home_privacy = Arc::new(HomePrivacyCheck {
+            directory: Arc::clone(&directory),
+            display: display.clone(),
+            unprotected: OnceLock::new(),
+        });
+        Ok(Some(Self {
+            directory,
+            display,
+            exposed: None,
+            home_privacy,
+        }))
+    }
+
+    fn open_existing_dir_handle_readonly(
+        parent: &Dir,
+        parent_path: &Path,
+        name: &OsStr,
+    ) -> Result<Option<(Dir, PathBuf)>, String> {
+        let display = parent_path.join(name);
+        let directory = match parent.open_dir_nofollow(name) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "refusing vault directory that is not a real directory at {}: {error}",
+                    display.display()
+                ));
+            }
+        };
+        let metadata = directory
+            .dir_metadata()
+            .map_err(|error| format!("failed to inspect {}: {error}", display.display()))?;
+        if !metadata.is_dir() || metadata_is_link_or_reparse(&metadata) {
+            return Err(format!(
+                "refusing vault directory that is not a real directory at {}",
+                display.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            if metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(format!(
+                    "refusing vault directory not owned by the current user at {}",
+                    display.display()
+                ));
+            }
+        }
+        Ok(Some((directory, display)))
+    }
+
+    /// Opens an existing child directory read-only without creating it or
+    /// modifying permissions/ACLs.
+    pub(crate) fn open_existing_directory_readonly(
+        &self,
+        name: &str,
+    ) -> Result<Option<Self>, String> {
+        validate_name(OsStr::new(name))?;
+        let Some((directory, display)) = Self::open_existing_dir_handle_readonly(
+            &self.directory,
+            &self.display,
+            OsStr::new(name),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            directory: Arc::new(directory),
+            display,
+            exposed: self.exposed.clone(),
+            home_privacy: Arc::clone(&self.home_privacy),
+        }))
+    }
+
     fn open_root(root: &Path) -> Result<Self, String> {
         let (Some(parent_path), Some(name)) = (root.parent(), root.file_name()) else {
             return Err(format!(

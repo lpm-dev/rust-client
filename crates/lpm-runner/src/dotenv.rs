@@ -1328,32 +1328,13 @@ pub(crate) fn load_project_env_layers_with_vault_env(
                 }
             }
             OverridePolicy::Exclude => {
-                let marker_protection = lpm_vault::project_protection_marker_state(project_dir);
-                let protection = match marker_protection {
-                    lpm_vault::ProjectMarkerProtection::Unprotected => {
-                        lpm_vault::EffectiveProtection::Unprotected
-                    }
-                    lpm_vault::ProjectMarkerProtection::Protected => {
-                        lpm_vault::EffectiveProtection::FailClosed {
-                            reason: "protected project loaded without override/protection record"
-                                .to_owned(),
-                        }
-                    }
-                    lpm_vault::ProjectMarkerProtection::Damaged(reason) => {
-                        lpm_vault::EffectiveProtection::FailClosed { reason }
-                    }
-                };
-                match env_name {
-                    Some(env_name) => {
-                        lpm_vault::try_get_all_env_with_default_fallback(project_dir, env_name)
-                    }
-                    None => lpm_vault::try_get_all(project_dir),
-                }
-                .map(|values| lpm_vault::RunEnvironment {
-                    values,
-                    protection,
-                    ..lpm_vault::RunEnvironment::default()
-                })
+                lpm_vault::try_get_all_env_excluding_overrides(project_dir, env_name).map(
+                    |(values, protection)| lpm_vault::RunEnvironment {
+                        values,
+                        protection,
+                        ..lpm_vault::RunEnvironment::default()
+                    },
+                )
             }
         }
         .map(Arc::new)
@@ -1367,23 +1348,7 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     let has_brokered_credentials = read.has_brokered_credentials;
 
     let stripped_vault_keys = if let Some(allowed) = vault_env {
-        let mut stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
-        for env_map in read.other_env_values.values() {
-            for key in env_map.keys() {
-                if !key_in_vault_env(key, allowed) {
-                    stripped.push(key.clone());
-                }
-            }
-        }
-        for env_overrides in read.other_env_overrides.values() {
-            for key in env_overrides.set.keys() {
-                if !key_in_vault_env(key, allowed) {
-                    stripped.push(key.clone());
-                }
-            }
-        }
-        stripped.sort_unstable();
-        stripped.dedup();
+        let stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
         if !stripped.is_empty() {
             loaded.retain(|key, _| !key_in_vault_env(key, &stripped));
         }
@@ -1666,20 +1631,8 @@ pub fn read_vault_environments_for_run(
         let all = match policy {
             OverridePolicy::Apply => lpm_vault::try_get_all_run_environments(project_dir)?,
             OverridePolicy::Exclude => {
-                let values = lpm_vault::try_get_all_environments(project_dir)?;
-                let protection = match lpm_vault::project_protection_marker_state(project_dir) {
-                    lpm_vault::ProjectMarkerProtection::Unprotected => {
-                        lpm_vault::EffectiveProtection::Unprotected
-                    }
-                    lpm_vault::ProjectMarkerProtection::Protected => {
-                        lpm_vault::EffectiveProtection::FailClosed {
-                            reason: "personal overrides excluded on a protected project".to_owned(),
-                        }
-                    }
-                    lpm_vault::ProjectMarkerProtection::Damaged(reason) => {
-                        lpm_vault::EffectiveProtection::FailClosed { reason }
-                    }
-                };
+                let (values, protection) =
+                    lpm_vault::try_get_all_environments_excluding_overrides(project_dir)?;
                 lpm_vault::AllRunEnvironments {
                     values,
                     protection,

@@ -724,8 +724,9 @@ fn result_of_with_masking_state(
                 .status
                 .code()
                 .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
+            let safe_reason = lpm_common::sanitize_terminal_inline(reason);
             tool_error(format!(
-                "`{command}` finished ({status}), but output was redacted because project secret-protection patterns could not be loaded."
+                "`{command}` finished ({status}), but output was redacted because project secret-protection patterns could not be loaded: {safe_reason}"
             ))
         }
     }
