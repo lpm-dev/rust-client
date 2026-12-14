@@ -1772,7 +1772,8 @@ pub async fn run(
         let inspector_state_for_consumer = inspector_state.clone();
         capture_consumer_handle = Some(tokio::spawn(async move {
             while let Some(captured) = webhook_rx.recv().await {
-                let webhook = Arc::clone(&captured.webhook);
+                let webhook =
+                    inspector_state_for_consumer.mask_webhook(Arc::clone(&captured.webhook));
                 inspector_state_for_consumer.push_captured(captured).await;
 
                 // Forward to dashboard if active

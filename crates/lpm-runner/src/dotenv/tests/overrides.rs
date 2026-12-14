@@ -24,6 +24,7 @@ fn layers(vars: &[(&str, &str)], overrides: PersonalOverrides) -> ProjectEnvLaye
         composed: None,
         vault_count: 0,
         vault_values: map(vars),
+        ..ProjectEnvLayers::default()
     }
 }
 
@@ -78,7 +79,12 @@ fn composed_layers_refuse_service_values_after_the_overrides() {
     let child = layers(&[("A", "0")], overrides(&[("A", "1")], &[]))
         .compose(None, None)
         .expect("compose");
-    let composed = ProjectEnvLayers::already_composed(child, 0);
+    let composed = ProjectEnvLayers::already_composed(
+        child,
+        0,
+        lpm_vault::EffectiveProtection::Unprotected,
+        false,
+    );
 
     assert!(composed.compose(None, Some("api")).is_err());
 }

@@ -1,5 +1,5 @@
 use super::cache::{
-    CacheStoreRequest, WorkspaceCacheContract, is_task_cached_with_config,
+    CacheContext, CacheStoreRequest, WorkspaceCacheContract, is_task_cached_with_config,
     prepare_package_script_cache_context, try_cache_hit_with_context, try_cache_store_with_context,
     watch_task,
 };
@@ -194,6 +194,7 @@ pub(super) fn run_with_loaded_context(
         )?
     };
     let caching_enabled = cache_context.is_some();
+    let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
 
     if let Some(hit) = cache_context
         .as_ref()

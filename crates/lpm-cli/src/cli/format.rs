@@ -277,7 +277,9 @@ fn clap_error_json(error: &clap::Error, help_hint: Option<&str>) -> serde_json::
         serde_json::json!(clap_help_hint(error, help_hint)),
     );
 
-    serde_json::Value::Object(object)
+    let mut value = serde_json::Value::Object(object);
+    lpm_common::secret_mask::mask_json_value(&mut value);
+    value
 }
 
 /// The error an env error's message names, when it's an env project's
@@ -322,6 +324,7 @@ fn json_error_envelope(
     if let Some(hint) = usage_hint {
         json["hint"] = serde_json::json!(hint);
     }
+    lpm_common::secret_mask::mask_json_value(&mut json);
     json
 }
 
@@ -1884,7 +1887,8 @@ fn push_captured_output(lines: &mut Vec<SlimErrorLine>, label: &'static str, out
     if output.trim().is_empty() {
         return;
     }
-    push_dimmed_multiline_detail(lines, label, output.trim_end());
+    let masked = lpm_common::secret_mask::mask_active_str(output);
+    push_dimmed_multiline_detail(lines, label, masked.trim_end());
 }
 
 fn push_dimmed_multiline_detail(lines: &mut Vec<SlimErrorLine>, label: &'static str, value: &str) {
@@ -3234,5 +3238,36 @@ mod tests {
                 "  recovery restore the artifact, or update its owning direct dependency or override",
             ]
         );
+    }
+
+    #[test]
+    fn error_printer_masks_active_secrets_in_json_and_human_output() {
+        let secret = "error-printer-secret-665544";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("ERR_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let err = lpm_common::LpmError::ScriptPhase {
+            phase: "prebuild".into(),
+            code: 1,
+            stdout: format!("out={secret}\n"),
+            stderr: format!("err={secret}\n"),
+        };
+        let lines = slim_error_lines(&err);
+        let joined: String = lines
+            .iter()
+            .map(plain_slim_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains(secret), "{joined}");
+        assert!(joined.contains("[hidden:ERR_SECRET]"), "{joined}");
+
+        let task_err = lpm_common::LpmError::Task(format!("failed using {secret}"));
+        let bypass = crate::commands::install::FirewallBypassRecord::default();
+        let json = json_error_envelope(&task_err, &bypass, None);
+        let rendered = serde_json::to_string(&json).unwrap();
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(rendered.contains("[hidden:ERR_SECRET]"), "{rendered}");
     }
 }

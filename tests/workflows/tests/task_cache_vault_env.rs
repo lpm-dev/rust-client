@@ -1,0 +1,287 @@
+mod support;
+
+use std::fs;
+use support::{TempProject, lpm, lpm_binary};
+
+#[test]
+fn vault_env_strips_undeclared_vault_keys_from_child_and_cache_fingerprint() {
+    let project = TempProject::empty(
+        r#"{"name":"vault-env-app","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
+    );
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/out.txt', JSON.stringify({
+  pub: process.env.PUBLIC_URL || null,
+  secret: process.env.DB_SECRET || null,
+}));
+fs.appendFileSync('runs.txt', 'run\n');
+console.log('built:' + (process.env.PUBLIC_URL || 'none'));
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-strip-test",
+  "tasks": {
+    "build": {
+      "cache": true,
+      "cacheEnv": [],
+      "vaultEnv": ["PUBLIC_URL"],
+      "inputs": ["build.js"],
+      "outputs": ["dist/**"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "PUBLIC_URL=https://a.example",
+            "DB_SECRET=secret-v1",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project).args(["run", "build"]).assert().success();
+    let out: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.txt")).unwrap())
+            .unwrap();
+    assert_eq!(out["pub"], "https://a.example");
+    assert_eq!(
+        out["secret"],
+        serde_json::Value::Null,
+        "undeclared Vault key must be stripped from child"
+    );
+    assert_eq!(
+        fs::read_to_string(project.path().join("runs.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Changing an undeclared Vault key must NOT invalidate the cache key.
+    lpm(&project)
+        .args(["env", "set", "DB_SECRET=secret-v2"])
+        .assert()
+        .success();
+    lpm(&project).args(["run", "build"]).assert().success();
+    assert_eq!(
+        fs::read_to_string(project.path().join("runs.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "changing undeclared Vault key must keep cache hit"
+    );
+
+    // Changing a declared `vaultEnv` key MUST miss and rebuild.
+    lpm(&project)
+        .args(["env", "set", "PUBLIC_URL=https://b.example"])
+        .assert()
+        .success();
+    lpm(&project).args(["run", "build"]).assert().success();
+    assert_eq!(
+        fs::read_to_string(project.path().join("runs.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "changing declared vaultEnv key must invalidate cache"
+    );
+    let out3: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.txt")).unwrap())
+            .unwrap();
+    assert_eq!(out3["pub"], "https://b.example");
+    assert_eq!(out3["secret"], serde_json::Value::Null);
+}
+
+#[test]
+fn vault_env_empty_list_strips_all_vault_keys_while_cache_env_keeps_inherited_meaning() {
+    let project = TempProject::empty(
+        r#"{"name":"vault-env-empty","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
+    );
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/out.txt', JSON.stringify({
+  inherited: process.env.BUILD_MODE || null,
+  vault: process.env.VAULT_ONLY || null,
+}));
+fs.appendFileSync('runs.txt', 'run\n');
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-empty-test",
+  "tasks": {
+    "build": {
+      "cache": true,
+      "cacheEnv": ["BUILD_MODE"],
+      "vaultEnv": [],
+      "inputs": ["build.js"],
+      "outputs": ["dist/**"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args(["env", "set", "VAULT_ONLY=should-not-pass"])
+        .assert()
+        .success();
+
+    lpm(&project)
+        .env("BUILD_MODE", "dev")
+        .args(["run", "build"])
+        .assert()
+        .success();
+    let out: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.txt")).unwrap())
+            .unwrap();
+    assert_eq!(out["inherited"], "dev");
+    assert_eq!(out["vault"], serde_json::Value::Null);
+
+    // Changing inherited `cacheEnv` variable still misses.
+    lpm(&project)
+        .env("BUILD_MODE", "prod")
+        .args(["run", "build"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(project.path().join("runs.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let out2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.txt")).unwrap())
+            .unwrap();
+    assert_eq!(out2["inherited"], "prod");
+    assert_eq!(out2["vault"], serde_json::Value::Null);
+}
+
+#[test]
+fn vault_env_refuses_caching_when_nested_lpm_reads_undeclared_vault_keys() {
+    let project = TempProject::empty(
+        r#"{"name":"vault-env-nested","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
+    );
+    let lpm_bin = lpm_binary();
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+const cp = require('child_process');
+fs.mkdirSync('dist', { recursive: true });
+const out = cp.execFileSync(process.env.LPM_BIN, ['env', 'print', '--format', 'json'], { encoding: 'utf8' });
+fs.writeFileSync('dist/out.txt', out);
+fs.appendFileSync('runs.txt', 'run\n');
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-nested-test",
+  "tasks": {
+    "build": {
+      "cache": true,
+      "cacheEnv": [],
+      "vaultEnv": ["PUBLIC_URL"],
+      "inputs": ["build.js"],
+      "outputs": ["dist/**"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "PUBLIC_URL=https://a.example",
+            "DB_SECRET=secret-nested",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project)
+        .env("LPM_BIN", &lpm_bin)
+        .args(["run", "build"])
+        .assert()
+        .success();
+    // Run a second time — because the nested `lpm` read `DB_SECRET` which is
+    // outside `vaultEnv`, the first run must NOT have been cached.
+    lpm(&project)
+        .env("LPM_BIN", &lpm_bin)
+        .args(["run", "build"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(project.path().join("runs.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "nested lpm reading undeclared Vault keys must refuse cache publication"
+    );
+}
+
+#[test]
+fn legacy_unversioned_task_cache_entries_are_purged_once_on_run() {
+    let project = TempProject::empty(
+        r#"{"name":"cache-purge-app","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
+    );
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/out.txt', 'ok');
+console.log('built');
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"inputs":["build.js"],"outputs":["dist/**"]}}}"#,
+    );
+
+    let tasks_dir = project.home().join(".lpm").join("cache").join("tasks");
+    let legacy_dir = tasks_dir.join("abcdef0123456789");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("stdout.log"), "old-unmasked-secret").unwrap();
+    fs::write(legacy_dir.join("stderr.log"), "").unwrap();
+    fs::write(
+        legacy_dir.join("meta.json"),
+        r#"{"command":"build","cache_key":"abcdef0123456789","duration_ms":1,"output_file_count":0}"#,
+    )
+    .unwrap();
+
+    lpm(&project).args(["run", "build"]).assert().success();
+    assert!(
+        !legacy_dir.exists(),
+        "legacy unversioned task cache entry must be purged on first run"
+    );
+    assert!(
+        tasks_dir.join(".format-version").exists(),
+        ".format-version marker must exist after one-time purge"
+    );
+
+    // Every new cache entry carries `"version": 2`.
+    let mut found_v2 = false;
+    for entry in fs::read_dir(&tasks_dir).unwrap() {
+        let entry = entry.unwrap();
+        let meta_path = entry.path().join("meta.json");
+        if meta_path.is_file() {
+            let meta: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+            assert_eq!(meta["version"], 2);
+            found_v2 = true;
+        }
+    }
+    assert!(found_v2, "expected at least one versioned v2 cache entry");
+}

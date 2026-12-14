@@ -230,8 +230,66 @@ fn configure_process_allocator() {
 )))]
 fn configure_process_allocator() {}
 
+/// Formats a panic message with all currently active secret-masking patterns
+/// applied in a panic-safe, fail-closed manner.
+fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&str>) -> String {
+    let thread = std::thread::current();
+    let thread_name =
+        lpm_common::secret_mask::mask_active_str_panic_safe(thread.name().unwrap_or("<unnamed>"));
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "Box<dyn Any>"
+    };
+    let masked_payload = lpm_common::secret_mask::mask_active_str_panic_safe(payload);
+    let location = info
+        .location()
+        .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+    let masked_location = location
+        .as_deref()
+        .map(lpm_common::secret_mask::mask_active_str_panic_safe);
+    let mut out = match masked_location {
+        Some(loc) => format!("\nthread '{thread_name}' panicked at {loc}:\n{masked_payload}\n"),
+        None => format!("\nthread '{thread_name}' panicked:\n{masked_payload}\n"),
+    };
+    match backtrace {
+        Some(bt) => {
+            let masked_bt = lpm_common::secret_mask::mask_active_str_panic_safe(bt);
+            out.push_str("stack backtrace:\n");
+            out.push_str(&masked_bt);
+            if !masked_bt.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        None => {
+            out.push_str(
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            );
+        }
+    }
+    out
+}
+
+fn install_masking_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !lpm_common::secret_mask::has_active_patterns() {
+            default_hook(info);
+            return;
+        }
+        let bt = std::backtrace::Backtrace::capture();
+        let bt_text =
+            (bt.status() == std::backtrace::BacktraceStatus::Captured).then(|| bt.to_string());
+        let rendered = format_masked_panic(info, bt_text.as_deref());
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), rendered.as_bytes());
+    }));
+}
+
 fn main() -> Result<()> {
     configure_process_allocator();
+    install_masking_panic_hook();
 
     // dhat profiler must be the first live value because it instruments the
     // allocator for the whole process and flushes when dropped.
@@ -239,6 +297,44 @@ fn main() -> Result<()> {
     let _dhat = dhat::Profiler::new_heap();
 
     cli::run()
+}
+
+#[cfg(test)]
+mod panic_hook_tests {
+    use super::*;
+
+    #[test]
+    fn panic_formatter_masks_active_secrets_in_payload_and_backtrace() {
+        let secret = "panic-hook-secret-887766";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("PANIC_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let formatted = format_masked_panic(info, Some(&format!("  0: frame with {secret}\n")));
+            *captured_clone.lock().unwrap() = formatted;
+        }));
+        let result = std::panic::catch_unwind(|| {
+            panic!("db connection failed: {secret}");
+        });
+        std::panic::set_hook(prev);
+        assert!(result.is_err());
+
+        let formatted = captured.lock().unwrap().clone();
+        assert!(!formatted.contains(secret), "{formatted}");
+        assert!(
+            formatted.contains("db connection failed: [hidden:PANIC_SECRET]"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("frame with [hidden:PANIC_SECRET]"),
+            "{formatted}"
+        );
+    }
 }
 
 #[cfg(all(

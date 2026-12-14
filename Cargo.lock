@@ -3883,6 +3883,8 @@ dependencies = [
  "async-stream",
  "axum",
  "base64 0.23.1",
+ "brotli",
+ "flate2",
  "futures-util",
  "libc",
  "lpm-common",
@@ -3902,6 +3904,7 @@ dependencies = [
  "tokio",
  "tower-http 0.7.1",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

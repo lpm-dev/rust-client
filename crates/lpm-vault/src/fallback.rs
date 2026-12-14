@@ -715,16 +715,26 @@ pub(crate) fn read_run_environment_unlocked(
 ) -> Result<crate::StoredRunEnvironment, String> {
     let read = companion::read_for_run_unlocked(directory, vault_id)?;
     let overrides = read.overrides(vault_id, env)?;
-    let identity = read.overrides_identity();
+    let overrides_identity = read.overrides_identity();
+    let protection = read.effective_protection(vault_id);
+    let has_brokered_credentials = read.has_brokered_credentials();
     let Some((name, content)) = &read.values else {
-        return Ok((None, overrides, identity));
+        return Ok(crate::StoredRunEnvironment {
+            values: None,
+            overrides,
+            overrides_identity,
+            protection,
+            has_brokered_credentials,
+        });
     };
     let json = decrypt_vault_content(directory, vault_id, &read.vaults, name, content)?;
-    Ok((
-        select_environment(&json, env, default_fallback)?,
+    Ok(crate::StoredRunEnvironment {
+        values: select_environment(&json, env, default_fallback)?,
         overrides,
-        identity,
-    ))
+        overrides_identity,
+        protection,
+        has_brokered_credentials,
+    })
 }
 
 /// Every environment's values and personal overrides, in the caller's lock.
@@ -734,7 +744,9 @@ pub(crate) fn read_all_run_environments_unlocked(
 ) -> Result<crate::StoredRunEnvironments, String> {
     let read = companion::read_for_run_unlocked(directory, vault_id)?;
     let overrides = read.all_overrides(vault_id)?;
-    let identity = read.overrides_identity();
+    let overrides_identity = read.overrides_identity();
+    let protection = read.effective_protection(vault_id);
+    let has_brokered_credentials = read.has_brokered_credentials();
     let environments = read
         .values
         .as_ref()
@@ -744,7 +756,13 @@ pub(crate) fn read_all_run_environments_unlocked(
         })
         .transpose()?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
-    Ok((environments, overrides, identity))
+    Ok(crate::StoredRunEnvironments {
+        values: environments,
+        overrides,
+        overrides_identity,
+        protection,
+        has_brokered_credentials,
+    })
 }
 
 /// Read all environments from encrypted file.
@@ -1404,23 +1422,24 @@ pub(crate) mod tests {
             });
 
             ENTRY_LISTINGS.with(|listings| listings.set(0));
-            let (values, overrides, identity) = with_storage_directory(|directory| {
+            let stored = with_storage_directory(|directory| {
                 read_run_environment_unlocked(directory, "legacy-run", "default", false)
             });
-            assert_eq!(values, Some(secrets("value")));
-            assert!(overrides.is_empty());
-            assert!(identity.is_none());
+            assert_eq!(stored.values, Some(secrets("value")));
+            assert!(stored.overrides.is_empty());
+            assert!(stored.overrides_identity.is_none());
             assert_eq!(ENTRY_LISTINGS.with(std::cell::Cell::get), 1);
 
             ENTRY_LISTINGS.with(|listings| listings.set(0));
-            let (environments, all_overrides, _) = with_storage_directory(|directory| {
+            let all = with_storage_directory(|directory| {
                 read_all_run_environments_unlocked(directory, "legacy-run")
             });
             assert_eq!(
-                environments.and_then(|mut environments| environments.remove("default")),
+                all.values
+                    .and_then(|mut environments| environments.remove("default")),
                 Some(secrets("value"))
             );
-            assert!(all_overrides.is_empty());
+            assert!(all.overrides.is_empty());
             assert_eq!(ENTRY_LISTINGS.with(std::cell::Cell::get), 1);
         });
     }

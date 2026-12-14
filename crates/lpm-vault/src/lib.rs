@@ -237,6 +237,8 @@ pub fn plant_debug_companion_state(
     })
 }
 
+pub use lpm_env_companion::protection::{EffectiveProtection, ProtectionRecord};
+
 /// What running a project reads: the selected environment's values and its
 /// personal overrides on this machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -246,6 +248,12 @@ pub struct RunEnvironment {
     /// The project's personal overrides in every environment, when it has
     /// any: a command a run starts can read any of them.
     pub overrides_identity: Option<OverridesIdentity>,
+    /// Effective secret-protection policy for this project (`Unprotected` when
+    /// hiding is not enabled).
+    pub protection: EffectiveProtection,
+    /// Whether the project has level-3 brokered credentials enabled (brokered
+    /// launches never use the task cache).
+    pub has_brokered_credentials: bool,
 }
 
 /// What a project's personal overrides on this computer are, in every
@@ -258,6 +266,16 @@ impl OverridesIdentity {
     pub fn of(record: &[u8]) -> Self {
         use sha2::Digest as _;
         Self(sha2::Sha256::digest(record).into())
+    }
+
+    /// Keyed HMAC-SHA256 derivation of an overrides identity using
+    /// `__lpm_cache_hmac__` so protected-project override digests never reach
+    /// cache keys through plain SHA-256.
+    pub fn keyed(self, key: &[u8; protection_records::CACHE_HMAC_LEN]) -> Self {
+        Self(protection_records::hmac_sha256(
+            key,
+            &[b"lpm-personal-overrides-hmac-v1\0", &self.0],
+        ))
     }
 
     pub fn to_hex(self) -> String {
@@ -293,6 +311,28 @@ impl ValuesIdentity {
         Self(hasher.finalize().into())
     }
 
+    /// Keyed HMAC-SHA256 digest of hidden Vault values using
+    /// `__lpm_cache_hmac__`, preventing offline brute-force against local task
+    /// cache keys.
+    pub fn of_keyed(
+        key: &[u8; protection_records::CACHE_HMAC_LEN],
+        values: &HashMap<String, String>,
+    ) -> Self {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut entries: Vec<(&String, &String)> = values.iter().collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key)
+            .expect("HMAC-SHA256 accepts keys of any length");
+        mac.update(b"lpm-vault-values-hmac-v1\0");
+        for (name, value) in entries {
+            for part in [name.as_bytes(), value.as_bytes()] {
+                mac.update(&(part.len() as u64).to_le_bytes());
+                mac.update(part);
+            }
+        }
+        Self(mac.finalize().into_bytes().into())
+    }
+
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
     }
@@ -305,13 +345,15 @@ impl std::fmt::Debug for ValuesIdentity {
     }
 }
 
-/// The selected environment's values, its personal overrides, and what
-/// identifies the project's overrides in every environment.
-pub(crate) type StoredRunEnvironment = (
-    Option<SecretMap>,
-    PersonalOverrides,
-    Option<OverridesIdentity>,
-);
+/// The selected environment's values, its personal overrides, what identifies
+/// the project's overrides in every environment, and its effective protection.
+pub(crate) struct StoredRunEnvironment {
+    pub(crate) values: Option<SecretMap>,
+    pub(crate) overrides: PersonalOverrides,
+    pub(crate) overrides_identity: Option<OverridesIdentity>,
+    pub(crate) protection: EffectiveProtection,
+    pub(crate) has_brokered_credentials: bool,
+}
 
 /// Authorize `operation` on `vault_id` against the feature marker of the
 /// store that holds its companion records, finishing any interrupted
@@ -828,12 +870,14 @@ pub fn try_get_run_environment_for_project_vault(
         None => (lpm_env::DEFAULT_ENVIRONMENT, false),
     };
     let read = with_linked_project_vault_transaction(project_dir, vault_id, |directory| {
-        let (values, overrides, overrides_identity) =
+        let stored =
             read_run_environment_unlocked(directory, vault_id, environment, default_fallback)?;
         Ok(RunEnvironment {
-            values: values.unwrap_or_default(),
-            overrides,
-            overrides_identity,
+            values: stored.values.unwrap_or_default(),
+            overrides: stored.overrides,
+            overrides_identity: stored.overrides_identity,
+            protection: stored.protection,
+            has_brokered_credentials: stored.has_brokered_credentials,
         })
     })?;
     override_marker::report_access_with(|| override_marker::Access::Environment {
@@ -856,12 +900,14 @@ pub fn try_get_run_environment_for_vault_id(
         None => (lpm_env::DEFAULT_ENVIRONMENT, false),
     };
     let read = with_project_vault_transaction(|directory| {
-        let (values, overrides, overrides_identity) =
+        let stored =
             read_run_environment_unlocked(directory, vault_id, environment, default_fallback)?;
         Ok(RunEnvironment {
-            values: values.unwrap_or_default(),
-            overrides,
-            overrides_identity,
+            values: stored.values.unwrap_or_default(),
+            overrides: stored.overrides,
+            overrides_identity: stored.overrides_identity,
+            protection: stored.protection,
+            has_brokered_credentials: stored.has_brokered_credentials,
         })
     })?;
     override_marker::report_access_with(|| override_marker::Access::Environment {
@@ -881,6 +927,10 @@ pub struct AllRunEnvironments {
     pub overrides: HashMap<String, PersonalOverrides>,
     /// See [`RunEnvironment::overrides_identity`].
     pub overrides_identity: Option<OverridesIdentity>,
+    /// Effective secret-protection policy for this project.
+    pub protection: EffectiveProtection,
+    /// Whether the project has level-3 brokered credentials enabled.
+    pub has_brokered_credentials: bool,
 }
 
 impl AllRunEnvironments {
@@ -901,6 +951,8 @@ impl AllRunEnvironments {
             values: selected.cloned().unwrap_or_default(),
             overrides: self.overrides.get(name).cloned().unwrap_or_default(),
             overrides_identity: self.overrides_identity,
+            protection: self.protection.clone(),
+            has_brokered_credentials: self.has_brokered_credentials,
         }
     }
 
@@ -934,18 +986,19 @@ pub fn try_get_all_run_environments(project_dir: &Path) -> Result<AllRunEnvironm
         return Ok(AllRunEnvironments::default());
     };
     validate_explicit_vault_id(&vault_id)?;
-    let (values, overrides, overrides_identity) =
-        with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-            read_all_run_environments_unlocked(directory, &vault_id)
-        })?;
+    let stored = with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        read_all_run_environments_unlocked(directory, &vault_id)
+    })?;
     override_marker::report_access(override_marker::Access::Environments {
         vault_id: &vault_id,
-        overrides: overrides_identity.is_some(),
+        overrides: stored.overrides_identity.is_some(),
     })?;
     Ok(AllRunEnvironments {
-        values: values.unwrap_or_default(),
-        overrides: overrides.into_iter().collect(),
-        overrides_identity,
+        values: stored.values.unwrap_or_default(),
+        overrides: stored.overrides.into_iter().collect(),
+        overrides_identity: stored.overrides_identity,
+        protection: stored.protection,
+        has_brokered_credentials: stored.has_brokered_credentials,
     })
 }
 
@@ -955,25 +1008,29 @@ pub fn try_get_all_run_environments_for_vault_id(
     vault_id: &str,
 ) -> Result<AllRunEnvironments, String> {
     validate_explicit_vault_id(vault_id)?;
-    let (values, overrides, overrides_identity) = with_project_vault_transaction(|directory| {
+    let stored = with_project_vault_transaction(|directory| {
         read_all_run_environments_unlocked(directory, vault_id)
     })?;
     override_marker::report_access(override_marker::Access::Environments {
         vault_id,
-        overrides: overrides_identity.is_some(),
+        overrides: stored.overrides_identity.is_some(),
     })?;
     Ok(AllRunEnvironments {
-        values: values.unwrap_or_default(),
-        overrides: overrides.into_iter().collect(),
-        overrides_identity,
+        values: stored.values.unwrap_or_default(),
+        overrides: stored.overrides.into_iter().collect(),
+        overrides_identity: stored.overrides_identity,
+        protection: stored.protection,
+        has_brokered_credentials: stored.has_brokered_credentials,
     })
 }
 
-pub(crate) type StoredRunEnvironments = (
-    Option<EnvironmentMap>,
-    std::collections::BTreeMap<String, PersonalOverrides>,
-    Option<OverridesIdentity>,
-);
+pub(crate) struct StoredRunEnvironments {
+    pub(crate) values: Option<EnvironmentMap>,
+    pub(crate) overrides: std::collections::BTreeMap<String, PersonalOverrides>,
+    pub(crate) overrides_identity: Option<OverridesIdentity>,
+    pub(crate) protection: EffectiveProtection,
+    pub(crate) has_brokered_credentials: bool,
+}
 
 fn read_all_run_environments_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
@@ -984,12 +1041,11 @@ fn read_all_run_environments_unlocked(
     }
     #[cfg(target_os = "macos")]
     {
-        let (values, overrides, identity) = keychain::read_all_for_run_unlocked(vault_id)?;
-        let values = match values {
-            Some(values) => Some(values),
-            None => fallback::read_all_environments_unlocked(directory, vault_id)?,
-        };
-        Ok((values, overrides, identity))
+        let mut stored = keychain::read_all_for_run_unlocked(vault_id)?;
+        if stored.values.is_none() {
+            stored.values = fallback::read_all_environments_unlocked(directory, vault_id)?;
+        }
+        Ok(stored)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1013,18 +1069,16 @@ fn read_run_environment_unlocked(
     }
     #[cfg(target_os = "macos")]
     {
-        let (values, overrides, identity) =
-            keychain::read_for_run_unlocked(vault_id, environment, default_fallback)?;
-        let values = match values {
-            Some(values) => Some(values),
-            None => fallback::read_vault_file_env_unlocked(
+        let mut stored = keychain::read_for_run_unlocked(vault_id, environment, default_fallback)?;
+        if stored.values.is_none() {
+            stored.values = fallback::read_vault_file_env_unlocked(
                 directory,
                 vault_id,
                 environment,
                 default_fallback,
-            )?,
-        };
-        Ok((values, overrides, identity))
+            )?;
+        }
+        Ok(stored)
     }
     #[cfg(not(target_os = "macos"))]
     {

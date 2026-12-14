@@ -25,16 +25,22 @@
 //!   boundary falls immediately before the base64 core (at most 1 mixed base64
 //!   character may precede the mask).
 
+mod active;
 mod display;
 mod escape;
 mod mask;
 mod variants;
 
+pub use active::{
+    ActiveMaskGuard, LOCKED_MASKER_FALLBACK, active_pattern_sets, has_active_patterns,
+    mask_active_bytes, mask_active_str, mask_active_str_panic_safe, mask_bytes_with_active,
+    mask_json_value, mask_json_value_with, mask_str_with_active, register_active_patterns,
+};
 pub use display::{
     GENERIC_HIDDEN_MASK, SESSION_TOKEN_MASK, format_brokered_context, format_generic_mask,
     format_hidden_display, is_setting_shaped, is_setting_shaped_bytes, known_key_prefix,
 };
-pub use mask::{Masker, PatternBuildStats, PatternSet, Release, mask_bytes, mask_str};
+pub use mask::{Masker, PatternBuildStats, PatternSet, Release, mask_bytes, mask_str, matches_any};
 pub use variants::{
     MAX_PATTERN_BYTES, MIN_PATTERN_BYTES, SEGMENT_BYTES, SecretInput, SecretKind,
     WORD_BOUNDARY_MAX_CHARS,

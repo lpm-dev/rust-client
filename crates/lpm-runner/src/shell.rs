@@ -100,6 +100,7 @@ fn drain_captured_stream<R: std::io::Read>(mut reader: R, mut render: impl FnMut
         while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
             pending.extend_from_slice(&remaining[..newline]);
             let line = String::from_utf8_lossy(&pending);
+            let line = lpm_common::secret_mask::mask_active_str(&line);
             render(&line);
             push_capped_line(&mut captured, &line);
             pending.clear();
@@ -114,6 +115,7 @@ fn drain_captured_stream<R: std::io::Read>(mut reader: R, mut render: impl FnMut
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
+        let line = lpm_common::secret_mask::mask_active_str(&line);
         render(&line);
         push_capped_line(&mut captured, &line);
     }
@@ -139,7 +141,9 @@ fn drain_bounded_lines<R: std::io::Read>(
                 let keep = newline.min(max_line_bytes.saturating_sub(line.len()));
                 line.extend_from_slice(&remaining[..keep]);
             }
-            on_line(&String::from_utf8_lossy(&line));
+            let rendered = String::from_utf8_lossy(&line);
+            let masked = lpm_common::secret_mask::mask_active_str(&rendered);
+            on_line(&masked);
             line.clear();
             truncated = false;
             remaining = &remaining[newline + 1..];
@@ -153,7 +157,9 @@ fn drain_bounded_lines<R: std::io::Read>(
         }
     }
     if !line.is_empty() {
-        on_line(&String::from_utf8_lossy(&line));
+        let rendered = String::from_utf8_lossy(&line);
+        let masked = lpm_common::secret_mask::mask_active_str(&rendered);
+        on_line(&masked);
     }
 }
 
@@ -986,7 +992,8 @@ fn styled_output_prefix(prefix: &str, color: &str) -> String {
 /// Replay captured output with the same prefixes as live task output.
 pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
     let prefix = styled_output_prefix(prefix, color);
-    for line in output.lines() {
+    let masked = lpm_common::secret_mask::mask_active_str(output);
+    for line in masked.lines() {
         eprintln!("{prefix} {}", sanitize_terminal_inline(line));
     }
 }

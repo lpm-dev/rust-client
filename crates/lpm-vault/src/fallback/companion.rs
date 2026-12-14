@@ -1111,6 +1111,7 @@ pub(crate) struct RunRead {
     pub(crate) vaults: VaultStorageDirectory,
     gate: ProjectGate,
     record: RecordBytes,
+    protection_record: Option<Checked>,
 }
 
 pub(crate) fn read_for_run_unlocked(
@@ -1124,15 +1125,47 @@ pub(crate) fn read_for_run_unlocked(
         Some(_) => read_overrides_record(&mut companion, vault_id)?,
         None => None,
     };
+    let protection_record = if values.is_some()
+        && crate::companion::protection::is_protected_marker(gate.marker())
+    {
+        Some(companion.read_checked(&crate::companion::protection::protection_account(vault_id))?)
+    } else {
+        None
+    };
     Ok(RunRead {
         values,
         vaults: companion.vaults,
         gate,
         record,
+        protection_record,
     })
 }
 
 impl RunRead {
+    pub(crate) fn effective_protection(&self, vault_id: &str) -> crate::EffectiveProtection {
+        if !crate::companion::protection::is_protected_marker(self.gate.marker()) {
+            return crate::EffectiveProtection::Unprotected;
+        }
+        match self.protection_record.as_ref() {
+            Some(Checked::Present(bytes)) => {
+                crate::companion::protection::evaluate(vault_id, &self.gate, Some(bytes.as_slice()))
+            }
+            Some(Checked::Unreadable(reason)) => crate::EffectiveProtection::FailClosed {
+                reason: reason.clone(),
+            },
+            Some(Checked::Absent) | None => {
+                crate::companion::protection::evaluate(vault_id, &self.gate, None)
+            }
+        }
+    }
+
+    pub(crate) fn has_brokered_credentials(&self) -> bool {
+        self.gate.marker().is_some_and(|marker| {
+            marker
+                .features
+                .contains_key(crate::companion::protection::BROKERED_KIND)
+        })
+    }
     /// What identifies the project's overrides in every environment, when
     /// they apply: there are values, and a record beside them.
     pub(crate) fn overrides_identity(&self) -> Option<crate::OverridesIdentity> {

@@ -3397,3 +3397,13 @@ pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> 
         Cow::Owned(String::from_utf8_lossy(&masked).into_owned())
     }
 }
+
+/// Returns `true` when `input` matches at least one pattern in `patterns`
+/// under the exact same rules (word boundaries, encodings, escapes) used by
+/// [`mask_bytes`].
+pub fn matches_any(patterns: &Arc<PatternSet>, input: &[u8]) -> bool {
+    if patterns.is_empty() || input.is_empty() {
+        return false;
+    }
+    mask_bytes(patterns, input) != input
+}

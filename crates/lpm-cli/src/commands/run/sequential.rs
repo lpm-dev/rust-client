@@ -1,5 +1,5 @@
 use super::cache::{
-    CacheStoreRequest, CompletedTaskCacheIdentity, WorkspaceCacheContract,
+    CacheContext, CacheStoreRequest, CompletedTaskCacheIdentity, WorkspaceCacheContract,
     WorkspaceDependencyIdentities, complete_task_cache_identity, prepare_cache_context_with_config,
     resolve_task_dependency_identities, try_cache_hit_with_context, try_cache_store_with_context,
     watch_task,
@@ -118,6 +118,7 @@ pub(super) fn run_tasks_sequential(
             )?,
             None => None,
         };
+        let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
         let cache_hit = cache_context
             .as_ref()
             .map(|context| try_cache_hit_with_context(project_dir, context))

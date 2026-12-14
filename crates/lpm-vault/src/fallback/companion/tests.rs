@@ -1297,7 +1297,7 @@ fn a_record_left_without_values_is_never_applied_or_listed() {
             crate::fallback::read_all_run_environments_unlocked(directory, VAULT)
         })
         .expect("every environment");
-        assert!(all.1.is_empty());
+        assert!(all.overrides.is_empty());
         assert!(read_overrides().expect("listed").is_empty());
     });
 }

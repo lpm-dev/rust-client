@@ -154,6 +154,9 @@ struct Inner {
     /// the same-UID attacker on shared hosts (loopback bind alone is not
     /// enough on CI runners / dev containers).
     auth_token: String,
+    /// Optional explicit masking pattern set attached to this inspector
+    /// instance (in addition to globally active process masking patterns).
+    mask_patterns: SyncRwLock<Option<Arc<lpm_common::secret_mask::PatternSet>>>,
 }
 
 fn generate_auth_token() -> String {
@@ -205,6 +208,7 @@ impl InspectorState {
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
+                mask_patterns: SyncRwLock::new(None),
             }),
         }
     }
@@ -270,6 +274,7 @@ impl InspectorState {
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
+                mask_patterns: SyncRwLock::new(None),
             }),
         }
     }
@@ -279,6 +284,34 @@ impl InspectorState {
         &self.inner.auth_token
     }
 
+    /// Attaches an explicit masking pattern set to this inspector instance.
+    pub fn set_mask_patterns(&self, patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>) {
+        *self
+            .inner
+            .mask_patterns
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = patterns;
+    }
+
+    fn current_mask_patterns(&self) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
+        self.inner
+            .mask_patterns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Masks `webhook` using this inspector's attached patterns and any
+    /// globally active patterns (decompressing HTTP bodies under a cap before
+    /// masking). Returns the original `Arc` untouched when no masking applies.
+    pub fn mask_webhook(&self, webhook: Arc<CapturedWebhook>) -> Arc<CapturedWebhook> {
+        let extra = self.current_mask_patterns();
+        match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
+            Some(masked) => Arc::new(masked),
+            None => webhook,
+        }
+    }
+
     /// Push a captured request into the buffer, broadcast to SSE, and persist to SQLite.
     pub async fn push(&self, webhook: CapturedWebhook) {
         self.push_shared(Arc::new(webhook)).await;
@@ -286,6 +319,7 @@ impl InspectorState {
 
     /// Push an already shared request without copying its headers and bodies.
     pub async fn push_shared(&self, webhook: Arc<CapturedWebhook>) {
+        let webhook = self.mask_webhook(webhook);
         let _gate = self.inner.session_mutation_gate.read().await;
         let session_id = self
             .inner
@@ -334,6 +368,7 @@ impl InspectorState {
         webhook: Arc<CapturedWebhook>,
         after_durable_insert: impl std::future::Future<Output = ()>,
     ) -> Result<(), String> {
+        let webhook = self.mask_webhook(webhook);
         // Perform the durable SQLite insert WITHOUT holding `session_mutation_gate`
         // so queued deletions waiting on `control_gate` can never form a writer
         // barrier blocking live `push_shared` captures. Verify against
@@ -507,7 +542,8 @@ impl InspectorState {
 
     /// Push a WebSocket event into the buffer and broadcast to SSE subscribers.
     pub async fn push_ws_event(&self, event: WsEvent) {
-        let event = Arc::new(event);
+        let extra = self.current_mask_patterns();
+        let event = Arc::new(crate::mask::mask_ws_event(event, extra.as_ref()));
         let mut buf = self.inner.ws_events.write().await;
         if buf.push(Arc::clone(&event)) {
             let _ = self.inner.ws_sse_tx.send(event);

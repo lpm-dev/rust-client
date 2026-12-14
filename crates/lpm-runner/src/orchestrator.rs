@@ -1501,6 +1501,7 @@ pub fn run_services_with_config(
         false,
         crate::dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let validate_schema = !crate::script::should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)
@@ -2140,7 +2141,8 @@ fn drain_service_output<R: std::io::Read>(mut stream: R, mut on_line: impl FnMut
                 line.extend_from_slice(&remaining[..keep]);
             }
             let rendered = String::from_utf8_lossy(&line);
-            on_line(&rendered);
+            let masked = lpm_common::secret_mask::mask_active_str(&rendered);
+            on_line(&masked);
             line.clear();
             truncated = false;
             remaining = &remaining[newline + 1..];
@@ -2155,7 +2157,8 @@ fn drain_service_output<R: std::io::Read>(mut stream: R, mut on_line: impl FnMut
     }
     if !line.is_empty() {
         let rendered = String::from_utf8_lossy(&line);
-        on_line(&rendered);
+        let masked = lpm_common::secret_mask::mask_active_str(&rendered);
+        on_line(&masked);
     }
 }
 

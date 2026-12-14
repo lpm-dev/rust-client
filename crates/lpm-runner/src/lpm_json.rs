@@ -628,6 +628,13 @@ pub struct TaskConfig {
     #[serde(default, rename = "cacheEnv")]
     pub cache_env: Option<Vec<String>>,
 
+    /// Vault variable names this task receives. Omit to pass every Vault value.
+    /// When set, undeclared Vault keys are stripped from the child environment,
+    /// the cache fingerprint, and `lpm-vault-values`. An empty list strips all
+    /// Vault values.
+    #[serde(default, rename = "vaultEnv")]
+    pub vault_env: Option<Vec<String>>,
+
     /// Share cache entries with checkouts of the project at other paths, and across the
     /// directories a command runs from. Defaults to `true`. Set `false` for a task whose outputs
     /// embed the absolute project path.

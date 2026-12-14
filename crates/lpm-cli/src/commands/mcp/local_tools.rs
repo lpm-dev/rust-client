@@ -705,7 +705,8 @@ fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> C
             .code()
             .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = lpm_common::sanitize_terminal_multiline(stderr.trim());
+        let stderr = lpm_common::secret_mask::mask_active_str(stderr.trim());
+        let stderr = lpm_common::sanitize_terminal_multiline(&stderr);
         let tail = tail_chars(&stderr, STDERR_TAIL_CHARS);
         return tool_error(if tail.is_empty() {
             format!("`{command}` exited with {status} without a JSON result.")
@@ -715,7 +716,19 @@ fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> C
     };
     let reported_findings = tool == LocalTool::Audit && output.status.code() == Some(1);
     let failed = report.reported_failure || !(output.status.success() || reported_findings);
-    let text = trimmed.to_owned();
+    let text = if lpm_common::secret_mask::has_active_patterns() {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(mut value) => {
+                lpm_common::secret_mask::mask_json_value(&mut value);
+                serde_json::to_string(&value).unwrap_or_else(|_| {
+                    lpm_common::secret_mask::mask_active_str(trimmed).into_owned()
+                })
+            }
+            Err(_) => lpm_common::secret_mask::mask_active_str(trimmed).into_owned(),
+        }
+    } else {
+        trimmed.to_owned()
+    };
     if failed {
         CallToolResult::error(vec![ContentBlock::text(text)])
     } else {
@@ -1273,5 +1286,39 @@ mod tests {
         assert_eq!(tail_chars("héllo", 10), "héllo");
         assert_eq!(tail_chars("abcdef", 3), "def");
         assert_eq!(tail_chars("abcdef", 0), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_stderr_tail_and_json_stdout_mask_active_secrets_before_truncation() {
+        let secret = "mcp-stderr-tail-secret-990011";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("MCP_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        // Place the secret right across the tail boundary so naive post-truncation masking would leak it.
+        let padding_before = "a".repeat(STDERR_TAIL_CHARS);
+        let padding_after = "b".repeat(STDERR_TAIL_CHARS - 8);
+        let raw_stderr = format!("{padding_before}{secret}{padding_after}");
+        let err_res = result_of(
+            LocalTool::Install,
+            "lpm install",
+            &output(1, "", &raw_stderr),
+        );
+        assert_eq!(err_res.is_error, Some(true));
+        let rendered = format!("{err_res:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(
+            !rendered.contains("990011"),
+            "suffix of split secret leaked: {rendered}"
+        );
+
+        let ok_json = format!(r#"{{"success":true,"detail":"val={secret}"}}"#);
+        let ok_res = result_of(LocalTool::Audit, "lpm audit", &output(0, &ok_json, ""));
+        assert_eq!(ok_res.is_error, Some(false));
+        let rendered_ok = format!("{ok_res:?}");
+        assert!(!rendered_ok.contains(secret), "{rendered_ok}");
+        assert!(rendered_ok.contains("[hidden:MCP_SECRET]"), "{rendered_ok}");
     }
 }

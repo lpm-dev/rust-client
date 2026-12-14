@@ -55,6 +55,59 @@ enum DashboardFlow {
     Stop,
 }
 
+fn mask_service_status(status: ServiceStatus) -> ServiceStatus {
+    if !lpm_common::secret_mask::has_active_patterns() {
+        return status;
+    }
+    match status {
+        ServiceStatus::WaitingForDep(dep) => ServiceStatus::WaitingForDep(
+            lpm_common::secret_mask::mask_active_str(&dep).into_owned(),
+        ),
+        ServiceStatus::ReadinessFailed(error) => ServiceStatus::ReadinessFailed(
+            lpm_common::secret_mask::mask_active_str(&error).into_owned(),
+        ),
+        ServiceStatus::Crashed(error) => {
+            ServiceStatus::Crashed(lpm_common::secret_mask::mask_active_str(&error).into_owned())
+        }
+        other => other,
+    }
+}
+
+fn mask_dashboard_webhook(
+    webhook: Arc<lpm_tunnel::webhook::CapturedWebhook>,
+) -> Arc<lpm_tunnel::webhook::CapturedWebhook> {
+    if !lpm_common::secret_mask::has_active_patterns() {
+        return webhook;
+    }
+    let mut masked = (*webhook).clone();
+    masked.path = lpm_common::secret_mask::mask_active_str(&masked.path).into_owned();
+    masked.summary = lpm_common::secret_mask::mask_active_str(&masked.summary).into_owned();
+    masked.signature_diagnostic = masked
+        .signature_diagnostic
+        .map(|diag| lpm_common::secret_mask::mask_active_str(&diag).into_owned());
+    for value in masked.request_headers.values_mut() {
+        if let std::borrow::Cow::Owned(m) = lpm_common::secret_mask::mask_active_str(value) {
+            *value = m;
+        }
+    }
+    for value in masked.response_headers.values_mut() {
+        if let std::borrow::Cow::Owned(m) = lpm_common::secret_mask::mask_active_str(value) {
+            *value = m;
+        }
+    }
+    if let std::borrow::Cow::Owned(m) =
+        lpm_common::secret_mask::mask_active_bytes(&masked.request_body)
+    {
+        masked.request_body = m;
+    }
+    if let std::borrow::Cow::Owned(m) =
+        lpm_common::secret_mask::mask_active_bytes(&masked.response_body)
+    {
+        masked.response_body = m;
+    }
+    Arc::new(masked)
+}
+
 fn apply_dashboard_event(
     app: &mut DashboardApp,
     event: DashboardEvent,
@@ -65,16 +118,19 @@ fn apply_dashboard_event(
         }
         DashboardEvent::StatusChange { index, status } => {
             if index < app.services.len() {
-                app.services[index].status = status;
+                app.services[index].status = mask_service_status(status);
             }
         }
         DashboardEvent::PortAssigned { service, port } => {
             app.set_service_port(&service, port);
         }
         DashboardEvent::WebhookCaptured(webhook) => {
-            app.push_shared_webhook(webhook);
+            app.push_shared_webhook(mask_dashboard_webhook(webhook));
         }
-        DashboardEvent::FatalError(error) => return Err(io::Error::other(error)),
+        DashboardEvent::FatalError(error) => {
+            let masked = lpm_common::secret_mask::mask_active_str(&error).into_owned();
+            return Err(io::Error::other(masked));
+        }
         DashboardEvent::Shutdown => return Ok(DashboardFlow::Stop),
     }
     Ok(DashboardFlow::Continue)
@@ -276,6 +332,91 @@ pub fn run_dashboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_dashboard_event_masks_logs_status_errors_fatal_errors_and_webhooks() {
+        let secret = "dashboard-event-secret-778899";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("EVENT_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let mut app = DashboardApp::new(vec![ServiceState {
+            proxy_port: None,
+            name: "api".into(),
+            port: Some(3000),
+            hosts: Vec::new(),
+            status: ServiceStatus::Starting,
+            logs: LogBuffer::new(10),
+        }]);
+
+        apply_dashboard_event(
+            &mut app,
+            DashboardEvent::ServiceLog {
+                index: 0,
+                line: format!("started with {secret}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            app.services[0].logs.lines().collect::<Vec<_>>(),
+            vec!["started with [hidden:EVENT_SECRET]"]
+        );
+
+        apply_dashboard_event(
+            &mut app,
+            DashboardEvent::StatusChange {
+                index: 0,
+                status: ServiceStatus::ReadinessFailed(format!("connect failed: {secret}")),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            app.services[0].status,
+            ServiceStatus::ReadinessFailed("connect failed: [hidden:EVENT_SECRET]".into())
+        );
+
+        let fatal = apply_dashboard_event(
+            &mut app,
+            DashboardEvent::FatalError(format!("fatal: {secret}")),
+        )
+        .unwrap_err();
+        assert_eq!(fatal.to_string(), "fatal: [hidden:EVENT_SECRET]");
+
+        let wh = Arc::new(lpm_tunnel::webhook::CapturedWebhook {
+            id: "w1".into(),
+            timestamp: "2026-12-14T00:00:00Z".into(),
+            method: "POST".into(),
+            path: format!("/cb?k={secret}"),
+            request_headers: std::collections::HashMap::from([(
+                "X-Auth".into(),
+                secret.to_owned(),
+            )]),
+            request_body: format!("body={secret}").into_bytes(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: Vec::new(),
+            duration_ms: 5,
+            provider: None,
+            summary: format!("sum {secret}"),
+            signature_diagnostic: Some(format!("diag {secret}")),
+            auto_acked: false,
+            response_body_incomplete: false,
+        });
+        apply_dashboard_event(&mut app, DashboardEvent::WebhookCaptured(wh)).unwrap();
+        let stored = app.webhooks.iter().next().expect("stored webhook");
+        assert_eq!(stored.path, "/cb?k=[hidden:EVENT_SECRET]");
+        assert_eq!(stored.summary, "sum [hidden:EVENT_SECRET]");
+        assert_eq!(
+            stored.signature_diagnostic.as_deref(),
+            Some("diag [hidden:EVENT_SECRET]")
+        );
+        assert_eq!(
+            stored.request_headers.get("X-Auth").map(String::as_str),
+            Some("[hidden:EVENT_SECRET]")
+        );
+        assert_eq!(stored.request_body, b"body=[hidden:EVENT_SECRET]");
+    }
 
     #[test]
     fn shutdown_event_stops_dashboard_without_keyboard_input() {

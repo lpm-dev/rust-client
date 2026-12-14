@@ -1012,6 +1012,7 @@ pub fn run_script_with_envs_config_and_package(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
@@ -1194,6 +1195,7 @@ pub fn run_dev_script_with_envs_and_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     print_env_context(&loaded);
     let validate_schema = !should_skip_env_validation();
     let validator = config
@@ -1341,6 +1343,8 @@ fn script_phase_error(
     stdout: String,
     stderr: String,
 ) -> LpmError {
+    let stdout = lpm_common::secret_mask::mask_active_str(&stdout).into_owned();
+    let stderr = lpm_common::secret_mask::mask_active_str(&stderr).into_owned();
     LpmError::ScriptPhase {
         phase: phase.to_string(),
         code: shell::exit_code(status),
@@ -1536,6 +1540,7 @@ fn run_script_with_output_at_path_and_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
@@ -1736,6 +1741,7 @@ fn run_command_buffered_named_with_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -1775,8 +1781,8 @@ fn run_command_buffered_named_with_config(
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
             code: shell::exit_code(&captured.status),
-            stdout: captured.stdout,
-            stderr: captured.stderr,
+            stdout: lpm_common::secret_mask::mask_active_str(&captured.stdout).into_owned(),
+            stderr: lpm_common::secret_mask::mask_active_str(&captured.stderr).into_owned(),
         });
     }
 
@@ -1911,6 +1917,7 @@ fn run_command_prefixed_named_with_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -1951,8 +1958,8 @@ fn run_command_prefixed_named_with_config(
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
             code: shell::exit_code(&captured.status),
-            stdout: captured.stdout,
-            stderr: captured.stderr,
+            stdout: lpm_common::secret_mask::mask_active_str(&captured.stdout).into_owned(),
+            stderr: lpm_common::secret_mask::mask_active_str(&captured.stderr).into_owned(),
         });
     }
 
@@ -2075,6 +2082,7 @@ fn run_command_named_with_envs_and_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -2560,6 +2568,7 @@ fn run_command_captured_named_with_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),

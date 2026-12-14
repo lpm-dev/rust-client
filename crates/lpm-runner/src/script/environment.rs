@@ -86,6 +86,8 @@ pub(crate) struct LoadedEnv {
     alias: Option<String>,
     /// How the env was determined.
     source: &'static str,
+    /// Secret-protection classification for the loaded Vault/override values.
+    pub(crate) classification: dotenv::ProtectedEnvClassification,
 }
 
 impl LoadedEnv {
@@ -93,6 +95,17 @@ impl LoadedEnv {
     /// moved out with what the personal overrides decide in it.
     pub(crate) fn take_child_env(&mut self) -> Result<dotenv::ChildEnv, LpmError> {
         self.layers.take_child_env()
+    }
+
+    /// Registers this environment's active masking patterns for the lifetime of
+    /// the returned RAII guard. No-op when unprotected.
+    pub(crate) fn activate_masking(&self) -> lpm_common::secret_mask::ActiveMaskGuard {
+        match &self.classification.pattern_set {
+            Some(patterns) => {
+                lpm_common::secret_mask::register_active_patterns(std::sync::Arc::clone(patterns))
+            }
+            None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
+        }
     }
 }
 
@@ -191,8 +204,21 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
     let env_name = resolved.as_ref().map(|env| env.canonical.as_str());
     let load_mode = resolved.as_ref().and_then(dotenv::resolved_load_mode);
     let file_path = resolved.as_ref().and_then(|env| env.file_path.as_deref());
-    let mut layers =
-        dotenv::load_project_env_layers(project_dir, load_mode, file_path, config, policy)?;
+    let vault_env = config
+        .and_then(|config| config.tasks.get(script_name))
+        .and_then(|task| task.vault_env.as_deref());
+    let mut layers = dotenv::load_project_env_layers_with_vault_env(
+        project_dir,
+        load_mode,
+        file_path,
+        config,
+        policy,
+        vault_env,
+    )?;
+    let classification = layers.classify_hidden_values(
+        load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+        config.and_then(|config| config.env_schema.as_ref()),
+    );
     if validate_schema {
         let validator = config
             .and_then(|config| config.env_schema.as_ref())
@@ -216,6 +242,7 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
         vault_environment: load_mode.map(str::to_owned),
         alias: resolved.and_then(|env| env.alias),
         source,
+        classification,
     })
 }
 
@@ -258,9 +285,24 @@ pub struct ScriptChildEnv {
     /// The environment whose values the vault gave, `default` when none
     /// was resolved.
     pub vault_environment: String,
-    /// What identifies the values the vault gave, as an lpm the script
-    /// starts reads them; `None` when it gave none.
+    /// What identifies the values the vault gave (filtered by `vaultEnv`), as
+    /// an lpm the script starts reads them; `None` when it gave none.
     pub vault_values: Option<lpm_vault::ValuesIdentity>,
+    /// Digest of ONLY the public Vault values (filtered by `vaultEnv`).
+    pub public_vault_values: Option<lpm_vault::ValuesIdentity>,
+    /// Hidden Vault values (filtered by `vaultEnv`) to be fingerprinted ONLY
+    /// via HMAC keyed by `__lpm_cache_hmac__`. Empty when unprotected or when
+    /// `vaultEnv` selects only public keys.
+    pub hidden_vault_values: HashMap<String, String>,
+    /// Effective secret-protection policy for this project.
+    pub protection: lpm_vault::EffectiveProtection,
+    /// Whether level-3 brokered credentials are active (disables task cache).
+    pub has_brokered_credentials: bool,
+    /// Hidden Vault/override key names that actually reach this child process.
+    pub hidden_keys: std::collections::BTreeSet<String>,
+    /// Active masking pattern set for this task's hidden values; `None` when
+    /// unprotected or when no hidden value yields masking patterns.
+    pub pattern_set: Option<std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
 }
 
 /// Load the validated final script environment for task-cache fingerprinting.
@@ -285,7 +327,12 @@ pub fn load_script_child_env_with_config(
         false,
         policy,
     )?;
+    let protection = loaded.layers.protection().clone();
+    let has_brokered_credentials = loaded.layers.has_brokered_credentials();
     let vault_values = loaded.layers.vault_values_identity();
+    let (public_vault_values, hidden_vault_values) = loaded
+        .layers
+        .partitioned_vault_values(&loaded.classification.hidden_keys);
     let mut vars = loaded.take_child_env()?;
     let personal_overrides = vars.override_count();
     let project_overrides = vars.overrides_identity();
@@ -307,8 +354,15 @@ pub fn load_script_child_env_with_config(
         path,
         validate_schema,
     )?;
+    let final_vars = vars.into_vars();
+    let hidden_keys = loaded
+        .classification
+        .hidden_keys
+        .into_iter()
+        .filter(|key| final_vars.contains_key(key))
+        .collect();
     Ok(ScriptChildEnv {
-        vars: vars.into_vars(),
+        vars: final_vars,
         personal_overrides,
         project_overrides,
         vault_environment: loaded
@@ -316,6 +370,12 @@ pub fn load_script_child_env_with_config(
             .take()
             .unwrap_or_else(|| lpm_env::DEFAULT_ENVIRONMENT.to_owned()),
         vault_values,
+        public_vault_values,
+        hidden_vault_values,
+        protection,
+        has_brokered_credentials,
+        hidden_keys,
+        pattern_set: loaded.classification.pattern_set,
     })
 }
 

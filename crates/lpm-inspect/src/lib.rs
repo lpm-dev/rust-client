@@ -18,6 +18,7 @@ pub mod db;
 pub mod diff;
 pub mod export;
 pub mod failure;
+pub mod mask;
 pub mod redact;
 pub mod replay;
 pub mod server;

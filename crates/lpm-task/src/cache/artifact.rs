@@ -74,6 +74,8 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         let meta = read_cache_meta(&entry, key)?;
         let stdout = read_cache_log(&entry, "stdout.log")?;
         let stderr = read_cache_log(&entry, "stderr.log")?;
+        let masked_stdout = lpm_common::secret_mask::mask_active_str(&stdout);
+        let masked_stderr = lpm_common::secret_mask::mask_active_str(&stderr);
         let archive = open_cache_entry_file(&entry, OUTPUTS_ARCHIVE_NAME, "task cache archive")?;
 
         let encoder = archive_encoder(writer, "remote cache artifact")?;
@@ -83,8 +85,16 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
             Path::new(REMOTE_META),
             &cache_meta_json(&meta)?,
         )?;
-        append_bytes(&mut builder, Path::new(REMOTE_STDOUT), stdout.as_bytes())?;
-        append_bytes(&mut builder, Path::new(REMOTE_STDERR), stderr.as_bytes())?;
+        append_bytes(
+            &mut builder,
+            Path::new(REMOTE_STDOUT),
+            masked_stdout.as_bytes(),
+        )?;
+        append_bytes(
+            &mut builder,
+            Path::new(REMOTE_STDERR),
+            masked_stderr.as_bytes(),
+        )?;
         let mut copied = 0;
         if let Some(archive) = archive {
             let mut total_bytes = 0;
@@ -225,6 +235,13 @@ fn write_local_entry_from_remote_artifact(
         meta_json.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_META}")))?;
     let meta: CacheMeta = serde_json::from_str(&meta_json)
         .map_err(|e| LpmError::Task(format!("failed to parse remote cache meta: {e}")))?;
+    if meta.version != super::CACHE_ENTRY_FORMAT_VERSION {
+        return Err(LpmError::Task(format!(
+            "{label} format version mismatch (expected {}, got {})",
+            super::CACHE_ENTRY_FORMAT_VERSION,
+            meta.version
+        )));
+    }
     if meta.cache_key != key {
         return Err(LpmError::Task(format!(
             "{label} key mismatch (expected {key}, got {})",

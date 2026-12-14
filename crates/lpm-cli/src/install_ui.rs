@@ -233,7 +233,8 @@ impl TerminalLine {
     }
 
     fn push_sanitized(&mut self, value: &str, render: impl FnOnce(&str) -> String) {
-        let safe = lpm_common::sanitize_terminal_inline(value);
+        let masked = lpm_common::secret_mask::mask_active_str(value);
+        let safe = lpm_common::sanitize_terminal_inline(&masked);
         self.push_rendered(&render(&safe));
     }
 
@@ -250,7 +251,10 @@ impl TerminalLine {
     }
 
     fn into_owned(self) -> String {
-        self.0.into_owned()
+        match lpm_common::secret_mask::mask_active_str(&self.0) {
+            Cow::Borrowed(_) => self.0.into_owned(),
+            Cow::Owned(masked) => masked,
+        }
     }
 }
 
@@ -568,7 +572,8 @@ pub fn settle_spinner() {
 
 fn emit_line(kind: LineKind, msg: &str) {
     settle_any_active_spinner();
-    crate::live_region::print_line(&format_line(kind, msg));
+    let masked = lpm_common::secret_mask::mask_active_str(msg);
+    crate::live_region::print_line(&format_line(kind, &masked));
 }
 
 fn static_spin_fallback_line(msg: &str) -> String {
@@ -948,12 +953,14 @@ pub fn format_duration(d: std::time::Duration) -> String {
 
 /// Unstyled helper for an externally controlled terminal field.
 pub fn field(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).into_owned())
+    let masked = lpm_common::secret_mask::mask_active_str(text);
+    TerminalFragment(lpm_common::sanitize_terminal_inline(&masked).into_owned())
 }
 
 /// Unstyled helper for an intentionally multiline, externally controlled block.
 pub fn multiline(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_multiline(text).into_owned())
+    let masked = lpm_common::secret_mask::mask_active_str(text);
+    TerminalFragment(lpm_common::sanitize_terminal_multiline(&masked).into_owned())
 }
 
 /// The lines of an intentionally multiline, externally controlled block, as
