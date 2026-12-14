@@ -547,12 +547,7 @@ pub(super) fn set_raw_errno(value: libc::c_int) {
 
 #[inline]
 unsafe fn raw_errno_ptr() -> *mut libc::c_int {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "ios"
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
     // SAFETY: `__error` returns the thread-local errno pointer.
     unsafe {
         libc::__error()
@@ -562,7 +557,7 @@ unsafe fn raw_errno_ptr() -> *mut libc::c_int {
     unsafe {
         libc::__errno()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     // SAFETY: `__errno_location` returns the thread-local errno pointer.
     unsafe {
         libc::__errno_location()

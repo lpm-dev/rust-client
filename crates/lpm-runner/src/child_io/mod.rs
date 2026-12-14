@@ -163,6 +163,23 @@ pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> std::io:
     }
 }
 
+/// Configures null stdin plus `/dev/tty` detachment and inherited extra-fd
+/// closing for piped launchers that never read stdin (capture, dev-endpoint,
+/// and orchestrator services). When `own_process_group` is `true`, ensures the
+/// child starts in its own process group (`setsid()` when detaching a
+/// controlling terminal, `process_group(0)` otherwise).
+pub(crate) fn configure_null_stdin_child_hardening(command: &mut Command, own_process_group: bool) {
+    #[cfg(unix)]
+    {
+        unix::configure_null_stdin_child_hardening(command, own_process_group);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = own_process_group;
+        command.stdin(std::process::Stdio::null());
+    }
+}
+
 /// Restores outer terminal raw mode from the process panic hook before any
 /// panic diagnostic is written to stderr, and halts raw stdin forwarding.
 ///

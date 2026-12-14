@@ -203,6 +203,26 @@ impl Drop for OuterTerminalGuard {
     }
 }
 
+/// Lightweight exclusive claim on `TERMINAL_CLAIMED` for pipe-mode job-control
+/// signal installation so two concurrent relays never clobber process-wide
+/// `SIGTSTP`/`SIGCONT`/`SIGWINCH` handlers.
+pub(super) struct SignalClaim;
+
+impl SignalClaim {
+    pub(super) fn try_claim() -> Option<Self> {
+        TERMINAL_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SignalClaim {
+    fn drop(&mut self) {
+        TERMINAL_CLAIMED.store(false, Ordering::Release);
+    }
+}
+
 #[inline]
 pub(super) fn is_tty(fd: RawFd) -> bool {
     // SAFETY: `isatty` is safe on any integer fd and returns 0 on invalid fds.
@@ -249,7 +269,7 @@ pub(super) fn is_regular_file_or_dev_null(fd: RawFd) -> bool {
 pub(super) fn is_fd_writable(fd: RawFd) -> bool {
     // SAFETY: `F_GETFL` is safe on any integer fd.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    flags >= 0 && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+    flags >= 0 && matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
 }
 
 /// Returns `true` when `a` and `b` refer to the same underlying file/pipe/tty

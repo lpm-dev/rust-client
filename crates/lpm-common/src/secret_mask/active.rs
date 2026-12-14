@@ -366,21 +366,29 @@ fn effective_pattern_set(extra: Option<&Arc<PatternSet>>) -> Option<Arc<PatternS
     if extra.is_none() && !has_active {
         return None;
     }
-    let active = if has_active {
-        let m = active_merged_pattern_set();
-        (!m.is_empty()).then_some(m)
-    } else {
-        None
-    };
-    match (extra, active) {
-        (None, None) => None,
-        (Some(e), None) => Some(Arc::clone(e)),
-        (None, Some(a)) => Some(a),
-        (Some(e), Some(a)) => {
-            if ActiveRegistry::same_pattern_set(e, &a) {
-                Some(a)
+    if !has_active {
+        return extra.cloned();
+    }
+    let reg = ACTIVE_REGISTRY
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    if reg.merged.is_empty() {
+        return extra.cloned();
+    }
+    match extra {
+        None => Some(Arc::clone(&reg.merged)),
+        Some(e) => {
+            if ActiveRegistry::same_pattern_set(e, &reg.merged)
+                || reg
+                    .snapshot
+                    .iter()
+                    .any(|s| ActiveRegistry::same_pattern_set(e, s))
+            {
+                Some(Arc::clone(&reg.merged))
             } else {
-                Some(PatternSet::merge(&[Arc::clone(e), a]))
+                let merged = Arc::clone(&reg.merged);
+                drop(reg);
+                Some(PatternSet::merge(&[Arc::clone(e), merged]))
             }
         }
     }

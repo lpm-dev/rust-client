@@ -510,7 +510,6 @@ where
     // shortcuts would stop it with `SIGTTOU`. It gets no terminal input.
     command
         .current_dir(cmd.cwd)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     strip_inherited_env_hooks(&mut command);
@@ -520,11 +519,7 @@ where
     }
     command.env("PATH", cmd.path);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1032,10 +1027,8 @@ pub fn spawn_command_capture(
     mut command: Command,
     display_name: &str,
 ) -> Result<CapturedOutput, LpmError> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::child_io::configure_null_stdin_child_hardening(&mut command, false);
 
     let signals = crate::execution::ExecutionSignals::new()?;
     let wait = signals.prepare_wait()?;

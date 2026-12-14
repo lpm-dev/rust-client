@@ -637,6 +637,16 @@ fn expr_contains_sandbox_inherit(expr: &Expr, aliases: &ImportAliases) -> bool {
     finder.found
 }
 
+fn ident_looks_like_command_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "cmd"
+        || lower == "command"
+        || lower.ends_with("_cmd")
+        || lower.ends_with("_command")
+        || lower.starts_with("cmd_")
+        || lower.starts_with("command_")
+}
+
 fn expr_looks_like_process_command(
     expr: &Expr,
     aliases: &ImportAliases,
@@ -645,14 +655,23 @@ fn expr_looks_like_process_command(
     match expr {
         Expr::Path(ep) => {
             let segs = path_segments(&ep.path);
-            segs.len() == 1 && command_vars.contains(&segs[0])
+            segs.len() == 1
+                && (command_vars.contains(&segs[0]) || ident_looks_like_command_name(&segs[0]))
         }
         Expr::Reference(r) => expr_looks_like_process_command(&r.expr, aliases, command_vars),
         Expr::Paren(p) => expr_looks_like_process_command(&p.expr, aliases, command_vars),
         Expr::Group(g) => expr_looks_like_process_command(&g.expr, aliases, command_vars),
+        Expr::Try(t) => expr_looks_like_process_command(&t.expr, aliases, command_vars),
+        Expr::Field(f) => match &f.member {
+            Member::Named(ident) => ident_looks_like_command_name(&ident.to_string()),
+            Member::Unnamed(_) => false,
+        },
         Expr::Call(call) => {
             if let Expr::Path(ep) = call.func.as_ref() {
                 aliases.path_is_process_command_new(&ep.path)
+                    || path_segments(&ep.path)
+                        .last()
+                        .is_some_and(|s| ident_looks_like_command_name(s))
             } else {
                 false
             }
@@ -674,7 +693,8 @@ fn expr_looks_like_process_command(
                     | "arg0"
                     | "process_group"
                     | "creation_flags"
-            ) {
+            ) || ident_looks_like_command_name(&method)
+            {
                 true
             } else {
                 expr_looks_like_process_command(&mc.receiver, aliases, command_vars)
@@ -722,6 +742,19 @@ fn collect_function_command_vars(
     }
     impl<'ast> Visit<'ast> for LocalCommandCollector<'_> {
         fn visit_local(&mut self, node: &'ast syn::Local) {
+            let typed_command = match &node.pat {
+                syn::Pat::Type(pt) if type_looks_like_process_command(&pt.ty, self.aliases) => {
+                    if let syn::Pat::Ident(pi) = pt.pat.as_ref() {
+                        Some(pi.ident.to_string())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(name) = typed_command {
+                self.vars.insert(name);
+            }
             if let Some(init) = &node.init
                 && expr_looks_like_process_command(&init.expr, self.aliases, self.vars)
             {
@@ -1041,9 +1074,9 @@ impl<'ast> Visit<'ast> for ChildIoAudit {
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let method = node.method.to_string();
 
-        // `.stdin(Stdio::inherit())` is forbidden inside `lpm-runner` outside
-        // `child_io/` (piped runners must call `configure_piped_child_hardening`),
-        // and allowed on audited non-Vault commands elsewhere.
+        // Inside `lpm-runner` (outside `child_io/`), only `Stdio::null()` or
+        // `Stdio::piped()` may be passed to `.stdin(...)`; interactive stdin
+        // must go through `child_io` or `configure_piped_child_hardening`.
         if method == "stdin" && node.args.len() == 1 {
             self.visit_expr(&node.receiver);
             if !self.in_runner || self.in_child_io {
@@ -1051,6 +1084,9 @@ impl<'ast> Visit<'ast> for ChildIoAudit {
                 self.visit_expr(&node.args[0]);
                 self.in_stdin_arg_depth -= 1;
             } else {
+                if !self.aliases.expr_is_safe_output_stdio(&node.args[0]) {
+                    self.check_non_piped_output_stdio("stdin");
+                }
                 self.visit_expr(&node.args[0]);
             }
             return;
@@ -1507,5 +1543,64 @@ fn guard_catches_into_stdio_type_aliases_qself_ufcs_and_runner_stdin_inherit() {
     assert!(
         !runner_stdin.is_empty(),
         "must catch direct .stdin(Stdio::inherit()) in lpm-runner outside child_io"
+    );
+
+    let runner_stdin_from = audit_snippet(
+        "crates/lpm-runner/src/fake.rs",
+        r#"
+        use std::process::Stdio;
+        fn sneak(cmd: &mut std::process::Command) {
+            cmd.stdin(Stdio::from(std::io::stdin()));
+        }
+        "#,
+    );
+    assert!(
+        !runner_stdin_from.is_empty(),
+        "must catch .stdin(Stdio::from(...)) in lpm-runner outside child_io"
+    );
+
+    let cli_helper_status = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        fn sneak() -> Result<(), ()> {
+            let _ = build_dlx_command()?.status();
+            Ok(())
+        }
+        "#,
+    );
+    assert!(
+        !cli_helper_status.is_empty(),
+        "must catch helper-built Command status() in lpm-cli"
+    );
+
+    let cli_typed_let_status = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Command;
+        fn sneak() {
+            let mut x: Command = make_it();
+            let _ = x.status();
+        }
+        "#,
+    );
+    assert!(
+        !cli_typed_let_status.is_empty(),
+        "must catch typed let Command status() in lpm-cli"
+    );
+
+    let cli_field_status = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        struct Holder { cmd: std::process::Command }
+        impl Holder {
+            fn sneak(&mut self) {
+                let _ = self.cmd.status();
+            }
+        }
+        "#,
+    );
+    assert!(
+        !cli_field_status.is_empty(),
+        "must catch self.cmd.status() in lpm-cli"
     );
 }

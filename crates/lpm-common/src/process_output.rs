@@ -320,6 +320,86 @@ impl CaptureSession {
     }
 }
 
+#[cfg(unix)]
+fn has_controlling_tty_unix() -> bool {
+    // SAFETY: Opening and immediately closing `/dev/tty` with `O_NOCTTY`.
+    let fd = unsafe {
+        libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: Valid fd just opened.
+        unsafe {
+            libc::close(fd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn collect_inherited_extra_fds_unix() -> Vec<std::os::fd::RawFd> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    ))]
+    let fd_dir = "/dev/fd";
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    )))]
+    let fd_dir = "/proc/self/fd";
+
+    let mut extras = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(fd_dir) {
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<std::os::fd::RawFd>().ok())
+            else {
+                continue;
+            };
+            if fd < 3 {
+                continue;
+            }
+            // SAFETY: `F_GETFD` is safe on any integer fd.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                extras.push(fd);
+            }
+        }
+        return extras;
+    }
+
+    // SAFETY: `sysconf(_SC_OPEN_MAX)` is always safe.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = if open_max > 3 {
+        (open_max as std::os::fd::RawFd).min(1024)
+    } else {
+        1024
+    };
+    for fd in 3..limit {
+        // SAFETY: `F_GETFD` is safe on any integer fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            extras.push(fd);
+        }
+    }
+    extras
+}
+
 struct Probe {
     child: Child,
     reaped: bool,
@@ -339,7 +419,31 @@ impl Probe {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            command.process_group(0);
+            if crate::secret_mask::has_active_patterns() {
+                let detach_ctty = has_controlling_tty_unix();
+                let extra_fds = collect_inherited_extra_fds_unix();
+                if !detach_ctty {
+                    command.process_group(0);
+                }
+                if detach_ctty || !extra_fds.is_empty() {
+                    // SAFETY: Only async-signal-safe `setsid` and `close` run in `pre_exec`.
+                    unsafe {
+                        command.pre_exec(move || {
+                            if detach_ctty && libc::setsid() < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            for &fd in &extra_fds {
+                                if fd >= 3 {
+                                    libc::close(fd);
+                                }
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+            } else {
+                command.process_group(0);
+            }
         }
         #[cfg(windows)]
         {

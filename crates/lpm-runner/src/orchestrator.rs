@@ -2834,12 +2834,7 @@ fn stopped_note(status: std::process::ExitStatus) -> String {
 /// terminal to raw mode for key shortcuts would be stopped by `SIGTTOU`, so
 /// services get no terminal input.
 fn isolate_service_process_tree(command: &mut Command) {
-    command.stdin(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    crate::child_io::configure_null_stdin_child_hardening(command, true);
 }
 
 #[cfg(unix)]
