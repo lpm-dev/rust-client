@@ -242,6 +242,32 @@ pub struct ShellCommand<'a> {
     /// Additional environment variables to inject (e.g., from `.env` files).
     /// These are added to the inherited environment. PATH is set separately.
     pub envs: &'a HashMap<String, String>,
+    /// Environment variable keys excluded by `tasks.<name>.vaultEnv` that must
+    /// also be removed from the inherited parent process environment.
+    pub remove_envs: &'a [String],
+}
+
+/// Removes `keys` from `command`'s inherited environment (case-insensitively on
+/// Windows so inherited mixed-case duplicates cannot bypass `vaultEnv`).
+pub(crate) fn strip_command_env_keys(command: &mut Command, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        for (inherited_key, _) in std::env::vars_os() {
+            if let Some(inherited_str) = inherited_key.to_str()
+                && keys
+                    .iter()
+                    .any(|stripped| inherited_str.eq_ignore_ascii_case(stripped))
+            {
+                command.env_remove(&inherited_key);
+            }
+        }
+    }
+    for key in keys {
+        command.env_remove(key);
+    }
 }
 
 pub type EndpointResultCallback =
@@ -365,6 +391,7 @@ pub fn spawn_shell(cmd: &ShellCommand) -> Result<ExitStatus, LpmError> {
     // inherited. Runs BEFORE project envs so a legitimate
     // project-level override in `.env` can still take effect.
     strip_inherited_env_hooks(&mut command);
+    strip_command_env_keys(&mut command, cmd.remove_envs);
 
     // Inject .env vars, then set PATH AFTER to prevent .env from overriding it
     if !cmd.envs.is_empty() {
@@ -393,6 +420,7 @@ pub(crate) fn spawn_shell_cancellable(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     strip_inherited_env_hooks(&mut command);
+    strip_command_env_keys(&mut command, cmd.remove_envs);
     command.envs(cmd.envs).env("PATH", cmd.path);
     let _directory = reach_directory_through_drive(&mut command)?;
     let mut child = crate::env_access::spawn(&mut command).map_err(|error| {
@@ -499,6 +527,7 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     strip_inherited_env_hooks(&mut command);
+    strip_command_env_keys(&mut command, cmd.remove_envs);
     if !cmd.envs.is_empty() {
         command.envs(cmd.envs);
     }
@@ -926,6 +955,7 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     // inherited. Runs BEFORE project envs so a legitimate
     // project-level override in `.env` can still take effect.
     strip_inherited_env_hooks(&mut command);
+    strip_command_env_keys(&mut command, cmd.remove_envs);
 
     // Inject .env vars, then set PATH AFTER to prevent .env from overriding it
     if !cmd.envs.is_empty() {
@@ -999,6 +1029,7 @@ pub fn spawn_shell_capture(cmd: &ShellCommand) -> Result<CapturedOutput, LpmErro
         .stderr(Stdio::piped());
 
     strip_inherited_env_hooks(&mut command);
+    strip_command_env_keys(&mut command, cmd.remove_envs);
 
     if !cmd.envs.is_empty() {
         command.envs(cmd.envs);
@@ -1092,6 +1123,7 @@ pub fn spawn_shell_prefixed(
         .stderr(Stdio::piped());
 
     strip_inherited_env_hooks(&mut command);
+    strip_command_env_keys(&mut command, cmd.remove_envs);
 
     if !cmd.envs.is_empty() {
         command.envs(cmd.envs);
@@ -1274,6 +1306,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1330,6 +1363,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1353,6 +1387,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1377,6 +1412,7 @@ mod tests {
             cwd: dir.path(),
             path: &real_path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1397,6 +1433,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1418,6 +1455,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1439,6 +1477,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1459,6 +1498,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             "my-task",
             "36",
@@ -1484,6 +1524,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1502,6 +1543,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1520,6 +1562,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1545,6 +1588,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1571,6 +1615,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1708,6 +1753,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery {
@@ -1766,6 +1812,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(true),
@@ -1813,6 +1860,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(true),
@@ -1862,6 +1910,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(false),
@@ -1906,6 +1955,7 @@ mod tests {
                     cwd: dir.path(),
                     path: &path,
                     envs: &envs,
+                    remove_envs: &[],
                 },
                 None,
                 EndpointDiscovery::required(false),
@@ -1942,6 +1992,7 @@ mod tests {
             cwd: &network,
             path: &path,
             envs: &empty_envs(),
+            remove_envs: &[],
         })
         .unwrap();
 
@@ -1983,6 +2034,7 @@ mod tests {
                 cwd: dir,
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(false),
@@ -2162,6 +2214,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(false),
@@ -2236,6 +2289,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(true),
@@ -2343,6 +2397,7 @@ mod tests {
                 cwd: dir.path(),
                 path: &path,
                 envs: &envs,
+                remove_envs: &[],
             },
             None,
             EndpointDiscovery::required(false),
@@ -2541,6 +2596,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         });
 
         // Clean up our env mutations even if the assertion below fails.
@@ -2604,6 +2660,7 @@ mod tests {
             cwd: dir.path(),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap();
 

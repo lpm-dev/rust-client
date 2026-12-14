@@ -12,8 +12,9 @@ mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
-    ScriptChildEnv, load_project_mask_patterns, load_script_child_env_with_config,
-    load_script_child_env_with_config_opts, load_script_env, load_script_env_with_config,
+    ProjectMaskingState, ScriptChildEnv, load_project_mask_patterns,
+    load_script_child_env_with_config, load_script_child_env_with_config_opts, load_script_env,
+    load_script_env_with_config,
 };
 
 use crate::bin_path;
@@ -1055,6 +1056,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         })?;
 
         if !status.success() {
@@ -1084,6 +1086,7 @@ pub fn run_script_with_envs_config_and_package(
         cwd: project_dir,
         path: &path,
         envs: env_vars.vars(),
+        remove_envs: env_vars.stripped_vault_keys(),
     })?;
 
     if !status.success() {
@@ -1108,6 +1111,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         })?;
 
         if !status.success() {
@@ -1253,6 +1257,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: env_vars.vars(),
+                remove_envs: env_vars.stripped_vault_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1288,6 +1293,7 @@ pub fn run_dev_script_with_envs_and_config(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         },
         endpoint_options.requested_port,
         endpoint_options.discovery,
@@ -1320,6 +1326,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: env_vars.vars(),
+                remove_envs: env_vars.stripped_vault_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1472,6 +1479,7 @@ pub fn run_package_script_bounded(
     run_script_with_output_at_path(project_dir, script_name, extra_args, None, &path, |spec| {
         let mut command = shell::shell_process(spec.command)?;
         shell::strip_inherited_env_hooks(&mut command);
+        shell::strip_command_env_keys(&mut command, spec.remove_envs);
         command
             .current_dir(spec.cwd)
             .envs(spec.envs)
@@ -1608,6 +1616,7 @@ fn run_script_with_output_at_path_and_config(
             cwd: project_dir,
             path,
             envs: environment.vars(),
+            remove_envs: environment.stripped_vault_keys(),
         }) {
             Ok(captured) => captured,
             Err(LpmError::ExitCode(code)) => {
@@ -1777,6 +1786,7 @@ fn run_command_buffered_named_with_config(
         cwd: project_dir,
         path: &path,
         envs: env_vars.vars(),
+        remove_envs: env_vars.stripped_vault_keys(),
     })?;
 
     if !captured.status.success() {
@@ -1951,6 +1961,7 @@ fn run_command_prefixed_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         },
         prefix,
         color,
@@ -2118,6 +2129,7 @@ fn run_command_named_with_envs_and_config(
         cwd: project_dir,
         path: &path,
         envs: env_vars.vars(),
+        remove_envs: env_vars.stripped_vault_keys(),
     })?;
 
     if !status.success() {
@@ -2309,10 +2321,12 @@ fn build_configured_local_bin_command(
         &path,
         !no_env_check,
     )?;
+    let stripped_vault_keys = env_vars.stripped_vault_keys().to_vec();
     let env_vars = env_vars.into_vars();
 
     let mut command = Command::new(&bin_path);
     shell::strip_inherited_env_hooks(&mut command);
+    shell::strip_command_env_keys(&mut command, &stripped_vault_keys);
     command
         .args(extra_args)
         .current_dir(project_dir)
@@ -2619,6 +2633,7 @@ fn run_command_captured_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         },
         reserve_stdout,
     )?;

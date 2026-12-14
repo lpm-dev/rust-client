@@ -1115,10 +1115,35 @@ pub(crate) struct RunRead {
     has_brokered_credentials: bool,
 }
 
-fn file_has_brokered_record(companion: &mut FileCompanion, vault_id: &str) -> bool {
-    match companion.read_checked(&crate::companion::protection::brokered_account(vault_id)) {
-        Ok(Checked::Absent) => false,
-        Ok(Checked::Present(_) | Checked::Unreadable(_)) | Err(_) => true,
+/// Checks only the open companion marker in file storage without reading
+/// project values or prompting for approval.
+pub(crate) fn read_marker_protection_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+) -> crate::ProjectMarkerProtection {
+    let mut companion = match FileCompanion::open(directory) {
+        Ok(c) => c,
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    let marker_acct = crate::companion::account::CompanionAccount::Marker {
+        vault_id: vault_id.to_owned(),
+    };
+    match companion.read_checked(&marker_acct) {
+        Ok(Checked::Absent) => crate::ProjectMarkerProtection::Unprotected,
+        Ok(Checked::Unreadable(reason)) => crate::ProjectMarkerProtection::Damaged(reason),
+        Ok(Checked::Present(bytes)) => {
+            match crate::companion::marker::Marker::parse(vault_id, &bytes) {
+                Ok(marker) => {
+                    if crate::companion::protection::is_protected_marker(Some(&marker)) {
+                        crate::ProjectMarkerProtection::Protected
+                    } else {
+                        crate::ProjectMarkerProtection::Unprotected
+                    }
+                }
+                Err(error) => crate::ProjectMarkerProtection::Damaged(error.to_string()),
+            }
+        }
+        Err(error) => crate::ProjectMarkerProtection::Damaged(error),
     }
 }
 
@@ -1133,17 +1158,21 @@ pub(crate) fn read_for_run_unlocked(
         Some(_) => read_overrides_record(&mut companion, vault_id)?,
         None => None,
     };
-    // Keep unprotected runs at zero added companion reads: `protection` and
-    // `brokered` are only queried when the marker declares `protected`.
-    let (protection_record, has_brokered_credentials) =
-        if values.is_some() && crate::companion::protection::is_protected_marker(gate.marker()) {
-            let protection = companion
-                .read_checked(&crate::companion::protection::protection_account(vault_id))?;
-            let brokered_present = file_has_brokered_record(&mut companion, vault_id);
-            (Some(protection), brokered_present)
-        } else {
-            (None, false)
-        };
+    // Keep unprotected runs at zero added companion reads, and consult
+    // `brokered` only via the marker feature (fail-closed, zero extra reads on
+    // level 1-2 protected projects).
+    let protection_record = if values.is_some()
+        && crate::companion::protection::is_protected_marker(gate.marker())
+    {
+        Some(companion.read_checked(&crate::companion::protection::protection_account(vault_id))?)
+    } else {
+        None
+    };
+    let has_brokered_credentials = gate.marker().is_some_and(|marker| {
+        marker
+            .feature(crate::companion::protection::BROKERED_KIND)
+            .is_some()
+    });
     Ok(RunRead {
         values,
         vaults: companion.vaults,

@@ -145,6 +145,9 @@ pub struct PatternSet {
     /// Bit `i` is set when no indexed pattern shares a 4+ byte prefix with
     /// `PUBLIC_URL_SCHEMES[i]` without starting with a full public URL scheme.
     public_scheme_safe: u16,
+    /// Per-process keyed digest of compiled patterns and masks for O(1)
+    /// content deduplication in the active-masking registry.
+    content_fingerprint: [u8; 32],
     stats: PatternBuildStats,
 }
 
@@ -305,6 +308,9 @@ impl PatternSet {
             truncated_secrets: built.truncated_secrets,
         };
 
+        let content_fingerprint =
+            compute_pattern_content_fingerprint(&built.patterns, &built.masks);
+
         // `built.patterns` holds `Zeroizing<Vec<u8>>` entries, wiped on drop here.
         Arc::new(Self {
             nfa,
@@ -315,8 +321,16 @@ impl PatternSet {
             max_len,
             has_b64,
             public_scheme_safe,
+            content_fingerprint,
             stats,
         })
+    }
+
+    /// Process-local content fingerprint used to deduplicate identical compiled
+    /// pattern sets in the active registry.
+    #[inline]
+    pub(crate) fn content_fingerprint(&self) -> &[u8; 32] {
+        &self.content_fingerprint
     }
 
     #[inline]
@@ -3420,12 +3434,44 @@ pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
 }
 
 /// One-shot masking over a UTF-8 string, borrowing with zero heap allocations
-/// when nothing is masked.
+/// when nothing is masked and transferring ownership without re-copying when
+/// the masked bytes are valid UTF-8.
 pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> {
     match mask_bytes_cow(patterns, input.as_bytes()) {
         Cow::Borrowed(_) => Cow::Borrowed(input),
-        Cow::Owned(masked) => Cow::Owned(String::from_utf8_lossy(&masked).into_owned()),
+        Cow::Owned(masked) => Cow::Owned(
+            String::from_utf8(masked)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        ),
     }
+}
+
+fn compute_pattern_content_fingerprint(
+    patterns: &[zeroize::Zeroizing<Vec<u8>>],
+    masks: &[Vec<u8>],
+) -> [u8; 32] {
+    use sha2::Digest as _;
+    use std::sync::LazyLock;
+
+    static PROCESS_SALT: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        let mut salt = [0u8; 32];
+        let _ = getrandom::fill(&mut salt);
+        salt
+    });
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(*PROCESS_SALT);
+    hasher.update((patterns.len() as u64).to_le_bytes());
+    for pattern in patterns {
+        hasher.update((pattern.len() as u64).to_le_bytes());
+        hasher.update(pattern.as_slice());
+    }
+    hasher.update((masks.len() as u64).to_le_bytes());
+    for mask in masks {
+        hasher.update((mask.len() as u64).to_le_bytes());
+        hasher.update(mask.as_slice());
+    }
+    hasher.finalize().into()
 }
 
 /// Returns `true` when `input` matches at least one pattern in `patterns`

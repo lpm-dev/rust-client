@@ -971,6 +971,94 @@ fn report_run_environment_access(
     })
 }
 
+/// Result of a marker-only secret-protection probe that reads no project
+/// values and triggers no macOS Touch ID / approval prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectMarkerProtection {
+    /// The project has no vault, no companion marker, or a valid marker without
+    /// the `protected` feature.
+    Unprotected,
+    /// The project's companion marker declares the `protected` feature.
+    Protected,
+    /// The project manifest or companion marker could not be verified (callers
+    /// that need masking must fail closed).
+    Damaged(String),
+}
+
+/// Inspects only the open companion marker for `project_dir` (never reading
+/// Vault values and never triggering macOS approval prompts) so standalone
+/// consumers (`lpm mcp serve`, `lpm tunnel`, `lpm inspect`, `lpm dev --tunnel`)
+/// add zero Vault reads on unprotected projects while failing closed when a
+/// protected or damaged marker is present.
+pub fn project_protection_marker_state(project_dir: &Path) -> ProjectMarkerProtection {
+    let snapshot = match vault_id::VaultManifestSnapshot::read(project_dir) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return ProjectMarkerProtection::Damaged(error),
+    };
+    let vault_id = match snapshot.vault_id() {
+        Ok(Some(vault_id)) => vault_id,
+        Ok(None) => return ProjectMarkerProtection::Unprotected,
+        Err(error) => return ProjectMarkerProtection::Damaged(error),
+    };
+    project_protection_marker_state_for_vault_id(vault_id)
+}
+
+/// Marker-only protection probe for an explicit `vault_id`.
+pub fn project_protection_marker_state_for_vault_id(vault_id: &str) -> ProjectMarkerProtection {
+    if !vault_id::is_safe_vault_id(vault_id) {
+        return ProjectMarkerProtection::Damaged(
+            "vault id contains path-traversal or non-portable characters".to_owned(),
+        );
+    }
+    if force_file_vault_backend() {
+        return match with_project_vault_transaction(|directory| {
+            Ok(fallback::companion::read_marker_protection_unlocked(
+                directory, vault_id,
+            ))
+        }) {
+            Ok(state) => state,
+            Err(error) => ProjectMarkerProtection::Damaged(error),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let service = lpm_common::credential_service("dev.lpm.vault");
+        let account = lpm_env_companion::account::marker_account(vault_id);
+        match macos_keychain::read_open_bytes_non_interactive(&service, &account) {
+            Ok(Some(bytes)) => match companion::marker::Marker::parse(vault_id, &bytes) {
+                Ok(marker) => {
+                    if companion::protection::is_protected_marker(Some(&marker)) {
+                        ProjectMarkerProtection::Protected
+                    } else {
+                        ProjectMarkerProtection::Unprotected
+                    }
+                }
+                Err(error) => ProjectMarkerProtection::Damaged(error.to_string()),
+            },
+            Ok(None) => match with_project_vault_transaction(|directory| {
+                Ok(fallback::companion::read_marker_protection_unlocked(
+                    directory, vault_id,
+                ))
+            }) {
+                Ok(state) => state,
+                Err(error) => ProjectMarkerProtection::Damaged(error),
+            },
+            Err(error) => ProjectMarkerProtection::Damaged(error),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match with_project_vault_transaction(|directory| {
+            Ok(fallback::companion::read_marker_protection_unlocked(
+                directory, vault_id,
+            ))
+        }) {
+            Ok(state) => state,
+            Err(error) => ProjectMarkerProtection::Damaged(error),
+        }
+    }
+}
+
 /// Every environment's values and personal overrides from one read of the
 /// vault, for commands that look at several environments.
 #[derive(Debug)]

@@ -1679,6 +1679,7 @@ pub fn run_services_with_config(
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 isolate_service_process_tree(&mut cmd);
                 crate::shell::strip_inherited_env_hooks(&mut cmd);
+                crate::shell::strip_command_env_keys(&mut cmd, env.stripped_vault_keys());
                 cmd.envs(env.vars());
 
                 let mut child = spawn_service_command_with(

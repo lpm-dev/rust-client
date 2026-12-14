@@ -94,7 +94,17 @@ pub(crate) fn extract_run_values(
         let (values, source) = parse_with_source(json, selected_environment, default_fallback)?;
         return Ok((values, source, EnvironmentMap::new()));
     }
-    let mut all = parse_all(json)?;
+    let mut environments = crate::history::ZeroizingValues::default();
+    let any = parse_payload(json, |reader, environment| {
+        secrets(
+            reader,
+            Some(environments.entry(environment.into_owned()).or_default()),
+        )
+    })?;
+    let mut all = std::mem::take(&mut *environments);
+    if !any && selected_environment == DEFAULT_ENVIRONMENT {
+        return Ok((Some(SecretMap::new()), DEFAULT_ENVIRONMENT.to_owned(), all));
+    }
     let own_non_empty = all
         .get(selected_environment)
         .is_some_and(|values| !values.is_empty());

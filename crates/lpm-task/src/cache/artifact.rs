@@ -74,8 +74,10 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         let meta = read_cache_meta(&entry, key)?;
         let stdout = read_cache_log(&entry, "stdout.log")?;
         let stderr = read_cache_log(&entry, "stderr.log")?;
-        let masked_stdout = lpm_common::secret_mask::mask_active_str(&stdout);
-        let masked_stderr = lpm_common::secret_mask::mask_active_str(&stderr);
+        let masked_stdout =
+            super::cap_masked_cache_log(lpm_common::secret_mask::mask_active_str(&stdout));
+        let masked_stderr =
+            super::cap_masked_cache_log(lpm_common::secret_mask::mask_active_str(&stderr));
         let archive = open_cache_entry_file(&entry, OUTPUTS_ARCHIVE_NAME, "task cache archive")?;
 
         let encoder = archive_encoder(writer, "remote cache artifact")?;

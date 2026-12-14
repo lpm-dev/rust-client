@@ -289,13 +289,19 @@ impl LocalTools {
         .await
         {
             Ok(Ran::Finished(output)) => {
-                let patterns = tokio::task::spawn_blocking(move || {
-                    lpm_runner::script::load_project_mask_patterns(&project_for_mask, None, None)
+                let masking_state = tokio::task::spawn_blocking(move || {
+                    lpm_runner::script::load_project_mask_patterns(
+                        &project_for_mask,
+                        None,
+                        None,
+                        true,
+                    )
                 })
                 .await
-                .ok()
-                .flatten();
-                result_of(tool, &command, &output, patterns.as_ref())
+                .unwrap_or_else(|error| {
+                    lpm_runner::script::ProjectMaskingState::FailClosed(error.to_string())
+                });
+                result_of_with_masking_state(tool, &command, &output, &masking_state)
             }
             Ok(Ran::TimedOut) => tool_error(format!(
                 "`{command}` didn't finish within {} minutes and was stopped.",
@@ -694,6 +700,34 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().rev().nth(max_chars - 1) {
         Some((byte_idx, _)) => &text[byte_idx..],
         None => text,
+    }
+}
+
+fn result_of_with_masking_state(
+    tool: LocalTool,
+    command: &str,
+    output: &std::process::Output,
+    masking_state: &lpm_runner::script::ProjectMaskingState,
+) -> CallToolResult {
+    match masking_state {
+        lpm_runner::script::ProjectMaskingState::Unprotected => {
+            result_of(tool, command, output, None)
+        }
+        lpm_runner::script::ProjectMaskingState::Protected(patterns) => {
+            result_of(tool, command, output, patterns.as_ref())
+        }
+        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+            tracing::warn!(
+                "could not load secret-masking patterns for MCP tool `{command}` ({reason}); failing closed"
+            );
+            let status = output
+                .status
+                .code()
+                .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
+            tool_error(format!(
+                "`{command}` finished ({status}), but output was redacted because project secret-protection patterns could not be loaded."
+            ))
+        }
     }
 }
 
@@ -1377,5 +1411,20 @@ mod tests {
             .text
             .as_str();
         assert_eq!(clean_text, clean_json);
+
+        let fail_closed = result_of_with_masking_state(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, &ok_json, &format!("leak={secret}")),
+            &lpm_runner::script::ProjectMaskingState::FailClosed("marker damaged".into()),
+        );
+        assert_eq!(fail_closed.is_error, Some(true));
+        let fc_text = fail_closed.content[0]
+            .as_text()
+            .expect("expected text content")
+            .text
+            .as_str();
+        assert!(!fc_text.contains(secret), "{fc_text}");
+        assert!(fc_text.contains("redacted"), "{fc_text}");
     }
 }

@@ -464,6 +464,7 @@ fn build_task_context(
         hidden_keys,
         hidden_vault_keys,
         pattern_set,
+        stripped_vault_keys,
     } = lpm_runner::script::load_script_child_env_with_config_opts(
         project_dir,
         script_name,
@@ -559,6 +560,21 @@ fn build_task_context(
                 cache_env
                     .as_ref()
                     .is_none_or(|names| names.contains(key.as_os_str()))
+            })
+            .filter(|(key, _)| {
+                stripped_vault_keys.is_empty()
+                    || key.to_str().is_none_or(|k| {
+                        !stripped_vault_keys.iter().any(|stripped| {
+                            #[cfg(windows)]
+                            {
+                                k.eq_ignore_ascii_case(stripped)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                k == stripped
+                            }
+                        })
+                    })
             })
             .map(|(key, value)| (key.clone(), value.clone())),
     );
@@ -1429,24 +1445,17 @@ fn store_cache_with_context(
             })
             .err()
     };
-    let masked_stdout = lpm_common::secret_mask::mask_str_with_active(
-        expected.pattern_set.as_ref(),
-        request.stdout,
-    );
-    let masked_stderr = lpm_common::secret_mask::mask_str_with_active(
-        expected.pattern_set.as_ref(),
-        request.stderr,
-    );
     let unkeyed = std::cell::Cell::new(None);
-    let stored = lpm_task::cache::store_cache_checked(
+    let stored = lpm_task::cache::store_cache_checked_with_patterns(
         &expected.cache_key,
         request.project_dir,
         &expected.command,
         &expected.task_config.outputs,
-        &masked_stdout,
-        &masked_stderr,
+        request.stdout,
+        request.stderr,
         request.duration_ms,
         &folders.named,
+        expected.pattern_set.as_ref(),
         &|| {
             let found = still_judged();
             let publishable = found.is_none();
@@ -1474,11 +1483,19 @@ fn store_cache_with_context(
         if folders.outside_key_root {
             say_kept_on_this_computer(request.script_name);
         } else {
+            let remote_stdout = lpm_common::secret_mask::mask_str_with_active(
+                expected.pattern_set.as_ref(),
+                request.stdout,
+            );
+            let remote_stderr = lpm_common::secret_mask::mask_str_with_active(
+                expected.pattern_set.as_ref(),
+                request.stderr,
+            );
             crate::commands::remote_cache::try_store(
                 remote_cache,
                 published,
-                &masked_stdout,
-                &masked_stderr,
+                &remote_stdout,
+                &remote_stderr,
                 request.duration_ms,
                 &expected.env_vars,
                 &expected.inherited_env,

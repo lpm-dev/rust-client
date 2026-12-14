@@ -220,9 +220,19 @@ fn open_task_cache_raw(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCa
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatVersionCheckState {
+    /// On-disk marker verified or written cleanly.
+    Verified,
+    /// Legacy purge hit an unremovable entry; marker was left unwritten so a
+    /// future process retries, while this process skips repeated exclusive
+    /// scans.
+    PartialPurgeDeferred,
+}
+
 static VERIFIED_FORMAT_VERSION_DIRS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    std::sync::Mutex<std::collections::HashMap<PathBuf, FormatVersionCheckState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn open_task_cache(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCache>, LpmError> {
     let Some(cache) = open_task_cache_raw(root, create)? else {
@@ -278,7 +288,7 @@ fn ensure_cache_format_version(
     if VERIFIED_FORMAT_VERSION_DIRS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&cache.path)
+        .contains_key(&cache.path)
     {
         return Ok(());
     }
@@ -286,7 +296,7 @@ fn ensure_cache_format_version(
         VERIFIED_FORMAT_VERSION_DIRS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cache.path.clone());
+            .insert(cache.path.clone(), FormatVersionCheckState::Verified);
         return Ok(());
     }
     let result = lpm_common::with_exclusive_lock(root.cache_clean_lock(), || {
@@ -340,12 +350,15 @@ fn ensure_cache_format_version(
     });
     match result {
         Ok(verified) => {
-            if verified {
-                VERIFIED_FORMAT_VERSION_DIRS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(cache.path.clone());
-            }
+            let state = if verified {
+                FormatVersionCheckState::Verified
+            } else {
+                FormatVersionCheckState::PartialPurgeDeferred
+            };
+            VERIFIED_FORMAT_VERSION_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cache.path.clone(), state);
             Ok(())
         }
         Err(LpmError::Io(error))
@@ -848,9 +861,42 @@ pub fn store_cache_checked(
     folders_without_env_project: &[FolderWithoutEnvProject],
     publishable: &dyn Fn() -> bool,
 ) -> Result<StoredCacheEntry, LpmError> {
+    store_cache_checked_with_patterns(
+        key,
+        project_dir,
+        command,
+        output_globs,
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        None,
+        publishable,
+    )
+}
+
+/// Like [`store_cache_checked`], additionally applying `extra_patterns` (on top
+/// of the process-wide active masking session, deduplicated by content) in a
+/// single bounded pass before storing logs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload"
+)]
+pub fn store_cache_checked_with_patterns(
+    key: &str,
+    project_dir: &Path,
+    command: &str,
+    output_globs: &[String],
+    stdout: &str,
+    stderr: &str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<StoredCacheEntry, LpmError> {
     let root = LpmRoot::from_env()
         .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
-    store_cache_with_root(
+    store_cache_with_root_and_patterns(
         &root,
         key,
         project_dir,
@@ -860,10 +906,12 @@ pub fn store_cache_checked(
         stderr,
         duration_ms,
         folders_without_env_project,
+        extra_patterns,
         publishable,
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "cache publication needs the complete entry payload"
@@ -880,11 +928,49 @@ fn store_cache_with_root(
     folders_without_env_project: &[FolderWithoutEnvProject],
     publishable: &dyn Fn() -> bool,
 ) -> Result<StoredCacheEntry, LpmError> {
+    store_cache_with_root_and_patterns(
+        root,
+        key,
+        project_dir,
+        command,
+        output_globs,
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        None,
+        publishable,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload"
+)]
+fn store_cache_with_root_and_patterns(
+    root: &LpmRoot,
+    key: &str,
+    project_dir: &Path,
+    command: &str,
+    output_globs: &[String],
+    stdout: &str,
+    stderr: &str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<StoredCacheEntry, LpmError> {
     validate_cache_key(key)?;
     validate_cache_log_len("stdout.log", stdout.as_bytes())?;
     validate_cache_log_len("stderr.log", stderr.as_bytes())?;
-    let masked_stdout = cap_masked_cache_log(lpm_common::secret_mask::mask_active_str(stdout));
-    let masked_stderr = cap_masked_cache_log(lpm_common::secret_mask::mask_active_str(stderr));
+    let masked_stdout = cap_masked_cache_log(lpm_common::secret_mask::mask_str_with_active(
+        extra_patterns,
+        stdout,
+    ));
+    let masked_stderr = cap_masked_cache_log(lpm_common::secret_mask::mask_str_with_active(
+        extra_patterns,
+        stderr,
+    ));
     let canonical_project = canonical_project_dir(project_dir)?;
     let cache = open_task_cache(root, true)?.expect("created task cache directory");
     lpm_common::with_shared_lock(root.cache_clean_lock(), || {
@@ -1863,11 +1949,14 @@ fn clean_cache_with_root(root: &LpmRoot) -> Result<u64, LpmError> {
     let Some(cache) = open_task_cache_raw(root, false)? else {
         return Ok(0);
     };
-    VERIFIED_FORMAT_VERSION_DIRS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&cache.path);
-    lpm_common::with_exclusive_lock(root.cache_clean_lock(), || clean_open_cache(&cache.tasks))
+    lpm_common::with_exclusive_lock(root.cache_clean_lock(), || {
+        let removed = clean_open_cache(&cache.tasks)?;
+        VERIFIED_FORMAT_VERSION_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&cache.path);
+        Ok(removed)
+    })
 }
 
 #[cfg(all(test, unix))]

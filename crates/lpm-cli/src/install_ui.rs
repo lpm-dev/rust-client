@@ -233,7 +233,7 @@ impl TerminalLine {
     }
 
     fn push_sanitized(&mut self, value: &str, render: impl FnOnce(&str) -> String) {
-        let safe = lpm_common::sanitize_terminal_inline(value);
+        let safe = mask_then_sanitize_inline(value);
         self.push_rendered(&render(&safe));
     }
 
@@ -409,7 +409,7 @@ impl Spinner {
     pub fn done_untrusted(mut self, message: &str) {
         self.settle_as(
             LineKind::Done,
-            Some(lpm_common::sanitize_terminal_inline(message).into_owned()),
+            Some(mask_then_sanitize_inline(message).into_owned()),
         );
     }
 
@@ -422,7 +422,7 @@ impl Spinner {
     pub fn failed_untrusted(mut self, message: &str) {
         self.settle_as(
             LineKind::Failed,
-            Some(lpm_common::sanitize_terminal_inline(message).into_owned()),
+            Some(mask_then_sanitize_inline(message).into_owned()),
         );
     }
 
@@ -435,7 +435,7 @@ impl Spinner {
     pub fn warn_untrusted(mut self, message: &str) {
         self.settle_as(
             LineKind::Warn,
-            Some(lpm_common::sanitize_terminal_inline(message).into_owned()),
+            Some(mask_then_sanitize_inline(message).into_owned()),
         );
     }
 
@@ -505,7 +505,9 @@ fn settle_active_spinner(id: Option<u64>, kind: LineKind, message: &str) -> bool
 
     spinner.stop.store(true, Ordering::Release);
     let _ = spinner.thread.join();
-    eprintln!("\r\x1b[2K{}", format_line(kind, message));
+    let line = format_line(kind, message);
+    let masked = lpm_common::secret_mask::mask_active_str(&line);
+    eprintln!("\r\x1b[2K{masked}");
     true
 }
 
@@ -571,8 +573,7 @@ pub fn settle_spinner() {
 
 fn emit_line(kind: LineKind, msg: &str) {
     settle_any_active_spinner();
-    let masked = lpm_common::secret_mask::mask_active_str(msg);
-    crate::live_region::print_line(&format_line(kind, &masked));
+    crate::live_region::print_line(&format_line(kind, msg));
 }
 
 fn static_spin_fallback_line(msg: &str) -> String {
@@ -589,7 +590,7 @@ pub fn spin(msg: &'static str) -> Spinner {
 
 /// Starts a spinner with sanitized dynamic plain text.
 pub fn spin_untrusted(msg: &str) -> Spinner {
-    spin_owned(lpm_common::sanitize_terminal_inline(msg).into_owned())
+    spin_owned(mask_then_sanitize_inline(msg).into_owned())
 }
 
 /// Starts a spinner with a typed LPM-owned row.
@@ -653,7 +654,7 @@ pub fn phase(msg: &'static str) {
 
 /// Emits a phase row containing sanitized dynamic plain text.
 pub fn phase_untrusted(msg: &str) {
-    let safe = lpm_common::sanitize_terminal_inline(msg);
+    let safe = mask_then_sanitize_inline(msg);
     emit_line(LineKind::Phase, &safe);
 }
 
@@ -712,7 +713,7 @@ pub fn done(msg: &'static str) {
 
 /// Emits a success row containing sanitized dynamic plain text.
 pub fn done_untrusted(msg: &str) {
-    let safe = lpm_common::sanitize_terminal_inline(msg);
+    let safe = mask_then_sanitize_inline(msg);
     emit_line(LineKind::Done, &safe);
 }
 
@@ -728,7 +729,7 @@ pub fn failed(msg: &'static str) {
 
 /// Emits a failure row containing sanitized dynamic plain text.
 pub fn failed_untrusted(msg: &str) {
-    let safe = lpm_common::sanitize_terminal_inline(msg);
+    let safe = mask_then_sanitize_inline(msg);
     emit_line(LineKind::Failed, &safe);
 }
 
@@ -747,7 +748,7 @@ pub fn warn(msg: &'static str) {
 
 /// Emits a warning row containing sanitized dynamic plain text.
 pub fn warn_untrusted(msg: &str) {
-    let safe = lpm_common::sanitize_terminal_inline(msg);
+    let safe = mask_then_sanitize_inline(msg);
     emit_line(LineKind::Warn, &safe);
 }
 
@@ -762,7 +763,7 @@ pub fn skipped(msg: &'static str) {
 
 /// Emits a skipped row containing sanitized dynamic plain text.
 pub fn skipped_untrusted(msg: &str) {
-    let safe = lpm_common::sanitize_terminal_inline(msg);
+    let safe = mask_then_sanitize_inline(msg);
     emit_line(LineKind::Skipped, &safe);
 }
 
@@ -779,7 +780,7 @@ pub fn detail(msg: &'static str) {
 
 /// Emits a detail row containing sanitized dynamic plain text.
 pub fn detail_untrusted(msg: &str) {
-    let safe = lpm_common::sanitize_terminal_inline(msg);
+    let safe = mask_then_sanitize_inline(msg);
     settle_any_active_spinner();
     crate::live_region::print_line(&format!("{}{}", reset_prefix(), safe));
 }
@@ -818,7 +819,7 @@ where
     let names: Vec<_> = names
         .into_iter()
         .map(|name| {
-            let name = lpm_common::sanitize_terminal_inline(name.as_ref()).into_owned();
+            let name = mask_then_sanitize_inline(name.as_ref()).into_owned();
             let width = console::measure_text_width(&name);
             (name, width)
         })
@@ -950,14 +951,34 @@ pub fn format_duration(d: std::time::Duration) -> String {
     }
 }
 
+/// Masks active secrets BEFORE terminal sanitization so secrets containing
+/// tabs, newlines, or control characters are recognized prior to escaping.
+fn mask_then_sanitize_inline(text: &str) -> Cow<'_, str> {
+    match lpm_common::secret_mask::mask_active_str(text) {
+        Cow::Borrowed(unmasked) => lpm_common::sanitize_terminal_inline(unmasked),
+        Cow::Owned(masked) => {
+            Cow::Owned(lpm_common::sanitize_terminal_inline(&masked).into_owned())
+        }
+    }
+}
+
+fn mask_then_sanitize_multiline(text: &str) -> Cow<'_, str> {
+    match lpm_common::secret_mask::mask_active_str(text) {
+        Cow::Borrowed(unmasked) => lpm_common::sanitize_terminal_multiline(unmasked),
+        Cow::Owned(masked) => {
+            Cow::Owned(lpm_common::sanitize_terminal_multiline(&masked).into_owned())
+        }
+    }
+}
+
 /// Unstyled helper for an externally controlled terminal field.
 pub fn field(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).into_owned())
+    TerminalFragment(mask_then_sanitize_inline(text).into_owned())
 }
 
 /// Unstyled helper for an intentionally multiline, externally controlled block.
 pub fn multiline(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_multiline(text).into_owned())
+    TerminalFragment(mask_then_sanitize_multiline(text).into_owned())
 }
 
 /// The lines of an intentionally multiline, externally controlled block, as
@@ -965,7 +986,7 @@ pub fn multiline(text: &str) -> TerminalFragment {
 /// neutralized as in [`multiline`], tabs stay, and LF or CRLF ends a line,
 /// so no line can style the terminal or rewrite another row.
 pub fn untrusted_lines(block: &str) -> Vec<TerminalFragment> {
-    lpm_common::sanitize_terminal_multiline(block)
+    mask_then_sanitize_multiline(block)
         .lines()
         .map(|line| TerminalFragment(line.to_owned()))
         .collect()
@@ -973,32 +994,32 @@ pub fn untrusted_lines(block: &str) -> Vec<TerminalFragment> {
 
 /// Dim helper — sanitizes the field before applying LPM-owned styling.
 pub fn dim(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).dimmed())
+    TerminalFragment(mask_then_sanitize_inline(text).dimmed())
 }
 
 /// Bold helper.
 pub fn bold(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).bold())
+    TerminalFragment(mask_then_sanitize_inline(text).bold())
 }
 
 /// Yellow helper for the subject/tool/target role.
 pub fn yellow(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).yellow())
+    TerminalFragment(mask_then_sanitize_inline(text).yellow())
 }
 
 /// Section-header helper: yellow + bold.
 pub fn section(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).yellow().bold())
+    TerminalFragment(mask_then_sanitize_inline(text).yellow().bold())
 }
 
 /// Cyan helper for path/scope/identifier/key/flag roles.
 pub fn cyan(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).cyan())
+    TerminalFragment(mask_then_sanitize_inline(text).cyan())
 }
 
 /// URL helper: blue for `http(s)://…` values.
 pub fn url(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).blue())
+    TerminalFragment(mask_then_sanitize_inline(text).blue())
 }
 
 /// Renders a visible HTTP(S) URL with a hyperlink in interactive color output.
@@ -1011,6 +1032,8 @@ pub fn hyperlink(text: &str) -> TerminalFragment {
 }
 
 fn format_hyperlink(text: &str, enabled: bool) -> TerminalFragment {
+    let masked = lpm_common::secret_mask::mask_active_str(text);
+    let text = masked.as_ref();
     let safe = lpm_common::sanitize_terminal_inline(text);
     let fallback = || TerminalFragment(safe.blue());
     // A raw control character rules a link out. A Unicode format character
@@ -1043,7 +1066,7 @@ fn format_hyperlink(text: &str, enabled: bool) -> TerminalFragment {
 
 /// Green helper for success/status-value roles.
 pub fn green(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).green())
+    TerminalFragment(mask_then_sanitize_inline(text).green())
 }
 
 /// Named status-value helper for grep-able call sites.
@@ -1062,7 +1085,7 @@ pub fn bullet(active: bool) -> TerminalFragment {
 
 /// Magenta helper for shell keywords such as `export` and `local`.
 pub fn magenta(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).magenta())
+    TerminalFragment(mask_then_sanitize_inline(text).magenta())
 }
 
 /// Compact quota meter used by account/cache status surfaces.
@@ -1093,7 +1116,7 @@ pub fn yellow_badge(text: &str) -> TerminalFragment {
 }
 
 fn badge(text: &str, open: &str) -> TerminalFragment {
-    let text = lpm_common::sanitize_terminal_inline(text);
+    let text = mask_then_sanitize_inline(text);
     let padded = format!(" {text} ");
     TerminalFragment(if lpm_common::color::enabled() {
         format!("{open}{padded}\x1b[0m")
@@ -1115,7 +1138,7 @@ fn usage_bar_filled_cells(used: u64, limit: u64, width: usize) -> usize {
 
 /// Red helper (for the vulnerability count in the audit advisory).
 pub fn red(text: &str) -> TerminalFragment {
-    TerminalFragment(lpm_common::sanitize_terminal_inline(text).red())
+    TerminalFragment(mask_then_sanitize_inline(text).red())
 }
 
 /// Pluralize "package": returns `"package"` for `count == 1`, else
@@ -1471,5 +1494,29 @@ mod tests {
 
         assert!(identity.starts_with("git:g-"));
         assert!(!identity.contains("example.test"));
+    }
+
+    #[test]
+    fn terminal_fields_mask_secrets_containing_tabs_before_sanitizing() {
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("TAB_SECRET", "alpha\tsecret_token_99"),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let rendered_field = super::field("got alpha\tsecret_token_99 here");
+        assert!(
+            rendered_field.contains("[hidden:TAB_SECRET]"),
+            "field must mask before sanitize_terminal_inline replaces tabs: {rendered_field:?}"
+        );
+        assert!(!rendered_field.contains("secret_token_99"));
+
+        let rendered_line = terminal_line!("  {0}", "detail alpha\tsecret_token_99");
+        assert!(rendered_line.contains("[hidden:TAB_SECRET]"));
+        assert!(!rendered_line.contains("secret_token_99"));
+
+        let rendered_link =
+            super::format_hyperlink("https://example.test/?k=alpha\tsecret_token_99", true);
+        assert!(rendered_link.contains("[hidden:TAB_SECRET]"));
+        assert!(!rendered_link.contains("secret_token_99"));
     }
 }

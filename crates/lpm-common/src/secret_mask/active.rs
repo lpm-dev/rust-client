@@ -28,18 +28,30 @@ impl ActiveRegistry {
         }
     }
 
+    fn same_pattern_set(a: &Arc<PatternSet>, b: &Arc<PatternSet>) -> bool {
+        Arc::ptr_eq(a, b) || a.content_fingerprint() == b.content_fingerprint()
+    }
+
     fn rebuild_snapshot(&mut self) {
         let mut sets: Vec<Arc<PatternSet>> = Vec::with_capacity(
             self.entries.len() + self.sessions.iter().map(|(_, s)| s.len()).sum::<usize>(),
         );
         for (_, set) in &self.entries {
-            if !set.is_empty() && !sets.iter().any(|existing| Arc::ptr_eq(existing, set)) {
+            if !set.is_empty()
+                && !sets
+                    .iter()
+                    .any(|existing| Self::same_pattern_set(existing, set))
+            {
                 sets.push(Arc::clone(set));
             }
         }
         for (_, session_sets) in &self.sessions {
             for set in session_sets {
-                if !set.is_empty() && !sets.iter().any(|existing| Arc::ptr_eq(existing, set)) {
+                if !set.is_empty()
+                    && !sets
+                        .iter()
+                        .any(|existing| Self::same_pattern_set(existing, set))
+                {
                     sets.push(Arc::clone(set));
                 }
             }
@@ -175,7 +187,7 @@ pub fn activate_for_session(patterns: Arc<PatternSet>) -> ActiveMaskGuard {
     if let Some((_, session_sets)) = reg.sessions.last_mut() {
         if !session_sets
             .iter()
-            .any(|existing| Arc::ptr_eq(existing, &patterns))
+            .any(|existing| ActiveRegistry::same_pattern_set(existing, &patterns))
         {
             session_sets.push(patterns);
             reg.rebuild_snapshot();
@@ -335,7 +347,10 @@ pub fn collect_effective_pattern_sets(extra: Option<&Arc<PatternSet>>) -> Vec<Ar
     }
     if let Some(active) = active {
         for set in active.iter() {
-            if !sets.iter().any(|existing| Arc::ptr_eq(existing, set)) {
+            if !sets
+                .iter()
+                .any(|existing| ActiveRegistry::same_pattern_set(existing, set))
+            {
                 sets.push(Arc::clone(set));
             }
         }
@@ -361,7 +376,7 @@ pub fn mask_bytes_with_active<'a>(
     if has_active_patterns() {
         let active = active_pattern_snapshot();
         for set in active.iter() {
-            if extra.is_some_and(|e| Arc::ptr_eq(e, set)) {
+            if extra.is_some_and(|e| ActiveRegistry::same_pattern_set(e, set)) {
                 continue;
             }
             if let Cow::Owned(masked) = mask_bytes_cow(set, current.as_ref()) {
@@ -387,7 +402,7 @@ pub fn mask_str_with_active<'a>(extra: Option<&Arc<PatternSet>>, input: &'a str)
     if has_active_patterns() {
         let active = active_pattern_snapshot();
         for set in active.iter() {
-            if extra.is_some_and(|e| Arc::ptr_eq(e, set)) {
+            if extra.is_some_and(|e| ActiveRegistry::same_pattern_set(e, set)) {
                 continue;
             }
             if let Cow::Owned(masked) = mask_str(set, current.as_ref()) {
@@ -429,23 +444,74 @@ fn mask_json_value_inner(
     value: &mut serde_json::Value,
     mask_keys: bool,
 ) {
-    let sets = collect_effective_pattern_sets(extra);
+    let extra = extra.filter(|p| !p.is_empty());
+    let has_active = has_active_patterns();
+    if extra.is_none() && !has_active {
+        return;
+    }
+    let active_snapshot;
+    let combined_sets;
+    let sets: &[Arc<PatternSet>] = if extra.is_none() {
+        active_snapshot = active_pattern_snapshot();
+        &active_snapshot
+    } else {
+        combined_sets = collect_effective_pattern_sets(extra);
+        &combined_sets
+    };
     if sets.is_empty() {
         return;
+    }
+
+    struct StackStr<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+    impl<const N: usize> StackStr<N> {
+        fn new() -> Self {
+            Self {
+                buf: [0u8; N],
+                len: 0,
+            }
+        }
+        fn as_str(&self) -> &str {
+            std::str::from_utf8(&self.buf[..self.len]).expect("JSON number formatting is ASCII")
+        }
+    }
+    impl<const N: usize> std::fmt::Write for StackStr<N> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() > N {
+                return Err(std::fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        }
     }
 
     let mut stack: Vec<&mut serde_json::Value> = vec![value];
     while let Some(node) = stack.pop() {
         match node {
             serde_json::Value::String(text) => {
-                if let Cow::Owned(masked) = apply_pattern_sets_str(&sets, text) {
+                if let Cow::Owned(masked) = apply_pattern_sets_str(sets, text) {
                     *text = masked;
                 }
             }
             serde_json::Value::Number(num) => {
-                let rendered = num.to_string();
-                if let Cow::Owned(masked) = apply_pattern_sets_str(&sets, &rendered) {
-                    *node = serde_json::Value::String(masked);
+                use std::fmt::Write as _;
+                let mut buf = StackStr::<64>::new();
+                if write!(buf, "{num}").is_ok() {
+                    let rendered = buf.as_str();
+                    if rendered.len() >= super::MIN_PATTERN_BYTES
+                        && let Cow::Owned(masked) = apply_pattern_sets_str(sets, rendered)
+                    {
+                        *node = serde_json::Value::String(masked);
+                    }
+                } else {
+                    let rendered = num.to_string();
+                    if let Cow::Owned(masked) = apply_pattern_sets_str(sets, &rendered) {
+                        *node = serde_json::Value::String(masked);
+                    }
                 }
             }
             serde_json::Value::Array(items) => {
@@ -455,7 +521,7 @@ fn mask_json_value_inner(
                 if mask_keys {
                     let mut changed_keys: Vec<(String, String)> = Vec::new();
                     for key in map.keys() {
-                        if let Cow::Owned(masked) = apply_pattern_sets_str(&sets, key) {
+                        if let Cow::Owned(masked) = apply_pattern_sets_str(sets, key) {
                             changed_keys.push((key.clone(), masked));
                         }
                     }
@@ -632,6 +698,22 @@ mod tests {
             mask_active_str(&format!("err={secret}")),
             format!("err={secret}")
         );
+    }
+
+    #[test]
+    fn active_mask_session_deduplicates_distinct_pattern_sets_with_identical_content() {
+        let secret = "dedup-identical-secret-778899";
+        let session = ActiveMaskSession::enter();
+        for _ in 0..10 {
+            let rebuilt = PatternSet::build(&[SecretInput::value("DEDUP_SECRET", secret)]);
+            let _ = activate_for_session(rebuilt);
+        }
+        assert_eq!(
+            active_pattern_snapshot().len(),
+            1,
+            "identical pattern sets rebuilt across calls must deduplicate to 1 entry"
+        );
+        drop(session);
     }
 
     #[test]

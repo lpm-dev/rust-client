@@ -371,12 +371,13 @@ fn install_masking_panic_hook() {
 fn main() -> Result<()> {
     configure_process_allocator();
     install_masking_panic_hook();
-    let _mask_session = lpm_common::secret_mask::ActiveMaskSession::enter();
 
     // dhat profiler must be the first live value because it instruments the
     // allocator for the whole process and flushes when dropped.
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
+
+    let _mask_session = lpm_common::secret_mask::ActiveMaskSession::enter();
 
     cli::run()
 }

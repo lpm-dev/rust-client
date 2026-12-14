@@ -30,6 +30,7 @@ pub struct EnvAccessScope {
     failure: Arc<Mutex<Option<String>>>,
     vault_reads: Arc<Mutex<HashMap<VaultReadKey, VaultValues>>>,
     classifications: Arc<Mutex<HashMap<ClassificationCacheKey, CachedClassification>>>,
+    classification_build_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -288,7 +289,7 @@ pub(crate) fn cached_classification(
         forced_secret_keys,
         with_patterns,
     };
-    {
+    let lookup = || -> Option<crate::dotenv::ProtectedEnvClassification> {
         let cache = scope
             .classifications
             .lock()
@@ -296,10 +297,8 @@ pub(crate) fn cached_classification(
         if let Some(entry) = cache.get(&exact_key)
             && Arc::ptr_eq(&entry.vault, vault)
         {
-            return entry.classification.clone();
+            return Some(entry.classification.clone());
         }
-        // A caller that doesn't need `pattern_set` can reuse a cached full
-        // classification for the same snapshot without re-running taint.
         if !with_patterns {
             let full_key = ClassificationCacheKey {
                 with_patterns: true,
@@ -308,12 +307,25 @@ pub(crate) fn cached_classification(
             if let Some(entry) = cache.get(&full_key)
                 && Arc::ptr_eq(&entry.vault, vault)
             {
-                return crate::dotenv::ProtectedEnvClassification {
+                return Some(crate::dotenv::ProtectedEnvClassification {
                     hidden_keys: entry.classification.hidden_keys.clone(),
                     pattern_set: None,
-                };
+                });
             }
         }
+        None
+    };
+    if let Some(hit) = lookup() {
+        return hit;
+    }
+    // Serialize cold builds within the scope so parallel tasks sharing one
+    // vault snapshot don't compile identical automata concurrently.
+    let _build_guard = scope
+        .classification_build_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(hit) = lookup() {
+        return hit;
     }
     let classification = compute();
     scope

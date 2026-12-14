@@ -272,45 +272,39 @@ pub(super) fn read_for_run(
             Some(bytes)
         }
     };
-    // Keep unprotected runs at zero added Keychain reads: `protection` and
-    // `brokered` are only consulted when the marker declares `protected`.
-    let (protection_record, has_brokered_credentials) =
-        if crate::companion::protection::is_protected_marker(gate.marker()) {
-            let prot_account = record_account(
-                crate::companion::protection::PROTECTION_KIND,
-                vault_id,
-                None,
-            );
-            let prot = match storage.read_with_access(&prot_account)? {
-                None => None,
-                Some((bytes, access)) => {
-                    let bytes = zeroize::Zeroizing::new(bytes);
-                    match access {
-                        ClaimedAccess::Contradictory => {
-                            return Err(damaged(Damage::Access(
-                                CONTRADICTORY_PROTECTION.to_owned(),
-                            )));
-                        }
-                        ClaimedAccess::Automatic
-                            if values_access == ClaimedAccess::RequireApproval =>
-                        {
-                            match_values_approval(storage, vault_id, &prot_account)?;
-                        }
-                        ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
+    // Keep unprotected runs at zero added Keychain reads, and consult
+    // `brokered` only via the marker feature (fail-closed, zero extra reads on
+    // level 1-2 protected projects).
+    let protection_record = if crate::companion::protection::is_protected_marker(gate.marker()) {
+        let prot_account = record_account(
+            crate::companion::protection::PROTECTION_KIND,
+            vault_id,
+            None,
+        );
+        match storage.read_with_access(&prot_account)? {
+            None => None,
+            Some((bytes, access)) => {
+                let bytes = zeroize::Zeroizing::new(bytes);
+                match access {
+                    ClaimedAccess::Contradictory => {
+                        return Err(damaged(Damage::Access(CONTRADICTORY_PROTECTION.to_owned())));
                     }
-                    Some(bytes)
+                    ClaimedAccess::Automatic if values_access == ClaimedAccess::RequireApproval => {
+                        match_values_approval(storage, vault_id, &prot_account)?;
+                    }
+                    ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
                 }
-            };
-            let brokered_account =
-                record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
-            let brokered_present = match storage.claimed_access(&brokered_account) {
-                Ok(None) => false,
-                Ok(Some(_)) | Err(_) => true,
-            };
-            (prot, brokered_present)
-        } else {
-            (None, false)
-        };
+                Some(bytes)
+            }
+        }
+    } else {
+        None
+    };
+    let has_brokered_credentials = gate.marker().is_some_and(|marker| {
+        marker
+            .feature(crate::companion::protection::BROKERED_KIND)
+            .is_some()
+    });
     Ok(RunRead {
         values: Some(values),
         gate,

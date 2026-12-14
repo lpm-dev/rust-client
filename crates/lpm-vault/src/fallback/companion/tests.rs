@@ -1672,62 +1672,70 @@ fn file_store_review_reports_corrupted_protection_ciphertext_as_unrepairable_dam
 }
 
 #[test]
-fn file_has_brokered_record_detects_present_or_corrupt_brokered_companion_record() {
+fn marker_protection_probe_distinguishes_unprotected_protected_and_damaged_without_reading_values()
+{
     with_temp_vault_home(|home| {
         force_file_vault();
-        seed_values();
-        let marker_bytes = crate::companion::marker::Marker::empty(
+        let absent = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
+        })
+        .expect("probe absent");
+        assert_eq!(absent, crate::ProjectMarkerProtection::Unprotected);
+
+        let plain_marker = crate::companion::marker::Marker::empty(
             VAULT,
             crate::companion::marker::ProjectState::Active,
         )
         .encode()
-        .expect("encode marker");
+        .expect("encode plain marker");
         with_vault_transaction(|directory| {
             commit_unchecked(
                 directory,
                 VAULT,
-                vec![write(marker_account(), marker_bytes)],
+                vec![write(marker_account(), plain_marker)],
             )
         })
-        .expect("seed marker");
-
-        // Absent brokered record -> false.
-        let absent = with_vault_transaction(|directory| {
-            let mut companion = FileCompanion::open(directory)?;
-            Ok(file_has_brokered_record(&mut companion, VAULT))
+        .expect("seed plain marker");
+        let plain = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
         })
-        .expect("check absent");
-        assert!(!absent);
+        .expect("probe plain");
+        assert_eq!(plain, crate::ProjectMarkerProtection::Unprotected);
 
-        // Present brokered record -> true.
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let protected_bytes = protected_marker.encode().expect("encode protected marker");
         with_vault_transaction(|directory| {
             commit_unchecked(
                 directory,
                 VAULT,
-                vec![write(record("brokered", None), b"{}".to_vec())],
+                vec![write(marker_account(), protected_bytes)],
             )
         })
-        .expect("seed brokered");
-        let present = with_vault_transaction(|directory| {
-            let mut companion = FileCompanion::open(directory)?;
-            Ok(file_has_brokered_record(&mut companion, VAULT))
+        .expect("seed protected marker");
+        let protected = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
         })
-        .expect("check present");
-        assert!(present);
+        .expect("probe protected");
+        assert_eq!(protected, crate::ProjectMarkerProtection::Protected);
 
-        // Corrupt brokered ciphertext -> fail-closed true.
-        let brokered_file = vaults_path(home)
+        let marker_file = vaults_path(home)
             .join(companion_folder_name(VAULT))
-            .join(entry_name(&record("brokered", None)));
-        let mut sealed = std::fs::read(&brokered_file).expect("read brokered");
-        let last = sealed.len() - 1;
-        sealed[last] ^= 0xff;
-        std::fs::write(&brokered_file, sealed).expect("corrupt brokered");
-        let corrupt = with_vault_transaction(|directory| {
-            let mut companion = FileCompanion::open(directory)?;
-            Ok(file_has_brokered_record(&mut companion, VAULT))
+            .join(entry_name(&marker_account()));
+        std::fs::write(&marker_file, b"corrupt-marker-bytes").expect("corrupt marker");
+        let damaged = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
         })
-        .expect("check corrupt");
-        assert!(corrupt);
+        .expect("probe damaged");
+        assert!(matches!(
+            damaged,
+            crate::ProjectMarkerProtection::Damaged(_)
+        ));
     });
 }

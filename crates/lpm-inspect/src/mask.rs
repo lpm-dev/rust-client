@@ -43,6 +43,135 @@ pub const MAX_CONCURRENT_COMPRESSED_DECODES: usize = 4;
 pub const UNINSPECTABLE_COMPRESSED_BODY_PLACEHOLDER: &[u8] =
     b"[hidden: compressed body could not be inspected]";
 
+/// Fail-closed replacement stored when a protected project's masking patterns
+/// could not be loaded or masking failed unexpectedly.
+pub const FAIL_CLOSED_CAPTURE_PLACEHOLDER: &str = "[hidden: masking unavailable]";
+
+/// Constructs a fully redacted [`CapturedWebhook`] without cloning any original
+/// headers or body bytes (strips `content-encoding` and redacts path, summary,
+/// headers, signature diagnostic, and bodies).
+pub fn redact_webhook_fail_closed(webhook: &CapturedWebhook) -> CapturedWebhook {
+    let redacted_body = |present: bool| {
+        if present {
+            FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes().to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let redact_headers = |headers: &HashMap<String, String>| {
+        let mut out = HashMap::with_capacity(headers.len());
+        for key in headers.keys() {
+            if key.eq_ignore_ascii_case("content-encoding") {
+                continue;
+            }
+            out.insert(key.clone(), FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned());
+        }
+        out
+    };
+    CapturedWebhook {
+        id: webhook.id.clone(),
+        timestamp: webhook.timestamp.clone(),
+        method: webhook.method.clone(),
+        path: FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned(),
+        request_headers: redact_headers(&webhook.request_headers),
+        request_body: redacted_body(!webhook.request_body.is_empty()),
+        response_status: webhook.response_status,
+        response_headers: redact_headers(&webhook.response_headers),
+        response_body: redacted_body(!webhook.response_body.is_empty()),
+        duration_ms: webhook.duration_ms,
+        provider: webhook.provider,
+        summary: FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned(),
+        signature_diagnostic: webhook
+            .signature_diagnostic
+            .as_ref()
+            .map(|_| FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()),
+        auto_acked: webhook.auto_acked,
+        response_body_incomplete: webhook.response_body_incomplete,
+    }
+}
+
+/// Redacts all sensitive fields of a [`WsEvent`] when masking fails closed.
+pub fn redact_ws_event_fail_closed(event: WsEvent) -> WsEvent {
+    match event {
+        WsEvent::Connected {
+            connection_id,
+            headers,
+            timestamp,
+            ..
+        } => WsEvent::Connected {
+            connection_id,
+            url: FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned(),
+            headers: headers
+                .into_keys()
+                .map(|k| (k, FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()))
+                .collect(),
+            timestamp,
+        },
+        WsEvent::Frame {
+            connection_id,
+            direction,
+            size,
+            truncated,
+            timestamp,
+            ..
+        } => WsEvent::Frame {
+            connection_id,
+            direction,
+            data: FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned(),
+            is_binary: false,
+            size,
+            truncated,
+            timestamp,
+        },
+        WsEvent::Closed {
+            connection_id,
+            reason,
+            timestamp,
+        } => WsEvent::Closed {
+            connection_id,
+            reason: reason.map(|_| FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()),
+            timestamp,
+        },
+    }
+}
+
+/// Masks a live replay response body under the same bounded decompression and
+/// fail-closed policy used for captured traffic.
+pub fn mask_replay_response_body(
+    body: &[u8],
+    content_encoding: Option<&str>,
+    extra: Option<&Arc<PatternSet>>,
+    fail_closed: bool,
+) -> Vec<u8> {
+    if fail_closed {
+        return if body.is_empty() {
+            Vec::new()
+        } else {
+            FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes().to_vec()
+        };
+    }
+    if body.is_empty() || !patterns_active(extra) {
+        return body.to_vec();
+    }
+    let sets = collect_effective_pattern_sets(extra);
+    if sets.is_empty() {
+        return body.to_vec();
+    }
+    let encodings = content_encoding
+        .map(parse_content_encodings)
+        .unwrap_or_default();
+    if encodings.is_empty() {
+        return apply_pattern_sets_bytes(&sets, body).into_owned();
+    }
+    match decompress_bounded(body, &encodings, MAX_DECOMPRESSED_CAPTURE_BYTES) {
+        Ok(decompressed) => match apply_pattern_sets_bytes(&sets, &decompressed) {
+            Cow::Owned(masked) => masked,
+            Cow::Borrowed(_) => decompressed,
+        },
+        Err(_) => UNINSPECTABLE_COMPRESSED_BODY_PLACEHOLDER.to_vec(),
+    }
+}
+
 const DECODE_CHUNK_BYTES: usize = 16 * 1024;
 
 static IN_FLIGHT_COMPRESSED_DECODES: AtomicUsize = AtomicUsize::new(0);
@@ -350,7 +479,10 @@ fn mask_http_body_lazy(
             let plain_changed = matches!(masked_plain, Cow::Owned(_));
             let raw_changed = !plain_changed && sets.iter().any(|s| matches_any(s, body));
             if plain_changed || raw_changed {
-                let bytes = masked_plain.into_owned();
+                let bytes = match masked_plain {
+                    Cow::Owned(masked) => masked,
+                    Cow::Borrowed(_) => decompressed,
+                };
                 let headers = out_headers.get_or_insert_with(|| original_headers.clone());
                 remove_header_ignore_case(headers, "content-encoding");
                 update_content_length_if_present(headers, bytes.len());
@@ -744,5 +876,59 @@ mod tests {
         let decoded =
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data).unwrap();
         assert_eq!(decoded, b"[hidden:WS_SECRET]");
+    }
+
+    #[test]
+    fn replay_response_masking_decompresses_deflate_and_respects_fail_closed() {
+        use std::io::Write as _;
+
+        let secret = "replay-deflate-secret-5566";
+        let patterns = PatternSet::build(&[SecretInput::value("REPLAY_SECRET", secret)]);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(format!("payload={secret}").as_bytes())
+            .unwrap();
+        let deflated = enc.finish().unwrap();
+
+        let masked = mask_replay_response_body(&deflated, Some("deflate"), Some(&patterns), false);
+        assert_eq!(masked, b"payload=[hidden:REPLAY_SECRET]");
+
+        let redacted = mask_replay_response_body(&deflated, Some("deflate"), None, true);
+        assert_eq!(redacted, FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn inspector_read_side_masks_preexisting_captures_and_fails_closed() {
+        let secret = "preexisting-db-secret-7788";
+        let patterns = PatternSet::build(&[SecretInput::value("DB_KEY", secret)]);
+        let state = crate::state::InspectorState::new(3000);
+        let mut webhook = sample_webhook(
+            HashMap::from([("x-secret".into(), secret.into())]),
+            format!("body={secret}").into_bytes(),
+        );
+        webhook.id = "req-read-mask".into();
+        webhook.path = format!("/hook?token={secret}");
+        state.push(webhook).await;
+
+        // Attach patterns AFTER the capture was stored (simulating pre-existing
+        // captures opened by an observer on a protected project).
+        state.set_mask_patterns(Some(patterns));
+        let loaded = state.get_by_id("req-read-mask").await.expect("stored");
+        assert!(!loaded.path.contains(secret));
+        assert!(loaded.path.contains("[hidden:DB_KEY]"));
+        assert_eq!(loaded.response_headers["x-secret"], "[hidden:DB_KEY]");
+        assert_eq!(loaded.response_body, b"body=[hidden:DB_KEY]");
+
+        let all = state.get_all().await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].response_body, b"body=[hidden:DB_KEY]");
+
+        // Fail-closed redacts everything without returning raw secrets.
+        state.set_fail_closed_masking();
+        let redacted = state.get_by_id("req-read-mask").await.expect("stored");
+        assert_eq!(redacted.path, FAIL_CLOSED_CAPTURE_PLACEHOLDER);
+        assert_eq!(
+            redacted.response_body,
+            FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes()
+        );
     }
 }

@@ -506,10 +506,28 @@ pub(crate) async fn run_start(
     let store = CaptureStore::of(&inspector_db);
     let inspector_state =
         lpm_inspect::state::InspectorState::with_db_for_target(local_target.clone(), inspector_db);
-    if let Some(patterns) = lpm_runner::script::load_project_mask_patterns(project_dir, None, None)
+    let project_dir_for_mask = project_dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        lpm_runner::script::load_project_mask_patterns(&project_dir_for_mask, None, None, true)
+    })
+    .await
     {
-        inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
-        let _ = lpm_common::secret_mask::activate_for_session(patterns);
+        Ok(lpm_runner::script::ProjectMaskingState::Unprotected)
+        | Ok(lpm_runner::script::ProjectMaskingState::Protected(None)) => {}
+        Ok(lpm_runner::script::ProjectMaskingState::Protected(Some(patterns))) => {
+            inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
+            let _ = lpm_common::secret_mask::activate_for_session(patterns);
+        }
+        Ok(lpm_runner::script::ProjectMaskingState::FailClosed(reason)) => {
+            tracing::warn!(
+                "could not load secret-masking patterns for tunnel inspector ({reason}); failing closed"
+            );
+            inspector_state.set_fail_closed_masking();
+        }
+        Err(error) => {
+            tracing::warn!("secret-masking pattern loader task failed ({error}); failing closed");
+            inspector_state.set_fail_closed_masking();
+        }
     }
     warn_capture_persistence(project_dir, store, show_capture_warning).await;
     let inspector_handle = if no_inspect {
@@ -1818,7 +1836,13 @@ async fn run_domains(client: &RegistryClient, json_output: bool) -> Result<(), L
 /// against any other local service); `Some(n)` binds that exact port and
 /// fails loudly on `AddrInUse`.
 async fn run_inspect_ui(project_dir: &Path, inspect_port: Option<u16>) -> Result<(), LpmError> {
-    let state = project_inspector_state(project_dir, true)?;
+    let project_dir_owned = project_dir.to_path_buf();
+    let state =
+        tokio::task::spawn_blocking(move || project_inspector_state(&project_dir_owned, true))
+            .await
+            .map_err(|error| {
+                LpmError::Tunnel(format!("failed to initialize inspector: {error}"))
+            })??;
     let handle = lpm_inspect::start(state, inspect_port.unwrap_or(0)).await?;
     if let Err(error) = lpm_common::browser::open(&handle.url) {
         install_ui::warn_untrusted(&format!("failed to open inspector in browser: {error}"));
@@ -1853,9 +1877,18 @@ fn project_inspector_state(
     let sessions = lpm_runner::dev_session::discover_active_sessions()?;
     let local_target = observer_replay_target(&sessions);
     let state = lpm_inspect::state::InspectorState::with_db_observer_for_target(local_target, db);
-    if let Some(patterns) = lpm_runner::script::load_project_mask_patterns(project_dir, None, None)
-    {
-        state.set_mask_patterns(Some(patterns));
+    match lpm_runner::script::load_project_mask_patterns(project_dir, None, None, true) {
+        lpm_runner::script::ProjectMaskingState::Unprotected
+        | lpm_runner::script::ProjectMaskingState::Protected(None) => {}
+        lpm_runner::script::ProjectMaskingState::Protected(Some(patterns)) => {
+            state.set_mask_patterns(Some(patterns));
+        }
+        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+            tracing::warn!(
+                "could not load secret-masking patterns for inspector observer ({reason}); failing closed"
+            );
+            state.set_fail_closed_masking();
+        }
     }
     Ok(state)
 }

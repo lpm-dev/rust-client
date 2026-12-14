@@ -403,3 +403,66 @@ fn local_bin_test_runner_respects_tasks_test_vault_env() {
         "undeclared Vault key leaked into local bin test runner: stdout={stdout} stderr={stderr}"
     );
 }
+
+#[test]
+fn vault_env_strips_inherited_parent_copy_of_omitted_vault_key() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "vault-env-inherited-strip",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.js"
+  }
+}"#,
+    );
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/out.json', JSON.stringify({
+  pub: process.env.PUBLIC_URL || null,
+  sec: process.env.OMITTED_VAULT_SECRET || null,
+}));
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-inherited-strip-test",
+  "tasks": {
+    "build": {
+      "vaultEnv": ["PUBLIC_URL"],
+      "outputs": ["dist/**"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "PUBLIC_URL=https://pub.example",
+            "OMITTED_VAULT_SECRET=vault-secret-value-1122",
+        ])
+        .assert()
+        .success();
+
+    // Parent process carries an inherited copy of the omitted Vault key;
+    // `vaultEnv` must strip it so the child never observes it.
+    lpm(&project)
+        .env("OMITTED_VAULT_SECRET", "inherited-parent-secret-3344")
+        .args(["run", "build"])
+        .assert()
+        .success();
+
+    let out: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.json")).unwrap())
+            .unwrap();
+    assert_eq!(out["pub"], "https://pub.example");
+    assert_eq!(
+        out["sec"],
+        serde_json::Value::Null,
+        "vaultEnv must strip inherited parent copies of omitted Vault keys"
+    );
+}

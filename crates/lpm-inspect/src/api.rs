@@ -22,7 +22,7 @@ pub async fn list_requests(
         let total = db.count().await.map_err(database_error)?;
         let items = requests
             .into_iter()
-            .map(RequestSummary::from_stored)
+            .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
             .collect();
         return Ok(Json(ListRequestsResponse { total, items }));
     }
@@ -170,11 +170,12 @@ pub async fn replay_request(
     let target = state.local_target();
 
     let extra = state.current_mask_patterns();
-    let result = crate::replay::replay_with_options_and_patterns(
+    let result = crate::replay::replay_with_options_and_policy(
         &webhook,
         &options,
         &target,
         extra.as_ref(),
+        state.is_fail_closed_masking(),
     )
     .await
     .map_err(|e| {
@@ -471,7 +472,7 @@ pub async fn search(
 
     let items: Vec<RequestSummary> = results
         .into_iter()
-        .map(RequestSummary::from_stored)
+        .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
         .collect();
     let total = items.len();
 
@@ -557,7 +558,7 @@ pub async fn list_session_requests(
     let total = requests.len();
     let items: Vec<RequestSummary> = requests
         .into_iter()
-        .map(RequestSummary::from_stored)
+        .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
         .collect();
 
     Ok(Json(ListRequestsResponse { total, items }))
@@ -643,7 +644,7 @@ pub async fn list_db_requests(
     let total = db.count().await.map_err(database_error)?;
     let items: Vec<RequestSummary> = results
         .into_iter()
-        .map(RequestSummary::from_stored)
+        .map(|r| state.mask_request_summary(RequestSummary::from_stored(r)))
         .collect();
 
     Ok(Json(ListRequestsResponse { total, items }))
