@@ -2126,9 +2126,9 @@ pub(crate) fn repair_companion_data(
 /// Finish `vault_id`'s interrupted step if it can be finished, then report
 /// why its access is damaged, if it is, and why the step can never be
 /// finished, if it can't. Access is damaged when the values' approval
-/// attributes contradict each other, or, beside values, the overrides
-/// record's do; a record left without values is never read, whatever it
-/// claims.
+/// attributes contradict each other, or, beside values, the overrides or
+/// protection record's do; a record left without values is never read,
+/// whatever it claims.
 fn open_for_repair(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
@@ -2142,20 +2142,23 @@ fn open_for_repair(
         Some(ClaimedAccess::Contradictory) => Some(companion_gate::CONTRADICTORY_VALUES),
         None => None,
         Some(_) => {
-            let overrides_contradictory =
-                storage.claimed_access(&crate::companion::account::record_account(
-                    crate::companion::overrides::OVERRIDES_KIND,
-                    vault_id,
-                    None,
-                ))? == Some(ClaimedAccess::Contradictory);
-            let protection_contradictory =
-                storage.claimed_access(&crate::companion::account::record_account(
-                    crate::companion::protection::PROTECTION_KIND,
-                    vault_id,
-                    None,
-                ))? == Some(ClaimedAccess::Contradictory);
-            (overrides_contradictory || protection_contradictory)
-                .then_some(companion_gate::CONTRADICTORY_RECORD)
+            if storage.claimed_access(&crate::companion::account::record_account(
+                crate::companion::overrides::OVERRIDES_KIND,
+                vault_id,
+                None,
+            ))? == Some(ClaimedAccess::Contradictory)
+            {
+                Some(companion_gate::CONTRADICTORY_RECORD)
+            } else if storage.claimed_access(&crate::companion::account::record_account(
+                crate::companion::protection::PROTECTION_KIND,
+                vault_id,
+                None,
+            ))? == Some(ClaimedAccess::Contradictory)
+            {
+                Some(companion_gate::CONTRADICTORY_PROTECTION)
+            } else {
+                None
+            }
         }
     };
     Ok((access, opened))

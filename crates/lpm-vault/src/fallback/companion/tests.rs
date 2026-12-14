@@ -1658,5 +1658,15 @@ fn file_store_review_reports_corrupted_protection_ciphertext_as_unrepairable_dam
         assert_eq!(reviewed.problems.len(), 1);
         assert!(reviewed.problems[0].repair.is_none());
         assert!(reviewed.repairs().is_empty());
+
+        // Without values, `read_protection_beside_values` skips reading the orphaned record.
+        let values_file = vaults_path(home).join(crate::fallback::vault_file_name(VAULT));
+        std::fs::remove_file(&values_file).expect("remove values file");
+        let beside = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            companion.read_protection_beside_values(VAULT)
+        })
+        .expect("read beside absent values");
+        assert!(beside.is_none());
     });
 }

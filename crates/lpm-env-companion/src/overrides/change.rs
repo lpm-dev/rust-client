@@ -1015,27 +1015,33 @@ impl Overrides {
                 // rule, and switches to ContiguousNFA for large batches.
                 let mut decoded_token_storage: Vec<Zeroizing<String>> = Vec::new();
                 let mut decode_buf = Zeroizing::new(Vec::new());
-                for token in tokens {
-                    let raw = token.as_str();
-                    if raw.is_empty() || !raw.as_bytes().contains(&b'%') {
-                        continue;
-                    }
-                    percent_decode_lossy_into(raw.as_bytes(), &mut decode_buf);
-                    if let Ok(decoded_str) = std::str::from_utf8(&decode_buf)
-                        && decoded_str.len() >= MIN_PURGE_TOKEN_BYTES
-                        && decoded_str.len() <= max_stored_len
-                        && decoded_str != raw
-                    {
-                        decoded_token_storage.push(Zeroizing::new(decoded_str.to_owned()));
+                if max_stored_len >= MIN_PURGE_TOKEN_BYTES {
+                    for token in tokens {
+                        let raw = token.as_str();
+                        if raw.is_empty() || !raw.as_bytes().contains(&b'%') {
+                            continue;
+                        }
+                        percent_decode_lossy_into(raw.as_bytes(), &mut decode_buf);
+                        if let Ok(decoded_str) = std::str::from_utf8(&decode_buf)
+                            && decoded_str.len() >= MIN_PURGE_TOKEN_BYTES
+                            && decoded_str.len() <= max_stored_len
+                            && decoded_str != raw
+                        {
+                            decoded_token_storage.push(Zeroizing::new(decoded_str.to_owned()));
+                        }
                     }
                 }
-                let token_matcher = PurgeTokenMatcher::new(
-                    tokens
-                        .iter()
-                        .map(|token| token.as_str())
-                        .filter(|token| token.len() <= max_stored_len)
-                        .chain(decoded_token_storage.iter().map(|token| token.as_str())),
-                );
+                let token_matcher = if max_stored_len >= MIN_PURGE_TOKEN_BYTES {
+                    PurgeTokenMatcher::new(
+                        tokens
+                            .iter()
+                            .map(|token| token.as_str())
+                            .filter(|token| token.len() <= max_stored_len)
+                            .chain(decoded_token_storage.iter().map(|token| token.as_str())),
+                    )
+                } else {
+                    None
+                };
                 if keys.is_empty() && value_set.is_empty() && token_matcher.is_none() {
                     return Ok(Effect::Purged {
                         removed: Vec::new(),
@@ -1259,9 +1265,9 @@ fn value_matches_any_token(
 }
 
 fn percent_decode_lossy_into(bytes: &[u8], out: &mut Zeroizing<Vec<u8>>) {
-    // Wipe only the previously active prefix before resetting length (avoiding
-    // repeated full-capacity memsets across overrides; `Zeroizing<Vec<u8>>`
-    // wipes the full capacity on drop and before growth reallocation).
+    // Wipe the previously active prefix before resetting `len` to 0 so every
+    // byte ever written is already zero before `reserve()` can reallocate (and
+    // `Zeroizing<Vec<u8>>` wipes the full capacity on drop).
     out.as_mut_slice().zeroize();
     out.clear();
     if out.capacity() < bytes.len() {

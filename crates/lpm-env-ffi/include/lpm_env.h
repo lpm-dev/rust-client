@@ -272,8 +272,8 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * not, protection?: {bytes: bytes | null} when the protection record was read,
  * found or not, accessDamage?: why access was found damaged, unfinished?: why a resume
  * found the interrupted step can never be finished, hasValues?: whether the
- * values item exists, which a caller that doesn't read overrides may leave out,
- * as unknown}. Output {marker: "absent" |
+ * values item exists, which a caller that reads neither overrides nor
+ * protection may leave out, as unknown}. Output {marker: "absent" |
  * "invalid" | "valid", state, restorePhase, needsResume, level: "ignore" |
  * "readOnly" | "refuse" (null unless valid), unsupported: {feature, version,
  * level} | null, features: [{name, version, ifUnsupported, kinds, state,

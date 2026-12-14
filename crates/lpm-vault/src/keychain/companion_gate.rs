@@ -60,6 +60,7 @@ impl<S: ProjectStorage> CompanionBackend for KeychainCompanion<'_, S> {
                 vault_id,
                 crate::companion::protection::PROTECTION_KIND,
                 "secret protection record",
+                CONTRADICTORY_PROTECTION,
                 protected,
             )?
             .map_or(Checked::Absent, Checked::Present),
@@ -173,6 +174,11 @@ pub(super) const APPROVAL_UNCONFIRMED: &str = "the macOS Keychain is unavailable
 /// attributes contradict each other.
 pub(super) const CONTRADICTORY_RECORD: &str =
     "the personal overrides' approval attributes contradict each other";
+
+/// Why the protection record damages a project's access, when its approval
+/// attributes contradict each other.
+pub(super) const CONTRADICTORY_PROTECTION: &str =
+    "the secret protection record's approval attributes contradict each other";
 
 pub(super) fn contradictory_record() -> String {
     damaged(Damage::Access(CONTRADICTORY_RECORD.to_owned()))
@@ -299,6 +305,7 @@ pub(super) fn read_overrides_record(
         vault_id,
         OVERRIDES_KIND,
         "personal overrides",
+        CONTRADICTORY_RECORD,
         protected_values,
     )
 }
@@ -308,6 +315,7 @@ fn read_record_following_values(
     vault_id: &str,
     kind: &str,
     label: &str,
+    contradictory: &'static str,
     protected_values: bool,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     let account = record_account(kind, vault_id, None);
@@ -315,7 +323,9 @@ fn read_record_following_values(
     if protected_values {
         match storage.claimed_access(&account)? {
             None => return Ok(None),
-            Some(ClaimedAccess::Contradictory) => return Err(contradictory_record()),
+            Some(ClaimedAccess::Contradictory) => {
+                return Err(damaged(Damage::Access(contradictory.to_owned())));
+            }
             Some(claim) => {
                 // A record just strengthened claims approval, so a read that
                 // finds it claiming none was weakened in between.
@@ -333,7 +343,9 @@ fn read_record_following_values(
         Some((bytes, access)) => {
             let bytes = zeroize::Zeroizing::new(bytes);
             match access {
-                ClaimedAccess::Contradictory => Err(contradictory_record()),
+                ClaimedAccess::Contradictory => {
+                    Err(damaged(Damage::Access(contradictory.to_owned())))
+                }
                 ClaimedAccess::Automatic if claimed == Some(ClaimedAccess::RequireApproval) => Err(
                     format!("the {label}'s approval changed while it was read; try again"),
                 ),

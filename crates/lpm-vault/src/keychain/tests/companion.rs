@@ -1410,3 +1410,83 @@ fn a_restore_that_can_never_finish_is_damage_only_a_discard_repairs() {
     crate::companion::forget(VAULT);
     assert!(run_read(&mut storage).is_ok(), "the project reads again");
 }
+
+#[test]
+fn protection_record_follows_values_for_absence_strengthening_and_contradictory_access() {
+    use crate::companion::CompanionBackend as _;
+
+    let prot_account = record_account("protection", VAULT, None);
+    let prot_bytes = crate::companion::protection::ProtectionRecord::empty(VAULT)
+        .encode()
+        .expect("encode protection");
+    let prot_text = String::from_utf8(prot_bytes.clone()).expect("utf8");
+    let mut protected_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+    protected_marker.features.insert(
+        crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+        crate::companion::protection::protected_feature_entry(),
+    );
+    let marker_text = String::from_utf8(protected_marker.encode().expect("encode")).expect("utf8");
+
+    // Without values, `read_protection_beside_values` returns None without reading.
+    let mut no_values = MemoryProjectStorage::default();
+    no_values
+        .values
+        .insert(prot_account.clone(), prot_text.clone());
+    assert!(
+        companion_gate::KeychainCompanion(&mut no_values)
+            .read_protection_beside_values(VAULT)
+            .expect("no values")
+            .is_none()
+    );
+
+    // Beside protected values, a weak `protection` record is strengthened before returning bytes.
+    let mut weak = storage_with_values();
+    weak.protected.insert(VAULT.to_owned());
+    weak.claims
+        .insert(VAULT.to_owned(), ClaimedAccess::RequireApproval);
+    weak.values.insert(prot_account.clone(), prot_text.clone());
+    let read = companion_gate::KeychainCompanion(&mut weak)
+        .read_protection_beside_values(VAULT)
+        .expect("strengthened read");
+    assert!(
+        matches!(read, Some(crate::companion::Checked::Present(ref b)) if b.as_slice() == prot_bytes.as_slice())
+    );
+    assert!(
+        weak.protected.contains(&prot_account),
+        "weak protection record must be strengthened to match values approval"
+    );
+
+    // Contradictory approval attributes on `protection` report protection-specific access damage
+    // in both `open_for_repair` and `read_protection_beside_values`, with zero CLI repairs.
+    let mut contradictory = storage_with_values();
+    contradictory
+        .values
+        .insert(marker_account(VAULT), marker_text);
+    contradictory.values.insert(prot_account.clone(), prot_text);
+    contradictory
+        .claims
+        .insert(prot_account, ClaimedAccess::Contradictory);
+
+    let (access, _) = open_for_repair(&mut contradictory, VAULT).expect("open for repair");
+    assert_eq!(access, Some(companion_gate::CONTRADICTORY_PROTECTION));
+
+    let review = review_companion_data_with_storage(&mut contradictory, VAULT).expect("review");
+    assert!(
+        review
+            .problems
+            .iter()
+            .any(|p| p.description.contains("secret protection record")),
+        "expected protection-specific contradictory message, got {:?}",
+        review.problems
+    );
+    assert!(review.repairs().is_empty());
+
+    let err = companion_gate::KeychainCompanion(&mut contradictory)
+        .read_protection_beside_values(VAULT)
+        .expect_err("contradictory protection must fail closed");
+    assert!(err.contains("secret protection record"), "{err}");
+    assert!(!err.contains("personal overrides"), "{err}");
+}

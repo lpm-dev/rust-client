@@ -1778,6 +1778,21 @@ mod tests {
             )
             .expect_err("restore touching protected must be refused");
             assert!(matches!(err, crate::invariants::Refusal::InvalidMarker(_)));
+
+            // Writing a record under an already-live forbidden restoring marker
+            // returns `InvalidLiveMarker` rather than claiming this transaction
+            // wrote the marker.
+            let rec_acct = protection_account("proj-1").name();
+            let live_err = check_transaction(
+                &[(rec_acct.as_str(), Some(b"{}"))],
+                |_| Ok(Some(bytes.clone())),
+                |_| Ok(Vec::new()),
+            )
+            .expect_err("live restore touching protected must return InvalidLiveMarker");
+            assert!(matches!(
+                live_err,
+                crate::invariants::Refusal::InvalidLiveMarker { ref vault_id, .. } if vault_id == "proj-1"
+            ));
         }
 
         // Allowed: restoring `overrides` while `protected` remains active and untouched.

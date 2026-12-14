@@ -1511,6 +1511,28 @@ fn purge_by_token_catches_url_query_encoded_variants_word_boundaries_and_refuses
             if feature == crate::protection::PROTECTION_FEATURE
     ));
 
+    // `max_stored_len` pruning skips tokens longer than every in-scope override
+    // while keeping a long percent-encoded token whose decoded form fits.
+    let short_val_record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"SHORT_DB":"k=p@ss","KEEP":"ok"},"unset":[]}}}"#;
+    let pruned = plan(
+        &gate,
+        Some(short_val_record),
+        vec![purge_with_tokens(
+            &[],
+            &[],
+            &[],
+            &["way_longer_than_any_stored_override_value", "%70%40%73%73"],
+        )],
+        None,
+    )
+    .expect("long encoded token with short decoded form still matches");
+    assert_eq!(
+        pruned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "SHORT_DB".to_owned())],
+        }]
+    );
+
     // 4..=8 char tokens respect word boundaries: "1234" removes DB_SHORT_PIN
     // (`:1234@`) without touching `PORT=12345`.
     let pin_planned = plan(
