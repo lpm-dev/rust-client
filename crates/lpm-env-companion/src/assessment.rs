@@ -165,6 +165,16 @@ pub fn assess(vault_id: &str, observed: Observed<'_>) -> Assessment {
     assess_gate(vault_id, gate_of(vault_id, observed.marker), observed)
 }
 
+/// Whether raw unparsed marker bytes appear to mention the `"protected"`
+/// feature key. Used as a fail-closed guard so an unparseable future marker
+/// (for example `schemaVersion: 2` or an unknown field) is never discarded by
+/// CLI repair even when no `protection` or `brokered` record is listed.
+#[inline]
+pub fn raw_marker_mentions_protected(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"protected\"";
+    bytes.windows(NEEDLE.len()).any(|window| window == NEEDLE)
+}
+
 /// [`assess`] under `gate`, the one `observed`'s marker gives, parsed once
 /// by a caller that needed it first; `observed.marker` isn't read again.
 pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) -> Assessment {
@@ -219,7 +229,9 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
             {
                 let Some(known) = known_feature(name).filter(|known| {
                     entry.state == FeatureState::Active
-                        && known.supported_versions.contains(&entry.version)
+                        && (known.supported_versions.contains(&entry.version)
+                            || (name == PROTECTED.name
+                                && entry.version == protection::PROTECTION_VERSION))
                 }) else {
                     continue;
                 };
@@ -275,9 +287,13 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
     if let Some(reason) = observed.access {
         found(Damage::Access(reason.to_owned()));
     }
-    let has_protected_marker = gate
-        .marker()
-        .is_some_and(|marker| marker.feature(PROTECTED.name).is_some());
+    let has_protected_marker = gate.marker().is_some_and(|marker| {
+        marker.feature(PROTECTED.name).is_some()
+            || marker
+                .restore
+                .as_ref()
+                .is_some_and(|restore| restore.features.contains_key(PROTECTED.name))
+    }) || observed.marker.is_some_and(raw_marker_mentions_protected);
     let has_protected_inventory = observed.inventory.is_some_and(|inventory| {
         inventory.iter().any(|account| {
             account.vault_id() == vault_id

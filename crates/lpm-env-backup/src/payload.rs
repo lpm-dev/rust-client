@@ -259,11 +259,46 @@ pub fn take_keys_for_version(
     debug_assert_eq!(records_len, total_records);
     let suffix_len = payload.end - cut_end;
     buffer.copy_within(cut_end..payload.end, write_pos);
-    buffer[cut_start..write_pos + suffix_len].rotate_left(records_len);
+    rotate_left_wiped(&mut buffer[cut_start..write_pos + suffix_len], records_len);
     let payload_end = payload.end - cut.len();
     let keys = payload_end..payload_end + records_len;
     buffer[keys.end..payload.end].zeroize();
     Ok((payload.start..payload_end, keys))
+}
+
+/// Rotates `slice` left by `mid` without leaving secret bytes in std's unwiped
+/// 256-byte `ptr_rotate_memmove` stack buffer. Uses a wiped 256-byte fast path
+/// when the trailing suffix is small (the common case where `keys` is last and
+/// the suffix is `}`), falling back to a wiped 3-reversal otherwise.
+fn rotate_left_wiped(slice: &mut [u8], mid: usize) {
+    let len = slice.len();
+    if mid == 0 || mid == len {
+        return;
+    }
+    let suffix_len = len - mid;
+    if suffix_len <= 256 {
+        let mut scratch = zeroize::Zeroizing::new([0u8; 256]);
+        scratch[..suffix_len].copy_from_slice(&slice[mid..]);
+        slice.copy_within(..mid, suffix_len);
+        slice[..suffix_len].copy_from_slice(&scratch[..suffix_len]);
+        return;
+    }
+    reverse_wiped(&mut slice[..mid]);
+    reverse_wiped(&mut slice[mid..]);
+    reverse_wiped(slice);
+}
+
+fn reverse_wiped(slice: &mut [u8]) {
+    let mut lo = 0;
+    let mut hi = slice.len();
+    let mut tmp = zeroize::Zeroizing::new(0u8);
+    while lo + 1 < hi {
+        hi -= 1;
+        *tmp = slice[lo];
+        slice[lo] = slice[hi];
+        slice[hi] = *tmp;
+        lo += 1;
+    }
 }
 
 /// The bytes to cut to remove the member at `member` from the object it's

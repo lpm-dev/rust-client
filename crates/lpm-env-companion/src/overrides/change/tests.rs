@@ -1398,18 +1398,18 @@ fn purge_with_tokens(
 }
 
 #[test]
-fn purge_by_token_catches_url_query_and_percent_encoded_variants_while_ignoring_empty_or_short() {
+fn purge_by_token_catches_url_query_encoded_variants_word_boundaries_and_refuses_short_tokens() {
     let gate = ProjectGate::Marked(overrides_marker());
-    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"DB_QUERY":"postgres://u:p@ssw0rd@h/db?sslmode=require","DB_ENCODED":"postgres://u:p%40ssw0rd@h/db","DB_BARE":"p@ssw0rd","EMPTY":"","SHORT_FLAG":"ok","KEEP":"unrelated"},"unset":[]}}}"#;
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"DB_QUERY":"postgres://u:p@ssw0rd@h/db?sslmode=require","DB_ENCODED":"postgres://u:p%40ssw0rd@h/db","DB_BARE":"p@ssw0rd","DB_SHORT_PIN":"postgres://u:1234@h/db","PORT":"12345","EMPTY":"","SHORT_FLAG":"ok","KEEP":"unrelated"},"unset":[]}}}"#;
 
-    // Empty string in `values` and `< 4`-byte token in `tokens` must NOT wipe unrelated overrides.
+    // Empty string in `values` or `tokens` is a safe no-op.
     let noop = plan(
         &gate,
         Some(record),
-        vec![purge_with_tokens(&[], &[], &[""], &["ok"])],
+        vec![purge_with_tokens(&[], &[], &[""], &[""])],
         None,
     )
-    .expect("short/empty purge is safe no-op");
+    .expect("empty purge is safe no-op");
     assert!(noop.mutations.is_empty());
     assert_eq!(
         noop.effects,
@@ -1418,11 +1418,47 @@ fn purge_by_token_catches_url_query_and_percent_encoded_variants_while_ignoring_
         }]
     );
 
-    // Token match catches raw URL with query string, percent-encoded URL, and bare password.
+    // Non-empty tokens shorter than 4 bytes (raw or decoded) are refused loudly without echoing.
+    for short in ["xz", "987", "%61%62"] {
+        let err = plan(
+            &gate,
+            Some(record),
+            vec![purge_with_tokens(&[], &[], &[], &[short])],
+            None,
+        )
+        .expect_err("short token must be refused");
+        assert_eq!(
+            err,
+            PlanError::Edit {
+                index: 0,
+                reason: EditError::TokenTooShort,
+            }
+        );
+        assert!(!err.to_string().contains(short));
+    }
+
+    // 4..=7 byte tokens respect word boundaries: "1234" removes DB_SHORT_PIN
+    // (`:1234@`) without touching `PORT=12345`.
+    let pin_planned = plan(
+        &gate,
+        Some(record),
+        vec![purge_with_tokens(&[], &[], &[], &["1234"])],
+        None,
+    )
+    .expect("4-byte token purge succeeds");
+    assert_eq!(
+        pin_planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "DB_SHORT_PIN".to_owned())],
+        }]
+    );
+
+    // Encoded token `p%40ssw0rd` also matches raw stored values `p@ssw0rd` and
+    // percent-encoded stored values `p%40ssw0rd`.
     let planned = plan(
         &gate,
         Some(record),
-        vec![purge_with_tokens(&[], &[], &[], &["p@ssw0rd"])],
+        vec![purge_with_tokens(&[], &[], &[], &["p%40ssw0rd"])],
         None,
     )
     .expect("token purge succeeds");
@@ -1438,9 +1474,52 @@ fn purge_by_token_catches_url_query_and_percent_encoded_variants_while_ignoring_
     );
     let written = written_record(&planned).expect("record rewritten");
     assert!(written.contains("\"EMPTY\":\"\""));
+    assert!(written.contains("\"PORT\":\"12345\""));
     assert!(written.contains("\"SHORT_FLAG\":\"ok\""));
     assert!(written.contains("\"KEEP\":\"unrelated\""));
     assert!(!written.contains("ssw0rd"));
+}
+
+#[test]
+fn purge_by_token_is_linear_on_repetitive_percent_decoded_values_and_handles_invalid_utf8_escapes()
+{
+    let gate = ProjectGate::Marked(overrides_marker());
+    let big_value = format!("%20{}", "a".repeat(64_000));
+    let invalid_utf8_then_secret = "%FF%FEsecret_token_99";
+    let record = serde_json::json!({
+        "schemaVersion": 2,
+        "vaultId": "proj",
+        "environments": {
+            "development": {
+                "set": {
+                    "BIG": big_value,
+                    "BINARY_PREFIX": invalid_utf8_then_secret,
+                },
+                "unset": []
+            }
+        }
+    })
+    .to_string();
+
+    let mut tokens: Vec<String> = (0..256)
+        .map(|i| format!("{}b{i}", "a".repeat(4_000)))
+        .collect();
+    tokens.push("secret_token_99".to_owned());
+    let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+
+    let planned = plan(
+        &gate,
+        Some(&record),
+        vec![purge_with_tokens(&[], &[], &[], &token_refs)],
+        None,
+    )
+    .expect("linear-time token purge succeeds");
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "BINARY_PREFIX".to_owned())],
+        }]
+    );
 }
 
 #[test]

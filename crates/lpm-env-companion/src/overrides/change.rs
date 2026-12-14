@@ -20,7 +20,7 @@ use std::fmt;
 
 use lpm_common::stored_env::{is_valid_environment_name, is_valid_variable_name};
 use serde::Serialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::{CompanionAccount, marker_account, record_account};
 use crate::budgets::{self, Admission, OverBudget};
@@ -31,9 +31,14 @@ use crate::marker::{MAX_RECORD_BYTES, Marker, ProjectState};
 use super::{EnvironmentEntry, Keep, OVERRIDES_KIND, VERSION, feature_entry};
 
 /// Minimum byte length for a secret token matched as a substring (raw or
-/// percent-decoded) by [`Edit::Purge`], avoiding accidental removal of
-/// unrelated overrides on short words or flags.
+/// percent-decoded) by [`Edit::Purge`]; shorter non-empty tokens are refused
+/// so callers cannot silently skip purging short values.
 pub const MIN_PURGE_TOKEN_BYTES: usize = 4;
+
+/// Minimum byte length for a purge token to match without word boundaries
+/// (matching the secret-masking boundary rule: 4–7 byte tokens require word
+/// boundaries, 8+ byte tokens match anywhere).
+pub const WORD_BOUNDARY_PURGE_TOKEN_BYTES: usize = 8;
 
 /// One change to a project's personal overrides.
 #[derive(Clone)]
@@ -322,6 +327,9 @@ pub enum EditError {
     },
     /// Environments changed together name one more than once.
     EnvironmentNamedTwice(String),
+    /// A non-empty purge token shorter than [`MIN_PURGE_TOKEN_BYTES`] (never
+    /// echoes the token).
+    TokenTooShort,
 }
 
 impl EditError {
@@ -333,6 +341,7 @@ impl EditError {
             Self::NulValue(_) => "nul_value",
             Self::SameEnvironment { .. } => "same_environment",
             Self::EnvironmentNamedTwice(_) => "environment_named_twice",
+            Self::TokenTooShort => "token_too_short",
         }
     }
 }
@@ -362,6 +371,10 @@ impl fmt::Display for EditError {
             Self::EnvironmentNamedTwice(environment) => write!(
                 formatter,
                 "environment {environment:?} is renamed or removed more than once in one change"
+            ),
+            Self::TokenTooShort => write!(
+                formatter,
+                "a purge token must be at least {MIN_PURGE_TOKEN_BYTES} bytes long"
             ),
         }
     }
@@ -694,6 +707,25 @@ pub fn check_purge_names(environments: &[String], keys: &[String]) -> Result<(),
     Ok(())
 }
 
+/// Refuse a non-empty purge token shorter than [`MIN_PURGE_TOKEN_BYTES`] (either
+/// raw or after URL percent-decoding). Empty tokens are ignored.
+pub fn check_purge_token(token: &str) -> Result<(), EditError> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    if token.len() < MIN_PURGE_TOKEN_BYTES {
+        return Err(EditError::TokenTooShort);
+    }
+    if token.as_bytes().contains(&b'%') {
+        let mut decoded = Zeroizing::new(Vec::new());
+        percent_decode_lossy_into(token.as_bytes(), &mut decoded);
+        if decoded.len() < MIN_PURGE_TOKEN_BYTES {
+            return Err(EditError::TokenTooShort);
+        }
+    }
+    Ok(())
+}
+
 /// Refuse what `edit` is refused for whatever overrides a project has: an
 /// invalid environment or name, a name LPM never passes to a process, a NUL
 /// in a value, or environments changed together that name one twice.
@@ -943,6 +975,9 @@ impl Overrides {
                 tokens,
             } => {
                 check_purge_names(environments, keys)?;
+                for token in tokens {
+                    check_purge_token(token.as_str())?;
+                }
                 if self.environments.is_empty() {
                     return Ok(Effect::Purged {
                         removed: Vec::new(),
@@ -953,12 +988,47 @@ impl Overrides {
                     .map(|value| value.as_str())
                     .filter(|value| !value.is_empty())
                     .collect();
-                let active_tokens: Vec<&str> = tokens
+
+                // Collect both raw and percent-decoded token variants so an
+                // encoded token also matches a raw stored value, deduplicated
+                // and split by word-boundary requirement (4..8 vs >=8 bytes).
+                let mut decoded_token_storage: Vec<Zeroizing<String>> = Vec::new();
+                let mut decode_buf = Zeroizing::new(Vec::new());
+                for token in tokens {
+                    let raw = token.as_str();
+                    if raw.is_empty() || !raw.as_bytes().contains(&b'%') {
+                        continue;
+                    }
+                    percent_decode_lossy_into(raw.as_bytes(), &mut decode_buf);
+                    if let Ok(decoded_str) = std::str::from_utf8(&decode_buf)
+                        && decoded_str.len() >= MIN_PURGE_TOKEN_BYTES
+                        && decoded_str != raw
+                    {
+                        decoded_token_storage.push(Zeroizing::new(decoded_str.to_owned()));
+                    }
+                }
+                let mut seen_tokens: std::collections::HashSet<&str> =
+                    std::collections::HashSet::with_capacity(
+                        tokens.len() + decoded_token_storage.len(),
+                    );
+                let mut short_tokens: Vec<&str> = Vec::new();
+                let mut long_tokens: Vec<&str> = Vec::new();
+                for token in tokens
                     .iter()
                     .map(|token| token.as_str())
-                    .filter(|token| token.len() >= MIN_PURGE_TOKEN_BYTES)
-                    .collect();
-                if keys.is_empty() && value_set.is_empty() && active_tokens.is_empty() {
+                    .chain(decoded_token_storage.iter().map(|token| token.as_str()))
+                {
+                    if token.len() < MIN_PURGE_TOKEN_BYTES || !seen_tokens.insert(token) {
+                        continue;
+                    }
+                    if token.len() < WORD_BOUNDARY_PURGE_TOKEN_BYTES {
+                        short_tokens.push(token);
+                    } else {
+                        long_tokens.push(token);
+                    }
+                }
+                let has_tokens = !short_tokens.is_empty() || !long_tokens.is_empty();
+                if keys.is_empty() && value_set.is_empty() && !has_tokens {
                     return Ok(Effect::Purged {
                         removed: Vec::new(),
                     });
@@ -994,8 +1064,13 @@ impl Overrides {
                         let matches_value = match &named.decision {
                             Decision::Set(stored) => {
                                 value_set.contains(stored.as_str())
-                                    || (!active_tokens.is_empty()
-                                        && value_matches_any_token(stored.as_str(), &active_tokens))
+                                    || (has_tokens
+                                        && value_matches_any_token(
+                                            stored.as_str(),
+                                            &short_tokens,
+                                            &long_tokens,
+                                            &mut decode_buf,
+                                        ))
                             }
                             Decision::Unset => false,
                         };
@@ -1161,24 +1236,72 @@ fn match_key(key: &str, case_insensitive: bool) -> String {
     }
 }
 
-/// Whether `stored` contains any secret token in `tokens`, checking the raw
-/// value first and falling back to a wiped percent-decoded copy when `stored`
-/// contains `%` (catching URL-encoded passwords and query-param variants).
-fn value_matches_any_token(stored: &str, tokens: &[&str]) -> bool {
-    if tokens.iter().any(|token| stored.contains(token)) {
+#[inline]
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn contains_with_word_boundary(haystack: &str, token: &str) -> bool {
+    let pat_first_word = token.chars().next().is_none_or(is_word_char);
+    let pat_last_word = token.chars().next_back().is_none_or(is_word_char);
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(token) {
+        let start = offset + rel;
+        let end = start + token.len();
+        let left_ok = !pat_first_word
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_word_char(ch));
+        let right_ok = !pat_last_word
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !is_word_char(ch));
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn str_matches_any_token(haystack: &str, short_tokens: &[&str], long_tokens: &[&str]) -> bool {
+    long_tokens.iter().any(|token| haystack.contains(token))
+        || short_tokens
+            .iter()
+            .any(|token| contains_with_word_boundary(haystack, token))
+}
+
+/// Whether `stored` contains any secret token, checking the raw value first and
+/// falling back to a wiped percent-decoded copy (reusing `decode_buf`) when
+/// `stored` contains `%`. Uses Two-Way `str::contains` over `utf8_chunks()` so
+/// matching stays linear in `|stored| + |token|`.
+fn value_matches_any_token(
+    stored: &str,
+    short_tokens: &[&str],
+    long_tokens: &[&str],
+    decode_buf: &mut Zeroizing<Vec<u8>>,
+) -> bool {
+    if str_matches_any_token(stored, short_tokens, long_tokens) {
         return true;
     }
     if !stored.as_bytes().contains(&b'%') {
         return false;
     }
-    let decoded = percent_decode_lossy_wiped(stored.as_bytes());
-    tokens
-        .iter()
-        .any(|token| decoded.windows(token.len()).any(|w| w == token.as_bytes()))
+    percent_decode_lossy_into(stored.as_bytes(), decode_buf);
+    decode_buf
+        .utf8_chunks()
+        .any(|chunk| str_matches_any_token(chunk.valid(), short_tokens, long_tokens))
 }
 
-fn percent_decode_lossy_wiped(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
+fn percent_decode_lossy_into(bytes: &[u8], out: &mut Zeroizing<Vec<u8>>) {
+    if out.capacity() < bytes.len() {
+        out.zeroize();
+        out.reserve(bytes.len());
+    } else {
+        out.clear();
+    }
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
@@ -1192,7 +1315,6 @@ fn percent_decode_lossy_wiped(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
         out.push(bytes[i]);
         i += 1;
     }
-    out
 }
 
 #[inline]

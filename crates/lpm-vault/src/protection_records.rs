@@ -115,11 +115,10 @@ pub fn get_or_create_cache_hmac_key() -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>,
 }
 
 fn get_or_create_cache_hmac_key_with(
-    mut read: impl FnMut() -> Result<Option<Vec<u8>>, String>,
+    mut read: impl FnMut() -> Result<Option<Zeroizing<Vec<u8>>>, String>,
     mut add_if_absent: impl FnMut(&[u8; CACHE_HMAC_LEN]) -> Result<bool, String>,
 ) -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>, String> {
     if let Some(bytes) = read()? {
-        let bytes = Zeroizing::new(bytes);
         return validate_cache_hmac_bytes(&bytes);
     }
     let mut candidate = Zeroizing::new([0u8; CACHE_HMAC_LEN]);
@@ -131,12 +130,13 @@ fn get_or_create_cache_hmac_key_with(
     // and return the winning key without overwriting it.
     let stored =
         read()?.ok_or_else(|| "cache HMAC key disappeared after concurrent creation".to_owned())?;
-    let stored = Zeroizing::new(stored);
     validate_cache_hmac_bytes(&stored)
 }
 
-/// Store an explicit 32-byte Mac-level cache HMAC key (for home move or tests).
-pub fn write_cache_hmac_key(key: &[u8; CACHE_HMAC_LEN]) -> Result<(), String> {
+/// Store an explicit 32-byte Mac-level cache HMAC key (test-only; in
+/// production the CLI only creates the key once via [`get_or_create_cache_hmac_key`]).
+#[cfg(test)]
+pub(crate) fn write_cache_hmac_key(key: &[u8; CACHE_HMAC_LEN]) -> Result<(), String> {
     crate::with_project_vault_transaction(|directory| {
         write_open_record_unlocked(
             directory,
@@ -149,8 +149,9 @@ pub fn write_cache_hmac_key(key: &[u8; CACHE_HMAC_LEN]) -> Result<(), String> {
     })
 }
 
-/// Delete the Mac-level cache HMAC key if present.
-pub fn delete_cache_hmac_key() -> Result<(), String> {
+/// Delete the Mac-level cache HMAC key if present (test-only).
+#[cfg(test)]
+pub(crate) fn delete_cache_hmac_key() -> Result<(), String> {
     crate::with_project_vault_transaction(|directory| {
         delete_open_record_unlocked(
             directory,
@@ -341,40 +342,23 @@ impl PairingAllowance {
     }
 }
 
-/// Read the active pairing allowance at `now_secs`.
+/// Atomically verify and consume a matching pairing allowance inside the vault
+/// lock so a single allowance cannot be replayed across multiple runs, and a
+/// wrong code never burns an active allowance.
 ///
-/// Returns `Ok(None)` if absent or already expired (deleting expired records so
-/// a clock rollback cannot revive them). Fails closed (`Err`) if the stored
-/// record is malformed or claims a TTL exceeding 10 minutes.
-pub fn read_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>, String> {
-    let raw = read_open_record(
-        PAIRING_ALLOWANCE_ACCOUNT,
-        PAIRING_ALLOWANCE_FALLBACK_FILE,
-        PAIRING_ALLOWANCE_MAX_BYTES as u64,
-    )?;
-    let Some(bytes) = raw else {
-        return Ok(None);
-    };
-    let bytes = Zeroizing::new(bytes);
-    let allowance = PairingAllowance::parse_bytes(&bytes)?;
-    if now_secs >= allowance.expires_at {
-        let _ = delete_pairing_allowance();
-        return Ok(None);
-    }
-    if allowance.expires_at - now_secs > PAIRING_ALLOWANCE_MAX_TTL_SECS {
-        return Err(format!(
-            "pairing allowance TTL exceeds {PAIRING_ALLOWANCE_MAX_TTL_SECS} seconds"
-        ));
-    }
-    Ok(Some(allowance))
-}
-
-/// Atomically consume (read and delete) an active pairing allowance inside the
-/// vault lock so a single allowance cannot be replayed across multiple runs.
-///
-/// Expired records are deleted and return `Ok(None)`. Malformed or over-TTL
-/// records fail closed (`Err`).
-pub fn take_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>, String> {
+/// - Returns `Ok(false)` when absent, expired (deleting the expired record
+///   atomically inside the lock so clock rollback cannot revive it), or when
+///   an active allowance does not match `(code, principal, origin)`.
+/// - Returns `Ok(true)` and atomically deletes the record when an active
+///   allowance matches.
+/// - Fails closed (`Err`) if the stored record is malformed or claims a TTL
+///   exceeding 10 minutes.
+pub fn take_matching_pairing_allowance(
+    code: &str,
+    principal: &str,
+    origin: &str,
+    now_secs: u64,
+) -> Result<bool, String> {
     crate::with_project_vault_transaction(|directory| {
         let raw = read_open_record_unlocked(
             directory,
@@ -383,9 +367,8 @@ pub fn take_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>,
             PAIRING_ALLOWANCE_MAX_BYTES as u64,
         )?;
         let Some(bytes) = raw else {
-            return Ok(None);
+            return Ok(false);
         };
-        let bytes = Zeroizing::new(bytes);
         let allowance = PairingAllowance::parse_bytes(&bytes)?;
         if now_secs >= allowance.expires_at {
             delete_open_record_unlocked(
@@ -394,12 +377,15 @@ pub fn take_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>,
                 PAIRING_ALLOWANCE_FALLBACK_FILE,
                 "pairing allowance",
             )?;
-            return Ok(None);
+            return Ok(false);
         }
         if allowance.expires_at - now_secs > PAIRING_ALLOWANCE_MAX_TTL_SECS {
             return Err(format!(
                 "pairing allowance TTL exceeds {PAIRING_ALLOWANCE_MAX_TTL_SECS} seconds"
             ));
+        }
+        if !allowance.matches(code, principal, origin, now_secs) {
+            return Ok(false);
         }
         delete_open_record_unlocked(
             directory,
@@ -407,13 +393,18 @@ pub fn take_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>,
             PAIRING_ALLOWANCE_FALLBACK_FILE,
             "pairing allowance",
         )?;
-        Ok(Some(allowance))
+        Ok(true)
     })
 }
 
 /// Store a validated pairing allowance whose TTL at `now_secs` does not exceed
-/// 10 minutes.
-pub fn write_pairing_allowance(allowance: &PairingAllowance, now_secs: u64) -> Result<(), String> {
+/// 10 minutes. In production LPM Vault writes `__lpm_pairing_allowance__`; the
+/// CLI only consumes it via [`take_matching_pairing_allowance`].
+#[cfg(test)]
+pub(crate) fn write_pairing_allowance(
+    allowance: &PairingAllowance,
+    now_secs: u64,
+) -> Result<(), String> {
     allowance.validate_for_write(now_secs)?;
     let bytes = allowance.encode()?;
     crate::with_project_vault_transaction(|directory| {
@@ -445,11 +436,17 @@ fn is_disallowed_metadata_char(ch: char) -> bool {
         || matches!(
             ch,
             '\u{00AD}'
+                | '\u{034F}'
                 | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
                 | '\u{E0000}'..='\u{E007F}'
         )
 }
@@ -458,10 +455,12 @@ fn read_open_record(
     account: &str,
     fallback_file: &str,
     max_bytes: u64,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     if crate::force_file_vault_backend() {
         return crate::with_project_vault_transaction(|directory| {
-            directory.read_owner_only_file_capped(fallback_file, account, max_bytes)
+            Ok(directory
+                .read_owner_only_file_capped(fallback_file, account, max_bytes)?
+                .map(Zeroizing::new))
         });
     }
     #[cfg(target_os = "macos")]
@@ -472,7 +471,9 @@ fn read_open_record(
     #[cfg(not(target_os = "macos"))]
     {
         crate::with_project_vault_transaction(|directory| {
-            directory.read_owner_only_file_capped(fallback_file, account, max_bytes)
+            Ok(directory
+                .read_owner_only_file_capped(fallback_file, account, max_bytes)?
+                .map(Zeroizing::new))
         })
     }
 }
@@ -482,9 +483,11 @@ fn read_open_record_unlocked(
     account: &str,
     fallback_file: &str,
     max_bytes: u64,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     if crate::force_file_vault_backend() {
-        return directory.read_owner_only_file_capped(fallback_file, account, max_bytes);
+        return Ok(directory
+            .read_owner_only_file_capped(fallback_file, account, max_bytes)?
+            .map(Zeroizing::new));
     }
     #[cfg(target_os = "macos")]
     {
@@ -493,7 +496,9 @@ fn read_open_record_unlocked(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        directory.read_owner_only_file_capped(fallback_file, account, max_bytes)
+        Ok(directory
+            .read_owner_only_file_capped(fallback_file, account, max_bytes)?
+            .map(Zeroizing::new))
     }
 }
 
@@ -527,6 +532,7 @@ fn add_open_record_if_absent_unlocked(
     }
 }
 
+#[cfg(test)]
 fn write_open_record_unlocked(
     directory: &VaultStorageDirectory,
     account: &str,
@@ -644,7 +650,7 @@ mod tests {
         let concurrent_key = [0x5Au8; CACHE_HMAC_LEN];
         let stored = std::cell::RefCell::new(None::<Vec<u8>>);
         let result = get_or_create_cache_hmac_key_with(
-            || Ok(stored.borrow().clone()),
+            || Ok(stored.borrow().clone().map(Zeroizing::new)),
             |_candidate| {
                 // Simulate Vault creating the key between read and add.
                 *stored.borrow_mut() = Some(concurrent_key.to_vec());
@@ -756,31 +762,50 @@ mod tests {
 
             write_pairing_allowance(&allowance, now).expect("write allowance");
 
-            // take_pairing_allowance consumes once; second take returns None.
-            let taken = take_pairing_allowance(now + 1)
-                .expect("take active")
-                .expect("active allowance");
-            assert!(taken.matches("ab12cd", "usr_123", "https://lpm.dev/", now + 1));
-            assert!(!taken.matches("ZZZZZZ", "usr_123", "https://lpm.dev", now + 1));
-            assert!(!taken.matches("AB12CD", "usr_other", "https://lpm.dev", now + 1));
-            assert!(!taken.matches("AB12CD", "usr_123", "https://evil.example", now + 1));
+            // Mismatched code/principal/origin returns false WITHOUT burning the allowance.
             assert!(
-                take_pairing_allowance(now + 2)
-                    .expect("second take")
-                    .is_none()
+                !take_matching_pairing_allowance("ZZZZZZ", "usr_123", "https://lpm.dev", now + 1)
+                    .expect("wrong code")
+            );
+            assert!(
+                !take_matching_pairing_allowance("AB12CD", "usr_other", "https://lpm.dev", now + 1)
+                    .expect("wrong principal")
+            );
+            assert!(
+                !take_matching_pairing_allowance(
+                    "AB12CD",
+                    "usr_123",
+                    "https://evil.example",
+                    now + 1
+                )
+                .expect("wrong origin")
             );
 
-            // Expired read deletes the record so a clock rollback cannot revive it.
-            write_pairing_allowance(&allowance, now).expect("rewrite allowance");
+            // Matching call consumes once atomically; replay returns false.
             assert!(
-                read_pairing_allowance(now + PAIRING_ALLOWANCE_MAX_TTL_SECS)
-                    .expect("expired returns None")
-                    .is_none()
+                take_matching_pairing_allowance("ab12cd", "usr_123", "https://lpm.dev/", now + 1)
+                    .expect("matching take")
             );
             assert!(
-                read_pairing_allowance(now + 1)
+                !take_matching_pairing_allowance("ab12cd", "usr_123", "https://lpm.dev/", now + 2)
+                    .expect("replay returns false")
+            );
+
+            // Expired attempt deletes the record atomically inside the lock so a clock
+            // rollback cannot revive it.
+            write_pairing_allowance(&allowance, now).expect("rewrite allowance");
+            assert!(
+                !take_matching_pairing_allowance(
+                    "ab12cd",
+                    "usr_123",
+                    "https://lpm.dev",
+                    now + PAIRING_ALLOWANCE_MAX_TTL_SECS,
+                )
+                .expect("expired returns false")
+            );
+            assert!(
+                !take_matching_pairing_allowance("ab12cd", "usr_123", "https://lpm.dev", now + 1)
                     .expect("clock rollback must not revive deleted expired allowance")
-                    .is_none()
             );
 
             // Writing TTL > 600s is refused.
@@ -793,20 +818,29 @@ mod tests {
             .expect("structurally valid");
             assert!(write_pairing_allowance(&too_long, now).is_err());
 
-            // Reading a tampered record with TTL > 600s fails closed.
+            // Tampered record with TTL > 600s fails closed.
             let file_path = crate::lpm_root_dir()
                 .expect("lpm root")
                 .join(PAIRING_ALLOWANCE_FALLBACK_FILE);
             std::fs::write(&file_path, &*too_long.encode().expect("encode"))
                 .expect("write tampered ttl");
-            assert!(read_pairing_allowance(now).is_err());
+            assert!(
+                take_matching_pairing_allowance("AB12CD", "usr_123", "https://lpm.dev", now)
+                    .is_err()
+            );
 
             // Malformed JSON fails closed.
             std::fs::write(&file_path, br#"{"code":"AB12CD","extra":1}"#).expect("write bad json");
-            assert!(read_pairing_allowance(now).is_err());
+            assert!(
+                take_matching_pairing_allowance("AB12CD", "usr_123", "https://lpm.dev", now)
+                    .is_err()
+            );
 
             delete_pairing_allowance().expect("delete allowance");
-            assert!(read_pairing_allowance(now).expect("absent").is_none());
+            assert!(
+                !take_matching_pairing_allowance("AB12CD", "usr_123", "https://lpm.dev", now)
+                    .expect("absent")
+            );
         });
     }
 }

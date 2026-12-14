@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::account::{CompanionAccount, is_in_companion_namespace};
-use crate::marker::{Marker, ProjectState};
+use crate::graph::PROTECTED;
+use crate::marker::{FeatureState, Marker, ProjectState, RestorePhase};
 
 /// Whether `account` may exist next to `marker`: the marker itself always,
 /// a record whose kind a feature or the restore in progress lists, unless
@@ -194,6 +195,19 @@ pub fn check_transaction(
                 })
                 .transpose()?,
         };
+        if let Some(marker) = &post_marker
+            && let Some(restore) = &marker.restore
+            && restore.phase == RestorePhase::Staging
+            && restore.features.contains_key(PROTECTED.name)
+            && !marker
+                .feature(PROTECTED.name)
+                .is_some_and(|entry| entry.state == FeatureState::Active)
+        {
+            return Err(Refusal::InvalidMarker(
+                "staging restore cannot introduce protected feature; activate protected in marker first"
+                    .to_owned(),
+            ));
+        }
         check_written(post_marker.as_ref(), written).map_err(Refusal::Unlisted)?;
 
         let before = match (marker_change, live.as_deref()) {

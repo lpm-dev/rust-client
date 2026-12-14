@@ -1382,7 +1382,7 @@ pub(crate) fn review_companion_data_unlocked(
     let mut companion = FileCompanion::open(directory)?;
     let discard_or_vault_only =
         |companion: &FileCompanion<'_>, description: String| -> Result<CompanionReview, String> {
-            if companion.folder_has_protection(vault_id)? {
+            if companion.has_protection(vault_id)? {
                 Ok(CompanionReview::unrepairable(vault_id, description))
             } else {
                 Ok(CompanionReview::discard(vault_id, description))
@@ -1450,7 +1450,7 @@ pub(crate) fn repair_companion_data_unlocked(
     }
     let mut companion = FileCompanion::open(directory)?;
     if reviewed.repairs() == [CompanionRepair::DiscardProject] {
-        if companion.folder_has_protection(vault_id)? {
+        if companion.has_protection(vault_id)? {
             return Err(
                 "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
                     .to_owned(),
@@ -1499,13 +1499,14 @@ impl FileCompanion<'_> {
             .collect())
     }
 
-    /// Whether `vault_id`'s folder holds any `protection` or `brokered` entry,
+    /// Whether `vault_id`'s folder holds any `protection` or `brokered` entry
+    /// OR a decryptable `features` marker that declares or mentions `"protected"`,
     /// ignoring stray files so strays do not mask or fabricate protection.
-    fn folder_has_protection(&self, vault_id: &str) -> Result<bool, String> {
+    fn has_protection(&self, vault_id: &str) -> Result<bool, String> {
         let Some(folder) = self.folder(vault_id)? else {
             return Ok(false);
         };
-        Ok(folder.entry_names()?.into_iter().any(|name| {
+        let has_entry = folder.entry_names()?.into_iter().any(|name| {
             parse_entry_name(vault_id, &name)
                 .and_then(|account| account.kind().map(str::to_owned))
                 .is_some_and(|kind| {
@@ -1513,13 +1514,50 @@ impl FileCompanion<'_> {
                         .kinds
                         .contains(&kind.as_str())
                 })
-        }))
+        });
+        if has_entry {
+            return Ok(true);
+        }
+        let marker_account = CompanionAccount::Marker {
+            vault_id: vault_id.to_owned(),
+        };
+        let sealed = folder.read_owner_only_file_within(
+            &entry_name(&marker_account),
+            "companion entry",
+            MAX_SEALED_ENTRY_BYTES,
+        )?;
+        if let Some(Ok(sealed)) = sealed
+            && let Ok(bytes) = open(&self.data_key()?, &marker_account, sealed)
+        {
+            if lpm_env_companion::assessment::raw_marker_mentions_protected(&bytes) {
+                return Ok(true);
+            }
+            if let Ok(parsed) = crate::companion::marker::Marker::parse(vault_id, &bytes)
+                && (parsed
+                    .feature(crate::companion::graph::PROTECTED.name)
+                    .is_some()
+                    || parsed.restore.as_ref().is_some_and(|restore| {
+                        restore
+                            .features
+                            .contains_key(crate::companion::graph::PROTECTED.name)
+                    }))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Discard every companion record of `vault_id`, keeping its values:
     /// abandon an interrupted change that can't be finished, run the
     /// engine's discard, then remove files LPM doesn't write.
     fn discard_project(&mut self, vault_id: &str) -> Result<(), String> {
+        if self.has_protection(vault_id)? {
+            return Err(
+                "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
+                    .to_owned(),
+            );
+        }
         self.vaults
             .remove_file(&journal_name(vault_id), "env file journal")?;
         self.remove_stage_folder(vault_id)?;

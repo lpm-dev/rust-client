@@ -5,7 +5,8 @@
 
 use super::account::CompanionAccount;
 use super::assessment::{
-    Observed, Repair, assess_gate, gate_of, reads_overrides_record, reads_protection_record,
+    Observed, Repair, assess_gate, gate_of, raw_marker_mentions_protected, reads_overrides_record,
+    reads_protection_record,
 };
 use super::graph::PROTECTED;
 use super::lifecycle::{FoundMarker, execute, plan_discard};
@@ -142,15 +143,26 @@ pub(crate) fn review(
     access: Option<&str>,
     opened: Opened,
 ) -> Result<CompanionReview, String> {
-    let (gate, unfinished) = match opened {
-        Opened::Gate(gate) => (gate, None),
-        Opened::Unfinished(reason) => (
-            gate_of(
-                vault_id,
-                backend.read(&marker_account(vault_id))?.as_deref(),
-            ),
-            Some(reason),
-        ),
+    let (gate, raw_marker, unfinished) = match opened {
+        Opened::Gate(gate) => {
+            let raw_marker = if matches!(gate, super::gate::ProjectGate::Damaged(_)) {
+                match backend.read_checked(&marker_account(vault_id))? {
+                    Checked::Present(bytes) => Some(bytes),
+                    Checked::Absent | Checked::Unreadable(_) => None,
+                }
+            } else {
+                None
+            };
+            (gate, raw_marker, None)
+        }
+        Opened::Unfinished(reason) => {
+            let raw_marker = match backend.read_checked(&marker_account(vault_id))? {
+                Checked::Present(bytes) => Some(bytes),
+                Checked::Absent | Checked::Unreadable(_) => None,
+            };
+            let gate = gate_of(vault_id, raw_marker.as_deref().map(Vec::as_slice));
+            (gate, raw_marker, Some(reason))
+        }
     };
     let unfinished = unfinished.as_deref();
     let inventory = backend.inventory(vault_id)?;
@@ -175,8 +187,16 @@ pub(crate) fn review(
     };
     let protection_is_judged =
         reads_protection_record(vault_id, &gate, Some(&inventory), access, unfinished);
+    let mut unreadable_protection = None;
     let protection = if protection_is_judged {
-        Some(backend.read(&protection_account(vault_id))?)
+        Some(match backend.read_checked(&protection_account(vault_id))? {
+            Checked::Present(bytes) => Some(bytes),
+            Checked::Absent => None,
+            Checked::Unreadable(reason) => {
+                unreadable_protection = Some(reason);
+                Some(zeroize::Zeroizing::new(Vec::new()))
+            }
+        })
     } else {
         None
     };
@@ -188,26 +208,43 @@ pub(crate) fn review(
         vault_id,
         gate,
         Observed {
-            marker: None,
+            marker: raw_marker.as_deref().map(Vec::as_slice),
             inventory: Some(&inventory),
             overrides: overrides
                 .as_ref()
                 .map(|record| record.as_deref().map(Vec::as_slice)),
-            protection: protection.as_ref().map(|record| record.as_deref()),
+            protection: protection
+                .as_ref()
+                .map(|record| record.as_deref().map(Vec::as_slice)),
             access,
             unfinished,
             history: &history,
         },
     );
-    let described = |damage: &super::gate::Damage| match (damage, &unreadable_overrides) {
-        (super::gate::Damage::InvalidRecord { kind, .. }, Some(reason))
-            if kind == OVERRIDES_KIND =>
-        {
-            super::gate::Damage::InvalidRecord {
-                kind: kind.clone(),
-                reason: format!("it can't be read: {reason}"),
+    let described = |damage: &super::gate::Damage| match damage {
+        super::gate::Damage::InvalidRecord { kind, .. } if kind == OVERRIDES_KIND => {
+            if let Some(reason) = &unreadable_overrides {
+                super::gate::Damage::InvalidRecord {
+                    kind: kind.clone(),
+                    reason: format!("it can't be read: {reason}"),
+                }
+                .to_string()
+            } else {
+                damage.to_string()
             }
-            .to_string()
+        }
+        super::gate::Damage::InvalidRecord { kind, .. }
+            if kind == super::protection::PROTECTION_KIND =>
+        {
+            if let Some(reason) = &unreadable_protection {
+                super::gate::Damage::InvalidRecord {
+                    kind: kind.clone(),
+                    reason: format!("it can't be read: {reason}"),
+                }
+                .to_string()
+            } else {
+                damage.to_string()
+            }
         }
         _ => damage.to_string(),
     };
@@ -327,13 +364,30 @@ pub(crate) fn run_repairs(
                     .to_owned(),
             );
         }
-        let marker = backend
-            .read(&marker_account(vault_id))?
-            .map(|bytes| Marker::parse(vault_id, &bytes));
-        let has_protected_marker = matches!(
-            &marker,
-            Some(Ok(marker)) if marker.feature(PROTECTED.name).is_some()
-        );
+        let raw_marker = match backend.read_checked(&marker_account(vault_id))? {
+            Checked::Present(bytes) => Some(Ok(bytes)),
+            Checked::Absent => None,
+            Checked::Unreadable(_) => Some(Err(())),
+        };
+        let marker = raw_marker.as_ref().map(|entry| match entry {
+            Ok(bytes) => Marker::parse(vault_id, bytes).map_err(|_| ()),
+            Err(()) => Err(()),
+        });
+        let has_protected_marker = match &raw_marker {
+            Some(Ok(bytes)) => {
+                raw_marker_mentions_protected(bytes)
+                    || matches!(
+                        &marker,
+                        Some(Ok(parsed))
+                            if parsed.feature(PROTECTED.name).is_some()
+                                || parsed
+                                    .restore
+                                    .as_ref()
+                                    .is_some_and(|r| r.features.contains_key(PROTECTED.name))
+                    )
+            }
+            _ => false,
+        };
         let valid = || match &marker {
             Some(Ok(marker)) => Ok(marker),
             _ => Err(CHANGED_SINCE_REVIEW.to_owned()),

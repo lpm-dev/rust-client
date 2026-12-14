@@ -16,6 +16,38 @@
       "validUnderV084": true,
       "refusedUnderV084": true,
       "listedKinds": ["protection", "brokered"]
+    },
+    {
+      "name": "protected v1 alongside overrides and history",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"state\":\"active\",\"features\":{\"history\":{\"version\":1,\"ifUnsupported\":\"ignore\",\"kinds\":[\"history-head\",\"history\",\"key\"],\"state\":\"active\"},\"overrides\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"overrides\"],\"state\":\"active\"},\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}}}",
+      "validUnderV084": true,
+      "refusedUnderV084": true,
+      "listedKinds": ["protection", "brokered", "overrides", "history-head", "history", "key"]
+    },
+    {
+      "name": "protected v1 active during staging restore of overrides",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"state\":\"restoring\",\"features\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}},\"restore\":{\"phase\":\"staging\",\"replaces\":[],\"features\":{\"overrides\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"overrides\"],\"state\":\"active\"}}}}",
+      "validUnderV084": true,
+      "refusedUnderV084": true,
+      "listedKinds": ["protection", "brokered", "overrides"]
+    },
+    {
+      "name": "protected v1 activating restore replacing existing protected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"state\":\"restoring\",\"features\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}},\"restore\":{\"phase\":\"activating\",\"replaces\":[\"protected\"],\"features\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}}}}",
+      "validUnderV084": true,
+      "refusedUnderV084": true,
+      "listedKinds": ["protection", "brokered"]
+    },
+    {
+      "name": "invalid restoring marker with non-v084 phase and from/to fields is rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"state\":\"restoring\",\"features\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}},\"restore\":{\"phase\":\"committing\",\"from\":{},\"to\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}}}}",
+      "validUnderV084": false,
+      "refusedUnderV084": false,
+      "listedKinds": []
     }
   ]
 }

@@ -100,7 +100,8 @@ impl ApprovedDestination {
 /// Every key in a protected project is hidden by default unless it has a
 /// fixed framework client prefix or is listed in `public` for its environment.
 /// Both `public` and `destinations` are stored in sorted sets so encoding is
-/// canonical and lookups are logarithmic.
+/// canonical and exact lookups are logarithmic (`is_destination_approved_parts`
+/// scans at most `MAX_DESTINATIONS` entries without allocating).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtectionRecord {
@@ -135,11 +136,17 @@ fn is_disallowed_text_char(ch: char) -> bool {
         || matches!(
             ch,
             '\u{00AD}'
+                | '\u{034F}'
                 | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
                 | '\u{E0000}'..='\u{E007F}'
         )
 }
@@ -462,6 +469,15 @@ pub fn evaluate(vault_id: &str, gate: &ProjectGate, record: Option<&[u8]>) -> Ef
             reason: damage.to_string(),
         },
         ProjectGate::Marked(marker) => {
+            if marker
+                .restore
+                .as_ref()
+                .is_some_and(|restore| restore.features.contains_key(PROTECTION_FEATURE))
+            {
+                return EffectiveProtection::FailClosed {
+                    reason: "restore of protected feature in progress".to_owned(),
+                };
+            }
             let Some(entry) = marker.feature(PROTECTION_FEATURE) else {
                 return match record {
                     None => EffectiveProtection::Unprotected,
@@ -650,20 +666,43 @@ pub fn plan_enable_protection(
 /// Plans turning hiding off for `vault_id`: always marks `protected` as
 /// `removing` in the first transaction, then deletes `protection` (and
 /// `brokered` if present) before removing the feature entry or marker.
+///
+/// Refuses invalid vault IDs, mismatched markers, unfinished interrupted
+/// changes, and newer `protected` feature versions (`> 1`).
 pub fn plan_disable_protection(
+    vault_id: &str,
     current_marker: &Marker,
     inventory: Vec<CompanionAccount>,
-) -> Result<Plan, String> {
+) -> Result<Plan, ProtectionPlanError> {
+    if !is_safe_vault_id(vault_id) {
+        return Err(ProtectionPlanError::InvalidVaultId);
+    }
+    if current_marker.vault_id != vault_id {
+        return Err(ProtectionPlanError::InvalidMarker(
+            "the feature marker names another env project".to_owned(),
+        ));
+    }
     if needs_resume(current_marker) {
-        return Err("finish the env project's interrupted change first".to_owned());
+        return Err(ProtectionPlanError::NeedsResume);
+    }
+    let existing = current_marker.feature(PROTECTION_FEATURE).ok_or_else(|| {
+        ProtectionPlanError::InvalidMarker(format!(
+            "feature {PROTECTION_FEATURE:?} isn't in the feature marker"
+        ))
+    })?;
+    if existing.version > PROTECTION_VERSION {
+        return Err(ProtectionPlanError::UnsupportedFeatureVersion(
+            existing.version,
+        ));
     }
     let mut removing = current_marker.clone();
     removing
         .features
         .get_mut(PROTECTION_FEATURE)
-        .ok_or_else(|| format!("feature {PROTECTION_FEATURE:?} isn't in the feature marker"))?
+        .expect("verified above")
         .state = FeatureState::Removing;
-    let mut plan = plan_resume(removing.clone(), inventory)?;
+    let mut plan =
+        plan_resume(removing.clone(), inventory).map_err(ProtectionPlanError::InvalidMarker)?;
     plan.transactions.insert(
         0,
         Transaction {
@@ -718,8 +757,7 @@ pub(crate) mod frozen_v084 {
     #[serde(rename_all = "camelCase")]
     pub(crate) enum V084RestorePhase {
         Staging,
-        Committing,
-        CleaningUp,
+        Activating,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -737,15 +775,16 @@ pub(crate) mod frozen_v084 {
         pub(crate) level: V084Level,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub(crate) struct V084Restore {
         pub(crate) phase: V084RestorePhase,
-        pub(crate) from: BTreeMap<String, V084FeatureEntry>,
-        pub(crate) to: BTreeMap<String, V084FeatureEntry>,
+        pub(crate) replaces: Vec<String>,
+        #[serde(deserialize_with = "v084_unique_features")]
+        pub(crate) features: BTreeMap<String, V084FeatureEntry>,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub(crate) struct V084FeatureEntry {
         pub(crate) version: u16,
@@ -802,20 +841,25 @@ pub(crate) mod frozen_v084 {
         !bytes.is_empty()
             && bytes.len() <= 32
             && bytes[0].is_ascii_lowercase()
-            && bytes
+            && bytes[1..]
                 .iter()
                 .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
+    fn v084_is_valid_kind(kind: &str) -> bool {
+        kind != "features" && v084_is_valid_identifier(kind)
     }
 
     fn v084_is_safe_vault_id(id: &str) -> bool {
         !id.is_empty()
             && id.len() <= 128
             && !id.starts_with("__")
-            && !id.starts_with('.')
+            && !id.starts_with('~')
+            && id != "."
             && !id.contains("..")
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !id
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
     }
 
     // Exact v0.84.0 feature table: only `overrides` v1 supported; `history` had
@@ -869,7 +913,7 @@ pub(crate) mod frozen_v084 {
             }
             let mut listed = BTreeSet::new();
             for kind in &entry.kinds {
-                if !v084_is_valid_identifier(kind) || !listed.insert(kind.as_str()) {
+                if !v084_is_valid_kind(kind) || !listed.insert(kind.as_str()) {
                     return Err(format!("invalid or duplicate kind {kind}"));
                 }
                 if let Some(owner) = v084_reserved_owner(kind)
@@ -894,6 +938,59 @@ pub(crate) mod frozen_v084 {
         Ok(())
     }
 
+    fn v084_validate_restore(marker: &V084Marker, restore: &V084Restore) -> Result<(), String> {
+        if restore.features.is_empty() {
+            return Err("a restore must restore at least one feature".to_owned());
+        }
+        v084_validate_features(&restore.features, true)?;
+        if restore.replaces.len() > V084_MAX_FEATURES {
+            return Err("a restore replaces too many features".to_owned());
+        }
+        let mut replaces = BTreeSet::new();
+        for name in &restore.replaces {
+            if !marker.features.contains_key(name) {
+                return Err(format!(
+                    "a restore replaces feature {name:?}, which the project doesn't have"
+                ));
+            }
+            if !replaces.insert(name.as_str()) {
+                return Err("a restore lists a replaced feature twice".to_owned());
+            }
+        }
+        for name in restore.features.keys() {
+            if marker.features.contains_key(name) && !replaces.contains(name.as_str()) {
+                return Err(format!(
+                    "a restore of feature {name:?} must replace the project's own"
+                ));
+            }
+        }
+        let restores_key = restore
+            .features
+            .values()
+            .any(|entry| entry.kinds.iter().any(|kind| kind == "key"));
+        if restores_key
+            && marker.features.iter().any(|(name, entry)| {
+                entry.kinds.iter().any(|kind| kind == "key") && !replaces.contains(name.as_str())
+            })
+        {
+            return Err(
+                "a restore of key-dependent data must replace every key-dependent feature"
+                    .to_owned(),
+            );
+        }
+        let mut post = marker.features.clone();
+        for name in &restore.replaces {
+            post.remove(name);
+        }
+        post.extend(
+            restore
+                .features
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.clone())),
+        );
+        v084_validate_features(&post, false)
+    }
+
     pub(crate) fn parse_v084(vault_id: &str, bytes: &[u8]) -> Result<V084Marker, String> {
         if bytes.len() > V084_MAX_RECORD_BYTES {
             return Err("too large".to_owned());
@@ -909,8 +1006,7 @@ pub(crate) mod frozen_v084 {
         v084_validate_features(&marker.features, false)?;
         match (marker.state, &marker.restore) {
             (V084ProjectState::Restoring, Some(restore)) => {
-                v084_validate_features(&restore.from, false)?;
-                v084_validate_features(&restore.to, true)?;
+                v084_validate_restore(&marker, restore)?;
                 let _ = restore.phase;
             }
             (V084ProjectState::Restoring, None) => {
@@ -969,6 +1065,12 @@ pub(crate) mod frozen_v084 {
             .features
             .values()
             .any(|entry| entry.kinds.iter().any(|k| k == kind))
+            || marker.restore.as_ref().is_some_and(|restore| {
+                restore
+                    .features
+                    .values()
+                    .any(|entry| entry.kinds.iter().any(|k| k == kind))
+            })
     }
 }
 
@@ -1056,8 +1158,8 @@ mod tests {
     }
 
     #[test]
-    fn framework_client_prefixes_match_lpm_env_schema_rules() {
-        for name in [
+    fn framework_client_prefixes_pin_fixed_seven_and_match_lpm_env_schema_rules() {
+        for expected_public in [
             "NEXT_PUBLIC_API_URL",
             "VITE_API_URL",
             "PUBLIC_URL",
@@ -1067,24 +1169,37 @@ mod tests {
             "REACT_APP_URL",
             "react_app_url",
             "React_App_Token",
+        ] {
+            assert!(
+                is_framework_client_prefix(expected_public),
+                "expected {expected_public} to be a framework client prefix"
+            );
+            assert!(lpm_env::EnvSchema::has_framework_client_prefix(
+                expected_public
+            ));
+        }
+
+        for expected_hidden in [
             "next_public_api_url",
             "vite_api_url",
             "DATABASE_URL",
             "STRIPE_SECRET_KEY",
             "API_KEY",
             "PUBLIC",
+            "SVELTEKIT_PUBLIC_API",
+            "NEXT_PRIVATE_KEY",
+            "VITE",
+            "REACT_APP",
+            "MY_NEXT_PUBLIC_KEY",
         ] {
-            assert_eq!(
-                is_framework_client_prefix(name),
-                lpm_env::EnvSchema::has_framework_client_prefix(name),
-                "parity mismatch for {name}"
+            assert!(
+                !is_framework_client_prefix(expected_hidden),
+                "expected {expected_hidden} NOT to be a framework client prefix"
             );
+            assert!(!lpm_env::EnvSchema::has_framework_client_prefix(
+                expected_hidden
+            ));
         }
-        assert!(is_framework_client_prefix("REACT_APP_URL"));
-        assert!(is_framework_client_prefix("react_app_url"));
-        assert!(is_framework_client_prefix("NEXT_PUBLIC_API_URL"));
-        assert!(!is_framework_client_prefix("next_public_api_url"));
-        assert!(!is_framework_client_prefix("DATABASE_URL"));
     }
 
     #[test]
@@ -1385,9 +1500,24 @@ mod tests {
             Err(ProtectionPlanError::UnsupportedFeatureVersion(2))
         );
 
+        // Disabling refuses invalid vault IDs, mismatched markers, and newer protected v2+.
+        assert_eq!(
+            plan_disable_protection("bad/id", &active_marker, vec![]),
+            Err(ProtectionPlanError::InvalidVaultId)
+        );
+        assert!(matches!(
+            plan_disable_protection("other-proj", &active_marker, vec![]),
+            Err(ProtectionPlanError::InvalidMarker(_))
+        ));
+        assert_eq!(
+            plan_disable_protection("proj-1", &v2_marker, vec![]),
+            Err(ProtectionPlanError::UnsupportedFeatureVersion(2))
+        );
+
         // Disabling ALWAYS writes `state: removing` in tx 0, then deletes records
         // before/with removing the marker in tx 1+.
         let disable_plan = plan_disable_protection(
+            "proj-1",
             &active_marker,
             vec![protection_account("proj-1"), brokered_account("proj-1")],
         )
@@ -1480,16 +1610,173 @@ mod tests {
             V084FeatureState::Removing
         );
 
-        // Frozen v0.84 rejects duplicate feature keys and restoring markers without restore details.
+        // Frozen v0.84 rejects kind `"features"`, duplicate feature keys,
+        // restoring markers without restore details, and non-v0.84 `from`/`to` restores.
+        let kind_features = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"active","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["features"],"state":"active"}}}"#;
+        assert!(parse_v084("proj-1", kind_features).is_err());
+        assert!(Marker::parse("proj-1", kind_features).is_err());
+
         let duplicate_features = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"active","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"},"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#;
         assert!(parse_v084("proj-1", duplicate_features).is_err());
 
         let missing_restore = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"restoring","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#;
         assert!(parse_v084("proj-1", missing_restore).is_err());
 
-        // Restoring marker with valid restore details (stage 1 restore shape) parses under v0.84.
-        let valid_restoring = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"restoring","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}},"restore":{"phase":"staging","from":{},"to":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}}"#;
-        assert!(parse_v084("proj-1", valid_restoring).is_ok());
+        let bogus_from_to_restore = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"restoring","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}},"restore":{"phase":"committing","from":{},"to":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}}"#;
+        assert!(parse_v084("proj-1", bogus_from_to_restore).is_err());
+        assert!(Marker::parse("proj-1", bogus_from_to_restore).is_err());
+
+        // Real restoring markers produced by the live encoder parse identically under frozen v0.84.
+        let restoring = Marker {
+            schema_version: 1,
+            vault_id: "proj-1".to_owned(),
+            state: ProjectState::Restoring,
+            features: BTreeMap::from([(PROTECTION_FEATURE.to_owned(), protected_feature_entry())]),
+            restore: Some(crate::marker::Restore {
+                phase: crate::marker::RestorePhase::Activating,
+                replaces: vec![PROTECTION_FEATURE.to_owned()],
+                features: BTreeMap::from([(
+                    PROTECTION_FEATURE.to_owned(),
+                    protected_feature_entry(),
+                )]),
+            }),
+        };
+        let restoring_bytes = restoring.encode().expect("encode live restoring marker");
+        let parsed_restoring =
+            parse_v084("proj-1", &restoring_bytes).expect("v0.84 accepts live restoring marker");
+        assert!(is_listed_v084(&parsed_restoring, PROTECTION_KIND));
+        assert!(is_listed_v084(&parsed_restoring, BROKERED_KIND));
+
+        // Restoring marker with `protected` in `restore.features` fails closed in `evaluate`.
+        let restoring_only = Marker {
+            schema_version: 1,
+            vault_id: "proj-1".to_owned(),
+            state: ProjectState::Restoring,
+            features: BTreeMap::new(),
+            restore: Some(crate::marker::Restore {
+                phase: crate::marker::RestorePhase::Activating,
+                replaces: Vec::new(),
+                features: BTreeMap::from([(
+                    PROTECTION_FEATURE.to_owned(),
+                    protected_feature_entry(),
+                )]),
+            }),
+        };
+        assert!(matches!(
+            evaluate("proj-1", &ProjectGate::Marked(restoring_only), None),
+            EffectiveProtection::FailClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn assess_reports_missing_protection_record_and_never_discards_unparseable_protected_marker() {
+        let mut active = Marker::empty("proj-1", ProjectState::Active);
+        active
+            .features
+            .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
+        let active_bytes = active.encode().expect("encode active");
+
+        // Active protected v1 with empty inventory must report MissingRecord("protection")
+        // and offer zero CLI repairs.
+        let missing = assess(
+            "proj-1",
+            Observed {
+                marker: Some(&active_bytes),
+                inventory: Some(&[]),
+                ..Observed::default()
+            },
+        );
+        assert!(
+            missing.damage.contains(&Damage::MissingRecord {
+                kind: PROTECTION_KIND.to_owned(),
+            }),
+            "expected MissingRecord(protection), got {:?}",
+            missing.damage
+        );
+        assert!(missing.repairs().is_empty());
+
+        // Unparseable future markers mentioning "protected" never yield DiscardProject even
+        // when inventory is empty or contains only overrides.
+        let overrides_only = [CompanionAccount::Record {
+            kind: overrides::OVERRIDES_KIND.to_owned(),
+            vault_id: "proj-1".to_owned(),
+            part: None,
+        }];
+        for unparseable in [
+            br#"{"schemaVersion":2,"vaultId":"proj-1","state":"active","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#.as_slice(),
+            br#"{"schemaVersion":1,"vaultId":"proj-1","state":"active","unknownField":true,"features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#.as_slice(),
+        ] {
+            for inv in [&[][..], &overrides_only[..]] {
+                let assessed = assess(
+                    "proj-1",
+                    Observed {
+                        marker: Some(unparseable),
+                        inventory: Some(inv),
+                        ..Observed::default()
+                    },
+                );
+                assert!(
+                    assessed.repairs().is_empty(),
+                    "unparseable protected marker must never get DiscardProject: {:?}",
+                    assessed.repairs()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_transaction_refuses_staging_restore_that_introduces_protected_only_in_restore() {
+        let staging_only = Marker {
+            schema_version: 1,
+            vault_id: "proj-1".to_owned(),
+            state: ProjectState::Restoring,
+            features: BTreeMap::new(),
+            restore: Some(crate::marker::Restore {
+                phase: crate::marker::RestorePhase::Staging,
+                replaces: Vec::new(),
+                features: BTreeMap::from([(
+                    PROTECTION_FEATURE.to_owned(),
+                    protected_feature_entry(),
+                )]),
+            }),
+        };
+        let staging_bytes = staging_only.encode().expect("encode");
+        let marker_acct = CompanionAccount::Marker {
+            vault_id: "proj-1".to_owned(),
+        }
+        .name();
+        let err = check_transaction(
+            &[(marker_acct.as_str(), Some(staging_bytes.as_slice()))],
+            |_| Ok(None),
+            |_| Ok(Vec::new()),
+        )
+        .expect_err("staging restore adding protected without active marker must be refused");
+        assert!(matches!(err, crate::invariants::Refusal::InvalidMarker(_)));
+
+        // Allowed when `protected` is already Active in `marker.features`.
+        let staging_with_active = Marker {
+            schema_version: 1,
+            vault_id: "proj-1".to_owned(),
+            state: ProjectState::Restoring,
+            features: BTreeMap::from([(PROTECTION_FEATURE.to_owned(), protected_feature_entry())]),
+            restore: Some(crate::marker::Restore {
+                phase: crate::marker::RestorePhase::Staging,
+                replaces: vec![PROTECTION_FEATURE.to_owned()],
+                features: BTreeMap::from([(
+                    PROTECTION_FEATURE.to_owned(),
+                    protected_feature_entry(),
+                )]),
+            }),
+        };
+        let allowed_bytes = staging_with_active.encode().expect("encode");
+        assert!(
+            check_transaction(
+                &[(marker_acct.as_str(), Some(allowed_bytes.as_slice()))],
+                |_| Ok(None),
+                |_| Ok(Vec::new()),
+            )
+            .is_ok()
+        );
     }
 
     #[test]

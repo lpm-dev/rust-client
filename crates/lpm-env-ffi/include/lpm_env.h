@@ -224,19 +224,24 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
                                      size_t *payload_offset, size_t *payload_length,
                                      size_t *keys_offset, size_t *keys_length);
 /* Validate a backup restore against local project protection/conversion states
- * on this Mac and return the mandatory four-stage restore order. Input
- * {backupProjects: [{vaultId, hasRawValues, rawKeys?: {env: [KEY]},
- * hasBrokerItems?, hasProtection?}], localProjects?: [{vaultId, isProtected?,
- * isConverted?, convertedKeys?: {env: [KEY]}, stateUnknown?}]}, at most
- * LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT bytes (at most 10000 projects per
- * list and 100000 total keys). Output {stages: ["protectionAndMarker",
- * "stageDisabledBrokerItems", "writeValues", "activateBrokerItems"], projects:
- * [vaultId]}. Status 2 refuses malformed JSON or invalid vault/env/key names
- * without echoing input. Status 5 refuses with backup.too_large,
- * backup.too_many_projects, backup.duplicate_project {vaultId},
- * backup.inconsistent_project {vaultId}, backup.unknown_local_state {vaultId},
- * backup.protected_project_downgrade {vaultId}, or
- * backup.converted_project_raw_values {vaultId}.
+ * on this Mac and return the mandatory four-stage restore order. Stage 1
+ * (`protectionAndMarker`) writes the active `protected` marker first and then
+ * the protection record directly (never via staging-phase `restore.features`).
+ * Input {backupProjects: [{vaultId, hasRawValues, rawKeys?: {env: [KEY]},
+ * hasBrokerItems?, hasProtection?, backupGeneration?}], localProjects:
+ * [{vaultId, exists, isProtected, isConverted, convertedKeys?: {env: [KEY]},
+ * stateUnknown, localGeneration?}]}, at most LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT
+ * bytes (at most 10000 projects per list and 100000 total keys). Every backup
+ * project must have an explicit localProjects entry (pass exists: false when
+ * absent from this Mac) or planning fails closed with backup.unknown_local_state.
+ * Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
+ * "writeValues", "activateBrokerItems"], projects: [vaultId], writeGenerations:
+ * {vaultId: generation}}. Status 2 refuses malformed JSON, missing required
+ * local state fields, or invalid vault/env/key/generation values without echoing
+ * input. Status 5 refuses with backup.too_large, backup.too_many_projects,
+ * backup.duplicate_project {vaultId}, backup.inconsistent_project {vaultId},
+ * backup.unknown_local_state {vaultId}, backup.protected_project_downgrade
+ * {vaultId}, or backup.converted_project_raw_values {vaultId}.
  * status: 0=planned, 2=invalid input, 3=panic, 5=refused. */
 LPMEnvResult lpm_env_backup_plan_restore(const uint8_t *input, size_t length);
 /* Companion storage: records kept next to an env project's values item in the

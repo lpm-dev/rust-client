@@ -16,7 +16,8 @@ use lpm_env_companion::lifecycle::{Mutation, needs_resume};
 use lpm_env_companion::marker::MAX_RECORD_BYTES;
 use lpm_env_companion::overrides::change::{
     ChangePlan, Edit, EditError, Effect, EnvironmentMove, Inventory, InventoryNeed, PlanError,
-    check_edit, check_purge_names, check_set, check_writable, plan_change, plan_without_values,
+    check_edit, check_purge_names, check_purge_token, check_set, check_writable, plan_change,
+    plan_without_values,
 };
 use lpm_env_companion::overrides::evaluate_all;
 use serde::{Deserialize, Serialize};
@@ -621,9 +622,13 @@ fn edits(
                 values,
                 tokens,
             } => {
-                // Validate environment and key names before copying secret blobs
-                // or enforcing the batch byte cap, preserving the documented refusal order.
+                // Validate environment, key names, and purge token lengths before
+                // copying secret blobs or enforcing the batch byte cap, preserving
+                // the documented refusal order even when `hasValues` is false.
                 check_purge_names(&environments, &keys).map_err(refused(index))?;
+                for &(_, token) in &tokens {
+                    check_purge_token(token).map_err(refused(index))?;
+                }
                 let mut copied_values = Vec::new();
                 if has_values && !values.is_empty() {
                     let mut seen_blobs = std::collections::HashSet::with_capacity(values.len());
@@ -647,7 +652,10 @@ fn edits(
                     let mut seen_blobs = std::collections::HashSet::with_capacity(tokens.len());
                     copied_tokens.reserve(tokens.len());
                     for (blob_index, token) in tokens {
-                        if !seen_blobs.insert(blob_index) || token.len() > MAX_RECORD_BYTES {
+                        if !seen_blobs.insert(blob_index)
+                            || token.is_empty()
+                            || token.len() > MAX_RECORD_BYTES
+                        {
                             continue;
                         }
                         copied = copied.saturating_add(token.len());
@@ -689,7 +697,7 @@ fn refusal_details(error: &PlanError) -> serde_json::Map<String, Value> {
                 EditError::DeniedName(key) | EditError::NulValue(key) => {
                     details.insert("key".to_owned(), json!(key));
                 }
-                EditError::InvalidKey => {}
+                EditError::InvalidKey | EditError::TokenTooShort => {}
             }
         }
         PlanError::TooLarge(bytes) => {

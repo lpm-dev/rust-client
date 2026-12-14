@@ -344,9 +344,19 @@ fn protected_marker_v1_fixture_matches_frozen_shape_and_refuses_reads_and_writes
         assert_eq!(
             frozen_parsed.is_ok(),
             case.valid_under_v084,
-            "{} under frozen v0.84",
+            "{} under frozen v0.84: {frozen_parsed:?}",
             case.name
         );
+        let live_parsed = Marker::parse(&case.vault_id, case.json.as_bytes());
+        assert_eq!(
+            live_parsed.is_ok(),
+            case.valid_under_v084,
+            "{} under live engine: {live_parsed:?}",
+            case.name
+        );
+        if !case.valid_under_v084 {
+            continue;
+        }
         let frozen_marker = frozen_parsed.expect("valid under frozen v0.84");
         if case.refused_under_v084 {
             for op in [
@@ -373,8 +383,7 @@ fn protected_marker_v1_fixture_matches_frozen_shape_and_refuses_reads_and_writes
         }
 
         // Verify live engine canonical round-trip as well.
-        let marker =
-            Marker::parse(&case.vault_id, case.json.as_bytes()).expect("valid under live engine");
+        let marker = live_parsed.expect("valid under live engine");
         assert_eq!(
             marker.encode().expect("encode"),
             case.json.as_bytes(),

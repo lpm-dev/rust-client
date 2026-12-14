@@ -743,6 +743,21 @@ fn reads_protection_gates_protection_record_judgment_and_suppresses_cli_discard(
     assert_eq!(v2["readsProtection"], false);
     assert_eq!(v2["damage"], json!([]));
 
+    // Active protected v1 with empty inventory -> MissingRecord("protection") with repair: null.
+    let (_, missing_prot) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [],
+        }),
+    );
+    assert_eq!(missing_prot["readsProtection"], false);
+    assert_eq!(missing_prot["damage"][0]["code"], "missingRecord");
+    assert_eq!(missing_prot["damage"][0]["kind"], "protection");
+    assert_eq!(missing_prot["damage"][0]["repair"], Value::Null);
+    assert_eq!(missing_prot["repairs"], json!([]));
+
     // Invalid marker + protection record in inventory -> repairs is empty (never DiscardProject).
     let (_, invalid_with_prot) = call(
         lpm_env_companion_assess,

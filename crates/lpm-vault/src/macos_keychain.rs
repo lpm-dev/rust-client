@@ -1087,7 +1087,7 @@ pub(crate) fn read_bytes(service: &str, account: &str) -> Result<Option<Vec<u8>>
 pub(crate) fn read_open_bytes_non_interactive(
     service: &str,
     account: &str,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
     pairs.push((
         unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
@@ -1113,7 +1113,7 @@ pub(crate) fn read_open_bytes_non_interactive(
     let data = value
         .downcast_into::<CFData>()
         .ok_or_else(|| KeychainStorageError::VerificationFailed.to_string())?;
-    Ok(Some(data.bytes().to_vec()))
+    Ok(Some(zeroize::Zeroizing::new(data.bytes().to_vec())))
 }
 
 /// Add an open (no-ACL) Keychain item only if absent, strictly
@@ -1136,6 +1136,7 @@ pub(crate) fn add_open_bytes_non_interactive(
 
 /// Write or replace an open (no-ACL) Keychain item strictly non-interactively,
 /// never triggering Touch ID.
+#[cfg(test)]
 pub(crate) fn write_open_bytes_non_interactive(
     service: &str,
     account: &str,
