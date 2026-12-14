@@ -935,6 +935,50 @@ async fn mcp_serve_calls_a_registry_tool_with_the_stored_login() {
 }
 
 #[tokio::test]
+async fn mcp_serve_refuses_malformed_tool_call_params_as_invalid_params_and_still_calls_without_arguments()
+ {
+    // MCP's `arguments` is an object or left out, so `null` or a string gets
+    // the JSON-RPC invalid-params error, as the reference SDK gives it, before
+    // anything is forwarded. A call that leaves the arguments out still reaches
+    // the registry, on both the initialize and the 2026-07-28 lifecycle.
+    let project = TempProject::empty(r#"{"name":"mcp-serve","version":"1.0.0"}"#);
+    let registry = MockRegistry::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-method", "tools/call"))
+        .and(header("mcp-name", "lpm_account"))
+        .respond_with(rpc_result(json!({
+            "content": [{ "type": "text", "text": "Signed in as alice." }],
+        })))
+        .expect(2)
+        .mount(registry.server())
+        .await;
+    seed_login(&project, &registry, "stored-access");
+
+    for (lifecycle, mut server) in [
+        ("initialize", McpServer::start(&project, &registry.url())),
+        (
+            "2026-07-28",
+            McpServer::start_stateless(&project, &registry.url()),
+        ),
+    ] {
+        for params in [
+            json!({ "name": "lpm_account", "arguments": null }),
+            json!({ "name": "lpm_account", "requestState": null }),
+            json!({ "name": "lpm_account", "arguments": "pool" }),
+        ] {
+            let refused = server.request("tools/call", params);
+            assert_eq!(refused["error"]["code"], -32602, "{lifecycle}: {refused}");
+        }
+        let answered = server.request("tools/call", json!({ "name": "lpm_account" }));
+        assert_eq!(
+            answered["result"]["content"][0]["text"], "Signed in as alice.",
+            "{lifecycle}: {answered}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn mcp_serve_refreshes_a_rejected_login_once_and_retries_the_call() {
     let project = TempProject::empty(r#"{"name":"mcp-serve","version":"1.0.0"}"#);
     let registry = MockRegistry::start().await;
