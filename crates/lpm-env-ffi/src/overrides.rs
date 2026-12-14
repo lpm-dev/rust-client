@@ -622,17 +622,12 @@ fn edits(
                 values,
                 tokens,
             } => {
-                // Validate environment, key names, and deduplicated purge token
-                // lengths before copying secret blobs or enforcing the batch
-                // byte cap, preserving the documented refusal order even when
-                // `hasValues` is false.
+                // Validate environment, key names, and purge token lengths in O(1)
+                // before copying secret blobs or enforcing the batch byte cap,
+                // preserving the documented refusal order even when `hasValues` is false.
                 check_purge_names(&environments, &keys).map_err(refused(index))?;
-                let mut seen_checked_tokens =
-                    std::collections::HashSet::with_capacity(tokens.len());
-                for &(blob_index, token) in &tokens {
-                    if seen_checked_tokens.insert(blob_index) {
-                        check_purge_token(token).map_err(refused(index))?;
-                    }
+                for &(_, token) in &tokens {
+                    check_purge_token(token).map_err(refused(index))?;
                 }
                 let mut copied_values = Vec::new();
                 if has_values && !values.is_empty() {

@@ -999,6 +999,14 @@ impl CompanionBackend for FileCompanion<'_> {
         .map(Some)
     }
 
+    fn read_protection_beside_values(&mut self, vault_id: &str) -> Result<Option<Checked>, String> {
+        if !self.has_values(vault_id)? {
+            return Ok(None);
+        }
+        self.read_checked(&crate::companion::protection::protection_account(vault_id))
+            .map(Some)
+    }
+
     fn read_checked(&mut self, account: &CompanionAccount) -> Result<Checked, String> {
         let Some(folder) = self.folder(account.vault_id())? else {
             return Ok(Checked::Absent);

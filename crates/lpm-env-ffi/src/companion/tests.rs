@@ -713,14 +713,42 @@ fn reads_protection_gates_protection_record_judgment_and_suppresses_cli_discard(
     assert_eq!(without_inv["readsProtection"], false);
     assert_eq!(without_inv["damage"], json!([]));
 
-    // With protection in inventory -> readsProtection is true and malformed bytes are judged
-    // with repair: null (Vault-only).
+    // Without hasValues: true -> readsProtection is false (protection follows values)
+    // and passed protection bytes are ignored.
+    let (_, without_values) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [record_name("protection", None)],
+            "protection": { "bytes": base64(b"not valid json") },
+        }),
+    );
+    assert_eq!(without_values["readsProtection"], false);
+    assert_eq!(without_values["damage"], json!([]));
+
+    let (_, has_values_false) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [record_name("protection", None)],
+            "hasValues": false,
+            "protection": { "bytes": base64(b"not valid json") },
+        }),
+    );
+    assert_eq!(has_values_false["readsProtection"], false);
+    assert_eq!(has_values_false["damage"], json!([]));
+
+    // With protection in inventory AND hasValues: true -> readsProtection is true and
+    // malformed bytes are judged with repair: null (Vault-only).
     let (_, with_inv) = call(
         lpm_env_companion_assess,
         &json!({
             "vaultId": "proj",
             "marker": base64(protected_marker.as_bytes()),
             "inventory": [record_name("protection", None)],
+            "hasValues": true,
             "protection": { "bytes": base64(b"not valid json") },
         }),
     );
@@ -737,6 +765,7 @@ fn reads_protection_gates_protection_record_judgment_and_suppresses_cli_discard(
             "vaultId": "proj",
             "marker": base64(protected_v2_marker.as_bytes()),
             "inventory": [record_name("protection", None)],
+            "hasValues": true,
             "protection": { "bytes": base64(b"{\"schemaVersion\":2}") },
         }),
     );

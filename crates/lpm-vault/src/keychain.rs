@@ -2141,12 +2141,22 @@ fn open_for_repair(
     let access = match storage.claimed_access(vault_id)? {
         Some(ClaimedAccess::Contradictory) => Some(companion_gate::CONTRADICTORY_VALUES),
         None => None,
-        Some(_) => (storage.claimed_access(&crate::companion::account::record_account(
-            crate::companion::overrides::OVERRIDES_KIND,
-            vault_id,
-            None,
-        ))? == Some(ClaimedAccess::Contradictory))
-        .then_some(companion_gate::CONTRADICTORY_RECORD),
+        Some(_) => {
+            let overrides_contradictory =
+                storage.claimed_access(&crate::companion::account::record_account(
+                    crate::companion::overrides::OVERRIDES_KIND,
+                    vault_id,
+                    None,
+                ))? == Some(ClaimedAccess::Contradictory);
+            let protection_contradictory =
+                storage.claimed_access(&crate::companion::account::record_account(
+                    crate::companion::protection::PROTECTION_KIND,
+                    vault_id,
+                    None,
+                ))? == Some(ClaimedAccess::Contradictory);
+            (overrides_contradictory || protection_contradictory)
+                .then_some(companion_gate::CONTRADICTORY_RECORD)
+        }
     };
     Ok((access, opened))
 }

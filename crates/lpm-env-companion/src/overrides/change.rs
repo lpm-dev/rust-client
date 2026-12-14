@@ -984,10 +984,35 @@ impl Overrides {
                     .filter(|value| !value.is_empty())
                     .collect();
 
+                let env_filter: Option<std::collections::HashSet<&str>> = if environments.is_empty()
+                {
+                    None
+                } else {
+                    Some(environments.iter().map(String::as_str).collect())
+                };
+                // Percent-decoding never lengthens a stored value, so tokens
+                // longer than the longest stored override value in scope can
+                // never match and need not enter the automaton.
+                let max_stored_len = self
+                    .environments
+                    .iter()
+                    .filter(|(env, _)| {
+                        env_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.contains(env.as_str()))
+                    })
+                    .flat_map(|(_, names)| names.values())
+                    .filter_map(|named| match &named.decision {
+                        Decision::Set(stored) => Some(stored.len()),
+                        Decision::Unset => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+
                 // Collect both raw and percent-decoded token variants so an
                 // encoded token also matches a raw stored value; the shared
                 // matcher deduplicates tokens, applies the <=8 char boundary
-                // rule, and switches to Aho-Corasick for large batches.
+                // rule, and switches to ContiguousNFA for large batches.
                 let mut decoded_token_storage: Vec<Zeroizing<String>> = Vec::new();
                 let mut decode_buf = Zeroizing::new(Vec::new());
                 for token in tokens {
@@ -998,6 +1023,7 @@ impl Overrides {
                     percent_decode_lossy_into(raw.as_bytes(), &mut decode_buf);
                     if let Ok(decoded_str) = std::str::from_utf8(&decode_buf)
                         && decoded_str.len() >= MIN_PURGE_TOKEN_BYTES
+                        && decoded_str.len() <= max_stored_len
                         && decoded_str != raw
                     {
                         decoded_token_storage.push(Zeroizing::new(decoded_str.to_owned()));
@@ -1007,6 +1033,7 @@ impl Overrides {
                     tokens
                         .iter()
                         .map(|token| token.as_str())
+                        .filter(|token| token.len() <= max_stored_len)
                         .chain(decoded_token_storage.iter().map(|token| token.as_str())),
                 );
                 if keys.is_empty() && value_set.is_empty() && token_matcher.is_none() {
@@ -1024,12 +1051,6 @@ impl Overrides {
                         }
                     })
                     .collect();
-                let env_filter: Option<std::collections::HashSet<&str>> = if environments.is_empty()
-                {
-                    None
-                } else {
-                    Some(environments.iter().map(String::as_str).collect())
-                };
 
                 let mut removed = Vec::new();
                 let mut env_removed = Vec::new();
@@ -1238,10 +1259,11 @@ fn value_matches_any_token(
 }
 
 fn percent_decode_lossy_into(bytes: &[u8], out: &mut Zeroizing<Vec<u8>>) {
-    // Unconditionally zeroize prior active bytes before `len` resets to 0 so
-    // spare capacity never retains a tail of an earlier secret on reuse,
-    // reallocation, or drop (`Vec::zeroize` only wipes `0..len`).
-    out.zeroize();
+    // Wipe only the previously active prefix before resetting length (avoiding
+    // repeated full-capacity memsets across overrides; `Zeroizing<Vec<u8>>`
+    // wipes the full capacity on drop and before growth reallocation).
+    out.as_mut_slice().zeroize();
+    out.clear();
     if out.capacity() < bytes.len() {
         out.reserve(bytes.len());
     }

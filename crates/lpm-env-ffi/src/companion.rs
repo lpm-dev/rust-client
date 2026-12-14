@@ -445,13 +445,14 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                     request.access_damage.as_deref(),
                     request.unfinished.as_deref(),
                 );
-            let reads_protection = reads_protection_record(
-                &request.vault_id,
-                &gate,
-                inventory.as_deref(),
-                request.access_damage.as_deref(),
-                request.unfinished.as_deref(),
-            );
+            let reads_protection = request.has_values == Some(true)
+                && reads_protection_record(
+                    &request.vault_id,
+                    &gate,
+                    inventory.as_deref(),
+                    request.access_damage.as_deref(),
+                    request.unfinished.as_deref(),
+                );
             let assessment = assess_gate(
                 &request.vault_id,
                 gate,

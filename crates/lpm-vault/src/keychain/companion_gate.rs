@@ -45,6 +45,27 @@ impl<S: ProjectStorage> CompanionBackend for KeychainCompanion<'_, S> {
         ))
     }
 
+    /// Never read `protection` with less approval than the values demand.
+    fn read_protection_beside_values(
+        &mut self,
+        vault_id: &str,
+    ) -> Result<Option<crate::companion::Checked>, String> {
+        use crate::companion::Checked;
+        let Some(protected) = values_demand_approval(self.0, vault_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            read_record_following_values(
+                self.0,
+                vault_id,
+                crate::companion::protection::PROTECTION_KIND,
+                "secret protection record",
+                protected,
+            )?
+            .map_or(Checked::Absent, Checked::Present),
+        ))
+    }
+
     fn inventory(&mut self, vault_id: &str) -> Result<Vec<CompanionAccount>, String> {
         let encoded = lpm_env_companion::account::encode_vault_id(vault_id);
         Ok(self
@@ -273,16 +294,32 @@ pub(super) fn read_overrides_record(
     vault_id: &str,
     protected_values: bool,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
-    let overrides_account = record_account(OVERRIDES_KIND, vault_id, None);
+    read_record_following_values(
+        storage,
+        vault_id,
+        OVERRIDES_KIND,
+        "personal overrides",
+        protected_values,
+    )
+}
+
+fn read_record_following_values(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+    kind: &str,
+    label: &str,
+    protected_values: bool,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    let account = record_account(kind, vault_id, None);
     let mut claimed = None;
     if protected_values {
-        match storage.claimed_access(&overrides_account)? {
+        match storage.claimed_access(&account)? {
             None => return Ok(None),
             Some(ClaimedAccess::Contradictory) => return Err(contradictory_record()),
             Some(claim) => {
                 // A record just strengthened claims approval, so a read that
                 // finds it claiming none was weakened in between.
-                let strengthened = match_values_approval(storage, vault_id, &overrides_account)?;
+                let strengthened = match_values_approval(storage, vault_id, &account)?;
                 claimed = Some(if strengthened {
                     ClaimedAccess::RequireApproval
                 } else {
@@ -291,15 +328,14 @@ pub(super) fn read_overrides_record(
             }
         }
     }
-    match storage.read_with_access(&overrides_account)? {
+    match storage.read_with_access(&account)? {
         None => Ok(None),
         Some((bytes, access)) => {
             let bytes = zeroize::Zeroizing::new(bytes);
             match access {
                 ClaimedAccess::Contradictory => Err(contradictory_record()),
                 ClaimedAccess::Automatic if claimed == Some(ClaimedAccess::RequireApproval) => Err(
-                    "the personal overrides' approval changed while they were read; try again"
-                        .to_owned(),
+                    format!("the {label}'s approval changed while it was read; try again"),
                 ),
                 ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => Ok(Some(bytes)),
             }

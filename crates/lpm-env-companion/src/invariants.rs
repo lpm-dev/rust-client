@@ -200,10 +200,17 @@ pub fn check_transaction(
             && (restore.features.contains_key(PROTECTED.name)
                 || restore.replaces.iter().any(|name| name == PROTECTED.name))
         {
-            return Err(Refusal::InvalidMarker(
+            let reason =
                 "protected feature must be updated directly, never staged or replaced via marker.restore"
-                    .to_owned(),
-            ));
+                    .to_owned();
+            return Err(if marker_change.is_some() {
+                Refusal::InvalidMarker(reason)
+            } else {
+                Refusal::InvalidLiveMarker {
+                    vault_id: vault_id.clone(),
+                    reason,
+                }
+            });
         }
         check_written(post_marker.as_ref(), written).map_err(Refusal::Unlisted)?;
 

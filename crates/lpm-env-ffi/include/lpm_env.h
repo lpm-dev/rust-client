@@ -235,7 +235,9 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
  * bytes (at most 10000 projects per list and 100000 total keys). Every backup
  * project must have an explicit localProjects entry (pass exists: false when
  * absent from this Mac) or planning fails closed with backup.unknown_local_state;
- * protected projects require a matching non-zero generation on both sides.
+ * each protected side requires a non-zero generation (backupGeneration when
+ * hasProtection is true, localGeneration when exists and locally protected),
+ * and writeGenerations[vaultId] returns max(local, backup) + 1.
  * Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
  * "writeValues", "activateBrokerItems"], projects: [vaultId], writeGenerations:
  * {vaultId: generation}}. Status 2 refuses malformed JSON, missing required

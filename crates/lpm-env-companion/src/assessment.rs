@@ -139,7 +139,8 @@ pub fn judges_protection(gate: &ProjectGate) -> bool {
 /// Whether a client reads `vault_id`'s `protection` record for an assessment:
 /// only where [`judges_protection`] holds under `gate`, the names-only listing
 /// `inventory` shows the record, and neither `access` damage nor an
-/// unfinishable step (`unfinished`) is reported.
+/// unfinishable step (`unfinished`) is reported. A record left without values
+/// isn't read either, which the client tells itself.
 pub fn reads_protection_record(
     vault_id: &str,
     gate: &ProjectGate,

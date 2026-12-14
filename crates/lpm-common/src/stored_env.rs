@@ -90,11 +90,13 @@ pub fn is_canonical_registry_url(value: &str) -> bool {
     format!("{}{canonical_path}", url.origin().ascii_serialization()) == value
 }
 
-/// Whether `ch` is a control, Unicode Format (`Cf`), variation selector, or
-/// invisible filler character that can spoof visually identical metadata
-/// labels (approved destinations, principals).
+/// Whether `ch` is a control, non-ASCII whitespace, Unicode Format (`Cf`),
+/// reserved default-ignorable, variation selector, or invisible filler
+/// character that can spoof visually identical metadata labels (approved
+/// destinations, principals).
 pub fn is_disallowed_metadata_char(ch: char) -> bool {
     ch.is_control()
+        || (ch != ' ' && ch.is_whitespace())
         || matches!(
             ch,
             '\u{00AD}'
@@ -116,14 +118,13 @@ pub fn is_disallowed_metadata_char(ch: char) -> bool {
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
                 | '\u{FFA0}'
-                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{FFF0}'..='\u{FFFB}'
                 | '\u{110BD}'
                 | '\u{110CD}'
                 | '\u{13430}'..='\u{1343F}'
                 | '\u{1BCA0}'..='\u{1BCA3}'
                 | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0000}'..='\u{E007F}'
-                | '\u{E0100}'..='\u{E01EF}'
+                | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
@@ -204,13 +205,40 @@ impl<'a> PurgeTokenMatcher<'a> {
                 last_word: token.chars().next_back().is_none_or(is_word_char),
             })
             .collect();
+        // Pin ContiguousNFA (never auto-selected dense DFA, which can expand
+        // 17..=100 large tokens by 512x–1024x RAM), falling back to
+        // NoncontiguousNFA if a huge direct Rust batch exceeds ContiguousNFA's
+        // compact state table limits.
         let ac = aho_corasick::AhoCorasick::builder()
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
             .match_kind(aho_corasick::MatchKind::Standard)
             .build(&unique)
-            .expect("non-empty token list builds standard Aho-Corasick automaton");
+            .or_else(|_| {
+                aho_corasick::AhoCorasick::builder()
+                    .kind(Some(aho_corasick::AhoCorasickKind::NoncontiguousNFA))
+                    .match_kind(aho_corasick::MatchKind::Standard)
+                    .build(&unique)
+            })
+            .expect("non-empty token list builds standard Aho-Corasick NFA");
         Some(Self {
             inner: PurgeTokenMatcherInner::Automaton { ac, meta },
         })
+    }
+
+    #[cfg(test)]
+    fn automaton_kind(&self) -> Option<aho_corasick::AhoCorasickKind> {
+        match &self.inner {
+            PurgeTokenMatcherInner::Direct { .. } => None,
+            PurgeTokenMatcherInner::Automaton { ac, .. } => Some(ac.kind()),
+        }
+    }
+
+    #[cfg(test)]
+    fn automaton_memory_usage(&self) -> usize {
+        match &self.inner {
+            PurgeTokenMatcherInner::Direct { .. } => 0,
+            PurgeTokenMatcherInner::Automaton { ac, .. } => ac.memory_usage(),
+        }
     }
 
     /// Whether `haystack` matches any token in this matcher.
@@ -385,12 +413,19 @@ mod tests {
             '\u{FE0F}',
             '\u{FEFF}',
             '\u{FFA0}',
+            '\u{00A0}',
+            '\u{2000}',
+            '\u{202F}',
+            '\u{3000}',
+            '\u{FFF0}',
             '\u{FFF9}',
             '\u{FFFB}',
             '\u{1D173}',
             '\u{1D17A}',
             '\u{E0001}',
+            '\u{E0080}',
             '\u{E0100}',
+            '\u{E0FFF}',
         ] {
             assert!(
                 is_disallowed_metadata_char(ch),
@@ -430,5 +465,22 @@ mod tests {
                 "automaton: {haystack}"
             );
         }
+
+        // 20 x 4 KiB tokens (17..=100 range where auto-select would build a dense DFA)
+        // must use ContiguousNFA with bounded memory (< 2 MiB vs ~82 MiB for DFA).
+        let medium_tokens: Vec<String> = (0..20)
+            .map(|i| format!("tok_{i:02}_{}", "x".repeat(4_090)))
+            .collect();
+        let medium_matcher =
+            PurgeTokenMatcher::new(medium_tokens.iter().map(String::as_str)).expect("matcher");
+        assert_eq!(
+            medium_matcher.automaton_kind(),
+            Some(aho_corasick::AhoCorasickKind::ContiguousNFA)
+        );
+        assert!(
+            medium_matcher.automaton_memory_usage() < 2 * 1024 * 1024,
+            "ContiguousNFA memory must stay compact, got {} bytes",
+            medium_matcher.automaton_memory_usage()
+        );
     }
 }

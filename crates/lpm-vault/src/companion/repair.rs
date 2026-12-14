@@ -12,7 +12,6 @@ use super::graph::PROTECTED;
 use super::lifecycle::{FoundMarker, execute, plan_discard};
 use super::marker::Marker;
 use super::overrides::OVERRIDES_KIND;
-use super::protection::protection_account;
 use super::{Checked, CompanionBackend, Opened};
 
 /// What's damaged in one project's newer data, and how each problem is
@@ -134,9 +133,9 @@ pub(crate) fn inventory_has_protection(inventory: &[CompanionAccount]) -> bool {
 /// project found in this lock scope: its gate, or why its interrupted step
 /// can never be finished. Records aren't read with damaged access or such a
 /// step, since the approval that protects them can't be told, or what they
-/// hold can't be trusted. Otherwise the overrides record is read only where
-/// the listing shows it and the engine judges what it holds, and only beside
-/// values.
+/// hold can't be trusted. Otherwise the overrides and protection records (both
+/// following values) are read only where the listing shows each record and the
+/// engine judges what it holds, and only beside values.
 pub(crate) fn review(
     backend: &mut impl CompanionBackend,
     vault_id: &str,
@@ -189,14 +188,16 @@ pub(crate) fn review(
         reads_protection_record(vault_id, &gate, Some(&inventory), access, unfinished);
     let mut unreadable_protection = None;
     let protection = if protection_is_judged {
-        Some(match backend.read_checked(&protection_account(vault_id))? {
-            Checked::Present(bytes) => Some(bytes),
-            Checked::Absent => None,
-            Checked::Unreadable(reason) => {
-                unreadable_protection = Some(reason);
-                Some(zeroize::Zeroizing::new(Vec::new()))
-            }
-        })
+        backend
+            .read_protection_beside_values(vault_id)?
+            .map(|checked| match checked {
+                Checked::Present(bytes) => Some(bytes),
+                Checked::Absent => None,
+                Checked::Unreadable(reason) => {
+                    unreadable_protection = Some(reason);
+                    Some(zeroize::Zeroizing::new(Vec::new()))
+                }
+            })
     } else {
         None
     };
