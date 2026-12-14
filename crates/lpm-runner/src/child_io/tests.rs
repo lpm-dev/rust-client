@@ -29,10 +29,13 @@ fn test_patterns() -> Vec<Arc<PatternSet>> {
 mod fallback_tests {
     use super::*;
     use crate::execution::ExecutionSignals;
+    use lpm_common::secret_mask::register_active_patterns;
 
     #[test]
     fn fallback_pre_spawn_stop_requested_returns_nonzero_or_error() {
         let stop = AtomicBool::new(true);
+        let patterns = test_patterns();
+        let _guard = register_active_patterns(Arc::clone(&patterns[0]));
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "echo ok"]);
         let result = run_cancellable(&mut cmd, &stop, None);
@@ -875,10 +878,27 @@ mod unix_tests {
                 format!(
                     "printf 'VIA_STDIN=%s\\n' '{secret}' >&0 2>/dev/null || true; \
                      printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
+                     t=$(tty 2>/dev/null || true); \
+                     if [ -n \"$t\" ]; then printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\" 2>/dev/null || true; fi; \
                      if [ -n '{extra_fd}' ]; then printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd} 2>/dev/null || true; fi; \
                      printf 'VIA_STDOUT=%s\\n' '{secret}'"
                 )
             }
+            "ctrl_z_stalled_stdout" => format!(
+                "printf 'READY_STALL_Z\\n' >&2; \
+                 i=0; while [ $i -lt 3000 ]; do printf 'FLOOD:%s:0123456789abcdef\\n' '{secret}'; i=$((i+1)); done; \
+                 printf 'DONE_STALL_Z\\n' >&2"
+            ),
+            "tstp_exit_race" => String::from(
+                "trap 'exit 7' TSTP; \
+                 printf 'READY_TSTP_EXIT\\n'; \
+                 i=0; while [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; exit 0",
+            ),
+            "bg_tty_stdin_file_out" => String::from(
+                "printf 'READY_BG_FILE\\n'; \
+                 IFS= read -r line; \
+                 printf 'GOT_BG_FILE:%s\\n' \"$line\"",
+            ),
             "relative_cwd_path_check" => {
                 let dir = std::env::var("LPM_TEST_REL_DIR").expect("rel dir");
                 let mut rel_cmd = Command::new("mytool");
@@ -1087,11 +1107,7 @@ mod unix_tests {
             None
         }
 
-        fn wait_exit(&self, raw: &mut Vec<u8>, timeout: Duration) -> i32 {
-            let ev = self
-                .wait_event_matching("EXITED ", raw, timeout)
-                .expect("relay did not emit EXITED within timeout");
-            // Drain any final buffered PTY bytes briefly after exit.
+        fn settle_master(&self, raw: &mut Vec<u8>) {
             let settle = Instant::now() + Duration::from_millis(120);
             while Instant::now() < settle {
                 if let Some(master) = &self.master
@@ -1100,6 +1116,13 @@ mod unix_tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
+        }
+
+        fn wait_exit(&self, raw: &mut Vec<u8>, timeout: Duration) -> i32 {
+            let ev = self
+                .wait_event_matching("EXITED ", raw, timeout)
+                .expect("relay did not emit EXITED within timeout");
+            self.settle_master(raw);
             ev["EXITED ".len()..].parse().expect("exit code")
         }
     }
@@ -1811,6 +1834,7 @@ mod unix_tests {
                 _ => {}
             }
         }
+        harness.settle_master(&mut raw);
         assert!(!saw_second_stop, "external SIGTSTP + fg stopped twice");
         assert_eq!(exit_code, Some(0));
         let text = String::from_utf8_lossy(&raw);
@@ -1855,6 +1879,7 @@ mod unix_tests {
                 _ => {}
             }
         }
+        harness.settle_master(&mut raw);
         assert!(
             !saw_stop,
             "foreground child hit spurious SIGTTOU at startup"
@@ -2310,6 +2335,276 @@ mod unix_tests {
         assert_eq!(
             waiting, 0,
             "secret-bearing typeahead must not be pushed back via TIOCSTI, got {waiting} bytes"
+        );
+    }
+
+    #[test]
+    fn pty_mode_ctrl_z_behind_stalled_stdout_pipe_suspends_promptly_and_resumes_on_fg() {
+        let secret = test_secret_value();
+        let (out_r, out_w) = open_pipe_cloexec().expect("stalled out pipe");
+
+        // `stdout` is an unread pipe (like `lpm run build | less`), `stderr`
+        // and `stdin` are the outer PTY.
+        let mut harness = PtyTestHarness::spawn(
+            "ctrl_z_stalled_stdout",
+            None,
+            Some(Stdio::from(out_w)),
+            None,
+            &[],
+            false,
+        );
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_STALL_Z",
+                Duration::from_secs(5)
+            ),
+            "stalled stdout helper never ready: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        // Let the child fill the outer stdout pipe completely while nobody reads `out_r`.
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Send `SIGTSTP` while `out_w` is full — must suspend promptly instead of hanging.
+        let t0 = Instant::now();
+        harness.send_host_cmd("TSTP");
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(2))
+            .expect("SIGTSTP behind a full outer stdout pipe must suspend promptly");
+        assert_eq!(stopped, format!("STOPPED {}", libc::SIGTSTP));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "SIGTSTP took too long behind full pipe: {:?}",
+            t0.elapsed()
+        );
+
+        // Now start draining `out_r` (simulating `fg` resuming `less`) and resume the relay.
+        let drain_handle = std::thread::spawn(move || read_fd_to_end(out_r));
+        harness.send_host_cmd("FG");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(6));
+        drop(harness);
+        let stdout = String::from_utf8(drain_handle.join().expect("join stdout")).expect("utf8");
+        let tty_text = String::from_utf8_lossy(&raw);
+
+        assert_eq!(code, 0);
+        assert!(tty_text.contains("DONE_STALL_Z"), "{tty_text:?}");
+        assert!(!stdout.contains(&secret), "secret leaked into stdout pipe");
+        assert!(
+            stdout.matches("[hidden:API_TOKEN]").count() >= 3000,
+            "resumed stdout pipe lost lines across SIGTSTP: got {}",
+            stdout.matches("[hidden:API_TOKEN]").count()
+        );
+    }
+
+    #[test]
+    fn pipe_mode_stalled_outer_pipe_after_child_exit_does_not_busy_spin_cpu() {
+        fn self_cpu_time() -> Duration {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: Valid `rusage` buffer for `RUSAGE_SELF`.
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+                0
+            );
+            // SAFETY: `getrusage` succeeded.
+            let usage = unsafe { usage.assume_init() };
+            let secs = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec).max(0) as u64;
+            let usecs = (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec).max(0) as u64;
+            Duration::from_secs(secs) + Duration::from_micros(usecs)
+        }
+
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Child writes ~90 KiB (> OS pipe buffer) and exits, firing `SIGCHLD`
+        // onto `wake_fd` while `out_r` stays unread for 400 ms.
+        let line = format!("SPIN:{secret}:0123456789abcdef0123456789abcdef\\n");
+        let script = format!("i=0; while [ $i -lt 1600 ]; do printf \"{line}\"; i=$((i+1)); done");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let reader_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            read_fd_to_end(out_r)
+        });
+        let err_handle = std::thread::spawn(move || read_fd_to_end(err_r));
+
+        let cpu_before = self_cpu_time();
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("stalled pipe run");
+        let cpu_delta = self_cpu_time().saturating_sub(cpu_before);
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+
+        let stdout = String::from_utf8(reader_handle.join().expect("join stdout")).expect("utf8");
+        let _ = err_handle.join();
+
+        assert_eq!(status.code(), Some(0));
+        assert!(
+            cpu_delta < Duration::from_millis(200),
+            "relay busy-spun CPU while waiting on stalled outer pipe: cpu={cpu_delta:?}"
+        );
+        assert!(!stdout.contains(&secret), "secret leaked");
+        assert_eq!(
+            stdout.matches("[hidden:API_TOKEN]").count(),
+            1600,
+            "trailing masked output was dropped behind stalled outer pipe"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_slow_downstream_reader_receives_all_trailing_output_after_child_exit() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Child writes 1,800 lines (~100 KiB) and exits immediately.
+        let line = format!("SLOW:{secret}:0123456789abcdef0123456789abcdef\\n");
+        let script = format!("i=0; while [ $i -lt 1800 ]; do printf \"{line}\"; i=$((i+1)); done");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        // Slow downstream reader consumes only 8 KiB every 60 ms (~750 ms total,
+        // intentionally exceeding both tight post_exit_drain and post_exit_max_drain).
+        let reader_handle = std::thread::spawn(move || {
+            let mut file = std::fs::File::from(out_r);
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        out.extend_from_slice(&chunk[..n]);
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            out
+        });
+        let err_handle = std::thread::spawn(move || read_fd_to_end(err_r));
+
+        let timers = InterposerTimers {
+            post_exit_drain: Duration::from_millis(80),
+            post_exit_max_drain: Duration::from_millis(160),
+            ..InterposerTimers::default()
+        };
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions { arg0: None, timers },
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("slow reader pipe run");
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+
+        let stdout = String::from_utf8(reader_handle.join().expect("join stdout")).expect("utf8");
+        let _ = err_handle.join();
+
+        assert_eq!(status.code(), Some(0));
+        assert!(!stdout.contains(&secret), "secret leaked");
+        assert_eq!(
+            stdout.matches("[hidden:API_TOKEN]").count(),
+            1800,
+            "slow downstream reader lost trailing output after child exit"
+        );
+    }
+
+    #[test]
+    fn pty_mode_tty_stdin_with_file_stdout_started_in_background_stops_with_sigttin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("dev.log");
+        let out_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .expect("open out log");
+        let err_file = out_file.try_clone().expect("clone err log");
+
+        // Mirrors `lpm run dev > dev.log 2>&1 &`: stdin is the outer TTY,
+        // stdout & stderr are regular files, started in background.
+        let mut harness = PtyTestHarness::spawn(
+            "bg_tty_stdin_file_out",
+            None,
+            Some(Stdio::from(out_file)),
+            Some(Stdio::from(err_file)),
+            &[],
+            true,
+        );
+        let mut raw = Vec::new();
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("background job with TTY stdin and file stdout must stop on SIGTTIN");
+        assert_eq!(stopped, format!("STOPPED {}", libc::SIGTTIN));
+
+        harness.send_host_cmd("FG");
+        std::thread::sleep(Duration::from_millis(80));
+        write_master(harness.master(), b"fg-input\n");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        drop(harness);
+        assert_eq!(code, 0);
+        let log_text = std::fs::read_to_string(&log_path).expect("read dev.log");
+        assert!(
+            log_text.contains("GOT_BG_FILE:fg-input"),
+            "resumed file-redirected job did not receive fg input: {log_text:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_external_sigtstp_while_child_exits_preserves_exit_code_instead_of_shim_error() {
+        let mut harness = PtyTestHarness::spawn("tstp_exit_race", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_TSTP_EXIT",
+                Duration::from_secs(5)
+            ),
+            "tstp_exit_race helper never ready"
+        );
+
+        harness.send_host_cmd("TSTP");
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(
+            code,
+            7,
+            "child exit during external SIGTSTP wait must preserve exit code 7 instead of ShimError: {}",
+            String::from_utf8_lossy(&raw)
         );
     }
 }

@@ -68,7 +68,7 @@ pub(super) fn run(
         }
     })));
 
-    let result = match (prepared_wait, stop) {
+    match (prepared_wait, stop) {
         (Some(wait), _) => wait.wait(&mut child),
         (None, StopControl::Flag(flag)) => loop {
             match child.try_wait() {
@@ -88,9 +88,7 @@ pub(super) fn run(
             let _ = crate::ports::terminate_child_process_tree(&mut child);
             Err(LpmError::Internal("missing prepared signal wait".into()))
         }
-    };
-
-    result
+    }
 }
 
 fn pump_stream(mut reader: impl Read, is_stderr: bool, patterns: Arc<PatternSet>) {

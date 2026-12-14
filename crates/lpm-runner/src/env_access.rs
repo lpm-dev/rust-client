@@ -347,6 +347,7 @@ pub(crate) fn cached_classification(
     classification
 }
 
+#[cfg(unix)]
 pub(crate) fn check_spawn_allowed() -> std::io::Result<()> {
     let scope = CURRENT.with_borrow(Clone::clone);
     match scope {

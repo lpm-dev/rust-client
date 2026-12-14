@@ -268,7 +268,11 @@ pub fn active_pattern_sets() -> Vec<Arc<PatternSet>> {
 }
 
 /// Applies `sets` to `input` using a single unified automaton, borrowing with
-/// zero heap allocations when nothing matches.
+/// zero heap allocations when `sets.len() <= 1` and nothing matches.
+///
+/// Callers masking multiple fields should pre-merge once (via
+/// [`active_merged_pattern_set`] or [`collect_effective_pattern_sets`], which
+/// returns at most one merged set) so no automaton is rebuilt per field.
 pub fn apply_pattern_sets_bytes<'a>(sets: &[Arc<PatternSet>], input: &'a [u8]) -> Cow<'a, [u8]> {
     if sets.is_empty() || input.is_empty() {
         return Cow::Borrowed(input);
@@ -281,7 +285,11 @@ pub fn apply_pattern_sets_bytes<'a>(sets: &[Arc<PatternSet>], input: &'a [u8]) -
 }
 
 /// Applies `sets` to `input` using a single unified automaton, borrowing with
-/// zero heap allocations when nothing matches.
+/// zero heap allocations when `sets.len() <= 1` and nothing matches.
+///
+/// Callers masking multiple fields should pre-merge once (via
+/// [`active_merged_pattern_set`] or [`collect_effective_pattern_sets`], which
+/// returns at most one merged set) so no automaton is rebuilt per field.
 pub fn apply_pattern_sets_str<'a>(sets: &[Arc<PatternSet>], input: &'a str) -> Cow<'a, str> {
     if sets.is_empty() || input.is_empty() {
         return Cow::Borrowed(input);
@@ -352,89 +360,65 @@ pub fn mask_active_str_panic_safe<'a>(input: &'a str) -> Cow<'a, str> {
     mask_str(&merged, input)
 }
 
-/// Collects a deduplicated slice of `extra` plus all globally active patterns.
-pub fn collect_effective_pattern_sets(extra: Option<&Arc<PatternSet>>) -> Vec<Arc<PatternSet>> {
+fn effective_pattern_set(extra: Option<&Arc<PatternSet>>) -> Option<Arc<PatternSet>> {
     let extra = extra.filter(|p| !p.is_empty());
     let has_active = has_active_patterns();
     if extra.is_none() && !has_active {
-        return Vec::new();
+        return None;
     }
     let active = if has_active {
-        Some(active_pattern_snapshot())
+        let m = active_merged_pattern_set();
+        (!m.is_empty()).then_some(m)
     } else {
         None
     };
-    let cap = usize::from(extra.is_some()) + active.as_ref().map_or(0, |s| s.len());
-    let mut sets = Vec::with_capacity(cap);
-    if let Some(set) = extra {
-        sets.push(Arc::clone(set));
-    }
-    if let Some(active) = active {
-        for set in active.iter() {
-            if !sets
-                .iter()
-                .any(|existing| ActiveRegistry::same_pattern_set(existing, set))
-            {
-                sets.push(Arc::clone(set));
+    match (extra, active) {
+        (None, None) => None,
+        (Some(e), None) => Some(Arc::clone(e)),
+        (None, Some(a)) => Some(a),
+        (Some(e), Some(a)) => {
+            if ActiveRegistry::same_pattern_set(e, &a) {
+                Some(a)
+            } else {
+                Some(PatternSet::merge(&[Arc::clone(e), a]))
             }
         }
     }
-    sets
+}
+
+/// Collects `extra` plus all globally active patterns into a single pre-merged
+/// [`PatternSet`] (0 or 1 element), so downstream per-field calls to
+/// [`apply_pattern_sets_str`] / [`apply_pattern_sets_bytes`] never recompile
+/// the automaton per field.
+pub fn collect_effective_pattern_sets(extra: Option<&Arc<PatternSet>>) -> Vec<Arc<PatternSet>> {
+    effective_pattern_set(extra).into_iter().collect()
 }
 
 /// Masks `input` with an optional caller-owned pattern set plus all globally
-/// active pattern sets, avoiding duplicate scans when `extra` is also
-/// registered globally.
+/// active pattern sets using a single unified automaton.
 pub fn mask_bytes_with_active<'a>(
     extra: Option<&Arc<PatternSet>>,
     input: &'a [u8],
 ) -> Cow<'a, [u8]> {
-    let extra = extra.filter(|p| !p.is_empty());
-    if input.is_empty() || (extra.is_none() && !has_active_patterns()) {
+    if input.is_empty() {
         return Cow::Borrowed(input);
     }
-    let mut current = match extra {
-        Some(set) => mask_bytes_cow(set, input),
-        None => Cow::Borrowed(input),
+    let Some(merged) = effective_pattern_set(extra) else {
+        return Cow::Borrowed(input);
     };
-    if has_active_patterns() {
-        let active = active_pattern_snapshot();
-        for set in active.iter() {
-            if extra.is_some_and(|e| ActiveRegistry::same_pattern_set(e, set)) {
-                continue;
-            }
-            if let Cow::Owned(masked) = mask_bytes_cow(set, current.as_ref()) {
-                current = Cow::Owned(masked);
-            }
-        }
-    }
-    current
+    mask_bytes_cow(&merged, input)
 }
 
 /// Masks `input` with an optional caller-owned pattern set plus all globally
-/// active pattern sets, avoiding duplicate scans when `extra` is also
-/// registered globally.
+/// active pattern sets using a single unified automaton.
 pub fn mask_str_with_active<'a>(extra: Option<&Arc<PatternSet>>, input: &'a str) -> Cow<'a, str> {
-    let extra = extra.filter(|p| !p.is_empty());
-    if input.is_empty() || (extra.is_none() && !has_active_patterns()) {
+    if input.is_empty() {
         return Cow::Borrowed(input);
     }
-    let mut current = match extra {
-        Some(set) => mask_str(set, input),
-        None => Cow::Borrowed(input),
+    let Some(merged) = effective_pattern_set(extra) else {
+        return Cow::Borrowed(input);
     };
-    if has_active_patterns() {
-        let active = active_pattern_snapshot();
-        for set in active.iter() {
-            if extra.is_some_and(|e| ActiveRegistry::same_pattern_set(e, set)) {
-                continue;
-            }
-            if let Cow::Owned(masked) = mask_str(set, current.as_ref()) {
-                current = Cow::Owned(masked);
-            }
-        }
-    }
-    current
+    mask_str(&merged, input)
 }
 
 /// Masks every string leaf, matching JSON number, and matching object key
@@ -468,23 +452,9 @@ fn mask_json_value_inner(
     value: &mut serde_json::Value,
     mask_keys: bool,
 ) {
-    let extra = extra.filter(|p| !p.is_empty());
-    let has_active = has_active_patterns();
-    if extra.is_none() && !has_active {
+    let Some(merged) = effective_pattern_set(extra) else {
         return;
-    }
-    let active_snapshot;
-    let combined_sets;
-    let sets: &[Arc<PatternSet>] = if extra.is_none() {
-        active_snapshot = active_pattern_snapshot();
-        &active_snapshot
-    } else {
-        combined_sets = collect_effective_pattern_sets(extra);
-        &combined_sets
     };
-    if sets.is_empty() {
-        return;
-    }
 
     struct StackStr<const N: usize> {
         buf: [u8; N],
@@ -517,7 +487,7 @@ fn mask_json_value_inner(
     while let Some(node) = stack.pop() {
         match node {
             serde_json::Value::String(text) => {
-                if let Cow::Owned(masked) = apply_pattern_sets_str(sets, text) {
+                if let Cow::Owned(masked) = mask_str(&merged, text) {
                     *text = masked;
                 }
             }
@@ -527,13 +497,13 @@ fn mask_json_value_inner(
                 if write!(buf, "{num}").is_ok() {
                     let rendered = buf.as_str();
                     if rendered.len() >= super::MIN_PATTERN_BYTES
-                        && let Cow::Owned(masked) = apply_pattern_sets_str(sets, rendered)
+                        && let Cow::Owned(masked) = mask_str(&merged, rendered)
                     {
                         *node = serde_json::Value::String(masked);
                     }
                 } else {
                     let rendered = num.to_string();
-                    if let Cow::Owned(masked) = apply_pattern_sets_str(sets, &rendered) {
+                    if let Cow::Owned(masked) = mask_str(&merged, &rendered) {
                         *node = serde_json::Value::String(masked);
                     }
                 }
@@ -545,7 +515,7 @@ fn mask_json_value_inner(
                 if mask_keys {
                     let mut changed_keys: Vec<(String, String)> = Vec::new();
                     for key in map.keys() {
-                        if let Cow::Owned(masked) = apply_pattern_sets_str(sets, key) {
+                        if let Cow::Owned(masked) = mask_str(&merged, key) {
                             changed_keys.push((key.clone(), masked));
                         }
                     }
@@ -958,6 +928,41 @@ mod tests {
                 !rendered.contains("abcde") && !rendered.contains("secret-9999"),
                 "overlapping substring set leaked outer secret parts: {rendered:?}"
             );
+        }
+    }
+
+    #[test]
+    fn mask_with_active_and_collect_effective_merge_overlapping_sets_without_order_leaks() {
+        let _serial = lock_active_tests();
+        let inner_val = "inner-sub-secret-88";
+        let outer_val = format!("LEFTPART-{inner_val}-RIGHTPART");
+        let set_inner = PatternSet::build(&[SecretInput::value("INNER", inner_val)]);
+        let set_outer = PatternSet::build(&[SecretInput::value("OUTER", outer_val.clone())]);
+
+        // 1. INNER registered globally, OUTER passed as `extra`.
+        {
+            let _g = register_active_patterns(Arc::clone(&set_inner));
+            let effective = collect_effective_pattern_sets(Some(&set_outer));
+            assert_eq!(
+                effective.len(),
+                1,
+                "collect_effective_pattern_sets must return a single pre-merged set"
+            );
+            let masked_str = mask_str_with_active(Some(&set_outer), &outer_val);
+            assert_eq!(masked_str, "[hidden:OUTER]");
+            let masked_bytes = mask_bytes_with_active(Some(&set_outer), outer_val.as_bytes());
+            assert_eq!(masked_bytes.as_ref(), b"[hidden:OUTER]");
+        }
+
+        // 2. OUTER registered globally, INNER passed as `extra`.
+        {
+            let _g = register_active_patterns(Arc::clone(&set_outer));
+            let effective = collect_effective_pattern_sets(Some(&set_inner));
+            assert_eq!(effective.len(), 1);
+            let masked_str = mask_str_with_active(Some(&set_inner), &outer_val);
+            assert_eq!(masked_str, "[hidden:OUTER]");
+            let masked_bytes = mask_bytes_with_active(Some(&set_inner), outer_val.as_bytes());
+            assert_eq!(masked_bytes.as_ref(), b"[hidden:OUTER]");
         }
     }
 }

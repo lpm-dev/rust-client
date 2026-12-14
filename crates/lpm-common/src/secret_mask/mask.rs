@@ -330,11 +330,13 @@ impl PatternSet {
     }
 
     /// Merges zero or more compiled [`PatternSet`]s into a single union
-    /// automaton. Zero-cost (`Arc::clone`) when exactly one non-empty set is
+    /// automaton. Zero-cost (`Arc::clone`) when zero or one non-empty set is
     /// present; rebuilds one combined automaton when multiple distinct sets are
     /// active so streaming idle releases and overlapping substrings never suffer
     /// from chained-masker leaks or registration-order dependence.
     pub fn merge(sets: &[Arc<Self>]) -> Arc<Self> {
+        static EMPTY_MERGED: std::sync::OnceLock<Arc<PatternSet>> = std::sync::OnceLock::new();
+
         let mut non_empty: Vec<&Arc<Self>> = Vec::with_capacity(sets.len());
         for set in sets {
             if !set.is_empty()
@@ -347,19 +349,16 @@ impl PatternSet {
             }
         }
         match non_empty.len() {
-            0 => Self::build(&[]),
+            0 => Arc::clone(EMPTY_MERGED.get_or_init(|| Self::build(&[]))),
             1 => Arc::clone(non_empty[0]),
             _ => {
                 let total: usize = non_empty.iter().map(|s| s.sources.len()).sum();
                 let mut combined: Vec<SecretInput> = Vec::with_capacity(total);
+                let mut seen: std::collections::HashSet<(&str, super::SecretKind, &[u8])> =
+                    std::collections::HashSet::with_capacity(total);
                 for set in non_empty {
                     for input in &set.sources {
-                        let duplicate = combined.iter().any(|existing| {
-                            existing.key == input.key
-                                && existing.kind == input.kind
-                                && existing.value.as_slice() == input.value.as_slice()
-                        });
-                        if !duplicate {
+                        if seen.insert((input.key.as_str(), input.kind, input.value.as_slice())) {
                             combined.push(input.clone());
                         }
                     }

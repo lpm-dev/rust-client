@@ -105,7 +105,7 @@ const MUNDANE_KV_KEYS: &[&str] = &[
 ];
 
 /// Classification of an input secret fed into [`super::PatternSet::build`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SecretKind {
     /// Ordinary hidden environment variable. Set `force_secret` when `lpm.json`
     /// explicitly marks the key `secret: true`, overriding the setting-shaped

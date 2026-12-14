@@ -209,6 +209,49 @@ pub(super) fn is_tty(fd: RawFd) -> bool {
     unsafe { libc::isatty(fd) == 1 }
 }
 
+/// Returns `true` when `fd` refers to a regular file or `/dev/null` (neither
+/// blocks on a downstream reader, so outward writes can flush full buffers in
+/// one syscall without `POLLOUT` or `PIPE_BUF` slicing).
+pub(super) fn is_regular_file_or_dev_null(fd: RawFd) -> bool {
+    static DEV_NULL_ID: std::sync::OnceLock<Option<(libc::dev_t, libc::dev_t)>> =
+        std::sync::OnceLock::new();
+
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `st` points to valid `stat` storage.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstat` succeeded.
+    let st = unsafe { st.assume_init() };
+    let file_type = st.st_mode & libc::S_IFMT;
+    if file_type == libc::S_IFREG {
+        return true;
+    }
+    if file_type == libc::S_IFCHR {
+        let dev_null = DEV_NULL_ID.get_or_init(|| {
+            let mut null_st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+            // SAFETY: Static NUL-terminated path and valid `stat` buffer.
+            if unsafe { libc::stat(c"/dev/null".as_ptr(), null_st.as_mut_ptr()) } == 0 {
+                // SAFETY: `stat` succeeded.
+                let null_st = unsafe { null_st.assume_init() };
+                Some((null_st.st_dev, null_st.st_rdev))
+            } else {
+                None
+            }
+        });
+        return *dev_null == Some((st.st_dev, st.st_rdev));
+    }
+    false
+}
+
+/// Returns `true` when `fd` was opened with write permission (`O_WRONLY` or
+/// `O_RDWR`).
+pub(super) fn is_fd_writable(fd: RawFd) -> bool {
+    // SAFETY: `F_GETFL` is safe on any integer fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+}
+
 /// Returns `true` when `a` and `b` refer to the same underlying file/pipe/tty
 /// (`st_dev` and `st_ino` match).
 pub(super) fn same_open_file(a: RawFd, b: RawFd) -> bool {
@@ -341,19 +384,40 @@ pub(super) fn collect_inherited_extra_fds(keep_open: &[RawFd]) -> Vec<RawFd> {
     )))]
     let fd_dir = "/proc/self/fd";
 
-    let Ok(entries) = std::fs::read_dir(fd_dir) else {
-        return Vec::new();
-    };
     let mut extras = Vec::new();
-    for entry in entries.flatten() {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<RawFd>().ok())
-        else {
-            continue;
-        };
-        if fd < 3 || keep_open.contains(&fd) {
+    if let Ok(entries) = std::fs::read_dir(fd_dir) {
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<RawFd>().ok())
+            else {
+                continue;
+            };
+            if fd < 3 || keep_open.contains(&fd) {
+                continue;
+            }
+            // SAFETY: `F_GETFD` is safe on any integer fd.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                extras.push(fd);
+            }
+        }
+        return extras;
+    }
+
+    // Fail-closed fallback when `/dev/fd` or `/proc/self/fd` is unavailable:
+    // probe open descriptors up to a bounded cap so extra inherited fds are
+    // still closed instead of silently leaking through.
+    // SAFETY: `sysconf(_SC_OPEN_MAX)` is always safe.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = if open_max > 3 {
+        (open_max as RawFd).min(1024)
+    } else {
+        1024
+    };
+    for fd in 3..limit {
+        if keep_open.contains(&fd) {
             continue;
         }
         // SAFETY: `F_GETFD` is safe on any integer fd.

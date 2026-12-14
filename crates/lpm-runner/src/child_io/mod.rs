@@ -115,6 +115,7 @@ impl StopControl<'_> {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn check_result(&self, fallback_status: ExitStatus) -> Result<ExitStatus, LpmError> {
         match self {
             Self::Signals(signals) => {
@@ -147,6 +148,21 @@ impl StopControl<'_> {
     }
 }
 
+/// Configures stdin and descriptor hardening on piped child launchers outside
+/// `child_io` (such as cached tee and prefixed runners) when secret masking is
+/// active, taking the zero-overhead inherited-stdin fast path otherwise.
+pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::configure_piped_child_hardening(command)
+    }
+    #[cfg(not(unix))]
+    {
+        command.stdin(std::process::Stdio::inherit());
+        Ok(())
+    }
+}
+
 /// Restores outer terminal raw mode from the process panic hook before any
 /// panic diagnostic is written to stderr, and halts raw stdin forwarding.
 ///
@@ -161,6 +177,10 @@ pub fn restore_terminal_on_panic() {
 /// Runs `command` in the foreground under `signals`, taking the zero-overhead
 /// inherited-stdio fast path when no secret-masking patterns are active and
 /// routing through the PTY/pipe masking interposer otherwise.
+///
+/// Signal-terminated children return their raw [`ExitStatus`] faithfully; LPM
+/// maps signal exits to `128 + signal` at the CLI/runner layer rather than
+/// re-raising, matching existing `lpm run` signal-forwarding contracts.
 pub fn run_with_signals(
     command: &mut Command,
     signals: &ExecutionSignals,

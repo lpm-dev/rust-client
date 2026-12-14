@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -86,11 +86,13 @@ pub(super) struct ExecSpec {
 
 impl ExecSpec {
     pub(super) fn from_command(command: &Command, arg0: Option<&OsStr>) -> io::Result<Self> {
-        let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        let mut env_map: BTreeMap<OsString, Zeroizing<Vec<u8>>> = std::env::vars_os()
+            .map(|(k, v)| (k, Zeroizing::new(v.into_vec())))
+            .collect();
         for (key, value) in command.get_envs() {
             match value {
                 Some(val) => {
-                    env_map.insert(key.to_os_string(), val.to_os_string());
+                    env_map.insert(key.to_os_string(), Zeroizing::new(val.as_bytes().to_vec()));
                 }
                 None => {
                     env_map.remove(key);
@@ -102,7 +104,7 @@ impl ExecSpec {
         let cwd_path = command.get_current_dir();
         let search_path = env_map
             .get(OsStr::new("PATH"))
-            .map_or_else(|| OsStr::new("/usr/bin:/bin"), OsString::as_os_str);
+            .map_or_else(|| OsStr::new("/usr/bin:/bin"), |v| OsStr::from_bytes(v));
         let resolved_path = resolve_program(program, search_path, cwd_path)?;
 
         let resolved_program = os_to_cstring(resolved_path.as_os_str())?;
@@ -132,7 +134,7 @@ impl ExecSpec {
         let mut envp_storage: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(env_map.len());
         for (key, value) in &env_map {
             let key_bytes = key.as_bytes();
-            let val_bytes = value.as_bytes();
+            let val_bytes = value.as_slice();
             if key_bytes.contains(&0) || val_bytes.contains(&0) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -548,8 +550,6 @@ unsafe fn raw_errno_ptr() -> *mut libc::c_int {
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
         target_os = "dragonfly",
         target_os = "ios"
     ))]
@@ -557,7 +557,12 @@ unsafe fn raw_errno_ptr() -> *mut libc::c_int {
     unsafe {
         libc::__error()
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
+    // SAFETY: `__errno` returns the thread-local errno pointer.
+    unsafe {
+        libc::__errno()
+    }
+    #[cfg(target_os = "linux")]
     // SAFETY: `__errno_location` returns the thread-local errno pointer.
     unsafe {
         libc::__errno_location()

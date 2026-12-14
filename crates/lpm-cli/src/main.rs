@@ -318,10 +318,13 @@ fn format_masked_panic_parts(
             );
         }
     }
-    let Some(sets) = lpm_common::secret_mask::try_active_pattern_snapshot() else {
+    let Some(merged) = lpm_common::secret_mask::try_active_merged_pattern_set() else {
         return format!("{}\n", lpm_common::secret_mask::LOCKED_MASKER_FALLBACK);
     };
-    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &raw).into_owned()
+    if merged.is_empty() {
+        return raw;
+    }
+    lpm_common::secret_mask::mask_str(&merged, &raw).into_owned()
 }
 
 fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&str>) -> String {

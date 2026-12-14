@@ -934,9 +934,9 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let mut command = shell_process(cmd.command)?;
     command
         .current_dir(cmd.cwd)
-        .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::child_io::configure_piped_child_hardening(&mut command)?;
 
     // Scrub credential + runtime-hijack env hooks the parent process
     // inherited. Runs BEFORE project envs so a legitimate
@@ -1105,9 +1105,9 @@ pub fn spawn_shell_prefixed(
     let mut command = shell_process(cmd.command)?;
     command
         .current_dir(cmd.cwd)
-        .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::child_io::configure_piped_child_hardening(&mut command)?;
 
     strip_inherited_env_hooks(&mut command);
     strip_command_env_keys(&mut command, cmd.remove_envs);
