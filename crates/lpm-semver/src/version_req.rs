@@ -1,8 +1,528 @@
-use crate::version::Version;
+use crate::version::{Version, parse_ascii_u64, parse_canonical};
 use lpm_common::LpmError;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt;
+
+/// Single fast-path comparator evaluated directly on compact [`Version`] values
+/// without constructing `node_semver::Range` or `node_semver::Version`.
+#[derive(Debug, Clone)]
+enum SimpleComparator {
+    /// Matches any non-prerelease version (`*`, `x`, `X`).
+    Any,
+    /// Exact version match (`1.2.3`, `=1.2.3`, `1.2.3-rc.1`).
+    Exact(Version),
+    /// Bounded interval over `[lower, upper)` / `(lower, upper]` / `[lower, upper]` / `(lower, upper)`
+    /// where `upper` is a stable `(major, minor, patch)` tuple (used for `^`, `~`, partials, and
+    /// 2-comparator conjunctions such as `>=a <b`, `>=a <=b`, `>a <b`, `>a <=b`).
+    HalfOpen {
+        lower: Version,
+        upper: (u64, u64, u64),
+        lower_inclusive: bool,
+        upper_inclusive: bool,
+    },
+    /// `>= lower`
+    Gte(Version),
+    /// `> lower`
+    Gt(Version),
+    /// `<= upper`
+    Lte(Version),
+    /// `< upper`
+    Lt(Version),
+    /// `< (major, minor, patch)-0` (used for `<1.2`, `<=1.2`, `<1`, etc.).
+    BeforeTuple(u64, u64, u64),
+}
+
+impl SimpleComparator {
+    #[inline]
+    fn matches(&self, version: &Version) -> bool {
+        match self {
+            Self::Any => !version.is_prerelease(),
+            Self::Exact(target) => version == target,
+            Self::HalfOpen {
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => {
+                if version.is_prerelease() {
+                    if !lower.is_prerelease() || !version.same_core(lower) {
+                        return false;
+                    }
+                    if *lower_inclusive {
+                        version >= lower
+                    } else {
+                        version > lower
+                    }
+                } else {
+                    let lower_ok = if *lower_inclusive {
+                        version >= lower
+                    } else {
+                        version > lower
+                    };
+                    let tuple = (version.major(), version.minor(), version.patch());
+                    let upper_ok = if *upper_inclusive {
+                        tuple <= *upper
+                    } else {
+                        tuple < *upper
+                    };
+                    lower_ok && upper_ok
+                }
+            }
+            Self::Gte(lower) => {
+                if version.is_prerelease() {
+                    lower.is_prerelease() && version.same_core(lower) && version >= lower
+                } else {
+                    version >= lower
+                }
+            }
+            Self::Gt(lower) => {
+                if version.is_prerelease() {
+                    lower.is_prerelease() && version.same_core(lower) && version > lower
+                } else {
+                    version > lower
+                }
+            }
+            Self::Lte(upper) => {
+                if version.is_prerelease() {
+                    upper.is_prerelease() && version.same_core(upper) && version <= upper
+                } else {
+                    version <= upper
+                }
+            }
+            Self::Lt(upper) => {
+                if version.is_prerelease() {
+                    upper.is_prerelease() && version.same_core(upper) && version < upper
+                } else {
+                    version < upper
+                }
+            }
+            Self::BeforeTuple(major, minor, patch) => {
+                !version.is_prerelease()
+                    && (version.major(), version.minor(), version.patch())
+                        < (*major, *minor, *patch)
+            }
+        }
+    }
+
+    fn min_version(&self) -> Option<Version> {
+        match self {
+            Self::Any => Some(Version::new(0, 0, 0)),
+            Self::Exact(v) | Self::Gte(v) => Some(v.clone()),
+            Self::HalfOpen {
+                lower,
+                lower_inclusive: true,
+                ..
+            } => Some(lower.clone()),
+            Self::HalfOpen {
+                lower,
+                lower_inclusive: false,
+                ..
+            } => {
+                let candidate = gt_successor(lower)?;
+                self.matches(&candidate).then_some(candidate)
+            }
+            Self::Gt(v) => gt_successor(v),
+            Self::Lte(v) => {
+                let zero = Version::new(0, 0, 0);
+                if self.matches(&zero) {
+                    Some(zero)
+                } else if v.is_prerelease() {
+                    let min_pre =
+                        Version::from_normalized_parts(v.major(), v.minor(), v.patch(), "0", "");
+                    self.matches(&min_pre).then_some(min_pre)
+                } else {
+                    None
+                }
+            }
+            Self::Lt(v) => {
+                let zero = Version::new(0, 0, 0);
+                if self.matches(&zero) {
+                    Some(zero)
+                } else if v.is_prerelease() {
+                    let min_pre =
+                        Version::from_normalized_parts(v.major(), v.minor(), v.patch(), "0", "");
+                    self.matches(&min_pre).then_some(min_pre)
+                } else {
+                    None
+                }
+            }
+            Self::BeforeTuple(major, minor, patch) => {
+                ((*major, *minor, *patch) > (0, 0, 0)).then(|| Version::new(0, 0, 0))
+            }
+        }
+    }
+}
+
+fn gt_successor(v: &Version) -> Option<Version> {
+    if v.is_prerelease() {
+        let mut pre = String::with_capacity(v.pre_str().len() + 2);
+        pre.push_str(v.pre_str());
+        pre.push_str(".0");
+        Some(Version::from_normalized_parts(
+            v.major(),
+            v.minor(),
+            v.patch(),
+            &pre,
+            "",
+        ))
+    } else {
+        let patch = v.patch().checked_add(1)?;
+        Some(Version::new(v.major(), v.minor(), patch))
+    }
+}
+
+/// Compact npm semver range that evaluates common ranges (`*`, exact, `^`, `~`,
+/// `<`/`<=`/`>`/`>=`, `>=a <b`, and `||` disjunctions of those) directly on
+/// [`Version`] with zero `node_semver::Range` allocations, falling back to
+/// `node_semver::Range` only for exotic range syntax.
+#[derive(Debug, Clone)]
+pub struct CompactRange {
+    matcher: RangeMatcher,
+}
+
+#[derive(Debug, Clone)]
+enum RangeMatcher {
+    Single(SimpleComparator),
+    Disjunction(Box<[SimpleComparator]>),
+    Fallback(Box<node_semver::Range>),
+}
+
+impl CompactRange {
+    /// Wildcard range (`*`), matching any non-prerelease version.
+    #[inline]
+    pub fn any() -> Self {
+        Self {
+            matcher: RangeMatcher::Single(SimpleComparator::Any),
+        }
+    }
+
+    /// Exact version match (`=version`).
+    #[inline]
+    pub fn exact(version: Version) -> Self {
+        Self {
+            matcher: RangeMatcher::Single(SimpleComparator::Exact(version)),
+        }
+    }
+
+    /// Parse an npm semver range using the fast path when possible and
+    /// falling back to LPM's defensive `node-semver` wrapper otherwise.
+    pub fn parse(input: &str) -> Result<Self, LpmError> {
+        let trimmed = input.trim();
+        if let Some(matcher) = try_parse_fast_range(trimmed) {
+            return Ok(Self { matcher });
+        }
+        let parsed = parse_node_semver_range(input)?;
+        Ok(Self {
+            matcher: RangeMatcher::Fallback(Box::new(parsed)),
+        })
+    }
+
+    /// Check if `version` satisfies this range.
+    #[inline]
+    pub fn matches(&self, version: &Version) -> bool {
+        match &self.matcher {
+            RangeMatcher::Single(comp) => comp.matches(version),
+            RangeMatcher::Disjunction(comps) => comps.iter().any(|comp| comp.matches(version)),
+            RangeMatcher::Fallback(range) => range.satisfies(&version.to_node_semver()),
+        }
+    }
+
+    /// If this range is a single exact version comparator (`1.2.3`, `=1.2.3`),
+    /// return a reference to the target version without cloning.
+    #[inline]
+    pub fn exact_version(&self) -> Option<&Version> {
+        match &self.matcher {
+            RangeMatcher::Single(SimpleComparator::Exact(version)) => Some(version),
+            _ => None,
+        }
+    }
+
+    /// Returns a sound minimum version satisfying this range (exact minimum across
+    /// fast-path comparators, or `node_semver::Range::min_version` on fallback).
+    pub fn min_version(&self) -> Option<Version> {
+        match &self.matcher {
+            RangeMatcher::Single(comp) => comp.min_version(),
+            RangeMatcher::Disjunction(comps) => {
+                comps.iter().filter_map(SimpleComparator::min_version).min()
+            }
+            RangeMatcher::Fallback(range) => {
+                let min = range.min_version().map(Version::from_node_semver)?;
+                if min.major() == 0 && min.minor() == 0 && min.patch() == 0 && !min.is_prerelease()
+                {
+                    let min_pre = Version::from_normalized_parts(0, 0, 0, "0", "");
+                    if range.satisfies(&min_pre.to_node_semver()) {
+                        return Some(min_pre);
+                    }
+                }
+                Some(min)
+            }
+        }
+    }
+}
+
+fn try_parse_fast_range(trimmed: &str) -> Option<RangeMatcher> {
+    if trimmed.is_empty()
+        || trimmed.len() > node_semver::MAX_LENGTH
+        || !contains_only_range_characters(trimmed)
+    {
+        return None;
+    }
+    if trimmed.contains("||") {
+        let mut comps = Vec::with_capacity(2);
+        for branch in trimmed.split("||") {
+            let branch = branch.trim_matches([' ', '\t']);
+            if branch.is_empty() {
+                return None;
+            }
+            comps.push(try_parse_fast_branch(branch)?);
+        }
+        if comps.len() == 1 {
+            return Some(RangeMatcher::Single(comps.pop()?));
+        }
+        return Some(RangeMatcher::Disjunction(comps.into_boxed_slice()));
+    }
+    Some(RangeMatcher::Single(try_parse_fast_branch(trimmed)?))
+}
+
+fn try_parse_fast_branch(branch: &str) -> Option<SimpleComparator> {
+    if let Some(comp) = try_parse_simple_token(branch) {
+        return Some(comp);
+    }
+    // Split strictly on space/tab (matching `contains_only_range_characters`) and fold
+    // standalone operator tokens like `>= 1.0.0 < 2.0.0` into up to two comparators.
+    let mut raw_tokens = branch.split([' ', '\t']).filter(|token| !token.is_empty());
+    let mut comps = [None, None];
+    let mut count = 0usize;
+    while let Some(token) = raw_tokens.next() {
+        if token == "-" || count >= 2 {
+            return None;
+        }
+        let parsed = if matches!(token, ">=" | "<=" | ">" | "<" | "^" | "~" | "=") {
+            let operand = raw_tokens.next()?;
+            if operand.is_empty() || !operand.as_bytes()[0].is_ascii_digit() {
+                return None;
+            }
+            let mut combined = String::with_capacity(token.len() + operand.len());
+            combined.push_str(token);
+            combined.push_str(operand);
+            try_parse_simple_token(&combined)?
+        } else {
+            try_parse_simple_token(token)?
+        };
+        comps[count] = Some(parsed);
+        count += 1;
+    }
+    match (comps[0].take(), comps[1].take()) {
+        (Some(single), None) => Some(single),
+        (Some(left), Some(right)) => combine_two_comparators(left, right),
+        _ => None,
+    }
+}
+
+fn combine_two_comparators(
+    left: SimpleComparator,
+    right: SimpleComparator,
+) -> Option<SimpleComparator> {
+    let (lower, lower_inclusive) = match left {
+        SimpleComparator::Gte(lower) => (lower, true),
+        SimpleComparator::Gt(lower) => (lower, false),
+        _ => return None,
+    };
+    let lower_tuple = (lower.major(), lower.minor(), lower.patch());
+    match right {
+        SimpleComparator::Lt(upper) if !upper.is_prerelease() => {
+            let upper_tuple = (upper.major(), upper.minor(), upper.patch());
+            (lower_tuple < upper_tuple).then_some(SimpleComparator::HalfOpen {
+                lower,
+                upper: upper_tuple,
+                lower_inclusive,
+                upper_inclusive: false,
+            })
+        }
+        SimpleComparator::Lte(upper) if !upper.is_prerelease() => {
+            let upper_tuple = (upper.major(), upper.minor(), upper.patch());
+            let valid = if lower_inclusive {
+                lower_tuple <= upper_tuple
+            } else {
+                lower_tuple < upper_tuple
+            };
+            valid.then_some(SimpleComparator::HalfOpen {
+                lower,
+                upper: upper_tuple,
+                lower_inclusive,
+                upper_inclusive: true,
+            })
+        }
+        SimpleComparator::BeforeTuple(u0, u1, u2) => {
+            (lower_tuple < (u0, u1, u2)).then_some(SimpleComparator::HalfOpen {
+                lower,
+                upper: (u0, u1, u2),
+                lower_inclusive,
+                upper_inclusive: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn try_parse_simple_token(token: &str) -> Option<SimpleComparator> {
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if matches!(token, "*" | "x" | "X") {
+        return Some(SimpleComparator::Any);
+    }
+    let bytes = token.as_bytes();
+    let (op, rest) = match bytes {
+        [b'>', b'=', ..] => (">=", &token[2..]),
+        [b'<', b'=', ..] => ("<=", &token[2..]),
+        [b'^', ..] => ("^", &token[1..]),
+        [b'~', ..] => ("~", &token[1..]),
+        [b'=', ..] => ("=", &token[1..]),
+        [b'>', ..] => (">", &token[1..]),
+        [b'<', ..] => ("<", &token[1..]),
+        _ => ("", token),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    // Reject stacked operators (`==`, `~>`, `>=<`, etc.) and let fallback validate.
+    let first = rest.as_bytes()[0];
+    if !first.is_ascii_digit() {
+        return None;
+    }
+
+    // Fast path 1: Full canonical `M.m.p[-pre][+build]`.
+    if let Some(version) = parse_canonical(rest) {
+        return match op {
+            "" | "=" => Some(SimpleComparator::Exact(version)),
+            ">=" => Some(SimpleComparator::Gte(version)),
+            ">" => Some(SimpleComparator::Gt(version)),
+            "<=" => Some(SimpleComparator::Lte(version)),
+            "<" => Some(SimpleComparator::Lt(version)),
+            "^" => {
+                let (maj, min, pat) = (version.major(), version.minor(), version.patch());
+                let upper = if maj > 0 {
+                    (checked_safe_inc(maj)?, 0, 0)
+                } else if min > 0 {
+                    (0, checked_safe_inc(min)?, 0)
+                } else {
+                    (0, 0, checked_safe_inc(pat)?)
+                };
+                Some(SimpleComparator::HalfOpen {
+                    lower: version.without_build(),
+                    upper,
+                    lower_inclusive: true,
+                    upper_inclusive: false,
+                })
+            }
+            "~" => {
+                let (maj, min) = (version.major(), version.minor());
+                Some(SimpleComparator::HalfOpen {
+                    lower: version.without_build(),
+                    upper: (maj, checked_safe_inc(min)?, 0),
+                    lower_inclusive: true,
+                    upper_inclusive: false,
+                })
+            }
+            _ => None,
+        };
+    }
+
+    // Fast path 2: 1- or 2-component numeric partial (`^18`, `^18.2`, `~1.2`, `>=18`, `18.x`, etc.)
+    // without prerelease/build suffixes.
+    if rest.contains('-') || rest.contains('+') {
+        return None;
+    }
+    let mut parts = rest.split('.');
+    let major = parse_safe_semver_u64(parts.next()?)?;
+    let minor_part = parts.next();
+    let patch_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (minor_opt, is_major_only) = match (minor_part, patch_part) {
+        (None, None) => (None, true),
+        (Some("x" | "X" | "*"), None) => (None, true),
+        (Some("x" | "X" | "*"), Some("x" | "X" | "*")) => (None, true),
+        (Some(m), None) => (Some(parse_safe_semver_u64(m)?), false),
+        (Some(m), Some("x" | "X" | "*")) => (Some(parse_safe_semver_u64(m)?), false),
+        _ => return None,
+    };
+
+    if is_major_only {
+        match op {
+            "" | "=" | "^" | "~" => Some(SimpleComparator::HalfOpen {
+                lower: Version::new(major, 0, 0),
+                upper: (checked_safe_inc(major)?, 0, 0),
+                lower_inclusive: true,
+                upper_inclusive: false,
+            }),
+            ">=" => Some(SimpleComparator::Gte(Version::new(major, 0, 0))),
+            ">" => Some(SimpleComparator::Gte(Version::new(
+                checked_safe_inc(major)?,
+                0,
+                0,
+            ))),
+            "<=" => Some(SimpleComparator::BeforeTuple(
+                checked_safe_inc(major)?,
+                0,
+                0,
+            )),
+            "<" => Some(SimpleComparator::BeforeTuple(major, 0, 0)),
+            _ => None,
+        }
+    } else {
+        let minor = minor_opt?;
+        match op {
+            "" | "=" | "~" => Some(SimpleComparator::HalfOpen {
+                lower: Version::new(major, minor, 0),
+                upper: (major, checked_safe_inc(minor)?, 0),
+                lower_inclusive: true,
+                upper_inclusive: false,
+            }),
+            "^" => {
+                let upper = if major > 0 {
+                    (checked_safe_inc(major)?, 0, 0)
+                } else {
+                    (0, checked_safe_inc(minor)?, 0)
+                };
+                Some(SimpleComparator::HalfOpen {
+                    lower: Version::new(major, minor, 0),
+                    upper,
+                    lower_inclusive: true,
+                    upper_inclusive: false,
+                })
+            }
+            ">=" => Some(SimpleComparator::Gte(Version::new(major, minor, 0))),
+            ">" => Some(SimpleComparator::Gte(Version::new(
+                major,
+                checked_safe_inc(minor)?,
+                0,
+            ))),
+            "<=" => Some(SimpleComparator::BeforeTuple(
+                major,
+                checked_safe_inc(minor)?,
+                0,
+            )),
+            "<" => Some(SimpleComparator::BeforeTuple(major, minor, 0)),
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn parse_safe_semver_u64(part: &str) -> Option<u64> {
+    let value = parse_ascii_u64(part.as_bytes())?;
+    (value <= node_semver::MAX_SAFE_INTEGER).then_some(value)
+}
+
+#[inline]
+fn checked_safe_inc(value: u64) -> Option<u64> {
+    let next = value.checked_add(1)?;
+    (next <= node_semver::MAX_SAFE_INTEGER).then_some(next)
+}
 
 /// A version requirement (range) that versions can be matched against.
 ///
@@ -14,12 +534,10 @@ use std::fmt;
 /// - OR: `^1.0.0 || ^2.0.0`
 /// - Wildcard: `*`, `1.x`, `1.2.x`
 /// - Hyphen ranges: `1.0.0 - 2.0.0`
-///
-/// Internally delegates to `node_semver::Range` for npm-compatible behavior.
 #[derive(Debug, Clone)]
 pub struct VersionReq {
-    inner: node_semver::Range,
-    /// Original string for display (node_semver normalizes the range on parse).
+    inner: CompactRange,
+    /// Original string for display.
     original: String,
 }
 
@@ -37,7 +555,7 @@ impl VersionReq {
     /// ```
     pub fn parse(input: &str) -> Result<Self, LpmError> {
         let trimmed = input.trim();
-        let inner = parse_node_semver_range(input)?;
+        let inner = CompactRange::parse(input)?;
         Ok(VersionReq {
             inner,
             original: trimmed.to_string(),
@@ -45,11 +563,13 @@ impl VersionReq {
     }
 
     /// Check if a version satisfies this range.
+    #[inline]
     pub fn matches(&self, version: &Version) -> bool {
-        self.inner.satisfies(version.as_inner())
+        self.inner.matches(version)
     }
 
     /// Returns the original range string as provided to parse().
+    #[inline]
     pub fn original(&self) -> &str {
         &self.original
     }
@@ -421,7 +941,9 @@ fn normalize_wildcard_range_operators(input: &str) -> Option<String> {
         return None;
     }
     let disjuncts = disjuncts?;
-    if disjuncts.iter().any(|disjunct| disjunct == "*") {
+    if disjuncts.iter().any(|disjunct| disjunct == "*")
+        && !disjuncts.iter().any(|disjunct| disjunct.contains('-'))
+    {
         Some("*".to_string())
     } else {
         Some(disjuncts.join(" || "))
@@ -719,8 +1241,16 @@ impl fmt::Display for VersionReq {
 
 impl PartialEq for VersionReq {
     fn eq(&self, other: &Self) -> bool {
-        // Compare the normalized internal representation
-        self.inner.to_string() == other.inner.to_string()
+        if self.original == other.original {
+            return true;
+        }
+        match (
+            parse_node_semver_range(&self.original),
+            parse_node_semver_range(&other.original),
+        ) {
+            (Ok(left), Ok(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        }
     }
 }
 
@@ -1326,9 +1856,10 @@ mod tests {
             let parsed = parse_node_semver_range(input).unwrap();
             let reference = node_semver::Range::parse(input).unwrap();
             for ver in &versions {
+                let node_ver = ver.to_node_semver();
                 assert_eq!(
-                    parsed.satisfies(ver.as_inner()),
-                    reference.satisfies(ver.as_inner()),
+                    parsed.satisfies(&node_ver),
+                    reference.satisfies(&node_ver),
                     "mismatch for {input} on {ver}"
                 );
             }
@@ -1339,5 +1870,382 @@ mod tests {
         assert!(!is_canonical_single_comparator(">=1.0.0 <2.0.0"));
         assert!(!is_canonical_single_comparator("^1.2.3-alpha.1"));
         assert!(normalize_wildcard_range_operators("^1.0.0 || ^2.0.0").is_none());
+    }
+
+    #[test]
+    fn compact_range_fast_path_matches_node_semver_across_operators_partials_and_prereleases() {
+        let max = node_semver::MAX_SAFE_INTEGER;
+        let max_caret = format!("^{max}.0.0");
+        let max_gte = format!(">={max}.0.0");
+        let max_lt = format!("<{max}.0.0");
+
+        let fast_ranges = [
+            "*",
+            "x",
+            "X",
+            "1.2.3",
+            "=1.2.3",
+            "1.2.3-alpha.1",
+            "=1.2.3-alpha.1",
+            "1.2.3+build.1",
+            "^1.2.3",
+            "^0.2.3",
+            "^0.0.3",
+            "^0.0.0",
+            "^1.2.3-alpha.1",
+            "^0.2.3-alpha.1",
+            "^0.0.3-alpha.1",
+            "^0.0.0-alpha.1",
+            "^1.2.3+build.9",
+            "^0",
+            "^0.0",
+            "^0.2",
+            "^1",
+            "^1.2",
+            "^18",
+            "~1.2.3",
+            "~0.2.3",
+            "~0.0.3",
+            "~1.2.3-alpha.1",
+            "~0.0.3-alpha.1",
+            "~0",
+            "~0.2",
+            "~1",
+            "~1.2",
+            "1",
+            "1.2",
+            "1.x",
+            "1.x.x",
+            "1.2.x",
+            "1.2.*",
+            ">=1.2.3",
+            ">=1.2.3-alpha.1",
+            ">=1.2",
+            ">=1",
+            ">1.2.3",
+            ">1.2.3-alpha.1",
+            ">1.2",
+            ">1",
+            "<=1.2.3",
+            "<=1.2.3-alpha.1",
+            "<=1.2",
+            "<=1",
+            "<1.2.3",
+            "<1.2.3-alpha.1",
+            "<1.2",
+            "<1",
+            ">=1.0.0 <2.0.0",
+            ">=1.2.3-alpha.1 <2.0.0",
+            ">=1.0.0 <1.2",
+            "^1.0.0 || ^2.0.0",
+            "^18 || ^19 || ^20",
+            ">=1.2.3-alpha.1 <1.3.0 || ~2.0.0-rc.1 || 3.1.4",
+            "^0.0.3-alpha.1 || <=0.2 || >18.2",
+        ];
+
+        let all_ranges: Vec<&str> = fast_ranges
+            .iter()
+            .copied()
+            .chain([
+                max_caret.as_str(),
+                max_gte.as_str(),
+                max_lt.as_str(),
+                ">=1.0.0 <1.0.1-rc.2",
+                "1.0.0 - 2.0.0",
+                "v1.2.3",
+                "= 1.2.3",
+            ])
+            .collect();
+
+        let versions = [
+            v("0.0.0-0"),
+            v("0.0.0-alpha.0"),
+            v("0.0.0-alpha.1"),
+            v("0.0.0-alpha.2"),
+            v("0.0.0"),
+            v("0.0.1-0"),
+            v("0.0.1"),
+            v("0.0.3-0"),
+            v("0.0.3-alpha.0"),
+            v("0.0.3-alpha.1"),
+            v("0.0.3-alpha.2"),
+            v("0.0.3"),
+            v("0.0.4-0"),
+            v("0.0.4"),
+            v("0.1.0"),
+            v("0.2.0-0"),
+            v("0.2.0"),
+            v("0.2.3-alpha.0"),
+            v("0.2.3-alpha.1"),
+            v("0.2.3-beta.0"),
+            v("0.2.3"),
+            v("0.2.9"),
+            v("0.3.0-0"),
+            v("0.3.0"),
+            v("1.0.0-0"),
+            v("1.0.0-alpha.1"),
+            v("1.0.0"),
+            v("1.0.1-0"),
+            v("1.0.1-rc.1"),
+            v("1.0.1-rc.2"),
+            v("1.0.1"),
+            v("1.1.9"),
+            v("1.2.0-0"),
+            v("1.2.0"),
+            v("1.2.2"),
+            v("1.2.3-0"),
+            v("1.2.3-alpha.0"),
+            v("1.2.3-alpha.1"),
+            v("1.2.3-alpha.1+build.7"),
+            v("1.2.3-alpha.2"),
+            v("1.2.3-beta.0"),
+            v("1.2.3"),
+            v("1.2.3+sha.deadbeef"),
+            v("1.2.4-alpha.1"),
+            v("1.2.4"),
+            v("1.3.0-0"),
+            v("1.3.0"),
+            v("1.9.9"),
+            v("2.0.0-0"),
+            v("2.0.0-rc.1"),
+            v("2.0.0-rc.2"),
+            v("2.0.0"),
+            v("2.1.0"),
+            v("3.1.4"),
+            v("18.0.0-rc.1"),
+            v("18.0.0"),
+            v("18.2.9"),
+            v("18.3.0"),
+            v("19.0.0"),
+            v("20.5.0"),
+            v("21.0.0"),
+            v(&format!("{max}.0.0")),
+        ];
+
+        for input in fast_ranges {
+            let compact = CompactRange::parse(input).unwrap();
+            assert!(
+                !matches!(compact.matcher, RangeMatcher::Fallback(_)),
+                "expected fast path for {input:?}, got Fallback"
+            );
+        }
+
+        for input in all_ranges {
+            let compact = CompactRange::parse(input).unwrap();
+            let reference = parse_node_semver_range(input).unwrap();
+            for ver in &versions {
+                let node_ver = ver.to_node_semver();
+                assert_eq!(
+                    compact.matches(ver),
+                    reference.satisfies(&node_ver),
+                    "satisfies mismatch for range {input:?} on version {ver}"
+                );
+            }
+            assert_eq!(
+                compact.min_version().map(|ver| ver.to_node_semver()),
+                reference.min_version(),
+                "min_version mismatch for range {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_range_rejects_control_and_unicode_whitespace_and_handles_edge_cases() {
+        // Control & Unicode whitespace rejected identically to parse_node_semver_range.
+        for bad in [
+            ">=1.0.0\n<2.0.0",
+            ">=1.0.0\r\n<2.0.0",
+            ">=1.0.0\u{00a0}<2.0.0",
+            "^1.0.0\n||^2.0.0",
+            "1.0.0\u{00a0}|| 2.0.0",
+            "1.2.3\u{2028}||\u{2028}2.0.0",
+            ">=1.0.0\x0b<2.0.0",
+            ">=1.0.0\x0c<2.0.0",
+        ] {
+            assert_eq!(
+                CompactRange::parse(bad).is_ok(),
+                parse_node_semver_range(bad).is_ok(),
+                "accept/reject mismatch for {bad:?}"
+            );
+            assert!(
+                CompactRange::parse(bad).is_err(),
+                "expected Err for {bad:?}"
+            );
+        }
+
+        // Spaced operators & inclusive upper bounds stay on the fast path.
+        for fast in [
+            ">= 1.0.0 < 2.0.0",
+            ">=1.0.0 <=2.0.0",
+            ">1.0.0 <2.0.0",
+            ">1.0.0 <=2.0.0",
+            "^ 1.2.3",
+            "~ 1.2.3",
+            "* || >2 || >=1.2.3-alpha",
+            "* || >=1.2.3-alpha <2",
+        ] {
+            let compact = CompactRange::parse(fast).unwrap();
+            assert!(
+                !matches!(compact.matcher, RangeMatcher::Fallback(_)),
+                "expected fast path for {fast:?}"
+            );
+        }
+
+        // Wildcard disjunction with prerelease branch agrees across fast path, wrapper, and VersionReq::eq.
+        let wild_pre_fast = VersionReq::parse("* || >2 || >=1.2.3-alpha").unwrap();
+        let wild_pre_spaced = VersionReq::parse("* || > 2 || >= 1.2.3-alpha").unwrap();
+        let plain_star = VersionReq::parse("*").unwrap();
+        let beta = Version::parse("1.2.3-beta").unwrap();
+        assert!(wild_pre_fast.matches(&beta));
+        assert!(wild_pre_spaced.matches(&beta));
+        assert!(!plain_star.matches(&beta));
+        assert_ne!(wild_pre_fast, plain_star);
+        assert_eq!(wild_pre_fast, wild_pre_spaced);
+
+        // `>1.2.3-<long-pre>` near MAX_LENGTH and `>1.2.MAX_SAFE_INTEGER || 2.0.0` min_version.
+        let long_pre = format!(">1.2.3-{}", "a".repeat(248));
+        let long_range = CompactRange::parse(&long_pre).unwrap();
+        let long_min = long_range
+            .min_version()
+            .expect("min_version near MAX_LENGTH");
+        assert!(long_range.matches(&long_min));
+
+        let max_patch_or = format!(">1.2.{} || 2.0.0", node_semver::MAX_SAFE_INTEGER);
+        let max_range = CompactRange::parse(&max_patch_or).unwrap();
+        let max_min = max_range
+            .min_version()
+            .expect("min_version at MAX_SAFE_INTEGER");
+        let v130 = Version::parse("1.3.0").unwrap();
+        assert!(max_range.matches(&v130));
+        assert!(v130 >= max_min);
+
+        // Build metadata stripped on `^`/`~` lower bounds.
+        assert_eq!(
+            CompactRange::parse("^1.2.3+build.9")
+                .unwrap()
+                .min_version()
+                .unwrap()
+                .to_string(),
+            "1.2.3"
+        );
+        assert_eq!(
+            CompactRange::parse("~1.2.3+build.9")
+                .unwrap()
+                .min_version()
+                .unwrap()
+                .to_string(),
+            "1.2.3"
+        );
+    }
+
+    #[test]
+    fn compact_range_seeded_differential_fuzz_matches_wrapper() {
+        let versions: Vec<Version> = [
+            "0.0.0-0",
+            "0.0.0-alpha.1",
+            "0.0.0",
+            "0.0.1-0",
+            "0.0.1",
+            "0.1.0-alpha.1",
+            "0.1.0",
+            "0.2.0",
+            "1.0.0-0",
+            "1.0.0-alpha.1",
+            "1.0.0-beta.0",
+            "1.0.0",
+            "1.0.1",
+            "1.2.0",
+            "1.2.3-0",
+            "1.2.3-alpha.1",
+            "1.2.3-alpha.2",
+            "1.2.3-beta.0",
+            "1.2.3",
+            "1.2.3+build.1",
+            "1.2.4-alpha.1",
+            "1.2.4",
+            "1.3.0",
+            "2.0.0-0",
+            "2.0.0-rc.1",
+            "2.0.0",
+            "2.1.0",
+            "3.0.0",
+        ]
+        .into_iter()
+        .map(|s| Version::parse(s).unwrap())
+        .collect();
+        let node_versions: Vec<node_semver::Version> =
+            versions.iter().map(Version::to_node_semver).collect();
+
+        let ops = [
+            "", "=", "^", "~", ">", ">=", "<", "<=", ">= ", "< ", "^ ", "~ ",
+        ];
+        let vals = [
+            "*",
+            "x",
+            "0",
+            "1",
+            "2",
+            "0.0",
+            "0.1",
+            "1.2",
+            "1.x",
+            "1.2.x",
+            "0.0.0",
+            "0.0.0-0",
+            "0.0.1",
+            "1.0.0",
+            "1.0.0-alpha.1",
+            "1.2.3",
+            "1.2.3-alpha.1",
+            "1.2.3+b",
+            "1.2.4",
+            "2.0.0",
+            "2.0.0-rc.1",
+        ];
+        let seps = [" ", "\t", " || ", "||", " - ", "\n", "\u{00a0}"];
+
+        let mut state: u64 = 0x517cc1b727220a95;
+        let mut next = || -> usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+
+        for _ in 0..4000 {
+            let parts = 1 + (next() % 3);
+            let mut range_str = String::new();
+            for i in 0..parts {
+                if i > 0 {
+                    range_str.push_str(seps[next() % seps.len()]);
+                }
+                range_str.push_str(ops[next() % ops.len()]);
+                range_str.push_str(vals[next() % vals.len()]);
+            }
+            let compact = CompactRange::parse(&range_str);
+            let reference = parse_node_semver_range(&range_str);
+            assert_eq!(
+                compact.is_ok(),
+                reference.is_ok(),
+                "accept/reject mismatch for {range_str:?}: compact={compact:?}, ref={reference:?}"
+            );
+            if let (Ok(c), Ok(r)) = (compact, reference) {
+                let min_v = c.min_version();
+                for (v, nv) in versions.iter().zip(&node_versions) {
+                    let cm = c.matches(v);
+                    let rm = r.satisfies(nv);
+                    assert_eq!(
+                        cm, rm,
+                        "satisfies mismatch for {range_str:?} on {v}: compact={cm}, ref={rm}"
+                    );
+                    if cm && let Some(min) = &min_v {
+                        assert!(
+                            v >= min,
+                            "min_version {min} exceeded satisfying version {v} for {range_str:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

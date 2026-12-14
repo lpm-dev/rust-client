@@ -207,7 +207,7 @@ pub(crate) fn select_override_target(
     };
     match target {
         OverrideTarget::PinnedVersion { version, .. } => {
-            if !info.versions.contains(version) {
+            if !info.contains_version(version) {
                 return Err(unmatched);
             }
             if let Some(rejection) = candidate_rejection(version) {

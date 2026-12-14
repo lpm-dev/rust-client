@@ -32,7 +32,7 @@ impl SpeculativePackageMetadata {
                 .info
                 .versions
                 .iter()
-                .any(|version| !self.info.versions.contains(version))
+                .any(|version| !self.info.contains_version(version))
         {
             self.info = Arc::new(merge_cached_package_info(&self.info, &incoming.info));
         }

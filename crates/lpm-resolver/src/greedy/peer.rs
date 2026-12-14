@@ -326,11 +326,7 @@ where
                 continue;
             }
         };
-        requirement.range = NpmRange::parse(&forced.to_string()).map_err(|error| {
-            ResolveError::Internal(format!(
-                "override produced invalid peer version range '{forced}' for {canonical_name}: {error}"
-            ))
-        })?;
+        requirement.range = NpmRange::exact(forced.clone());
         requirement.range_overridden = true;
         if let Some(hit) = OverrideHit::changed_selection(
             &entry,
@@ -708,7 +704,7 @@ where
                     reqs_owned.len(),
                     any_pending_host_materializable,
                     &mut synthesized,
-                )?;
+                );
                 state.peer_work_stats.record_synthesized_edge();
             }
             PeerDrainOutcome::BestEffortSynthesize {
@@ -725,7 +721,7 @@ where
                     reqs_owned.len(),
                     any_pending_host_materializable,
                     &mut synthesized,
-                )?;
+                );
                 state.peer_work_stats.record_synthesized_edge();
                 // Best-effort synthesis still installs the canonical
                 // at top level — but at most one consumer range. Store
@@ -967,13 +963,8 @@ fn synthesize_ambient_edge(
     consumer_count: usize,
     host_materializable: bool,
     out: &mut Vec<Edge>,
-) -> Result<(), ResolveError> {
-    let exact_range = NpmRange::parse(&chosen.to_string()).map_err(|e| {
-        ResolveError::Internal(format!(
-            "synthesized exact-pin range '{chosen}' for {canonical} \
-             failed to parse: {e}"
-        ))
-    })?;
+) {
+    let exact_range = NpmRange::exact(chosen.clone());
     let canonical_name = canonical.to_string();
     // Peer synthesis follows the declared-edge drain. An absent declaration must
     // not acquire the peer's selection, even when the names are equal.
@@ -1011,7 +1002,6 @@ fn synthesize_ambient_edge(
         chosen,
         consumer_count,
     );
-    Ok(())
 }
 
 /// Classify one peer-canonical group. Splits the satisfaction check

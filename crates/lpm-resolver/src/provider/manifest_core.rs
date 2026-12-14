@@ -532,13 +532,20 @@ impl CachedPackageInfo {
     }
 
     #[inline]
+    pub(crate) fn contains_version(&self, version: &NpmVersion) -> bool {
+        self.versions
+            .binary_search_by(|candidate| version.cmp(candidate))
+            .is_ok()
+    }
+
+    #[inline]
     pub(crate) fn version_id_for(&self, version: &NpmVersion) -> Option<usize> {
-        if version.as_inner().build.is_empty() {
+        if !version.has_build() {
             let idx = self
                 .versions
                 .binary_search_by(|candidate| version.cmp(candidate))
                 .ok()?;
-            if self.versions[idx].as_inner().build.is_empty() {
+            if !self.versions[idx].has_build() {
                 return Some(idx);
             }
         }
@@ -1101,7 +1108,7 @@ impl CachedPackageInfo {
             && range.dist_tag().is_none_or(|tag| tag == "latest")
             && self.preferred_latest.as_ref().is_some_and(|latest| {
                 self.latest_version.as_ref() == Some(latest)
-                    && self.versions.contains(latest)
+                    && self.contains_version(latest)
                     && self.range_satisfies(range, latest)
             })
     }
@@ -1113,8 +1120,8 @@ impl CachedPackageInfo {
         if !self.workspace_versions.is_empty() {
             return true;
         }
-        if let Some(exact) = range.exact_version() {
-            return !self.versions.contains(&exact);
+        if let Some(exact) = range.exact_version_ref() {
+            return !self.contains_version(exact);
         }
         !self.covered_ranges.contains(range.raw())
             || !self

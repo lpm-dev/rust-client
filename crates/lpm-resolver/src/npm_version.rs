@@ -1,192 +1,135 @@
-//! npm-compatible version type for PubGrub.
+//! npm-compatible version type for PubGrub and the greedy resolver.
 //!
-//! PubGrub's `Ranges<V>` needs `V: Ord + Clone + Display + Debug`.
-//! We wrap `node_semver::Version` to satisfy these bounds while preserving
-//! npm's ordering semantics (pre-release < release, build metadata ignored).
+//! Wraps `lpm_semver::Version` (32-byte compact representation with inline
+//! short prereleases) to preserve npm ordering semantics (pre-release <
+//! release, build metadata ignored in equality/ordering/hashing).
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 /// Version type compatible with PubGrub's `Ranges<V>`.
 ///
-/// Wraps a parsed semver version with npm-compatible ordering.
+/// Wraps a compact parsed semver version with npm-compatible ordering.
 /// Two versions are equal if they have the same major.minor.patch and pre-release
 /// (build metadata is ignored per semver spec).
 #[derive(Clone, Debug, Eq)]
+#[repr(transparent)]
 pub struct NpmVersion {
-    inner: node_semver::Version,
+    inner: lpm_semver::Version,
 }
 
+const _: () = assert!(std::mem::size_of::<NpmVersion>() == 32);
+
 impl NpmVersion {
+    #[inline]
     pub fn new(major: u64, minor: u64, patch: u64) -> Self {
-        NpmVersion {
-            inner: node_semver::Version {
-                major,
-                minor,
-                patch,
-                pre_release: vec![],
-                build: vec![],
-            },
+        Self {
+            inner: lpm_semver::Version::new(major, minor, patch),
         }
-    }
-
-    pub fn parse(input: &str) -> Result<Self, String> {
-        if let Some(inner) = parse_canonical(input) {
-            return Ok(NpmVersion { inner });
-        }
-        let inner = node_semver::Version::parse(input)
-            .map_err(|e| format!("invalid version '{input}': {e}"))?;
-        Ok(NpmVersion { inner })
-    }
-
-    pub(crate) fn parse_exact_candidate(input: &str) -> Option<Self> {
-        let first = *input.as_bytes().first()?;
-        if !first.is_ascii_digit() && first != b'v' && first != b'V' {
-            return None;
-        }
-        if let Some(inner) = parse_canonical(input) {
-            return Some(NpmVersion { inner });
-        }
-        node_semver::Version::parse(input)
-            .ok()
-            .map(|inner| NpmVersion { inner })
     }
 
     #[inline]
-    pub(crate) fn from_inner(inner: node_semver::Version) -> Self {
-        NpmVersion { inner }
+    pub fn parse(input: &str) -> Result<Self, String> {
+        lpm_semver::Version::parse(input)
+            .map(|inner| Self { inner })
+            .map_err(|e| match e {
+                lpm_common::LpmError::InvalidVersion(msg) => {
+                    let prefix = format!("{input}: ");
+                    let detail = msg.strip_prefix(&prefix).unwrap_or(&msg);
+                    format!("invalid version '{input}': {detail}")
+                }
+                other => format!("invalid version '{input}': {other}"),
+            })
     }
 
-    pub fn major(&self) -> u64 {
-        self.inner.major
+    #[inline]
+    pub(crate) fn parse_exact_candidate(input: &str) -> Option<Self> {
+        lpm_semver::Version::parse_exact_candidate(input).map(|inner| Self { inner })
     }
 
-    pub fn minor(&self) -> u64 {
-        self.inner.minor
+    #[inline]
+    pub(crate) fn from_semver(inner: lpm_semver::Version) -> Self {
+        Self { inner }
     }
 
-    pub fn patch(&self) -> u64 {
-        self.inner.patch
+    #[inline]
+    pub(crate) fn from_semver_ref(inner: &lpm_semver::Version) -> &Self {
+        // SAFETY: `NpmVersion` is `#[repr(transparent)]` over `lpm_semver::Version`.
+        unsafe { &*(inner as *const lpm_semver::Version as *const Self) }
     }
 
-    pub fn is_prerelease(&self) -> bool {
-        !self.inner.pre_release.is_empty()
-    }
-
-    /// Access inner for range matching.
-    pub fn as_inner(&self) -> &node_semver::Version {
+    #[inline]
+    pub(crate) fn as_semver(&self) -> &lpm_semver::Version {
         &self.inner
     }
-}
 
-/// Parses `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]` written in ASCII exactly
-/// as node-semver does, including its leading zeros, length limit, integer
-/// ceiling and identifier typing, without running its general parser.
-/// Anything outside that form, such as a `v` prefix or whitespace, is left to
-/// node-semver.
-fn parse_canonical(input: &str) -> Option<node_semver::Version> {
-    if input.len() > node_semver::MAX_LENGTH {
-        return None;
+    #[inline]
+    pub(crate) fn into_semver(self) -> lpm_semver::Version {
+        self.inner
     }
-    let (core, build) = match input.split_once('+') {
-        Some((core, build)) => (core, Some(build)),
-        None => (input, None),
-    };
-    let (release, pre_release) = match core.split_once('-') {
-        Some((release, pre_release)) => (release, Some(pre_release)),
-        None => (core, None),
-    };
-    let mut components = release.as_bytes().split(|byte| *byte == b'.');
-    let major = release_component(components.next()?)?;
-    let minor = release_component(components.next()?)?;
-    let patch = release_component(components.next()?)?;
-    if components.next().is_some() {
-        return None;
-    }
-    Some(node_semver::Version {
-        major,
-        minor,
-        patch,
-        pre_release: pre_release.map_or(Some(Vec::new()), identifiers)?,
-        build: build.map_or(Some(Vec::new()), identifiers)?,
-    })
-}
 
-fn release_component(digits: &[u8]) -> Option<u64> {
-    if digits.is_empty() {
-        return None;
+    #[inline]
+    pub fn major(&self) -> u64 {
+        self.inner.major()
     }
-    let mut value = 0u64;
-    for byte in digits {
-        let digit = byte.wrapping_sub(b'0');
-        if digit > 9 {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
-    }
-    (value <= node_semver::MAX_SAFE_INTEGER).then_some(value)
-}
 
-fn identifiers(list: &str) -> Option<Vec<node_semver::Identifier>> {
-    list.split('.')
-        .map(|identifier| {
-            if identifier.is_empty()
-                || !identifier
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            {
-                return None;
-            }
-            Some(identifier.parse::<u64>().map_or_else(
-                |_| node_semver::Identifier::AlphaNumeric(identifier.to_owned()),
-                node_semver::Identifier::Numeric,
-            ))
-        })
-        .collect()
+    #[inline]
+    pub fn minor(&self) -> u64 {
+        self.inner.minor()
+    }
+
+    #[inline]
+    pub fn patch(&self) -> u64 {
+        self.inner.patch()
+    }
+
+    #[inline]
+    pub fn is_prerelease(&self) -> bool {
+        self.inner.is_prerelease()
+    }
+
+    #[inline]
+    pub(crate) fn has_build(&self) -> bool {
+        self.inner.has_build()
+    }
+
+    pub fn to_node_semver(&self) -> node_semver::Version {
+        self.inner.to_node_semver()
+    }
 }
 
 impl fmt::Display for NpmVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.inner)
+        fmt::Display::fmt(&self.inner, f)
     }
 }
 
 impl PartialEq for NpmVersion {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
 }
 
 impl PartialOrd for NpmVersion {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for NpmVersion {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.inner.cmp(&other.inner)
     }
 }
 
-impl std::hash::Hash for NpmVersion {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.inner.major.hash(state);
-        self.inner.minor.hash(state);
-        self.inner.patch.hash(state);
-        self.inner.pre_release.len().hash(state);
-        for id in &self.inner.pre_release {
-            match id {
-                node_semver::Identifier::Numeric(n) => {
-                    0u8.hash(state);
-                    n.hash(state);
-                }
-                node_semver::Identifier::AlphaNumeric(s) => {
-                    1u8.hash(state);
-                    s.hash(state);
-                }
-            }
-        }
+impl Hash for NpmVersion {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner.hash(state);
     }
 }
 
@@ -335,10 +278,13 @@ mod tests {
 
         for input in inputs {
             let expected = node_semver::Version::parse(&input).ok();
-            let actual = NpmVersion::parse(&input).ok().map(|version| version.inner);
+            let parsed = NpmVersion::parse(&input).ok();
+            let actual = parsed.as_ref().map(NpmVersion::to_node_semver);
             assert_eq!(actual, expected, "{input:?}");
-            if let Some(canonical) = parse_canonical(&input) {
-                assert_eq!(Some(canonical), expected, "{input:?}");
+            if let (Some(ver), Some(exp)) = (parsed, expected) {
+                assert_eq!(ver.to_string(), exp.to_string(), "display {input:?}");
+                assert_eq!(ver.has_build(), !exp.build.is_empty(), "build {input:?}");
+                assert_eq!(ver.is_prerelease(), exp.is_prerelease(), "pre {input:?}");
             }
         }
     }
@@ -351,5 +297,18 @@ mod tests {
         let mut set = HashSet::new();
         set.insert(v1);
         assert!(set.contains(&v2));
+    }
+
+    #[test]
+    fn parse_error_message_is_not_doubled() {
+        let err = NpmVersion::parse("not-a-version").unwrap_err();
+        assert!(
+            err.starts_with("invalid version 'not-a-version': "),
+            "unexpected error prefix: {err}"
+        );
+        assert!(
+            !err.contains("invalid version: not-a-version"),
+            "error message should not double the 'invalid version' prefix: {err}"
+        );
     }
 }
