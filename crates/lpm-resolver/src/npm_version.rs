@@ -33,7 +33,14 @@ impl NpmVersion {
     pub fn parse(input: &str) -> Result<Self, String> {
         lpm_semver::Version::parse(input)
             .map(|inner| Self { inner })
-            .map_err(|e| format!("invalid version '{input}': {e}"))
+            .map_err(|e| match e {
+                lpm_common::LpmError::InvalidVersion(msg) => {
+                    let prefix = format!("{input}: ");
+                    let detail = msg.strip_prefix(&prefix).unwrap_or(&msg);
+                    format!("invalid version '{input}': {detail}")
+                }
+                other => format!("invalid version '{input}': {other}"),
+            })
     }
 
     #[inline]
@@ -87,8 +94,7 @@ impl NpmVersion {
         self.inner.has_build()
     }
 
-    #[cfg(test)]
-    pub(crate) fn to_node_semver(&self) -> node_semver::Version {
+    pub fn to_node_semver(&self) -> node_semver::Version {
         self.inner.to_node_semver()
     }
 }
@@ -291,5 +297,18 @@ mod tests {
         let mut set = HashSet::new();
         set.insert(v1);
         assert!(set.contains(&v2));
+    }
+
+    #[test]
+    fn parse_error_message_is_not_doubled() {
+        let err = NpmVersion::parse("not-a-version").unwrap_err();
+        assert!(
+            err.starts_with("invalid version 'not-a-version': "),
+            "unexpected error prefix: {err}"
+        );
+        assert!(
+            !err.contains("invalid version: not-a-version"),
+            "error message should not double the 'invalid version' prefix: {err}"
+        );
     }
 }

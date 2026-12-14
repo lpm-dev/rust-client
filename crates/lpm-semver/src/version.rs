@@ -62,7 +62,7 @@ impl FromStr for VersionBump {
 enum VersionRepr {
     /// Plain `major.minor.patch` where components fit in `u32` (no prerelease or build).
     Release { major: u32, minor: u32, patch: u32 },
-    /// `major.minor.patch-<pre>` where core fits in `u32`, build is empty, and normalized `<pre>` is `1..=18` ASCII bytes.
+    /// `major.minor.patch-<pre>` where core fits in `u32`, build is empty, and normalized `<pre>` is `1..=18` UTF-8 bytes (ASCII for canonical parses).
     InlinePre {
         major: u32,
         minor: u32,
@@ -245,7 +245,7 @@ impl Version {
         }
     }
 
-    fn from_normalized_parts(
+    pub(crate) fn from_normalized_parts(
         major: u64,
         minor: u64,
         patch: u64,
@@ -337,12 +337,24 @@ impl Version {
         match &self.repr {
             VersionRepr::Release { .. } => "",
             VersionRepr::InlinePre { len, bytes, .. } => {
-                // `bytes[..len]` is validated ASCII during construction.
+                // `bytes[..len]` is copied directly from a validated UTF-8 `&str`
+                // (ASCII for canonical parses).
                 std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("")
             }
             VersionRepr::HeapPre { pre, .. } => pre,
             VersionRepr::Heap(heap) => &heap.tail.as_str()[..heap.pre_len as usize],
         }
+    }
+
+    /// Returns a copy of this version with build metadata stripped (reusing compact
+    /// `Release`/`InlinePre`/`HeapPre` representations when build metadata was the
+    /// only reason for `Heap`).
+    #[inline]
+    pub(crate) fn without_build(&self) -> Self {
+        if !self.has_build() {
+            return self.clone();
+        }
+        Self::from_normalized_parts(self.major(), self.minor(), self.patch(), self.pre_str(), "")
     }
 
     /// Returns the normalized build metadata portion (without leading `+`), or `""` if none.
@@ -409,6 +421,11 @@ impl Version {
 
     /// Increment this version using npm's `npm version` semantics.
     pub fn bump(&self, bump: &VersionBump) -> Result<Self, LpmError> {
+        let checked_inc = |component: u64, name: &str| -> Result<u64, LpmError> {
+            component.checked_add(1).ok_or_else(|| {
+                LpmError::InvalidVersion(format!("{name} version component is too large to bump"))
+            })
+        };
         match bump {
             VersionBump::Patch => {
                 if self.is_prerelease() {
@@ -423,7 +440,7 @@ impl Version {
                         "{}.{}.{}",
                         self.major(),
                         self.minor(),
-                        self.patch() + 1
+                        checked_inc(self.patch(), "patch")?
                     ))
                 }
             }
@@ -431,26 +448,34 @@ impl Version {
                 if self.is_prerelease() && self.patch() == 0 {
                     Version::parse(&format!("{}.{}.0", self.major(), self.minor()))
                 } else {
-                    Version::parse(&format!("{}.{}.0", self.major(), self.minor() + 1))
+                    Version::parse(&format!(
+                        "{}.{}.0",
+                        self.major(),
+                        checked_inc(self.minor(), "minor")?
+                    ))
                 }
             }
             VersionBump::Major => {
                 if self.is_prerelease() && self.minor() == 0 && self.patch() == 0 {
                     Version::parse(&format!("{}.0.0", self.major()))
                 } else {
-                    Version::parse(&format!("{}.0.0", self.major() + 1))
+                    Version::parse(&format!("{}.0.0", checked_inc(self.major(), "major")?))
                 }
             }
             VersionBump::PrePatch => Version::parse(&format!(
                 "{}.{}.{}-0",
                 self.major(),
                 self.minor(),
-                self.patch() + 1
+                checked_inc(self.patch(), "patch")?
             )),
-            VersionBump::PreMinor => {
-                Version::parse(&format!("{}.{}.0-0", self.major(), self.minor() + 1))
+            VersionBump::PreMinor => Version::parse(&format!(
+                "{}.{}.0-0",
+                self.major(),
+                checked_inc(self.minor(), "minor")?
+            )),
+            VersionBump::PreMajor => {
+                Version::parse(&format!("{}.0.0-0", checked_inc(self.major(), "major")?))
             }
-            VersionBump::PreMajor => Version::parse(&format!("{}.0.0-0", self.major() + 1)),
             VersionBump::Prerelease => {
                 if self.is_prerelease() {
                     let pre = increment_prerelease(self.pre_release())?;
@@ -466,7 +491,7 @@ impl Version {
                         "{}.{}.{}-0",
                         self.major(),
                         self.minor(),
-                        self.patch() + 1
+                        checked_inc(self.patch(), "patch")?
                     ))
                 }
             }
@@ -504,19 +529,21 @@ pub(crate) fn parse_canonical(input: &str) -> Option<Version> {
         return Some(Version::new(major, minor, patch));
     }
 
-    let mut pre_buf = [0u8; node_semver::MAX_LENGTH];
     let pre = match pre_opt {
-        Some(raw) => normalize_identifiers(raw, &mut pre_buf)?,
-        None => "",
+        Some(raw) => normalize_identifiers_cow(raw)?,
+        None => std::borrow::Cow::Borrowed(""),
     };
-    let mut build_buf = [0u8; node_semver::MAX_LENGTH];
     let build = match build_opt {
-        Some(raw) => normalize_identifiers(raw, &mut build_buf)?,
-        None => "",
+        Some(raw) => normalize_identifiers_cow(raw)?,
+        None => std::borrow::Cow::Borrowed(""),
     };
 
     Some(Version::from_normalized_parts(
-        major, minor, patch, pre, build,
+        major,
+        minor,
+        patch,
+        pre.as_ref(),
+        build.as_ref(),
     ))
 }
 
@@ -544,11 +571,9 @@ pub(crate) fn parse_ascii_u64(digits: &[u8]) -> Option<u64> {
 
 /// Validates a dot-separated identifier list and canonicalizes numeric
 /// identifiers with leading zeros (matching `node-semver`'s `Identifier::Numeric`
-/// display and equality). Borrows `list` directly when already canonical.
-fn normalize_identifiers<'a>(
-    list: &'a str,
-    buf: &'a mut [u8; node_semver::MAX_LENGTH],
-) -> Option<&'a str> {
+/// display and equality). Borrows `list` directly with zero stack buffer
+/// initialization when already canonical.
+fn normalize_identifiers_cow(list: &str) -> Option<std::borrow::Cow<'_, str>> {
     let mut needs_rewrite = false;
     for segment in list.split('.') {
         let bytes = segment.as_bytes();
@@ -564,28 +589,26 @@ fn normalize_identifiers<'a>(
         }
     }
     if !needs_rewrite {
-        return Some(list);
+        return Some(std::borrow::Cow::Borrowed(list));
     }
 
-    let mut cursor = 0usize;
+    let mut out = String::with_capacity(list.len());
     for (idx, segment) in list.split('.').enumerate() {
         if idx > 0 {
-            buf[cursor] = b'.';
-            cursor += 1;
+            out.push('.');
         }
         let bytes = segment.as_bytes();
-        let canonical = if bytes.len() > 1 && bytes[0] == b'0' && parse_ascii_u64(bytes).is_some() {
-            bytes
+        if bytes.len() > 1 && bytes[0] == b'0' && parse_ascii_u64(bytes).is_some() {
+            let trimmed = bytes
                 .iter()
                 .position(|&b| b != b'0')
-                .map_or(&bytes[bytes.len() - 1..], |pos| &bytes[pos..])
+                .map_or(&segment[segment.len() - 1..], |pos| &segment[pos..]);
+            out.push_str(trimmed);
         } else {
-            bytes
-        };
-        buf[cursor..cursor + canonical.len()].copy_from_slice(canonical);
-        cursor += canonical.len();
+            out.push_str(segment);
+        }
     }
-    std::str::from_utf8(&buf[..cursor]).ok()
+    Some(std::borrow::Cow::Owned(out))
 }
 
 fn format_node_identifiers(ids: &[node_semver::Identifier]) -> String {
@@ -602,7 +625,20 @@ fn format_node_identifiers(ids: &[node_semver::Identifier]) -> String {
                 use fmt::Write as _;
                 let _ = write!(out, "{n}");
             }
-            node_semver::Identifier::AlphaNumeric(s) => out.push_str(s),
+            node_semver::Identifier::AlphaNumeric(s) => {
+                // Canonicalize manually-constructed all-digit identifiers with leading zeros
+                // so `Eq`, `Ord`, and `Hash` stay mutually consistent.
+                let bytes = s.as_bytes();
+                if bytes.len() > 1 && bytes[0] == b'0' && parse_ascii_u64(bytes).is_some() {
+                    let trimmed = bytes
+                        .iter()
+                        .position(|&b| b != b'0')
+                        .map_or(&s[s.len() - 1..], |pos| &s[pos..]);
+                    out.push_str(trimmed);
+                } else {
+                    out.push_str(s);
+                }
+            }
         }
     }
     out
@@ -923,7 +959,11 @@ mod tests {
                 assert_eq!(v.is_prerelease(), n.is_prerelease(), "pre {input}");
                 assert_eq!(v.has_build(), !n.build.is_empty(), "build {input}");
                 assert_eq!(v.to_node_semver(), n, "to_node_semver {input}");
-                assert_eq!(Version::from_node_semver(n.clone()), v, "from_node_semver {input}");
+                assert_eq!(
+                    Version::from_node_semver(n.clone()),
+                    v,
+                    "from_node_semver {input}"
+                );
                 (v, n)
             })
             .collect();
@@ -949,5 +989,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn from_node_semver_canonicalizes_manual_leading_zero_identifiers_for_eq_ord_hash() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let manual = Version::from_node_semver(node_semver::Version {
+            major: 1,
+            minor: 2,
+            patch: 3,
+            pre_release: vec![node_semver::Identifier::AlphaNumeric("01".to_string())],
+            build: Vec::new(),
+        });
+        let numeric = Version::from_node_semver(node_semver::Version {
+            major: 1,
+            minor: 2,
+            patch: 3,
+            pre_release: vec![node_semver::Identifier::Numeric(1)],
+            build: Vec::new(),
+        });
+        assert_eq!(manual, numeric);
+        assert_eq!(manual.cmp(&numeric), Ordering::Equal);
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        manual.hash(&mut h1);
+        numeric.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn bump_returns_invalid_version_instead_of_overflowing_at_u64_max() {
+        let max_major = Version::new(u64::MAX, 0, 0);
+        assert!(max_major.bump(&VersionBump::Major).is_err());
+        assert!(max_major.bump(&VersionBump::PreMajor).is_err());
+
+        let max_minor = Version::new(0, u64::MAX, 0);
+        assert!(max_minor.bump(&VersionBump::Minor).is_err());
+        assert!(max_minor.bump(&VersionBump::PreMinor).is_err());
+
+        let max_patch = Version::new(0, 0, u64::MAX);
+        assert!(max_patch.bump(&VersionBump::Patch).is_err());
+        assert!(max_patch.bump(&VersionBump::PrePatch).is_err());
+        assert!(max_patch.bump(&VersionBump::Prerelease).is_err());
     }
 }
