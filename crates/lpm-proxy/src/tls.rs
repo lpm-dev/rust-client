@@ -113,6 +113,23 @@ impl rustls::server::ResolvesServerCert for TlsCertResolver {
     }
 }
 
+fn tls_server_config(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> Result<rustls::ServerConfig, ProxyError> {
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| ProxyError::Tls(format!("select TLS protocol versions: {err}")))?
+    .with_no_client_auth()
+    .with_cert_resolver(resolver);
+    config.alpn_protocols = ALPN_PROTOCOLS
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    Ok(config)
+}
+
 pub(crate) async fn start_tls_proxy(
     registry: Arc<RwLock<RouteRegistry>>,
     cert_store: TlsCertificateStore,
@@ -144,15 +161,8 @@ async fn start_tls_frontend_with_key(
     let addr = listener
         .local_addr()
         .map_err(|err| ProxyError::Tls(format!("read TLS frontend bind addr: {err}")))?;
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server_config = tls_server_config(Arc::new(FixedTlsCertResolver { key }))?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(FixedTlsCertResolver { key }));
-    server_config.alpn_protocols = ALPN_PROTOCOLS
-        .iter()
-        .map(|protocol| protocol.to_vec())
-        .collect();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
     let state = Arc::new(
         HttpProxyState::for_upstream(upstream.clone(), "https").with_shutdown(shutdown_tx.clone()),
@@ -195,18 +205,11 @@ fn start_tls_proxy_on_listener(
     cert_store: TlsCertificateStore,
     listener: tokio::net::TcpListener,
 ) -> Result<HttpProxyHandle, ProxyError> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let addr = listener
         .local_addr()
         .map_err(|err| ProxyError::Tls(format!("read TLS proxy bind addr: {err}")))?;
+    let server_config = tls_server_config(Arc::new(TlsCertResolver { store: cert_store }))?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(TlsCertResolver { store: cert_store }));
-    server_config.alpn_protocols = ALPN_PROTOCOLS
-        .iter()
-        .map(|protocol| protocol.to_vec())
-        .collect();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
     let state = Arc::new(
         HttpProxyState::with_forwarded_proto(registry, "https").with_shutdown(shutdown_tx.clone()),

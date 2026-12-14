@@ -3062,11 +3062,24 @@ mod permanent_tls_failure_tests {
     }
 
     #[test]
-    fn default_tls_provider_prefers_post_quantum_key_exchange() {
+    fn default_tls_provider_prefers_post_quantum_then_p384_key_exchange() {
+        // A client hello carries shares for the first post-quantum and the first
+        // classical group here, so reordering changes which servers need a
+        // HelloRetryRequest (github.com takes only X25519, Azure Artifacts P-384).
         let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let order: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
         assert_eq!(
-            provider.kx_groups[0].name(),
-            rustls::NamedGroup::X25519MLKEM768
+            order,
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1,
+            ]
         );
     }
 
