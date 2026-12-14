@@ -1700,6 +1700,12 @@ pub async fn run(
         let inspector_db = crate::commands::tunnel::open_inspector_db(project_dir)?;
         let capture_store = crate::commands::tunnel::CaptureStore::of(&inspector_db);
         let inspector_state = lpm_inspect::state::InspectorState::with_db_pending(inspector_db);
+        if let Some(patterns) =
+            lpm_runner::script::load_project_mask_patterns(project_dir, Some("dev"), env_mode)
+        {
+            inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
+            let _ = lpm_common::secret_mask::activate_for_session(patterns);
+        }
         multi_inspector_state = Some(inspector_state.clone());
         if !no_inspect {
             // `Some(n)` → strict bind, fatal on AddrInUse (matches the
@@ -1772,9 +1778,7 @@ pub async fn run(
         let inspector_state_for_consumer = inspector_state.clone();
         capture_consumer_handle = Some(tokio::spawn(async move {
             while let Some(captured) = webhook_rx.recv().await {
-                let webhook =
-                    inspector_state_for_consumer.mask_webhook(Arc::clone(&captured.webhook));
-                inspector_state_for_consumer.push_captured(captured).await;
+                let webhook = inspector_state_for_consumer.push_captured(captured).await;
 
                 // Forward to dashboard if active
                 if let Some(ref tx) = dashboard_webhook_tx {

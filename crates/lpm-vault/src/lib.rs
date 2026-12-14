@@ -241,9 +241,12 @@ pub use lpm_env_companion::protection::{EffectiveProtection, ProtectionRecord};
 
 /// What running a project reads: the selected environment's values and its
 /// personal overrides on this machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunEnvironment {
     pub values: HashMap<String, String>,
+    /// The environment name that `values` actually came from (`default` when
+    /// the requested environment had no values and fell back to `default`).
+    pub values_environment: String,
     pub overrides: PersonalOverrides,
     /// The project's personal overrides in every environment, when it has
     /// any: a command a run starts can read any of them.
@@ -254,6 +257,28 @@ pub struct RunEnvironment {
     /// Whether the project has level-3 brokered credentials enabled (brokered
     /// launches never use the task cache).
     pub has_brokered_credentials: bool,
+    /// Vault values from other environments of the same project, populated
+    /// only when `protection.is_protected()` so cross-environment taint checks
+    /// run with zero extra storage reads.
+    pub other_env_values: EnvironmentMap,
+    /// Personal overrides from other environments of the same project,
+    /// populated only when `protection.is_protected()`.
+    pub other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides>,
+}
+
+impl Default for RunEnvironment {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            values_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+            overrides: PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: EffectiveProtection::Unprotected,
+            has_brokered_credentials: false,
+            other_env_values: EnvironmentMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 /// What a project's personal overrides on this computer are, in every
@@ -349,10 +374,13 @@ impl std::fmt::Debug for ValuesIdentity {
 /// the project's overrides in every environment, and its effective protection.
 pub(crate) struct StoredRunEnvironment {
     pub(crate) values: Option<SecretMap>,
+    pub(crate) values_environment: String,
     pub(crate) overrides: PersonalOverrides,
     pub(crate) overrides_identity: Option<OverridesIdentity>,
     pub(crate) protection: EffectiveProtection,
     pub(crate) has_brokered_credentials: bool,
+    pub(crate) other_env_values: EnvironmentMap,
+    pub(crate) other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides>,
 }
 
 /// Authorize `operation` on `vault_id` against the feature marker of the
@@ -874,18 +902,16 @@ pub fn try_get_run_environment_for_project_vault(
             read_run_environment_unlocked(directory, vault_id, environment, default_fallback)?;
         Ok(RunEnvironment {
             values: stored.values.unwrap_or_default(),
+            values_environment: stored.values_environment,
             overrides: stored.overrides,
             overrides_identity: stored.overrides_identity,
             protection: stored.protection,
             has_brokered_credentials: stored.has_brokered_credentials,
+            other_env_values: stored.other_env_values,
+            other_env_overrides: stored.other_env_overrides,
         })
     })?;
-    override_marker::report_access_with(|| override_marker::Access::Environment {
-        vault_id,
-        environment,
-        values: (!read.values.is_empty()).then(|| ValuesIdentity::of(&read.values)),
-        overrides: read.overrides_identity,
-    })?;
+    report_run_environment_access(vault_id, environment, &read)?;
     Ok(read)
 }
 
@@ -904,24 +930,50 @@ pub fn try_get_run_environment_for_vault_id(
             read_run_environment_unlocked(directory, vault_id, environment, default_fallback)?;
         Ok(RunEnvironment {
             values: stored.values.unwrap_or_default(),
+            values_environment: stored.values_environment,
             overrides: stored.overrides,
             overrides_identity: stored.overrides_identity,
             protection: stored.protection,
             has_brokered_credentials: stored.has_brokered_credentials,
+            other_env_values: stored.other_env_values,
+            other_env_overrides: stored.other_env_overrides,
         })
     })?;
-    override_marker::report_access_with(|| override_marker::Access::Environment {
-        vault_id,
-        environment,
-        values: (!read.values.is_empty()).then(|| ValuesIdentity::of(&read.values)),
-        overrides: read.overrides_identity,
-    })?;
+    report_run_environment_access(vault_id, environment, &read)?;
     Ok(read)
+}
+
+fn report_run_environment_access(
+    vault_id: &str,
+    environment: &str,
+    read: &RunEnvironment,
+) -> Result<(), String> {
+    override_marker::report_access_with(|| {
+        if read.protection.is_protected() {
+            match protection_records::get_or_create_cache_hmac_key() {
+                Ok(hmac_key) => override_marker::Access::Environment {
+                    vault_id,
+                    environment,
+                    values: (!read.values.is_empty())
+                        .then(|| ValuesIdentity::of_keyed(&hmac_key, &read.values)),
+                    overrides: read.overrides_identity.map(|id| id.keyed(&hmac_key)),
+                },
+                Err(_) => override_marker::Access::Uncertain,
+            }
+        } else {
+            override_marker::Access::Environment {
+                vault_id,
+                environment,
+                values: (!read.values.is_empty()).then(|| ValuesIdentity::of(&read.values)),
+                overrides: read.overrides_identity,
+            }
+        }
+    })
 }
 
 /// Every environment's values and personal overrides from one read of the
 /// vault, for commands that look at several environments.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AllRunEnvironments {
     pub values: EnvironmentMap,
     pub overrides: HashMap<String, PersonalOverrides>,
@@ -933,6 +985,18 @@ pub struct AllRunEnvironments {
     pub has_brokered_credentials: bool,
 }
 
+impl Default for AllRunEnvironments {
+    fn default() -> Self {
+        Self {
+            values: EnvironmentMap::new(),
+            overrides: HashMap::new(),
+            overrides_identity: None,
+            protection: EffectiveProtection::Unprotected,
+            has_brokered_credentials: false,
+        }
+    }
+}
+
 impl AllRunEnvironments {
     /// What [`try_get_run_environment`] reads for `environment`: an
     /// environment without values of its own reads `default`'s values, but
@@ -940,19 +1004,42 @@ impl AllRunEnvironments {
     pub fn run_environment(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
-        let selected = if environment.is_some()
-            && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()))
-        {
-            self.values.get(lpm_env::DEFAULT_ENVIRONMENT)
+        let fell_back = environment.is_some()
+            && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
+        let (values_environment, selected) = if fell_back {
+            (
+                lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                self.values.get(lpm_env::DEFAULT_ENVIRONMENT),
+            )
         } else {
-            own
+            (name.to_owned(), own)
+        };
+        let (other_env_values, other_env_overrides) = if self.protection.is_protected() {
+            let other_vals = self
+                .values
+                .iter()
+                .filter(|(k, _)| k.as_str() != values_environment.as_str())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let other_ov = self
+                .overrides
+                .iter()
+                .filter(|(k, _)| k.as_str() != name)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (other_vals, other_ov)
+        } else {
+            (EnvironmentMap::new(), std::collections::BTreeMap::new())
         };
         RunEnvironment {
             values: selected.cloned().unwrap_or_default(),
+            values_environment,
             overrides: self.overrides.get(name).cloned().unwrap_or_default(),
             overrides_identity: self.overrides_identity,
             protection: self.protection.clone(),
             has_brokered_credentials: self.has_brokered_credentials,
+            other_env_values,
+            other_env_overrides,
         }
     }
 
@@ -1043,7 +1130,18 @@ fn read_all_run_environments_unlocked(
     {
         let mut stored = keychain::read_all_for_run_unlocked(vault_id)?;
         if stored.values.is_none() {
-            stored.values = fallback::read_all_environments_unlocked(directory, vault_id)?;
+            let file_stored = fallback::read_all_run_environments_unlocked(directory, vault_id)?;
+            if file_stored.values.is_some() || file_stored.protection.is_protected() {
+                stored.values = file_stored.values;
+                if stored.overrides.is_empty() && !file_stored.overrides.is_empty() {
+                    stored.overrides = file_stored.overrides;
+                    stored.overrides_identity = file_stored.overrides_identity;
+                }
+                if !stored.protection.is_protected() {
+                    stored.protection = file_stored.protection;
+                }
+                stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
+            }
         }
         Ok(stored)
     }
@@ -1071,12 +1169,26 @@ fn read_run_environment_unlocked(
     {
         let mut stored = keychain::read_for_run_unlocked(vault_id, environment, default_fallback)?;
         if stored.values.is_none() {
-            stored.values = fallback::read_vault_file_env_unlocked(
+            let file_stored = fallback::read_run_environment_unlocked(
                 directory,
                 vault_id,
                 environment,
                 default_fallback,
             )?;
+            if file_stored.values.is_some() || file_stored.protection.is_protected() {
+                stored.values = file_stored.values;
+                stored.values_environment = file_stored.values_environment;
+                if stored.overrides.is_empty() && !file_stored.overrides.is_empty() {
+                    stored.overrides = file_stored.overrides;
+                    stored.overrides_identity = file_stored.overrides_identity;
+                }
+                if !stored.protection.is_protected() {
+                    stored.protection = file_stored.protection;
+                }
+                stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
+                stored.other_env_values = file_stored.other_env_values;
+                stored.other_env_overrides = file_stored.other_env_overrides;
+            }
         }
         Ok(stored)
     }

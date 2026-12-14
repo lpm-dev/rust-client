@@ -29,9 +29,10 @@ pub(super) fn read_all_with_storage(
 ) -> Result<crate::overrides::AllOverrides, String> {
     super::validate_vault_id(vault_id)?;
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
     // Overrides live beside values: a project without them has none.
     let Some(protected_values) = values_demand_approval(storage, vault_id)? else {
-        return Ok((BTreeMap::new(), None));
+        return Ok((BTreeMap::new(), None, is_protected));
     };
     let record = read_overrides_record(storage, vault_id, protected_values)?;
     let overrides = overrides::evaluate_all(
@@ -43,6 +44,7 @@ pub(super) fn read_all_with_storage(
     Ok((
         overrides,
         record.map(|record| crate::OverridesIdentity::of(&record)),
+        is_protected,
     ))
 }
 

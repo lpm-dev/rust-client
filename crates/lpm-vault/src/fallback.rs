@@ -721,19 +721,40 @@ pub(crate) fn read_run_environment_unlocked(
     let Some((name, content)) = &read.values else {
         return Ok(crate::StoredRunEnvironment {
             values: None,
+            values_environment: env.to_owned(),
             overrides,
             overrides_identity,
             protection,
             has_brokered_credentials,
+            other_env_values: EnvironmentMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
         });
     };
     let json = decrypt_vault_content(directory, vault_id, &read.vaults, name, content)?;
+    let (values, values_environment, other_env_values) =
+        crate::selected_environment::extract_run_values(
+            &json,
+            env,
+            default_fallback,
+            protection.is_protected(),
+        )
+        .map_err(|error| format!("vault payload is invalid: {error}"))?;
+    let other_env_overrides = if protection.is_protected() {
+        let mut all = read.all_overrides(vault_id)?;
+        all.remove(env);
+        all
+    } else {
+        std::collections::BTreeMap::new()
+    };
     Ok(crate::StoredRunEnvironment {
-        values: select_environment(&json, env, default_fallback)?,
+        values,
+        values_environment,
         overrides,
         overrides_identity,
         protection,
         has_brokered_credentials,
+        other_env_values,
+        other_env_overrides,
     })
 }
 

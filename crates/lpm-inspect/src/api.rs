@@ -169,12 +169,18 @@ pub async fn replay_request(
     let webhook = load_webhook(&state, &id).await?;
     let target = state.local_target();
 
-    let result = crate::replay::replay_with_options(&webhook, &options, &target)
-        .await
-        .map_err(|e| {
-            tracing::warn!("replay failed for {id}: {e}");
-            StatusCode::BAD_GATEWAY
-        })?;
+    let extra = state.current_mask_patterns();
+    let result = crate::replay::replay_with_options_and_patterns(
+        &webhook,
+        &options,
+        &target,
+        extra.as_ref(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!("replay failed for {id}: {e}");
+        StatusCode::BAD_GATEWAY
+    })?;
 
     Ok(Json(result))
 }

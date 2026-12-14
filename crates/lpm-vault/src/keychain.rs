@@ -2352,29 +2352,42 @@ fn read_for_run_from(
         .map(|record| crate::OverridesIdentity::of(record));
     let protection = read.effective_protection(vault_id);
     let has_brokered_credentials = read.has_brokered_credentials();
+    let other_env_overrides = if protection.is_protected() && read.values.is_some() {
+        let mut all = read.all_overrides(vault_id)?;
+        all.remove(env);
+        all
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let Some(json) = read.into_values_text()? else {
         return Ok(crate::StoredRunEnvironment {
             values: None,
+            values_environment: env.to_owned(),
             overrides,
             overrides_identity,
             protection,
             has_brokered_credentials,
+            other_env_values: EnvironmentMap::new(),
+            other_env_overrides,
         });
     };
-    let parsed = if default_fallback {
-        crate::selected_environment::parse_with_default_fallback(&json, env)
-    } else {
-        crate::selected_environment::parse(&json, env)
-    };
-    let values = parsed
-        .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+    let (values, values_environment, other_env_values) =
+        crate::selected_environment::extract_run_values(
+            &json,
+            env,
+            default_fallback,
+            protection.is_protected(),
+        )
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
     Ok(crate::StoredRunEnvironment {
         values,
+        values_environment,
         overrides,
         overrides_identity,
         protection,
         has_brokered_credentials,
+        other_env_values,
+        other_env_overrides,
     })
 }
 

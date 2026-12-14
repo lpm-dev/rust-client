@@ -285,3 +285,121 @@ console.log('built');
     }
     assert!(found_v2, "expected at least one versioned v2 cache entry");
 }
+
+#[test]
+fn vault_env_preserves_personal_override_unsets_and_strips_dotenv_shadows() {
+    let project = TempProject::empty(
+        r#"{"name":"vault-env-unset-shadow","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
+    );
+    project.write_file(
+        ".env",
+        "DOTENV_ONLY=from-dotenv\nSHADOWED_SECRET=from-dotenv-shadow\n",
+    );
+    project.write_file(
+        "build.js",
+        r#"const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/out.txt', JSON.stringify({
+  dotenvOnly: process.env.DOTENV_ONLY || null,
+  shadowedSecret: process.env.SHADOWED_SECRET || null,
+  publicUrl: process.env.PUBLIC_URL || null,
+}));
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-unset-shadow-test",
+  "tasks": {
+    "build": {
+      "vaultEnv": ["PUBLIC_URL"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "PUBLIC_URL=https://pub.example",
+            "SHADOWED_SECRET=from-vault-secret",
+        ])
+        .assert()
+        .success();
+    // Personally unset `DOTENV_ONLY` (not listed in `vaultEnv`).
+    lpm(&project)
+        .args(["env", "override", "unset", "DOTENV_ONLY"])
+        .assert()
+        .success();
+
+    lpm(&project).args(["run", "build"]).assert().success();
+    let out: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("dist/out.txt")).unwrap())
+            .unwrap();
+    assert_eq!(out["publicUrl"], "https://pub.example");
+    assert_eq!(
+        out["dotenvOnly"],
+        serde_json::Value::Null,
+        "personal override unset must stay effective even when vaultEnv omits the key"
+    );
+    assert_eq!(
+        out["shadowedSecret"],
+        serde_json::Value::Null,
+        "stripping a Vault key via vaultEnv must not fall back to a .env shadow"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_bin_test_runner_respects_tasks_test_vault_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = TempProject::empty(
+        r#"{"name":"local-bin-vault-env","version":"1.0.0","devDependencies":{"vitest":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "local-bin-vault-env-test",
+  "tasks": {
+    "test": {
+      "vaultEnv": ["PUBLIC_TEST_VAR"]
+    }
+  }
+}"#,
+    );
+    let bin_dir = project.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let vitest_path = bin_dir.join("vitest");
+    fs::write(
+        &vitest_path,
+        "#!/bin/sh\necho \"PUBLIC=$PUBLIC_TEST_VAR SECRET=$STRIPPED_TEST_SECRET\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&vitest_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "PUBLIC_TEST_VAR=visible-ok",
+            "STRIPPED_TEST_SECRET=must-not-appear-9988",
+        ])
+        .assert()
+        .success();
+
+    let output = lpm(&project).args(["test", "--json"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "lpm test --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("must-not-appear-9988") && !stderr.contains("must-not-appear-9988"),
+        "undeclared Vault key leaked into local bin test runner: stdout={stdout} stderr={stderr}"
+    );
+}

@@ -1112,6 +1112,14 @@ pub(crate) struct RunRead {
     gate: ProjectGate,
     record: RecordBytes,
     protection_record: Option<Checked>,
+    has_brokered_credentials: bool,
+}
+
+fn file_has_brokered_record(companion: &mut FileCompanion, vault_id: &str) -> bool {
+    match companion.read_checked(&crate::companion::protection::brokered_account(vault_id)) {
+        Ok(Checked::Absent) => false,
+        Ok(Checked::Present(_) | Checked::Unreadable(_)) | Err(_) => true,
+    }
 }
 
 pub(crate) fn read_for_run_unlocked(
@@ -1125,19 +1133,24 @@ pub(crate) fn read_for_run_unlocked(
         Some(_) => read_overrides_record(&mut companion, vault_id)?,
         None => None,
     };
-    let protection_record = if values.is_some()
-        && crate::companion::protection::is_protected_marker(gate.marker())
-    {
-        Some(companion.read_checked(&crate::companion::protection::protection_account(vault_id))?)
-    } else {
-        None
-    };
+    // Keep unprotected runs at zero added companion reads: `protection` and
+    // `brokered` are only queried when the marker declares `protected`.
+    let (protection_record, has_brokered_credentials) =
+        if values.is_some() && crate::companion::protection::is_protected_marker(gate.marker()) {
+            let protection = companion
+                .read_checked(&crate::companion::protection::protection_account(vault_id))?;
+            let brokered_present = file_has_brokered_record(&mut companion, vault_id);
+            (Some(protection), brokered_present)
+        } else {
+            (None, false)
+        };
     Ok(RunRead {
         values,
         vaults: companion.vaults,
         gate,
         record,
         protection_record,
+        has_brokered_credentials,
     })
 }
 
@@ -1160,11 +1173,7 @@ impl RunRead {
     }
 
     pub(crate) fn has_brokered_credentials(&self) -> bool {
-        self.gate.marker().is_some_and(|marker| {
-            marker
-                .features
-                .contains_key(crate::companion::protection::BROKERED_KIND)
-        })
+        self.has_brokered_credentials
     }
     /// What identifies the project's overrides in every environment, when
     /// they apply: there are values, and a record beside them.
@@ -1217,8 +1226,9 @@ pub(crate) fn read_all_overrides_unlocked(
     vault_id: &str,
 ) -> Result<crate::overrides::AllOverrides, String> {
     let Some((gate, record)) = read_overrides_record_unlocked(directory, vault_id)? else {
-        return Ok((std::collections::BTreeMap::new(), None));
+        return Ok((std::collections::BTreeMap::new(), None, false));
     };
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
     let overrides = crate::companion::overrides::evaluate_all(
         &gate,
         vault_id,
@@ -1228,6 +1238,7 @@ pub(crate) fn read_all_overrides_unlocked(
     Ok((
         overrides,
         record.map(|record| crate::OverridesIdentity::of(&record)),
+        is_protected,
     ))
 }
 

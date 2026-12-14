@@ -45,15 +45,11 @@ pub(crate) fn parse_with_default_fallback(
     select(json, selected_environment, true)
 }
 
-/// `selected_environment`'s values from the stored payload or, with
-/// `default_fallback`, the default environment's where
-/// [`reads_default_environment`] says so. Every other environment is checked
-/// as [`parse_payload`] checks it, and none of its values is kept.
-fn select(
+pub(crate) fn parse_with_source(
     json: &str,
     selected_environment: &str,
     default_fallback: bool,
-) -> Result<SelectedVaultPayload, PayloadError> {
+) -> Result<(Option<SecretMap>, String), PayloadError> {
     let mut selected = None::<crate::wiping::ParsedValues>;
     let mut fallback = None::<crate::wiping::ParsedValues>;
     let any = parse_payload(json, |reader, environment| {
@@ -70,18 +66,58 @@ fn select(
         )
     })?;
     let take = |mut values: crate::wiping::ParsedValues| std::mem::take(&mut *values);
-    let selected = if !any && selected_environment == DEFAULT_ENVIRONMENT {
-        Some(SecretMap::new())
+    if !any && selected_environment == DEFAULT_ENVIRONMENT {
+        Ok((Some(SecretMap::new()), DEFAULT_ENVIRONMENT.to_owned()))
     } else if default_fallback
         && reads_default_environment(
             selected_environment,
             selected.as_ref().is_some_and(|values| !values.is_empty()),
         )
     {
-        fallback.map(take)
+        Ok((fallback.map(take), DEFAULT_ENVIRONMENT.to_owned()))
     } else {
-        selected.map(take)
-    };
+        Ok((selected.map(take), selected_environment.to_owned()))
+    }
+}
+
+/// Extracts the selected environment's values, the environment name they came
+/// from (`default` on fallback), and — when `include_other_envs` is true —
+/// every other environment's values from the same payload without re-reading
+/// storage.
+pub(crate) fn extract_run_values(
+    json: &str,
+    selected_environment: &str,
+    default_fallback: bool,
+    include_other_envs: bool,
+) -> Result<(Option<SecretMap>, String, EnvironmentMap), PayloadError> {
+    if !include_other_envs {
+        let (values, source) = parse_with_source(json, selected_environment, default_fallback)?;
+        return Ok((values, source, EnvironmentMap::new()));
+    }
+    let mut all = parse_all(json)?;
+    let own_non_empty = all
+        .get(selected_environment)
+        .is_some_and(|values| !values.is_empty());
+    let source =
+        if default_fallback && reads_default_environment(selected_environment, own_non_empty) {
+            DEFAULT_ENVIRONMENT.to_owned()
+        } else {
+            selected_environment.to_owned()
+        };
+    let selected = all.remove(&source);
+    Ok((selected, source, all))
+}
+
+/// `selected_environment`'s values from the stored payload or, with
+/// `default_fallback`, the default environment's where
+/// [`reads_default_environment`] says so. Every other environment is checked
+/// as [`parse_payload`] checks it, and none of its values is kept.
+fn select(
+    json: &str,
+    selected_environment: &str,
+    default_fallback: bool,
+) -> Result<SelectedVaultPayload, PayloadError> {
+    let (selected, _) = parse_with_source(json, selected_environment, default_fallback)?;
     Ok(SelectedVaultPayload::Versioned(selected))
 }
 

@@ -230,12 +230,103 @@ fn configure_process_allocator() {
 )))]
 fn configure_process_allocator() {}
 
-/// Formats a panic message with all currently active secret-masking patterns
-/// applied in a panic-safe, fail-closed manner.
+thread_local! {
+    static IN_MASKING_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Writes `bytes` directly to the OS stderr descriptor without acquiring
+/// Rust's global `std::io::stderr()` mutex (preventing deadlocks when a
+/// panicking thread holds another lock that a thread holding `stderr` awaits).
+#[cfg(unix)]
+fn write_raw_stderr(bytes: &[u8]) {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let ptr = bytes[offset..].as_ptr().cast::<libc::c_void>();
+        let len = bytes.len() - offset;
+        let written = unsafe { libc::write(libc::STDERR_FILENO, ptr, len) };
+        if written > 0 {
+            offset += written as usize;
+        } else if written < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_raw_stderr(bytes: &[u8]) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let chunk = (bytes.len() - offset).min(u32::MAX as usize) as u32;
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes[offset..].as_ptr(),
+                chunk,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || written == 0 {
+            break;
+        }
+        offset += written as usize;
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_raw_stderr(bytes: &[u8]) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
+}
+
+/// Formats and masks a panic report using a single non-blocking snapshot of
+/// active secret-masking patterns (failing closed to `LOCKED_MASKER_FALLBACK`
+/// if the registry lock is held).
+fn format_masked_panic_parts(
+    thread_name: &str,
+    location: Option<&str>,
+    payload: &str,
+    backtrace: Option<&str>,
+) -> String {
+    let mut raw = match location {
+        Some(loc) => format!("\nthread '{thread_name}' panicked at {loc}:\n{payload}\n"),
+        None => format!("\nthread '{thread_name}' panicked:\n{payload}\n"),
+    };
+    match backtrace {
+        Some(bt) => {
+            raw.push_str("stack backtrace:\n");
+            raw.push_str(bt);
+            if !bt.ends_with('\n') {
+                raw.push('\n');
+            }
+        }
+        None => {
+            raw.push_str(
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            );
+        }
+    }
+    let Some(sets) = lpm_common::secret_mask::try_active_pattern_snapshot() else {
+        return format!("{}\n", lpm_common::secret_mask::LOCKED_MASKER_FALLBACK);
+    };
+    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &raw).into_owned()
+}
+
 fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&str>) -> String {
     let thread = std::thread::current();
-    let thread_name =
-        lpm_common::secret_mask::mask_active_str_panic_safe(thread.name().unwrap_or("<unnamed>"));
+    let thread_name = thread.name().unwrap_or("<unnamed>");
     let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
         *s
     } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -243,33 +334,10 @@ fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&
     } else {
         "Box<dyn Any>"
     };
-    let masked_payload = lpm_common::secret_mask::mask_active_str_panic_safe(payload);
     let location = info
         .location()
         .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
-    let masked_location = location
-        .as_deref()
-        .map(lpm_common::secret_mask::mask_active_str_panic_safe);
-    let mut out = match masked_location {
-        Some(loc) => format!("\nthread '{thread_name}' panicked at {loc}:\n{masked_payload}\n"),
-        None => format!("\nthread '{thread_name}' panicked:\n{masked_payload}\n"),
-    };
-    match backtrace {
-        Some(bt) => {
-            let masked_bt = lpm_common::secret_mask::mask_active_str_panic_safe(bt);
-            out.push_str("stack backtrace:\n");
-            out.push_str(&masked_bt);
-            if !masked_bt.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        None => {
-            out.push_str(
-                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
-            );
-        }
-    }
-    out
+    format_masked_panic_parts(thread_name, location.as_deref(), payload, backtrace)
 }
 
 fn install_masking_panic_hook() {
@@ -279,17 +347,31 @@ fn install_masking_panic_hook() {
             default_hook(info);
             return;
         }
+        let reentered = IN_MASKING_PANIC_HOOK.with(|flag| flag.replace(true));
+        if reentered {
+            write_raw_stderr(lpm_common::secret_mask::LOCKED_MASKER_FALLBACK.as_bytes());
+            write_raw_stderr(b"\n");
+            return;
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                IN_MASKING_PANIC_HOOK.with(|flag| flag.set(false));
+            }
+        }
+        let _reset = ResetGuard;
         let bt = std::backtrace::Backtrace::capture();
         let bt_text =
             (bt.status() == std::backtrace::BacktraceStatus::Captured).then(|| bt.to_string());
         let rendered = format_masked_panic(info, bt_text.as_deref());
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), rendered.as_bytes());
+        write_raw_stderr(rendered.as_bytes());
     }));
 }
 
 fn main() -> Result<()> {
     configure_process_allocator();
     install_masking_panic_hook();
+    let _mask_session = lpm_common::secret_mask::ActiveMaskSession::enter();
 
     // dhat profiler must be the first live value because it instruments the
     // allocator for the whole process and flushes when dropped.
@@ -311,28 +393,19 @@ mod panic_hook_tests {
         ]);
         let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
 
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let captured_clone = std::sync::Arc::clone(&captured);
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let formatted = format_masked_panic(info, Some(&format!("  0: frame with {secret}\n")));
-            *captured_clone.lock().unwrap() = formatted;
-        }));
-        let result = std::panic::catch_unwind(|| {
-            panic!("db connection failed: {secret}");
-        });
-        std::panic::set_hook(prev);
-        assert!(result.is_err());
-
-        let formatted = captured.lock().unwrap().clone();
-        assert!(!formatted.contains(secret), "{formatted}");
-        assert!(
-            formatted.contains("db connection failed: [hidden:PANIC_SECRET]"),
-            "{formatted}"
+        let rendered = format_masked_panic_parts(
+            &format!("worker-{secret}"),
+            Some("src/main.rs:42:1"),
+            &format!("fatal error with {secret}"),
+            Some(&format!("  0: frame with {secret}\n")),
         );
         assert!(
-            formatted.contains("frame with [hidden:PANIC_SECRET]"),
-            "{formatted}"
+            !rendered.contains(secret),
+            "panic formatter leaked raw secret: {rendered}"
+        );
+        assert!(
+            rendered.contains("[hidden:PANIC_SECRET]"),
+            "panic formatter must replace secret with hidden marker: {rendered}"
         );
     }
 }

@@ -3369,11 +3369,35 @@ fn emit_plain(
     }
 }
 
-/// One-shot masking over an arbitrary byte slice, fed in bounded chunks so
-/// peak heap stays low even on large inputs.
-pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
-    if patterns.is_empty() || input.is_empty() {
-        return input.to_vec();
+impl PatternSet {
+    /// Zero-allocation exact fast-miss check for one-shot masking: returns
+    /// `true` only when `input` is guaranteed to pass through [`mask_bytes`]
+    /// byte-for-byte unchanged.
+    #[inline]
+    pub(crate) fn fast_miss(&self, input: &[u8]) -> bool {
+        if self.is_empty() || input.is_empty() {
+            return true;
+        }
+        if has_esc(input) || has_utf8_c1(input) || has_raw_c1(input) {
+            return false;
+        }
+        let mut state = OverlappingState::start();
+        self.nfa
+            .try_find_overlapping(&Input::new(input), &mut state)
+            .expect("standard NFA overlapping search");
+        if state.get_match().is_some() {
+            return false;
+        }
+        let tail_start = self.partial_start(input, 0);
+        input.len().saturating_sub(tail_start) < MIN_PATTERN_BYTES
+    }
+}
+
+/// One-shot masking over an arbitrary byte slice, borrowing with zero heap
+/// allocations when nothing matches.
+pub fn mask_bytes_cow<'a>(patterns: &Arc<PatternSet>, input: &'a [u8]) -> Cow<'a, [u8]> {
+    if patterns.fast_miss(input) {
+        return Cow::Borrowed(input);
     }
     let mut masker = Masker::with_capacity(
         Arc::clone(patterns),
@@ -3382,19 +3406,25 @@ pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     masker.feed(input, &mut out);
     masker.finish(&mut out);
-    out
-}
-
-/// One-shot masking over a UTF-8 string, borrowing when nothing is masked.
-pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> {
-    if patterns.is_empty() || input.is_empty() {
-        return Cow::Borrowed(input);
-    }
-    let masked = mask_bytes(patterns, input.as_bytes());
-    if masked == input.as_bytes() {
+    if out.as_slice() == input {
         Cow::Borrowed(input)
     } else {
-        Cow::Owned(String::from_utf8_lossy(&masked).into_owned())
+        Cow::Owned(out)
+    }
+}
+
+/// One-shot masking over an arbitrary byte slice, fed in bounded chunks so
+/// peak heap stays low even on large inputs.
+pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
+    mask_bytes_cow(patterns, input).into_owned()
+}
+
+/// One-shot masking over a UTF-8 string, borrowing with zero heap allocations
+/// when nothing is masked.
+pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> {
+    match mask_bytes_cow(patterns, input.as_bytes()) {
+        Cow::Borrowed(_) => Cow::Borrowed(input),
+        Cow::Owned(masked) => Cow::Owned(String::from_utf8_lossy(&masked).into_owned()),
     }
 }
 
@@ -3402,8 +3432,5 @@ pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> 
 /// under the exact same rules (word boundaries, encodings, escapes) used by
 /// [`mask_bytes`].
 pub fn matches_any(patterns: &Arc<PatternSet>, input: &[u8]) -> bool {
-    if patterns.is_empty() || input.is_empty() {
-        return false;
-    }
-    mask_bytes(patterns, input) != input
+    matches!(mask_bytes_cow(patterns, input), Cow::Owned(_))
 }

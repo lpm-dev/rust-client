@@ -87,22 +87,35 @@ pub(crate) fn append_capped_output(buffer: &mut String, captured: &str) {
     }
 }
 
-fn drain_captured_stream<R: std::io::Read>(mut reader: R, mut render: impl FnMut(&str)) -> String {
+#[cfg(test)]
+fn drain_captured_stream<R: std::io::Read>(reader: R, render: impl FnMut(&str)) -> String {
+    drain_captured_stream_with_masker(
+        reader,
+        lpm_common::secret_mask::ActiveStreamMasker::capture_active(),
+        render,
+    )
+}
+
+fn drain_captured_stream_with_masker<R: std::io::Read>(
+    mut reader: R,
+    mut masker: lpm_common::secret_mask::ActiveStreamMasker,
+    mut render: impl FnMut(&str),
+) -> String {
     let mut captured = String::with_capacity(OUTPUT_READ_CHUNK_BYTES);
     let mut pending = Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES);
     let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
-    loop {
-        let read = match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
-        };
-        let mut remaining = &chunk[..read];
+    let mut masked_chunk = Vec::new();
+    let masking = masker.is_active();
+    let emit_masked_bytes = |bytes: &[u8],
+                             pending: &mut Vec<u8>,
+                             captured: &mut String,
+                             render: &mut dyn FnMut(&str)| {
+        let mut remaining = bytes;
         while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
             pending.extend_from_slice(&remaining[..newline]);
-            let line = String::from_utf8_lossy(&pending);
-            let line = lpm_common::secret_mask::mask_active_str(&line);
+            let line = String::from_utf8_lossy(pending);
             render(&line);
-            push_capped_line(&mut captured, &line);
+            push_capped_line(captured, &line);
             pending.clear();
             remaining = &remaining[newline + 1..];
         }
@@ -112,54 +125,109 @@ fn drain_captured_stream<R: std::io::Read>(mut reader: R, mut render: impl FnMut
                 .min(MAX_CAPTURED_STREAM_BYTES - pending.len());
             pending.extend_from_slice(&remaining[..keep]);
         }
+    };
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if masking {
+            masked_chunk.clear();
+            masker.feed(&chunk[..read], &mut masked_chunk);
+            if !masked_chunk.is_empty() {
+                emit_masked_bytes(&masked_chunk, &mut pending, &mut captured, &mut render);
+            }
+        } else {
+            emit_masked_bytes(&chunk[..read], &mut pending, &mut captured, &mut render);
+        }
+    }
+    if masking {
+        masked_chunk.clear();
+        masker.finish(&mut masked_chunk);
+        if !masked_chunk.is_empty() {
+            emit_masked_bytes(&masked_chunk, &mut pending, &mut captured, &mut render);
+        }
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
-        let line = lpm_common::secret_mask::mask_active_str(&line);
         render(&line);
         push_capped_line(&mut captured, &line);
     }
     captured
 }
 
+#[cfg(test)]
 fn drain_bounded_lines<R: std::io::Read>(
+    reader: R,
+    max_line_bytes: usize,
+    on_line: impl FnMut(&str),
+) {
+    drain_bounded_lines_with_masker(
+        reader,
+        max_line_bytes,
+        lpm_common::secret_mask::ActiveStreamMasker::capture_active(),
+        on_line,
+    );
+}
+
+fn drain_bounded_lines_with_masker<R: std::io::Read>(
     mut reader: R,
     max_line_bytes: usize,
+    mut masker: lpm_common::secret_mask::ActiveStreamMasker,
     mut on_line: impl FnMut(&str),
 ) {
     let mut line = Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES.min(max_line_bytes));
     let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
+    let mut masked_chunk = Vec::new();
     let mut truncated = false;
+    let masking = masker.is_active();
+    let emit_bytes =
+        |bytes: &[u8], line: &mut Vec<u8>, truncated: &mut bool, on_line: &mut dyn FnMut(&str)| {
+            let mut remaining = bytes;
+            while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
+                if !*truncated {
+                    let keep = newline.min(max_line_bytes.saturating_sub(line.len()));
+                    line.extend_from_slice(&remaining[..keep]);
+                }
+                let rendered = String::from_utf8_lossy(line);
+                on_line(&rendered);
+                line.clear();
+                *truncated = false;
+                remaining = &remaining[newline + 1..];
+            }
+            if !remaining.is_empty() && !*truncated {
+                let keep = remaining
+                    .len()
+                    .min(max_line_bytes.saturating_sub(line.len()));
+                line.extend_from_slice(&remaining[..keep]);
+                *truncated = keep < remaining.len() || line.len() == max_line_bytes;
+            }
+        };
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
-        let mut remaining = &chunk[..read];
-        while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
-            if !truncated {
-                let keep = newline.min(max_line_bytes.saturating_sub(line.len()));
-                line.extend_from_slice(&remaining[..keep]);
+        if masking {
+            masked_chunk.clear();
+            masker.feed(&chunk[..read], &mut masked_chunk);
+            if !masked_chunk.is_empty() {
+                emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line);
             }
-            let rendered = String::from_utf8_lossy(&line);
-            let masked = lpm_common::secret_mask::mask_active_str(&rendered);
-            on_line(&masked);
-            line.clear();
-            truncated = false;
-            remaining = &remaining[newline + 1..];
+        } else {
+            emit_bytes(&chunk[..read], &mut line, &mut truncated, &mut on_line);
         }
-        if !remaining.is_empty() && !truncated {
-            let keep = remaining
-                .len()
-                .min(max_line_bytes.saturating_sub(line.len()));
-            line.extend_from_slice(&remaining[..keep]);
-            truncated = keep < remaining.len() || line.len() == max_line_bytes;
+    }
+    if masking {
+        masked_chunk.clear();
+        masker.finish(&mut masked_chunk);
+        if !masked_chunk.is_empty() {
+            emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line);
         }
     }
     if !line.is_empty() {
         let rendered = String::from_utf8_lossy(&line);
-        let masked = lpm_common::secret_mask::mask_active_str(&rendered);
-        on_line(&masked);
+        on_line(&rendered);
     }
 }
 
@@ -775,11 +843,12 @@ fn spawn_endpoint_output_reader<R>(
 where
     R: std::io::Read + Send + 'static,
 {
+    let masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     std::thread::spawn(move || {
         let Some(stream) = stream else {
             return;
         };
-        drain_bounded_lines(stream, MAX_ENDPOINT_OUTPUT_LINE_BYTES, |line| {
+        drain_bounded_lines_with_masker(stream, MAX_ENDPOINT_OUTPUT_LINE_BYTES, masker, |line| {
             publish_endpoint_candidates(line, &candidate_tx);
             let safe = sanitize_terminal_inline(line);
             if is_stderr {
@@ -875,9 +944,10 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let child_stderr = child.stderr.take();
 
     // Tee stdout: read from pipe, write to terminal + capped buffer
+    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stdout_handle = std::thread::spawn(move || -> String {
         child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream(stdout, |line| {
+            drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
                 if reserve_stdout {
                     eprintln!("{}", sanitize_terminal_inline(line));
                 } else {
@@ -888,9 +958,10 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     });
 
     // Tee stderr: read from pipe, write to terminal + capped buffer
+    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream(stderr, |line| {
+            drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
                 eprintln!("{}", sanitize_terminal_inline(line));
             })
         })
@@ -961,12 +1032,18 @@ pub fn spawn_command_capture(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
+    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stdout_handle = std::thread::spawn(move || -> String {
-        child_stdout.map_or_else(String::new, |stdout| drain_captured_stream(stdout, |_| {}))
+        child_stdout.map_or_else(String::new, |stdout| {
+            drain_captured_stream_with_masker(stdout, stdout_masker, |_| {})
+        })
     });
 
+    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| drain_captured_stream(stderr, |_| {}))
+        child_stderr.map_or_else(String::new, |stderr| {
+            drain_captured_stream_with_masker(stderr, stderr_masker, |_| {})
+        })
     });
 
     let status = wait.wait(&mut child)?;
@@ -1034,9 +1111,10 @@ pub fn spawn_shell_prefixed(
     let prefix_err = prefix_out.clone();
 
     // Prefixed stdout reader
+    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stdout_handle = std::thread::spawn(move || -> String {
         child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream(stdout, |line| {
+            drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
                 let safe_line = sanitize_terminal_inline(line);
                 eprintln!("{prefix_out} {safe_line}");
             })
@@ -1044,9 +1122,10 @@ pub fn spawn_shell_prefixed(
     });
 
     // Prefixed stderr reader
+    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream(stderr, |line| {
+            drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
                 let safe_line = sanitize_terminal_inline(line);
                 eprintln!("{prefix_err} {safe_line}");
             })
@@ -1563,6 +1642,44 @@ mod tests {
 
         assert!(captured.contains("[output truncated at 10 MiB]"));
         assert!(captured.len() <= MAX_CAPTURED_STREAM_BYTES + 64);
+    }
+
+    #[test]
+    fn streaming_drain_masks_multiline_secret_before_truncation_and_after_guard_drops() {
+        let multiline_secret = "aa1\nbb2\ncc3\ndd4";
+        let long_secret = "crossing-line-cap-secret-99887766";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("MULTI_SECRET", multiline_secret),
+            lpm_common::secret_mask::SecretInput::value("CAP_SECRET", long_secret),
+        ]);
+        let guard = lpm_common::secret_mask::register_active_patterns(patterns);
+        let masker_a = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
+        let masker_b = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
+        drop(guard);
+
+        let captured = drain_captured_stream_with_masker(
+            format!("start {multiline_secret} end\n").as_bytes(),
+            masker_a,
+            |_| {},
+        );
+        assert!(
+            !captured.contains("aa1") && !captured.contains("dd4"),
+            "multiline secret leaked: {captured}"
+        );
+        assert!(captured.contains("[hidden:MULTI_SECRET]"), "{captured}");
+
+        let line_input = format!("0123456789012345{long_secret}\n");
+        let mut emitted = Vec::new();
+        drain_bounded_lines_with_masker(line_input.as_bytes(), 24, masker_b, |line| {
+            emitted.push(line.to_owned());
+        });
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            !emitted[0].contains("crossing"),
+            "secret crossing line truncation boundary leaked raw prefix: {:?}",
+            emitted[0]
+        );
+        assert!(emitted[0].contains("[hidden:"), "{:?}", emitted[0]);
     }
 
     #[test]

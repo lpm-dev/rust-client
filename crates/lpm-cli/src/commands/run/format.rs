@@ -71,7 +71,7 @@ impl TaskRunReport {
         if !injected_copies.is_empty() {
             json["injected_copies"] = injected_copies.to_json();
         }
-        lpm_common::secret_mask::mask_json_value(&mut json);
+        lpm_common::secret_mask::mask_json_values_only(&mut json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     }
 

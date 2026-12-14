@@ -506,6 +506,11 @@ pub(crate) async fn run_start(
     let store = CaptureStore::of(&inspector_db);
     let inspector_state =
         lpm_inspect::state::InspectorState::with_db_for_target(local_target.clone(), inspector_db);
+    if let Some(patterns) = lpm_runner::script::load_project_mask_patterns(project_dir, None, None)
+    {
+        inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
+        let _ = lpm_common::secret_mask::activate_for_session(patterns);
+    }
     warn_capture_persistence(project_dir, store, show_capture_warning).await;
     let inspector_handle = if no_inspect {
         None
@@ -553,13 +558,12 @@ pub(crate) async fn run_start(
     let print_request_lines = !json_output && panel.is_none();
     let webhook_consumer = tokio::spawn(async move {
         while let Some(captured) = webhook_rx.recv().await {
-            let webhook = Arc::clone(&captured.webhook);
+            let webhook = inspector_state_consumer.push_captured(captured).await;
             if let Some(panel) = &request_panel {
                 panel.request(&webhook);
             } else if print_request_lines {
                 print_tunnel_request(&webhook);
             }
-            inspector_state_consumer.push_captured(captured).await;
         }
     });
 
@@ -568,10 +572,10 @@ pub(crate) async fn run_start(
     let websocket_panel = panel.clone();
     let ws_consumer = tokio::spawn(async move {
         while let Some(event) = ws_rx.recv().await {
+            let event = inspector_state_ws.push_ws_event(event).await;
             if let Some(panel) = &websocket_panel {
                 panel.websocket(&event);
             }
-            inspector_state_ws.push_ws_event(event).await;
         }
     });
 
@@ -1848,7 +1852,12 @@ fn project_inspector_state(
     let db = open_inspector_db_for_review(project_dir, show_human_warning)?;
     let sessions = lpm_runner::dev_session::discover_active_sessions()?;
     let local_target = observer_replay_target(&sessions);
-    Ok(lpm_inspect::state::InspectorState::with_db_observer_for_target(local_target, db))
+    let state = lpm_inspect::state::InspectorState::with_db_observer_for_target(local_target, db);
+    if let Some(patterns) = lpm_runner::script::load_project_mask_patterns(project_dir, None, None)
+    {
+        state.set_mask_patterns(Some(patterns));
+    }
+    Ok(state)
 }
 
 fn observer_replay_target(

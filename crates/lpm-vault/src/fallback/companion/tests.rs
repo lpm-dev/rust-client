@@ -946,7 +946,7 @@ fn change_overrides(
 
 fn read_overrides() -> Result<std::collections::BTreeMap<String, PersonalOverrides>, String> {
     with_vault_transaction(|directory| read_all_overrides_unlocked(directory, VAULT))
-        .map(|(overrides, _)| overrides)
+        .map(|(overrides, _, _)| overrides)
 }
 
 #[test]
@@ -1113,7 +1113,7 @@ fn a_journal_whose_folder_sync_failed_is_finished_before_the_next_read_in_the_sa
                 !crate::companion::is_open(VAULT),
                 "a journal that may be in place leaves the project to open again"
             );
-            let (read, _) = read_all_overrides_unlocked(directory, VAULT)?;
+            let (read, _, _) = read_all_overrides_unlocked(directory, VAULT)?;
             assert_eq!(read["default"].set["API_URL"], "mine");
             Ok(())
         })
@@ -1319,7 +1319,7 @@ fn a_list_and_a_run_identify_a_record_without_environments_alike() {
         let run = crate::try_get_run_environment_for_vault_id(VAULT, None)
             .expect("a run")
             .overrides_identity;
-        let (listed, identity) =
+        let (listed, identity, _) =
             with_vault_transaction(|directory| read_all_overrides_unlocked(directory, VAULT))
                 .expect("a list");
 
@@ -1668,5 +1668,66 @@ fn file_store_review_reports_corrupted_protection_ciphertext_as_unrepairable_dam
         })
         .expect("read beside absent values");
         assert!(beside.is_none());
+    });
+}
+
+#[test]
+fn file_has_brokered_record_detects_present_or_corrupt_brokered_companion_record() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        seed_values();
+        let marker_bytes = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        )
+        .encode()
+        .expect("encode marker");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(marker_account(), marker_bytes)],
+            )
+        })
+        .expect("seed marker");
+
+        // Absent brokered record -> false.
+        let absent = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            Ok(file_has_brokered_record(&mut companion, VAULT))
+        })
+        .expect("check absent");
+        assert!(!absent);
+
+        // Present brokered record -> true.
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(record("brokered", None), b"{}".to_vec())],
+            )
+        })
+        .expect("seed brokered");
+        let present = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            Ok(file_has_brokered_record(&mut companion, VAULT))
+        })
+        .expect("check present");
+        assert!(present);
+
+        // Corrupt brokered ciphertext -> fail-closed true.
+        let brokered_file = vaults_path(home)
+            .join(companion_folder_name(VAULT))
+            .join(entry_name(&record("brokered", None)));
+        let mut sealed = std::fs::read(&brokered_file).expect("read brokered");
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0xff;
+        std::fs::write(&brokered_file, sealed).expect("corrupt brokered");
+        let corrupt = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            Ok(file_has_brokered_record(&mut companion, VAULT))
+        })
+        .expect("check corrupt");
+        assert!(corrupt);
     });
 }

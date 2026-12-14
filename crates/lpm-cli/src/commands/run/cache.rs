@@ -213,13 +213,11 @@ pub(super) struct CacheContext {
 }
 
 impl CacheContext {
-    /// Registers this task's masking pattern set for the lifetime of the
-    /// returned guard. No-op when unprotected.
+    /// Registers this task's masking pattern set into the current session (or
+    /// for the lifetime of the returned guard). No-op when unprotected.
     pub(super) fn activate_masking(&self) -> lpm_common::secret_mask::ActiveMaskGuard {
         match &self.pattern_set {
-            Some(patterns) => {
-                lpm_common::secret_mask::register_active_patterns(Arc::clone(patterns))
-            }
+            Some(patterns) => lpm_common::secret_mask::activate_for_session(Arc::clone(patterns)),
             None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
         }
     }
@@ -335,6 +333,7 @@ pub(super) fn build_cache_context(
         lpm_config,
         RemoteCacheResolution::Resolve(None),
         CommandPreference::Task,
+        true,
     )
 }
 
@@ -353,6 +352,7 @@ fn build_task_context(
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     remote_cache: RemoteCacheResolution,
     command_preference: CommandPreference,
+    with_patterns: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
     if let Some(provided_config) = lpm_config {
         if !is_task_cached_with_config(script_name, Some(provided_config)) {
@@ -456,13 +456,15 @@ fn build_task_context(
         project_overrides,
         vault_environment,
         vault_values,
+        protected_vault_values,
         public_vault_values,
         hidden_vault_values,
         protection,
         has_brokered_credentials,
         hidden_keys,
+        hidden_vault_keys,
         pattern_set,
-    } = lpm_runner::script::load_script_child_env_with_config(
+    } = lpm_runner::script::load_script_child_env_with_config_opts(
         project_dir,
         script_name,
         env_mode,
@@ -471,6 +473,7 @@ fn build_task_context(
         &command,
         &script_context,
         lpm_runner::dotenv::OverridePolicy::Apply,
+        with_patterns,
     )?;
     if has_brokered_credentials {
         tracing::debug!(
@@ -505,11 +508,34 @@ fn build_task_context(
         .and_then(|config| config.vault.as_deref())
         .filter(|vault_id| lpm_vault::vault_id::is_safe_vault_id(vault_id))
         .map(|vault_id| {
+            let (marker_values, marker_overrides) = if protection.is_protected() {
+                let marker_hmac = match cache_hmac_key.as_ref() {
+                    Some(key) => Some(key.clone()),
+                    None if !protected_vault_values.is_empty() || project_overrides.is_some() => {
+                        lpm_vault::protection_records::get_or_create_cache_hmac_key().ok()
+                    }
+                    None => None,
+                };
+                match marker_hmac {
+                    Some(hmac_key) => (
+                        (!protected_vault_values.is_empty()).then(|| {
+                            lpm_vault::ValuesIdentity::of_keyed(&hmac_key, &protected_vault_values)
+                        }),
+                        project_overrides.map(|o| o.keyed(&hmac_key)),
+                    ),
+                    None if !protected_vault_values.is_empty() || project_overrides.is_some() => {
+                        return Vec::new();
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (vault_values, project_overrides)
+            };
             lpm_vault::override_marker::Access::keyed(
                 vault_id,
                 &vault_environment,
-                vault_values,
-                project_overrides,
+                marker_values,
+                marker_overrides,
             )
             .to_vec()
         })
@@ -551,15 +577,19 @@ fn build_task_context(
     // changes nothing a task builds.
     child_env.retain(|key, _| !lpm_vault::override_marker::names_the_marker(key));
     if !hidden_keys.is_empty() {
-        child_env.retain(|key, _| {
-            !hidden_keys.iter().any(|hidden| {
-                if cfg!(windows) {
-                    key.eq_ignore_ascii_case(hidden)
-                } else {
-                    key == hidden.as_str()
-                }
-            })
-        });
+        #[cfg(windows)]
+        {
+            let hidden_upper: HashSet<String> =
+                hidden_keys.iter().map(|k| k.to_ascii_uppercase()).collect();
+            child_env.retain(|key, _| {
+                key.to_str()
+                    .is_none_or(|k| !hidden_upper.contains(&k.to_ascii_uppercase()))
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            child_env.retain(|key, _| key.to_str().is_none_or(|k| !hidden_keys.contains(k)));
+        }
     }
     let root = cache_key_root(project_dir, workspace_contract);
     if task_config.is_cache_portable() {
@@ -590,7 +620,7 @@ fn build_task_context(
     let project_variables: Vec<(std::ffi::OsString, std::ffi::OsString)> = env_vars
         .iter()
         .filter(|(name, _)| {
-            !hidden_keys.contains(name.as_str())
+            !lpm_runner::dotenv::env_key_in_set(&hidden_keys, name.as_str())
                 && (lpm_runtime::task_identity::is_version_manager_variable(name)
                     || lpm_runtime::task_identity::is_dynamic_loader_override_variable(name))
         })
@@ -654,7 +684,7 @@ fn build_task_context(
             .as_deref()
             .expect("cache HMAC key required for hidden child values");
         for key in &hidden_keys {
-            if let Some(value) = env_vars.get(key) {
+            if let Some(value) = lpm_runner::dotenv::env_map_get(&env_vars, key) {
                 let tag =
                     lpm_vault::protection_records::fingerprint_hidden_value(hmac_key, key, value);
                 dependency_pairs.push((format!("lpm-hidden-env:v1:{key}"), hex::encode(tag)));
@@ -695,10 +725,10 @@ fn build_task_context(
     let remote_cache = match remote_cache {
         RemoteCacheResolution::Resolve(_) if local_only => {
             if crate::commands::remote_cache::remote_cache_requested(config_ref) {
-                if has_hidden_values {
+                if !hidden_vault_keys.is_empty() {
                     static HIDDEN_SHOWN: AtomicBool = AtomicBool::new(false);
                     announce_once(&HIDDEN_SHOWN, || {
-                        format_hidden_remote_cache_notice(script_name, &hidden_keys)
+                        format_hidden_remote_cache_notice(script_name, &hidden_vault_keys)
                     });
                 } else if personal_overrides > 0 || project_overrides.is_some() {
                     static SHOWN: AtomicBool = AtomicBool::new(false);
@@ -839,6 +869,7 @@ pub(super) fn prepare_cache_context_with_config(
         lpm_config,
         RemoteCacheResolution::Resolve(session),
         CommandPreference::Task,
+        true,
     )
 }
 
@@ -867,6 +898,7 @@ pub(super) fn prepare_package_script_cache_context(
         lpm_config,
         RemoteCacheResolution::Resolve(session),
         CommandPreference::PackageScript,
+        true,
     )
 }
 
@@ -1343,6 +1375,7 @@ fn store_cache_with_context(
         None,
         RemoteCacheResolution::Omit,
         expected.command_preference,
+        false,
     )? {
         Some(current) => current,
         None => return Ok(None),

@@ -355,11 +355,10 @@ pub fn is_framework_client_prefix(name: &str) -> bool {
 }
 
 /// Effective protection policy for a project, enforcing the fail-closed rule.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectiveProtection {
     /// The project's marker does not declare `protected` and no `protection`
     /// record is present.
-    #[default]
     Unprotected,
     /// The project is protected with a validated `protection` record.
     Protected(ProtectionRecord),

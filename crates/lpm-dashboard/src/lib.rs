@@ -60,14 +60,14 @@ fn mask_service_status(status: ServiceStatus) -> ServiceStatus {
         return status;
     }
     match status {
-        ServiceStatus::WaitingForDep(dep) => ServiceStatus::WaitingForDep(
-            lpm_common::secret_mask::mask_active_str(&dep).into_owned(),
-        ),
-        ServiceStatus::ReadinessFailed(error) => ServiceStatus::ReadinessFailed(
-            lpm_common::secret_mask::mask_active_str(&error).into_owned(),
-        ),
+        ServiceStatus::WaitingForDep(dep) => {
+            ServiceStatus::WaitingForDep(lpm_common::secret_mask::mask_active_string(dep))
+        }
+        ServiceStatus::ReadinessFailed(error) => {
+            ServiceStatus::ReadinessFailed(lpm_common::secret_mask::mask_active_string(error))
+        }
         ServiceStatus::Crashed(error) => {
-            ServiceStatus::Crashed(lpm_common::secret_mask::mask_active_str(&error).into_owned())
+            ServiceStatus::Crashed(lpm_common::secret_mask::mask_active_string(error))
         }
         other => other,
     }
@@ -79,33 +79,73 @@ fn mask_dashboard_webhook(
     if !lpm_common::secret_mask::has_active_patterns() {
         return webhook;
     }
-    let mut masked = (*webhook).clone();
-    masked.path = lpm_common::secret_mask::mask_active_str(&masked.path).into_owned();
-    masked.summary = lpm_common::secret_mask::mask_active_str(&masked.summary).into_owned();
-    masked.signature_diagnostic = masked
-        .signature_diagnostic
-        .map(|diag| lpm_common::secret_mask::mask_active_str(&diag).into_owned());
-    for value in masked.request_headers.values_mut() {
-        if let std::borrow::Cow::Owned(m) = lpm_common::secret_mask::mask_active_str(value) {
-            *value = m;
+    let sets = lpm_common::secret_mask::active_pattern_snapshot();
+    if sets.is_empty() {
+        return webhook;
+    }
+
+    let mut changed = false;
+    let path = lpm_common::secret_mask::apply_pattern_sets_str(&sets, &webhook.path);
+    changed |= matches!(path, std::borrow::Cow::Owned(_));
+    let summary = lpm_common::secret_mask::apply_pattern_sets_str(&sets, &webhook.summary);
+    changed |= matches!(summary, std::borrow::Cow::Owned(_));
+    let signature_diagnostic = webhook.signature_diagnostic.as_deref().map(|diag| {
+        let masked = lpm_common::secret_mask::apply_pattern_sets_str(&sets, diag);
+        if matches!(masked, std::borrow::Cow::Owned(_)) {
+            changed = true;
         }
-    }
-    for value in masked.response_headers.values_mut() {
-        if let std::borrow::Cow::Owned(m) = lpm_common::secret_mask::mask_active_str(value) {
-            *value = m;
+        masked
+    });
+    let mask_headers_if_changed = |headers: &std::collections::HashMap<String, String>| {
+        let any = headers.iter().any(|(k, v)| {
+            sets.iter()
+                .any(|s| lpm_common::secret_mask::matches_any(s, k.as_bytes()))
+                || sets
+                    .iter()
+                    .any(|s| lpm_common::secret_mask::matches_any(s, v.as_bytes()))
+        });
+        if !any {
+            return None;
         }
+        let mut out = std::collections::HashMap::with_capacity(headers.len());
+        for (k, v) in headers {
+            let mk = lpm_common::secret_mask::apply_pattern_sets_str(&sets, k).into_owned();
+            let mv = lpm_common::secret_mask::apply_pattern_sets_str(&sets, v).into_owned();
+            out.insert(mk, mv);
+        }
+        Some(out)
+    };
+    let req_headers = mask_headers_if_changed(&webhook.request_headers);
+    changed |= req_headers.is_some();
+    let resp_headers = mask_headers_if_changed(&webhook.response_headers);
+    changed |= resp_headers.is_some();
+    let req_body = lpm_common::secret_mask::apply_pattern_sets_bytes(&sets, &webhook.request_body);
+    changed |= matches!(req_body, std::borrow::Cow::Owned(_));
+    let resp_body =
+        lpm_common::secret_mask::apply_pattern_sets_bytes(&sets, &webhook.response_body);
+    changed |= matches!(resp_body, std::borrow::Cow::Owned(_));
+
+    if !changed {
+        return webhook;
     }
-    if let std::borrow::Cow::Owned(m) =
-        lpm_common::secret_mask::mask_active_bytes(&masked.request_body)
-    {
-        masked.request_body = m;
-    }
-    if let std::borrow::Cow::Owned(m) =
-        lpm_common::secret_mask::mask_active_bytes(&masked.response_body)
-    {
-        masked.response_body = m;
-    }
-    Arc::new(masked)
+
+    Arc::new(lpm_tunnel::webhook::CapturedWebhook {
+        id: webhook.id.clone(),
+        timestamp: webhook.timestamp.clone(),
+        method: webhook.method.clone(),
+        path: path.into_owned(),
+        request_headers: req_headers.unwrap_or_else(|| webhook.request_headers.clone()),
+        request_body: req_body.into_owned(),
+        response_status: webhook.response_status,
+        response_headers: resp_headers.unwrap_or_else(|| webhook.response_headers.clone()),
+        response_body: resp_body.into_owned(),
+        duration_ms: webhook.duration_ms,
+        provider: webhook.provider,
+        summary: summary.into_owned(),
+        signature_diagnostic: signature_diagnostic.map(std::borrow::Cow::into_owned),
+        auto_acked: webhook.auto_acked,
+        response_body_incomplete: webhook.response_body_incomplete,
+    })
 }
 
 fn apply_dashboard_event(
@@ -128,7 +168,7 @@ fn apply_dashboard_event(
             app.push_shared_webhook(mask_dashboard_webhook(webhook));
         }
         DashboardEvent::FatalError(error) => {
-            let masked = lpm_common::secret_mask::mask_active_str(&error).into_owned();
+            let masked = lpm_common::secret_mask::mask_active_string(error);
             return Err(io::Error::other(masked));
         }
         DashboardEvent::Shutdown => return Ok(DashboardFlow::Stop),
@@ -416,6 +456,58 @@ mod tests {
             Some("[hidden:EVENT_SECRET]")
         );
         assert_eq!(stored.request_body, b"body=[hidden:EVENT_SECRET]");
+
+        // Header names carrying a secret are masked too, and a clean webhook
+        // reuses the original `Arc` without cloning.
+        let header_secret_wh = Arc::new(lpm_tunnel::webhook::CapturedWebhook {
+            id: "w2".into(),
+            timestamp: "2026-12-14T00:00:00Z".into(),
+            method: "POST".into(),
+            path: "/ok".into(),
+            request_headers: std::collections::HashMap::from([(
+                format!("X-{secret}"),
+                "clean".into(),
+            )]),
+            request_body: b"clean".to_vec(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: Vec::new(),
+            duration_ms: 1,
+            provider: None,
+            summary: String::new(),
+            signature_diagnostic: None,
+            auto_acked: false,
+            response_body_incomplete: false,
+        });
+        let masked_hdr = mask_dashboard_webhook(header_secret_wh);
+        assert!(
+            masked_hdr
+                .request_headers
+                .contains_key("X-[hidden:EVENT_SECRET]")
+        );
+
+        let clean_wh = Arc::new(lpm_tunnel::webhook::CapturedWebhook {
+            id: "w3".into(),
+            timestamp: "2026-12-14T00:00:00Z".into(),
+            method: "GET".into(),
+            path: "/health".into(),
+            request_headers: std::collections::HashMap::from([("Accept".into(), "*/*".into())]),
+            request_body: b"clean".to_vec(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: b"ok".to_vec(),
+            duration_ms: 1,
+            provider: None,
+            summary: "ok".into(),
+            signature_diagnostic: None,
+            auto_acked: false,
+            response_body_incomplete: false,
+        });
+        let returned_clean = mask_dashboard_webhook(Arc::clone(&clean_wh));
+        assert!(
+            Arc::ptr_eq(&clean_wh, &returned_clean),
+            "unchanged webhook must reuse original Arc without cloning"
+        );
     }
 
     #[test]

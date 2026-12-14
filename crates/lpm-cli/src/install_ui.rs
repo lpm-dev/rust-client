@@ -233,8 +233,7 @@ impl TerminalLine {
     }
 
     fn push_sanitized(&mut self, value: &str, render: impl FnOnce(&str) -> String) {
-        let masked = lpm_common::secret_mask::mask_active_str(value);
-        let safe = lpm_common::sanitize_terminal_inline(&masked);
+        let safe = lpm_common::sanitize_terminal_inline(value);
         self.push_rendered(&render(&safe));
     }
 
@@ -953,14 +952,12 @@ pub fn format_duration(d: std::time::Duration) -> String {
 
 /// Unstyled helper for an externally controlled terminal field.
 pub fn field(text: &str) -> TerminalFragment {
-    let masked = lpm_common::secret_mask::mask_active_str(text);
-    TerminalFragment(lpm_common::sanitize_terminal_inline(&masked).into_owned())
+    TerminalFragment(lpm_common::sanitize_terminal_inline(text).into_owned())
 }
 
 /// Unstyled helper for an intentionally multiline, externally controlled block.
 pub fn multiline(text: &str) -> TerminalFragment {
-    let masked = lpm_common::secret_mask::mask_active_str(text);
-    TerminalFragment(lpm_common::sanitize_terminal_multiline(&masked).into_owned())
+    TerminalFragment(lpm_common::sanitize_terminal_multiline(text).into_owned())
 }
 
 /// The lines of an intentionally multiline, externally controlled block, as

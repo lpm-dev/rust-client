@@ -68,8 +68,8 @@ pub(super) fn runner_error(error: LpmError) -> ToolOutcome {
             ToolOutcome {
                 exit_code: Some(code),
                 captured: Captured {
-                    stdout: lpm_common::secret_mask::mask_active_str(&stdout).into_owned(),
-                    stderr: lpm_common::secret_mask::mask_active_str(&stderr).into_owned(),
+                    stdout: lpm_common::secret_mask::mask_active_string(stdout),
+                    stderr: lpm_common::secret_mask::mask_active_string(stderr),
                 },
                 error: failed_script
                     .then(|| format!("script '{phase}' failed with exit code {code}")),
@@ -316,11 +316,7 @@ pub(super) fn emit_envelope(
 
             if !r.success {
                 if let Some(ref msg) = r.error {
-                    let masked = lpm_common::secret_mask::mask_active_str(msg);
-                    obj.insert(
-                        "error".into(),
-                        serde_json::Value::String(masked.into_owned()),
-                    );
+                    obj.insert("error".into(), serde_json::Value::String(msg.clone()));
                 }
                 if let Some(code) = r.error_code {
                     obj.insert("error_code".into(), serde_json::Value::from(code));
@@ -353,7 +349,7 @@ pub(super) fn emit_envelope(
         "duration_ms": elapsed.as_millis() as u64,
         "members": members,
     });
-    lpm_common::secret_mask::mask_json_value(&mut envelope);
+    lpm_common::secret_mask::mask_json_values_only(&mut envelope);
 
     write_json(&envelope, signals)
 }

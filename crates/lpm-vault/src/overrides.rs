@@ -39,16 +39,18 @@ pub fn read_all(project_dir: &Path) -> Result<BTreeMap<String, PersonalOverrides
         crate::override_marker::report_no_project(project_dir)?;
         return Ok(BTreeMap::new());
     };
-    let (overrides, identity) =
+    let (overrides, identity, is_protected) =
         in_overrides_lock(|directory| read_all_unlocked(directory, &vault_id))?;
-    reported(&vault_id, overrides, identity)
+    reported(&vault_id, overrides, identity, is_protected)
 }
 
 /// Every environment's personal overrides of a project, with what
-/// identifies them, when it has any (see [`crate::OverridesIdentity`]).
+/// identifies them, when it has any (see [`crate::OverridesIdentity`]), and
+/// whether the project's marker enables secret protection.
 pub(crate) type AllOverrides = (
     BTreeMap<String, PersonalOverrides>,
     Option<crate::OverridesIdentity>,
+    bool,
 );
 
 /// The overrides of the env project `vault_id`, once every `lpm` above this
@@ -57,10 +59,23 @@ fn reported(
     vault_id: &str,
     overrides: BTreeMap<String, PersonalOverrides>,
     identity: Option<crate::OverridesIdentity>,
+    is_protected: bool,
 ) -> Result<BTreeMap<String, PersonalOverrides>, String> {
-    crate::override_marker::report_access(crate::override_marker::Access::Overrides {
-        vault_id,
-        overrides: identity,
+    crate::override_marker::report_access_with(|| {
+        if is_protected {
+            match crate::protection_records::get_or_create_cache_hmac_key() {
+                Ok(hmac_key) => crate::override_marker::Access::Overrides {
+                    vault_id,
+                    overrides: identity.map(|id| id.keyed(&hmac_key)),
+                },
+                Err(_) => crate::override_marker::Access::Uncertain,
+            }
+        } else {
+            crate::override_marker::Access::Overrides {
+                vault_id,
+                overrides: identity,
+            }
+        }
     })?;
     Ok(overrides)
 }
@@ -116,9 +131,9 @@ pub fn review_all(project_dir: &Path) -> Result<Option<Reviewed>, String> {
         crate::override_marker::report_no_project(project_dir)?;
         return Ok(None);
     };
-    let (overrides, identity) =
+    let (overrides, identity, is_protected) =
         in_overrides_lock(|directory| read_all_unlocked(directory, &vault_id))?;
-    let overrides = reported(&vault_id, overrides, identity)?;
+    let overrides = reported(&vault_id, overrides, identity, is_protected)?;
     Ok(Some(Reviewed {
         project: Project { vault_id },
         overrides,

@@ -12,7 +12,8 @@ mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
-    ScriptChildEnv, load_script_child_env_with_config, load_script_env, load_script_env_with_config,
+    ScriptChildEnv, load_project_mask_patterns, load_script_child_env_with_config,
+    load_script_child_env_with_config_opts, load_script_env, load_script_env_with_config,
 };
 
 use crate::bin_path;
@@ -1343,8 +1344,8 @@ fn script_phase_error(
     stdout: String,
     stderr: String,
 ) -> LpmError {
-    let stdout = lpm_common::secret_mask::mask_active_str(&stdout).into_owned();
-    let stderr = lpm_common::secret_mask::mask_active_str(&stderr).into_owned();
+    let stdout = lpm_common::secret_mask::mask_active_string(stdout);
+    let stderr = lpm_common::secret_mask::mask_active_string(stderr);
     LpmError::ScriptPhase {
         phase: phase.to_string(),
         code: shell::exit_code(status),
@@ -1781,8 +1782,8 @@ fn run_command_buffered_named_with_config(
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
             code: shell::exit_code(&captured.status),
-            stdout: lpm_common::secret_mask::mask_active_str(&captured.stdout).into_owned(),
-            stderr: lpm_common::secret_mask::mask_active_str(&captured.stderr).into_owned(),
+            stdout: lpm_common::secret_mask::mask_active_string(captured.stdout),
+            stderr: lpm_common::secret_mask::mask_active_string(captured.stderr),
         });
     }
 
@@ -1958,8 +1959,8 @@ fn run_command_prefixed_named_with_config(
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
             code: shell::exit_code(&captured.status),
-            stdout: lpm_common::secret_mask::mask_active_str(&captured.stdout).into_owned(),
-            stderr: lpm_common::secret_mask::mask_active_str(&captured.stderr).into_owned(),
+            stdout: lpm_common::secret_mask::mask_active_string(captured.stdout),
+            stderr: lpm_common::secret_mask::mask_active_string(captured.stderr),
         });
     }
 
@@ -2268,12 +2269,29 @@ fn build_configured_local_bin_command(
         dotenv::resolve_project_environment(None, config.as_ref())?
     };
 
-    let mut env_vars = dotenv::load_project_env_unvalidated_for_resolved(
+    let vault_env = config
+        .as_ref()
+        .and_then(|config| config.tasks.get(script_name?))
+        .and_then(|task| task.vault_env.as_deref());
+    let load_mode = dotenv::resolved_load_mode(&resolved);
+    let mut layers = dotenv::load_project_env_layers_with_vault_env(
         project_dir,
-        &resolved,
+        load_mode,
+        resolved.file_path.as_deref(),
         config.as_ref(),
         dotenv::OverridePolicy::Apply,
+        vault_env,
     )?;
+    let classification = layers.classify_hidden_values(
+        load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+        config
+            .as_ref()
+            .and_then(|config| config.env_schema.as_ref()),
+    );
+    if let Some(patterns) = classification.pattern_set {
+        let _ = lpm_common::secret_mask::activate_for_session(patterns);
+    }
+    let mut env_vars = layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     let validator = config
         .as_ref()

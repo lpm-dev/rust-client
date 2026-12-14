@@ -112,6 +112,7 @@ pub(super) struct RunRead {
     pub(super) gate: ProjectGate,
     pub(super) overrides_record: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(super) protection_record: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(super) has_brokered_credentials: bool,
 }
 
 impl RunRead {
@@ -129,11 +130,7 @@ impl RunRead {
     }
 
     pub(super) fn has_brokered_credentials(&self) -> bool {
-        self.gate.marker().is_some_and(|marker| {
-            marker
-                .features
-                .contains_key(crate::companion::protection::BROKERED_KIND)
-        })
+        self.has_brokered_credentials
     }
     /// `environment`'s personal overrides for a run. A project without
     /// values has none: overrides live beside values, and a record left
@@ -253,6 +250,7 @@ pub(super) fn read_for_run(
             gate,
             overrides_record: None,
             protection_record: None,
+            has_brokered_credentials: false,
         });
     };
     let account = record_account(OVERRIDES_KIND, vault_id, None);
@@ -274,36 +272,51 @@ pub(super) fn read_for_run(
             Some(bytes)
         }
     };
-    let protection_record = if crate::companion::protection::is_protected_marker(gate.marker()) {
-        let prot_account = record_account(
-            crate::companion::protection::PROTECTION_KIND,
-            vault_id,
-            None,
-        );
-        match storage.read_with_access(&prot_account)? {
-            None => None,
-            Some((bytes, access)) => {
-                let bytes = zeroize::Zeroizing::new(bytes);
-                match access {
-                    ClaimedAccess::Contradictory => {
-                        return Err(damaged(Damage::Access(CONTRADICTORY_PROTECTION.to_owned())));
+    // Keep unprotected runs at zero added Keychain reads: `protection` and
+    // `brokered` are only consulted when the marker declares `protected`.
+    let (protection_record, has_brokered_credentials) =
+        if crate::companion::protection::is_protected_marker(gate.marker()) {
+            let prot_account = record_account(
+                crate::companion::protection::PROTECTION_KIND,
+                vault_id,
+                None,
+            );
+            let prot = match storage.read_with_access(&prot_account)? {
+                None => None,
+                Some((bytes, access)) => {
+                    let bytes = zeroize::Zeroizing::new(bytes);
+                    match access {
+                        ClaimedAccess::Contradictory => {
+                            return Err(damaged(Damage::Access(
+                                CONTRADICTORY_PROTECTION.to_owned(),
+                            )));
+                        }
+                        ClaimedAccess::Automatic
+                            if values_access == ClaimedAccess::RequireApproval =>
+                        {
+                            match_values_approval(storage, vault_id, &prot_account)?;
+                        }
+                        ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
                     }
-                    ClaimedAccess::Automatic if values_access == ClaimedAccess::RequireApproval => {
-                        match_values_approval(storage, vault_id, &prot_account)?;
-                    }
-                    ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
+                    Some(bytes)
                 }
-                Some(bytes)
-            }
-        }
-    } else {
-        None
-    };
+            };
+            let brokered_account =
+                record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+            let brokered_present = match storage.claimed_access(&brokered_account) {
+                Ok(None) => false,
+                Ok(Some(_)) | Err(_) => true,
+            };
+            (prot, brokered_present)
+        } else {
+            (None, false)
+        };
     Ok(RunRead {
         values: Some(values),
         gate,
         overrides_record: record,
         protection_record,
+        has_brokered_credentials,
     })
 }
 

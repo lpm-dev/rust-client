@@ -29,6 +29,21 @@ pub(crate) struct VaultReadKey {
 pub struct EnvAccessScope {
     failure: Arc<Mutex<Option<String>>>,
     vault_reads: Arc<Mutex<HashMap<VaultReadKey, VaultValues>>>,
+    classifications: Arc<Mutex<HashMap<ClassificationCacheKey, CachedClassification>>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClassificationCacheKey {
+    vault_ptr: usize,
+    environment: String,
+    forced_secret_keys: Vec<String>,
+    with_patterns: bool,
+}
+
+#[derive(Clone)]
+struct CachedClassification {
+    vault: VaultValues,
+    classification: crate::dotenv::ProtectedEnvClassification,
 }
 
 thread_local! {
@@ -254,6 +269,65 @@ pub(crate) fn read_vaults<T>(
             .extend(values);
         Ok(Some(result))
     })
+}
+
+pub(crate) fn cached_classification(
+    vault: &VaultValues,
+    environment: &str,
+    forced_secret_keys: Vec<String>,
+    with_patterns: bool,
+    compute: impl FnOnce() -> crate::dotenv::ProtectedEnvClassification,
+) -> crate::dotenv::ProtectedEnvClassification {
+    let Some(scope) = CURRENT.with_borrow(Clone::clone) else {
+        return compute();
+    };
+    let vault_ptr = Arc::as_ptr(vault) as usize;
+    let exact_key = ClassificationCacheKey {
+        vault_ptr,
+        environment: environment.to_owned(),
+        forced_secret_keys,
+        with_patterns,
+    };
+    {
+        let cache = scope
+            .classifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.get(&exact_key)
+            && Arc::ptr_eq(&entry.vault, vault)
+        {
+            return entry.classification.clone();
+        }
+        // A caller that doesn't need `pattern_set` can reuse a cached full
+        // classification for the same snapshot without re-running taint.
+        if !with_patterns {
+            let full_key = ClassificationCacheKey {
+                with_patterns: true,
+                ..exact_key.clone()
+            };
+            if let Some(entry) = cache.get(&full_key)
+                && Arc::ptr_eq(&entry.vault, vault)
+            {
+                return crate::dotenv::ProtectedEnvClassification {
+                    hidden_keys: entry.classification.hidden_keys.clone(),
+                    pattern_set: None,
+                };
+            }
+        }
+    }
+    let classification = compute();
+    scope
+        .classifications
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            exact_key,
+            CachedClassification {
+                vault: Arc::clone(vault),
+                classification: classification.clone(),
+            },
+        );
+    classification
 }
 
 pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Child> {
