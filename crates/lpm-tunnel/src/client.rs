@@ -2081,20 +2081,24 @@ fn relay_tls_connector(
     options: &TunnelOptions,
     approved_pins: Option<Vec<String>>,
 ) -> Result<tokio_tungstenite::Connector, String> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let root_store = bundled_root_cert_store();
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?;
     let mut config = if !options.no_pin && !relay_url_is_loopback(&options.relay_url) {
-        let default_verifier = rustls::client::WebPkiServerVerifier::builder(root_store)
-            .build()
-            .map_err(|error| error.to_string())?;
+        let default_verifier =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(root_store, provider)
+                .build()
+                .map_err(|error| error.to_string())?;
         let mut verifier = TofuPinningVerifier::new(default_verifier);
         verifier.approved_pins = approved_pins;
-        rustls::ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth()
     } else {
-        rustls::ClientConfig::builder()
+        builder
             .with_root_certificates(root_store)
             .with_no_client_auth()
     };
@@ -4775,7 +4779,6 @@ mod tests {
         TofuPinningVerifier,
         rustls::pki_types::CertificateDer<'static>,
     ) {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec![
             crate::relay::DEFAULT_RELAY_HOST.into(),
             "custom.example".into(),
@@ -4784,9 +4787,12 @@ mod tests {
         let certificate = certified.cert.der().clone();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
-        let default = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let default = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
         let mut verifier = TofuPinningVerifier::new(default);
         verifier.approved_pins = pins;
         (verifier, certificate)
@@ -4899,9 +4905,12 @@ mod tests {
         let (mut verifier, certificate) = trusted_relay_certificate(None);
         verifier.approved_pins = Some(vec![spki_sha256_hex(certificate.as_ref()).unwrap()]);
         let roots = bundled_root_cert_store();
-        verifier.default_verifier = rustls::client::WebPkiServerVerifier::builder(roots)
-            .build()
-            .unwrap();
+        verifier.default_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            roots,
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
         assert!(matches!(
             verify_test_certificate(&verifier, &certificate, crate::relay::DEFAULT_RELAY_HOST),
             Err(rustls::Error::InvalidCertificate(_))

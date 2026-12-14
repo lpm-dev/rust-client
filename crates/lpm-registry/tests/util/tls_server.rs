@@ -30,8 +30,9 @@
 //!   auth); [`spawn_tls_server_mutual`] for required client cert.
 //!   Both bind `127.0.0.1:0` (kernel-assigned port), return the port
 //!   + a `JoinHandle`, and serve a static 200 OK after the handshake.
-//! - **Crypto provider.** [`ensure_crypto_provider`] installs rustls
-//!   0.23's ring provider (idempotent — safe across tests).
+//! - **Crypto provider.** [`crypto_provider`] is aws-lc-rs, matching
+//!   the dev-dependency feature; every config and verifier here takes it
+//!   explicitly instead of relying on a process-wide default.
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, Issuer,
@@ -183,10 +184,14 @@ pub fn make_client_leaf(ca: &TestCa) -> ClientLeaf {
 
 // ---- TLS server ------------------------------------------------------
 
-/// rustls 0.23 needs a CryptoProvider installed. Picks `aws-lc-rs`
-/// (matches the dev-dep feature). Idempotent — safe across tests.
-pub fn ensure_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn server_config_builder() -> rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
 }
 
 /// Spawn a server-only TLS listener on `127.0.0.1:0`. Returns the
@@ -209,9 +214,8 @@ pub async fn spawn_tls_server_with_response(
     ca: &TestCa,
     response: Vec<u8>,
 ) -> (u16, JoinHandle<()>) {
-    ensure_crypto_provider();
     let chain = vec![leaf.cert_der.clone(), ca.cert_der.clone()];
-    let config = ServerConfig::builder()
+    let config = server_config_builder()
         .with_no_client_auth()
         .with_single_cert(chain, leaf.key_der)
         .expect("rustls ServerConfig");
@@ -224,9 +228,8 @@ pub async fn spawn_tls_server_with_response_capture(
     ca: &TestCa,
     response: Vec<u8>,
 ) -> (u16, Arc<Mutex<Vec<Vec<u8>>>>, JoinHandle<()>) {
-    ensure_crypto_provider();
     let chain = vec![leaf.cert_der.clone(), ca.cert_der.clone()];
-    let config = ServerConfig::builder()
+    let config = server_config_builder()
         .with_no_client_auth()
         .with_single_cert(chain, leaf.key_der)
         .expect("rustls ServerConfig");
@@ -253,16 +256,18 @@ pub async fn spawn_tls_server_mutual(
     server_ca: &TestCa,
     client_trust_ca: &TestCa,
 ) -> (u16, JoinHandle<()>) {
-    ensure_crypto_provider();
     let chain = vec![leaf.cert_der.clone(), server_ca.cert_der.clone()];
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(client_trust_ca.cert_der.clone())
         .expect("add client-trust CA");
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .expect("client verifier");
-    let config = ServerConfig::builder()
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        crypto_provider(),
+    )
+    .build()
+    .expect("client verifier");
+    let config = server_config_builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, leaf.key_der)
         .expect("rustls ServerConfig (mTLS)");
