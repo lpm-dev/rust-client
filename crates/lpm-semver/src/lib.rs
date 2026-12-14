@@ -20,7 +20,7 @@ mod version_req;
 
 pub use strict_version_req::StrictVersionReq;
 pub use version::{Version, VersionBump};
-pub use version_req::{VersionReq, parse_node_semver_range};
+pub use version_req::{CompactRange, VersionReq, parse_node_semver_range};
 
 /// Find the highest version from a list that satisfies a range.
 ///

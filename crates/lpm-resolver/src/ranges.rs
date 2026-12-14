@@ -24,31 +24,38 @@ use version_ranges::Ranges;
 #[derive(Clone, Debug)]
 pub struct NpmRange {
     raw: String,
-    parsed: node_semver::Range,
+    parsed: lpm_semver::CompactRange,
     dist_tag: Option<String>,
-    exact_version: Option<NpmVersion>,
 }
 
 impl NpmRange {
+    #[inline]
+    pub fn exact(version: NpmVersion) -> Self {
+        let raw = version.to_string();
+        Self {
+            raw,
+            parsed: lpm_semver::CompactRange::exact(version.into_semver()),
+            dist_tag: None,
+        }
+    }
+
     pub fn parse(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() || trimmed == "*" {
             return Ok(NpmRange {
                 raw: "*".to_string(),
-                parsed: node_semver::Range::any(),
+                parsed: lpm_semver::CompactRange::any(),
                 dist_tag: None,
-                exact_version: None,
             });
         }
         if trimmed == "latest" {
             return Ok(NpmRange {
                 raw: "latest".to_string(),
-                parsed: node_semver::Range::any(),
+                parsed: lpm_semver::CompactRange::any(),
                 dist_tag: Some("latest".to_string()),
-                exact_version: None,
             });
         }
-        let parsed = lpm_semver::parse_node_semver_range(trimmed).map_err(|error| {
+        let mut parsed = lpm_semver::CompactRange::parse(trimmed).map_err(|error| {
             match crate::spec_without_url_secrets(trimmed) {
                 std::borrow::Cow::Borrowed(_) => format!("invalid range '{input}': {error}"),
                 // The semver error repeats the input.
@@ -58,13 +65,19 @@ impl NpmRange {
                 ),
             }
         })?;
-        let exact_raw = trimmed.strip_prefix('=').map_or(trimmed, str::trim_start);
-        let exact_version = NpmVersion::parse_exact_candidate(exact_raw);
+        // Promote loose exact-version forms (`= 1.2.3`, `v1.2.3`, `1.2.3alpha`) that
+        // fell through to `node-semver` into `CompactRange::exact` so `exact_version_ref()`
+        // stays O(1) without storing a duplicate `Option<NpmVersion>`.
+        if parsed.exact_version().is_none() {
+            let exact_raw = trimmed.strip_prefix('=').map_or(trimmed, str::trim_start);
+            if let Some(exact) = NpmVersion::parse_exact_candidate(exact_raw) {
+                parsed = lpm_semver::CompactRange::exact(exact.into_semver());
+            }
+        }
         Ok(NpmRange {
             raw: trimmed.to_string(),
             parsed,
             dist_tag: None,
-            exact_version,
         })
     }
 
@@ -73,17 +86,17 @@ impl NpmRange {
             Ok(range) => Ok(range),
             Err(_) if is_valid_dist_tag(input.trim()) => Ok(Self {
                 raw: input.trim().to_string(),
-                parsed: node_semver::Range::any(),
+                parsed: lpm_semver::CompactRange::any(),
                 dist_tag: Some(input.trim().to_string()),
-                exact_version: None,
             }),
             Err(error) => Err(error),
         }
     }
 
     /// Check if a version satisfies this range.
+    #[inline]
     pub fn satisfies(&self, version: &NpmVersion) -> bool {
-        self.parsed.satisfies(version.as_inner())
+        self.parsed.matches(version.as_semver())
     }
 
     pub fn satisfies_with_dist_tag(
@@ -152,7 +165,7 @@ impl NpmRange {
         }
 
         if let Some(min) = self.parsed.min_version() {
-            Ranges::higher_than(NpmVersion::from_inner(min))
+            Ranges::higher_than(NpmVersion::from_semver(min))
         } else {
             Ranges::full()
         }
@@ -172,12 +185,12 @@ impl NpmRange {
 
     #[inline]
     pub fn exact_version(&self) -> Option<NpmVersion> {
-        self.exact_version.clone()
+        self.exact_version_ref().cloned()
     }
 
     #[inline]
     pub fn exact_version_ref(&self) -> Option<&NpmVersion> {
-        self.exact_version.as_ref()
+        self.parsed.exact_version().map(NpmVersion::from_semver_ref)
     }
 }
 

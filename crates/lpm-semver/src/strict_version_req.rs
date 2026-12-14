@@ -62,10 +62,10 @@ impl StrictVersionReq {
                     let operand = part.trim_start_matches(['<', '>', '=', '~', '^']);
                     if operand.contains('-')
                         && let Ok(version) = Version::parse(operand)
-                        && version.as_inner().is_prerelease()
+                        && version.is_prerelease()
                     {
                         // The upstream minimum skips prereleases after a stable exclusive lower bound.
-                        let mut candidate = version.as_inner().clone();
+                        let mut candidate = version.to_node_semver();
                         candidate.pre_release.clear();
                         candidate
                             .pre_release
@@ -102,9 +102,10 @@ impl StrictVersionReq {
     }
 
     pub fn matches(&self, version: &Version) -> bool {
+        let node_ver = version.to_node_semver();
         self.alternatives
             .iter()
-            .any(|range| range.satisfies(version.as_inner()))
+            .any(|range| range.satisfies(&node_ver))
     }
 }
 
