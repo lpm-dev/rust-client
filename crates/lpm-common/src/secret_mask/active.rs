@@ -11,7 +11,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, TryLockError};
 
-use super::{Masker, PatternSet, mask_bytes_cow, mask_str, matches_any};
+use super::{Masker, PatternSet, Release, mask_bytes_cow, mask_str, matches_any};
+use zeroize::Zeroize;
 
 struct ActiveRegistry {
     entries: Vec<(u64, Arc<PatternSet>)>,
@@ -552,10 +553,23 @@ pub struct ActiveStreamMasker {
     scratch_b: Vec<u8>,
 }
 
+impl Drop for ActiveStreamMasker {
+    fn drop(&mut self) {
+        self.scratch_a.zeroize();
+        self.scratch_b.zeroize();
+    }
+}
+
 impl ActiveStreamMasker {
     /// Captures the currently active pattern snapshot for a stream.
     pub fn capture_active() -> Self {
         Self::from_snapshot(&active_pattern_snapshot())
+    }
+
+    /// Captures the currently active pattern snapshot with an explicit initial
+    /// buffer capacity per inner masker.
+    pub fn capture_active_with_capacity(capacity: usize) -> Self {
+        Self::from_snapshot_with_capacity(&active_pattern_snapshot(), capacity)
     }
 
     /// Builds a streaming masker from a pre-captured snapshot.
@@ -572,10 +586,51 @@ impl ActiveStreamMasker {
         }
     }
 
+    /// Builds a streaming masker from a pre-captured snapshot with an explicit
+    /// initial buffer capacity per inner masker.
+    pub fn from_snapshot_with_capacity(sets: &[Arc<PatternSet>], capacity: usize) -> Self {
+        let maskers = sets
+            .iter()
+            .filter(|set| !set.is_empty())
+            .map(|set| Masker::with_capacity(Arc::clone(set), capacity))
+            .collect();
+        Self {
+            maskers,
+            scratch_a: Vec::new(),
+            scratch_b: Vec::new(),
+        }
+    }
+
     /// Whether this stream masker has any active patterns.
     #[inline]
     pub fn is_active(&self) -> bool {
         !self.maskers.is_empty()
+    }
+
+    /// Configures the minimum visible-text partial-match length held back
+    /// across all captured maskers (e.g. `4` during active terminal typing).
+    #[inline]
+    pub fn set_min_hold(&mut self, bytes: usize) {
+        for masker in &mut self.maskers {
+            masker.set_min_hold(bytes);
+        }
+    }
+
+    /// Total bytes currently held across all captured maskers awaiting
+    /// resolution or idle release.
+    #[inline]
+    pub fn pending(&self) -> usize {
+        self.maskers.iter().map(Masker::pending).sum()
+    }
+
+    /// Longest active visible-text partial match across all captured maskers.
+    #[inline]
+    pub fn partial_len(&self) -> usize {
+        self.maskers
+            .iter()
+            .map(Masker::partial_len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Feeds raw bytes through all captured maskers, writing committed output
@@ -597,6 +652,35 @@ impl ActiveStreamMasker {
                     std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
                 }
                 self.maskers[last].feed(&self.scratch_a, out);
+            }
+        }
+    }
+
+    /// Releases held partial bytes across all captured maskers without
+    /// discarding matching context.
+    pub fn release(&mut self, how: Release, out: &mut Vec<u8>) {
+        if self.pending() == 0 {
+            return;
+        }
+        match self.maskers.len() {
+            0 => {}
+            1 => self.maskers[0].release(how, out),
+            _ => {
+                self.scratch_a.clear();
+                self.maskers[0].release(how, &mut self.scratch_a);
+                let last = self.maskers.len() - 1;
+                for idx in 1..last {
+                    self.scratch_b.clear();
+                    if !self.scratch_a.is_empty() {
+                        self.maskers[idx].feed(&self.scratch_a, &mut self.scratch_b);
+                    }
+                    self.maskers[idx].release(how, &mut self.scratch_b);
+                    std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
+                }
+                if !self.scratch_a.is_empty() {
+                    self.maskers[last].feed(&self.scratch_a, out);
+                }
+                self.maskers[last].release(how, out);
             }
         }
     }
@@ -818,5 +902,40 @@ mod tests {
         assert_eq!(reparsed["stdout"], "line: [hidden:QUOTED_SECRET]\n");
         assert_eq!(reparsed["stderr"], "err: [hidden:QUOTED_SECRET]");
         assert!(!serialized.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn active_stream_masker_release_and_min_hold_cascade_across_multiple_pattern_sets() {
+        let p1 = PatternSet::build(&[SecretInput::value("FIRST_KEY", "alpha_secret_1111")]);
+        let p2 = PatternSet::build(&[SecretInput::value("SECOND_KEY", "beta_secret_2222")]);
+        let mut stream = ActiveStreamMasker::from_snapshot_with_capacity(&[p1, p2], 16 * 1024);
+
+        // Under min_hold = 4, a 3-byte prefix of either pattern passes through
+        // immediately while a 5-byte prefix is held and released masked.
+        stream.set_min_hold(4);
+        let mut out = Vec::new();
+        stream.feed(b"bet", &mut out);
+        assert_eq!(out, b"bet");
+        assert!(stream.partial_len() >= 3);
+
+        stream.feed(b"a_", &mut out);
+        assert_eq!(
+            out, b"bet",
+            "4+ byte partial must be held even under min_hold=4"
+        );
+        assert!(stream.pending() > 0);
+        assert!(stream.partial_len() >= 5);
+
+        stream.release(Release::Raw, &mut out);
+        assert_eq!(
+            out, b"bet[hidden]",
+            "partial >= 4 bytes upgrades raw release to masked"
+        );
+
+        stream.feed(b"secret_2222 done", &mut out);
+        stream.finish(&mut out);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains("beta_secret_2222"), "secret leaked: {text}");
+        assert!(text.ends_with(" done"), "trailing text preserved: {text}");
     }
 }

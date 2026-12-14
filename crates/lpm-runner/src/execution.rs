@@ -138,6 +138,13 @@ impl ExecutionSignals {
         self.signal.load(Ordering::Acquire) != 0
     }
 
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn stop_signal(&self) -> Option<libc::c_int> {
+        let signal = self.signal.load(Ordering::Acquire);
+        (signal != 0).then_some(signal as libc::c_int)
+    }
+
     pub fn check(&self) -> Result<(), LpmError> {
         let signal = self.signal.load(Ordering::Acquire);
         if signal == 0 {
@@ -238,11 +245,20 @@ impl ExecutionSignals {
     }
 
     /// Preserve the foreground group so interactive children can read stdin.
+    /// Routes through [`crate::child_io`] so active secret-masking runs mirror
+    /// PTY and pipe stdio while unprotected runs take the zero-overhead fast path.
     pub fn run(&self, command: &mut Command) -> Result<ExitStatus, LpmError> {
-        let wait = self.prepare_wait()?;
-        let _directory = crate::shell::reach_directory_through_drive(command)?;
-        let mut child = crate::env_access::spawn(command)?;
-        wait.wait(&mut child)
+        self.run_with_arg0(command, None)
+    }
+
+    /// Like [`Self::run`], preserving an explicit `argv[0]` when the PTY
+    /// interposer forks via `execve`.
+    pub fn run_with_arg0(
+        &self,
+        command: &mut Command,
+        arg0: Option<&std::ffi::OsStr>,
+    ) -> Result<ExitStatus, LpmError> {
+        crate::child_io::run_with_signals(command, self, arg0)
     }
 
     /// Prepares to wait on a child that the caller spawns next. Created

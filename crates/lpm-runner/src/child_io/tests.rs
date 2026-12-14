@@ -1,0 +1,1519 @@
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use lpm_common::secret_mask::{PatternSet, SecretInput, register_active_patterns};
+
+use super::*;
+use crate::execution::ExecutionSignals;
+
+fn test_secret_value() -> String {
+    format!("{}9zXyAbCdEfGhIjKlMnOpQrSt", concat!("tok_", "test_"))
+}
+
+fn test_patterns() -> Vec<Arc<PatternSet>> {
+    vec![PatternSet::build(&[SecretInput::value(
+        "API_TOKEN",
+        test_secret_value(),
+    )])]
+}
+
+#[cfg(unix)]
+mod unix_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+
+    use crate::child_io::terminal::{
+        OuterTerminalGuard, get_termios, open_pipe_cloexec, open_pty_pair, set_nonblocking,
+    };
+
+    fn read_fd_to_end(fd: OwnedFd) -> Vec<u8> {
+        let mut file = std::fs::File::from(fd);
+        let mut out = Vec::new();
+        let _ = file.read_to_end(&mut out);
+        out
+    }
+
+    #[test]
+    fn fast_path_preserves_exit_code_and_signal_when_no_patterns_active() {
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 42"]);
+        let status = run_with_patterns(&mut ok_cmd, &[], &signals, ChildIoOptions::default())
+            .expect("run ok");
+        assert_eq!(status.code(), Some(42));
+
+        let mut sig_cmd = Command::new("/bin/sh");
+        sig_cmd.args(["-c", "kill -KILL $$"]);
+        let sig_status = run_with_patterns(&mut sig_cmd, &[], &signals, ChildIoOptions::default())
+            .expect("run sig");
+        assert_eq!(sig_status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn pipe_mode_masks_raw_encoded_and_split_ansi_secrets_on_stdout_and_stderr() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        let script = format!(
+            "printf 'raw=%s\\n' '{secret}'; \
+             printf 'ansi=%s\\033[31m%s\\033[0m\\n' '{}' '{}'; \
+             printf 'err=%s\\n' '{secret}' >&2",
+            &secret[..6],
+            &secret[6..]
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("pipe interposer");
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+
+        assert_eq!(status.code(), Some(0));
+        let stdout = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 stdout");
+        let stderr = String::from_utf8(read_fd_to_end(err_r)).expect("utf8 stderr");
+
+        assert!(
+            !stdout.contains(&secret),
+            "stdout leaked secret: {stdout:?}"
+        );
+        assert!(
+            !stderr.contains(&secret),
+            "stderr leaked secret: {stderr:?}"
+        );
+        assert!(stdout.contains("raw=[hidden:API_TOKEN]"), "{stdout:?}");
+        assert!(stdout.contains("ansi=[hidden:API_TOKEN]"), "{stdout:?}");
+        assert!(stderr.contains("err=[hidden:API_TOKEN]"), "{stderr:?}");
+    }
+
+    #[test]
+    fn pipe_mode_shared_stdout_stderr_preserves_exact_interleaved_line_order() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (shared_r, shared_w) = open_pipe_cloexec().expect("shared pipe");
+
+        let script = format!(
+            "i=0; while [ $i -lt 120 ]; do \
+               printf 'O:%d:%s\\n' $i '{secret}'; \
+               printf 'E:%d:%s\\n' $i '{secret}' >&2; \
+               i=$((i+1)); \
+             done"
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: shared_w.as_raw_fd(),
+                stderr: shared_w.as_raw_fd(),
+            },
+        )
+        .expect("shared pipe interposer");
+        drop(shared_w);
+        drop(in_r);
+
+        assert_eq!(status.code(), Some(0));
+        let combined = String::from_utf8(read_fd_to_end(shared_r)).expect("utf8");
+        assert!(!combined.contains(&secret), "secret leaked");
+        let lines: Vec<&str> = combined.lines().collect();
+        assert_eq!(lines.len(), 240);
+        for i in 0..120 {
+            assert_eq!(lines[i * 2], format!("O:{i}:[hidden:API_TOKEN]"));
+            assert_eq!(lines[i * 2 + 1], format!("E:{i}:[hidden:API_TOKEN]"));
+        }
+    }
+
+    #[test]
+    fn pipe_mode_idle_timers_release_short_partial_raw_and_long_partial_masked_without_deadlock() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, mut in_w) = {
+            let (r, w) = open_pipe_cloexec().expect("in pipe");
+            (r, std::fs::File::from(w))
+        };
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Request-and-reply protocol: child prints a 3-byte prefix, waits for
+        // a line on stdin; then prints a 6-byte prefix, waits for a line on
+        // stdin; then prints the rest of the secret and exits.
+        let p3 = secret[..3].to_owned();
+        let p6 = secret[..6].to_owned();
+        let rest = &secret[6..];
+        let script = format!(
+            "printf 'A:%s' '{p3}'; read _line; \
+             printf '\\nB:%s' '{p6}'; read _line; \
+             printf '%s\\n' '{rest}'"
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let timers = InterposerTimers {
+            pipe_short_idle: Duration::from_millis(50),
+            pipe_long_idle: Duration::from_millis(300),
+            ..InterposerTimers::default()
+        };
+
+        let expected_short = format!("A:{p3}");
+        let driver = std::thread::spawn(move || {
+            let mut reader = std::fs::File::from(out_r);
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 256];
+
+            // Wait for 3-byte prefix `A:tok` released raw after 50 ms.
+            let t0 = Instant::now();
+            while !String::from_utf8_lossy(&acc).contains(&expected_short) {
+                let n = reader.read(&mut buf).expect("read short release");
+                assert!(n > 0, "unexpected EOF before short release");
+                acc.extend_from_slice(&buf[..n]);
+            }
+            assert!(
+                t0.elapsed() < Duration::from_millis(250),
+                "short partial took too long: {:?}",
+                t0.elapsed()
+            );
+            writeln!(in_w, "go1").expect("reply 1");
+
+            // Wait for 6-byte prefix released as `B:[hidden]` after 300 ms.
+            let t1 = Instant::now();
+            while !String::from_utf8_lossy(&acc).contains("B:[hidden]") {
+                let n = reader.read(&mut buf).expect("read long release");
+                assert!(n > 0, "unexpected EOF before long release");
+                acc.extend_from_slice(&buf[..n]);
+            }
+            assert!(
+                t1.elapsed() >= Duration::from_millis(200),
+                "long partial released too early: {:?}",
+                t1.elapsed()
+            );
+            writeln!(in_w, "go2").expect("reply 2");
+
+            let _ = reader.read_to_end(&mut acc);
+            String::from_utf8(acc).expect("utf8")
+        });
+
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions { arg0: None, timers },
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("req-reply interposer");
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+        let _ = read_fd_to_end(err_r);
+
+        assert_eq!(status.code(), Some(0));
+        let output = driver.join().expect("driver thread");
+        assert!(!output.contains(&secret), "secret leaked: {output:?}");
+        assert!(
+            !output.contains(&p6),
+            "6-byte prefix leaked raw: {output:?}"
+        );
+        assert!(output.contains(&format!("A:{p3}")), "{output:?}");
+        assert!(output.contains("B:[hidden]"), "{output:?}");
+    }
+
+    #[test]
+    fn pipe_mode_slow_one_byte_trickle_never_leaks_more_than_three_prefix_bytes() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Write one byte every 60 ms (slower than the 50 ms short-idle timer).
+        // Counting the whole partial match ensures at most 3 bytes ever appear.
+        let mut script = String::from("printf 'k='; ");
+        for ch in secret.chars().take(12) {
+            script.push_str(&format!("printf '{ch}'; sleep 0.06; "));
+        }
+        script.push_str(&format!("printf '{}\\n'", &secret[12..]));
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("trickle run");
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+        let _ = read_fd_to_end(err_r);
+
+        assert_eq!(status.code(), Some(0));
+        let output = String::from_utf8(read_fd_to_end(out_r)).expect("utf8");
+        assert!(!output.contains(&secret), "full secret leaked: {output:?}");
+        assert!(
+            !output.contains(&secret[..4]),
+            "4+ bytes of secret leaked during trickle: {output:?}"
+        );
+        assert!(output.contains("[hidden"), "expected mask in: {output:?}");
+    }
+
+    #[test]
+    fn pipe_mode_broken_outer_reader_closes_child_side_so_flooding_child_exits() {
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Close outer stdout reader BEFORE spawning so writing outward hits EPIPE.
+        drop(out_r);
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "yes 'hello world'"]);
+
+        let started = Instant::now();
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("broken pipe run");
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+        let _ = read_fd_to_end(err_r);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "flooding child hung after outer reader closed: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !status.success(),
+            "child should fail on SIGPIPE/EPIPE, got {status:?}"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_post_exit_drain_finishes_within_silence_cap_when_grandchild_holds_pipe_open() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Background grandchild inherits stdout and sleeps for 10s, while the
+        // direct child prints a secret and exits immediately.
+        let script = format!("sleep 10 & printf 'done=%s\\n' '{secret}'; exit 0");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let started = Instant::now();
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("post-exit drain");
+        let elapsed = started.elapsed();
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+        let _ = read_fd_to_end(err_r);
+
+        assert_eq!(status.code(), Some(0));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "relay waited for background grandchild instead of 250 ms drain cap: {elapsed:?}"
+        );
+        let out = String::from_utf8(read_fd_to_end(out_r)).expect("utf8");
+        assert!(!out.contains(&secret), "secret leaked: {out:?}");
+        assert!(out.contains("done=[hidden:API_TOKEN]"), "{out:?}");
+    }
+
+    #[test]
+    fn pipe_mode_cancellable_flag_stops_running_child() {
+        let patterns = test_patterns();
+        let _guard = register_active_patterns(Arc::clone(&patterns[0]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper_flag = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stopper_flag.store(true, Ordering::Release);
+        });
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let result = run_cancellable(&mut cmd, &stop, None);
+        stopper.join().expect("stopper thread");
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellable child did not stop promptly: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pipe_mode_respects_env_access_scope_denial_latch() {
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+        let scope = crate::env_access::EnvAccessScope::default();
+        let _binding = scope.bind();
+        let _: Result<Option<()>, String> =
+            crate::env_access::read_vaults(|| Err("approval denied".into()));
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo should-not-run"]);
+        let err = run_with_patterns(&mut cmd, &patterns, &signals, ChildIoOptions::default())
+            .expect_err("denied scope must refuse spawn");
+        assert!(
+            err.to_string().contains("approval denied"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_panic_hook_restores_outer_terminal_from_raw_mode() {
+        let (_master, slave) = open_pty_pair().expect("openpty");
+        let before = get_termios(slave.as_raw_fd()).expect("tcgetattr before");
+        assert_ne!(before.c_lflag & libc::ECHO, 0, "fresh PTY starts echoed");
+        assert_ne!(
+            before.c_lflag & libc::ICANON,
+            0,
+            "fresh PTY starts canonical"
+        );
+
+        let mut guard = OuterTerminalGuard::try_claim(slave.as_raw_fd()).expect("claim tty");
+        guard.enter_raw().expect("enter raw");
+        let raw = get_termios(slave.as_raw_fd()).expect("tcgetattr raw");
+        assert_eq!(raw.c_lflag & libc::ECHO, 0, "raw mode clears ECHO");
+        assert_eq!(raw.c_lflag & libc::ICANON, 0, "raw mode clears ICANON");
+
+        // Simulate panic hook firing while `guard` is still live.
+        restore_terminal_on_panic();
+        let restored = get_termios(slave.as_raw_fd()).expect("tcgetattr restored");
+        assert_ne!(
+            restored.c_lflag & libc::ECHO,
+            0,
+            "panic restore must re-enable ECHO"
+        );
+        assert_ne!(
+            restored.c_lflag & libc::ICANON,
+            0,
+            "panic restore must re-enable ICANON"
+        );
+        drop(guard);
+    }
+
+    // -----------------------------------------------------------------------
+    // Real controlling-terminal PTY end-to-end tests via env-gated self-reexec
+    // -----------------------------------------------------------------------
+    //
+    // A real shell (bash/zsh) is the session leader of the outer PTY while LPM
+    // runs in a non-orphaned child process group. On macOS, a session leader's
+    // exit revokes the PTY (causing `ENOTTY` on subsequent `tcgetattr`/`FIONREAD`),
+    // and POSIX silently discards `SIGTSTP`/`SIGTTIN`/`SIGTTOU` for orphaned
+    // process groups. Our tiny `pty_session_host_helper` plays the outer shell:
+    // it holds the session (`setsid` + `TIOCSCTTY`), spawns the relay helper in
+    // its own process group, reports stops/exits over a pipe, and stays alive
+    // until the test finishes inspecting `tcgetattr` / `FIONREAD`.
+
+    const PTY_HELPER_ENV: &str = "LPM_TEST_CHILD_IO_PTY_SCENARIO";
+    const PTY_HOST_ENV: &str = "LPM_TEST_CHILD_IO_PTY_HOST";
+    const PTY_HOST_BG_ENV: &str = "LPM_TEST_CHILD_IO_PTY_HOST_BG";
+    const PTY_HOST_CTL_FD_ENV: &str = "LPM_TEST_CHILD_IO_PTY_CTL_FD";
+    const PTY_HOST_EVT_FD_ENV: &str = "LPM_TEST_CHILD_IO_PTY_EVT_FD";
+
+    #[test]
+    fn pty_session_host_helper() {
+        let Ok(scenario) = std::env::var(PTY_HOST_ENV) else {
+            return;
+        };
+        let start_bg = std::env::var(PTY_HOST_BG_ENV).as_deref() == Ok("1");
+        let ctl_fd: libc::c_int = std::env::var(PTY_HOST_CTL_FD_ENV)
+            .expect("ctl fd")
+            .parse()
+            .expect("parse ctl fd");
+        let evt_fd: libc::c_int = std::env::var(PTY_HOST_EVT_FD_ENV)
+            .expect("evt fd")
+            .parse()
+            .expect("parse evt fd");
+        // SAFETY: Passed from test parent without CLOEXEC.
+        let ctl = unsafe { std::fs::File::from_raw_fd(ctl_fd) };
+        // SAFETY: Passed from test parent without CLOEXEC.
+        let mut evt = unsafe { std::fs::File::from_raw_fd(evt_fd) };
+
+        // Ignore job-control and hang-up signals in the outer shell host so
+        // `tcsetpgrp` works and the host reports `EXITED` after outer PTY HUP.
+        // SAFETY: Standard shell setup for job control.
+        unsafe {
+            for sig in [
+                libc::SIGTTOU,
+                libc::SIGTTIN,
+                libc::SIGTSTP,
+                libc::SIGINT,
+                libc::SIGHUP,
+            ] {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+        }
+
+        // Open `/dev/tty` (our outer PTY controlling terminal) for `tcsetpgrp`.
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .expect("host open /dev/tty");
+        let tty_fd = tty.as_raw_fd();
+        // SAFETY: `getpid` is always safe.
+        let host_pid = unsafe { libc::getpid() };
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "child_io::tests::unix_tests::pty_relay_subprocess_helper",
+            "--nocapture",
+        ])
+        .env_remove(PTY_HOST_ENV)
+        .env(PTY_HELPER_ENV, &scenario);
+        // SAFETY: `setpgid(0, 0)`, `tcsetpgrp`, and signal reset are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setpgid(0, 0);
+                if !start_bg {
+                    let _ = libc::tcsetpgrp(tty_fd, libc::getpid());
+                }
+                for sig in [
+                    libc::SIGTTOU,
+                    libc::SIGTTIN,
+                    libc::SIGTSTP,
+                    libc::SIGINT,
+                    libc::SIGHUP,
+                ] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        #[expect(
+            clippy::zombie_processes,
+            reason = "reaped directly via waitpid(WNOHANG | WUNTRACED | WCONTINUED) in the loop below"
+        )]
+        let child = cmd.spawn().expect("host spawn relay helper");
+        let child_pid = child.id() as libc::pid_t;
+        // SAFETY: Race-free pgrp assignment with child's `setpgid(0, 0)`.
+        unsafe {
+            let _ = libc::setpgid(child_pid, child_pid);
+            if start_bg {
+                let _ = libc::tcsetpgrp(tty_fd, host_pid);
+            } else {
+                let _ = libc::tcsetpgrp(tty_fd, child_pid);
+            }
+        }
+
+        let _ = writeln!(evt, "STARTED {child_pid}");
+        let _ = evt.flush();
+
+        // Spawn a tiny reader thread for commands (`FG`, `BG`, `KILL`, `QUIT`).
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(ctl);
+            let mut line = String::new();
+            while matches!(std::io::BufRead::read_line(&mut reader, &mut line), Ok(n) if n > 0) {
+                let _ = cmd_tx.send(line.trim().to_owned());
+                line.clear();
+            }
+        });
+
+        let mut exited = false;
+        loop {
+            if !exited {
+                let mut wstatus: libc::c_int = 0;
+                // SAFETY: Polling our direct child with `WUNTRACED | WCONTINUED`.
+                let waited = unsafe {
+                    libc::waitpid(
+                        child_pid,
+                        &mut wstatus,
+                        libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED,
+                    )
+                };
+                if waited == child_pid {
+                    if libc::WIFSTOPPED(wstatus) {
+                        let sig = libc::WSTOPSIG(wstatus);
+                        // Shell takes back foreground when job stops.
+                        // SAFETY: `tty_fd` is our controlling terminal.
+                        unsafe {
+                            let _ = libc::tcsetpgrp(tty_fd, host_pid);
+                        }
+                        let _ = writeln!(evt, "STOPPED {sig}");
+                        let _ = evt.flush();
+                    } else if libc::WIFCONTINUED(wstatus) {
+                        let _ = writeln!(evt, "CONTINUED");
+                        let _ = evt.flush();
+                    } else {
+                        exited = true;
+                        let code = if libc::WIFEXITED(wstatus) {
+                            libc::WEXITSTATUS(wstatus)
+                        } else if libc::WIFSIGNALED(wstatus) {
+                            128 + libc::WTERMSIG(wstatus)
+                        } else {
+                            1
+                        };
+                        // Shell takes back foreground when job exits (keeps session alive!).
+                        // SAFETY: `tty_fd` is our controlling terminal.
+                        unsafe {
+                            let _ = libc::tcsetpgrp(tty_fd, host_pid);
+                        }
+                        let _ = writeln!(evt, "EXITED {code}");
+                        let _ = evt.flush();
+                    }
+                }
+            }
+
+            match cmd_rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(cmd_str) => match cmd_str.as_str() {
+                    "FG" => unsafe {
+                        let _ = libc::tcsetpgrp(tty_fd, child_pid);
+                        let _ = libc::kill(-child_pid, libc::SIGCONT);
+                    },
+                    "BG" => unsafe {
+                        let _ = libc::tcsetpgrp(tty_fd, host_pid);
+                        let _ = libc::kill(-child_pid, libc::SIGCONT);
+                    },
+                    "QUIT" => {
+                        if !exited {
+                            unsafe {
+                                let _ = libc::kill(-child_pid, libc::SIGKILL);
+                                let mut st = 0;
+                                let _ = libc::waitpid(child_pid, &mut st, 0);
+                            }
+                        }
+                        std::process::exit(0);
+                    }
+                    _ => {}
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if !exited {
+                        unsafe {
+                            let _ = libc::kill(-child_pid, libc::SIGKILL);
+                            let mut st = 0;
+                            let _ = libc::waitpid(child_pid, &mut st, 0);
+                        }
+                    }
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pty_relay_subprocess_helper() {
+        let Ok(scenario) = std::env::var(PTY_HELPER_ENV) else {
+            return;
+        };
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let mut cmd = Command::new("/bin/sh");
+        let script = match scenario.as_str() {
+            "mask_and_dev_tty" => format!(
+                "printf 'stdout=%s\\n' '{secret}'; \
+                 printf 'devtty=%s\\n' '{secret}' > /dev/tty; \
+                 if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then printf 'ISATTY=111\\n'; fi"
+            ),
+            "winch" => String::from(
+                "trap 'stty size; exit 0' WINCH; \
+                 printf 'READY_WINCH\\n'; \
+                 i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exit 2",
+            ),
+            "ctrl_c" => String::from("printf 'READY_CTRLC\\n'; sleep 30"),
+            "ctrl_z_resize_fg" => format!(
+                "printf 'READY_Z:%s' '{}'; \
+                 i=0; while [ $i -lt 40 ]; do sleep 0.1; i=$((i+1)); done; \
+                 printf '\\nSIZE='; stty size",
+                &secret[..2]
+            ),
+            "bg_ttin_fg" => String::from(
+                "printf 'READY_BG\\n'; \
+                 IFS= read -r line; \
+                 printf 'GOT:%s\\n' \"$line\"",
+            ),
+            "pollhup_stopped" => {
+                let marker = std::env::var("LPM_TEST_HUP_MARKER").expect("marker path");
+                // POSIX `sh` runs traps immediately while in `wait`, whereas a
+                // foreground `sleep` defers trap execution until it finishes.
+                format!(
+                    "trap 'printf HUP > \"{marker}\"; exit 0' HUP; \
+                     printf 'READY_HUP\\n'; \
+                     sleep 30 & wait"
+                )
+            }
+            "stdin_pipe_stdout_tty" => format!(
+                "IFS= read -r line; \
+                 printf 'IN=%s SECRET=%s\\n' \"$line\" '{secret}'"
+            ),
+            "mixed_out_tty_err_pipe" => format!(
+                "printf 'OUT=%s\\n' '{secret}'; \
+                 printf 'ERR=%s\\n' '{secret}' >&2"
+            ),
+            "mixed_out_pipe_err_tty" => format!(
+                "printf 'OUT=%s\\n' '{secret}'; \
+                 printf 'ERR=%s\\n' '{secret}' >&2"
+            ),
+            "keystroke_echo" => String::from(
+                "printf 'READY_ECHO\\n'; \
+                 IFS= read -r line; \
+                 printf 'LINE=%s\\n' \"$line\"",
+            ),
+            "typeahead_exit" => String::from("printf 'FAST_DONE\\n'; sleep 0.15; exit 0"),
+            "ctrl_z_bg_ttin_fg" => String::from(
+                "printf 'READY_ZBG\\n'; \
+                 IFS= read -r line; \
+                 printf 'DONE_ZBG:%s\\n' \"$line\"",
+            ),
+            "arg0_check" => {
+                // Verify `ChildIoOptions { arg0: Some("/bin/sh"), .. }` passes
+                // `/bin/sh` as `$0` through the PTY shim's `execve`.
+                let mut sh_cmd = Command::new("/bin/sh");
+                sh_cmd.args(["-c", "printf 'ARG0=%s\\n' \"$0\""]);
+                let status = run_with_patterns(
+                    &mut sh_cmd,
+                    &patterns,
+                    &signals,
+                    ChildIoOptions {
+                        arg0: Some(std::ffi::OsStr::new("/bin/sh")),
+                        timers: InterposerTimers::default(),
+                    },
+                )
+                .expect("arg0 run");
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            other => panic!("unknown scenario: {other}"),
+        };
+        cmd.args(["-c", &script]);
+
+        let status = run_with_patterns(&mut cmd, &patterns, &signals, ChildIoOptions::default());
+        match status {
+            Ok(st) => {
+                let code = st
+                    .code()
+                    .unwrap_or_else(|| st.signal().map_or(1, |s| 128 + s));
+                std::process::exit(code);
+            }
+            Err(LpmError::ExitCode(code)) => std::process::exit(code),
+            Err(err) => panic!("helper failed: {err}"),
+        }
+    }
+
+    struct PtyTestHarness {
+        host: std::process::Child,
+        master: Option<OwnedFd>,
+        slave: Option<OwnedFd>,
+        ctl_w: std::fs::File,
+        evt_rx: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl PtyTestHarness {
+        fn spawn(
+            scenario: &str,
+            stdin_override: Option<Stdio>,
+            stdout_override: Option<Stdio>,
+            stderr_override: Option<Stdio>,
+            extra_env: &[(&str, &str)],
+            start_background: bool,
+        ) -> Self {
+            let (master, slave) = open_pty_pair().expect("outer openpty");
+            let ws = libc::winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: Valid `winsize` on newly opened master PTY.
+            unsafe {
+                libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+            }
+            set_nonblocking(master.as_raw_fd(), true).expect("nonblocking outer master");
+
+            let (ctl_r, ctl_w) = open_pipe_cloexec().expect("ctl pipe");
+            let (evt_r, evt_w) = open_pipe_cloexec().expect("evt pipe");
+            // Clear CLOEXEC on the ends inherited by the session host.
+            let ctl_r_raw = ctl_r.as_raw_fd();
+            let evt_w_raw = evt_w.as_raw_fd();
+            // SAFETY: Valid owned pipe descriptors.
+            unsafe {
+                libc::fcntl(ctl_r_raw, libc::F_SETFD, 0);
+                libc::fcntl(evt_w_raw, libc::F_SETFD, 0);
+            }
+
+            let exe = std::env::current_exe().expect("current_exe");
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--exact",
+                "child_io::tests::unix_tests::pty_session_host_helper",
+                "--nocapture",
+            ])
+            .env(PTY_HOST_ENV, scenario)
+            .env(PTY_HOST_BG_ENV, if start_background { "1" } else { "0" })
+            .env(PTY_HOST_CTL_FD_ENV, ctl_r_raw.to_string())
+            .env(PTY_HOST_EVT_FD_ENV, evt_w_raw.to_string());
+            for &(k, v) in extra_env {
+                cmd.env(k, v);
+            }
+
+            let slave_raw = slave.as_raw_fd();
+            let dup_slave = || -> Stdio {
+                // SAFETY: Duplicating `slave` for the subprocess stdio.
+                let fd = unsafe { libc::fcntl(slave_raw, libc::F_DUPFD_CLOEXEC, 3) };
+                assert!(fd >= 0);
+                // SAFETY: Fresh owned fd.
+                Stdio::from(unsafe { OwnedFd::from_raw_fd(fd) })
+            };
+
+            cmd.stdin(stdin_override.unwrap_or_else(&dup_slave));
+            cmd.stdout(stdout_override.unwrap_or_else(&dup_slave));
+            cmd.stderr(stderr_override.unwrap_or_else(&dup_slave));
+
+            // Make the host the session leader of `slave`.
+            // SAFETY: Only async-signal-safe syscalls inside `pre_exec`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[cfg(any(
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "dragonfly",
+                        target_os = "ios"
+                    ))]
+                    let tiocsctty = libc::c_ulong::from(libc::TIOCSCTTY);
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "dragonfly",
+                        target_os = "ios"
+                    )))]
+                    let tiocsctty = libc::TIOCSCTTY;
+                    if libc::ioctl(slave_raw, tiocsctty, 0 as libc::c_int) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+
+            let host = cmd.spawn().expect("spawn pty session host");
+            drop(ctl_r);
+            drop(evt_w);
+
+            let (evt_tx, evt_rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(std::fs::File::from(evt_r));
+                let mut line = String::new();
+                while matches!(std::io::BufRead::read_line(&mut reader, &mut line), Ok(n) if n > 0)
+                {
+                    let _ = evt_tx.send(line.trim().to_owned());
+                    line.clear();
+                }
+            });
+
+            let started = evt_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("host STARTED event");
+            assert!(
+                started.starts_with("STARTED "),
+                "unexpected event: {started}"
+            );
+
+            Self {
+                host,
+                master: Some(master),
+                slave: Some(slave),
+                ctl_w: std::fs::File::from(ctl_w),
+                evt_rx,
+            }
+        }
+
+        fn master(&self) -> &OwnedFd {
+            self.master.as_ref().expect("master open")
+        }
+
+        fn slave(&self) -> &OwnedFd {
+            self.slave.as_ref().expect("slave open")
+        }
+
+        fn send_host_cmd(&mut self, line: &str) {
+            let _ = writeln!(self.ctl_w, "{line}");
+            let _ = self.ctl_w.flush();
+        }
+
+        fn wait_event_matching(
+            &self,
+            prefix: &str,
+            raw: &mut Vec<u8>,
+            timeout: Duration,
+        ) -> Option<String> {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Some(master) = &self.master {
+                    drain_master_nonblocking(master, raw);
+                }
+                match self.evt_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(ev) if ev.starts_with(prefix) => {
+                        if let Some(master) = &self.master {
+                            drain_master_nonblocking(master, raw);
+                        }
+                        return Some(ev);
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            None
+        }
+
+        fn wait_exit(&self, raw: &mut Vec<u8>, timeout: Duration) -> i32 {
+            let ev = self
+                .wait_event_matching("EXITED ", raw, timeout)
+                .expect("relay did not emit EXITED within timeout");
+            // Drain any final buffered PTY bytes briefly after exit.
+            let settle = Instant::now() + Duration::from_millis(120);
+            while Instant::now() < settle {
+                if let Some(master) = &self.master
+                    && drain_master_nonblocking(master, raw) == 0
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            ev["EXITED ".len()..].parse().expect("exit code")
+        }
+    }
+
+    impl Drop for PtyTestHarness {
+        fn drop(&mut self) {
+            self.send_host_cmd("QUIT");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = self.host.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.host.kill();
+            let _ = self.host.wait();
+        }
+    }
+
+    fn drain_master_nonblocking(master: &OwnedFd, buf: &mut Vec<u8>) -> usize {
+        let mut total = 0;
+        let mut chunk = [0u8; 4096];
+        loop {
+            // SAFETY: `master` is non-blocking and `chunk` is writable.
+            let n =
+                unsafe { libc::read(master.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                buf.extend_from_slice(&chunk[..n as usize]);
+                total += n as usize;
+            } else {
+                break;
+            }
+        }
+        total
+    }
+
+    fn read_master_until(
+        master: &OwnedFd,
+        buf: &mut Vec<u8>,
+        needle: &[u8],
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            drain_master_nonblocking(master, buf);
+            if buf.windows(needle.len()).any(|w| w == needle) {
+                return true;
+            }
+            let mut pfd = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: Valid single `pollfd`.
+            unsafe {
+                libc::poll(&mut pfd, 1, 20);
+            }
+        }
+        drain_master_nonblocking(master, buf);
+        buf.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn write_master(master: &OwnedFd, bytes: &[u8]) {
+        let mut off = 0;
+        while off < bytes.len() {
+            // SAFETY: Valid fd and byte slice.
+            let n = unsafe {
+                libc::write(
+                    master.as_raw_fd(),
+                    bytes[off..].as_ptr().cast(),
+                    bytes.len() - off,
+                )
+            };
+            assert!(n > 0, "write to outer master failed");
+            off += n as usize;
+        }
+    }
+
+    #[test]
+    fn pty_mode_masks_stdout_and_dev_tty_writes_and_restores_outer_terminal_modes() {
+        let secret = test_secret_value();
+        let harness = PtyTestHarness::spawn("mask_and_dev_tty", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(10));
+        assert_eq!(code, 0);
+
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains(&secret), "PTY leaked secret: {text:?}");
+        assert!(text.contains("stdout=[hidden:API_TOKEN]"), "{text:?}");
+        assert!(
+            text.contains("devtty=[hidden:API_TOKEN]"),
+            "/dev/tty must pass through masker: {text:?}"
+        );
+        assert!(
+            text.contains("ISATTY=111"),
+            "child must see TTY fds: {text:?}"
+        );
+
+        let after = get_termios(harness.slave().as_raw_fd()).expect("tcgetattr after");
+        assert_ne!(after.c_lflag & libc::ECHO, 0, "outer ECHO must be restored");
+        assert_ne!(
+            after.c_lflag & libc::ICANON,
+            0,
+            "outer ICANON must be restored"
+        );
+    }
+
+    #[test]
+    fn pty_mode_propagates_sigwinch_window_resize_to_child() {
+        let harness = PtyTestHarness::spawn("winch", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_WINCH",
+                Duration::from_secs(5)
+            ),
+            "child never printed READY_WINCH: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        let new_ws = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: Valid `winsize` on outer master triggers `SIGWINCH` on relay.
+        unsafe {
+            assert_eq!(
+                libc::ioctl(harness.master().as_raw_fd(), libc::TIOCSWINSZ, &new_ws),
+                0
+            );
+        }
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("40 120"),
+            "resized dimensions did not reach child: {text:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_ctrl_c_terminates_child_and_restores_outer_terminal() {
+        let harness = PtyTestHarness::spawn("ctrl_c", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_CTRLC",
+                Duration::from_secs(5)
+            ),
+            "child never ready"
+        );
+
+        write_master(harness.master(), &[0x03]); // Ctrl-C
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 130, "expected 128+SIGINT, got {code}");
+
+        let after = get_termios(harness.slave().as_raw_fd()).expect("tcgetattr after ctrl-c");
+        assert_ne!(after.c_lflag & libc::ECHO, 0, "ECHO restored after Ctrl-C");
+        assert_ne!(
+            after.c_lflag & libc::ICANON,
+            0,
+            "ICANON restored after Ctrl-C"
+        );
+    }
+
+    #[test]
+    fn pty_mode_ctrl_z_flushes_held_bytes_restores_terminal_and_resumes_on_fg_with_resize() {
+        let secret = test_secret_value();
+        let mut harness = PtyTestHarness::spawn("ctrl_z_resize_fg", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_Z:",
+                Duration::from_secs(5)
+            ),
+            "child never ready: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        // Send Ctrl-Z while the 2-byte partial prefix may still be held.
+        write_master(harness.master(), &[0x1a]);
+
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("relay must mirror SIGTSTP");
+        assert_eq!(
+            stopped,
+            format!("STOPPED {}", libc::SIGTSTP),
+            "expected SIGTSTP stop"
+        );
+
+        // Held 2-byte prefix must have been flushed BEFORE stopping, and outer
+        // terminal must be restored to cooked mode while stopped.
+        let before_cont = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            before_cont.contains(&format!("READY_Z:{}", &secret[..2])),
+            "held short prefix must flush before stop: {before_cont:?}"
+        );
+        let while_stopped =
+            get_termios(harness.slave().as_raw_fd()).expect("tcgetattr while stopped");
+        assert_ne!(
+            while_stopped.c_lflag & libc::ECHO,
+            0,
+            "outer ECHO must be restored while stopped"
+        );
+        assert_ne!(
+            while_stopped.c_lflag & libc::ICANON,
+            0,
+            "outer ICANON must be restored while stopped"
+        );
+
+        // Resize the outer terminal while stopped, then resume in foreground (`fg`).
+        let resized = libc::winsize {
+            ws_row: 33,
+            ws_col: 101,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: Valid `winsize` on outer master.
+        unsafe {
+            assert_eq!(
+                libc::ioctl(harness.master().as_raw_fd(), libc::TIOCSWINSZ, &resized),
+                0
+            );
+        }
+        harness.send_host_cmd("FG");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(8));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("SIZE=33 101"),
+            "resize performed while stopped must reach child on resume: {text:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_started_in_background_triggers_sigttin_on_tty_read_and_resumes_on_fg() {
+        let mut harness = PtyTestHarness::spawn("bg_ttin_fg", None, None, None, &[], true);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_BG",
+                Duration::from_secs(5)
+            ),
+            "bg child never ready: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("background child reading TTY must mirror SIGTTIN");
+        assert_eq!(
+            stopped,
+            format!("STOPPED {}", libc::SIGTTIN),
+            "expected SIGTTIN stop"
+        );
+
+        // Resume in foreground (`fg`), wait briefly for raw mode, and send a line.
+        harness.send_host_cmd("FG");
+        std::thread::sleep(Duration::from_millis(80));
+        write_master(harness.master(), b"resumed-line\n");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("GOT:resumed-line"),
+            "resumed child did not receive foreground input: {text:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_outer_hup_sends_sighup_to_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("hup.txt");
+        let marker_str = marker.to_str().expect("utf8 path");
+
+        let mut harness = PtyTestHarness::spawn(
+            "pollhup_stopped",
+            None,
+            None,
+            None,
+            &[("LPM_TEST_HUP_MARKER", marker_str)],
+            false,
+        );
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_HUP",
+                Duration::from_secs(5)
+            ),
+            "hup child never ready"
+        );
+
+        // Closing the outer master triggers SIGHUP/EOF on the controlling terminal.
+        harness.slave = None;
+        harness.master = None;
+
+        let ev = harness.wait_event_matching("EXITED ", &mut raw, Duration::from_secs(5));
+        assert!(
+            ev.is_some(),
+            "relay did not exit promptly after outer PTY hangup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap_or_default(),
+            "HUP",
+            "child did not receive SIGHUP on outer hangup"
+        );
+    }
+
+    #[test]
+    fn pty_mode_stdin_pipe_with_stdout_tty_never_enters_raw_mode_and_masks_output() {
+        let secret = test_secret_value();
+        let (in_r, mut in_w) = {
+            let (r, w) = open_pipe_cloexec().expect("in pipe");
+            (r, std::fs::File::from(w))
+        };
+        let harness = PtyTestHarness::spawn(
+            "stdin_pipe_stdout_tty",
+            Some(Stdio::from(in_r)),
+            None,
+            None,
+            &[],
+            false,
+        );
+
+        // Give helper a moment to start, verify outer terminal stayed cooked,
+        // then feed piped stdin.
+        std::thread::sleep(Duration::from_millis(80));
+        let during = get_termios(harness.slave().as_raw_fd()).expect("tcgetattr during");
+        assert_ne!(
+            during.c_lflag & libc::ICANON,
+            0,
+            "outer terminal must NOT enter raw mode when stdin is a pipe"
+        );
+        assert_ne!(
+            during.c_lflag & libc::ECHO,
+            0,
+            "outer ECHO must stay untouched when stdin is a pipe"
+        );
+
+        writeln!(in_w, "piped-payload").expect("write stdin pipe");
+        drop(in_w);
+
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains(&secret), "secret leaked: {text:?}");
+        assert!(
+            text.contains("IN=piped-payload SECRET=[hidden:API_TOKEN]"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_mixed_stdout_tty_and_stderr_pipe_masks_both_streams_independently() {
+        let secret = test_secret_value();
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+        let harness = PtyTestHarness::spawn(
+            "mixed_out_tty_err_pipe",
+            None,
+            None,
+            Some(Stdio::from(err_w)),
+            &[],
+            false,
+        );
+
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        drop(harness);
+        assert_eq!(code, 0);
+        let tty_text = String::from_utf8_lossy(&raw);
+        let err_text = String::from_utf8(read_fd_to_end(err_r)).expect("utf8 err");
+
+        assert!(!tty_text.contains(&secret), "tty leaked: {tty_text:?}");
+        assert!(!err_text.contains(&secret), "err leaked: {err_text:?}");
+        assert!(tty_text.contains("OUT=[hidden:API_TOKEN]"), "{tty_text:?}");
+        assert!(
+            !tty_text.contains("ERR="),
+            "stderr bled into tty: {tty_text:?}"
+        );
+        assert!(err_text.contains("ERR=[hidden:API_TOKEN]"), "{err_text:?}");
+    }
+
+    #[test]
+    fn pty_mode_mixed_stdout_pipe_and_stderr_tty_keeps_outer_terminal_cooked_and_masks_both() {
+        let secret = test_secret_value();
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let harness = PtyTestHarness::spawn(
+            "mixed_out_pipe_err_tty",
+            None,
+            Some(Stdio::from(out_w)),
+            None,
+            &[],
+            false,
+        );
+
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        let after = get_termios(harness.slave().as_raw_fd()).expect("tcgetattr");
+        drop(harness);
+        assert_eq!(code, 0);
+        assert_ne!(after.c_lflag & libc::ICANON, 0);
+
+        let out_text = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 out");
+        let err_tty = String::from_utf8_lossy(&raw);
+        assert!(
+            !out_text.contains(&secret),
+            "stdout pipe leaked: {out_text:?}"
+        );
+        assert!(!err_tty.contains(&secret), "stderr tty leaked: {err_tty:?}");
+        assert!(out_text.contains("OUT=[hidden:API_TOKEN]"), "{out_text:?}");
+        assert!(err_tty.contains("ERR=[hidden:API_TOKEN]"), "{err_tty:?}");
+    }
+
+    #[test]
+    fn pty_mode_keystroke_echo_passes_ordinary_chars_immediately_and_masks_typed_secret() {
+        let secret = test_secret_value();
+        let harness = PtyTestHarness::spawn("keystroke_echo", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_ECHO",
+                Duration::from_secs(5)
+            ),
+            "echo child never ready"
+        );
+
+        // Wait until raw mode is active, then type a 2-byte prefix of the secret
+        // (ordinary text under 4 bytes) and measure echo latency.
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        write_master(harness.master(), b"to");
+        assert!(
+            read_master_until(harness.master(), &mut raw, b"to", Duration::from_secs(2)),
+            "keystroke echo did not arrive"
+        );
+        let echo_ms = t0.elapsed();
+        assert!(
+            echo_ms < Duration::from_millis(150),
+            "ordinary 2-byte keystroke echo was delayed: {echo_ms:?}"
+        );
+
+        // Type the rest of the secret + newline; neither echo nor `LINE=...` may leak it.
+        write_master(harness.master(), &secret.as_bytes()[2..]);
+        write_master(harness.master(), b"\n");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains(&secret), "typed secret leaked: {text:?}");
+        assert!(text.contains("LINE=[hidden:API_TOKEN]"), "{text:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pty_mode_recovers_unconsumed_typeahead_via_tiocsti_on_macos() {
+        let harness = PtyTestHarness::spawn("typeahead_exit", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"FAST_DONE",
+                Duration::from_secs(5)
+            ),
+            "fast child never ready"
+        );
+
+        // Send typeahead while the child is sleeping before exit (never reads stdin).
+        write_master(harness.master(), b"next-cmd\n");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+
+        // Unread bytes pushed back via TIOCSTI must wait in the outer PTY's input queue.
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: `FIONREAD` reads queued input byte count from valid PTY fd.
+        assert_eq!(
+            unsafe { libc::ioctl(harness.slave().as_raw_fd(), libc::FIONREAD, &mut waiting) },
+            0
+        );
+        assert!(
+            waiting >= "next-cmd\n".len() as libc::c_int,
+            "expected recovered typeahead in outer PTY input queue, got {waiting} bytes"
+        );
+    }
+
+    #[test]
+    fn pty_mode_ctrl_z_then_bg_triggers_sigttin_and_fg_completes_read() {
+        let mut harness = PtyTestHarness::spawn("ctrl_z_bg_ttin_fg", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_ZBG",
+                Duration::from_secs(5)
+            ),
+            "child never ready"
+        );
+
+        // 1. Ctrl-Z stops the foreground child.
+        write_master(harness.master(), &[0x1a]);
+        let stopped_tstp = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("expected SIGTSTP stop");
+        assert_eq!(stopped_tstp, format!("STOPPED {}", libc::SIGTSTP));
+
+        // 2. Resume in background (`bg`): shim takes inner PTY fg and sends
+        //    SIGCONT, so the child's `read` immediately raises `SIGTTIN`.
+        harness.send_host_cmd("BG");
+        let stopped_ttin = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("expected SIGTTIN stop after bg");
+        assert_eq!(stopped_ttin, format!("STOPPED {}", libc::SIGTTIN));
+
+        // 3. Resume in foreground (`fg`) and provide the input line.
+        harness.send_host_cmd("FG");
+        std::thread::sleep(Duration::from_millis(80));
+        write_master(harness.master(), b"after-bg\n");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("DONE_ZBG:after-bg"),
+            "child did not complete read after bg->fg: {text:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_preserves_explicit_arg0_through_session_leader_shim() {
+        let harness = PtyTestHarness::spawn("arg0_check", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("ARG0=/bin/sh"), "arg0 lost: {text:?}");
+    }
+}

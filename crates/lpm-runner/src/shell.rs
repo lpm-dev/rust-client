@@ -376,16 +376,11 @@ fn await_dev_server_stop(
 
 /// Spawn a shell command and wait for it to complete.
 ///
-/// Returns the exit status. Stdio is inherited so the child process
-/// can interact with the terminal directly. This deliberately gives the child
-/// ownership of the terminal; LPM cannot sanitize output on this raw path.
+/// Returns the exit status. Unprotected runs inherit stdio directly for zero
+/// overhead; runs with active secret masking route through `child_io`.
 pub fn spawn_shell(cmd: &ShellCommand) -> Result<ExitStatus, LpmError> {
     let mut command = shell_process(cmd.command)?;
-    command
-        .current_dir(cmd.cwd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    command.current_dir(cmd.cwd);
 
     // Scrub credential + runtime-hijack env hooks the parent process
     // inherited. Runs BEFORE project envs so a legitimate
@@ -402,11 +397,14 @@ pub fn spawn_shell(cmd: &ShellCommand) -> Result<ExitStatus, LpmError> {
     // Forwarding stop signals matters most here: as a container's PID 1, or
     // under an IDE's stop button, LPM is the only process that receives them.
     let signals = crate::execution::ExecutionSignals::new()?;
-    let wait = signals.prepare_wait()?;
-    let _directory = reach_directory_through_drive(&mut command)?;
-    let mut child = crate::env_access::spawn(&mut command)
-        .map_err(|e| LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)))?;
-    wait.wait(&mut child)
+    signals
+        .run_with_arg0(&mut command, shell_arg0())
+        .map_err(|error| match error {
+            LpmError::Io(e) => {
+                LpmError::Script(format!("failed to execute '{}': {e}", cmd.command))
+            }
+            other => other,
+        })
 }
 
 pub(crate) fn spawn_shell_cancellable(
@@ -414,29 +412,18 @@ pub(crate) fn spawn_shell_cancellable(
     stop_requested: &std::sync::atomic::AtomicBool,
 ) -> Result<ExitStatus, LpmError> {
     let mut command = shell_process(cmd.command)?;
-    command
-        .current_dir(cmd.cwd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    command.current_dir(cmd.cwd);
     strip_inherited_env_hooks(&mut command);
     strip_command_env_keys(&mut command, cmd.remove_envs);
     command.envs(cmd.envs).env("PATH", cmd.path);
-    let _directory = reach_directory_through_drive(&mut command)?;
-    let mut child = crate::env_access::spawn(&mut command).map_err(|error| {
-        LpmError::Script(format!("failed to execute '{}': {error}", cmd.command))
-    })?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {}
-            Err(error) => break Err(LpmError::Io(error)),
+    crate::child_io::run_cancellable(&mut command, stop_requested, shell_arg0()).map_err(|error| {
+        match error {
+            LpmError::Io(e) => {
+                LpmError::Script(format!("failed to execute '{}': {e}", cmd.command))
+            }
+            other => other,
         }
-        if stop_requested.load(std::sync::atomic::Ordering::Acquire) {
-            break crate::ports::terminate_child_process_tree(&mut child).map_err(LpmError::Io);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    })
 }
 
 /// How long a launched dev server has to open its endpoint, and what happens
@@ -1186,6 +1173,26 @@ pub fn reach_directory_through_drive(
     Ok(lpm_common::script_directory::ScriptDirectory::reach_for(
         command,
     )?)
+}
+
+/// Explicit `argv[0]` set by [`shell_process`] on macOS so the PTY interposer's
+/// `execve` preserves POSIX `/bin/sh` mode when running `/bin/bash`.
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "returns None on non-macOS targets"
+    )
+)]
+pub(crate) fn shell_arg0() -> Option<&'static std::ffi::OsStr> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(std::ffi::OsStr::new("/bin/sh"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[cfg(not(windows))]

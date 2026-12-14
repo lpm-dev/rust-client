@@ -27,6 +27,7 @@ hex = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
 toml = { workspace = true }
+zeroize = { version = "1", features = ["std"] }
 
 parking_lot = { workspace = true }
 fd-lock = { workspace = true }

@@ -1,0 +1,278 @@
+//! PTY and pipe output-masking interposer for foreground child commands.
+//!
+//! When no secret-masking patterns are active, foreground commands take the
+//! fast path with inherited stdio and zero added syscalls. When patterns are
+//! active, every child stream is mirrored as it was: terminals get a pty owned
+//! by a session-leader shim (`setsid` + `TIOCSCTTY`), non-terminals get pipes,
+//! and stdout/stderr sharing the same underlying file share one pipe to
+//! preserve exact ordering.
+
+use std::ffi::OsStr;
+use std::process::{Command, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use lpm_common::LpmError;
+use lpm_common::secret_mask::{ActiveStreamMasker, MIN_PATTERN_BYTES, PatternSet, Release};
+
+use crate::execution::ExecutionSignals;
+
+#[cfg(not(unix))]
+mod fallback;
+#[cfg(unix)]
+mod shim;
+#[cfg(unix)]
+mod terminal;
+#[cfg(unix)]
+mod unix;
+
+/// Read buffer size per mirrored stream (16 KiB keeps 10 concurrent dev
+/// services well inside the memory budget while maintaining full pipe speed).
+pub(crate) const READ_BUF_BYTES: usize = 16 * 1024;
+
+/// Idle flush timers for non-terminal (pipe) and terminal (pty) output streams.
+#[derive(Clone, Copy, Debug)]
+pub struct InterposerTimers {
+    /// Pipe idle flush when the active partial match is shorter than 4 bytes.
+    pub pipe_short_idle: Duration,
+    /// Pipe idle flush when the active partial match is 4 or more bytes (emitted masked).
+    pub pipe_long_idle: Duration,
+    /// Terminal idle flush while keystroke echo is active (typed within `typing_window`).
+    pub term_typing_idle: Duration,
+    /// Terminal idle flush when not actively typing.
+    pub term_idle: Duration,
+    /// Window after stdin input during which keystroke echo stays fast (`min_hold = 4`).
+    pub typing_window: Duration,
+    /// Maximum silence to drain remaining child output after the child exits.
+    pub post_exit_drain: Duration,
+}
+
+impl Default for InterposerTimers {
+    fn default() -> Self {
+        Self {
+            pipe_short_idle: Duration::from_millis(50),
+            pipe_long_idle: Duration::from_millis(2_000),
+            term_typing_idle: Duration::from_millis(20),
+            term_idle: Duration::from_millis(250),
+            typing_window: Duration::from_millis(100),
+            post_exit_drain: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Optional execution settings for [`run_with_signals`] and [`run_cancellable`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChildIoOptions<'a> {
+    /// Explicit `argv[0]` override (used on macOS for `/bin/sh` shell fast-path).
+    pub arg0: Option<&'a OsStr>,
+    /// Idle release and drain timers.
+    pub timers: InterposerTimers,
+}
+
+/// How an outer cancellation signal reaches the running child.
+pub(crate) enum StopControl<'a> {
+    Signals(&'a ExecutionSignals),
+    Flag(&'a AtomicBool),
+}
+
+impl StopControl<'_> {
+    #[inline]
+    pub(crate) fn is_stopped(&self) -> bool {
+        match self {
+            Self::Signals(signals) => signals.is_stopped(),
+            Self::Flag(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn stop_signal(&self) -> Option<libc::c_int> {
+        match self {
+            Self::Signals(signals) => signals.stop_signal(),
+            Self::Flag(flag) => flag
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then_some(libc::SIGTERM),
+        }
+    }
+
+    pub(crate) fn check_result(&self, fallback_status: ExitStatus) -> Result<ExitStatus, LpmError> {
+        match self {
+            Self::Signals(signals) => {
+                signals.check()?;
+                Ok(fallback_status)
+            }
+            Self::Flag(_) => Ok(fallback_status),
+        }
+    }
+}
+
+/// Restores outer terminal raw mode from the process panic hook before any
+/// panic diagnostic is written to stderr, and halts raw stdin forwarding.
+///
+/// Lock-free and async-safe: a single atomic load on the fast path when no
+/// PTY interposer holds raw mode.
+#[inline]
+pub fn restore_terminal_on_panic() {
+    #[cfg(unix)]
+    terminal::restore_terminal_on_panic();
+}
+
+/// Runs `command` in the foreground under `signals`, taking the zero-overhead
+/// inherited-stdio fast path when no secret-masking patterns are active and
+/// routing through the PTY/pipe masking interposer otherwise.
+pub fn run_with_signals(
+    command: &mut Command,
+    signals: &ExecutionSignals,
+    arg0: Option<&OsStr>,
+) -> Result<ExitStatus, LpmError> {
+    if !lpm_common::secret_mask::has_active_patterns() {
+        return run_inherited_fast_path_with_signals(command, signals);
+    }
+    let snapshot = lpm_common::secret_mask::active_pattern_snapshot();
+    if snapshot.is_empty() {
+        return run_inherited_fast_path_with_signals(command, signals);
+    }
+    let options = ChildIoOptions {
+        arg0,
+        timers: InterposerTimers::default(),
+    };
+    run_interposed(command, &snapshot, StopControl::Signals(signals), options)
+}
+
+/// Runs `command` in the foreground with cancellation polled via
+/// `stop_requested`, taking the inherited-stdio fast path when no patterns are
+/// active and routing through the PTY/pipe interposer otherwise.
+pub fn run_cancellable(
+    command: &mut Command,
+    stop_requested: &AtomicBool,
+    arg0: Option<&OsStr>,
+) -> Result<ExitStatus, LpmError> {
+    if !lpm_common::secret_mask::has_active_patterns() {
+        return run_inherited_fast_path_cancellable(command, stop_requested);
+    }
+    let snapshot = lpm_common::secret_mask::active_pattern_snapshot();
+    if snapshot.is_empty() {
+        return run_inherited_fast_path_cancellable(command, stop_requested);
+    }
+    let options = ChildIoOptions {
+        arg0,
+        timers: InterposerTimers::default(),
+    };
+    run_interposed(
+        command,
+        &snapshot,
+        StopControl::Flag(stop_requested),
+        options,
+    )
+}
+
+/// Runs `command` through the interposer with an explicit pattern set and
+/// options (used by tests and callers holding an explicit pattern snapshot).
+pub fn run_with_patterns(
+    command: &mut Command,
+    patterns: &[Arc<PatternSet>],
+    signals: &ExecutionSignals,
+    options: ChildIoOptions<'_>,
+) -> Result<ExitStatus, LpmError> {
+    let has_non_empty = patterns.iter().any(|set| !set.is_empty());
+    if !has_non_empty {
+        return run_inherited_fast_path_with_signals(command, signals);
+    }
+    run_interposed(command, patterns, StopControl::Signals(signals), options)
+}
+
+fn run_inherited_fast_path_with_signals(
+    command: &mut Command,
+    signals: &ExecutionSignals,
+) -> Result<ExitStatus, LpmError> {
+    let wait = signals.prepare_wait()?;
+    command
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let _directory = crate::shell::reach_directory_through_drive(command)?;
+    let mut child = crate::env_access::spawn(command)?;
+    wait.wait(&mut child)
+}
+
+fn run_inherited_fast_path_cancellable(
+    command: &mut Command,
+    stop_requested: &AtomicBool,
+) -> Result<ExitStatus, LpmError> {
+    command
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let _directory = crate::shell::reach_directory_through_drive(command)?;
+    let mut child = crate::env_access::spawn(command)?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(LpmError::Io(error)),
+        }
+        if stop_requested.load(std::sync::atomic::Ordering::Acquire) {
+            break crate::ports::terminate_child_process_tree(&mut child).map_err(LpmError::Io);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn run_interposed(
+    command: &mut Command,
+    patterns: &[Arc<PatternSet>],
+    stop: StopControl<'_>,
+    options: ChildIoOptions<'_>,
+) -> Result<ExitStatus, LpmError> {
+    #[cfg(unix)]
+    {
+        unix::run(command, patterns, stop, options, None)
+    }
+    #[cfg(not(unix))]
+    {
+        fallback::run(command, patterns, stop, options)
+    }
+}
+
+/// Computes the next idle-release deadline for a mirrored stream with pending
+/// held bytes, and whether the release should be `Raw` or `Masked`.
+pub(crate) fn stream_idle_deadline(
+    masker: &ActiveStreamMasker,
+    is_terminal: bool,
+    last_data_at: Option<Instant>,
+    last_stdin_at: Option<Instant>,
+    now: Instant,
+    timers: InterposerTimers,
+) -> Option<(Instant, Release)> {
+    if masker.pending() == 0 {
+        return None;
+    }
+    let since = last_data_at.unwrap_or(now);
+    let partial_len = masker.partial_len();
+    if is_terminal {
+        let typing_active = last_stdin_at
+            .is_some_and(|typed| now.saturating_duration_since(typed) < timers.typing_window);
+        let delay = if typing_active {
+            timers.term_typing_idle
+        } else {
+            timers.term_idle
+        };
+        let how = if partial_len >= MIN_PATTERN_BYTES {
+            Release::Masked
+        } else {
+            Release::Raw
+        };
+        Some((since + delay, how))
+    } else if partial_len < MIN_PATTERN_BYTES {
+        Some((since + timers.pipe_short_idle, Release::Raw))
+    } else {
+        Some((since + timers.pipe_long_idle, Release::Masked))
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) use unix::{TestOuterFds, run_with_test_fds};
+
+#[cfg(test)]
+mod tests;

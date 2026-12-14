@@ -20,6 +20,7 @@
 //! ```
 
 pub mod bin_path;
+pub mod child_io;
 pub mod dag;
 pub mod dev_endpoint;
 pub mod dev_session;

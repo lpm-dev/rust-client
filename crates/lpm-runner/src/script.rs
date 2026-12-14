@@ -28,7 +28,7 @@ use lpm_common::LpmError;
 use lpm_workspace::read_package_json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1487,7 +1487,7 @@ pub fn run_package_script_bounded(
         if capture {
             signals.capture_in_session(&mut command, &mut capture_session)
         } else {
-            let status = signals.run(&mut command)?;
+            let status = signals.run_with_arg0(&mut command, shell::shell_arg0())?;
             Ok(shell::CapturedOutput {
                 status,
                 stdout: String::new(),
@@ -2330,10 +2330,7 @@ fn build_configured_local_bin_command(
     command
         .args(extra_args)
         .current_dir(project_dir)
-        .env("PATH", &path)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .env("PATH", &path);
     if !env_vars.is_empty() {
         command.envs(&env_vars);
     }
